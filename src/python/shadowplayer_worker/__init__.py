@@ -1,0 +1,1 @@
+"""ShadowPlayer Python worker package."""
