@@ -1,0 +1,20 @@
+# Added by: OpenCode_Responsible: Source_Code
+
+# Local environment files may contain credentials.
+.env
+.env.*
+!.env.example
+
+# Operating system metadata.
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Python bytecode and caches.
+__pycache__/
+*.pyc
+*.pyo
+
+# .NET build output.
+bin/
+obj/
