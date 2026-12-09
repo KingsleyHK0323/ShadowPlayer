@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="User guide for ShadowPlayer: Python worker commands, .NET host, data export, and game adapter usage.">
+  <meta name="color-scheme" content="light dark">
+  <title>User guide — ShadowPlayer</title>
+  <link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
+  <link rel="stylesheet" href="assets/site.css">
+  <script src="assets/site.js" defer></script>
+</head>
+<body>
+  <!-- Authored by: OpenCode -->
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="site-header"><div class="wrap header-inner">
+    <a class="brand" href="./" aria-label="ShadowPlayer home"><svg class="brand-mark" viewBox="0 0 36 36" aria-hidden="true"><rect x="1" y="1" width="34" height="34" rx="11" fill="currentColor"/><path d="M11 20.5c2.2 3.2 7 4.1 10.2 1.7l4-3.1c1.4-1.1 1.6-3 .5-4.4a3.1 3.1 0 0 0-4.2-.5l-7 5.4a3.1 3.1 0 0 1-4.2-.5 3.1 3.1 0 0 1 .5-4.4l4-3.1c3.2-2.4 8-1.5 10.2 1.7" fill="none" stroke="var(--mark-ink)" stroke-width="2.2" stroke-linecap="round"/></svg><span>ShadowPlayer</span></a>
+    <nav class="site-nav" aria-label="Main navigation"><a href="./#approach">The idea</a><a href="./#status">Project status</a><a href="guide.html">Guide</a><a href="usage-guide.html" aria-current="page">User guide</a><a href="architecture.html">Architecture</a><a href="api-docs.html">API reference</a><a href="https://github.com/KingsleyHK0323/ShadowPlayer">GitHub <span aria-hidden="true">↗</span></a></nav>
+    <div class="theme-picker" hidden><label for="theme-select">Appearance</label><select id="theme-select" aria-label="Appearance"><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select></div>
+  </div></header>
+  <main id="main" class="guide-main wrap">
+    <div class="guide-heading"><a class="back-link" href="./">← Back to the project</a><p class="eyebrow">User guide</p><h1>How to use ShadowPlayer.</h1><p>ShadowPlayer is an early-stage project. There is no runnable application yet. The commands below describe the Python worker and .NET host prototypes under development in the source repository.</p></div>
+    <div class="guide-layout">
+      <aside class="guide-aside" aria-label="Guide navigation"><p>On this page</p><nav><a href="#overview">Overview</a><a href="#python-worker">Python worker commands</a><a href="#dotnet-host">.NET host</a><a href="#data-export">Data export</a><a href="#game-adapter">Game adapter</a><a href="#limitations">Current limitations</a></nav></aside>
+      <div class="guide-content">
+        <article class="guide-topic" id="overview" data-guide-topic><p class="topic-label">Overview</p><h2>What this guide covers</h2><p>ShadowPlayer explores machine learning and AI for gameplay assistance, with support for local and cloud AI models. This user guide documents the command-line prototypes in the <code>src/python/shadowplayer_worker</code> and <code>src/dotnet/ShadowPlayer.Host</code> directories of the source repository.</p></article>
+
+        <article class="guide-topic" id="python-worker" data-guide-topic><p class="topic-label">Python worker</p><h2>Worker commands</h2><p>The Python worker is located at <code>src/python/shadowplayer_worker/worker.py</code>. Run it with <code>python worker.py &lt;command&gt;</code>.</p>
+        <table>
+          <thead><tr><th>Command</th><th>Purpose</th><th>Exit code</th></tr></thead>
+          <tbody>
+            <tr><td><code>--health</code></td><td>Reports worker identity, protocol version, and availability as JSON.</td><td>0 on success; 2 on invalid arguments</td></tr>
+            <tr><td><code>--capture &lt;output_path&gt;</code></td><td>Captures a placeholder screen frame and writes it to the given path.</td><td>0 on success; 2 on invalid arguments</td></tr>
+            <tr><td><code>--register &lt;event&gt;</code></td><td>Registers an input event and reports <code>registered:true</code> as JSON.</td><td>0 on success; 2 on invalid arguments</td></tr>
+            <tr><td><code>--save-progress &lt;file&gt; &lt;data&gt;</code></td><td>Saves training progress data to the given file.</td><td>0 on success; 2 on invalid arguments</td></tr>
+            <tr><td><code>--get-game-state</code></td><td>Returns the current game state as a dictionary (mock implementation).</td><td>0 on success; 2 on invalid arguments</td></tr>
+            <tr><td>(no arguments)</td><td>Prints help text.</td><td>2</td></tr>
+          </tbody>
+        </table>
+        <p class="example"><strong>Example:</strong> <code>python worker.py --health</code> outputs <code>{"protocol_version":"1.0.0","worker_identity":"shadowplayer-worker-python","availability_status":"available"}</code>.</p>
+        <p><em>Note: Game capture, input registration, and progress saving use a mock/test application. They are not bound to any specific game.</em></p>
+      </article>
+
+        <article class="guide-topic" id="dotnet-host" data-guide-topic><p class="topic-label">.NET host</p><h2>Host application</h2><p>The .NET host is located at <code>src/dotnet/ShadowPlayer.Host/Program.cs</code> (.NET 10.0). It launches the Python worker and validates JSON responses.</p>
+        <p><strong>Run the host:</strong></p>
+        <pre><code>dotnet run --project src/dotnet/ShadowPlayer.Host/ShadowPlayer.Host.csproj -- python worker.py --health</code></pre>
+        <p>The host exits with explicit error codes (3–16) on failure, for example error code 3 when the Python executable is not found.</p>
+      </article>
+
+        <article class="guide-topic" id="data-export" data-guide-topic><p class="topic-label">Data export</p><h2>Exporting user data</h2><p>The export tool is located at <code>src/python/shadowplayer_worker/export_data.py</code>. It creates a local ZIP archive of all user data and optionally verifies archive integrity.</p>
+        <table>
+          <thead><tr><th>Command</th><th>Purpose</th></tr></thead>
+          <tbody>
+            <tr><td><code>--export &lt;source_dir&gt; &lt;output.zip&gt;</code></td><td>Creates a ZIP archive containing all files from the source directory.</td></tr>
+            <tr><td><code>--verify &lt;archive.zip&gt;</code></td><td>Validates ZIP archive integrity and reports <code>valid:true</code> or <code>valid:false</code>.</td></tr>
+          </tbody>
+        </table>
+        <p><strong>Important:</strong> Export archives are not encrypted. The user assumes full responsibility for the exported data. Export is intended to run from the management panel (planned), not as a standalone tool yet.</p>
+      </article>
+
+        <article class="guide-topic" id="game-adapter" data-guide-topic><p class="topic-label">Game adapter</p><h2>Game adapter framework</h2><p>The game adapter framework is located at <code>src/python/shadowplayer_worker/game_adapter.py</code>. It defines an abstract <code>GameAdapter</code> base class with methods:</p>
+        <ul>
+          <li><code>capture_screen(output_path)</code> — capture a screen frame</li>
+          <li><code>register_input(event)</code> — register an input event</li>
+          <li><code>save_progress(progress_file, data)</code> — save training progress</li>
+          <li><code>get_game_state()</code> — return current game state</li>
+        </ul>
+        <p>A <code>WebGameAdapter</code> (Playwright-based, optional dependency) and a dependency-free <code>mock_app.py</code> are provided for general functional verification. ShadowPlayer does not select or recommend any specific game; the user chooses the game and is responsible for complying with its policies.</p>
+      </article>
+
+        <article class="guide-topic" id="limitations" data-guide-topic><p class="topic-label">Limitations</p><h2>Current limitations</h2><ul>
+          <li>There is no runnable application or installation command yet.</li>
+          <li>No platform or game compatibility has been verified.</li>
+          <li>Cloud AI model integration, credentials storage, and the management panel are planned, not implemented.</li>
+          <li>Validation uses a mock/test application, not any specific game.</li>
+        </ul>
+        <p>Visit the <a href="https://github.com/KingsleyHK0323/ShadowPlayer">GitHub repository</a> to follow project updates.</p>
+      </article>
+      </div>
+    </div>
+  </main>
+  <footer class="site-footer"><div class="wrap footer-inner"><div><a class="footer-brand" href="./">ShadowPlayer</a><p>Exploring a new perspective on play.</p></div><div><p>© 2026 Kingsley</p><p><a href="https://polyformproject.org/licenses/noncommercial/1.0.0">Code: PolyForm Noncommercial 1.0.0</a><br><a href="https://creativecommons.org/licenses/by-nc-sa/4.0/">Content: CC BY-NC-SA 4.0</a></p></div></div></footer>
+</body>
+</html>
