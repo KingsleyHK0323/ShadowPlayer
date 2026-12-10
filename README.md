@@ -8,9 +8,11 @@ Serve this directory over HTTP for a local preview. The pages use JavaScript mod
 
 The home page is a static project introduction and does not request GitHub API data. For project activity, visit the public GitHub repository linked from the site.
 
-The route demonstration on the home page accepts adjacent moves by arrow keys, mouse, or touch. It replays the route as a visual trail in the browser; it does not control a game, send route data, or run model inference.
+The route demonstration on the home page accepts adjacent moves by arrow keys, mouse, or touch. After reaching the target, visitors can scrub the recorded path, step backward or forward, and play or pause its cyan trail. Reset clears the recorded route. The browser-only demonstration does not control a game, send route data, or run model inference.
 
-The appearance selector supports the system color scheme, light mode, and dark mode. The selection is stored in the browser when storage is available. The guide search filters the topics on that page in the browser and does not send the search text to a server. Navigation collapses into an accessible menu on narrow screens across the home page and documentation pages.
+The architecture page includes an interactive explanation of the .NET host and Python worker health-check sequence. Its animation does not launch either process. Documentation pages provide section search beside the on-page navigation or through Ctrl/Cmd+K; results jump to real headings on the current page, and closing the search restores focus. Search text stays in the browser. The project guide also keeps a separate topic filter.
+
+The home wordmark responds subtly to a nearby mouse pointer. Touch input and reduced-motion settings keep it static. The appearance selector supports the system color scheme, light mode, and dark mode. The selection is stored in the browser when storage is available. Navigation collapses into an accessible menu on narrow screens across the home page and documentation pages.
 
 ## Deployment
 

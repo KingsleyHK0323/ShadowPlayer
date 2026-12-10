@@ -55,13 +55,19 @@
 .route-cell.is-wall,
 .route-cell:disabled { background: #182225; border-color: #39484b; color: #a3b4b7; cursor: not-allowed; }
 .route-cell.is-shadow { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); box-shadow: 0 0 16px color-mix(in oklab, var(--accent) 72%, transparent); }
+.route-cell.is-shadow-position { box-shadow: inset 0 0 0 2px var(--accent-ink), 0 0 0 2px var(--accent); }
 .route-cell:focus-visible { z-index: 1; outline: 3px solid var(--accent); outline-offset: 2px; }
 .route-help, .route-fallback { max-width: 34rem; margin: .85rem auto 0; color: var(--muted); font-size: .84rem; }
 .route-help[hidden], .route-grid[hidden], .route-controls[hidden], .route-fallback[hidden] { display: none; }
 .route-controls { display: grid; gap: 1.25rem; align-content: center; }
 .route-demo-note, .route-status { margin: 0; color: var(--muted); }
 .route-status { min-height: 3.2em; font-size: .9rem; }
-.route-button-row { display: flex; flex-wrap: wrap; gap: .75rem; }
+.route-playback { display: grid; gap: .35rem; }
+.route-playback label { color: var(--ink); font-size: .85rem; font-weight: 650; }
+.route-playback input[type="range"] { width: 100%; min-height: 44px; margin: 0; accent-color: var(--accent); cursor: pointer; }
+.route-playback input[type="range"]:disabled { cursor: not-allowed; opacity: .6; }
+.route-progress-value { min-height: 1.4em; color: var(--muted); font-size: .8rem; }
+.route-button-row { display: flex; flex-wrap: wrap; gap: .65rem; }
 .route-button-row button { min-height: 44px; }
 .route-button-row button:disabled { cursor: not-allowed; opacity: .58; }
 @media (max-width: 48rem) {
@@ -78,5 +84,7 @@
 }
 @media (forced-colors: active) {
   .route-demo, .route-grid, .route-cell { border: 1px solid CanvasText; }
-  .route-cell.is-player, .route-cell.is-shadow { outline: 2px solid Highlight; }
+  .route-cell.is-player, .route-cell.is-shadow, .route-cell.is-shadow-position { outline: 2px solid Highlight; }
 }
+
+/* Modified by: OpenAI-Codex */

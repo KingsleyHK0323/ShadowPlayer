@@ -6,7 +6,9 @@
 - Add an accessible narrow-screen navigation menu across the home page and documentation pages.
 - Update prototype command examples and architecture notes to match the current .NET host and Python worker implementation.
 - Replace the forest-green and lime palette across the home page, documentation, interactions, diagrams, and favicon with a near-black and cyan system.
-- Add a local route demonstration with keyboard, mouse, and touch input; replay only visualizes the recorded route and does not run a model.
+- Add route playback controls for scrubbing, stepping, play/pause, and resetting the recorded path.
+- Add an interactive Host/Worker health-check flow explanation; its animation does not launch either process.
+- Add visible documentation search with Ctrl/Cmd+K, heading navigation, and focus restoration. Add a subtle home wordmark pointer response that stays static for touch and reduced-motion settings.
 - Add the initial static website and project guide, with clear labels for planned and unverified application capabilities.
 - Add a searchable guide, system-aware appearance options, and public GitHub repository statistics with unavailable states.
 - Include the official website code and content license texts.

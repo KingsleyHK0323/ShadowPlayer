@@ -33,7 +33,7 @@
   <main id="main" class="guide-main wrap">
     <div class="guide-heading"><a class="back-link" href="./">← Back to the project</a><p class="eyebrow">Architecture</p><h1>ShadowPlayer architecture.</h1><p>A high-level view of the technical design, component boundaries, and data flow in the source code.</p></div>
     <div class="guide-layout">
-      <aside class="guide-aside" aria-label="Guide navigation"><p>On this page</p><nav><a href="#overview">Overview</a><a href="#tech-stack">Technology stack</a><a href="#process-architecture">Process architecture</a><a href="#error-codes">Error codes</a><a href="#game-adapter-framework">Game adapter framework</a><a href="#data-flow">Data flow</a><a href="#security">Security considerations</a></nav></aside>
+      <aside class="guide-aside" aria-label="Guide navigation"><p>On this page</p><button class="doc-search-trigger" type="button" data-doc-search-open aria-haspopup="dialog" aria-controls="doc-search-dialog" aria-expanded="false" aria-keyshortcuts="Control+K Meta+K" hidden><span aria-hidden="true">⌕</span><span>Search docs</span><kbd>Ctrl / ⌘ K</kbd></button><nav><a href="#overview">Overview</a><a href="#tech-stack">Technology stack</a><a href="#process-architecture">Process architecture</a><a href="#error-codes">Error codes</a><a href="#game-adapter-framework">Game adapter framework</a><a href="#data-flow">Data flow</a><a href="#security">Security considerations</a></nav></aside>
       <div class="guide-content">
 
         <article class="guide-topic" id="overview" data-guide-topic><p class="topic-label">Overview</p><h2>Architecture at a glance</h2><p>The current prototypes combine a <strong>Python worker</strong> with a <strong>C#/.NET console host</strong>. The host starts the worker as a child process, reads its JSON health response from standard output, and validates the protocol version, worker identity, and availability status. It does not send commands through standard input.</p>
@@ -54,10 +54,35 @@
       </article>
 
         <article class="guide-topic" id="process-architecture" data-guide-topic><p class="topic-label">Process architecture</p><h2>Host ↔ Worker health check</h2><p>The .NET host launches <code>worker.py --health</code> as a child process. It reads the worker's JSON from standard output, checks protocol version <code>1.0.0</code>, identity <code>shadowplayer-worker-python</code>, and availability <code>available</code>, then prints a confirmation. The host does not currently exchange ongoing gameplay messages with the worker.</p>
-        <pre><code>.NET Host (console)  ──►  Python worker (child process)
-        │                    │
-        ◄──── JSON on stdout ──┤
-        (health response only)</code></pre>
+        <div class="health-flow" data-health-flow>
+          <p class="health-flow-disclosure">Interactive explanation of the documented prototype flow. The controls animate this diagram only; they do not start the .NET host or Python worker.</p>
+          <div class="health-flow-lanes" aria-label="Host and worker health-check flow">
+            <section class="health-flow-node" data-flow-node="host" aria-label=".NET host">
+              <p class="topic-label">Host process</p>
+              <h3>.NET host</h3>
+              <p>Starts <code>worker.py --health</code> as a child process, reads standard output, and validates the response.</p>
+            </section>
+            <div class="health-flow-connector" aria-hidden="true" data-flow-connector>
+              <span class="health-flow-track"></span>
+              <span class="health-flow-pulse"></span>
+            </div>
+            <section class="health-flow-node" data-flow-node="worker" aria-label="Python worker">
+              <p class="topic-label">Child process</p>
+              <h3>Python worker</h3>
+              <p>Handles <code>--health</code> and writes its JSON response to standard output.</p>
+            </section>
+          </div>
+          <ol class="health-flow-steps">
+            <li data-flow-step="0">The host launches the worker with <code>--health</code>.</li>
+            <li data-flow-step="1">The worker returns JSON on standard output.</li>
+            <li data-flow-step="2">The host checks protocol version, worker identity, and availability.</li>
+          </ol>
+          <pre class="health-flow-response"><code>{"protocol_version":"1.0.0","worker_identity":"shadowplayer-worker-python","availability_status":"available"}</code></pre>
+          <div class="health-flow-controls" data-flow-controls hidden>
+            <button class="button button-primary" type="button" data-flow-play>Play health-check flow</button>
+            <p class="health-flow-status" role="status" aria-live="polite" aria-atomic="true" data-flow-status>Ready to explain the health-check sequence.</p>
+          </div>
+        </div>
         <p>The worker health check uses the Python standard library. Other prototype modules are separate from this host health-check flow.</p>
       </article>
 

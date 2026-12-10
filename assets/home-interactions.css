@@ -1,0 +1,16 @@
+/* Modified by: OpenAI-Codex */
+.home-wordmark[data-pointer-wordmark] {
+  transform: translate3d(var(--wordmark-x, 0px), var(--wordmark-y, 0px), 0);
+  transition: transform 180ms ease-out;
+}
+.home-wordmark[data-pointer-wordmark] .brand-mark {
+  filter: drop-shadow(0 0 var(--wordmark-glow, 0px) var(--accent));
+  transition: filter 180ms ease-out;
+}
+@media (prefers-reduced-motion: reduce) {
+  .home-wordmark[data-pointer-wordmark] { transform: none !important; transition: none; }
+  .home-wordmark[data-pointer-wordmark] .brand-mark { filter: none !important; transition: none; }
+}
+@media (forced-colors: active) {
+  .home-wordmark[data-pointer-wordmark] .brand-mark { filter: none; }
+}

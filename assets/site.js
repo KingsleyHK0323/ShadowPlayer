@@ -104,6 +104,288 @@
     });
     searchContainer.hidden = false;
   }
+
+  const searchTriggers = Array.from(document.querySelectorAll("[data-doc-search-open]"));
+  const searchTopics = Array.from(document.querySelectorAll("main [data-guide-topic]"));
+  const nativeDialogSupported = typeof window.HTMLDialogElement !== "undefined"
+    && typeof window.HTMLDialogElement.prototype.showModal === "function";
+  if (searchTriggers.length && searchTopics.length && nativeDialogSupported) {
+    const searchDialog = document.createElement("dialog");
+    searchDialog.id = "doc-search-dialog";
+    searchDialog.className = "doc-search-dialog";
+    searchDialog.setAttribute("aria-labelledby", "doc-search-title");
+
+    const shell = document.createElement("div");
+    shell.className = "doc-search-shell";
+    const headingRow = document.createElement("div");
+    headingRow.className = "doc-search-heading";
+    const headingTitle = document.createElement("h2");
+    headingTitle.id = "doc-search-title";
+    headingTitle.textContent = "Search documentation";
+    const closeButton = document.createElement("button");
+    closeButton.className = "doc-search-close";
+    closeButton.type = "button";
+    closeButton.setAttribute("aria-label", "Close documentation search");
+    closeButton.textContent = "×";
+    headingRow.append(headingTitle, closeButton);
+
+    const field = document.createElement("label");
+    field.className = "doc-search-field";
+    const searchIcon = document.createElement("span");
+    searchIcon.setAttribute("aria-hidden", "true");
+    searchIcon.textContent = "⌕";
+    const searchInput = document.createElement("input");
+    searchInput.className = "doc-search-input";
+    searchInput.type = "search";
+    searchInput.placeholder = "Find a topic or command";
+    searchInput.autocomplete = "off";
+    searchInput.setAttribute("aria-label", "Search sections on this page");
+    field.append(searchIcon, searchInput);
+
+    const results = document.createElement("ul");
+    results.className = "doc-search-results";
+    results.setAttribute("aria-label", "Matching sections");
+    const hint = document.createElement("p");
+    hint.className = "doc-search-hint";
+    hint.textContent = "Searches this page only. Press Escape to close. Shortcut: Ctrl/Cmd+K.";
+    shell.append(headingRow, field, results, hint);
+    searchDialog.append(shell);
+
+    const searchItems = [];
+    searchTopics.forEach((topic) => {
+        const topicTitle = topic.querySelector("h2");
+        const topicLabel = topic.querySelector(".topic-label");
+      const headings = Array.from(topic.querySelectorAll("h2, h3"));
+      headings.forEach((target, index) => {
+        if (!target.id) {
+          const slug = target.textContent.toLowerCase().trim()
+            .replace(/[^a-z0-9]+/g, "-")
+            .replace(/^-+|-+$/g, "") || "section";
+          const topicId = topic.id || "topic";
+          const baseId = "doc-" + topicId + "-" + slug;
+          let uniqueId = baseId;
+          let suffix = 2;
+          while (document.getElementById(uniqueId)) {
+            uniqueId = baseId + "-" + suffix;
+            suffix += 1;
+          }
+          target.id = uniqueId;
+        }
+        target.tabIndex = -1;
+
+        let sectionText = target.textContent;
+        if (target.tagName === "H2") {
+          sectionText += " " + topic.textContent;
+        } else {
+          let sibling = target.nextElementSibling;
+          while (sibling && !/^H[23]$/.test(sibling.tagName)) {
+            sectionText += " " + sibling.textContent;
+            sibling = sibling.nextElementSibling;
+          }
+        }
+        searchItems.push({
+          heading: target,
+          title: target.textContent.trim(),
+          context: target.tagName === "H2"
+            ? (topicLabel ? topicLabel.textContent.trim() : "Section")
+            : (topicTitle ? topicTitle.textContent.trim() : "Documentation"),
+          text: sectionText.toLowerCase(),
+        });
+      });
+    });
+
+    function navigateToResult(item) {
+      if (search) {
+        search.value = "";
+        search.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+      searchDialog.close("navigate");
+      window.history.pushState(null, "", "#" + encodeURIComponent(item.heading.id));
+      item.heading.scrollIntoView({
+        block: "start",
+        behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth",
+      });
+      item.heading.focus({ preventScroll: true });
+    }
+
+    function renderSearchResults() {
+      const query = searchInput.value.trim().toLowerCase();
+      results.replaceChildren();
+      const matches = searchItems.filter((item) => !query || item.text.includes(query));
+      if (!matches.length) {
+        const empty = document.createElement("li");
+        empty.className = "doc-search-empty";
+        empty.textContent = "No matching sections. Try another term.";
+        results.append(empty);
+        return;
+      }
+      matches.slice(0, 16).forEach((item) => {
+        const row = document.createElement("li");
+        const link = document.createElement("a");
+        link.className = "doc-search-result-link";
+        link.href = "#" + encodeURIComponent(item.heading.id);
+        const resultTitle = document.createElement("span");
+        resultTitle.textContent = item.title;
+        const resultContext = document.createElement("small");
+        resultContext.textContent = item.context;
+        link.append(resultTitle, resultContext);
+        link.addEventListener("click", (event) => {
+          event.preventDefault();
+          navigateToResult(item);
+        });
+        row.append(link);
+        results.append(row);
+      });
+    }
+
+    let restoreFocusTo = null;
+    function openSearch(invoker) {
+      if (searchDialog.open || typeof searchDialog.showModal !== "function") return;
+      restoreFocusTo = invoker && invoker !== document.body
+        ? invoker
+        : document.activeElement === document.body ? searchTriggers[0] : document.activeElement;
+      searchInput.value = "";
+      renderSearchResults();
+      searchDialog.returnValue = "";
+      searchDialog.showModal();
+      searchTriggers.forEach((trigger) => trigger.setAttribute("aria-expanded", "true"));
+      searchInput.focus();
+    }
+
+    searchInput.addEventListener("input", renderSearchResults);
+    searchInput.addEventListener("keydown", (event) => {
+      if (event.key === "ArrowDown") {
+        const firstResult = results.querySelector("a");
+        if (firstResult) {
+          event.preventDefault();
+          firstResult.focus();
+        }
+      } else if (event.key === "Enter") {
+        const firstResult = results.querySelector("a");
+        if (firstResult) {
+          event.preventDefault();
+          firstResult.click();
+        }
+      }
+    });
+    closeButton.addEventListener("click", () => searchDialog.close("close"));
+    searchDialog.addEventListener("click", (event) => {
+      if (event.target === searchDialog) searchDialog.close("close");
+    });
+    searchDialog.addEventListener("close", () => {
+      searchTriggers.forEach((trigger) => trigger.setAttribute("aria-expanded", "false"));
+      if (searchDialog.returnValue !== "navigate" && restoreFocusTo && restoreFocusTo.isConnected) {
+        restoreFocusTo.focus({ preventScroll: true });
+      }
+      restoreFocusTo = null;
+    });
+    searchTriggers.forEach((trigger) => {
+      trigger.hidden = false;
+      trigger.setAttribute("aria-expanded", "false");
+      trigger.addEventListener("click", () => openSearch(trigger));
+    });
+    document.addEventListener("keydown", (event) => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        openSearch(document.activeElement);
+      }
+    });
+    document.body.append(searchDialog);
+  }
+
+  const healthFlow = document.querySelector("[data-health-flow]");
+  if (healthFlow) {
+    const flowControls = healthFlow.querySelector("[data-flow-controls]");
+    const flowButton = healthFlow.querySelector("[data-flow-play]");
+    const flowStatus = healthFlow.querySelector("[data-flow-status]");
+    const connector = healthFlow.querySelector("[data-flow-connector]");
+    const flowSteps = Array.from(healthFlow.querySelectorAll("[data-flow-step]"));
+    const flowMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+    const hostNode = healthFlow.querySelector('[data-flow-node="host"]');
+    const workerNode = healthFlow.querySelector('[data-flow-node="worker"]');
+    if (flowControls && flowButton && flowStatus && connector && flowSteps.length === 3 && hostNode && workerNode) {
+      let activeStep = -1;
+      let flowTimer = 0;
+      let flowPlaying = false;
+
+      function setFlowStep(index) {
+        activeStep = index;
+        healthFlow.removeAttribute("data-flow-paused");
+        flowSteps.forEach((step, stepIndex) => {
+          const active = stepIndex === index;
+          if (active) {
+            step.setAttribute("data-flow-active", "true");
+            step.setAttribute("aria-current", "step");
+          }
+          else step.removeAttribute("aria-current");
+          if (!active) step.removeAttribute("data-flow-active");
+        });
+        if (index === 0 || index === 2) hostNode.setAttribute("data-flow-active", "true");
+        else hostNode.removeAttribute("data-flow-active");
+        if (index === 1) workerNode.setAttribute("data-flow-active", "true");
+        else workerNode.removeAttribute("data-flow-active");
+        connector.removeAttribute("data-flow-direction");
+        if (index === 0) connector.setAttribute("data-flow-direction", "forward");
+        if (index === 1) connector.setAttribute("data-flow-direction", "reverse");
+      }
+
+      function advanceFlow() {
+        if (!flowPlaying) return;
+        const nextStep = activeStep + 1;
+        if (nextStep >= flowSteps.length) {
+          flowPlaying = false;
+          flowTimer = 0;
+          flowButton.textContent = "Replay health-check flow";
+          flowStatus.textContent = "Sequence complete. The diagram does not launch either process.";
+          return;
+        }
+        setFlowStep(nextStep);
+        flowStatus.textContent = flowSteps[nextStep].textContent.trim();
+        if (nextStep === flowSteps.length - 1) {
+          flowPlaying = false;
+          flowButton.textContent = "Replay health-check flow";
+          flowStatus.textContent = flowSteps[nextStep].textContent.trim() + " Sequence complete. No process was launched.";
+          flowTimer = 0;
+          return;
+        }
+        flowTimer = window.setTimeout(advanceFlow, 1050);
+      }
+
+      flowButton.addEventListener("click", () => {
+        if (flowPlaying) {
+          window.clearTimeout(flowTimer);
+          flowTimer = 0;
+          flowPlaying = false;
+          healthFlow.setAttribute("data-flow-paused", "true");
+          flowButton.textContent = "Continue health-check flow";
+          flowStatus.textContent = "Flow paused. Continue to show the next documented step.";
+          return;
+        }
+        if (flowMotion.matches) {
+          setFlowStep(flowSteps.length - 1);
+          flowButton.textContent = "Replay health-check flow";
+          flowStatus.textContent = "Reduced motion is enabled; the health-check sequence is shown without an animated connection. No process was launched.";
+          return;
+        }
+        if (activeStep >= flowSteps.length - 1) {
+          setFlowStep(-1);
+        }
+        flowPlaying = true;
+        flowButton.textContent = "Pause flow";
+        advanceFlow();
+      });
+      flowMotion.addEventListener("change", (event) => {
+        if (!event.matches || !flowPlaying) return;
+        window.clearTimeout(flowTimer);
+        flowTimer = 0;
+        flowPlaying = false;
+        setFlowStep(flowSteps.length - 1);
+        flowButton.textContent = "Replay health-check flow";
+        flowStatus.textContent = "Reduced motion is enabled; the health-check sequence is shown without an animated connection. No process was launched.";
+      });
+      flowControls.hidden = false;
+    }
+  }
 })();
 
 // Modified by: OpenAI-Codex
