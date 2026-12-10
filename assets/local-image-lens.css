@@ -1,0 +1,123 @@
+/* Modified by: OpenAI-Codex */
+.image-lens-card {
+  display: grid;
+  gap: .8rem;
+  margin-top: 1.1rem;
+  padding: clamp(.8rem, 2.4vw, 1.2rem);
+  border: 1px solid var(--line);
+  border-radius: .85rem;
+  background: color-mix(in oklab, var(--surface) 94%, var(--accent) 6%);
+}
+.image-lens-card[hidden], .image-lens-error[hidden] { display: none; }
+.image-lens-heading { display: flex; align-items: center; justify-content: space-between; gap: .8rem; }
+.image-lens-heading .topic-label { margin: 0 0 .2rem; }
+.image-lens-heading h3 { margin: 0; color: var(--ink); font-size: 1.15rem; }
+.image-lens-intro, .image-lens-help, .image-lens-position, .image-lens-source, .image-lens-privacy, .image-lens-fallback {
+  margin: 0;
+  color: var(--muted);
+  font-size: .84rem;
+}
+.image-lens-controls { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem .8rem; }
+.image-lens-file-picker, .image-lens-reset {
+  display: inline-flex;
+  min-height: 44px;
+  align-items: center;
+  justify-content: center;
+  padding: .48rem .75rem;
+  border: 1px solid var(--line);
+  border-radius: .55rem;
+  background: var(--surface);
+  color: var(--ink);
+  font: inherit;
+  font-size: .82rem;
+  font-weight: 650;
+  cursor: pointer;
+}
+.image-lens-file-picker:hover, .image-lens-reset:hover { border-color: var(--accent); }
+.image-lens-file-picker:focus-within, .image-lens-reset:focus-visible {
+  outline: 3px solid var(--ring);
+  outline-offset: 2px;
+}
+.image-lens-file { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); clip-path: inset(50%); white-space: nowrap; }
+.image-lens-reset { font-weight: 600; }
+.image-lens-zoom-label { color: var(--ink); font-size: .8rem; font-weight: 650; }
+.image-lens-zoom { width: min(10rem, 30vw); min-width: 7rem; min-height: 44px; accent-color: var(--accent); }
+.image-lens-zoom:focus-visible { outline: 3px solid var(--ring); outline-offset: 2px; }
+.image-lens-zoom-value { min-width: 2.8rem; color: var(--ink); font: 700 .85rem "Chivo Mono", ui-monospace, monospace; }
+.image-lens-dropzone { position: relative; overflow: hidden; border: 1px dashed var(--line); border-radius: .7rem; background: var(--night); }
+.image-lens-viewport {
+  position: relative;
+  display: grid;
+  min-height: 15rem;
+  max-height: 34rem;
+  place-items: center;
+  overflow: hidden;
+  border-radius: inherit;
+  outline: none;
+  touch-action: pan-y;
+}
+.image-lens-viewport:focus-visible { outline: 3px solid var(--ring); outline-offset: -4px; }
+.image-lens-preview {
+  display: block;
+  width: auto;
+  height: auto;
+  max-width: 100%;
+  max-height: 34rem;
+  user-select: none;
+  -webkit-user-drag: none;
+}
+.image-lens-window {
+  position: absolute;
+  z-index: 2;
+  top: 50%;
+  left: 50%;
+  width: clamp(7rem, 25vw, 10rem);
+  aspect-ratio: 1;
+  transform: translate(-50%, -50%);
+  border: 3px solid var(--accent);
+  border-radius: 50%;
+  background-color: var(--surface);
+  background-repeat: no-repeat;
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--bg) 82%, transparent), 0 .4rem 1.2rem #0008;
+  pointer-events: none;
+}
+.image-lens-drop-overlay {
+  position: absolute;
+  z-index: 3;
+  inset: .5rem;
+  display: none;
+  place-items: center;
+  border: 2px dashed var(--accent);
+  border-radius: .55rem;
+  background: color-mix(in srgb, var(--night) 78%, transparent);
+  color: var(--night-text);
+  font-size: 1rem;
+  font-weight: 700;
+  pointer-events: none;
+}
+.image-lens-dropzone.is-dragging .image-lens-drop-overlay { display: grid; }
+.image-lens-source { overflow-wrap: anywhere; }
+.image-lens-error { margin: 0; padding: .55rem .7rem; border-left: 3px solid #c54545; background: color-mix(in srgb, #c54545 10%, var(--surface)); color: var(--ink); font-size: .84rem; }
+.image-lens-privacy { padding-top: .65rem; border-top: 1px solid var(--line); }
+@media (max-width: 48rem) {
+  .image-lens-heading { align-items: flex-start; }
+  .image-lens-controls { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; }
+  .image-lens-file-picker { grid-column: 1 / -1; justify-self: start; }
+  .image-lens-zoom-label { grid-column: 1; }
+  .image-lens-zoom { grid-column: 2; width: 100%; }
+  .image-lens-zoom-value { grid-column: 3; }
+  .image-lens-viewport { min-height: 12rem; }
+}
+@media (max-width: 28rem) {
+  .image-lens-card { padding: .7rem; }
+  .image-lens-heading { flex-direction: column; }
+  .image-lens-viewport { min-height: 10rem; }
+  .image-lens-privacy, .image-lens-intro, .image-lens-help, .image-lens-position, .image-lens-source { font-size: .78rem; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .image-lens-file-picker, .image-lens-reset, .image-lens-window { transition: none; }
+}
+@media (forced-colors: active) {
+  .image-lens-card, .image-lens-dropzone, .image-lens-window, .image-lens-file-picker, .image-lens-reset { border-color: CanvasText; }
+  .image-lens-file-picker:focus-within, .image-lens-reset:focus-visible, .image-lens-viewport:focus-visible { outline-color: Highlight; }
+}

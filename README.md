@@ -1,31 +1,97 @@
-# ShadowPlayer website
+<div align="center">
 
-The ShadowPlayer website is a static project introduction and guide. It describes the project's intended direction and current development status without presenting planned application features as completed.
+  <h1>ShadowPlayer</h1>
+
+  <p><b>A source-available project exploring gameplay learning and AI model integration.</b></p>
+
+  <p>
+    <a href="#overview">Overview</a> •
+    <a href="#website-features">Website features</a> •
+    <a href="#project-status">Project status</a> •
+    <a href="#local-preview">Local preview</a> •
+    <a href="#deployment">Deployment</a> •
+    <a href="#licenses">Licenses</a>
+  </p>
+
+  <p>
+    <a href="https://github.com/KingsleyHK0323/ShadowPlayer/tree/Website">Website branch</a> •
+    <a href="https://github.com/KingsleyHK0323/ShadowPlayer/tree/Source_Code">Source_Code branch</a>
+  </p>
+
+</div>
+
+## Overview
+
+ShadowPlayer is an early-stage, source-available software project. It aims to explore learning gameplay from player demonstrations and combining machine learning with local or cloud AI models. These are project goals; the website's interactive examples explain concepts and do not operate a game or run model inference.
+
+The `Website` branch hosts the static project site and documentation. Application prototypes are maintained in the [`Source_Code` branch](https://github.com/KingsleyHK0323/ShadowPlayer/tree/Source_Code). The project aims to leave game choice to the player, but compatibility with games and platforms has not been verified.
+
+## Website features
+
+<table>
+  <tr>
+    <td width="50%">
+      <h3>Project documentation</h3>
+      <p>Browse project status, the user guide, architecture notes, and the Python worker and .NET host API reference.</p>
+    </td>
+    <td width="50%">
+      <h3>Illustrative interactions</h3>
+      <p>Create and replay a sample route, or step through the host-worker health-check explanation. These demonstrations do not control a game or launch the prototype processes.</p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <h3>Action and image comparison</h3>
+      <p>Compare example actions, keys, and directions on an original scene. The guide's magnifier can inspect that scene or a selected PNG, JPEG, or WebP image locally in the browser; files are not uploaded or saved by the site.</p>
+    </td>
+    <td width="50%">
+      <h3>Accessible browsing</h3>
+      <p>Use responsive navigation, system-aware light and dark themes, on-page documentation search, keyboard controls, and reduced-motion support.</p>
+    </td>
+  </tr>
+</table>
+
+## Website pages
+
+| Page | Contents |
+|---|---|
+| [Project home](index.html) | Project goals, status, and browser demonstrations |
+| [Project guide](guide.html) | Current status, planned model connections, and compatibility notes |
+| [User guide](usage-guide.html) | Python worker and .NET host prototype commands, plus the action and image demonstrations |
+| [Architecture](architecture.html) | Prototype boundaries and the host-worker health-check flow |
+| [API reference](api-docs.html) | Python worker, adapter, mock CLI, and .NET host details |
+
+## Project status
+
+The `Source_Code` branch contains early Python worker and C#/.NET console-host prototypes. Its mock demonstration command produces synthetic JSONL records with placeholder frame metadata and simulated input events. That command does not capture a real screen, intercept device input, or train a model. See the [Source_Code README](https://github.com/KingsleyHK0323/ShadowPlayer/blob/Source_Code/README.md) for prototype details.
+
+There is no complete end-user application to install. Local and cloud model integrations remain planned, and no game or platform compatibility has been verified. Website demonstrations are separate from those application goals.
 
 ## Local preview
 
-Serve this directory over HTTP for a local preview. The pages use JavaScript modules for diagrams, which browsers may block when opened directly as `file://` URLs. No package installation or build step is required. The guide is available at `guide.html`.
+The site is static and has no frontend package-install or build step. Serve the `Website` branch over HTTP because some pages use JavaScript modules that browsers may restrict when opened directly as `file://` URLs.
 
-The home page is a static project introduction and does not request GitHub API data. For project activity, visit the public GitHub repository linked from the site.
+Requires Git and Python 3:
 
-The route demonstration on the home page accepts adjacent moves by arrow keys, mouse, or touch. After reaching the target, visitors can scrub the recorded path, step backward or forward, and play or pause its cyan trail. Reset clears the recorded route. The browser-only demonstration does not control a game, send route data, or run model inference.
+```powershell
+git clone --branch Website --single-branch https://github.com/KingsleyHK0323/ShadowPlayer.git
+Set-Location ShadowPlayer
+python -m http.server 8000 --bind 127.0.0.1
+```
 
-The architecture page includes an interactive explanation of the .NET host and Python worker health-check sequence. Its animation does not launch either process. Documentation pages provide section search beside the on-page navigation or through Ctrl/Cmd+K; results jump to real headings on the current page, and closing the search restores focus. Search text stays in the browser. The project guide also keeps a separate topic filter.
-
-The home wordmark responds subtly to a nearby mouse pointer. Touch input and reduced-motion settings keep it static. The appearance selector supports the system color scheme, light mode, and dark mode. The selection is stored in the browser when storage is available. Navigation collapses into an accessible menu on narrow screens across the home page and documentation pages.
+Open `http://127.0.0.1:8000/` in a browser. Press `Ctrl+C` in the terminal to stop the preview server. See the [Python `http.server` documentation](https://docs.python.org/3/library/http.server.html).
 
 ## Deployment
 
-The existing GitHub Pages workflow checks and publishes this directory when the `Website` branch is pushed.
+The [Website Pages workflow](.github/workflows/website-pages.yml) runs checks on pull requests and pushes to `Website`. On a push, it packages and deploys the repository root to GitHub Pages when the root `index.html` exists and the tree contains no symbolic links. A pull request runs validation without deploying.
 
 ## Licenses
 
-- Website code, including HTML structure, stylesheets, and JavaScript: [PolyForm Noncommercial License 1.0.0](LICENSE), reproduced from the [official text](https://polyformproject.org/licenses/noncommercial/1.0.0.txt).
-- Original website content, including prose and original illustrations: [Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International](LICENSE-CONTENT.txt), reproduced from the [official legal code](https://creativecommons.org/licenses/by-nc-sa/4.0/legalcode.txt).
+- Website code, including HTML, CSS, and JavaScript: [PolyForm Noncommercial License 1.0.0](LICENSE).
+- Original website text and illustrations: [Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International](LICENSE-CONTENT.txt).
 
-These licenses restrict commercial use. GitHub names, marks, contributor avatars, and other third-party material remain subject to their respective owners' terms.
+Both licenses restrict commercial use. Third-party names, marks, and other assets remain subject to their owners' terms.
 
 Copyright © 2026 Kingsley.
 
-<!-- Authored by: OpenAI-Codex_Responsible: Website -->
 <!-- Modified by: OpenAI-Codex -->

@@ -5,12 +5,12 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="site-kind" content="software">
   <meta name="page-type" content="software">
-  <meta name="description" content="Prototype commands for the ShadowPlayer Python worker and .NET host. ShadowPlayer does not have a runnable application yet.">
+  <meta name="description" content="Prototype commands, an illustrative action comparison, and a browser-only image magnifier for ShadowPlayer. No runnable application is available yet.">
   <meta name="color-scheme" content="light dark">
   <title>ShadowPlayer user guide</title>
   <meta property="og:type" content="website">
   <meta property="og:title" content="ShadowPlayer user guide">
-  <meta property="og:description" content="Commands for the Python worker, .NET host, data export prototype and game adapter. No runnable application is available yet.">
+  <meta property="og:description" content="Commands for the Python worker, .NET host, data export prototype and game adapter, plus action comparison and local image magnification. No runnable application is available yet.">
   <meta name="twitter:card" content="summary">
   <meta name="theme-color" content="#000000">
   <link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
@@ -18,7 +18,11 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Chivo:wght@400..700&family=Chivo+Mono:wght@400..500&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="assets/site.css">
+  <link rel="stylesheet" href="assets/action-comparison.css">
+  <link rel="stylesheet" href="assets/local-image-lens.css">
   <script src="assets/site.js" defer></script>
+  <script src="assets/action-comparison.js" defer></script>
+  <script src="assets/local-image-lens.js" defer></script>
 </head>
 <body>
   <!-- Page plan: software documentation; candy-on-black palette with cyan signals and Chivo type shared with the home page. -->
@@ -33,7 +37,7 @@
   <main id="main" class="guide-main wrap">
     <div class="guide-heading"><a class="back-link" href="./">← Back to the project</a><p class="eyebrow">User guide</p><h1>How to use ShadowPlayer.</h1><p>ShadowPlayer is an early-stage project. There is no runnable application yet. The commands below describe the Python worker and .NET host prototypes under development in the source repository.</p></div>
     <div class="guide-layout">
-      <aside class="guide-aside" aria-label="Guide navigation"><p>On this page</p><button class="doc-search-trigger" type="button" data-doc-search-open aria-haspopup="dialog" aria-controls="doc-search-dialog" aria-expanded="false" aria-keyshortcuts="Control+K Meta+K" hidden><span aria-hidden="true">⌕</span><span>Search docs</span><kbd>Ctrl / ⌘ K</kbd></button><nav><a href="#overview">Overview</a><a href="#python-worker">Python worker commands</a><a href="#dotnet-host">.NET host</a><a href="#data-export">Data export</a><a href="#game-adapter">Game adapter</a><a href="#limitations">Current limitations</a></nav></aside>
+      <aside class="guide-aside" aria-label="Guide navigation"><p>On this page</p><button class="doc-search-trigger" type="button" data-doc-search-open aria-haspopup="dialog" aria-controls="doc-search-dialog" aria-expanded="false" aria-keyshortcuts="Control+K Meta+K" hidden><span aria-hidden="true">⌕</span><span>Search docs</span><kbd>Ctrl / ⌘ K</kbd></button><nav><a href="#overview">Overview</a><a href="#python-worker">Python worker commands</a><a href="#dotnet-host">.NET host</a><a href="#data-export">Data export</a><a href="#game-adapter">Game adapter</a><a href="#action-comparison">Action comparison</a><a href="#limitations">Current limitations</a></nav></aside>
       <div class="guide-content">
         <article class="guide-topic" id="overview" data-guide-topic><p class="topic-label">Overview</p><h2>What this guide covers</h2><p>ShadowPlayer aims to explore machine learning and AI for gameplay assistance, with planned support for local and cloud AI models. This guide documents command-line prototypes in the <code>src/python/shadowplayer_worker</code> and <code>src/dotnet/ShadowPlayer.Host</code> directories of the source repository. These prototypes are not a runnable application.</p></article>
 
@@ -80,6 +84,132 @@ dotnet run --project src/dotnet/ShadowPlayer.Host/ShadowPlayer.Host.csproj -- $p
         </ul>
         <p>A <code>WebGameAdapter</code> (Playwright-based, optional dependency) and a dependency-free <code>mock_app.py</code> are provided for general functional verification. ShadowPlayer does not select or recommend any specific game; the user chooses the game and is responsible for complying with its policies.</p>
       </article>
+
+        <article class="guide-topic" id="action-comparison" data-guide-topic>
+          <p class="topic-label">Illustrative interaction</p>
+          <h2>Compare an action on one game frame</h2>
+          <p>This original scene illustrates a fictional game frame. Choose an action to compare its sample control and direction on that same frame. The controls change the illustration's selected interpretation only; no game is launched and no input is sent.</p>
+          <div class="action-comparison" data-action-comparison>
+            <div class="action-scene-column">
+              <div class="action-scene-meta"><span>CONCEPT FRAME</span><span>Illustrative only</span></div>
+              <div class="action-scene-frame" data-action-frame>
+                <svg class="action-scene" viewBox="0 0 760 400" role="img" aria-labelledby="action-scene-title action-scene-description" data-action-scene data-action="move-left">
+                  <title id="action-scene-title">A small explorer beside a beacon in the Moonrail caverns</title>
+                  <desc id="action-scene-description">A fixed pixel-art style cave scene. The selected action appears as a cyan direction marker over the explorer or beacon.</desc>
+                  <defs>
+                    <linearGradient id="action-sky" x1="0" x2="0" y1="0" y2="1"><stop offset="0" stop-color="#102326"/><stop offset="1" stop-color="#061c1f"/></linearGradient>
+                    <marker id="action-arrowhead" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto"><path d="M0 0 8 4 0 8Z" fill="#93f1f7"/></marker>
+                  </defs>
+                  <rect width="760" height="400" fill="url(#action-sky)"/>
+                  <g fill="#a3b4b7" opacity=".58" aria-hidden="true">
+                    <rect x="54" y="54" width="5" height="5"/><rect x="126" y="98" width="4" height="4"/><rect x="212" y="43" width="5" height="5"/>
+                    <rect x="366" y="82" width="4" height="4"/><rect x="488" y="48" width="5" height="5"/><rect x="694" y="78" width="4" height="4"/>
+                    <rect x="620" y="112" width="4" height="4"/><rect x="304" y="121" width="4" height="4"/>
+                  </g>
+                  <path d="M0 220 70 162 132 205 210 130 284 205 348 148 430 211 510 152 586 205 668 138 760 215V310H0Z" fill="#102326"/>
+                  <path d="M0 258 82 218 146 255 228 198 308 250 392 208 470 258 548 207 634 256 704 213 760 242V326H0Z" fill="#123d42" opacity=".7"/>
+                  <g fill="#18474b" aria-hidden="true">
+                    <rect x="102" y="248" width="112" height="12"/><rect x="104" y="260" width="84" height="8"/>
+                    <rect x="430" y="232" width="108" height="12"/><rect x="458" y="244" width="78" height="8"/>
+                    <rect x="620" y="264" width="92" height="12"/><rect x="642" y="276" width="70" height="8"/>
+                  </g>
+                  <rect y="306" width="760" height="94" fill="#061c1f"/>
+                  <path d="M0 306H760" stroke="#315778" stroke-width="4"/>
+                  <g fill="#315778" aria-hidden="true">
+                    <rect x="40" y="318" width="96" height="12"/><rect x="168" y="318" width="136" height="12"/>
+                    <rect x="338" y="318" width="88" height="12"/><rect x="468" y="318" width="118" height="12"/>
+                    <rect x="634" y="318" width="84" height="12"/>
+                  </g>
+                  <g aria-hidden="true">
+                    <rect x="600" y="197" width="50" height="109" fill="#0d0d0d"/>
+                    <rect x="612" y="185" width="26" height="16" fill="#005f67"/>
+                    <rect x="618" y="166" width="14" height="19" fill="#93f1f7"/>
+                    <rect x="622" y="148" width="6" height="18" fill="#b7f8fb"/>
+                    <rect x="592" y="302" width="66" height="7" fill="#315778"/>
+                    <rect x="614" y="214" width="22" height="32" fill="#123d42"/>
+                    <rect x="620" y="220" width="10" height="8" fill="#93f1f7"/>
+                  </g>
+                  <g aria-hidden="true">
+                    <rect x="266" y="218" width="40" height="36" fill="#005f67"/>
+                    <rect x="274" y="206" width="28" height="20" fill="#93f1f7"/>
+                    <rect x="279" y="212" width="8" height="6" fill="#000000"/>
+                    <rect x="293" y="212" width="5" height="6" fill="#000000"/>
+                    <rect x="258" y="226" width="8" height="12" fill="#93f1f7"/>
+                    <rect x="306" y="226" width="8" height="12" fill="#93f1f7"/>
+                    <rect x="270" y="254" width="12" height="16" fill="#123d42"/>
+                    <rect x="290" y="254" width="12" height="16" fill="#123d42"/>
+                    <rect x="264" y="268" width="22" height="8" fill="#93f1f7"/>
+                    <rect x="286" y="268" width="22" height="8" fill="#93f1f7"/>
+                    <rect x="306" y="238" width="12" height="5" fill="#b7f8fb"/>
+                  </g>
+                  <g class="action-overlay" data-action-overlay="move-left" aria-hidden="true">
+                    <path d="M264 226H178" fill="none" stroke="#93f1f7" stroke-width="5" stroke-dasharray="9 7" marker-end="url(#action-arrowhead)"/>
+                    <rect x="167" y="202" width="72" height="19" fill="#0d0d0d"/><text x="173" y="216" fill="#ffffff" font-size="12" font-family="monospace">MOVE LEFT</text>
+                  </g>
+                  <g class="action-overlay" data-action-overlay="move-right" aria-hidden="true">
+                    <path d="M318 226H406" fill="none" stroke="#93f1f7" stroke-width="5" stroke-dasharray="9 7" marker-end="url(#action-arrowhead)"/>
+                    <rect x="331" y="202" width="84" height="19" fill="#0d0d0d"/><text x="337" y="216" fill="#ffffff" font-size="12" font-family="monospace">MOVE RIGHT</text>
+                  </g>
+                  <g class="action-overlay" data-action-overlay="jump" aria-hidden="true">
+                    <path d="M280 204C286 157 327 136 362 148" fill="none" stroke="#93f1f7" stroke-width="5" stroke-dasharray="9 7" marker-end="url(#action-arrowhead)"/>
+                    <rect x="331" y="122" width="52" height="19" fill="#0d0d0d"/><text x="337" y="136" fill="#ffffff" font-size="12" font-family="monospace">JUMP</text>
+                  </g>
+                  <g class="action-overlay" data-action-overlay="interact" aria-hidden="true">
+                    <path d="M318 228C390 200 486 202 603 219" fill="none" stroke="#93f1f7" stroke-width="4" stroke-dasharray="8 7" marker-end="url(#action-arrowhead)"/>
+                    <rect x="467" y="178" width="88" height="19" fill="#0d0d0d"/><text x="473" y="192" fill="#ffffff" font-size="12" font-family="monospace">INTERACT</text>
+                    <rect x="594" y="180" width="62" height="76" fill="none" stroke="#93f1f7" stroke-width="3" stroke-dasharray="5 5"/>
+                  </g>
+                </svg>
+                <span class="action-pixel-transition" data-action-pixel-transition aria-hidden="true"></span>
+              </div>
+              <p class="action-scene-caption">Original scene, drawn for this guide. The base frame stays still while the selected interpretation changes.</p>
+            </div>
+            <div class="action-readout">
+              <div class="action-readout-values" role="status" aria-live="polite" aria-atomic="true" data-action-summary>
+                <div><span>Action</span><strong data-action-name>Move left</strong></div>
+                <div><span>Sample input</span><kbd data-action-key>A / ←</kbd></div>
+                <div><span>Direction</span><strong data-action-direction>Left</strong></div>
+              </div>
+              <div class="action-choices" role="toolbar" aria-label="Choose a sample game action" aria-orientation="horizontal" aria-describedby="action-choice-help" data-action-choices hidden>
+                <button type="button" data-action-choice="move-left" aria-pressed="true" tabindex="0"><span aria-hidden="true">←</span> Move left</button>
+                <button type="button" data-action-choice="move-right" aria-pressed="false" tabindex="-1"><span aria-hidden="true">→</span> Move right</button>
+                <button type="button" data-action-choice="jump" aria-pressed="false" tabindex="-1"><span aria-hidden="true">↑</span> Jump</button>
+                <button type="button" data-action-choice="interact" aria-pressed="false" tabindex="-1"><span aria-hidden="true">◎</span> Interact</button>
+              </div>
+              <p class="action-choice-help" id="action-choice-help" data-action-choice-help hidden>Use Left and Right Arrow keys, or Home and End, to browse. Press Enter or Space to select. Touch the buttons on mobile.</p>
+              <p class="action-disabled-note" data-action-fallback>Enable JavaScript to switch the sample actions. The illustration and first example remain visible.</p>
+              <p class="action-honesty-note">Example mapping only. It does not show a real game capture or send a controller input.</p>
+            </div>
+          </div>
+          <p class="image-lens-fallback" data-image-lens-fallback>Enable JavaScript to inspect the guide illustration with the lens or select a local image. The action comparison above remains available.</p>
+          <section class="image-lens-card" data-image-lens aria-labelledby="image-lens-title" hidden>
+            <div class="image-lens-heading">
+              <div><p class="topic-label">Local image inspector</p><h3 id="image-lens-title">Magnify a scene detail</h3></div>
+              <button type="button" class="image-lens-reset" data-image-lens-reset>Reset to guide scene</button>
+            </div>
+            <p class="image-lens-intro">Start with the Moonrail concept frame, or choose or drop a PNG, JPEG, or WebP image up to 12 MB.</p>
+            <div class="image-lens-controls">
+              <label class="image-lens-file-picker">Choose an image
+                <input class="image-lens-file" data-image-lens-file type="file" accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp" aria-describedby="image-lens-help">
+              </label>
+              <label class="image-lens-zoom-label" for="image-lens-zoom">Magnification</label>
+              <input id="image-lens-zoom" class="image-lens-zoom" data-image-lens-zoom type="range" min="1.5" max="4" step="0.5" value="2" aria-describedby="image-lens-zoom-value">
+              <output id="image-lens-zoom-value" class="image-lens-zoom-value" data-image-lens-zoom-value for="image-lens-zoom">2×</output>
+            </div>
+            <p id="image-lens-help" class="image-lens-help">Tab to the image and use the arrow keys to move the lens; Home centers it. Use the slider to change zoom. On touch screens, tap the image to place the lens. You can also drop an image onto the frame.</p>
+            <div class="image-lens-dropzone" data-image-lens-dropzone>
+              <div class="image-lens-viewport" data-image-lens-viewport role="group" tabindex="0" aria-label="Image magnifier" aria-describedby="image-lens-help" aria-keyshortcuts="ArrowLeft ArrowRight ArrowUp ArrowDown Home">
+                <img class="image-lens-preview" data-image-lens-preview alt="Moonrail cavern concept illustration" draggable="false">
+                <span class="image-lens-window" data-image-lens-window aria-hidden="true"></span>
+              </div>
+              <div class="image-lens-drop-overlay" data-image-lens-drop-overlay aria-hidden="true">Drop image to inspect</div>
+            </div>
+            <p class="image-lens-position" data-image-lens-position aria-live="polite" aria-atomic="true">Lens is centered on the guide scene.</p>
+            <p class="image-lens-source" data-image-lens-source role="status" aria-live="polite">Showing the built-in Moonrail scene.</p>
+            <p class="image-lens-error" data-image-lens-error role="alert" hidden></p>
+            <p class="image-lens-privacy">Privacy: the browser previews this local file through a temporary object URL. This page does not upload or save it. Reset releases the temporary URL; closing the tab clears the preview.</p>
+          </section>
+        </article>
 
         <article class="guide-topic" id="limitations" data-guide-topic><p class="topic-label">Limitations</p><h2>Current limitations</h2><ul>
           <li>There is no runnable application or installation command yet.</li>

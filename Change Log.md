@@ -9,6 +9,8 @@
 - Add route playback controls for scrubbing, stepping, play/pause, and resetting the recorded path.
 - Add an interactive Host/Worker health-check flow explanation; its animation does not launch either process.
 - Add visible documentation search with Ctrl/Cmd+K, heading navigation, and focus restoration. Add a subtle home wordmark pointer response that stays static for touch and reduced-motion settings.
+- Add an original SVG game-scene concept card to compare sample actions, keys, and directions on one fixed frame, with keyboard/touch controls and a short reduced-motion-aware pixel transition.
+- Add a local image magnifier with drag-and-drop and file selection for PNG, JPEG, and WebP images; previews stay in browser memory and can be reset.
 - Add the initial static website and project guide, with clear labels for planned and unverified application capabilities.
 - Add a searchable guide, system-aware appearance options, and public GitHub repository statistics with unavailable states.
 - Include the official website code and content license texts.
