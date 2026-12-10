@@ -1,21 +1,33 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-type="software">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="ShadowPlayer technical architecture: Python + C#/.NET, console host, error codes, game adapter framework, and data flow.">
+  <meta name="site-kind" content="software">
+  <meta name="page-type" content="software">
+  <meta name="description" content="ShadowPlayer prototype architecture: a .NET console host launches a Python worker and validates its JSON health response.">
   <meta name="color-scheme" content="light dark">
-  <title>Architecture — ShadowPlayer</title>
+  <title>ShadowPlayer architecture</title>
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="ShadowPlayer architecture">
+  <meta property="og:description" content="A technical overview of the Python worker, .NET console host, JSON health response and project limitations.">
+  <meta name="twitter:card" content="summary">
+  <meta name="theme-color" content="#000000">
   <link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Chivo:wght@400..700&family=Chivo+Mono:wght@400..500&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="assets/site.css">
   <script src="assets/site.js" defer></script>
 </head>
 <body>
-  <!-- Authored by: OpenCode -->
+  <!-- Page plan: software documentation; candy-on-black palette with cyan signals and Chivo type shared with the home page. -->
+  <!-- Modified by: OpenAI-Codex -->
   <a class="skip-link" href="#main">Skip to content</a>
   <header class="site-header"><div class="wrap header-inner">
     <a class="brand" href="./" aria-label="ShadowPlayer home"><svg class="brand-mark" viewBox="0 0 36 36" aria-hidden="true"><rect x="1" y="1" width="34" height="34" rx="11" fill="currentColor"/><path d="M11 20.5c2.2 3.2 7 4.1 10.2 1.7l4-3.1c1.4-1.1 1.6-3 .5-4.4a3.1 3.1 0 0 0-4.2-.5l-7 5.4a3.1 3.1 0 0 1-4.2-.5 3.1 3.1 0 0 1 .5-4.4l4-3.1c3.2-2.4 8-1.5 10.2 1.7" fill="none" stroke="var(--mark-ink)" stroke-width="2.2" stroke-linecap="round"/></svg><span>ShadowPlayer</span></a>
-    <nav class="site-nav" aria-label="Main navigation"><a href="./#approach">The idea</a><a href="./#status">Project status</a><a href="guide.html">Guide</a><a href="usage-guide.html">User guide</a><a href="architecture.html" aria-current="page">Architecture</a><a href="api-docs.html">API reference</a><a href="https://github.com/KingsleyHK0323/ShadowPlayer">GitHub <span aria-hidden="true">↗</span></a></nav>
+    <nav class="site-nav" id="site-nav" aria-label="Main navigation"><a href="./#approach">Project</a><a href="./#status">Status</a><a href="guide.html">Guide</a><a href="usage-guide.html">User guide</a><a href="architecture.html" aria-current="page">Architecture</a><a href="api-docs.html">API reference</a><a href="https://github.com/KingsleyHK0323/ShadowPlayer">GitHub <span aria-hidden="true">↗</span></a></nav>
+    <button class="site-nav-toggle" type="button" aria-controls="site-nav" aria-expanded="false" aria-label="Open navigation"><svg viewBox="0 0 18 18" aria-hidden="true"><path d="M2 5h14M2 9h14M2 13h14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg></button>
     <div class="theme-picker" hidden><label for="theme-select">Appearance</label><select id="theme-select" aria-label="Appearance"><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select></div>
   </div></header>
   <main id="main" class="guide-main wrap">
@@ -24,8 +36,8 @@
       <aside class="guide-aside" aria-label="Guide navigation"><p>On this page</p><nav><a href="#overview">Overview</a><a href="#tech-stack">Technology stack</a><a href="#process-architecture">Process architecture</a><a href="#error-codes">Error codes</a><a href="#game-adapter-framework">Game adapter framework</a><a href="#data-flow">Data flow</a><a href="#security">Security considerations</a></nav></aside>
       <div class="guide-content">
 
-        <article class="guide-topic" id="overview" data-guide-topic><p class="topic-label">Overview</p><h2>Architecture at a glance</h2><p>ShadowPlayer uses a <strong>Python + C#/.NET</strong> combination. A .NET console host launches and supervises a Python worker process. The two communicate through standard input/output with JSON messages. The worker exposes game-adaptation capabilities (screen capture, input registration, progress saving) through an adapter framework.</p>
-        <p>Windows is the initial target platform. There is no runnable application yet; this architecture documents the prototypes under development.</p>
+        <article class="guide-topic" id="overview" data-guide-topic><p class="topic-label">Overview</p><h2>Architecture at a glance</h2><p>The current prototypes combine a <strong>Python worker</strong> with a <strong>C#/.NET console host</strong>. The host starts the worker as a child process, reads its JSON health response from standard output, and validates the protocol version, worker identity, and availability status. It does not send commands through standard input.</p>
+        <p>There is no runnable ShadowPlayer application yet. This page describes the existing host and worker prototypes, not a complete gameplay or model integration.</p>
       </article>
 
         <article class="guide-topic" id="tech-stack" data-guide-topic><p class="topic-label">Technology stack</p><h2>Components</h2>
@@ -41,12 +53,12 @@
         </table>
       </article>
 
-        <article class="guide-topic" id="process-architecture" data-guide-topic><p class="topic-label">Process architecture</p><h2>Host ↔ Worker communication</h2><p>The .NET host starts the Python worker as a child process. Commands and arguments are passed via the process command line. The worker emits JSON to stdout, which the host parses and validates. On failure, the host returns an explicit error code in the range 3–16.</p>
+        <article class="guide-topic" id="process-architecture" data-guide-topic><p class="topic-label">Process architecture</p><h2>Host ↔ Worker health check</h2><p>The .NET host launches <code>worker.py --health</code> as a child process. It reads the worker's JSON from standard output, checks protocol version <code>1.0.0</code>, identity <code>shadowplayer-worker-python</code>, and availability <code>available</code>, then prints a confirmation. The host does not currently exchange ongoing gameplay messages with the worker.</p>
         <pre><code>.NET Host (console)  ──►  Python worker (child process)
         │                    │
-        ◄──── JSON response ──┤
-        (exit code 0 on success, 3–16 on failure)</code></pre>
-        <p>Python worker imports use lazy loading so that optional dependencies (e.g. Playwright) do not break the worker when absent.</p>
+        ◄──── JSON on stdout ──┤
+        (health response only)</code></pre>
+        <p>The worker health check uses the Python standard library. Other prototype modules are separate from this host health-check flow.</p>
       </article>
 
         <article class="guide-topic" id="error-codes" data-guide-topic><p class="topic-label">Error codes</p><h2>Host error codes (3–16)</h2><p>The .NET console host returns explicit integer error codes to indicate failure modes:</p>
@@ -70,23 +82,21 @@
         <p><code>WebGameAdapter</code> uses Playwright (optional dependency) for web-based games. <code>mock_app.py</code> is a dependency-free mock for general functional verification. ShadowPlayer does not select or recommend any specific game; the user chooses the game and is responsible for complying with its policies.</p>
       </article>
 
-        <article class="guide-topic" id="data-flow" data-guide-topic><p class="topic-label">Data flow</p><h2>Where data lives</h2><ul>
-          <li><strong>All user data is stored locally only.</strong> ShadowPlayer does not upload user data to any cloud service.</li>
-          <li>Cloud AI models (when connected) operate under each provider's own terms; ShadowPlayer does not mediate or store their data.</li>
-          <li>Credentials, if stored, are kept in local encrypted storage and never uploaded.</li>
-          <li>Data export produces a local, unencrypted ZIP archive. The user assumes full responsibility for the exported data.</li>
+        <article class="guide-topic" id="data-flow" data-guide-topic><p class="topic-label">Data flow</p><h2>Prototype data flow</h2><ul>
+          <li>The host-worker prototype passes the health response through the worker process's standard output.</li>
+          <li>The separate export prototype writes a ZIP archive to the path supplied by its caller; the archive is not encrypted.</li>
+          <li>No integrated application or AI model connection is available, so product-level user-data and credential handling have not been established.</li>
         </ul>
       </article>
 
-        <article class="guide-topic" id="security" data-guide-topic><p class="topic-label">Security</p><h2>Security considerations</h2><ul>
-          <li>Cloud AI consent is required per provider, with a configurable validity period and re-consent after expiry.</li>
-          <li>ML output is primary; AI advice is advisory and can be overridden by the user.</li>
-          <li>Export archives are not encrypted by design; users manage their own archive security.</li>
+        <article class="guide-topic" id="security" data-guide-topic><p class="topic-label">Security</p><h2>Current security scope</h2><ul>
+          <li>AI provider consent, credentials storage, and model-output controls are planned and have not been implemented in a runnable application.</li>
+          <li>Export archives are not encrypted. Treat the output as sensitive and store it accordingly.</li>
         </ul>
       </article>
       </div>
     </div>
   </main>
-  <footer class="site-footer"><div class="wrap footer-inner"><div><a class="footer-brand" href="./">ShadowPlayer</a><p>Exploring a new perspective on play.</p></div><div><p>© 2026 Kingsley</p><p><a href="https://polyformproject.org/licenses/noncommercial/1.0.0">Code: PolyForm Noncommercial 1.0.0</a><br><a href="https://creativecommons.org/licenses/by-nc-sa/4.0/">Content: CC BY-NC-SA 4.0</a></p></div></div></footer>
+  <footer class="site-footer"><div class="wrap footer-inner"><div><a class="footer-brand" href="./">ShadowPlayer</a><p>Gameplay software in development.</p></div><div><p>© 2026 Kingsley</p><p><a href="https://polyformproject.org/licenses/noncommercial/1.0.0">Code: PolyForm Noncommercial 1.0.0</a><br><a href="https://creativecommons.org/licenses/by-nc-sa/4.0/">Content: CC BY-NC-SA 4.0</a></p></div></div></footer>
 </body>
 </html>

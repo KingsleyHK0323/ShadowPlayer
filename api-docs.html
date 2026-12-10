@@ -1,21 +1,33 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-type="software">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="ShadowPlayer API reference: Python worker CLI, export data CLI, game adapter Python API, and .NET host CLI.">
+  <meta name="site-kind" content="software">
+  <meta name="page-type" content="software">
+  <meta name="description" content="Reference for ShadowPlayer worker commands, Python prototypes, and the .NET host health check.">
   <meta name="color-scheme" content="light dark">
-  <title>API reference — ShadowPlayer</title>
+  <title>ShadowPlayer API reference</title>
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="ShadowPlayer API reference">
+  <meta property="og:description" content="Reference for ShadowPlayer worker commands, Python prototypes, and the .NET host health check.">
+  <meta name="twitter:card" content="summary">
+  <meta name="theme-color" content="#000000">
   <link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Chivo:wght@400..700&family=Chivo+Mono:wght@400..500&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="assets/site.css">
   <script src="assets/site.js" defer></script>
 </head>
 <body>
-  <!-- Authored by: OpenCode -->
+  <!-- Page plan: software documentation; candy-on-black palette with cyan signals and Chivo type shared with the home page. -->
+  <!-- Modified by: OpenAI-Codex -->
   <a class="skip-link" href="#main">Skip to content</a>
   <header class="site-header"><div class="wrap header-inner">
     <a class="brand" href="./" aria-label="ShadowPlayer home"><svg class="brand-mark" viewBox="0 0 36 36" aria-hidden="true"><rect x="1" y="1" width="34" height="34" rx="11" fill="currentColor"/><path d="M11 20.5c2.2 3.2 7 4.1 10.2 1.7l4-3.1c1.4-1.1 1.6-3 .5-4.4a3.1 3.1 0 0 0-4.2-.5l-7 5.4a3.1 3.1 0 0 1-4.2-.5 3.1 3.1 0 0 1 .5-4.4l4-3.1c3.2-2.4 8-1.5 10.2 1.7" fill="none" stroke="var(--mark-ink)" stroke-width="2.2" stroke-linecap="round"/></svg><span>ShadowPlayer</span></a>
-    <nav class="site-nav" aria-label="Main navigation"><a href="./#approach">The idea</a><a href="./#status">Project status</a><a href="guide.html">Guide</a><a href="usage-guide.html">User guide</a><a href="architecture.html">Architecture</a><a href="api-docs.html" aria-current="page">API reference</a><a href="https://github.com/KingsleyHK0323/ShadowPlayer">GitHub <span aria-hidden="true">↗</span></a></nav>
+    <nav class="site-nav" id="site-nav" aria-label="Main navigation"><a href="./#approach">Project</a><a href="./#status">Status</a><a href="guide.html">Guide</a><a href="usage-guide.html">User guide</a><a href="architecture.html">Architecture</a><a href="api-docs.html" aria-current="page">API reference</a><a href="https://github.com/KingsleyHK0323/ShadowPlayer">GitHub <span aria-hidden="true">↗</span></a></nav>
+    <button class="site-nav-toggle" type="button" aria-controls="site-nav" aria-expanded="false" aria-label="Open navigation"><svg viewBox="0 0 18 18" aria-hidden="true"><path d="M2 5h14M2 9h14M2 13h14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg></button>
     <div class="theme-picker" hidden><label for="theme-select">Appearance</label><select id="theme-select" aria-label="Appearance"><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select></div>
   </div></header>
   <main id="main" class="guide-main wrap">
@@ -26,7 +38,7 @@
 
         <article class="guide-topic" id="worker-cli" data-guide-topic><p class="topic-label">worker.py</p><h2>Python worker CLI</h2><p><strong>File:</strong> <code>src/python/shadowplayer_worker/worker.py</code><br><strong>Protocol version:</strong> 1.0.0<br><strong>Worker identity:</strong> <code>shadowplayer-worker-python</code></p>
         <h3><code>--health</code></h3>
-        <p>Reports worker availability as JSON.</p>
+        <p>Reports worker identity, protocol version, and availability as JSON. This is a worker prototype, not an application feature.</p>
         <pre><code>{"protocol_version":"1.0.0","worker_identity":"shadowplayer-worker-python","availability_status":"available"}</code></pre>
         <p>Exit code: 0 on success; 2 on invalid arguments.</p>
         <h3><code>--capture &lt;output_path&gt;</code></h3>
@@ -58,7 +70,7 @@
           <li><code>get_game_state() -> dict</code> — return current game state</li>
         </ul>
         <h3><code>class WebGameAdapter(GameAdapter)</code></h3>
-        <p>Playwright-based implementation for web-based games. Playwright is an optional dependency; the worker uses lazy imports so it functions without Playwright installed.</p>
+        <p>Prototype adapter for web-based games. Playwright is optional; game compatibility has not been verified.</p>
         <h3><code>class MockGameAdapter(GameAdapter)</code></h3>
         <p>Dependency-free mock implementation used in tests and general functional verification.</p>
       </article>
@@ -75,12 +87,14 @@
 
         <article class="guide-topic" id="dotnet-host-cli" data-guide-topic><p class="topic-label">ShadowPlayer.Host</p><h2>.NET host CLI</h2><p><strong>File:</strong> <code>src/dotnet/ShadowPlayer.Host/Program.cs</code><br><strong>Target:</strong> .NET 10.0 console application</p>
         <h3>Usage</h3>
-        <pre><code>dotnet run --project src/dotnet/ShadowPlayer.Host/ShadowPlayer.Host.csproj -- python worker.py --health</code></pre>
-        <p>The host launches the Python worker, validates the JSON health response, and prints confirmation. Exit code 0 on success; error codes 3–16 on failure (e.g. code 3 when the Python executable is not found).</p>
+        <p>From the root of a source checkout, run this PowerShell command:</p>
+        <pre><code>$python = (Get-Command python).Source
+dotnet run --project src/dotnet/ShadowPlayer.Host/ShadowPlayer.Host.csproj -- $python src/python/shadowplayer_worker</code></pre>
+        <p>The host launches the worker with <code>--health</code>, validates its JSON response, and prints confirmation. Exit code 0 on success, 2 for invalid host arguments, and 3–16 for host errors.</p>
       </article>
       </div>
     </div>
   </main>
-  <footer class="site-footer"><div class="wrap footer-inner"><div><a class="footer-brand" href="./">ShadowPlayer</a><p>Exploring a new perspective on play.</p></div><div><p>© 2026 Kingsley</p><p><a href="https://polyformproject.org/licenses/noncommercial/1.0.0">Code: PolyForm Noncommercial 1.0.0</a><br><a href="https://creativecommons.org/licenses/by-nc-sa/4.0/">Content: CC BY-NC-SA 4.0</a></p></div></div></footer>
+  <footer class="site-footer"><div class="wrap footer-inner"><div><a class="footer-brand" href="./">ShadowPlayer</a><p>Gameplay software in development.</p></div><div><p>© 2026 Kingsley</p><p><a href="https://polyformproject.org/licenses/noncommercial/1.0.0">Code: PolyForm Noncommercial 1.0.0</a><br><a href="https://creativecommons.org/licenses/by-nc-sa/4.0/">Content: CC BY-NC-SA 4.0</a></p></div></div></footer>
 </body>
 </html>

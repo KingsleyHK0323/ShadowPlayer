@@ -4,11 +4,13 @@ The ShadowPlayer website is a static project introduction and guide. It describe
 
 ## Local preview
 
-Open `index.html` in a browser or serve this directory with a local HTTP server. No package installation or build step is required. The guide is available at `guide.html`.
+Serve this directory over HTTP for a local preview. The pages use JavaScript modules for diagrams, which browsers may block when opened directly as `file://` URLs. No package installation or build step is required. The guide is available at `guide.html`.
 
-The repository statistics on the home page request public GitHub API data when the page loads. The release field shows the latest stable release; prereleases are not included. Contributor avatars are loaded from GitHub. Requests may fail because of a network error, browser restrictions, or GitHub rate limits; the rest of the website remains available. The page discloses these requests to visitors.
+The home page is a static project introduction and does not request GitHub API data. For project activity, visit the public GitHub repository linked from the site.
 
-The appearance selector supports the system color scheme, light mode, and dark mode. The selection is stored in the browser when storage is available. The guide search filters the topics on that page in the browser and does not send the search text to a server. Navigation wraps on narrow screens, and the page icon reuses the existing website header mark.
+The route demonstration on the home page accepts adjacent moves by arrow keys, mouse, or touch. It replays the route as a visual trail in the browser; it does not control a game, send route data, or run model inference.
+
+The appearance selector supports the system color scheme, light mode, and dark mode. The selection is stored in the browser when storage is available. The guide search filters the topics on that page in the browser and does not send the search text to a server. Navigation collapses into an accessible menu on narrow screens across the home page and documentation pages.
 
 ## Deployment
 
@@ -24,3 +26,4 @@ These licenses restrict commercial use. GitHub names, marks, contributor avatars
 Copyright © 2026 Kingsley.
 
 <!-- Authored by: OpenAI-Codex_Responsible: Website -->
+<!-- Modified by: OpenAI-Codex -->

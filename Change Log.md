@@ -2,10 +2,14 @@
 
 ## Unreleased
 
-- Keep narrow-screen navigation visible and keyboard accessible by allowing links to wrap.
-- Reuse the existing website header mark as the page icon for the home page and guide.
+- Redesign the home page around the project's actual goals and verified prototype status. Remove the former trial CTA and simulated model interface; document the host-worker health check and clearly label model connections as planned.
+- Add an accessible narrow-screen navigation menu across the home page and documentation pages.
+- Update prototype command examples and architecture notes to match the current .NET host and Python worker implementation.
+- Replace the forest-green and lime palette across the home page, documentation, interactions, diagrams, and favicon with a near-black and cyan system.
+- Add a local route demonstration with keyboard, mouse, and touch input; replay only visualizes the recorded route and does not run a model.
 - Add the initial static website and project guide, with clear labels for planned and unverified application capabilities.
 - Add a searchable guide, system-aware appearance options, and public GitHub repository statistics with unavailable states.
 - Include the official website code and content license texts.
 
 <!-- Authored by: OpenAI-Codex_Responsible: Website -->
+<!-- Modified by: OpenAI-Codex -->

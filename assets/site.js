@@ -1,16 +1,22 @@
-/* Authored by: OpenAI-Codex_Responsible: Website */
 (() => {
   "use strict";
 
+  const root = document.documentElement;
   const themeKey = "shadowplayer-theme";
   const themes = new Set(["system", "light", "dark"]);
   const themePicker = document.querySelector(".theme-picker");
   const themeSelect = document.querySelector("#theme-select");
+  const themeColorMeta = document.querySelector('meta[name="theme-color"]');
+  const systemScheme = window.matchMedia("(prefers-color-scheme: dark)");
 
   function applyTheme(value) {
     const theme = themes.has(value) ? value : "system";
-    document.documentElement.dataset.theme = theme;
+    root.dataset.theme = theme;
     if (themeSelect) themeSelect.value = theme;
+    if (themeColorMeta) {
+      const useDark = theme === "dark" || (theme === "system" && systemScheme.matches);
+      themeColorMeta.content = useDark ? "#000000" : "#f4fbfb";
+    }
   }
 
   if (themePicker && themeSelect) {
@@ -18,7 +24,7 @@
     try {
       savedTheme = localStorage.getItem(themeKey) || "system";
     } catch {
-      // The selected theme remains usable for this page when storage is blocked.
+      // The current page remains usable when browser storage is blocked.
     }
     applyTheme(savedTheme);
     themePicker.hidden = false;
@@ -27,12 +33,44 @@
       try {
         localStorage.setItem(themeKey, themeSelect.value);
       } catch {
-        // Continue with the current page's selection.
+        // Keep the selected theme for this page.
       }
     });
     window.addEventListener("storage", (event) => {
       if (event.key === themeKey) applyTheme(event.newValue);
     });
+    systemScheme.addEventListener("change", () => {
+      if (root.dataset.theme === "system") applyTheme("system");
+    });
+  }
+
+  const header = document.querySelector(".site-header");
+  const menuToggle = document.querySelector(".site-nav-toggle");
+  const siteNav = document.querySelector("#site-nav");
+
+  if (header && menuToggle && siteNav) {
+    function setMenuOpen(open) {
+      header.classList.toggle("is-open", open);
+      menuToggle.setAttribute("aria-expanded", String(open));
+      menuToggle.setAttribute("aria-label", open ? "Close navigation" : "Open navigation");
+    }
+
+    menuToggle.addEventListener("click", () => {
+      setMenuOpen(menuToggle.getAttribute("aria-expanded") !== "true");
+    });
+    siteNav.addEventListener("click", (event) => {
+      if (event.target.closest("a")) setMenuOpen(false);
+    });
+    document.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && menuToggle.getAttribute("aria-expanded") === "true") {
+        setMenuOpen(false);
+        menuToggle.focus();
+      }
+    });
+    window.addEventListener("resize", () => {
+      if (window.innerWidth > 768) setMenuOpen(false);
+    });
+    root.classList.add("has-js");
   }
 
   const search = document.querySelector("#guide-search");
@@ -40,8 +78,9 @@
   const searchStatus = document.querySelector("[data-search-status]");
   const noResults = document.querySelector("[data-no-results]");
   const topics = Array.from(document.querySelectorAll("[data-guide-topic]"));
+
   if (search && searchContainer && searchStatus && noResults && topics.length) {
-    const filterTopics = () => {
+    function filterTopics() {
       const query = search.value.trim().toLowerCase();
       let count = 0;
       for (const topic of topics) {
@@ -50,106 +89,21 @@
         if (matches) count += 1;
       }
       noResults.hidden = count !== 0;
-      searchStatus.textContent = query ? `${count} ${count === 1 ? "topic" : "topics"} found.` : "Searches the topics on this page.";
-    };
+      searchStatus.textContent = query
+        ? count + " " + (count === 1 ? "topic" : "topics") + " found."
+        : "Searches the topics on this page.";
+    }
+
     search.addEventListener("input", filterTopics);
     document.querySelectorAll(".guide-aside a").forEach((link) => {
       link.addEventListener("click", () => {
-        if (search.value) {
-          search.value = "";
-          filterTopics();
-        }
+        if (!search.value) return;
+        search.value = "";
+        filterTopics();
       });
     });
     searchContainer.hidden = false;
   }
-
-  const apiStatus = document.querySelector("[data-api-status]");
-  if (!apiStatus) return;
-
-  const repoUrl = "https://api.github.com/repos/KingsleyHK0323/ShadowPlayer";
-  const stars = document.querySelector('[data-stat="stars"]');
-  const forks = document.querySelector('[data-stat="forks"]');
-  const release = document.querySelector('[data-stat="release"]');
-  const contributors = document.querySelector("[data-contributors]");
-  const contributorStatus = document.querySelector("[data-contributor-status]");
-  apiStatus.textContent = "Loading public GitHub data…";
-
-  async function fetchJson(url) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 10000);
-    try {
-      const response = await fetch(url, { signal: controller.signal, headers: { Accept: "application/vnd.github+json" } });
-      if (!response.ok) {
-        const error = new Error("GitHub request failed");
-        error.status = response.status;
-        throw error;
-      }
-      return await response.json();
-    } finally {
-      clearTimeout(timer);
-    }
-  }
-
-  function validCount(value) {
-    return Number.isSafeInteger(value) && value >= 0;
-  }
-
-  function addContributor(person) {
-    if (!person || typeof person.login !== "string" || !/^[a-z\d](?:[a-z\d-]{0,37}[a-z\d])?$/i.test(person.login)) return false;
-    let avatar;
-    try {
-      avatar = new URL(person.avatar_url);
-    } catch {
-      return false;
-    }
-    if (avatar.protocol !== "https:" || avatar.hostname !== "avatars.githubusercontent.com") return false;
-    const item = document.createElement("li");
-    const link = document.createElement("a");
-    const image = document.createElement("img");
-    link.href = `https://github.com/${encodeURIComponent(person.login)}`;
-    link.setAttribute("aria-label", `View ${person.login} on GitHub`);
-    image.src = avatar.href;
-    image.alt = "";
-    image.width = 32;
-    image.height = 32;
-    image.loading = "lazy";
-    image.referrerPolicy = "no-referrer";
-    link.append(image);
-    item.append(link);
-    contributors.append(item);
-    return true;
-  }
-
-  Promise.allSettled([
-    fetchJson(repoUrl),
-    fetchJson(`${repoUrl}/releases/latest`),
-    fetchJson(`${repoUrl}/contributors?per_page=6`),
-  ]).then(([repoResult, releaseResult, contributorResult]) => {
-    let unavailable = false;
-    const repo = repoResult.status === "fulfilled" ? repoResult.value : null;
-    const repoAvailable = Boolean(repo && validCount(repo.stargazers_count) && validCount(repo.forks_count));
-    if (repoAvailable) {
-      stars.textContent = repo.stargazers_count.toLocaleString();
-      forks.textContent = repo.forks_count.toLocaleString();
-    } else {
-      unavailable = true;
-    }
-    if (releaseResult.status === "fulfilled" && typeof releaseResult.value?.tag_name === "string" && releaseResult.value.tag_name.trim()) {
-      release.textContent = releaseResult.value.tag_name.trim().slice(0, 60);
-    } else if (repoAvailable && releaseResult.status === "rejected" && releaseResult.reason?.status === 404) {
-      release.textContent = "No stable release";
-    } else {
-      release.textContent = "Unavailable";
-      unavailable = true;
-    }
-    if (contributorResult.status === "fulfilled" && Array.isArray(contributorResult.value)) {
-      const shown = contributorResult.value.slice(0, 6).filter(addContributor).length;
-      contributorStatus.textContent = shown ? "" : "No contributors to show";
-    } else {
-      contributorStatus.textContent = "Unavailable";
-      unavailable = true;
-    }
-    apiStatus.textContent = unavailable ? "Some GitHub data is unavailable. Visit the repository for current information." : "Public GitHub data loaded for this visit.";
-  });
 })();
+
+// Modified by: OpenAI-Codex
