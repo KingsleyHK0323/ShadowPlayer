@@ -1,6 +1,8 @@
 (() => {
   "use strict";
 
+  const t = (key, params = {}) => window.shadowPlayerI18n?.t(key, params) ?? key.replace(/\{([a-zA-Z][\w]*)\}/g, (_, name) => String(params[name] ?? `{${name}}`));
+
   const actionRoot = document.querySelector("[data-action-comparison]");
   const root = document.querySelector("[data-image-lens]");
   const fallback = document.querySelector("[data-image-lens-fallback]");
@@ -28,7 +30,12 @@
   let currentObjectUrl = "";
   let pendingObjectUrl = "";
   let dragDepth = 0;
-  let currentDescription = "Showing the built-in Moonrail scene.";
+  let currentDescriptionKey = "Showing the built-in Moonrail scene.";
+  let currentDescriptionParams = {};
+  let currentDescription = t(currentDescriptionKey);
+  let currentImageAltKey = "Moonrail cavern concept illustration";
+  let currentImageAltParams = {};
+  let currentError = null;
   const lensPosition = { x: .5, y: .5 };
 
   function makeBuiltInSource() {
@@ -56,14 +63,16 @@
     pendingObjectUrl = "";
   }
 
-  function showError(message) {
-    errorOutput.textContent = message;
+  function showError(key, params = {}) {
+    currentError = { key, params };
+    errorOutput.textContent = t(key, params);
     errorOutput.hidden = false;
-    sourceOutput.textContent = currentDescription + " The current preview is unchanged.";
+    sourceOutput.textContent = currentDescription + " " + t("The current preview is unchanged.");
     fileInput.value = "";
   }
 
   function clearError() {
+    currentError = null;
     errorOutput.textContent = "";
     errorOutput.hidden = true;
   }
@@ -102,7 +111,7 @@
   function announcePosition() {
     const x = Math.round(lensPosition.x * 100);
     const y = Math.round(lensPosition.y * 100);
-    positionOutput.textContent = "Lens position: " + x + "% across, " + y + "% down.";
+    positionOutput.textContent = t("Lens position: {x}% across, {y}% down.", { x, y });
   }
 
   function setPosition(x, y, announce = false) {
@@ -142,7 +151,7 @@
       return;
     }
 
-    sourceOutput.textContent = "Loading " + file.name + " locally in this tab.";
+    sourceOutput.textContent = t("Loading {file} locally in this tab.", { file: file.name });
     let candidateUrl;
     try {
       candidateUrl = window.URL.createObjectURL(file);
@@ -176,8 +185,12 @@
       currentObjectUrl = candidateUrl;
       pendingObjectUrl = "";
       preview.src = currentObjectUrl;
-      preview.alt = "Local image preview: " + file.name;
-      currentDescription = "Showing " + file.name + " in this tab's local preview.";
+      currentImageAltKey = "Local image preview: {file}";
+      currentImageAltParams = { file: file.name };
+      preview.alt = t(currentImageAltKey, currentImageAltParams);
+      currentDescriptionKey = "Showing {file} in this tab's local preview.";
+      currentDescriptionParams = { file: file.name };
+      currentDescription = t(currentDescriptionKey, currentDescriptionParams);
       sourceOutput.textContent = currentDescription;
       setPosition(.5, .5);
     };
@@ -206,16 +219,31 @@
     currentObjectUrl = "";
     fileInput.value = "";
     clearError();
-    currentDescription = "Showing the built-in Moonrail scene.";
+    currentDescriptionKey = "Showing the built-in Moonrail scene.";
+    currentDescriptionParams = {};
+    currentDescription = t(currentDescriptionKey);
     preview.src = builtInSource;
-    preview.alt = "Moonrail cavern concept illustration";
+    currentImageAltKey = "Moonrail cavern concept illustration";
+    currentImageAltParams = {};
+    preview.alt = t(currentImageAltKey);
     sourceOutput.textContent = currentDescription;
     zoomInput.value = "2";
     lensPosition.x = .5;
     lensPosition.y = .5;
     drawLens();
-    positionOutput.textContent = "Lens is centered on the guide scene.";
+    positionOutput.textContent = t("Lens is centered on the guide scene.");
   }
+
+  window.addEventListener("shadowplayer:localechange", () => {
+    currentDescription = t(currentDescriptionKey, currentDescriptionParams);
+    preview.alt = t(currentImageAltKey, currentImageAltParams);
+    sourceOutput.textContent = currentError
+      ? currentDescription + " " + t("The current preview is unchanged.")
+      : currentDescription;
+    if (currentError) errorOutput.textContent = t(currentError.key, currentError.params);
+    announcePosition();
+    drawLens();
+  });
 
   fileInput.addEventListener("change", (event) => acceptImage(event.currentTarget.files && event.currentTarget.files[0]));
   resetButton.addEventListener("click", resetImage);

@@ -67,6 +67,11 @@ a:hover { color: var(--accent); }
 .site-nav a:hover, .site-nav [aria-current="page"] { color: var(--ink); }
 .theme-picker { display: flex; align-items: center; gap: .5rem; flex-shrink: 0; color: var(--muted); font-size: .8rem; font-weight: 600; }
 .theme-picker select { max-width: 6rem; min-height: 2.75rem; border: 1px solid var(--line); border-radius: .55rem; background: var(--surface); color: var(--ink); padding: .35rem .5rem; cursor: pointer; }
+.locale-picker { display: inline-flex; align-items: center; gap: .4rem; color: var(--muted); font-size: .8rem; font-weight: 600; white-space: nowrap; }
+.locale-picker select { width: 7.5rem; max-width: 8rem; min-height: 2.75rem; border: 1px solid var(--line); border-radius: .55rem; background: var(--surface); color: var(--ink); padding: .35rem .45rem; cursor: pointer; }
+.locale-status { flex: 1 1 100%; max-width: 22rem; color: var(--muted); font-size: .75rem; line-height: 1.35; overflow-wrap: anywhere; }
+.locale-status:empty { display: none; }
+.theme-picker:has(.locale-status:not(:empty)) { flex-wrap: wrap; }
 .hero { min-height: 38rem; display: grid; grid-template-columns: 1fr 1fr; gap: clamp(2rem, 5vw, 6rem); align-items: center; padding-block: 5.75rem 5.5rem; }
 .hero-copy { max-width: 37rem; }
 .status-pill { display: inline-flex; align-items: center; gap: .55rem; margin: 0 0 1.8rem; padding: .42rem .75rem; border-radius: 100px; background: var(--pill); color: var(--ink); font-size: .81rem; font-weight: 650; }
@@ -149,6 +154,10 @@ h1, h2, h3 { line-height: 1.12; letter-spacing: -.045em; }
   .feature-row { grid-template-columns: 3rem 1fr auto; }.feature-row p { grid-column: 2; }.planned { grid-column: 3; grid-row: 1; }
   .community-grid { gap: 2.5rem; }
 }
+@media (max-width: 48rem) {
+  .theme-picker { flex-wrap: wrap; }
+  .locale-picker { min-height: 44px; }
+}
 @media (max-width: 45rem) {
   .wrap { width: min(100% - 2rem, 78rem); }.hero { grid-template-columns: 1fr; padding-block: 4rem; }.hero h1 { max-width: 12ch; font-size: clamp(3.2rem, 12vw, 5rem); }.illustration { min-height: 20rem; }.hero-figure figcaption { text-align: left; }
   .intro-band-inner { gap: .5rem 1.2rem; flex-wrap: wrap; padding-block: 1.25rem; }.intro-band p:nth-child(2) { flex-basis: 100%; order: 3; }.intro-band span { line-height: 1; }
@@ -158,8 +167,11 @@ h1, h2, h3 { line-height: 1.12; letter-spacing: -.045em; }
   .guide-main { padding-block: 3rem 4.5rem; }.back-link { margin-bottom: 2rem; }.guide-layout { grid-template-columns: 1fr; gap: 2rem; margin-top: 3rem; }.guide-aside { position: static; }.guide-aside nav { display: flex; flex-wrap: wrap; gap: .1rem 1.2rem; }.guide-aside a { min-height: 2.75rem; }
 }
 @media (max-width: 24rem) {
-  .theme-picker label { display: none; }.status-notes > div { grid-template-columns: 1.5rem 1fr; }.status-notes .stage { grid-column: 2; justify-self: start; }.stat-grid { grid-template-columns: 1fr 1fr; }.stat-grid div:last-child { grid-column: 1 / -1; }
+  .theme-picker > label:not(.locale-picker) { display: none; }.locale-picker { gap: .2rem; }.locale-picker select { width: 7rem; max-width: 7rem; }.status-notes > div { grid-template-columns: 1.5rem 1fr; }.status-notes .stage { grid-column: 2; justify-self: start; }.stat-grid { grid-template-columns: 1fr 1fr; }.stat-grid div:last-child { grid-column: 1 / -1; }
 }
+html[dir="rtl"] .theme-picker, html[dir="rtl"] .locale-picker { direction: rtl; }
+html[dir="rtl"] .site-nav { text-align: right; }
+html[dir="rtl"] .back-link { direction: rtl; }
 @media (prefers-reduced-motion: no-preference) {
   a, select { transition: color .16s ease, background-color .16s ease, border-color .16s ease; }
 }
@@ -458,3 +470,18 @@ body { background: var(--bg); color: var(--ink); font-family: "Chivo", system-ui
 }
 
 /* Modified by: OpenAI-Codex */
+
+/* Scale long documentation titles and let narrow footer credits wrap. */
+@media (max-width: 22rem) {
+  .guide-heading h1 {
+    font-size: clamp(2rem, 12vw, 2.4rem);
+    overflow-wrap: anywhere;
+  }
+  .footer-inner > div:last-child {
+    min-width: 0;
+    max-width: 100%;
+  }
+  .footer-inner > div:last-child p {
+    overflow-wrap: anywhere;
+  }
+}

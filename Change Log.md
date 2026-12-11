@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Add shared language switching for 18 locales with a 492-key English source dictionary, translated catalogs, RTL support, and locale-aware diagrams, page interactions, and documentation search. <!-- OpenAI-Codex -->
+- Fix 320px overflow from the home closing footer grid and documentation titles without clipping page content. <!-- OpenAI-Codex -->
+- Add a GitHub profile link to the copyright notice on all five pages. <!-- OpenAI-Codex_footer -->
+- Let the home route-demo section grow beyond one screen on wide viewports so following sections no longer cover its board and controls.
 - Replace the decorative header symbols on the four documentation pages with the v4 app icon.
 - Use the v4 app icon beside the responsive home wordmark while preserving its accessible name and pointer response.
 - Add a home-page route-learning demo that trains a small browser-local k-nearest-neighbors model from recorded moves, tests new starts, and accepts corrections while preserving route replay.

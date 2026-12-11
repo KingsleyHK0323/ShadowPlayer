@@ -1,6 +1,8 @@
 (() => {
   "use strict";
 
+  const t = (key, params = {}) => window.shadowPlayerI18n?.t(key, params) ?? key.replace(/\{([a-zA-Z][\w]*)\}/g, (_, name) => String(params[name] ?? `{${name}}`));
+
   const root = document.querySelector("[data-action-comparison]");
   if (!root) return;
 
@@ -35,9 +37,9 @@
     if (!action) return;
     const changed = scene.dataset.action !== button.dataset.actionChoice;
     scene.dataset.action = button.dataset.actionChoice;
-    actionName.textContent = action.name;
+    actionName.textContent = t(action.name);
     actionKey.textContent = action.key;
-    actionDirection.textContent = action.direction;
+    actionDirection.textContent = t(action.direction);
     buttons.forEach((item) => {
       const selected = item === button;
       item.setAttribute("aria-pressed", String(selected));
@@ -65,6 +67,10 @@
   });
   pixelTransition.addEventListener("animationend", () => pixelTransition.classList.remove("is-active"));
   pixelTransition.addEventListener("animationcancel", () => pixelTransition.classList.remove("is-active"));
+  window.addEventListener("shadowplayer:localechange", () => {
+    const selected = buttons.find((button) => button.getAttribute("aria-pressed") === "true");
+    if (selected) selectAction(selected);
+  });
 
   choices.hidden = false;
   choiceHelp.hidden = false;

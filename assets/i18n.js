@@ -1,0 +1,229 @@
+// Modified by: OpenAI-Codex
+const localeCatalog = [
+  { code: "en", label: "English", dir: "ltr" },
+  { code: "zh-Hant", label: "繁體中文", dir: "ltr" },
+  { code: "zh-Hans", label: "简体中文", dir: "ltr" },
+  { code: "ja", label: "日本語", dir: "ltr" },
+  { code: "ko", label: "한국어", dir: "ltr" },
+  { code: "fr", label: "Français", dir: "ltr" },
+  { code: "de", label: "Deutsch", dir: "ltr" },
+  { code: "es", label: "Español", dir: "ltr" },
+  { code: "pt-BR", label: "Português (Brasil)", dir: "ltr" },
+  { code: "it", label: "Italiano", dir: "ltr" },
+  { code: "ru", label: "Русский", dir: "ltr" },
+  { code: "pl", label: "Polski", dir: "ltr" },
+  { code: "tr", label: "Türkçe", dir: "ltr" },
+  { code: "ar", label: "العربية", dir: "rtl" },
+  { code: "hi", label: "हिन्दी", dir: "ltr" },
+  { code: "id", label: "Bahasa Indonesia", dir: "ltr" },
+  { code: "th", label: "ไทย", dir: "ltr" },
+  { code: "vi", label: "Tiếng Việt", dir: "ltr" },
+];
+
+const localeStorageKey = "shadowplayer-locale";
+const textSources = new WeakMap();
+const attributeSources = new WeakMap();
+const diagramSources = new WeakMap();
+const localeCache = new Map();
+let english = null;
+let currentLocale = null;
+let currentRequestedLocale = "en";
+let picker = null;
+let liveStatus = null;
+let pickerLabel = null;
+let localeRequestId = 0;
+
+function message(key, params = {}, locale = currentLocale) {
+  const template = locale?.messages?.[key] ?? english?.messages?.[key] ?? key;
+  return String(template).replace(/\{([a-zA-Z][\w]*)\}/g, (match, name) =>
+    Object.hasOwn(params, name) ? String(params[name]) : match);
+}
+
+async function fetchLocale(code) {
+  if (localeCache.has(code)) return localeCache.get(code);
+  const entry = localeCatalog.find((item) => item.code === code);
+  if (!entry) return null;
+  try {
+    const response = await fetch(new URL(`./locales/${encodeURIComponent(code)}.json`, import.meta.url), { cache: "no-cache" });
+    if (!response.ok) return null;
+    const data = await response.json();
+    if (data.locale !== code || !data.messages || typeof data.messages !== "object") return null;
+    const resolved = { ...data, dir: data.dir === "rtl" ? "rtl" : entry.dir };
+    localeCache.set(code, resolved);
+    return resolved;
+  } catch {
+    return null;
+  }
+}
+
+function replaceTextNode(node, locale) {
+  if (!textSources.has(node)) textSources.set(node, node.nodeValue);
+  const original = textSources.get(node);
+  const match = original.match(/^(\s*)([\s\S]*?)(\s*)$/);
+  if (!match || !match[2]) return;
+  const translated = locale.messages[match[2]] ?? english.messages[match[2]];
+  if (typeof translated === "string") {
+    const compactCjk = locale.locale === "zh-Hant" || locale.locale === "zh-Hans";
+    const leading = compactCjk ? match[1].replace(/[ \t]/g, "") : match[1];
+    const trailing = compactCjk ? match[3].replace(/[ \t]/g, "") : match[3];
+    node.nodeValue = leading + translated + trailing;
+  }
+}
+
+function translateAttributes(locale) {
+  const names = ["aria-label", "aria-valuetext", "alt", "placeholder", "title"];
+  document.querySelectorAll("*").forEach((element) => {
+    let sources = attributeSources.get(element);
+    if (!sources) {
+      sources = new Map();
+      attributeSources.set(element, sources);
+    }
+    for (const name of names) {
+      if (!element.hasAttribute(name)) continue;
+      if (!sources.has(name)) sources.set(name, element.getAttribute(name));
+      const source = sources.get(name);
+      const translated = locale.messages[source] ?? english.messages[source];
+      if (typeof translated === "string") element.setAttribute(name, translated);
+    }
+    if (element.tagName === "META" && ["description", "og:title", "og:description", "og:image:alt", "twitter:image:alt"].includes(element.getAttribute("name") || element.getAttribute("property"))) {
+      if (!sources.has("content")) sources.set("content", element.getAttribute("content") || "");
+      const source = sources.get("content");
+      const translated = locale.messages[source] ?? english.messages[source];
+      if (typeof translated === "string") element.setAttribute("content", translated);
+    }
+  });
+}
+
+function translateDiagramScripts(locale) {
+  document.querySelectorAll('script[type="application/json"]').forEach((script) => {
+    if (!diagramSources.has(script)) diagramSources.set(script, script.textContent);
+    try {
+      const diagram = JSON.parse(diagramSources.get(script));
+      const visit = (value, parentKey = "") => {
+        if (Array.isArray(value)) return value.map((item) => visit(item, parentKey));
+        if (!value || typeof value !== "object") {
+          if (["alt", "label", "meta"].includes(parentKey) && typeof value === "string") {
+            return locale.messages[value] ?? english.messages[value] ?? value;
+          }
+          return value;
+        }
+        return Object.fromEntries(Object.entries(value).map(([key, child]) => [key, visit(child, key)]));
+      };
+      script.textContent = JSON.stringify(visit(diagram));
+    } catch {
+      script.textContent = diagramSources.get(script);
+    }
+  });
+}
+
+function translateDocument(locale) {
+  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  let node;
+  while ((node = walker.nextNode())) {
+    if (node.parentElement?.closest("script, style, code, pre")) continue;
+    replaceTextNode(node, locale);
+  }
+  if (!textSources.has(document.querySelector("title")?.firstChild) && document.querySelector("title")?.firstChild) {
+    textSources.set(document.querySelector("title").firstChild, document.querySelector("title").textContent);
+  }
+  const titleNode = document.querySelector("title")?.firstChild;
+  if (titleNode) replaceTextNode(titleNode, locale);
+  translateAttributes(locale);
+  translateDiagramScripts(locale);
+}
+
+function prepareStableAnchors() {
+  const used = new Set(Array.from(document.querySelectorAll("main [id]"), (element) => element.id));
+  document.querySelectorAll("main [data-guide-topic] h2, main [data-guide-topic] h3").forEach((heading, index) => {
+    if (heading.id) return;
+    const base = heading.textContent.toLowerCase().trim()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "") || `section-${index + 1}`;
+    let id = base;
+    let suffix = 2;
+    while (used.has(id)) id = `${base}-${suffix++}`;
+    used.add(id);
+    heading.id = id;
+  });
+}
+
+function createPicker() {
+  const host = document.querySelector(".theme-picker") || document.querySelector(".nav__actions");
+  if (!host) return;
+  const wrapper = document.createElement("label");
+  wrapper.className = "locale-picker";
+  wrapper.setAttribute("data-locale-picker", "");
+  wrapper.textContent = message("Language");
+  pickerLabel = wrapper;
+  picker = document.createElement("select");
+  picker.id = "locale-select";
+  picker.setAttribute("aria-label", message("Choose language"));
+  for (const locale of localeCatalog) {
+    const option = document.createElement("option");
+    option.value = locale.code;
+    option.textContent = locale.label;
+    picker.append(option);
+  }
+  wrapper.append(picker);
+  liveStatus = document.createElement("span");
+  liveStatus.className = "locale-status";
+  liveStatus.setAttribute("role", "status");
+  liveStatus.setAttribute("aria-live", "polite");
+  liveStatus.setAttribute("aria-atomic", "true");
+  host.append(wrapper, liveStatus);
+  picker.addEventListener("change", () => void selectLocale(picker.value, true));
+}
+
+async function selectLocale(requested, persist) {
+  const requestId = ++localeRequestId;
+  const requestedEntry = localeCatalog.find((item) => item.code === requested) || localeCatalog[0];
+  const loaded = await fetchLocale(requestedEntry.code);
+  if (requestId !== localeRequestId) return;
+  const isAvailable = Boolean(loaded && ["complete", "source-complete", "translated"].includes(loaded.status));
+  const resolved = isAvailable ? loaded : english;
+  const scrollY = window.scrollY;
+  const currentHash = window.location.hash;
+  currentRequestedLocale = isAvailable ? requestedEntry.code : "en";
+  currentLocale = resolved;
+  document.documentElement.lang = resolved.locale;
+  document.documentElement.dir = resolved.dir;
+  translateDocument(resolved);
+  if (pickerLabel) pickerLabel.firstChild.nodeValue = message("Language");
+  if (picker) picker.setAttribute("aria-label", message("Choose language"));
+  if (picker) picker.value = currentRequestedLocale;
+  if (persist) {
+    try { localStorage.setItem(localeStorageKey, currentRequestedLocale); } catch { /* Keep the locale for this page. */ }
+  }
+  if (liveStatus) liveStatus.textContent = !isAvailable && requestedEntry.code !== "en"
+    ? message("The {language} translation is not available yet; English is shown.", { language: requestedEntry.label })
+    : persist
+      ? message("Language changed to {language}.", { language: requestedEntry.label })
+      : "";
+  window.dispatchEvent(new CustomEvent("shadowplayer:localechange", { detail: { locale: resolved.locale, requested: requestedEntry.code } }));
+  requestAnimationFrame(() => {
+    if (currentHash) {
+      let anchor = currentHash.slice(1);
+      try { anchor = decodeURIComponent(anchor); } catch { /* Keep the encoded fragment when it is malformed. */ }
+      document.getElementById(anchor)?.scrollIntoView({ block: "start" });
+    }
+    else window.scrollTo({ top: scrollY, behavior: "auto" });
+  });
+}
+
+export async function initI18n() {
+  english = await fetchLocale("en");
+  if (!english) return;
+  prepareStableAnchors();
+  currentLocale = english;
+  createPicker();
+  let saved = "en";
+  try { saved = localStorage.getItem(localeStorageKey) || "en"; } catch { /* English remains the default. */ }
+  await selectLocale(saved, false);
+}
+
+window.shadowPlayerI18n = {
+  t: (key, params) => message(key, params),
+  get locale() { return currentLocale?.locale || "en"; },
+  get requestedLocale() { return currentRequestedLocale; },
+  locales: localeCatalog,
+};

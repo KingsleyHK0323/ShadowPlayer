@@ -117,4 +117,15 @@
   .route-cell.is-player, .route-cell.is-shadow, .route-cell.is-shadow-position, .route-cell.is-test-position, .route-cell.is-predicted { outline: 2px solid Highlight; }
 }
 
+/* Modified by: OpenAI-Codex
+   Keep the route demo at least one screen tall while letting longer content
+   push the following section down instead of painting over the controls. */
+@media (min-width: 1280px) {
+  main > .route-demo-section {
+    height: auto;
+    min-height: calc(var(--h, 1) * 100vh);
+    min-height: calc(var(--h, 1) * 100svh);
+  }
+}
+
 /* Modified by: OpenAI-Codex */

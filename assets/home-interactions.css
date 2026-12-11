@@ -20,3 +20,28 @@
   .home-brand-banner { margin-bottom: var(--s-6); }
 }
 /* Modified by: OpenAI-Codex */
+
+/* Keep the closing footer tracks inside the wrap and let the profile handle wrap. */
+@media (max-width: 639px) {
+  footer.closing > .wrap {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  footer.closing > .wrap > .closing__cta,
+  footer.closing > .wrap > .closing__links {
+    min-width: 0;
+  }
+  footer.closing > .wrap > .closing__links {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  footer.closing > .wrap > .closing__links > .grid,
+  footer.closing > .wrap > .footer__legal {
+    min-width: 0;
+  }
+  footer.closing .footer__legal > span {
+    min-width: 0;
+    max-width: 100%;
+  }
+  footer.closing .footer__legal > span:first-child a {
+    overflow-wrap: anywhere;
+  }
+}

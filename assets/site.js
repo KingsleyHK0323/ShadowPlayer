@@ -1,6 +1,8 @@
 (() => {
   "use strict";
 
+  const t = (key, params = {}) => window.shadowPlayerI18n?.t(key, params) ?? key.replace(/\{([a-zA-Z][\w]*)\}/g, (_, name) => String(params[name] ?? `{${name}}`));
+
   const root = document.documentElement;
   const themeKey = "shadowplayer-theme";
   const themes = new Set(["system", "light", "dark"]);
@@ -52,7 +54,7 @@
     function setMenuOpen(open) {
       header.classList.toggle("is-open", open);
       menuToggle.setAttribute("aria-expanded", String(open));
-      menuToggle.setAttribute("aria-label", open ? "Close navigation" : "Open navigation");
+      menuToggle.setAttribute("aria-label", t(open ? "Close navigation" : "Open navigation"));
     }
 
     menuToggle.addEventListener("click", () => {
@@ -69,6 +71,9 @@
     });
     window.addEventListener("resize", () => {
       if (window.innerWidth > 768) setMenuOpen(false);
+    });
+    window.addEventListener("shadowplayer:localechange", () => {
+      setMenuOpen(menuToggle.getAttribute("aria-expanded") === "true");
     });
     root.classList.add("has-js");
   }
@@ -90,8 +95,8 @@
       }
       noResults.hidden = count !== 0;
       searchStatus.textContent = query
-        ? count + " " + (count === 1 ? "topic" : "topics") + " found."
-        : "Searches the topics on this page.";
+        ? t(count === 1 ? "{count} topic found." : "{count} topics found.", { count })
+        : t("Searches the topics on this page.");
     }
 
     search.addEventListener("input", filterTopics);
@@ -121,11 +126,11 @@
     headingRow.className = "doc-search-heading";
     const headingTitle = document.createElement("h2");
     headingTitle.id = "doc-search-title";
-    headingTitle.textContent = "Search documentation";
+    headingTitle.textContent = t("Search documentation");
     const closeButton = document.createElement("button");
     closeButton.className = "doc-search-close";
     closeButton.type = "button";
-    closeButton.setAttribute("aria-label", "Close documentation search");
+    closeButton.setAttribute("aria-label", t("Close documentation search"));
     closeButton.textContent = "×";
     headingRow.append(headingTitle, closeButton);
 
@@ -137,17 +142,17 @@
     const searchInput = document.createElement("input");
     searchInput.className = "doc-search-input";
     searchInput.type = "search";
-    searchInput.placeholder = "Find a topic or command";
+    searchInput.placeholder = t("Find a topic or command");
     searchInput.autocomplete = "off";
-    searchInput.setAttribute("aria-label", "Search sections on this page");
+    searchInput.setAttribute("aria-label", t("Search sections on this page"));
     field.append(searchIcon, searchInput);
 
     const results = document.createElement("ul");
     results.className = "doc-search-results";
-    results.setAttribute("aria-label", "Matching sections");
+    results.setAttribute("aria-label", t("Matching sections"));
     const hint = document.createElement("p");
     hint.className = "doc-search-hint";
-    hint.textContent = "Searches this page only. Press Escape to close. Shortcut: Ctrl/Cmd+K.";
+    hint.textContent = t("Searches this page only. Press Escape to close. Shortcut: Ctrl/Cmd+K.");
     shell.append(headingRow, field, results, hint);
     searchDialog.append(shell);
 
@@ -158,11 +163,8 @@
       const headings = Array.from(topic.querySelectorAll("h2, h3"));
       headings.forEach((target, index) => {
         if (!target.id) {
-          const slug = target.textContent.toLowerCase().trim()
-            .replace(/[^a-z0-9]+/g, "-")
-            .replace(/^-+|-+$/g, "") || "section";
           const topicId = topic.id || "topic";
-          const baseId = "doc-" + topicId + "-" + slug;
+          const baseId = "doc-" + topicId + "-heading-" + (index + 1);
           let uniqueId = baseId;
           let suffix = 2;
           while (document.getElementById(uniqueId)) {
@@ -184,6 +186,7 @@
           }
         }
         searchItems.push({
+          topic,
           heading: target,
           title: target.textContent.trim(),
           context: target.tagName === "H2"
@@ -193,6 +196,28 @@
         });
       });
     });
+
+    function refreshSearchItems() {
+      searchItems.forEach((item) => {
+        const topicTitle = item.topic.querySelector("h2");
+        const topicLabel = item.topic.querySelector(".topic-label");
+        let sectionText = item.heading.textContent;
+        if (item.heading.tagName === "H2") {
+          sectionText += " " + item.topic.textContent;
+        } else {
+          let sibling = item.heading.nextElementSibling;
+          while (sibling && !/^H[23]$/.test(sibling.tagName)) {
+            sectionText += " " + sibling.textContent;
+            sibling = sibling.nextElementSibling;
+          }
+        }
+        item.title = item.heading.textContent.trim();
+        item.context = item.heading.tagName === "H2"
+          ? (topicLabel ? topicLabel.textContent.trim() : t("Overview"))
+          : (topicTitle ? topicTitle.textContent.trim() : t("Documentation"));
+        item.text = sectionText.toLowerCase();
+      });
+    }
 
     function navigateToResult(item) {
       if (search) {
@@ -215,7 +240,7 @@
       if (!matches.length) {
         const empty = document.createElement("li");
         empty.className = "doc-search-empty";
-        empty.textContent = "No matching sections. Try another term.";
+        empty.textContent = t("No matching sections. Try another term.");
         results.append(empty);
         return;
       }
@@ -272,6 +297,17 @@
     searchDialog.addEventListener("click", (event) => {
       if (event.target === searchDialog) searchDialog.close("close");
     });
+    window.addEventListener("shadowplayer:localechange", () => {
+      headingTitle.textContent = t("Search documentation");
+      closeButton.setAttribute("aria-label", t("Close documentation search"));
+      searchInput.placeholder = t("Find a topic or command");
+      searchInput.setAttribute("aria-label", t("Search sections on this page"));
+      results.setAttribute("aria-label", t("Matching sections"));
+      hint.textContent = t("Searches this page only. Press Escape to close. Shortcut: Ctrl/Cmd+K.");
+      refreshSearchItems();
+      if (search) filterTopics();
+      renderSearchResults();
+    });
     searchDialog.addEventListener("close", () => {
       searchTriggers.forEach((trigger) => trigger.setAttribute("aria-expanded", "false"));
       if (searchDialog.returnValue !== "navigate" && restoreFocusTo && restoreFocusTo.isConnected) {
@@ -307,6 +343,7 @@
       let activeStep = -1;
       let flowTimer = 0;
       let flowPlaying = false;
+      let flowDisplayState = "ready";
 
       function setFlowStep(index) {
         activeStep = index;
@@ -334,17 +371,20 @@
         const nextStep = activeStep + 1;
         if (nextStep >= flowSteps.length) {
           flowPlaying = false;
+          flowDisplayState = "complete";
           flowTimer = 0;
-          flowButton.textContent = "Replay health-check flow";
-          flowStatus.textContent = "Sequence complete. The diagram does not launch either process.";
+          flowButton.textContent = t("Replay health-check flow");
+          flowStatus.textContent = t("Sequence complete. The diagram does not launch either process.");
           return;
         }
         setFlowStep(nextStep);
+        flowDisplayState = nextStep === flowSteps.length - 1 ? "complete" : "playing";
         flowStatus.textContent = flowSteps[nextStep].textContent.trim();
         if (nextStep === flowSteps.length - 1) {
           flowPlaying = false;
-          flowButton.textContent = "Replay health-check flow";
-          flowStatus.textContent = flowSteps[nextStep].textContent.trim() + " Sequence complete. No process was launched.";
+          flowDisplayState = "complete";
+          flowButton.textContent = t("Replay health-check flow");
+          flowStatus.textContent = t("{step} Sequence complete. No process was launched.", { step: flowSteps[nextStep].textContent.trim() });
           flowTimer = 0;
           return;
         }
@@ -356,22 +396,25 @@
           window.clearTimeout(flowTimer);
           flowTimer = 0;
           flowPlaying = false;
+          flowDisplayState = "paused";
           healthFlow.setAttribute("data-flow-paused", "true");
-          flowButton.textContent = "Continue health-check flow";
-          flowStatus.textContent = "Flow paused. Continue to show the next documented step.";
+          flowButton.textContent = t("Continue health-check flow");
+          flowStatus.textContent = t("Flow paused. Continue to show the next documented step.");
           return;
         }
         if (flowMotion.matches) {
           setFlowStep(flowSteps.length - 1);
-          flowButton.textContent = "Replay health-check flow";
-          flowStatus.textContent = "Reduced motion is enabled; the health-check sequence is shown without an animated connection. No process was launched.";
+          flowDisplayState = "reduced";
+          flowButton.textContent = t("Replay health-check flow");
+          flowStatus.textContent = t("Reduced motion is enabled; the health-check sequence is shown without an animated connection. No process was launched.");
           return;
         }
         if (activeStep >= flowSteps.length - 1) {
           setFlowStep(-1);
         }
         flowPlaying = true;
-        flowButton.textContent = "Pause flow";
+        flowDisplayState = "playing";
+        flowButton.textContent = t("Pause flow");
         advanceFlow();
       });
       flowMotion.addEventListener("change", (event) => {
@@ -380,8 +423,30 @@
         flowTimer = 0;
         flowPlaying = false;
         setFlowStep(flowSteps.length - 1);
-        flowButton.textContent = "Replay health-check flow";
-        flowStatus.textContent = "Reduced motion is enabled; the health-check sequence is shown without an animated connection. No process was launched.";
+        flowDisplayState = "reduced";
+        flowButton.textContent = t("Replay health-check flow");
+        flowStatus.textContent = t("Reduced motion is enabled; the health-check sequence is shown without an animated connection. No process was launched.");
+      });
+      window.addEventListener("shadowplayer:localechange", () => {
+        if (flowDisplayState === "playing" && flowPlaying) {
+          flowButton.textContent = t("Pause flow");
+          flowStatus.textContent = flowSteps[Math.max(0, activeStep)]?.textContent.trim() || t("Ready to explain the health-check sequence.");
+        } else if (flowDisplayState === "paused") {
+          flowButton.textContent = t("Continue health-check flow");
+          flowStatus.textContent = t("Flow paused. Continue to show the next documented step.");
+        } else if (flowDisplayState === "reduced") {
+          flowButton.textContent = t("Replay health-check flow");
+          flowStatus.textContent = t("Reduced motion is enabled; the health-check sequence is shown without an animated connection. No process was launched.");
+        } else if (flowDisplayState === "complete") {
+          flowButton.textContent = t("Replay health-check flow");
+          flowStatus.textContent = t("Sequence complete. The diagram does not launch either process.");
+        } else if (activeStep >= 0) {
+          flowButton.textContent = t("Replay health-check flow");
+          flowStatus.textContent = flowSteps[activeStep].textContent.trim();
+        } else {
+          flowButton.textContent = t("Play health-check flow");
+          flowStatus.textContent = t("Ready to explain the health-check sequence.");
+        }
       });
       flowControls.hidden = false;
     }

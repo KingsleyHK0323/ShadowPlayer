@@ -29,6 +29,22 @@
   const required = [grid, help, fallback, controls, status, resetButton, previousButton, playButton, nextButton, progress, progressValue, trainButton, selectButton, followButton, retryButton, anotherButton, returnButton, clearButton, learningStatus, demoCount, correctionCount, matchCount];
   if (required.some((element) => !element)) return;
 
+  const t = (key, params = {}) => window.shadowPlayerI18n?.t(key, params) ?? key.replace(/\{([a-zA-Z][\w]*)\}/g, (_, name) => String(params[name] ?? `{${name}}`));
+  let lastRouteStatus = null;
+  let lastLearningStatus = null;
+  function setRouteStatus(key, params = {}) {
+    lastRouteStatus = { key, params };
+    status.textContent = t(key, params);
+  }
+  function setLearningStatus(key, params = {}) {
+    lastLearningStatus = { key, params };
+    learningStatus.textContent = t(key, params);
+  }
+  function setPredictionStatus() {
+    lastLearningStatus = { prediction: true };
+    learningStatus.textContent = describePrediction(prediction);
+  }
+
   const rows = 5;
   const columns = 6;
   const start = 2 * columns;
@@ -75,7 +91,12 @@
   }
 
   function coordinates(index) {
-    return "row " + (Math.floor(index / columns) + 1) + ", column " + (index % columns + 1);
+    return t("row {row}, column {column}", { row: Math.floor(index / columns) + 1, column: index % columns + 1 });
+  }
+
+  function actionLabel(action) {
+    const keys = { up: "Upward", right: "Right", down: "Down", left: "Left" };
+    return t(keys[action] || action);
   }
 
   function handleCellClick(index) {
@@ -102,9 +123,9 @@
       cell.disabled = true;
       cell.classList.add("is-wall");
       cell.textContent = "×";
-      cell.setAttribute("aria-label", "Blocked tile, row " + (row + 1) + ", column " + (column + 1));
+      cell.setAttribute("aria-label", t("Blocked tile, row {row}, column {column}", { row: row + 1, column: column + 1 }));
     } else {
-      cell.setAttribute("aria-label", "Open tile, row " + (row + 1) + ", column " + (column + 1));
+      cell.setAttribute("aria-label", t("Open tile, row {row}, column {column}", { row: row + 1, column: column + 1 }));
       cell.addEventListener("click", () => handleCellClick(index));
     }
     grid.append(cell);
@@ -131,20 +152,20 @@
     progress.value = String(playhead);
     progress.disabled = !available;
     progress.setAttribute("aria-valuetext", available
-      ? "Move " + playhead + " of " + max
-      : complete ? "Return to route mode to use recorded-path playback" : "Record a route to enable playback");
+      ? t("Move {move} of {max}", { move: playhead, max })
+      : complete ? t("Return to route mode to use recorded-path playback") : t("Record a route to enable playback"));
     progressValue.textContent = complete
-      ? "Move " + playhead + " of " + max
-      : "Record a route to enable step-by-step playback.";
+      ? t("Move {move} of {max}", { move: playhead, max })
+      : t("Record a route to enable step-by-step playback.");
     previousButton.disabled = !available || playhead <= 0;
     nextButton.disabled = !available || playhead >= max;
     playButton.disabled = !available;
     resetButton.disabled = mode !== "route";
     playButton.textContent = playing
-      ? "Pause shadow trail"
+      ? t("Pause shadow trail")
       : playhead >= max && complete
-        ? "Replay shadow trail"
-        : "Play shadow trail";
+        ? t("Replay shadow trail")
+        : t("Play shadow trail");
   }
 
   function updateLearningStats() {
@@ -164,16 +185,16 @@
     clearButton.disabled = learnedExamples.length === 0 && matches === 0;
     grid.dataset.mode = mode;
     grid.setAttribute("aria-label", mode === "select"
-      ? "Choose a test start. Use arrow keys to move among open tiles, then press Enter or Space."
+      ? t("Choose a test start. Use arrow keys to move among open tiles, then press Enter or Space.")
       : mode === "testing"
-        ? "Test board. Use arrow keys or select a neighboring open tile to compare the learner's suggestion."
-        : "Recorded route board, five rows by six columns. Use arrow keys or choose a neighboring tile.");
+        ? t("Test board. Use arrow keys or select a neighboring open tile to compare the learner's suggestion.")
+        : t("Recorded route board, five rows by six columns. Use arrow keys or choose a neighboring tile."));
     if (mode === "select") {
-      help.textContent = "Choose any open tile for a new test start. Use arrow keys to move focus, then Enter or Space, or tap a tile.";
+      help.textContent = t("Choose any open tile for a new test start. Use arrow keys to move focus, then Enter or Space, or tap a tile.");
     } else if (mode === "testing") {
-      help.textContent = "The dashed cyan tile is the learner's suggestion. Follow it or choose another neighboring open tile to compare and correct.";
+      help.textContent = t("The dashed cyan tile is the learner's suggestion. Follow it or choose another neighboring open tile to compare and correct.");
     } else {
-      help.textContent = "Use the arrow keys to move one tile at a time. Mouse and touch can select any neighboring open tile.";
+      help.textContent = t("Use the arrow keys to move one tile at a time. Mouse and touch can select any neighboring open tile.");
     }
     updateLearningStats();
   }
@@ -198,14 +219,14 @@
         const row = Math.floor(index / columns) + 1;
         const column = index % columns + 1;
         const roles = [];
-        if (index === start) roles.push("Recorded route start");
-        if (index === goal) roles.push("Target");
-        if (mode === "route" && index === player) roles.push("Recorded route position");
-        if (mode === "testing" && index === testStart) roles.push("Test start");
-        if (isTestPosition) roles.push("Current test position");
-        if (isSuggested) roles.push("Suggested next move");
-        if (roles.length === 0) roles.push("Open tile");
-        cell.setAttribute("aria-label", roles.join(", ") + ", row " + row + ", column " + column);
+        if (index === start) roles.push(t("Recorded route start"));
+        if (index === goal) roles.push(t("Target"));
+        if (mode === "route" && index === player) roles.push(t("Recorded route position"));
+        if (mode === "testing" && index === testStart) roles.push(t("Test start"));
+        if (isTestPosition) roles.push(t("Current test position"));
+        if (isSuggested) roles.push(t("Suggested next move"));
+        if (roles.length === 0) roles.push(t("Open tile"));
+        cell.setAttribute("aria-label", roles.join(", ") + ", " + t("row {row}, column {column}", { row, column }));
         cell.textContent = index === start ? "S" : index === goal ? "T" : isTestPosition ? "•" : "";
       }
     });
@@ -225,11 +246,11 @@
     const rowDelta = Math.abs(Math.floor(next / columns) - Math.floor(player / columns));
     const columnDelta = Math.abs((next % columns) - (player % columns));
     if (rowDelta + columnDelta !== 1) {
-      status.textContent = "Move one neighboring tile at a time.";
+      setRouteStatus("Move one neighboring tile at a time.");
       return;
     }
     if (!isOpen(next)) {
-      status.textContent = "That tile is blocked. Choose an open neighbor.";
+      setRouteStatus("That tile is blocked. Choose an open neighbor.");
       return;
     }
 
@@ -241,12 +262,12 @@
     render();
     if (complete) {
       renderShadowTrail();
-      status.textContent = "Route complete in " + (route.length - 1) + " moves. Scrub, step, or replay your recorded path; the local learner is separate.";
-      learningStatus.textContent = model
+      setRouteStatus("Route complete in {moves} moves. Scrub, step, or replay your recorded path; the local learner is separate.", { moves: route.length - 1 });
+      setLearningStatus(model
         ? "Route recorded in this page. Learn from it to train a small local move predictor."
-        : "Route recorded. Local learning is unavailable because its model script did not load; path replay still works.";
+        : "Route recorded. Local learning is unavailable because its model script did not load; path replay still works.");
     } else {
-      status.textContent = "Move " + (route.length - 1) + ". Continue to the target at row 3, column 6.";
+      setRouteStatus("Move {moves}. Continue to the target at row 3, column 6.", { moves: route.length - 1 });
     }
     if (focus) cells[next].focus();
   }
@@ -257,7 +278,7 @@
     playhead = Math.max(0, Math.min(max, Math.round(Number.isFinite(numeric) ? numeric : 0)));
     renderShadowTrail();
     updatePlaybackControls();
-    if (announce) status.textContent = "Showing the recorded route through move " + playhead + " of " + max + ".";
+    if (announce) setRouteStatus("Showing the recorded route through move {move} of {max}.", { move: playhead, max });
   }
 
   function stepPlayback(amount) {
@@ -270,7 +291,7 @@
     playbackTimer = 0;
     playing = false;
     updatePlaybackControls();
-    status.textContent = "Recorded route replay complete: " + (route.length - 1) + " moves. This is the path you entered.";
+    setRouteStatus("Recorded route replay complete: {moves} moves. This is the path you entered.", { moves: route.length - 1 });
   }
 
   function advancePlayback() {
@@ -287,7 +308,7 @@
       finishPlayback();
       return;
     }
-    status.textContent = "Replaying recorded move " + playhead + " of " + max + ".";
+    setRouteStatus("Replaying recorded move {move} of {max}.", { move: playhead, max });
     playbackTimer = window.setTimeout(advancePlayback, 340);
   }
 
@@ -295,18 +316,18 @@
     if (!complete || mode !== "route") return;
     if (playing) {
       pausePlayback();
-      status.textContent = "Replay paused at move " + playhead + " of " + (route.length - 1) + ".";
+      setRouteStatus("Replay paused at move {move} of {max}.", { move: playhead, max: route.length - 1 });
       return;
     }
     if (motion.matches) {
       setPlayhead(route.length - 1, false);
-      status.textContent = "The complete recorded path is shown without animation because reduced motion is enabled.";
+      setRouteStatus("The complete recorded path is shown without animation because reduced motion is enabled.");
       return;
     }
     if (playhead >= route.length - 1) setPlayhead(0, false);
     playing = true;
     updatePlaybackControls();
-    status.textContent = "Replaying your recorded path across " + (route.length - 1) + " moves.";
+    setRouteStatus("Replaying your recorded path across {moves} moves.", { moves: route.length - 1 });
     playbackTimer = window.setTimeout(advancePlayback, 340);
   }
 
@@ -322,11 +343,9 @@
       }
     });
     render();
-    learningStatus.textContent = added > 0
-      ? "Learned " + added + " move examples from your route. The examples stay in this page's memory. Choose a new start to test a guess."
-      : result.examples.length > 0
-        ? "This route's move examples are already in the local model. Choose a new start to test a guess."
-        : "This route contained no valid neighboring moves to learn.";
+    if (added > 0) setLearningStatus("Learned {count} move examples from your route. The examples stay in this page's memory. Choose a new start to test a guess.", { count: added });
+    else if (result.examples.length > 0) setLearningStatus("This route's move examples are already in the local model. Choose a new start to test a guess.");
+    else setLearningStatus("This route contained no valid neighboring moves to learn.");
     selectButton.focus();
   }
 
@@ -340,21 +359,20 @@
     prediction = null;
     render();
     cells[focusCursor].focus();
-    learningStatus.textContent = "Choose any open tile as a new start. Arrow keys move focus; press Enter or Space to select it.";
+    setLearningStatus("Choose any open tile as a new start. Arrow keys move focus; press Enter or Space to select it.");
   }
 
   function describePrediction(result) {
-    if (!result) return "No prediction is available.";
-    if (result.reason === "at-target") return "This test start is already at the target. Choose another open tile to try a move.";
-    if (result.reason === "no-examples") return "The local model has no valid examples yet. Record and learn a route first.";
-    if (result.reason === "invalid-position") return "This tile cannot be used as a test start.";
-    if (result.reason === "no-nearby-examples") return "The learner has no nearby example for this start. Choose a legal move to teach it, or try another start.";
-    if (result.reason === "ambiguous") return "The nearest examples disagree (top vote " + Math.round(result.confidence * 100) + "%). No confident move is suggested; choose a neighbor to teach it.";
-    if (result.reason === "blocked") return "The learner's top vote points at a wall or board edge. No safe move is suggested; choose a legal neighbor to correct it.";
+    if (!result) return t("No prediction is available.");
+    if (result.reason === "at-target") return t("This test start is already at the target. Choose another open tile to try a move.");
+    if (result.reason === "no-examples") return t("The local model has no valid examples yet. Record and learn a route first.");
+    if (result.reason === "invalid-position") return t("This tile cannot be used as a test start.");
+    if (result.reason === "no-nearby-examples") return t("The learner has no nearby example for this start. Choose a legal move to teach it, or try another start.");
+    if (result.reason === "ambiguous") return t("The nearest examples disagree (top vote {confidence}%). No confident move is suggested; choose a neighbor to teach it.", { confidence: Math.round(result.confidence * 100) });
+    if (result.reason === "blocked") return t("The learner's top vote points at a wall or board edge. No safe move is suggested; choose a legal neighbor.");
     const corrected = result.reason === "corrected-example";
-    const label = corrected ? "After your correction, the learner recalls this exact state: " : "The learner suggests ";
-    const confidence = corrected ? " (saved exact-state correction)." : " (" + Math.round(result.confidence * 100) + "% vote confidence).";
-    return label + "move " + result.action + " to " + coordinates(result.next) + confidence + " Follow it or choose a different neighbor to compare.";
+    if (corrected) return t("After your correction, the learner recalls this exact state: move {action} to {coordinates} (saved exact-state correction). Follow it or choose a different neighbor to compare.", { action: actionLabel(result.action), coordinates: coordinates(result.next) });
+    return t("The learner suggests move {action} to {coordinates} ({confidence}% vote confidence). Follow it or choose a different neighbor to compare.", { action: actionLabel(result.action), coordinates: coordinates(result.next), confidence: Math.round(result.confidence * 100) });
   }
 
   function selectTestStart(index) {
@@ -365,18 +383,18 @@
     prediction = model.predict(testPosition, learnedExamples, modelConfig);
     render();
     cells[index].focus();
-    learningStatus.textContent = describePrediction(prediction);
+    setPredictionStatus();
   }
 
   function testMoveTo(next, focus = false) {
     if (mode !== "testing" || !isOpen(next)) return;
     if (testPosition === goal) {
-      learningStatus.textContent = "This test start is already at the target. Choose another open tile to try a move.";
+      setLearningStatus("This test start is already at the target. Choose another open tile to try a move.");
       return;
     }
     const actualAction = actionBetween(testPosition, next);
     if (!actualAction) {
-      learningStatus.textContent = "Move one neighboring open tile at a time.";
+      setLearningStatus("Move one neighboring tile at a time.");
       return;
     }
 
@@ -394,11 +412,11 @@
     if (focus) cells[next].focus();
 
     if (matched) {
-      learningStatus.textContent = "Match: the move you chose agrees with the learner's suggestion. " + describePrediction(prediction);
+      setLearningStatus("Match: the move you chose agrees with the learner's suggestion. {prediction}", { prediction: describePrediction(prediction) });
     } else if (previousPrediction && previousPrediction.action) {
-      learningStatus.textContent = "Correction saved: it suggested " + previousPrediction.action + ", and you chose " + actualAction + ". Retry this start to see the corrected move. " + describePrediction(prediction);
+      setLearningStatus("Correction saved: it suggested {suggested}, and you chose {chosen}. Retry this start to see the corrected move. {prediction}", { suggested: actionLabel(previousPrediction.action), chosen: actionLabel(actualAction), prediction: describePrediction(prediction) });
     } else {
-      learningStatus.textContent = "Teaching example saved: the learner had no safe guess, and you chose " + actualAction + ". Retry this start to test it. " + describePrediction(prediction);
+      setLearningStatus("Teaching example saved: the learner had no safe guess, and you chose {chosen}. Retry this start to test it. {prediction}", { chosen: actionLabel(actualAction), prediction: describePrediction(prediction) });
     }
   }
 
@@ -408,7 +426,7 @@
     prediction = model.predict(testPosition, learnedExamples, modelConfig);
     render();
     cells[testPosition].focus();
-    learningStatus.textContent = describePrediction(prediction);
+    setPredictionStatus();
   }
 
   function chooseAnotherTestStart() {
@@ -419,7 +437,7 @@
     prediction = null;
     render();
     cells[focusCursor].focus();
-    learningStatus.textContent = "Choose another open tile to test. Your route, examples, corrections, and match count remain in page memory.";
+    setLearningStatus("Choose another open tile to test. Your route, examples, corrections, and match count remain in page memory.");
   }
 
   function returnToRoute() {
@@ -431,7 +449,7 @@
     prediction = null;
     render();
     cells[player].focus();
-    learningStatus.textContent = "Back to the recorded route. Its playback controls are available; the local model remains trained.";
+    setLearningStatus("Back to the recorded route. Its playback controls are available; the local model remains trained.");
   }
 
   function clearLocalLearning() {
@@ -443,7 +461,7 @@
     prediction = null;
     focusCursor = player;
     render();
-    learningStatus.textContent = "Local examples and comparison counts cleared. Your recorded route and replay remain available.";
+    setLearningStatus("Local examples and comparison counts cleared. Your recorded route and replay remain available.");
     trainButton.focus();
   }
 
@@ -461,12 +479,12 @@
     clearShadowTrail();
     render();
     cells[start].focus();
-    status.textContent = "Route reset. Your local learning examples remain until you clear them.";
-    learningStatus.textContent = learnedExamples.length > 0
+    setRouteStatus("Route reset. Your local learning examples remain until you clear them.");
+    setLearningStatus(learnedExamples.length > 0
       ? "The board is ready for another route. Previously learned examples stay in page memory."
       : model
         ? "Starting at the left edge. Reach the target, then teach the learner from your recorded moves."
-        : "Local learning is unavailable because its model script did not load. Route recording and replay remain available.";
+        : "Local learning is unavailable because its model script did not load. Route recording and replay remain available.");
   }
 
   function moveTestFocus(action) {
@@ -488,7 +506,7 @@
     if (mode === "testing") {
       const next = neighbor(testPosition, action);
       if (next === null) {
-        learningStatus.textContent = "That direction is blocked or outside the board. Choose another neighboring tile.";
+        setLearningStatus("That direction is blocked or outside the board. Choose another neighboring tile.");
         return;
       }
       testMoveTo(next, true);
@@ -496,7 +514,7 @@
     }
     const next = neighbor(player, action);
     if (next === null) {
-      status.textContent = "That direction is blocked by a wall or the board edge. Choose an open neighbor.";
+      setRouteStatus("That direction is blocked by a wall or the board edge. Choose an open neighbor.");
       return;
     }
     moveTo(next, true);
@@ -512,7 +530,7 @@
     if (event.matches && playing) {
       pausePlayback();
       setPlayhead(route.length - 1, false);
-      status.textContent = "The complete recorded path is shown without animation because reduced motion is enabled.";
+      setRouteStatus("The complete recorded path is shown without animation because reduced motion is enabled.");
     }
   }
 
@@ -520,7 +538,7 @@
   grid.addEventListener("keydown", handleGridKeydown);
   progress.addEventListener("input", setPlayheadFromInput);
   progress.addEventListener("change", () => {
-    if (complete) status.textContent = "Showing the recorded route through move " + playhead + " of " + (route.length - 1) + ".";
+    if (complete) setRouteStatus("Showing the recorded route through move {move} of {max}.", { move: playhead, max: route.length - 1 });
   });
   previousButton.addEventListener("click", () => stepPlayback(-1));
   nextButton.addEventListener("click", () => stepPlayback(1));
@@ -536,9 +554,15 @@
   returnButton.addEventListener("click", returnToRoute);
   clearButton.addEventListener("click", clearLocalLearning);
   motion.addEventListener("change", onMotionPreferenceChange);
+  window.addEventListener("shadowplayer:localechange", () => {
+    render();
+    if (lastRouteStatus) status.textContent = t(lastRouteStatus.key, lastRouteStatus.params);
+    if (lastLearningStatus?.prediction) learningStatus.textContent = describePrediction(prediction);
+    else if (lastLearningStatus) learningStatus.textContent = t(lastLearningStatus.key, lastLearningStatus.params);
+  });
 
   render();
-  if (!model) learningStatus.textContent = "Local learning is unavailable because its model script did not load. Route recording and replay remain available.";
+  if (!model) setLearningStatus("Local learning is unavailable because its model script did not load. Route recording and replay remain available.");
   grid.hidden = false;
   help.hidden = false;
   fallback.hidden = true;

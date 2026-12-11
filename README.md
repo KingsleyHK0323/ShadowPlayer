@@ -1,6 +1,10 @@
 <div align="center">
 
-  <h1>ShadowPlayer</h1>
+  <h1>
+    <a href="https://kingsleyhk0323.github.io/ShadowPlayer/">
+      <img src="assets/brand/shadowplayer-banner.png" width="900" alt="ShadowPlayer">
+    </a>
+  </h1>
 
   <p><b>A source-available project exploring gameplay learning and AI model integration.</b></p>
 
@@ -60,6 +64,12 @@ The `Website` branch hosts the static project site and documentation. Applicatio
 | [User guide](usage-guide.html) | Python worker and .NET host prototype commands, plus the action and image demonstrations |
 | [Architecture](architecture.html) | Prototype boundaries and the host-worker health-check flow |
 | [API reference](api-docs.html) | Python worker, adapter, mock CLI, and .NET host details |
+
+## Languages
+
+English is the default source, and this working tree includes translated catalogs for all 17 additional locales: `zh-Hant`, `zh-Hans`, `ja`, `ko`, `fr`, `de`, `es`, `pt-BR`, `it`, `ru`, `pl`, `tr`, `ar`, `hi`, `id`, `th`, and `vi`. A locale without an available translated catalog falls back to English and announces that fallback. Arabic uses right-to-left layout.
+
+Locale files live in [`assets/locales/`](assets/locales/). `en.json` is the source dictionary: preserve its `messages` keys, translate only the matching values, and keep `{name}` placeholders intact. Set translated locale files to `"status": "translated"`; the site retains the current page and section when the visitor switches languages.
 
 ## Project status
 

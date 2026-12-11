@@ -61,7 +61,9 @@
     and figures on this page are examples") or a printed .example address gets a red dashed outline
     and <html data-placeholders="n">; an effect id in more than two sections sets <html data-fx-repeat>.
 */
+// Modified by: OpenAI-Codex
 const reduced = () => window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+const text = (key) => window.shadowPlayerI18n?.t(key) || key;
 const HERE = new URL('./', import.meta.url);
 /* kind other (a cafe, a shop, a studio, a service firm) and a place: nothing moves by itself (MO-07) */
 const kindOther = () => {
@@ -78,8 +80,12 @@ function nav() {
   const setOpen = open => {
     nav.classList.toggle('is-open', open);
     document.body.classList.toggle('nav-locked', open);
-    if (toggle) { toggle.setAttribute('aria-expanded', String(open)); toggle.innerHTML = open ? cross : bars; }
+    if (toggle) { toggle.setAttribute('aria-expanded', String(open)); toggle.setAttribute('aria-label', text(open ? 'Close navigation' : 'Open navigation')); toggle.innerHTML = open ? cross : bars; }
   };
+  setOpen(nav.classList.contains('is-open'));
+  window.addEventListener('shadowplayer:localechange', () => {
+    if (toggle) toggle.setAttribute('aria-label', text(nav.classList.contains('is-open') ? 'Close navigation' : 'Open navigation'));
+  });
   toggle?.addEventListener('click', () => setOpen(!nav.classList.contains('is-open')));
   nav.querySelectorAll('.nav__item').forEach(item => {
     if (!item.querySelector('.nav__menu')) return;
