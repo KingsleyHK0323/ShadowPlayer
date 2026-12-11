@@ -22,7 +22,7 @@
 
 ## Overview
 
-ShadowPlayer is an early-stage, source-available software project. It aims to explore learning gameplay from player demonstrations and combining machine learning with local or cloud AI models. These are project goals; the website's interactive examples explain concepts and do not operate a game or run model inference.
+ShadowPlayer is an early-stage, source-available software project. It aims to explore learning gameplay from player demonstrations and combining machine learning with local or cloud AI models. The home page includes a small k-nearest-neighbors route toy that learns from a visitor's recorded moves and corrections in browser memory; it is an illustrative website demo, not ShadowPlayer application inference, and does not operate a game.
 
 The `Website` branch hosts the static project site and documentation. Application prototypes are maintained in the [`Source_Code` branch](https://github.com/KingsleyHK0323/ShadowPlayer/tree/Source_Code). The project aims to leave game choice to the player, but compatibility with games and platforms has not been verified.
 
@@ -36,7 +36,7 @@ The `Website` branch hosts the static project site and documentation. Applicatio
     </td>
     <td width="50%">
       <h3>Illustrative interactions</h3>
-      <p>Create and replay a sample route, or step through the host-worker health-check explanation. These demonstrations do not control a game or launch the prototype processes.</p>
+      <p>Record and replay a route, then test a browser-local k-nearest-neighbors learner against a new start and correct its guesses. The architecture page also explains the host-worker health check step by step. The toy model stays in page memory; it does not control a game, launch prototype processes, or send route data to a server.</p>
     </td>
   </tr>
   <tr>
@@ -84,6 +84,8 @@ Open `http://127.0.0.1:8000/` in a browser. Press `Ctrl+C` in the terminal to st
 ## Deployment
 
 The [Website Pages workflow](.github/workflows/website-pages.yml) runs checks on pull requests and pushes to `Website`. On a push, it packages and deploys the repository root to GitHub Pages when the root `index.html` exists and the tree contains no symbolic links. A pull request runs validation without deploying.
+
+Original v4 branding assets are kept in `assets/brand/`: the PNG/ICO app icon, homepage banner, and shared Open Graph/Twitter preview. The repository-root Pages artifact includes this directory.
 
 ## Licenses
 

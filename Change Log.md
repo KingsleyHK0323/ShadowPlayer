@@ -2,8 +2,12 @@
 
 ## Unreleased
 
+- Replace the decorative header symbols on the four documentation pages with the v4 app icon.
+- Use the v4 app icon beside the responsive home wordmark while preserving its accessible name and pointer response.
+- Add a home-page route-learning demo that trains a small browser-local k-nearest-neighbors model from recorded moves, tests new starts, and accepts corrections while preserving route replay.
 - Keep the home menu control inside narrow viewports; contain long inline code and make reference tables keyboard-scrollable on small screens.
 - Add visible GitHub repository, release, Discord, and email links to the five visitor-page footers.
+- Integrate the original v4 app icon, homepage banner, and absolute Open Graph/Twitter preview image across the five visitor pages.
 - Redesign the home page around the project's actual goals and verified prototype status. Remove the former trial CTA and simulated model interface; document the host-worker health check and clearly label model connections as planned.
 - Add an accessible narrow-screen navigation menu across the home page and documentation pages.
 - Update prototype command examples and architecture notes to match the current .NET host and Python worker implementation.

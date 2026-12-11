@@ -14,3 +14,9 @@
 @media (forced-colors: active) {
   .home-wordmark[data-pointer-wordmark] .brand-mark { filter: none; }
 }
+.home-brand-banner { margin-block: 0 var(--s-8); }
+.home-brand-banner img { display: block; width: 100%; height: auto; border-radius: var(--r-md); }
+@media (max-width: 639px) {
+  .home-brand-banner { margin-bottom: var(--s-6); }
+}
+/* Modified by: OpenAI-Codex */
