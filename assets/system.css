@@ -772,6 +772,8 @@ html:not([data-tone="dark"]) :is(.frame--cta, .frame--lit, .footer--statement) {
      at most, the hero's and the bar's; copy.md rule 5, action-repeat) */
   :root:has(> body > nav.actionbar) .nav:not(.is-open) .nav__actions { display: none; }
   :root:has(> body > nav.actionbar) .nav:not(.is-open) .nav__toggle { margin-left: auto; }
+  .nav--home:not(.is-open) .nav__actions { display: none; }
+  .nav--home:not(.is-open) .nav__toggle { margin-left: auto; }
 }
 /* no script: the sheet cannot open, so the words stay in the bar (it scrolls sideways) and the dead menu button goes */
 @media (scripting: none) and (max-width: 1023px) {

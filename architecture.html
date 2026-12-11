@@ -41,6 +41,7 @@
       </article>
 
         <article class="guide-topic" id="tech-stack" data-guide-topic><p class="topic-label">Technology stack</p><h2>Components</h2>
+        <div class="table-scroll" role="region" tabindex="0" aria-label="Architecture components">
         <table>
           <thead><tr><th>Component</th><th>Technology</th><th>Location</th><th>Purpose</th></tr></thead>
           <tbody>
@@ -51,6 +52,7 @@
             <tr><td>Mock app</td><td>Python (dependency-free)</td><td><code>src/python/shadowplayer_worker/mock_app.py</code></td><td>General functional verification: screen capture, input registration, progress saving.</td></tr>
           </tbody>
         </table>
+        </div>
       </article>
 
         <article class="guide-topic" id="process-architecture" data-guide-topic><p class="topic-label">Process architecture</p><h2>Host ↔ Worker health check</h2><p>The .NET host launches <code>worker.py --health</code> as a child process. It reads the worker's JSON from standard output, checks protocol version <code>1.0.0</code>, identity <code>shadowplayer-worker-python</code>, and availability <code>available</code>, then prints a confirmation. The host does not currently exchange ongoing gameplay messages with the worker.</p>
@@ -87,6 +89,7 @@
       </article>
 
         <article class="guide-topic" id="error-codes" data-guide-topic><p class="topic-label">Error codes</p><h2>Host error codes (3–16)</h2><p>The .NET console host returns explicit integer error codes to indicate failure modes:</p>
+        <div class="table-scroll" role="region" tabindex="0" aria-label="Host error codes">
         <table>
           <thead><tr><th>Code</th><th>Meaning</th></tr></thead>
           <tbody>
@@ -95,6 +98,7 @@
             <tr><td>3–16</td><td>Host-specific failures (e.g. Python executable not found, JSON validation failure, process launch failure)</td></tr>
           </tbody>
         </table>
+        </div>
       </article>
 
         <article class="guide-topic" id="game-adapter-framework" data-guide-topic><p class="topic-label">Game adapter</p><h2>Game adapter framework</h2><p>The <code>GameAdapter</code> abstract base class defines four methods that any game integration must implement:</p>
@@ -122,6 +126,6 @@
       </div>
     </div>
   </main>
-  <footer class="site-footer"><div class="wrap footer-inner"><div><a class="footer-brand" href="./">ShadowPlayer</a><p>Gameplay software in development.</p></div><div><p>© 2026 Kingsley</p><p><a href="https://polyformproject.org/licenses/noncommercial/1.0.0">Code: PolyForm Noncommercial 1.0.0</a><br><a href="https://creativecommons.org/licenses/by-nc-sa/4.0/">Content: CC BY-NC-SA 4.0</a></p></div></div></footer>
+  <footer class="site-footer"><div class="wrap footer-inner"><div><a class="footer-brand" href="./">ShadowPlayer</a><p>Gameplay software in development.</p></div><div class="footer-contact"><p class="footer-contact-heading">Connect</p><ul class="footer-contact-list"><li><a href="https://github.com/KingsleyHK0323/ShadowPlayer">GitHub Repository</a></li><li><a href="https://github.com/KingsleyHK0323/ShadowPlayer/releases">GitHub Releases</a></li><li><a href="https://discord.gg/aaUQVJeCgC">Discord Community</a></li><li><a class="footer-contact-email" href="mailto:kingsleygithub@outlook.com">kingsleygithub@outlook.com</a></li></ul></div><div><p>© 2026 Kingsley</p><p><a href="https://polyformproject.org/licenses/noncommercial/1.0.0">Code: PolyForm Noncommercial 1.0.0</a><br><a href="https://creativecommons.org/licenses/by-nc-sa/4.0/">Content: CC BY-NC-SA 4.0</a></p></div></div></footer>
 </body>
 </html>

@@ -132,6 +132,13 @@ h1, h2, h3 { line-height: 1.12; letter-spacing: -.045em; }
 .community-links { border-top: 1px solid var(--line); }.community-links a { display: flex; min-height: 6rem; justify-content: space-between; align-items: center; gap: 1rem; padding: 1.2rem 0; border-bottom: 1px solid var(--line); text-decoration: none; }.community-links strong, .community-links small { display: block; }.community-links strong { font-size: 1.1rem; }.community-links small { margin-top: .3rem; color: var(--muted); font-size: .86rem; }.community-links > p { margin: 1.2rem 0 0; color: var(--muted); font-size: .84rem; }
 .closing { padding-block: 4.5rem; background: var(--surface-soft); border-block: 1px solid var(--line); }.closing-inner { display: flex; align-items: end; justify-content: space-between; gap: 2rem; }.closing h2 { font-size: clamp(2.2rem, 4vw, 3.5rem); }.closing p:last-child { margin: .9rem 0 0; color: var(--muted); }
 .site-footer { padding-block: 3rem; }.footer-inner { display: flex; justify-content: space-between; gap: 2rem; }.footer-brand { font-weight: 700; text-decoration: none; }.footer-inner p { margin: .5rem 0 0; color: var(--muted); font-size: .8rem; }.footer-inner > div:last-child { text-align: right; }
+.footer-contact { min-width: 0; }
+.footer-contact-heading { font-weight: 700; }
+.footer-contact-list { display: flex; flex-wrap: wrap; gap: .35rem 1rem; margin: .5rem 0 0; padding: 0; list-style: none; }
+.footer-contact-list li { min-width: 0; }
+.footer-contact-list a { display: inline-flex; align-items: center; min-height: 44px; overflow-wrap: anywhere; }
+.footer-contact-email { display: inline-block; max-width: 100%; overflow-wrap: anywhere; }
+/* Modified by: OpenAI-Codex */
 .guide-main { padding-block: 4rem 7rem; }.guide-heading { max-width: 46rem; }.back-link { display: inline-block; margin-bottom: 3rem; color: var(--muted); font-size: .9rem; font-weight: 600; text-decoration: none; }.guide-heading h1 { margin-bottom: 1.2rem; font-size: clamp(3rem, 6vw, 5rem); font-weight: 650; }.guide-heading > p:last-child { max-width: 38rem; color: var(--muted); font-size: 1.1rem; }
 .guide-layout { display: grid; grid-template-columns: 13rem minmax(0, 1fr); gap: clamp(3rem, 8vw, 8rem); margin-top: 4rem; }.guide-aside { align-self: start; position: sticky; top: 2rem; }.guide-aside p { margin-bottom: .7rem; font-size: .8rem; font-weight: 700; }.guide-aside nav { display: grid; gap: .1rem; }.guide-aside a { padding: .5rem 0; color: var(--muted); font-size: .9rem; text-decoration: none; }.guide-aside a:hover { color: var(--accent); }
 .guide-content { min-width: 0; max-width: 48rem; }.guide-search { margin-bottom: 2.5rem; }.guide-search label { display: block; margin-bottom: .5rem; font-size: .9rem; font-weight: 700; }.search-field { display: flex; align-items: center; gap: .75rem; padding: 0 1rem; border: 1px solid var(--line); border-radius: .7rem; background: var(--surface); }.search-field:focus-within { outline: 3px solid var(--ring); outline-offset: 3px; }.search-field span { color: var(--muted); font-size: 1.6rem; }.search-field input { width: 100%; min-height: 3.3rem; border: 0; outline: 0; background: transparent; color: var(--ink); }.search-status, .no-results { margin: .5rem 0 0; color: var(--muted); font-size: .84rem; }
@@ -271,6 +278,7 @@ body { background: var(--bg); color: var(--ink); font-family: "Chivo", system-ui
 .resource-card h3 { margin-bottom: .75rem; color: var(--ink); font-size: 1.25rem; }
 .resource-card p { margin-bottom: 1rem; color: var(--muted); }
 .guide-topic pre {
+  min-width: 0;
   max-width: 100%;
   overflow-x: auto;
   padding: 1rem;
@@ -279,6 +287,12 @@ body { background: var(--bg); color: var(--ink); font-family: "Chivo", system-ui
   background: var(--surface);
   color: var(--ink);
 }
+.guide-topic code { overflow-wrap: anywhere; }
+.guide-topic pre code { overflow-wrap: normal; }
+.table-scroll { max-width: 100%; overflow-x: auto; overscroll-behavior-x: contain; }
+.table-scroll > table { width: 100%; min-width: 36rem; }
+.table-scroll:focus-visible { outline: 3px solid var(--ring); outline-offset: 3px; }
+/* Modified by: OpenAI-Codex */
 @media (max-width: 48rem) {
   .header-inner { gap: .3rem 1rem; padding-block: .75rem; }
   .brand { flex: 1; }

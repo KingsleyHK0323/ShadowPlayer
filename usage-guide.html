@@ -42,6 +42,7 @@
         <article class="guide-topic" id="overview" data-guide-topic><p class="topic-label">Overview</p><h2>What this guide covers</h2><p>ShadowPlayer aims to explore machine learning and AI for gameplay assistance, with planned support for local and cloud AI models. This guide documents command-line prototypes in the <code>src/python/shadowplayer_worker</code> and <code>src/dotnet/ShadowPlayer.Host</code> directories of the source repository. These prototypes are not a runnable application.</p></article>
 
         <article class="guide-topic" id="python-worker" data-guide-topic><p class="topic-label">Python worker</p><h2>Worker commands</h2><p>From the root of a source checkout, run the Python worker with <code>python src/python/shadowplayer_worker/worker.py &lt;command&gt;</code>.</p>
+        <div class="table-scroll" role="region" tabindex="0" aria-label="Python worker commands">
         <table>
           <thead><tr><th>Command</th><th>Purpose</th><th>Exit code</th></tr></thead>
           <tbody>
@@ -53,6 +54,7 @@
             <tr><td>(no arguments)</td><td>Prints help text.</td><td>2</td></tr>
           </tbody>
         </table>
+        </div>
         <p class="example"><strong>Example:</strong> <code>python src/python/shadowplayer_worker/worker.py --health</code> outputs <code>{"protocol_version":"1.0.0","worker_identity":"shadowplayer-worker-python","availability_status":"available"}</code>.</p>
         <p><em>Note: Game capture, input registration, and progress saving use a mock/test application. They are not bound to any specific game.</em></p>
       </article>
@@ -65,6 +67,7 @@ dotnet run --project src/dotnet/ShadowPlayer.Host/ShadowPlayer.Host.csproj -- $p
       </article>
 
         <article class="guide-topic" id="data-export" data-guide-topic><p class="topic-label">Data export</p><h2>Exporting user data</h2><p>The export tool is located at <code>src/python/shadowplayer_worker/export_data.py</code>. It creates a local ZIP archive of all user data and optionally verifies archive integrity.</p>
+        <div class="table-scroll" role="region" tabindex="0" aria-label="Data export commands">
         <table>
           <thead><tr><th>Command</th><th>Purpose</th></tr></thead>
           <tbody>
@@ -72,6 +75,7 @@ dotnet run --project src/dotnet/ShadowPlayer.Host/ShadowPlayer.Host.csproj -- $p
             <tr><td><code>--verify &lt;archive.zip&gt;</code></td><td>Validates ZIP archive integrity and reports <code>valid:true</code> or <code>valid:false</code>.</td></tr>
           </tbody>
         </table>
+        </div>
         <p><strong>Important:</strong> Export archives are not encrypted. This is a command-line prototype; no management panel is available.</p>
       </article>
 
@@ -222,6 +226,6 @@ dotnet run --project src/dotnet/ShadowPlayer.Host/ShadowPlayer.Host.csproj -- $p
       </div>
     </div>
   </main>
-  <footer class="site-footer"><div class="wrap footer-inner"><div><a class="footer-brand" href="./">ShadowPlayer</a><p>Gameplay software in development.</p></div><div><p>© 2026 Kingsley</p><p><a href="https://polyformproject.org/licenses/noncommercial/1.0.0">Code: PolyForm Noncommercial 1.0.0</a><br><a href="https://creativecommons.org/licenses/by-nc-sa/4.0/">Content: CC BY-NC-SA 4.0</a></p></div></div></footer>
+  <footer class="site-footer"><div class="wrap footer-inner"><div><a class="footer-brand" href="./">ShadowPlayer</a><p>Gameplay software in development.</p></div><div class="footer-contact"><p class="footer-contact-heading">Connect</p><ul class="footer-contact-list"><li><a href="https://github.com/KingsleyHK0323/ShadowPlayer">GitHub Repository</a></li><li><a href="https://github.com/KingsleyHK0323/ShadowPlayer/releases">GitHub Releases</a></li><li><a href="https://discord.gg/aaUQVJeCgC">Discord Community</a></li><li><a class="footer-contact-email" href="mailto:kingsleygithub@outlook.com">kingsleygithub@outlook.com</a></li></ul></div><div><p>© 2026 Kingsley</p><p><a href="https://polyformproject.org/licenses/noncommercial/1.0.0">Code: PolyForm Noncommercial 1.0.0</a><br><a href="https://creativecommons.org/licenses/by-nc-sa/4.0/">Content: CC BY-NC-SA 4.0</a></p></div></div></footer>
 </body>
 </html>

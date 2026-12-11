@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Keep the home menu control inside narrow viewports; contain long inline code and make reference tables keyboard-scrollable on small screens.
+- Add visible GitHub repository, release, Discord, and email links to the five visitor-page footers.
 - Redesign the home page around the project's actual goals and verified prototype status. Remove the former trial CTA and simulated model interface; document the host-worker health check and clearly label model connections as planned.
 - Add an accessible narrow-screen navigation menu across the home page and documentation pages.
 - Update prototype command examples and architecture notes to match the current .NET host and Python worker implementation.
