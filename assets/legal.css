@@ -1,0 +1,76 @@
+/* OpenAI-Codex_policies, OpenAI-Codex */
+.policy-language { display: flex; flex-wrap: wrap; max-width: 100%; overflow-wrap: anywhere; }
+.policy-language .locale-picker { flex-wrap: wrap; }
+.policy-language .locale-picker select { border-color: var(--muted); }
+.policy-storage code { direction: ltr; unicode-bidi: isolate; }
+.policy-header { border-bottom: 1px solid var(--line); }
+.policy-bar, .policy-footer nav {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: .75rem 1.5rem;
+}
+.policy-bar { justify-content: space-between; padding-block: 1.25rem; }
+.policy-main, .policy-footer { overflow-wrap: anywhere; }
+.policy-intro { padding-block: clamp(2.5rem, 7vw, 6rem); }
+.policy-intro h1 {
+  margin: .65rem 0 1rem;
+  font-size: clamp(2.5rem, 7vw, 5.75rem);
+  line-height: 1.04;
+  letter-spacing: -.055em;
+  font-weight: 600;
+}
+.policy-intro p { margin: 0; max-width: 54ch; color: var(--muted); font-size: clamp(1.05rem, 2vw, 1.3rem); }
+.policy-intro .policy-date { color: var(--accent); font: 500 .87rem/1.6 "Chivo Mono", monospace; }
+.policy-layout {
+  display: grid;
+  grid-template-columns: minmax(15rem, 1fr) minmax(0, 2.5fr);
+  gap: clamp(2rem, 6vw, 6rem);
+  align-items: start;
+}
+.policy-index { border-top: 1px solid var(--line); padding-top: 1.25rem; }
+.policy-index ol { list-style: decimal-leading-zero; padding-inline-start: 2rem; margin: 0; }
+.policy-index li::marker { font: .8rem "Chivo Mono", monospace; color: var(--accent); }
+.policy-index a { display: block; padding: .65rem .25rem; text-decoration: none; }
+.policy-index a:hover, .policy-index a:focus-visible { text-decoration: underline; }
+@media (min-width: 54rem) and (min-height: 38rem) {
+  .policy-index { position: sticky; top: 1rem; max-height: calc(100vh - 2rem); overflow-y: auto; }
+}
+.policy-text { max-width: 70ch; line-height: 1.75; }
+.policy-text section { border-top: 1px solid var(--line); padding-block: 2rem 2.5rem; }
+.policy-text section:target { border-top-color: var(--accent); }
+.policy-text h2 { font-size: clamp(1.7rem, 3.4vw, 2.5rem); letter-spacing: -.035em; line-height: 1.15; margin: 0 0 1.25rem; }
+.policy-text h3 { margin: 1.6rem 0 .5rem; font-size: 1.18rem; line-height: 1.35; }
+.policy-text p, .policy-text ul, .policy-storage dd { color: var(--muted); margin: 0 0 1rem; }
+.policy-text ul { padding-inline-start: 1.4rem; }
+.policy-text li + li { margin-block-start: .75rem; }
+.policy-text strong, .policy-storage dt { font-weight: 600; color: var(--ink); }
+.policy-text a, .policy-footer nav a { color: var(--accent); }
+.policy-text a:hover, .policy-footer nav a:hover { text-decoration-thickness: .16em; }
+.policy-storage { padding: 1.25rem; background: var(--surface-soft); border-radius: .8rem; }
+.policy-storage dd:last-child { margin-bottom: 0; }
+.policy-storage code { color: var(--ink); font-size: .92em; }
+.policy-settings {
+  min-height: 44px;
+  padding: .6rem 1rem;
+  color: var(--on-accent);
+  background: var(--accent);
+  border: 1px solid transparent;
+  border-radius: .5rem;
+  cursor: pointer;
+  font-weight: 600;
+}
+.policy-settings:hover { background: var(--accent-hover); }
+.policy-top { display: inline-block; padding-block: .75rem; }
+.policy-footer { margin-top: 3rem; border-top: 1px solid var(--line); padding-block: 1rem 3rem; font-size: .94rem; }
+.policy-footer .brand-mark { width: 26px; height: 26px; }
+.policy-footer nav a { padding-block: .45rem; }
+@media (max-width: 53.99rem) {
+  .policy-layout { grid-template-columns: minmax(0, 1fr); }
+  .policy-index ol { columns: 2 14rem; column-gap: 3rem; }
+  .policy-index li { break-inside: avoid; }
+  .policy-text section { padding-block: 1.6rem; }
+}
+@media (scripting: none) {
+  .policy-settings { display: none; }
+}

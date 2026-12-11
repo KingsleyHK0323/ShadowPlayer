@@ -23,11 +23,12 @@
   <link rel="icon" href="assets/brand/shadowplayer-app-icon.ico" type="image/x-icon">
   <link rel="icon" href="assets/brand/shadowplayer-app-icon.png" type="image/png" sizes="1254x1254">
   <link rel="apple-touch-icon" href="assets/brand/shadowplayer-app-icon.png">
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Chivo:wght@400..700&family=Chivo+Mono:wght@400..500&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="assets/site.css">
   <script type="module" src="assets/i18n-boot.js"></script>
+  <!-- OpenAI-Codex_links -->
+  <link rel="stylesheet" href="assets/legal-links.css">
+  <link rel="stylesheet" href="assets/privacy.css">
+  <script src="assets/privacy.js"></script>
 </head>
 <body>
   <!-- Page plan: software documentation; candy-on-black palette with cyan signals and Chivo type shared with the home page. -->
@@ -104,6 +105,18 @@ dotnet run --project src/dotnet/ShadowPlayer.Host/ShadowPlayer.Host.csproj -- $p
       </div>
     </div>
   </main>
-  <footer class="site-footer"><div class="wrap footer-inner"><div><a class="footer-brand" href="./">ShadowPlayer</a><p>Gameplay software in development.</p></div><div class="footer-contact"><p class="footer-contact-heading">Connect</p><ul class="footer-contact-list"><li><a href="https://github.com/KingsleyHK0323/ShadowPlayer">GitHub Repository</a></li><li><a href="https://github.com/KingsleyHK0323/ShadowPlayer/releases">GitHub Releases</a></li><li><a href="https://discord.gg/aaUQVJeCgC">Discord Community</a></li><li><a class="footer-contact-email" href="mailto:kingsleygithub@outlook.com">kingsleygithub@outlook.com</a></li></ul></div><div><p>Copyright © 2026 Kingsley (<a href="https://github.com/KingsleyHK0323">@KingsleyHK0323</a>)</p><p><a href="https://polyformproject.org/licenses/noncommercial/1.0.0">Code: PolyForm Noncommercial 1.0.0</a><br><a href="https://creativecommons.org/licenses/by-nc-sa/4.0/">Content: CC BY-NC-SA 4.0</a></p></div></div></footer>
+  <footer class="site-footer"><div class="wrap footer-inner"><div><!-- OpenAI-Codex_footer_icon --><a class="footer-brand" href="./"><img class="brand-mark" src="assets/brand/shadowplayer-app-icon.png" alt="" aria-hidden="true" width="26" height="26"><span>ShadowPlayer</span></a><p>Gameplay software in development.</p></div><div class="footer-contact"><p class="footer-contact-heading">Connect</p><ul class="footer-contact-list"><li><a href="https://github.com/KingsleyHK0323/ShadowPlayer">GitHub Repository</a></li><li><a href="https://github.com/KingsleyHK0323/ShadowPlayer/releases">GitHub Releases</a></li><li><a href="https://discord.gg/aaUQVJeCgC">Discord Community</a></li><li><a class="footer-contact-email" href="mailto:kingsleygithub@outlook.com">kingsleygithub@outlook.com</a></li></ul></div><div><p>Copyright © 2026 Kingsley (<a href="https://github.com/KingsleyHK0323">@KingsleyHK0323</a>)</p><p><a href="https://polyformproject.org/licenses/noncommercial/1.0.0">Code: PolyForm Noncommercial 1.0.0</a><br><a href="https://creativecommons.org/licenses/by-nc-sa/4.0/">Content: CC BY-NC-SA 4.0</a></p></div></div>
+    <nav class="wrap legal-links" aria-label="Legal and privacy">
+      <a href="legal.html#terms">Terms of use</a>
+      <a href="legal.html#privacy">Privacy policy</a>
+      <a href="legal.html#cookies">Cookie policy</a>
+      <a href="legal.html#disclaimer">Disclaimer</a>
+      <a href="legal.html#copyright">Copyright and licensing</a>
+      <a href="legal.html#community">Community guidelines</a>
+      <a href="legal.html#affiliate">Affiliate disclosure</a>
+      <a href="legal.html#accessibility">Accessibility statement</a>
+      <button type="button" data-privacy-settings hidden>Privacy settings</button>
+    </nav>
+  </footer>
 </body>
 </html>

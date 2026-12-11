@@ -2,7 +2,17 @@
 
 ## Unreleased
 
+- Localize all eight policy sections in 18 languages, preserve original link destinations and fall back to English if a translation cannot load. <!-- OpenAI-Codex -->
+
+- Add a legal center, direct footer links and reversible choices for preference storage and remote fonts. Keep optional features off until selected. <!-- OpenAI-Codex -->
+
+- Use the ShadowPlayer app icon in the homepage and documentation footers. <!-- OpenAI-Codex_footer_icon -->
+
+- Wrap long route playback labels on narrow screens while preserving 44px grid cells. <!-- OpenAI-Codex_routefix -->
+
 - Add shared language switching for 18 locales with a 492-key English source dictionary, translated catalogs, RTL support, and locale-aware diagrams, page interactions, and documentation search. <!-- OpenAI-Codex -->
+- Fix translated navigation wrapping, RTL route-grid coordinates, translated obstacle labels, and diagram rerendering after locale changes. <!-- OpenAI-Codex -->
+- Refresh the guide's active topic filter after locale changes and allow long mobile calls to action and locale status text to wrap within the viewport. <!-- OpenAI-Codex -->
 - Fix 320px overflow from the home closing footer grid and documentation titles without clipping page content. <!-- OpenAI-Codex -->
 - Add a GitHub profile link to the copyright notice on all five pages. <!-- OpenAI-Codex_footer -->
 - Let the home route-demo section grow beyond one screen on wide viewports so following sections no longer cover its board and controls.

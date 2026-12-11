@@ -14,6 +14,7 @@
 .route-board-panel { min-width: 0; }
 .route-board-label {
   display: flex;
+  direction: ltr;
   justify-content: space-between;
   gap: .5rem;
   margin: 0 0 .75rem;
@@ -24,6 +25,7 @@
 .route-board-label span:first-child { color: var(--accent); }
 .route-grid {
   display: grid;
+  direction: ltr;
   grid-template-columns: repeat(6, minmax(44px, 1fr));
   gap: 3px;
   width: min(100%, 27rem);
@@ -96,13 +98,15 @@
 .route-learning-status { min-height: 3.4em; margin: 0; color: var(--ink); font-size: .88rem; }
 .route-learning-note { margin-top: -.45rem; }
 @media (max-width: 48rem) {
-  .route-demo { grid-template-columns: 1fr; gap: 1.25rem; }
+  /* OpenAI-Codex_routefix: Let translated playback labels wrap inside the panel. */
+  .route-demo { grid-template-columns: minmax(0, 1fr); gap: 1.25rem; }
+  .route-button-row button { min-width: 0; max-width: 100%; height: auto; white-space: normal; overflow-wrap: anywhere; }
   .route-controls { gap: .85rem; }
 }
 @media (max-width: 24rem) {
   .route-demo { padding: 0; border: 0; border-radius: 0; background: transparent; }
   .route-grid { gap: 1px; }
-  .route-button-row { display: grid; grid-template-columns: 1fr; }
+  .route-button-row { display: grid; grid-template-columns: minmax(0, 1fr); }
   .route-learning { padding: .75rem; }
   .route-learning-stats { gap: .35rem; }
   .route-learning-stats div { padding: .45rem; }

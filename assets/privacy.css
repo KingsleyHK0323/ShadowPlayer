@@ -1,0 +1,57 @@
+/* OpenAI-Codex_consent */
+.sp-privacy {
+  background: #101a1c;
+  color: #f4fbfb;
+  border-block-end: 1px solid #496265;
+  padding: 1rem clamp(1rem, 4vw, 4rem);
+  font: 400 1rem/1.5 system-ui, sans-serif;
+  overflow-wrap: anywhere;
+  text-align: start;
+  color-scheme: dark;
+}
+.nav + .sp-privacy { padding-block-start: calc(var(--nav, 4rem) + 1rem); }
+.sp-privacy[hidden], .sp-privacy [hidden] { display: none; }
+.sp-privacy-inner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 1rem 2rem;
+  max-width: 80rem;
+  margin-inline: auto;
+}
+.sp-privacy-inner > div:first-child { flex: 1 1 26rem; min-width: 0; }
+.sp-privacy h2 { font: 650 1.1rem/1.4 system-ui, sans-serif; letter-spacing: normal; margin: 0 0 .25rem; color: inherit; }
+.sp-privacy p { margin: 0; font: inherit; color: #d7e6e8; }
+.sp-privacy a { color: #93f1f7; text-decoration: underline; text-underline-offset: .18em; }
+.sp-privacy-actions, #sp-privacy-options:not([hidden]), .sp-privacy-error {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .625rem;
+  min-width: 0;
+}
+#sp-privacy-options:not([hidden]), .sp-privacy-error:not([hidden]) {
+  flex-basis: 100%;
+  border-block-start: 1px solid #496265;
+  padding-block-start: .875rem;
+}
+.sp-privacy label { display: inline-flex; align-items: center; gap: .6rem; min-height: 44px; margin-inline-end: .75rem; cursor: pointer; }
+.sp-privacy input { width: 1.2rem; height: 1.2rem; margin: 0; flex: none; accent-color: #93f1f7; }
+.sp-privacy button {
+  border-radius: .5rem;
+  border: 1px solid #93f1f7;
+  padding: .625rem .875rem;
+  color: #93f1f7;
+  background: transparent;
+  font: 600 .9375rem/1.4 system-ui, sans-serif;
+  min-height: 44px;
+  max-width: 100%;
+  white-space: normal;
+  cursor: pointer;
+}
+.sp-privacy button:hover { background: #93f1f7; color: #101a1c; }
+.sp-privacy :focus-visible { outline: 3px solid #fff; outline-offset: 3px; }
+.sp-privacy :is(a, button, input, h2) { scroll-margin-block: calc(var(--nav, 4rem) + .75rem); }
+@media (max-width: 34rem) {
+  .sp-privacy-actions, .sp-privacy button, .sp-privacy label { flex: 1 1 100%; }
+}

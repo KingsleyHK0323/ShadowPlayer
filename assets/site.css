@@ -172,6 +172,25 @@ h1, h2, h3 { line-height: 1.12; letter-spacing: -.045em; }
 html[dir="rtl"] .theme-picker, html[dir="rtl"] .locale-picker { direction: rtl; }
 html[dir="rtl"] .site-nav { text-align: right; }
 html[dir="rtl"] .back-link { direction: rtl; }
+
+/* Modified by: OpenAI-Codex */
+.header-inner, .site-nav, .guide-layout, .guide-content, .guide-topic { min-width: 0; }
+.site-nav { flex-wrap: wrap; }
+.site-nav a {
+  min-width: 0;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  hyphens: auto;
+}
+.theme-picker, .locale-picker { min-width: 0; max-width: 100%; }
+.locale-picker { white-space: normal; }
+.guide-aside nav { min-width: 0; }
+.guide-aside a { min-width: 0; max-width: 100%; overflow-wrap: anywhere; hyphens: auto; }
+.guide-heading :is(h1, p), .guide-topic :is(h2, h3, p, li) { min-width: 0; overflow-wrap: anywhere; hyphens: auto; }
+.doc-search-trigger { min-width: 0; white-space: normal; overflow-wrap: anywhere; text-align: start; }
+.doc-search-trigger > span:nth-child(2) { min-width: 0; overflow-wrap: anywhere; }
+.footer-inner > div { min-width: 0; }
 @media (prefers-reduced-motion: no-preference) {
   a, select { transition: color .16s ease, background-color .16s ease, border-color .16s ease; }
 }
@@ -265,6 +284,9 @@ html[dir="rtl"] .back-link { direction: rtl; }
 body { background: var(--bg); color: var(--ink); font-family: "Chivo", system-ui, sans-serif; }
 .site-header { background: var(--bg); border-color: var(--line); }
 .brand, .footer-brand { color: var(--ink); }
+/* OpenAI-Codex_footer_icon */
+.footer-brand { display: inline-flex; align-items: center; gap: .45rem; }
+.footer-brand .brand-mark { width: 26px; height: 26px; flex: none; }
 .brand-mark { color: var(--accent); }
 .site-nav a { min-height: 44px; }
 .guide-aside { position: static; }

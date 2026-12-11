@@ -1,0 +1,54 @@
+/* OpenAI-Codex_links */
+footer.closing#contact,
+footer.closing#contact > .wrap {
+  height: auto;
+}
+
+footer.closing#contact > .wrap {
+  grid-template-rows: auto auto;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+footer .legal-links {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .25rem 1.25rem;
+  min-inline-size: 0;
+  border-block-start: 1px solid var(--line);
+  padding-block-start: 1rem;
+  font-size: .875rem;
+  line-height: 1.5;
+}
+
+.site-footer .legal-links { margin-block-start: 2rem; }
+
+footer .legal-links > :is(a, button) {
+  display: inline-flex;
+  align-items: center;
+  min-block-size: 2.75rem;
+  max-inline-size: 100%;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+  text-align: start;
+  text-underline-offset: .25em;
+  text-decoration: none;
+}
+
+footer .legal-links > button {
+  background: transparent;
+  border: 0;
+  padding: 0;
+  color: var(--accent);
+  font: inherit;
+  cursor: pointer;
+}
+
+footer .legal-links > button[hidden] { display: none; }
+footer .legal-links > :is(a, button):is(:hover, :focus-visible),
+.lens-privacy-link { text-decoration: underline; }
+
+footer .legal-links > :focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 3px;
+}

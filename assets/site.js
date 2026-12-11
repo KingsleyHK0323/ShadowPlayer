@@ -24,7 +24,7 @@
   if (themePicker && themeSelect) {
     let savedTheme = "system";
     try {
-      savedTheme = localStorage.getItem(themeKey) || "system";
+      if (window.shadowPrivacy?.preferences) savedTheme = localStorage.getItem(themeKey) || "system";
     } catch {
       // The current page remains usable when browser storage is blocked.
     }
@@ -33,13 +33,13 @@
     themeSelect.addEventListener("change", () => {
       applyTheme(themeSelect.value);
       try {
-        localStorage.setItem(themeKey, themeSelect.value);
+        if (window.shadowPrivacy?.preferences) localStorage.setItem(themeKey, themeSelect.value);
       } catch {
         // Keep the selected theme for this page.
       }
     });
     window.addEventListener("storage", (event) => {
-      if (event.key === themeKey) applyTheme(event.newValue);
+      if (window.shadowPrivacy?.preferences && event.key === themeKey) applyTheme(event.newValue);
     });
     systemScheme.addEventListener("change", () => {
       if (root.dataset.theme === "system") applyTheme("system");
@@ -83,6 +83,7 @@
   const searchStatus = document.querySelector("[data-search-status]");
   const noResults = document.querySelector("[data-no-results]");
   const topics = Array.from(document.querySelectorAll("[data-guide-topic]"));
+  let refilterTopics = null;
 
   if (search && searchContainer && searchStatus && noResults && topics.length) {
     function filterTopics() {
@@ -99,6 +100,7 @@
         : t("Searches the topics on this page.");
     }
 
+    refilterTopics = filterTopics;
     search.addEventListener("input", filterTopics);
     document.querySelectorAll(".guide-aside a").forEach((link) => {
       link.addEventListener("click", () => {
@@ -305,7 +307,7 @@
       results.setAttribute("aria-label", t("Matching sections"));
       hint.textContent = t("Searches this page only. Press Escape to close. Shortcut: Ctrl/Cmd+K.");
       refreshSearchItems();
-      if (search) filterTopics();
+      if (search && refilterTopics) refilterTopics();
       renderSearchResults();
     });
     searchDialog.addEventListener("close", () => {

@@ -24,6 +24,7 @@ const localeStorageKey = "shadowplayer-locale";
 const textSources = new WeakMap();
 const attributeSources = new WeakMap();
 const diagramSources = new WeakMap();
+const diagramHostSources = new WeakMap();
 const localeCache = new Map();
 let english = null;
 let currentLocale = null;
@@ -94,25 +95,47 @@ function translateAttributes(locale) {
   });
 }
 
+function localizeDiagramJSON(source, locale) {
+  try {
+    const visit = (value, parentKey = "") => {
+      if (Array.isArray(value)) return value.map((item) => visit(item, parentKey));
+      if (!value || typeof value !== "object") {
+        if (["alt", "label", "meta"].includes(parentKey) && typeof value === "string") {
+          return locale.messages[value] ?? english.messages[value] ?? value;
+        }
+        return value;
+      }
+      return Object.fromEntries(Object.entries(value).map(([key, child]) => [key, visit(child, key)]));
+    };
+    return JSON.stringify(visit(JSON.parse(source)));
+  } catch {
+    return source;
+  }
+}
+
+function syncDiagramHost(host, source, locale) {
+  const localized = localizeDiagramJSON(source, locale);
+  host.dataset.diagram = localized;
+  try {
+    const spec = JSON.parse(localized);
+    if (typeof spec.alt === "string" && spec.alt) host.setAttribute("aria-label", spec.alt);
+  } catch { /* Keep the library's fallback handling for invalid diagram data. */ }
+}
+
 function translateDiagramScripts(locale) {
   document.querySelectorAll('script[type="application/json"]').forEach((script) => {
     if (!diagramSources.has(script)) diagramSources.set(script, script.textContent);
-    try {
-      const diagram = JSON.parse(diagramSources.get(script));
-      const visit = (value, parentKey = "") => {
-        if (Array.isArray(value)) return value.map((item) => visit(item, parentKey));
-        if (!value || typeof value !== "object") {
-          if (["alt", "label", "meta"].includes(parentKey) && typeof value === "string") {
-            return locale.messages[value] ?? english.messages[value] ?? value;
-          }
-          return value;
-        }
-        return Object.fromEntries(Object.entries(value).map(([key, child]) => [key, visit(child, key)]));
-      };
-      script.textContent = JSON.stringify(visit(diagram));
-    } catch {
-      script.textContent = diagramSources.get(script);
-    }
+    const source = diagramSources.get(script);
+    const host = script.closest("[data-diagram]");
+    if (host && !diagramHostSources.has(host)) diagramHostSources.set(host, source);
+    script.textContent = localizeDiagramJSON(source, locale);
+    if (host) syncDiagramHost(host, source, locale);
+  });
+
+  document.querySelectorAll("[data-diagram]").forEach((host) => {
+    if (host.querySelector(':scope > script[type="application/json"]')) return;
+    const source = diagramHostSources.get(host);
+    if (source) syncDiagramHost(host, source, locale);
   });
 }
 
@@ -120,7 +143,7 @@ function translateDocument(locale) {
   const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
   let node;
   while ((node = walker.nextNode())) {
-    if (node.parentElement?.closest("script, style, code, pre")) continue;
+    if (node.parentElement?.closest("script, style, code, pre, .sp-privacy, [data-policy]")) continue;
     replaceTextNode(node, locale);
   }
   if (!textSources.has(document.querySelector("title")?.firstChild) && document.querySelector("title")?.firstChild) {
@@ -148,7 +171,7 @@ function prepareStableAnchors() {
 }
 
 function createPicker() {
-  const host = document.querySelector(".theme-picker") || document.querySelector(".nav__actions");
+  const host = document.querySelector(".policy-language, .theme-picker, .nav__actions");
   if (!host) return;
   const wrapper = document.createElement("label");
   wrapper.className = "locale-picker";
@@ -177,9 +200,12 @@ function createPicker() {
 async function selectLocale(requested, persist) {
   const requestId = ++localeRequestId;
   const requestedEntry = localeCatalog.find((item) => item.code === requested) || localeCatalog[0];
-  const loaded = await fetchLocale(requestedEntry.code);
+  const [loaded, policy] = await Promise.all([
+    fetchLocale(requestedEntry.code),
+    loadPolicy ? loadPolicy(requestedEntry.code) : true,
+  ]);
   if (requestId !== localeRequestId) return;
-  const isAvailable = Boolean(loaded && ["complete", "source-complete", "translated"].includes(loaded.status));
+  const isAvailable = Boolean(policy && loaded && ["complete", "source-complete", "translated"].includes(loaded.status));
   const resolved = isAvailable ? loaded : english;
   const scrollY = window.scrollY;
   const currentHash = window.location.hash;
@@ -188,10 +214,11 @@ async function selectLocale(requested, persist) {
   document.documentElement.lang = resolved.locale;
   document.documentElement.dir = resolved.dir;
   translateDocument(resolved);
+  if (loadPolicy) (isAvailable ? policy : englishPolicy)();
   if (pickerLabel) pickerLabel.firstChild.nodeValue = message("Language");
   if (picker) picker.setAttribute("aria-label", message("Choose language"));
   if (picker) picker.value = currentRequestedLocale;
-  if (persist) {
+  if (persist && window.shadowPrivacy?.preferences) {
     try { localStorage.setItem(localeStorageKey, currentRequestedLocale); } catch { /* Keep the locale for this page. */ }
   }
   if (liveStatus) liveStatus.textContent = !isAvailable && requestedEntry.code !== "en"
@@ -210,14 +237,17 @@ async function selectLocale(requested, persist) {
   });
 }
 
-export async function initI18n() {
+let loadPolicy, englishPolicy;
+export async function initI18n(policyLoader) {
+  loadPolicy = policyLoader;
+  if (loadPolicy) englishPolicy = await loadPolicy("en");
   english = await fetchLocale("en");
   if (!english) return;
   prepareStableAnchors();
   currentLocale = english;
   createPicker();
   let saved = "en";
-  try { saved = localStorage.getItem(localeStorageKey) || "en"; } catch { /* English remains the default. */ }
+  try { if (window.shadowPrivacy?.preferences) saved = localStorage.getItem(localeStorageKey) || "en"; } catch { /* English remains the default. */ }
   await selectLocale(saved, false);
 }
 

@@ -7,9 +7,15 @@
 */
 import dg from './diagram.js';
 
-const go = () => dg.auto(document);
+let renderVersion = 0;
+const go = () => {
+  const version = ++renderVersion;
+  void dg.auto(document).then(() => {
+    if (version !== renderVersion) go();
+  });
+};
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', go, { once: true });
 else go();
 
 // Modified by: OpenAI-Codex
-window.addEventListener('shadowplayer:localechange', () => { void dg.auto(document); });
+window.addEventListener('shadowplayer:localechange', go);

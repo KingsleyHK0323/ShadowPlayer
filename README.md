@@ -91,6 +91,10 @@ python -m http.server 8000 --bind 127.0.0.1
 
 Open `http://127.0.0.1:8000/` in a browser. Press `Ctrl+C` in the terminal to stop the preview server. See the [Python `http.server` documentation](https://docs.python.org/3/library/http.server.html).
 
+## Website policies
+
+The [legal and privacy page](legal.html) covers terms, privacy, browser storage, disclaimers, licensing, community rules, affiliate disclosures and accessibility. Use **Privacy settings** in the footer to change optional preferences and Google Fonts access independently. Without permission, the site uses fallback fonts and language and theme changes apply only to the current page. The policy page uses an English HTML fallback and 17 translations in `assets/policies/`. Its language picker uses the shared site preference. Numbered pairs such as `[1]…[/1]` preserve links and formatting from the English template. Keep the English catalog and HTML in sync. Review the policies and translations before publication.
+
 ## Deployment
 
 The [Website Pages workflow](.github/workflows/website-pages.yml) runs checks on pull requests and pushes to `Website`. On a push, it packages and deploys the repository root to GitHub Pages when the root `index.html` exists and the tree contains no symbolic links. A pull request runs validation without deploying.

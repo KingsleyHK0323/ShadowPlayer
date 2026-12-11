@@ -203,6 +203,12 @@
     const visited = new Set(route);
     const current = mode === "select" ? focusCursor : mode === "testing" ? testPosition : player;
     cells.forEach((cell, index) => {
+      if (walls.has(index)) {
+        const row = Math.floor(index / columns) + 1;
+        const column = index % columns + 1;
+        cell.setAttribute("aria-label", t("Blocked tile, row {row}, column {column}", { row, column }));
+        return;
+      }
       const isTestPosition = mode === "testing" && index === testPosition;
       const isSuggested = mode === "testing" && prediction && prediction.next === index;
       cell.classList.toggle("is-start", index === start);
