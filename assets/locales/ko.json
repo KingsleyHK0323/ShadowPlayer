@@ -160,7 +160,7 @@
     "The project aims to support local and cloud AI models, including use alongside machine learning. Integration, provider support, credentials, and configuration are not implemented or verified.": "로컬 및 클라우드 AI 모델을 지원하고 머신러닝과 함께 사용할 수 있도록 할 계획입니다. 연동, 제공업체 지원, 인증 정보 처리 및 구성은 아직 구현하거나 검증하지 않았습니다.",
     "There are no model setup instructions or API settings to configure yet.": "현재 모델 설정 안내나 구성 가능한 API 설정은 없습니다.",
     "Platforms and games": "플랫폼 및 게임",
-    "Windows is the initial target. The project aims not to restrict players to particular games, but no operating system or game compatibility has been verified.": "첫 지원 대상은 Windows입니다. 플레이어가 게임을 자유롭게 선택할 수 있도록 하는 것이 목표이지만 아직 운영 체제나 게임 호환성을 검증하지 않았습니다.",
+    "Windows 10 and Windows 11 are the initial target versions. Compatibility with either version or any game has not been verified. Future Windows releases will be evaluated individually before compatibility is claimed. The project aims to avoid a game whitelist; this remains a goal, not a verified capability. Linux is a future plan, not a current target, and has not been tested.": "Windows 10과 Windows 11이 초기 대상 버전입니다. 두 버전 모두와 모든 게임의 호환성은 아직 검증되지 않았습니다. 향후 Windows 버전은 호환성을 표명하기 전에 버전별로 평가할 예정입니다. 게임 허용 목록을 두지 않는 것이 프로젝트의 목표이지만, 이는 검증된 기능이 아니라 목표입니다. Linux는 향후 계획이며 현재 대상이 아니고 테스트되지 않았습니다.",
     "A compatibility guide can be added when there is a build and evidence from testing.": "빌드와 테스트 결과가 확보되면 호환성 가이드를 추가할 수 있습니다.",
     "Community": "커뮤니티",
     "Follow and participate": "소식 확인 및 참여",
@@ -508,5 +508,5 @@
     "Pause shadow trail": "그림자 경로 일시 정지",
     "Replay shadow trail": "그림자 경로 다시 재생"
   },
-  "signature": "OpenAI-Codex_east"
+  "signature": "OpenAI-Codex"
 }

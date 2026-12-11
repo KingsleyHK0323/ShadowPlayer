@@ -28,7 +28,7 @@
 
 ShadowPlayer is an early-stage, source-available software project. It aims to explore learning gameplay from player demonstrations and combining machine learning with local or cloud AI models. The home page includes a small k-nearest-neighbors route toy that learns from a visitor's recorded moves and corrections in browser memory; it is an illustrative website demo, not ShadowPlayer application inference, and does not operate a game.
 
-The `Website` branch hosts the static project site and documentation. Application prototypes are maintained in the [`Source_Code` branch](https://github.com/KingsleyHK0323/ShadowPlayer/tree/Source_Code). The project aims to leave game choice to the player, but compatibility with games and platforms has not been verified.
+The `Website` branch hosts the static project site and documentation. Application prototypes are maintained in the [`Source_Code` branch](https://github.com/KingsleyHK0323/ShadowPlayer/tree/Source_Code). Windows 10 and Windows 11 are the initial target versions. Compatibility with either version or any game has not been verified. Future Windows releases will be evaluated individually before compatibility is claimed. The project aims to avoid a game whitelist; this remains a goal, not a verified capability. Linux is a future plan, not a current target, and has not been tested. See the [project guide](guide.html#compatibility) for this status.
 
 ## Website features
 
@@ -75,7 +75,7 @@ Locale files live in [`assets/locales/`](assets/locales/). `en.json` is the sour
 
 The `Source_Code` branch contains early Python worker and C#/.NET console-host prototypes. Its mock demonstration command produces synthetic JSONL records with placeholder frame metadata and simulated input events. That command does not capture a real screen, intercept device input, or train a model. See the [Source_Code README](https://github.com/KingsleyHK0323/ShadowPlayer/blob/Source_Code/README.md) for prototype details.
 
-There is no complete end-user application to install. Local and cloud model integrations remain planned, and no game or platform compatibility has been verified. Website demonstrations are separate from those application goals.
+There is no complete end-user application to install. Local and cloud model integrations remain planned. No operating-system or game compatibility has been verified. Website demonstrations are separate from those application goals.
 
 ## Local preview
 

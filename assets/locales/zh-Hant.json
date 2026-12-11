@@ -3,6 +3,7 @@
   "dir": "ltr",
   "status": "translated",
   "schemaVersion": 1,
+  "signature": "OpenAI-Codex",
   "legalLabelsBy": "OpenAI-Codex_links",
   "messages": {
     "Terms of use": "使用條款",
@@ -160,7 +161,7 @@
     "The project aims to support local and cloud AI models, including use alongside machine learning. Integration, provider support, credentials, and configuration are not implemented or verified.": "專案目標是支援本機與雲端 AI 模型，並可與機器學習搭配使用。整合、服務提供者支援、憑證及設定尚未實作或驗證。",
     "There are no model setup instructions or API settings to configure yet.": "目前沒有模型設定說明或 API 設定可供配置。",
     "Platforms and games": "平台與遊戲",
-    "Windows is the initial target. The project aims not to restrict players to particular games, but no operating system or game compatibility has been verified.": "Windows 是初期目標。專案旨在不限制玩家遊玩的遊戲，但尚未驗證任何作業系統或遊戲相容性。",
+    "Windows 10 and Windows 11 are the initial target versions. Compatibility with either version or any game has not been verified. Future Windows releases will be evaluated individually before compatibility is claimed. The project aims to avoid a game whitelist; this remains a goal, not a verified capability. Linux is a future plan, not a current target, and has not been tested.": "Windows 10 和 Windows 11 是初期目標版本。目前尚未驗證這兩個版本中的任何一個或任何遊戲的相容性。未來的 Windows 版本會逐一評估，確認後才會宣稱相容。專案目標是不設遊戲白名單；這仍是目標，並非已驗證的能力。Linux 屬於未來計劃，目前不是目標平台，亦未經測試。",
     "A compatibility guide can be added when there is a build and evidence from testing.": "待有可執行版本及測試證據後，可補充相容性指南。",
     "Community": "社群",
     "Follow and participate": "追蹤並參與",

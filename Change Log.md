@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Clarify Windows 10/11 as initial unverified targets, evaluate later Windows releases individually, describe Linux as future work, and state the goal to avoid a game whitelist across all 18 language catalogs. <!-- OpenAI-Codex -->
+
 - Localize all eight policy sections in 18 languages, preserve original link destinations and fall back to English if a translation cannot load. <!-- OpenAI-Codex -->
 
 - Add a legal center, direct footer links and reversible choices for preference storage and remote fonts. Keep optional features off until selected. <!-- OpenAI-Codex -->

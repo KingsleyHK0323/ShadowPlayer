@@ -160,7 +160,7 @@
     "The project aims to support local and cloud AI models, including use alongside machine learning. Integration, provider support, credentials, and configuration are not implemented or verified.": "Le projet vise à prendre en charge des modèles d’IA locaux et dans le cloud, y compris en complément de l’apprentissage automatique. L’intégration, les fournisseurs, les identifiants et la configuration restent à mettre en œuvre et à vérifier.",
     "There are no model setup instructions or API settings to configure yet.": "Il n’existe pas encore d’instructions pour configurer les modèles ni de paramètres d’API à régler.",
     "Platforms and games": "Plateformes et jeux",
-    "Windows is the initial target. The project aims not to restrict players to particular games, but no operating system or game compatibility has been verified.": "Windows est la première plateforme visée. Le projet souhaite laisser aux joueurs le choix du jeu. La compatibilité avec les systèmes et les jeux reste à vérifier.",
+    "Windows 10 and Windows 11 are the initial target versions. Compatibility with either version or any game has not been verified. Future Windows releases will be evaluated individually before compatibility is claimed. The project aims to avoid a game whitelist; this remains a goal, not a verified capability. Linux is a future plan, not a current target, and has not been tested.": "Windows 10 et Windows 11 sont les versions initialement visées. La compatibilité avec l’une ou l’autre de ces versions, ou avec un jeu, n’a pas encore été vérifiée. Chaque nouvelle version de Windows sera évaluée séparément avant toute affirmation de compatibilité. Le projet vise à ne pas imposer de liste blanche de jeux ; cela reste un objectif, pas une capacité vérifiée. Linux est prévu pour l’avenir, n’est pas une cible actuelle et n’a pas été testé.",
     "A compatibility guide can be added when there is a build and evidence from testing.": "Un guide de compatibilité pourra être ajouté dès qu’une version et des résultats de test seront disponibles.",
     "Community": "Communauté",
     "Follow and participate": "Suivre le projet et participer",
@@ -508,5 +508,5 @@
     "Pause shadow trail": "Suspendre la lecture du parcours de l’ombre",
     "Replay shadow trail": "Revoir le parcours de l’ombre"
   },
-  "signature": "OpenAI-Codex_europe"
+  "signature": "OpenAI-Codex"
 }

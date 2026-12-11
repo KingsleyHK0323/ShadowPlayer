@@ -160,7 +160,7 @@
     "The project aims to support local and cloud AI models, including use alongside machine learning. Integration, provider support, credentials, and configuration are not implemented or verified.": "项目计划支持本地和云端 AI 模型，也可与机器学习同时使用。模型集成、服务商支持、凭据处理和配置均未实现或验证。",
     "There are no model setup instructions or API settings to configure yet.": "目前暂无模型设置指南或可配置的 API 选项。",
     "Platforms and games": "平台与游戏",
-    "Windows is the initial target. The project aims not to restrict players to particular games, but no operating system or game compatibility has been verified.": "首个目标平台为 Windows。项目希望玩家可自由选择游戏，目前尚未验证任何操作系统或游戏的兼容性。",
+    "Windows 10 and Windows 11 are the initial target versions. Compatibility with either version or any game has not been verified. Future Windows releases will be evaluated individually before compatibility is claimed. The project aims to avoid a game whitelist; this remains a goal, not a verified capability. Linux is a future plan, not a current target, and has not been tested.": "Windows 10 和 Windows 11 是初期目标版本。目前尚未验证这两个版本中的任何一个或任何游戏的兼容性。未来的 Windows 版本会逐个评估，确认后才会宣称兼容。项目目标是不设置游戏白名单；这仍是目标，并非已验证的能力。Linux 属于未来计划，目前不是目标平台，也尚未测试。",
     "A compatibility guide can be added when there is a build and evidence from testing.": "有了可用版本及测试结果后，即可添加兼容性指南。",
     "Community": "社区",
     "Follow and participate": "关注与参与",
@@ -508,5 +508,5 @@
     "Pause shadow trail": "暂停影子轨迹",
     "Replay shadow trail": "重播影子轨迹"
   },
-  "signature": "OpenAI-Codex_east"
+  "signature": "OpenAI-Codex"
 }

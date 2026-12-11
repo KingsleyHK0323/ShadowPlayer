@@ -3,7 +3,7 @@
   "dir": "ltr",
   "status": "translated",
   "schemaVersion": 1,
-  "signature": "OpenAI-Codex_south",
+  "signature": "OpenAI-Codex",
   "legalLabelsBy": "OpenAI-Codex_links",
   "messages": {
     "Terms of use": "उपयोग की शर्तें",
@@ -161,7 +161,7 @@
     "The project aims to support local and cloud AI models, including use alongside machine learning. Integration, provider support, credentials, and configuration are not implemented or verified.": "प्रोजेक्ट का लक्ष्य स्थानीय और क्लाउड एआई मॉडल को मशीन लर्निंग के साथ भी इस्तेमाल करना है। एकीकरण, प्रदाता समर्थन, क्रेडेंशियल और कॉन्फ़िगरेशन को लागू करना और जाँचना बाकी है।",
     "There are no model setup instructions or API settings to configure yet.": "मॉडल सेटअप के निर्देश या बदलने योग्य API सेटिंग अभी उपलब्ध नहीं हैं।",
     "Platforms and games": "प्लेटफ़ॉर्म और गेम",
-    "Windows is the initial target. The project aims not to restrict players to particular games, but no operating system or game compatibility has been verified.": "पहला लक्ष्य Windows है। खिलाड़ी अपनी पसंद के गेम चुन सकें, यह उद्देश्य है। किसी ऑपरेटिंग सिस्टम या गेम के साथ संगतता अभी सत्यापित नहीं हुई है।",
+    "Windows 10 and Windows 11 are the initial target versions. Compatibility with either version or any game has not been verified. Future Windows releases will be evaluated individually before compatibility is claimed. The project aims to avoid a game whitelist; this remains a goal, not a verified capability. Linux is a future plan, not a current target, and has not been tested.": "Windows 10 और Windows 11 शुरुआती लक्षित संस्करण हैं। इन दोनों में से किसी के साथ या किसी भी गेम के साथ संगतता अभी सत्यापित नहीं हुई है। भविष्य के प्रत्येक Windows संस्करण का मूल्यांकन अलग से किया जाएगा; उसके बाद ही संगतता का दावा किया जाएगा। परियोजना का लक्ष्य गेम की अनुमति-सूची (whitelist) लागू न करना है; यह अभी लक्ष्य है, सत्यापित क्षमता नहीं। Linux भविष्य की योजना है, अभी का लक्ष्य नहीं, और इसका परीक्षण नहीं हुआ है।",
     "A compatibility guide can be added when there is a build and evidence from testing.": "बिल्ड और परीक्षण के प्रमाण उपलब्ध होने पर संगतता गाइड जोड़ी जा सकती है।",
     "Community": "समुदाय",
     "Follow and participate": "फ़ॉलो करें और भाग लें",
