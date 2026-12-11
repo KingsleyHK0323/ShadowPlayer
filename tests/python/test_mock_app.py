@@ -31,6 +31,7 @@ class TestMockApp(unittest.TestCase):
         self.assertIn("--register", result.stderr)
         self.assertIn("--save-progress", result.stderr)
         self.assertIn("--record-demonstration", result.stderr)
+        self.assertIn("--record-obstacle-demonstration", result.stderr)
         self.assertIn("--verify-demonstration", result.stderr)
 
     def test_unknown_arg_returns_2(self):
@@ -299,6 +300,224 @@ class TestMockApp(unittest.TestCase):
                 "Output file already exists.",
             )
             self.assertEqual(output_path.read_text(encoding="utf-8"), original_contents)
+
+    def test_grid_demonstration_records_varied_goal_directed_episodes(self):
+        """Grid export should create validated state-action trajectories."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            output_path = Path(tmpdir) / "grid-demonstration.jsonl"
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    str(MOCK_APP_PATH),
+                    "--record-grid-demonstration",
+                    str(output_path),
+                    "--seed",
+                    "31",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, msg=result.stderr)
+            summary = json.loads(result.stdout)
+            records = [
+                json.loads(line)
+                for line in output_path.read_text(encoding="utf-8").splitlines()
+            ]
+
+            self.assertEqual(summary["schema_version"], "2.0.0")
+            self.assertEqual(summary["scenario_ids"][-1], "holdout-northwest-6x6")
+            self.assertEqual(summary["episode_count"], 147)
+            self.assertEqual(summary["sample_count"], len(records))
+            self.assertEqual(len({record["sample_id"] for record in records}), len(records))
+            self.assertEqual(len({record["episode_id"] for record in records}), 147)
+            for record in records:
+                self.assertEqual(record["source"], "shadowplayer-mock-app")
+                self.assertTrue(record["synthetic"])
+                self.assertIn(
+                    record["action"]["input_event"],
+                    {"up", "down", "left", "right"},
+                )
+                self.assertIn("position", record["observation"])
+
+            verify_result = subprocess.run(
+                [
+                    sys.executable,
+                    str(MOCK_APP_PATH),
+                    "--verify-demonstration",
+                    str(output_path),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(verify_result.returncode, 0, msg=verify_result.stdout)
+            verification = json.loads(verify_result.stdout)
+            self.assertTrue(verification["valid"])
+            self.assertEqual(verification["sample_count"], len(records))
+            self.assertEqual(verification["errors"], [])
+
+    def test_grid_verifier_reports_missing_episode_step(self):
+        """The validator should detect a broken trajectory with a physical line."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            output_path = Path(tmpdir) / "grid-demonstration.jsonl"
+            created = subprocess.run(
+                [
+                    sys.executable,
+                    str(MOCK_APP_PATH),
+                    "--record-grid-demonstration",
+                    str(output_path),
+                    "--seed",
+                    "31",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(created.returncode, 0, msg=created.stderr)
+            lines = output_path.read_text(encoding="utf-8").splitlines()
+            del lines[1]
+            output_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            verified = subprocess.run(
+                [
+                    sys.executable,
+                    str(MOCK_APP_PATH),
+                    "--verify-demonstration",
+                    str(output_path),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(verified.returncode, 1)
+            report = json.loads(verified.stdout)
+            self.assertFalse(report["valid"])
+            self.assertTrue(
+                any(
+                    error["line"] == 2 and "consecutive" in error["error"]
+                    for error in report["errors"]
+                ),
+                report["errors"],
+            )
+
+    def test_obstacle_demonstration_is_seeded_and_allows_legal_detours(self):
+        """Obstacle exports should reproduce and validate routes that move away from goals."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            folder = Path(tmpdir)
+            first_path = folder / "obstacle-a.jsonl"
+            second_path = folder / "obstacle-b.jsonl"
+            for output_path in (first_path, second_path):
+                result = subprocess.run(
+                    [
+                        sys.executable,
+                        str(MOCK_APP_PATH),
+                        "--record-obstacle-demonstration",
+                        str(output_path),
+                        "--seed",
+                        "1601",
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(result.returncode, 0, msg=result.stderr)
+                if output_path == first_path:
+                    summary = json.loads(result.stdout)
+
+            self.assertEqual(first_path.read_bytes(), second_path.read_bytes())
+            records = [
+                json.loads(line)
+                for line in first_path.read_text(encoding="utf-8").splitlines()
+            ]
+            self.assertEqual(summary["schema_version"], "3.0.0")
+            self.assertEqual(summary["episode_count"], 336)
+            self.assertEqual(summary["sample_count"], 2394)
+            self.assertGreater(summary["temporary_manhattan_increase_count"], 0)
+            self.assertEqual(len(summary["scenario_ids"]), 6)
+            self.assertTrue(
+                all(record["observation"]["visible_walls"] == record["scene"]["walls"] for record in records)
+            )
+            self.assertTrue(all("teacher_path" not in record for record in records))
+
+            protected_path = folder / "existing-obstacle.jsonl"
+            protected_path.write_text("preserve this data\n", encoding="utf-8")
+            protected_result = subprocess.run(
+                [
+                    sys.executable,
+                    str(MOCK_APP_PATH),
+                    "--record-obstacle-demonstration",
+                    str(protected_path),
+                    "--seed",
+                    "1601",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(protected_result.returncode, 1)
+            self.assertEqual(protected_path.read_text(encoding="utf-8"), "preserve this data\n")
+
+            verification = subprocess.run(
+                [
+                    sys.executable,
+                    str(MOCK_APP_PATH),
+                    "--verify-demonstration",
+                    str(first_path),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(verification.returncode, 0, msg=verification.stdout)
+            self.assertTrue(json.loads(verification.stdout)["valid"])
+
+    def test_obstacle_verifier_rejects_wall_crossing_and_invalid_visible_map(self):
+        """Obstacle samples cannot cross walls or report an incomplete wall observation."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            folder = Path(tmpdir)
+            dataset_path = folder / "obstacles.jsonl"
+            created = subprocess.run(
+                [
+                    sys.executable,
+                    str(MOCK_APP_PATH),
+                    "--record-obstacle-demonstration",
+                    str(dataset_path),
+                    "--seed",
+                    "1601",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(created.returncode, 0, msg=created.stderr)
+            record = json.loads(dataset_path.read_text(encoding="utf-8").splitlines()[0])
+            record["episode_id"] = "illegal-wall-crossing"
+            record["step_index"] = 0
+            record["observation"]["position"] = {"x": 2, "y": 0}
+            record["action"]["input_event"] = "right"
+            dataset_path.write_text(json.dumps(record) + "\n", encoding="utf-8")
+
+            crossed = subprocess.run(
+                [
+                    sys.executable,
+                    str(MOCK_APP_PATH),
+                    "--verify-demonstration",
+                    str(dataset_path),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(crossed.returncode, 1)
+            self.assertIn("crosses a wall", json.loads(crossed.stdout)["errors"][0]["error"])
+
+            record["sample_id"] = "invalid-visible-map"
+            record["observation"]["visible_walls"] = record["scene"]["walls"][1:]
+            dataset_path.write_text(json.dumps(record) + "\n", encoding="utf-8")
+            invalid_map = subprocess.run(
+                [
+                    sys.executable,
+                    str(MOCK_APP_PATH),
+                    "--verify-demonstration",
+                    str(dataset_path),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(invalid_map.returncode, 1)
+            self.assertIn("visible_walls must match", json.loads(invalid_map.stdout)["errors"][0]["error"])
 
 
 if __name__ == "__main__":
