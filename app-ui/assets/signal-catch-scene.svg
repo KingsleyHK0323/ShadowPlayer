@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 540" role="img" aria-labelledby="title desc">
+  <!-- OpenAI-Codex -->
+  <title id="title">Signal Catch illustrative playfield</title>
+  <desc id="desc">A gold signal falls through a dark, original game scene toward a cyan player paddle.</desc>
+  <defs>
+    <linearGradient id="night" x1="0" y1="0" x2="0.9" y2="1">
+      <stop offset="0" stop-color="#0b1b20"/>
+      <stop offset=".52" stop-color="#071013"/>
+      <stop offset="1" stop-color="#05090a"/>
+    </linearGradient>
+    <radialGradient id="signalGlow">
+      <stop offset="0" stop-color="#e7bd70" stop-opacity=".38"/>
+      <stop offset="1" stop-color="#e7bd70" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="floor" x1="0" x2="0" y1="0" y2="1">
+      <stop offset="0" stop-color="#102024"/>
+      <stop offset="1" stop-color="#090f11"/>
+    </linearGradient>
+  </defs>
+  <rect width="960" height="540" fill="url(#night)"/>
+  <path d="M0 322 114 289 210 316 333 256 443 300 562 245 674 286 806 222 960 273V0H0Z" fill="#0d191c" opacity=".58"/>
+  <path d="M0 370 134 344 236 365 352 319 465 351 593 302 722 350 843 292 960 324V0H0Z" fill="#101d20" opacity=".37"/>
+
+  <g fill="#c6d3df" opacity=".24">
+    <circle cx="112" cy="107" r="1.3"/><circle cx="207" cy="178" r="1"/>
+    <circle cx="321" cy="93" r="1.4"/><circle cx="414" cy="155" r="1"/>
+    <circle cx="733" cy="105" r="1.2"/><circle cx="847" cy="173" r="1.1"/>
+    <circle cx="813" cy="89" r=".8"/><circle cx="595" cy="119" r=".8"/>
+  </g>
+
+  <g fill="#0c1619" stroke="#20383d" stroke-width="1">
+    <path d="M72 370V254l51-18v134Z"/>
+    <path d="M130 370V290l42-16v96Z"/>
+    <path d="M786 370V260l64-23v133Z"/>
+    <path d="M861 370V302l34-12v80Z"/>
+  </g>
+  <g fill="#315778" opacity=".55">
+    <rect x="91" y="278" width="11" height="3" rx="1.5"/>
+    <rect x="91" y="294" width="11" height="3" rx="1.5"/>
+    <rect x="800" y="282" width="13" height="3" rx="1.5"/>
+    <rect x="800" y="298" width="13" height="3" rx="1.5"/>
+    <rect x="823" y="282" width="13" height="3" rx="1.5"/>
+    <rect x="823" y="298" width="13" height="3" rx="1.5"/>
+  </g>
+
+  <path d="M0 385H960" stroke="#315778" stroke-width="2" opacity=".76"/>
+  <path d="M0 387H960V540H0Z" fill="url(#floor)"/>
+  <path d="M0 420H960M0 462H960M0 504H960" stroke="#315778" stroke-width="1" opacity=".16"/>
+  <path d="M128 387 74 540M306 387 276 540M480 387V540M654 387 685 540M832 387 889 540" stroke="#315778" stroke-width="1" opacity=".16"/>
+  <path d="M0 386H960" stroke="#93f1f7" stroke-width="1" opacity=".2"/>
+
+  <path d="M548 150C545 196 546 224 551 273" fill="none" stroke="#e7bd70" stroke-width="2" stroke-dasharray="4 10" opacity=".54"/>
+  <circle cx="551" cy="235" r="77" fill="url(#signalGlow)"/>
+  <circle cx="551" cy="235" r="17" fill="#e7bd70" opacity=".16"/>
+  <path d="m551 215 15 20-15 20-15-20Z" fill="#e7bd70"/>
+  <path d="m551 221 10 14-10 14-10-14Z" fill="#f5d99c"/>
+  <circle cx="551" cy="235" r="2.5" fill="#fff8e7"/>
+
+  <path d="M320 446h138" stroke="#005f67" stroke-width="16" stroke-linecap="round" opacity=".62"/>
+  <path d="M320 442h138" stroke="#93f1f7" stroke-width="8" stroke-linecap="round"/>
+  <path d="M346 459h86" stroke="#c6d3df" stroke-width="1" opacity=".22"/>
+  <circle cx="389" cy="442" r="25" fill="#93f1f7" opacity=".08"/>
+  <path d="M160 386v-18h56v18M738 386v-24h35v24" fill="#142326" stroke="#315778" stroke-width="1"/>
+  <circle cx="188" cy="359" r="3" fill="#93f1f7" opacity=".64"/>
+  <circle cx="754" cy="351" r="3" fill="#c6d3df" opacity=".52"/>
+</svg>

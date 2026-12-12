@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#000000">
+  <meta name="author" content="OpenAI-Codex">
+  <meta name="description" content="See the manual state with learned overlays hidden and no game input sent.">
+  <title>Manual mode · ShadowPlayer feature walkthrough</title>
+  <link rel="icon" href="../assets/brand/shadowplayer-app-icon.png" type="image/png">
+  <link rel="stylesheet" href="../assets/feature-details.css">
+  <script src="../assets/feature-details.js" defer></script>
+  <script type="module" src="../assets/i18n-boot.js"></script>
+  <!-- OpenAI-Codex -->
+</head>
+<body data-locale-flow>
+  <a class="skip-link" href="#feature-detail">Skip to feature detail</a>
+  <header class="detail-header">
+    <div class="detail-header__inner">
+      <a class="detail-brand" href="../app-ui/index.html" aria-label="Back to ShadowPlayer UI preview">
+        <img src="../assets/brand/shadowplayer-app-icon.png" alt="" width="30" height="30">
+        <span>ShadowPlayer</span>
+      </a>
+      <nav class="detail-nav" aria-label="Feature navigation">
+        <a href="../app-ui/index.html">Back to interface preview</a>
+        <a href="../index.html">Project website</a>
+        <div class="locale-host" data-locale-host></div>
+      </nav>
+    </div>
+  </header>
+  <main class="detail-main" id="feature-detail" data-feature-page="mode-manual">
+    <nav class="breadcrumbs" aria-label="Breadcrumb">
+      <a href="../index.html">Home</a><span aria-hidden="true">/</span>
+      <a href="../app-ui/index.html">Interactive app UI preview</a><span aria-hidden="true">/</span>
+      <span aria-current="page">Manual mode</span>
+    </nav>
+    <section class="feature-heading" aria-labelledby="feature-title">
+      <p class="eyebrow">SHADOWPLAYER FEATURE WALKTHROUGH · DEMONSTRATION ONLY</p>
+      <h1 id="feature-title">Manual mode</h1>
+      <p class="feature-summary">See the manual state with learned overlays hidden and no game input sent.</p>
+      <div class="demo-boundary" role="note"><strong>Illustrative website demo.</strong> This page sends no game input, reads no screen, records no player input, opens or writes no files, and sends no model-provider request.</div>
+    </section>
+    <div class="detail-grid">
+      <article class="explanation-card">
+        <p class="eyebrow">FEATURE EXPLANATION</p>
+        <h2>How this concept works</h2>
+        <p>Manual mode is one of four Signal Catch preview modes. The UI design keeps manual play distinct from Teach, Imitate, and Visual rule so visitors can understand which concept is selected.</p>
+        <h3>Scope and limitations</h3>
+        <p>The website cannot operate a game or send device input. The mode change below updates only this page&#39;s illustration.</p>
+        <h3>What the walkthrough shows</h3>
+        <p>Switch the selected mode indicator and reveal that learned overlays stay hidden.</p>
+      </article>
+      <section class="simulation-card" data-feature-sim data-sim-kind="mode-manual" tabindex="0" aria-labelledby="simulation-title" aria-describedby="simulation-help">
+        <div class="simulation-heading">
+          <div><p class="eyebrow">INTERACTIVE EXAMPLE · LOCAL ONLY</p><h2 id="simulation-title">Manual mode &#183; Interactive simulation</h2></div>
+          <span class="demo-pill">Demo</span>
+        </div>
+        <figure class="sim-visual" data-sim-visual data-scene-kind="manual" data-sim-kind="mode-manual" data-step="0">
+  <svg class="sim-illustration" viewBox="0 0 480 220" focusable="false" aria-hidden="true">
+    <defs><pattern id="scene-grid" width="18" height="18" patternUnits="userSpaceOnUse"><path d="M18 0H0V18" fill="none" stroke="#233033" stroke-width=".7"/></pattern></defs>
+    <rect class="art-background" x="0" y="0" width="480" height="220" rx="10"/>
+    <rect x="0" y="0" width="480" height="220" rx="10" fill="url(#scene-grid)" opacity=".7"/>
+    <rect class="art-board" x="40" y="44" width="400" height="140" rx="8"/>
+<g class="art-mode" data-art-mode="manual"><rect x="58" y="59" width="104" height="30" rx="15"/><text x="78" y="79">Manual</text></g>
+<g class="art-mode" data-art-mode="teach"><rect x="174" y="59" width="104" height="30" rx="15"/><text x="195" y="79">Teach</text></g>
+<g class="art-mode" data-art-mode="imitate"><rect x="290" y="59" width="128" height="30" rx="15"/><text x="309" y="79">Imitate</text></g>
+<path class="art-teach-trace" data-art-overlay d="M79 145q52-48 104 0t104 0 80 0"/>
+<rect class="art-panel" x="84" y="112" width="312" height="47" rx="7" data-art-input/>
+<text class="art-caption" x="64" y="139" data-art-status>MANUAL MODE · OVERLAYS HIDDEN</text>
+<text class="art-muted" x="64" y="206">NO GAME INPUT FROM THIS PAGE</text>
+  </svg>
+  <figcaption data-sim-caption>Illustrative visual state</figcaption>
+</figure>
+        <div class="sim-scene" data-sim-scene data-scene-kind="manual" data-step="0" aria-hidden="true">
+          <div class="sim-scene__rail"></div>
+                    <div class="sim-node" data-sim-node="0"><span class="sim-node__index">01</span><strong>Select Manual</strong><span class="sim-node__glow" aria-hidden="true"></span></div>
+          <div class="sim-node" data-sim-node="1"><span class="sim-node__index">02</span><strong>Hide learned overlays</strong><span class="sim-node__glow" aria-hidden="true"></span></div>
+          <div class="sim-node" data-sim-node="2"><span class="sim-node__index">03</span><strong>Send no input</strong><span class="sim-node__glow" aria-hidden="true"></span></div>
+        </div>
+        <ol class="sim-steps" aria-label="Demonstration stages">
+                    <li class="sim-step" data-sim-step="0"><span class="sim-step__number" aria-hidden="true">01</span><div><strong>Select Manual</strong><p>Mark manual play as the active preview mode.</p></div></li>
+          <li class="sim-step" data-sim-step="1"><span class="sim-step__number" aria-hidden="true">02</span><div><strong>Hide learned overlays</strong><p>Keep the example path out of the scene.</p></div></li>
+          <li class="sim-step" data-sim-step="2"><span class="sim-step__number" aria-hidden="true">03</span><div><strong>Send no input</strong><p>Confirm the website has not issued a game action.</p></div></li>
+        </ol>
+        <p class="sim-status" role="status" aria-live="polite" aria-atomic="true" data-sim-status>Step 1 of 3: Select Manual</p>
+        <div class="sim-controls" aria-label="Demonstration controls">
+          <button class="sim-button sim-button--quiet" type="button" data-sim-previous disabled>Previous step</button>
+          <button class="sim-button sim-button--primary" type="button" data-sim-replay>Replay demonstration</button>
+          <button class="sim-button" type="button" data-sim-next>Next step</button>
+          <button class="sim-button sim-button--quiet" type="button" data-sim-reset>Reset</button>
+        </div>
+        <p class="keyboard-help" id="simulation-help">Keyboard: use Left and Right Arrow to step, Home to reset, or Space to replay. Tab to the buttons for the same controls.</p>
+        <p class="simulation-note">All stages are prewritten illustrations. They do not connect to the application or perform the action described.</p>
+      </section>
+    </div>
+  </main>
+  <footer class="detail-footer"><p>ShadowPlayer is an early-stage source-available project. This walkthrough documents a concept, not verified application behavior.</p><a href="../app-ui/index.html">Return to the interface preview</a></footer>
+  <!-- Modified by: OpenAI-Codex -->
+</body>
+</html>

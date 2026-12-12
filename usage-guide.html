@@ -5,12 +5,12 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="site-kind" content="software">
   <meta name="page-type" content="software">
-  <meta name="description" content="Prototype commands, an illustrative action comparison, and a browser-only image magnifier for ShadowPlayer. No runnable application is available yet.">
+  <meta name="description" content="ShadowPlayer user guide for current published prototypes, commands, browser demonstrations, and limitations.">
   <meta name="color-scheme" content="light dark">
   <title>ShadowPlayer user guide</title>
   <meta property="og:type" content="website">
   <meta property="og:title" content="ShadowPlayer user guide">
-  <meta property="og:description" content="Commands for the Python worker, .NET host, data export prototype and game adapter, plus action comparison and local image magnification. No runnable application is available yet.">
+  <meta property="og:description" content="ShadowPlayer user guide for current published prototypes, commands, browser demonstrations, and limitations.">
   <meta property="og:image" content="https://kingsleyhk0323.github.io/ShadowPlayer/assets/brand/shadowplayer-social-preview.png">
   <meta property="og:image:type" content="image/png">
   <meta property="og:image:width" content="1734">
@@ -43,11 +43,11 @@
     <div class="theme-picker" hidden><label for="theme-select">Appearance</label><select id="theme-select" aria-label="Appearance"><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select></div>
   </div></header>
   <main id="main" class="guide-main wrap">
-    <div class="guide-heading"><a class="back-link" href="./">← Back to the project</a><p class="eyebrow">User guide</p><h1>How to use ShadowPlayer.</h1><p>ShadowPlayer is an early-stage project. There is no runnable application yet. The commands below describe the Python worker and .NET host prototypes under development in the source repository.</p></div>
+    <div class="guide-heading"><a class="back-link" href="./">← Back to the project</a><p class="eyebrow">User guide</p><h1>How to use ShadowPlayer.</h1><p>ShadowPlayer remains an early-stage project. This guide covers the published worker and host prototypes, synthetic tools, and browser-only website demonstrations; it does not describe a complete desktop application.</p></div>
     <div class="guide-layout">
       <aside class="guide-aside" aria-label="Guide navigation"><p>On this page</p><button class="doc-search-trigger" type="button" data-doc-search-open aria-haspopup="dialog" aria-controls="doc-search-dialog" aria-expanded="false" aria-keyshortcuts="Control+K Meta+K" hidden><span aria-hidden="true">⌕</span><span>Search docs</span><kbd>Ctrl / ⌘ K</kbd></button><nav><a href="#overview">Overview</a><a href="#python-worker">Python worker commands</a><a href="#dotnet-host">.NET host</a><a href="#data-export">Data export</a><a href="#game-adapter">Game adapter</a><a href="#action-comparison">Action comparison</a><a href="#limitations">Current limitations</a></nav></aside>
       <div class="guide-content">
-        <article class="guide-topic" id="overview" data-guide-topic><p class="topic-label">Overview</p><h2>What this guide covers</h2><p>ShadowPlayer aims to explore machine learning and AI for gameplay assistance, with planned support for local and cloud AI models. This guide documents command-line prototypes in the <code>src/python/shadowplayer_worker</code> and <code>src/dotnet/ShadowPlayer.Host</code> directories of the source repository. These prototypes are not a runnable application.</p></article>
+        <article class="guide-topic" id="overview" data-guide-topic><p class="topic-label">Overview</p><h2>What this guide covers</h2><p>This guide covers published worker and host commands plus browser-only website demonstrations; it does not describe a complete desktop application.</p><p>The AI-review prototype supports seven provider options, but no live endpoint, complete application package, or game compatibility has been verified.</p></article>
 
         <article class="guide-topic" id="python-worker" data-guide-topic><p class="topic-label">Python worker</p><h2>Worker commands</h2><p>From the root of a source checkout, run the Python worker with <code>python src/python/shadowplayer_worker/worker.py &lt;command&gt;</code>.</p>
         <div class="table-scroll" role="region" tabindex="0" aria-label="Python worker commands">
@@ -224,9 +224,9 @@ dotnet run --project src/dotnet/ShadowPlayer.Host/ShadowPlayer.Host.csproj -- $p
         </article>
 
         <article class="guide-topic" id="limitations" data-guide-topic><p class="topic-label">Limitations</p><h2>Current limitations</h2><ul>
-          <li>There is no runnable application or installation command yet.</li>
-          <li>No platform or game compatibility has been verified.</li>
-          <li>Cloud AI model integration, credentials storage, and the management panel are planned, not implemented.</li>
+          <li>No complete desktop application package or installer is available.</li>
+          <li>No platform or game compatibility, or live AI model endpoint, has been verified.</li>
+          <li>The website preview links open feature explanations; they do not operate Windows application features.</li>
           <li>Validation uses a mock/test application, not any specific game.</li>
         </ul>
         <p>Visit the <a href="https://github.com/KingsleyHK0323/ShadowPlayer">GitHub repository</a> to follow project updates.</p>

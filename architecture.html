@@ -5,12 +5,12 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="site-kind" content="software">
   <meta name="page-type" content="software">
-  <meta name="description" content="ShadowPlayer prototype architecture: a .NET console host launches a Python worker and validates its JSON health response.">
+  <meta name="description" content="ShadowPlayer architecture documentation for its prototype worker, host, data flow, and security boundaries.">
   <meta name="color-scheme" content="light dark">
   <title>ShadowPlayer architecture</title>
   <meta property="og:type" content="website">
   <meta property="og:title" content="ShadowPlayer architecture">
-  <meta property="og:description" content="A technical overview of the Python worker, .NET console host, JSON health response and project limitations.">
+  <meta property="og:description" content="ShadowPlayer architecture documentation for its prototype worker, host, data flow, and security boundaries.">
   <meta property="og:image" content="https://kingsleyhk0323.github.io/ShadowPlayer/assets/brand/shadowplayer-social-preview.png">
   <meta property="og:image:type" content="image/png">
   <meta property="og:image:width" content="1734">
@@ -47,7 +47,7 @@
       <div class="guide-content">
 
         <article class="guide-topic" id="overview" data-guide-topic><p class="topic-label">Overview</p><h2>Architecture at a glance</h2><p>The current prototypes combine a <strong>Python worker</strong> with a <strong>C#/.NET console host</strong>. The host starts the worker as a child process, reads its JSON health response from standard output, and validates the protocol version, worker identity, and availability status. It does not send commands through standard input.</p>
-        <p>There is no runnable ShadowPlayer application yet. This page describes the existing host and worker prototypes, not a complete gameplay or model integration.</p>
+        <p>The published worker and host prototypes implement a health-check boundary only; this diagram is not a complete application architecture.</p>
       </article>
 
         <article class="guide-topic" id="tech-stack" data-guide-topic><p class="topic-label">Technology stack</p><h2>Components</h2>
@@ -124,12 +124,12 @@
         <article class="guide-topic" id="data-flow" data-guide-topic><p class="topic-label">Data flow</p><h2>Prototype data flow</h2><ul>
           <li>The host-worker prototype passes the health response through the worker process's standard output.</li>
           <li>The separate export prototype writes a ZIP archive to the path supplied by its caller; the archive is not encrypted.</li>
-          <li>No integrated application or AI model connection is available, so product-level user-data and credential handling have not been established.</li>
+          <li>The optional AI-review prototype is separate from this host-worker flow. It sends no game actions, and no live model endpoint has been verified.</li>
         </ul>
       </article>
 
         <article class="guide-topic" id="security" data-guide-topic><p class="topic-label">Security</p><h2>Current security scope</h2><ul>
-          <li>AI provider consent, credentials storage, and model-output controls are planned and have not been implemented in a runnable application.</li>
+          <li>The AI-review prototype requires per-request confirmation and keeps API keys for the session only. Release-level credential handling and model-output safety have not been verified.</li>
           <li>Export archives are not encrypted. Treat the output as sensitive and store it accordingly.</li>
         </ul>
       </article>

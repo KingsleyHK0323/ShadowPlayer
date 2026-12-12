@@ -53,6 +53,12 @@ The `Website` branch hosts the static project site and documentation. Applicatio
       <p>Use responsive navigation, system-aware light and dark themes, on-page documentation search, keyboard controls, and reduced-motion support.</p>
     </td>
   </tr>
+  <tr>
+    <td colspan="2">
+      <h3>Interactive desktop-shell preview</h3>
+      <p>Open the English-language VS-Designer interface reproduction and follow 17 directly addressable feature walkthroughs. Each walkthrough has a keyboard-operable, reduced-motion-aware browser simulation with readable narrow-screen captions; action choices wrap without clipping. None connects to a game, model provider, screen, input source, or file operation.</p>
+    </td>
+  </tr>
 </table>
 
 ## Website pages
@@ -60,22 +66,23 @@ The `Website` branch hosts the static project site and documentation. Applicatio
 | Page | Contents |
 |---|---|
 | [Project home](index.html) | Project goals, status, and browser demonstrations |
-| [Project guide](guide.html) | Current status, planned model connections, and compatibility notes |
+| [Project guide](guide.html) | Current status, AI provider preview, and compatibility notes |
 | [User guide](usage-guide.html) | Python worker and .NET host prototype commands, plus the action and image demonstrations |
 | [Architecture](architecture.html) | Prototype boundaries and the host-worker health-check flow |
 | [API reference](api-docs.html) | Python worker, adapter, mock CLI, and .NET host details |
+| [Interactive app UI preview](app-ui/index.html) | Responsive 18-language desktop-shell design preview with 17 unique feature walkthrough routes in `features/` |
 
 ## Languages
 
-English is the default source, and this working tree includes translated catalogs for all 17 additional locales: `zh-Hant`, `zh-Hans`, `ja`, `ko`, `fr`, `de`, `es`, `pt-BR`, `it`, `ru`, `pl`, `tr`, `ar`, `hi`, `id`, `th`, and `vi`. A locale without an available translated catalog falls back to English and announces that fallback. Arabic uses right-to-left layout.
+English is the default source, and the site includes translated catalogs for all 17 additional locales: `zh-Hant`, `zh-Hans`, `ja`, `ko`, `fr`, `de`, `es`, `pt-BR`, `it`, `ru`, `pl`, `tr`, `ar`, `hi`, `id`, `th`, and `vi`. The app UI preview and its 17 feature walkthroughs use the same language picker; internal links retain the selected locale with `?lang=`. A locale without an available translated catalog falls back to English and announces that fallback. Arabic uses right-to-left layout while keeping game-scene coordinates left-to-right.
 
-Locale files live in [`assets/locales/`](assets/locales/). `en.json` is the source dictionary: preserve its `messages` keys, translate only the matching values, and keep `{name}` placeholders intact. Set translated locale files to `"status": "translated"`; the site retains the current page and section when the visitor switches languages.
+Locale files live in [`assets/locales/`](assets/locales/). `en.json` is the source dictionary: preserve its `messages` keys, translate only the matching values, and keep `{name}` placeholders intact. Set translated locale files to `"status": "translated"`; the site retains the current page, section, and app UI walkthrough when the visitor switches languages.
 
 ## Project status
 
-The `Source_Code` branch contains early Python worker and C#/.NET console-host prototypes. Its mock demonstration command produces synthetic JSONL records with placeholder frame metadata and simulated input events. That command does not capture a real screen, intercept device input, or train a model. See the [Source_Code README](https://github.com/KingsleyHK0323/ShadowPlayer/blob/Source_Code/README.md) for prototype details.
+The `Source_Code` branch contains early Python worker and C#/.NET console-host prototypes. Its mock demonstration command produces synthetic JSONL records with placeholder frame metadata and simulated input events. That command does not capture a real screen, intercept device input, or train a model. The pushed, optional AI-review prototype lists DeepSeek, Anthropic, OpenAI, OpenRouter, Kimi (Moonshot), Ollama Cloud, local Ollama, and custom OpenAI-compatible endpoints. Text is the default request mode, image-based vision requires opt-in, and each request requires confirmation. No live provider endpoint, model behavior, OCR, or game compatibility has been verified; these preview options do not promise release support. See the [Source_Code README](https://github.com/KingsleyHK0323/ShadowPlayer/blob/Source_Code/README.md) for details and boundaries.
 
-There is no complete end-user application to install. Local and cloud model integrations remain planned. No operating-system or game compatibility has been verified. Website demonstrations are separate from those application goals.
+There is no complete end-user application or installer to download. The AI-review prototype does not establish a verified local or cloud model integration, and it does not control a game. Windows 10 and Windows 11 are initial targets, but compatibility with either version or any game has not been verified. Future Windows releases will be evaluated individually before compatibility is claimed. Linux is a future plan, not a current target. The project aims to avoid a game whitelist; this remains a goal, not a verified capability. Website demonstrations are separate from these application prototypes.
 
 ## Local preview
 

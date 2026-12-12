@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#000000">
+  <meta name="author" content="OpenAI-Codex">
+  <meta name="description" content="See how a bounded observation preview is represented before analysis.">
+  <title>Observe: inspect one selected view · ShadowPlayer feature walkthrough</title>
+  <link rel="icon" href="../assets/brand/shadowplayer-app-icon.png" type="image/png">
+  <link rel="stylesheet" href="../assets/feature-details.css">
+  <script src="../assets/feature-details.js" defer></script>
+  <script type="module" src="../assets/i18n-boot.js"></script>
+  <!-- OpenAI-Codex -->
+</head>
+<body data-locale-flow>
+  <a class="skip-link" href="#feature-detail">Skip to feature detail</a>
+  <header class="detail-header">
+    <div class="detail-header__inner">
+      <a class="detail-brand" href="../app-ui/index.html" aria-label="Back to ShadowPlayer UI preview">
+        <img src="../assets/brand/shadowplayer-app-icon.png" alt="" width="30" height="30">
+        <span>ShadowPlayer</span>
+      </a>
+      <nav class="detail-nav" aria-label="Feature navigation">
+        <a href="../app-ui/index.html">Back to interface preview</a>
+        <a href="../index.html">Project website</a>
+        <div class="locale-host" data-locale-host></div>
+      </nav>
+    </div>
+  </header>
+  <main class="detail-main" id="feature-detail" data-feature-page="nav-observe">
+    <nav class="breadcrumbs" aria-label="Breadcrumb">
+      <a href="../index.html">Home</a><span aria-hidden="true">/</span>
+      <a href="../app-ui/index.html">Interactive app UI preview</a><span aria-hidden="true">/</span>
+      <span aria-current="page">Observe: inspect one selected view</span>
+    </nav>
+    <section class="feature-heading" aria-labelledby="feature-title">
+      <p class="eyebrow">SHADOWPLAYER FEATURE WALKTHROUGH · DEMONSTRATION ONLY</p>
+      <h1 id="feature-title">Observe: inspect one selected view</h1>
+      <p class="feature-summary">See how a bounded observation preview is represented before analysis.</p>
+      <div class="demo-boundary" role="note"><strong>Illustrative website demo.</strong> This page sends no game input, reads no screen, records no player input, opens or writes no files, and sends no model-provider request.</div>
+    </section>
+    <div class="detail-grid">
+      <article class="explanation-card">
+        <p class="eyebrow">FEATURE EXPLANATION</p>
+        <h2>How this concept works</h2>
+        <p>The Observe workspace is organized around a single selected view. In the current Signal Catch preview, a user can select a window or screen region and inspect it once. The selected boundary remains visible so the user can understand what could appear inside it.</p>
+        <h3>Scope and limitations</h3>
+        <p>This website simulation draws a boundary on an illustration only. It does not read the desktop, capture a frame, or establish compatibility with games. A selected region may include overlapping windows.</p>
+        <h3>What the walkthrough shows</h3>
+        <p>Advance the three stages to choose a view, outline its bounds, and show a single illustrative preview.</p>
+      </article>
+      <section class="simulation-card" data-feature-sim data-sim-kind="nav-observe" tabindex="0" aria-labelledby="simulation-title" aria-describedby="simulation-help">
+        <div class="simulation-heading">
+          <div><p class="eyebrow">INTERACTIVE EXAMPLE · LOCAL ONLY</p><h2 id="simulation-title">Observe: inspect one selected view &#183; Interactive simulation</h2></div>
+          <span class="demo-pill">Demo</span>
+        </div>
+        <figure class="sim-visual" data-sim-visual data-scene-kind="scope" data-sim-kind="nav-observe" data-step="0">
+  <svg class="sim-illustration" viewBox="0 0 480 220" focusable="false" aria-hidden="true">
+    <defs><pattern id="scene-grid" width="18" height="18" patternUnits="userSpaceOnUse"><path d="M18 0H0V18" fill="none" stroke="#233033" stroke-width=".7"/></pattern></defs>
+    <rect class="art-background" x="0" y="0" width="480" height="220" rx="10"/>
+    <rect x="0" y="0" width="480" height="220" rx="10" fill="url(#scene-grid)" opacity=".7"/>
+    <g class="art-group is-visible" data-art-options>
+  <rect class="art-panel" x="78" y="55" width="324" height="34" rx="6"/><text class="art-text" x="96" y="76">Window: Signal Catch</text>
+  <rect class="art-panel" x="78" y="99" width="324" height="34" rx="6"/><text class="art-muted" x="96" y="120">Screen area: 324 × 160</text>
+</g>
+<rect class="art-window" x="78" y="55" width="324" height="120" rx="6"/>
+<g class="art-group" data-art-content>
+  <path class="art-cyan-line" d="M132 139h40l24-28 32 15 28-34 38 18 30-16"/>
+  <circle class="art-target" cx="324" cy="94" r="7"/>
+  <text class="art-muted" x="92" y="187">ONE VIEW · ONE PREVIEW</text>
+</g>
+<g class="art-group" data-art-scope>
+  <path class="art-mask" d="M36 45H444V195H36Z M112 74H368V156H112Z" fill-rule="evenodd"/>
+  <rect class="art-scope" x="112" y="74" width="256" height="82" rx="4"/>
+  <circle class="art-handle" cx="112" cy="74" r="4"/><circle class="art-handle" cx="368" cy="156" r="4"/>
+</g>
+<text class="art-caption" x="36" y="29" data-art-status>SELECT ONE VIEW</text>
+  </svg>
+  <figcaption data-sim-caption>Illustrative visual state</figcaption>
+</figure>
+        <div class="sim-scene" data-sim-scene data-scene-kind="scope" data-step="0" aria-hidden="true">
+          <div class="sim-scene__rail"></div>
+                    <div class="sim-node" data-sim-node="0"><span class="sim-node__index">01</span><strong>Choose a view</strong><span class="sim-node__glow" aria-hidden="true"></span></div>
+          <div class="sim-node" data-sim-node="1"><span class="sim-node__index">02</span><strong>Mark the boundary</strong><span class="sim-node__glow" aria-hidden="true"></span></div>
+          <div class="sim-node" data-sim-node="2"><span class="sim-node__index">03</span><strong>Show one preview</strong><span class="sim-node__glow" aria-hidden="true"></span></div>
+        </div>
+        <ol class="sim-steps" aria-label="Demonstration stages">
+                    <li class="sim-step" data-sim-step="0"><span class="sim-step__number" aria-hidden="true">01</span><div><strong>Choose a view</strong><p>Represent a window or screen region as the selected source.</p></div></li>
+          <li class="sim-step" data-sim-step="1"><span class="sim-step__number" aria-hidden="true">02</span><div><strong>Mark the boundary</strong><p>Show the exact rectangular area included in the preview.</p></div></li>
+          <li class="sim-step" data-sim-step="2"><span class="sim-step__number" aria-hidden="true">03</span><div><strong>Show one preview</strong><p>Illustrate a single-view inspection without reading the desktop.</p></div></li>
+        </ol>
+        <p class="sim-status" role="status" aria-live="polite" aria-atomic="true" data-sim-status>Step 1 of 3: Choose a view</p>
+        <div class="sim-controls" aria-label="Demonstration controls">
+          <button class="sim-button sim-button--quiet" type="button" data-sim-previous disabled>Previous step</button>
+          <button class="sim-button sim-button--primary" type="button" data-sim-replay>Replay demonstration</button>
+          <button class="sim-button" type="button" data-sim-next>Next step</button>
+          <button class="sim-button sim-button--quiet" type="button" data-sim-reset>Reset</button>
+        </div>
+        <p class="keyboard-help" id="simulation-help">Keyboard: use Left and Right Arrow to step, Home to reset, or Space to replay. Tab to the buttons for the same controls.</p>
+        <p class="simulation-note">All stages are prewritten illustrations. They do not connect to the application or perform the action described.</p>
+      </section>
+    </div>
+  </main>
+  <footer class="detail-footer"><p>ShadowPlayer is an early-stage source-available project. This walkthrough documents a concept, not verified application behavior.</p><a href="../app-ui/index.html">Return to the interface preview</a></footer>
+  <!-- Modified by: OpenAI-Codex -->
+</body>
+</html>

@@ -21,6 +21,7 @@ const localeCatalog = [
 ];
 
 const localeStorageKey = "shadowplayer-locale";
+const localeQueryKey = "lang";
 const textSources = new WeakMap();
 const attributeSources = new WeakMap();
 const diagramSources = new WeakMap();
@@ -171,7 +172,7 @@ function prepareStableAnchors() {
 }
 
 function createPicker() {
-  const host = document.querySelector(".policy-language, .theme-picker, .nav__actions");
+  const host = document.querySelector("[data-locale-host], .policy-language, .theme-picker, .nav__actions");
   if (!host) return;
   const wrapper = document.createElement("label");
   wrapper.className = "locale-picker";
@@ -214,6 +215,7 @@ async function selectLocale(requested, persist) {
   document.documentElement.lang = resolved.locale;
   document.documentElement.dir = resolved.dir;
   translateDocument(resolved);
+  syncLocaleFlow(currentRequestedLocale);
   if (loadPolicy) (isAvailable ? policy : englishPolicy)();
   if (pickerLabel) pickerLabel.firstChild.nodeValue = message("Language");
   if (picker) picker.setAttribute("aria-label", message("Choose language"));
@@ -237,6 +239,25 @@ async function selectLocale(requested, persist) {
   });
 }
 
+function syncLocaleFlow(code) {
+  if (!document.body?.hasAttribute("data-locale-flow")) return;
+  const currentUrl = new URL(window.location.href);
+  if (code === "en") currentUrl.searchParams.delete(localeQueryKey);
+  else currentUrl.searchParams.set(localeQueryKey, code);
+  window.history.replaceState(window.history.state, "", currentUrl);
+
+  const websiteRoot = new URL("../", import.meta.url);
+  document.querySelectorAll("a[href]").forEach((anchor) => {
+    try {
+      const target = new URL(anchor.getAttribute("href"), document.baseURI);
+      if (target.origin !== window.location.origin || !target.pathname.startsWith(websiteRoot.pathname)) return;
+      if (code === "en") target.searchParams.delete(localeQueryKey);
+      else target.searchParams.set(localeQueryKey, code);
+      anchor.setAttribute("href", `${target.pathname}${target.search}${target.hash}`);
+    } catch { /* Leave malformed and non-HTTP links unchanged. */ }
+  });
+}
+
 let loadPolicy, englishPolicy;
 export async function initI18n(policyLoader) {
   loadPolicy = policyLoader;
@@ -248,7 +269,8 @@ export async function initI18n(policyLoader) {
   createPicker();
   let saved = "en";
   try { if (window.shadowPrivacy?.preferences) saved = localStorage.getItem(localeStorageKey) || "en"; } catch { /* English remains the default. */ }
-  await selectLocale(saved, false);
+  const requested = new URLSearchParams(window.location.search).get(localeQueryKey) || saved;
+  await selectLocale(requested, false);
 }
 
 window.shadowPlayerI18n = {

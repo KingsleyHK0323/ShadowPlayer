@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#000000">
+  <meta name="author" content="OpenAI-Codex">
+  <meta name="description" content="Review the stop and focus boundaries described for the local Signal Catch preview.">
+  <title>Controls and safety boundaries · ShadowPlayer feature walkthrough</title>
+  <link rel="icon" href="../assets/brand/shadowplayer-app-icon.png" type="image/png">
+  <link rel="stylesheet" href="../assets/feature-details.css">
+  <script src="../assets/feature-details.js" defer></script>
+  <script type="module" src="../assets/i18n-boot.js"></script>
+  <!-- OpenAI-Codex -->
+</head>
+<body data-locale-flow>
+  <a class="skip-link" href="#feature-detail">Skip to feature detail</a>
+  <header class="detail-header">
+    <div class="detail-header__inner">
+      <a class="detail-brand" href="../app-ui/index.html" aria-label="Back to ShadowPlayer UI preview">
+        <img src="../assets/brand/shadowplayer-app-icon.png" alt="" width="30" height="30">
+        <span>ShadowPlayer</span>
+      </a>
+      <nav class="detail-nav" aria-label="Feature navigation">
+        <a href="../app-ui/index.html">Back to interface preview</a>
+        <a href="../index.html">Project website</a>
+        <div class="locale-host" data-locale-host></div>
+      </nav>
+    </div>
+  </header>
+  <main class="detail-main" id="feature-detail" data-feature-page="keyboard-safety">
+    <nav class="breadcrumbs" aria-label="Breadcrumb">
+      <a href="../index.html">Home</a><span aria-hidden="true">/</span>
+      <a href="../app-ui/index.html">Interactive app UI preview</a><span aria-hidden="true">/</span>
+      <span aria-current="page">Controls and safety boundaries</span>
+    </nav>
+    <section class="feature-heading" aria-labelledby="feature-title">
+      <p class="eyebrow">SHADOWPLAYER FEATURE WALKTHROUGH · DEMONSTRATION ONLY</p>
+      <h1 id="feature-title">Controls and safety boundaries</h1>
+      <p class="feature-summary">Review the stop and focus boundaries described for the local Signal Catch preview.</p>
+      <div class="demo-boundary" role="note"><strong>Illustrative website demo.</strong> This page sends no game input, reads no screen, records no player input, opens or writes no files, and sends no model-provider request.</div>
+    </section>
+    <div class="detail-grid">
+      <article class="explanation-card">
+        <p class="eyebrow">FEATURE EXPLANATION</p>
+        <h2>How this concept works</h2>
+        <p>The current local preview can stop with Escape, its Stop control, focus loss, or window close. Teaching observes only keys delivered to the preview canvas. These boundaries are intended to keep the session scope explicit.</p>
+        <h3>Scope and limitations</h3>
+        <p>This browser walkthrough does not register global shortcuts, monitor focus outside the page, or control another application. Its key and stop states are illustrative.</p>
+        <h3>What the walkthrough shows</h3>
+        <p>Advance through Escape, the Stop control, and focus loss as three distinct stop explanations.</p>
+      </article>
+      <section class="simulation-card" data-feature-sim data-sim-kind="keyboard-safety" tabindex="0" aria-labelledby="simulation-title" aria-describedby="simulation-help">
+        <div class="simulation-heading">
+          <div><p class="eyebrow">INTERACTIVE EXAMPLE · LOCAL ONLY</p><h2 id="simulation-title">Controls and safety boundaries &#183; Interactive simulation</h2></div>
+          <span class="demo-pill">Demo</span>
+        </div>
+        <figure class="sim-visual" data-sim-visual data-scene-kind="safety" data-sim-kind="keyboard-safety" data-step="0">
+  <svg class="sim-illustration" viewBox="0 0 480 220" focusable="false" aria-hidden="true">
+    <defs><pattern id="scene-grid" width="18" height="18" patternUnits="userSpaceOnUse"><path d="M18 0H0V18" fill="none" stroke="#233033" stroke-width=".7"/></pattern></defs>
+    <rect class="art-background" x="0" y="0" width="480" height="220" rx="10"/>
+    <rect x="0" y="0" width="480" height="220" rx="10" fill="url(#scene-grid)" opacity=".7"/>
+    <rect class="art-panel" x="43" y="56" width="108" height="76" rx="9" data-art-key-card/>
+<rect class="art-key" x="67" y="75" width="60" height="34" rx="6"/><text class="art-key-text" x="87" y="97">Esc</text><text class="art-muted" x="60" y="121">KEYBOARD</text>
+<rect class="art-panel" x="186" y="56" width="108" height="76" rx="9" data-art-stop-card/>
+<circle class="art-stop-icon" cx="240" cy="91" r="16"/><rect class="art-stop-square" x="234" y="85" width="12" height="12" rx="2"/><text class="art-muted" x="214" y="121">STOP</text>
+<rect class="art-panel" x="329" y="56" width="108" height="76" rx="9" data-art-focus-card/>
+<circle class="art-focus-icon" cx="383" cy="91" r="16"/><path class="art-focus-x" d="m376 84 14 14m0-14-14 14"/><text class="art-muted" x="355" y="121">Focus lost</text>
+<rect class="art-stop-banner" x="88" y="157" width="304" height="35" rx="6" data-art-stopped/>
+<text class="art-stop-text" x="176" y="180" data-art-status>PREVIEW ACTIVE · LOCAL CANVAS ONLY</text>
+  </svg>
+  <figcaption data-sim-caption>Illustrative visual state</figcaption>
+</figure>
+        <div class="sim-scene" data-sim-scene data-scene-kind="safety" data-step="0" aria-hidden="true">
+          <div class="sim-scene__rail"></div>
+                    <div class="sim-node" data-sim-node="0"><span class="sim-node__index">01</span><strong>Escape</strong><span class="sim-node__glow" aria-hidden="true"></span></div>
+          <div class="sim-node" data-sim-node="1"><span class="sim-node__index">02</span><strong>Stop control</strong><span class="sim-node__glow" aria-hidden="true"></span></div>
+          <div class="sim-node" data-sim-node="2"><span class="sim-node__index">03</span><strong>Focus lost</strong><span class="sim-node__glow" aria-hidden="true"></span></div>
+        </div>
+        <ol class="sim-steps" aria-label="Demonstration stages">
+                    <li class="sim-step" data-sim-step="0"><span class="sim-step__number" aria-hidden="true">01</span><div><strong>Escape</strong><p>Represent Escape as a preview stop path.</p></div></li>
+          <li class="sim-step" data-sim-step="1"><span class="sim-step__number" aria-hidden="true">02</span><div><strong>Stop control</strong><p>Show an explicit in-session stop control.</p></div></li>
+          <li class="sim-step" data-sim-step="2"><span class="sim-step__number" aria-hidden="true">03</span><div><strong>Focus lost</strong><p>Illustrate stopping when the preview loses focus.</p></div></li>
+        </ol>
+        <p class="sim-status" role="status" aria-live="polite" aria-atomic="true" data-sim-status>Step 1 of 3: Escape</p>
+        <div class="sim-controls" aria-label="Demonstration controls">
+          <button class="sim-button sim-button--quiet" type="button" data-sim-previous disabled>Previous step</button>
+          <button class="sim-button sim-button--primary" type="button" data-sim-replay>Replay demonstration</button>
+          <button class="sim-button" type="button" data-sim-next>Next step</button>
+          <button class="sim-button sim-button--quiet" type="button" data-sim-reset>Reset</button>
+        </div>
+        <p class="keyboard-help" id="simulation-help">Keyboard: use Left and Right Arrow to step, Home to reset, or Space to replay. Tab to the buttons for the same controls.</p>
+        <p class="simulation-note">All stages are prewritten illustrations. They do not connect to the application or perform the action described.</p>
+      </section>
+    </div>
+  </main>
+  <footer class="detail-footer"><p>ShadowPlayer is an early-stage source-available project. This walkthrough documents a concept, not verified application behavior.</p><a href="../app-ui/index.html">Return to the interface preview</a></footer>
+  <!-- Modified by: OpenAI-Codex -->
+</body>
+</html>

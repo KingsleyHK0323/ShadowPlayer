@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Add the shared language picker to the responsive app UI preview and its 17 feature guides. Preserve the selected locale across guide links, localize replay captions and SVG status labels, identify navigation links as feature walkthroughs, and expose the narrow-screen Controls & safety link to assistive technology. <!-- OpenAI-Codex -->
+- Update project status and provider documentation for the pushed AI-review prototype, its seven provider options, request boundaries, and unverified live-model and game compatibility. <!-- OpenAI-Codex -->
+- Complete the 1,059-key source catalog and all 17 translated locale catalogs; preserve `{name}` placeholders and Arabic right-to-left layout. <!-- OpenAI-Codex -->
+- Update the selected Source_Code Python validation count to 61/61 across the homepage, guide, and all 18 locale catalogs; keep the .NET host state explicitly unverified. <!-- OpenAI-Codex -->
+
+- Add the responsive desktop-shell UI reproduction and 17 unique feature walkthroughs mapped to nine animated SVG scene types, with keyboard stepping, replay/reset, and reduced-motion support. The demonstrations connect to no game, screen, input source, file operation, or model provider. <!-- OpenAI-Codex -->
+
+- Keep Russian action choices readable on narrow screens and expose each feature scene's changing caption below its illustration when the SVG labels are too small. Remove fixed 320px minimums from the app UI preview and feature detail pages. <!-- OpenAI-Codex -->
+
 - Clarify Windows 10/11 as initial unverified targets, evaluate later Windows releases individually, describe Linux as future work, and state the goal to avoid a game whitelist across all 18 language catalogs. <!-- OpenAI-Codex -->
 
 - Localize all eight policy sections in 18 languages, preserve original link destinations and fall back to English if a translation cannot load. <!-- OpenAI-Codex -->
@@ -12,7 +21,7 @@
 
 - Wrap long route playback labels on narrow screens while preserving 44px grid cells. <!-- OpenAI-Codex_routefix -->
 
-- Add shared language switching for 18 locales with a 492-key English source dictionary, translated catalogs, RTL support, and locale-aware diagrams, page interactions, and documentation search. <!-- OpenAI-Codex -->
+- Add shared language switching for 18 locales with a 1,059-key English source dictionary, translated catalogs, RTL support, and locale-aware diagrams, page interactions, and documentation search. <!-- OpenAI-Codex -->
 - Fix translated navigation wrapping, RTL route-grid coordinates, translated obstacle labels, and diagram rerendering after locale changes. <!-- OpenAI-Codex -->
 - Refresh the guide's active topic filter after locale changes and allow long mobile calls to action and locale status text to wrap within the viewport. <!-- OpenAI-Codex -->
 - Fix 320px overflow from the home closing footer grid and documentation titles without clipping page content. <!-- OpenAI-Codex -->

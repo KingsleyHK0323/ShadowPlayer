@@ -1,0 +1,146 @@
+{
+  "schemaVersion": 1,
+  "project": "ShadowPlayer",
+  "artifact": "desktop-shell-ui-prototype",
+  "language": "en",
+  "signature": "OpenAI-Codex",
+  "sourceEvidence": {
+    "file": "Source_Code/README.md",
+    "reviewed": "2026-12-12",
+    "status": "Early-stage preview components; no complete packaged desktop application verified."
+  },
+  "routePages": [
+    "selected-scope-preview",
+    "player-demonstration",
+    "imitation-learning",
+    "manual-play",
+    "visual-rule-baseline",
+    "optional-ai-review",
+    "learning-packages",
+    "capture-boundaries",
+    "stopping-and-input-boundaries"
+  ],
+  "controls": [
+    {
+      "id": "nav-observe",
+      "label": "Observe",
+      "route": "../features/nav-observe.html",
+      "target": "observation",
+      "demo": "Scroll to the illustrated Signal Catch canvas and reveal the dashed scope boundary.",
+      "factLimit": "The current scope preview reads a selected window or screen region once; it does not establish broad game compatibility."
+    },
+    {
+      "id": "nav-teach",
+      "label": "Teach",
+      "route": "../features/nav-teach.html",
+      "target": "demonstration",
+      "demo": "Scroll to the demonstration trace and show the teach-mode state without capturing keys.",
+      "factLimit": "The current Signal Catch preview records keys delivered to its own canvas only."
+    },
+    {
+      "id": "nav-imitate",
+      "label": "Imitate",
+      "route": "../features/nav-imitate.html",
+      "target": "imitation",
+      "demo": "Scroll to the learning flow and display an illustrative cyan action path, not a live model output."
+    },
+    {
+      "id": "nav-ai",
+      "label": "AI assist",
+      "route": "../features/nav-ai.html",
+      "target": "ai-panel",
+      "demo": "Scroll to optional AI setup and show the not-configured state."
+    },
+    {
+      "id": "nav-data",
+      "label": "Learning data",
+      "route": "../features/nav-data.html",
+      "target": "package-panel",
+      "demo": "Scroll to the package card and identify manifest.json and samples.json."
+    },
+    {
+      "id": "keyboard-safety",
+      "label": "Controls and safety",
+      "route": "../features/keyboard-safety.html",
+      "target": null,
+      "demo": "Show the Esc, Stop, focus-loss, and canvas-only input explanation."
+    },
+    {
+      "id": "mode-manual",
+      "label": "Manual",
+      "route": "../features/mode-manual.html",
+      "target": "observation",
+      "demo": "Select Manual and keep learned overlays hidden; state clearly that this UI prototype sends no input."
+    },
+    {
+      "id": "mode-teach",
+      "label": "Teach",
+      "route": "../features/mode-teach.html",
+      "target": "demonstration",
+      "demo": "Select Teach and display a preview-only teaching state; do not claim that input was recorded."
+    },
+    {
+      "id": "mode-imitate",
+      "label": "Imitate",
+      "route": "../features/mode-imitate.html",
+      "target": "imitation",
+      "demo": "Select Imitate and reveal the cyan illustrative route without metrics or a claim of live inference."
+    },
+    {
+      "id": "mode-visual-rule",
+      "label": "Visual rule",
+      "route": "../features/mode-visual-rule.html",
+      "target": "imitation",
+      "demo": "Select Visual rule and show the blue-grey baseline path, visually distinct from the cyan learned path."
+    },
+    {
+      "id": "scope-select",
+      "label": "Select window or area",
+      "route": "../features/scope-select.html",
+      "target": "observation",
+      "demo": "Open the selection explanation and toggle a bounded crop overlay in the illustrative canvas."
+    },
+    {
+      "id": "record-demonstration",
+      "label": "Preview Teach mode",
+      "route": "../features/record-demonstration.html",
+      "target": "demonstration",
+      "demo": "Toggle a preview-only trace state. The website simulation must label the trace illustrative and must not save input."
+    },
+    {
+      "id": "scope-boundaries",
+      "label": "Review capture boundaries",
+      "route": "../features/scope-boundaries.html",
+      "target": "observation",
+      "demo": "Explain what can be visible inside a selected region, and show a one-shot crop with a clear boundary."
+    },
+    {
+      "id": "imitation-preview",
+      "label": "Show imitation path",
+      "route": "../features/imitation-preview.html",
+      "target": "imitation",
+      "demo": "Highlight the cyan illustrative trajectory and state that the prototype is not running a model."
+    },
+    {
+      "id": "configure-ai",
+      "label": "View AI setup",
+      "route": "../features/configure-ai.html",
+      "target": "ai-panel",
+      "demo": "Show the optional provider setup and request-confirmation flow without sending a request or accepting a key."
+    },
+    {
+      "id": "export-learning-package",
+      "label": "Export ZIP",
+      "route": "../features/export-learning-package.html",
+      "target": "package-panel",
+      "demo": "Reveal the package manifest and sample file contents; do not trigger a real file write."
+    },
+    {
+      "id": "load-learning-package",
+      "label": "Load ZIP",
+      "route": "../features/load-learning-package.html",
+      "target": "package-panel",
+      "demo": "Show package validation before replacement; do not open a file or replace the current demonstration."
+    }
+  ]
+}
