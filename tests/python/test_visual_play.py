@@ -1,10 +1,11 @@
-"""Headless visual play checks. OpenAI-Codex_vision."""
+"""Headless visual play checks. OpenAI-Codex_vision; embedded integration OpenAI-Codex."""
 
 import sys
 import time
 import unittest
 from pathlib import Path
 from threading import Event
+from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src" / "python"))
 from shadowplayer_worker import visual_play as play
@@ -14,6 +15,38 @@ try:
     from PIL import Image, ImageDraw
 except ImportError:
     Image = None
+
+
+class EmbeddedControllerTests(unittest.TestCase):
+    def test_controller_dispatches_only_its_fixed_mode(self):
+        widget = object()
+        policy = PlayStyle()
+        start = Mock(return_value="started")
+        stop = Mock(return_value="stopped")
+        replace_policy = Mock(return_value="replaced")
+        controller = play.EmbeddedPlayController(
+            widget, "Teach", policy, start, stop, replace_policy,
+        )
+
+        self.assertIs(controller.widget, widget)
+        self.assertIs(controller.policy, policy)
+        self.assertEqual(controller.mode, "Teach")
+        self.assertEqual(controller.start(), "started")
+        start.assert_called_once_with("Teach")
+        self.assertEqual(controller.stop("Page left"), "stopped")
+        stop.assert_called_once_with("Page left")
+
+        replacement = PlayStyle()
+        self.assertEqual(controller.set_policy(replacement), "replaced")
+        self.assertIs(controller.policy, replacement)
+        replace_policy.assert_called_once_with(replacement)
+
+    def test_controller_rejects_unbounded_embedded_modes(self):
+        for mode in ("Human", "Visual", "AI"):
+            with self.subTest(mode=mode), self.assertRaises(ValueError):
+                play.EmbeddedPlayController(object(), mode, PlayStyle(), lambda _: None,
+                                            lambda _reason: None, lambda _policy: None)
+
 
 
 @unittest.skipIf(Image is None, "Pixel checks require Pillow")

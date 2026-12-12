@@ -1,5 +1,51 @@
 # Change Log
 
+## 2026-12-13 — Learning-data tree context menu and reparse checks
+
+- Add a supplemental right-click menu to the learning-data tree. It selects the row under the pointer, reuses the visible action buttons, and clears stale selection without opening a menu on blank space. No custom shortcuts were added.
+- Add offline mocks for Windows reparse-point rejection in path resolution, scanning, rename, and folder import. Keep the real symlink test; it remains skipped when the environment lacks Windows link-creation privilege.
+- Run 40 offline tests (39 passed, one skipped); parse and import the UI module without creating Tk. No GUI acceptance was performed. <!-- OpenAI-Codex -->
+
+## 2026-12-13 — Windows learning-data workspace
+
+- Add an explicit multi-root local workspace with full root paths, root-aware search scope, file-type filtering, sorting, a folder tree, and multi-tab JSON/JSONL editors.
+- Preserve malformed text for repair, report JSON line/column and JSONL line diagnostics, and keep malformed JSONL rows when formatting valid rows.
+- Add visible create, save, reload, validate, format, import/export, rename, move, recoverable-delete, and undo actions. Refuse overwrite conflicts, guard open files against detected external changes, preserve prior bytes in a recovery folder when saving, and keep deletion recoverable.
+- Route selected learning ZIPs through the existing validated loader; keep model samples in the learning ZIP and operation/review logs in their existing separate export.
+- Verify 37 offline tests (36 passed, one symlink-creation case skipped because the environment lacked the required Windows privilege) and parse/import the UI module without creating Tk. Recovery ignores detected reparse metadata. The rendered Windows UI, minimum-size and 200% layouts, and accessibility behavior remain unverified. <!-- OpenAI-Codex -->
+
+## 2026-12-13 — Phase 31 A4 package verification
+
+- Extend the Signal Catch package tests to compare seven model predictions across save/load, check archive SHA-256 preservation, refuse overwrite, and preserve the active policy after rejected packages.
+- Use synthetic package fixtures to verify API-level export/reload, prediction parity, alternate-package acceptance, corrupt-package rejection, and no-overwrite behavior without modifying the original ZIP.
+- Run `python -B -m unittest tests.python.test_learning_package tests.python.test_scope_preview` (24/24 passed). This is code-only evidence; Windows UI export/reload, replacement cancellation, and UI overwrite handling remain unverified. <!-- OpenAI-Codex -->
+
+## 2026-12-12 — Six-page Windows app integration
+
+- Add Teach, Imitate, AI Assist, and Learning data as pages in the existing Home and Game Monitor window. Feature navigation can return to any page.
+- Embed the existing Signal Catch Teach and Imitate canvas views. Both share the app's in-memory PlayStyle model; Teach confirms before replacing saved-in-memory samples, and Imitate stays disabled until the model is ready.
+- Connect Learning data to validated ZIP loading and the existing selectable package and operation-log export. Connect AI Assist to the existing one-shot provider and review controls.
+- Pause the authorized monitor frame when entering AI Assist, preserve it when returning to Game Monitor, and clear the external scope when leaving both pages. Page changes, Escape, focus loss, and close stop in-app play and clear its short-term observation state.
+- Keep external-game training, external input capture, and AI takeover unavailable. No external game window or model endpoint is used by these embedded pages. <!-- OpenAI-Codex -->
+- Verify Python compilation and 69/69 tests across six targeted suites. Review all six routes on Screen 2 and start/stop the in-app Teach canvas, confirming its bounded observation history; no external window capture or model request was used. <!-- OpenAI-Codex -->
+
+## 2026-12-12 — Windows Home page and local project shortcuts
+
+- Open the Home page first and switch between Home and the existing Game Monitor in one window. Add overview, learning and AI, and safety-and-scope subpages while preserving the selected-window monitor.
+- Add the right-panel Quick links and Recent learning projects modes. Windows shows an empty state until a local learning ZIP is loaded or exported; selecting a recent ZIP loads that package.
+- Keep panel preferences and recent ZIP metadata session-only by default. Store them under the user profile only after explicit storage consent; no ZIP contents, screenshots, credentials, update installation, or automatic GitHub star action are included.
+- Link the owner profile, guide, Discord, issue tracker, repository, and policy pages from the Home shell. Check update and Star buttons only open the repository.
+- Use the v4 app icon in the Home and monitor navigation. <!-- OpenAI-Codex -->
+- Verify Python syntax and 51 tests across the scope-preview, scope-analysis, AI-assist, learning-package, and PlayStyle suites, including 17 scope-preview tests. Review the Home subpages, Home-to-Monitor navigation, settings consent default, and session-only Recent Projects empty state on the secondary display; no game window was authorized or captured. <!-- OpenAI-Codex -->
+
+## 2026-12-12 — Windows game monitor shell
+
+- Replace the standalone scope-preview layout with a dark three-column Windows monitor shell using 15/62/23 navigation, preview, and inspector proportions.
+- Require explicit window selection and authorization, then capture only that HWND's client area at up to four snapshots per second. Pause retains the current frame; Stop, Esc, window identity loss, application focus loss, and close stop monitoring and clear the retained frame.
+- Keep keyboard, mouse, and controller choices as clearly labeled preferences only. External input capture, game training, and AI takeover remain disabled because no matching backend is connected.
+- Add auto-follow/manual status history and selected exports for the combined learning ZIP and a bounded operation log containing reviewed AI decisions. Export files exclude screenshots and credentials and refuse overwrite.
+- Add mocked tests for authorized-window crop bounds, fail-closed focus handling, and operation-log bounds/no-overwrite. The real Windows UI and external games remain unverified. <!-- OpenAI-Codex -->
+
 ## 2026-12-12 — AI provider protocols and explicit request modes
 
 - Add presets for DeepSeek, Anthropic, OpenAI, OpenRouter, Kimi (Moonshot), Ollama Cloud, and local Ollama, while retaining custom OpenAI-compatible endpoints.

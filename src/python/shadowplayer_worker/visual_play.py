@@ -1,6 +1,6 @@
 """ShadowPlayer • Signal Catch. Run this file on Windows with Tk and Pillow.
 
-OpenAI-Codex_vision. Only the game's own canvas is observed and controlled.
+OpenAI-Codex_vision; embedded-page integration OpenAI-Codex. Only the game's own canvas is observed and controlled.
 """
 
 from __future__ import annotations
@@ -19,6 +19,31 @@ PAD_Y, HALF, RADIUS = 268, 32, 9
 PAD, SIGNAL = "#87f4ef", "#ffb756"
 COURSE = (80, 391, 185, 359, 41, 274, 441, 100, 354, 65)
 MAX_FRAME_GAP = 0.1
+EMBEDDED_MODES = {"Teach", "Imitation"}
+
+
+class EmbeddedPlayController:
+    """Expose a bounded Teach or Imitate view to the main app shell."""
+
+    def __init__(self, widget, mode, policy, start, stop, replace_policy):
+        if mode not in EMBEDDED_MODES:
+            raise ValueError("Embedded Signal Catch pages support Teach or Imitation")
+        self.widget = widget
+        self.mode = mode
+        self.policy = policy
+        self._start = start
+        self._stop = stop
+        self._replace_policy = replace_policy
+
+    def start(self):
+        return self._start(self.mode)
+
+    def stop(self, reason="Stopped"):
+        return self._stop(reason)
+
+    def set_policy(self, policy):
+        self.policy = policy
+        return self._replace_policy(policy)
 
 
 def _marker_centers(frame):
@@ -359,8 +384,9 @@ class Round:
             self.y = 18
 
 
-def main():
+def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None):
     import tkinter as tk
+    from tkinter import messagebox
     if __package__:
         from .play_style import PlayStyle
         from .human_input import HumanInputTimeline
@@ -368,17 +394,36 @@ def main():
         from play_style import PlayStyle
         from human_input import HumanInputTimeline
 
-    policy = PlayStyle()
-    root = tk.Tk()
-    root.title("ShadowPlayer  /  Signal Catch")
-    root.resizable(False, False)
-    root.configure(bg="#101c28")
+    if parent is None and embedded_mode is not None:
+        raise ValueError("An embedded mode requires its parent frame")
+    if parent is not None and embedded_mode not in EMBEDDED_MODES:
+        raise ValueError("An embedded Teach or Imitation page requires its parent frame")
+    policy = policy if policy is not None else PlayStyle()
+    standalone = parent is None
+    root = tk.Tk() if standalone else parent.winfo_toplevel()
+    if standalone:
+        root.title("ShadowPlayer  /  Signal Catch")
+        root.resizable(False, False)
+        root.configure(bg="#101c28")
+        surface = root
+    else:
+        surface = tk.Frame(parent, bg="#101c28", padx=20, pady=18)
+        surface.pack(fill="both", expand=True)
+    mode_title = ("Signal Catch" if standalone else
+                  "Teach · Signal Catch" if embedded_mode == "Teach" else "Imitate · Signal Catch")
+    mode_heading = tk.StringVar(value=mode_title)
+    tk.Label(surface, textvariable=mode_heading, fg="white", bg="#101c28",
+             font=("Segoe UI", 16, "bold"), pady=8).pack(anchor="w")
     status = tk.StringVar(value="Catch the gold signals  •  Choose a mode")
-    tk.Label(root, textvariable=status, fg="white", bg="#101c28",
-             font=("Segoe UI", 12, "bold"), pady=10).pack()
-    canvas = tk.Canvas(root, width=WIDTH, height=HEIGHT, bg="#08121e",
+    if embedded_mode == "Teach":
+        status.set("Synthetic in-app practice. Starting a new Teach round replaces the current in-memory demonstration.")
+    elif embedded_mode == "Imitation":
+        status.set("Local imitation uses only the reviewed Signal Catch demonstration. No external game is controlled.")
+    tk.Label(surface, textvariable=status, fg="white", bg="#101c28",
+             font=("Segoe UI", 11, "bold"), pady=8, wraplength=950, justify="left").pack(anchor="w")
+    canvas = tk.Canvas(surface, width=WIDTH, height=HEIGHT, bg="#08121e",
                        highlightthickness=0, bd=0)
-    canvas.pack()
+    canvas.pack(anchor="w", pady=(4, 0))
     for x in range(0, WIDTH, 40):
         canvas.create_line(x, 0, x, HEIGHT, fill="#132638")
     for y in range(0, HEIGHT, 40):
@@ -386,7 +431,7 @@ def main():
     canvas.create_line(0, PAD_Y, WIDTH, PAD_Y, fill="#376071", dash=(4, 6))
     pad = canvas.create_rectangle(208, PAD_Y, 272, PAD_Y + 11, fill=PAD, outline="")
     orb = canvas.create_oval(71, 9, 89, 27, fill=SIGNAL, outline="")
-    controls = tk.Frame(root, bg="#101c28")
+    controls = tk.Frame(surface, bg="#101c28")
     controls.pack(pady=8)
     game = None
     pending = None
@@ -398,6 +443,8 @@ def main():
     keys = set()
     scores = {}
     results = tk.StringVar()
+    controller = None
+    embedded_start_button = None
 
     def stop(reason):
         nonlocal game, pending, session, capture_requested_at
@@ -513,6 +560,8 @@ def main():
                                  f"  •  {game.reversals} turns  •  {game.seconds:.1f} s")
             if game.mode == "Teach":
                 policy.train()
+                if policy_changed is not None:
+                    policy_changed(policy, "teach_trained")
             results.set("\n".join(f"{m}    {scores.get(m, 'No completed round')}" for m in ("Human", "Teach", "Visual", "Imitation")))
             print(json.dumps(asdict(game)), flush=True)
             stop("Round complete. Replay the same course in either mode.")
@@ -534,7 +583,17 @@ def main():
             status.set("Complete a Teach round with varied moves first.")
             return
         if mode == "Teach":
+            if policy.sample_count and not messagebox.askokcancel(
+                "Replace Signal Catch demonstration",
+                f"Starting a new Teach round clears the current {policy.sample_count} in-memory samples and model. "
+                "Export the learning ZIP first if you want to keep them.",
+                parent=root,
+            ):
+                status.set("Teach round cancelled. The current demonstration and model were kept.")
+                return
             policy.clear()
+            if policy_changed is not None:
+                policy_changed(policy, "teach_reset")
         canvas.focus_set()
         game = Round(mode)
         if mode != "Human":
@@ -548,7 +607,8 @@ def main():
 
     def close():
         stop("Window closed")
-        root.destroy()
+        if standalone:
+            root.destroy()
 
     def transfer(export):
         nonlocal policy
@@ -602,19 +662,47 @@ def main():
         except (OSError, ValueError, BadZipFile, RuntimeError, EOFError):
             status.set("Transfer failed. Your current demonstration is unchanged.")
 
-    for label, command in (("Manual", lambda: start("Human")),
-                           ("Teach", lambda: start("Teach")),
-                           ("Imitate", lambda: start("Imitation")),
-                           ("Visual rule", lambda: start("Visual")),
-                           ("Stop (Esc)", lambda: stop("Stopped"))):
-        tk.Button(controls, text=label, command=command, padx=8).pack(side="left", padx=4)
-    files = tk.Frame(root, bg="#101c28")
-    files.pack(pady=4)
-    for label, export in (("Export learning data…", True), ("Load learning data…", False)):
-        tk.Button(files, text=label, command=lambda mode=export: transfer(mode)).pack(side="left", padx=4)
-    tk.Label(root, text="← / → move   •   Esc stops   •   Only Manual skips canvas capture\nTeach replaces the in-memory demo. Finish a round, then choose Imitate.",
-             bg="#101c28", fg="#b7cbd8").pack()
-    tk.Label(root, textvariable=results, height=4, bg="#101c28", fg=PAD, pady=8).pack()
+    if standalone:
+        for label, command in (("Manual", lambda: start("Human")),
+                               ("Teach", lambda: start("Teach")),
+                               ("Imitate", lambda: start("Imitation")),
+                               ("Visual rule", lambda: start("Visual")),
+                               ("Stop (Esc)", lambda: stop("Stopped"))):
+            tk.Button(controls, text=label, command=command, padx=8).pack(side="left", padx=4)
+        files = tk.Frame(surface, bg="#101c28")
+        files.pack(pady=4)
+        for label, export in (("Export learning data…", True), ("Load learning data…", False)):
+            tk.Button(files, text=label, command=lambda mode=export: transfer(mode)).pack(side="left", padx=4)
+        tk.Label(surface, text="← / → move   •   Esc stops   •   Only Manual skips canvas capture\nTeach replaces the in-memory demo. Finish a round, then choose Imitate.",
+                 bg="#101c28", fg="#b7cbd8").pack(anchor="w", pady=5)
+        tk.Label(surface, textvariable=results, height=4, bg="#101c28", fg=PAD, pady=8).pack(anchor="w")
+    else:
+        selected_label = "Teach" if embedded_mode == "Teach" else "Imitate"
+        embedded_start_button = tk.Button(
+            controls, text=f"Start {selected_label}", command=lambda: controller.start(),
+            padx=14, pady=6,
+        )
+        embedded_start_button.pack(side="left", padx=4)
+        tk.Button(controls, text="Stop and clear session", command=lambda: controller.stop(),
+                  padx=10, pady=6).pack(side="left", padx=4)
+        explainer = (
+            "Teach records arrow-key actions delivered to this in-app canvas. The image observer reads this canvas only."
+            if embedded_mode == "Teach" else
+            "Imitate predicts from the local PlayStyle model. It does not send input to an external window."
+        )
+        tk.Label(surface, text=explainer, bg="#101c28", fg="#b7cbd8",
+                 wraplength=950, justify="left").pack(anchor="w", pady=(0, 4))
+        tk.Label(surface, textvariable=results, height=4, bg="#101c28", fg=PAD, pady=8).pack(anchor="w")
+
+    def replace_policy(candidate):
+        nonlocal policy
+        stop("Loaded learning data; no round is running.")
+        policy = candidate
+        scores.clear()
+        results.set("")
+        if embedded_start_button is not None:
+            embedded_start_button.configure(state="normal" if policy.ready or embedded_mode == "Teach" else "disabled")
+        return policy
     def key_down(event):
         if event.keysym not in ("Left", "Right"):
             return
@@ -640,9 +728,19 @@ def main():
     canvas.bind("<KeyPress>", key_down)
     canvas.bind("<KeyRelease>", key_up)
     canvas.bind("<FocusOut>", lambda _: stop("Focus lost. Start a new round."))
-    root.bind("<Escape>", lambda _: stop("Stopped"))
-    root.protocol("WM_DELETE_WINDOW", close)
-    root.mainloop()
+    if standalone:
+        root.bind("<Escape>", lambda _: stop("Stopped"))
+        root.protocol("WM_DELETE_WINDOW", close)
+        root.mainloop()
+        return None
+
+    surface.bind("<Escape>", lambda _event: (stop("Stopped"), "break")[1])
+    controller = EmbeddedPlayController(
+        surface, embedded_mode, policy, start, stop, replace_policy,
+    )
+    if embedded_start_button is not None and embedded_mode == "Imitation" and not policy.ready:
+        embedded_start_button.configure(state="disabled")
+    return controller
 
 
 if __name__ == "__main__":

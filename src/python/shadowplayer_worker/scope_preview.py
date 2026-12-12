@@ -1,7 +1,7 @@
 """Retain a bounded Windows preview and inspect Signal Catch pixels locally.
 
 Analysis reads only the selected 480x300 preview and an optional local ZIP model.
-OpenAI-Codex_source_code
+OpenAI-Codex
 """
 
 from __future__ import annotations
@@ -10,12 +10,37 @@ import ctypes as ct
 from ctypes import wintypes as wt
 from dataclasses import dataclass
 from datetime import datetime
+import json
 import os
+from pathlib import Path
 from queue import Empty, Queue
 import sys
-from threading import Thread
+from tempfile import NamedTemporaryFile
+from threading import Event, Lock, Thread
+import webbrowser
 
 ANALYSIS_SIZE = (480, 300)
+APP_PREFERENCE_SCHEMA = "shadowplayer-app-preferences/1"
+HOME_PANEL_MODES = {"quick_links", "recent_projects"}
+APP_PAGE_IDS = ("home", "monitor", "teach", "imitate", "ai_assist", "learning_data")
+
+
+def page_transition_actions(previous, target):
+    """Return the cleanup or restore actions required before changing app pages."""
+    if target not in APP_PAGE_IDS:
+        raise ValueError("Unknown ShadowPlayer page")
+    if previous == target:
+        return ()
+    actions = []
+    if previous in ("teach", "imitate"):
+        actions.append("stop_play")
+    if previous == "monitor" and target == "ai_assist":
+        actions.append("pause_scope")
+    elif previous in ("monitor", "ai_assist") and target not in ("monitor", "ai_assist"):
+        actions.append("clear_scope")
+    elif previous == "ai_assist" and target == "monitor":
+        actions.append("restore_scope")
+    return tuple(actions)
 
 
 @dataclass(frozen=True)
@@ -226,6 +251,7 @@ class Windows:
             setattr(self, name, fn)
 
         bind(user, "EnumWindows", wt.BOOL, self.callback, wt.LPARAM)
+        bind(user, "GetForegroundWindow", handle)
         for name in ("IsWindowVisible", "IsIconic", "IsHungAppWindow"):
             bind(user, name, wt.BOOL, handle)
         for name in ("GetShellWindow", "GetDesktopWindow"):
@@ -241,6 +267,14 @@ class Windows:
         bind(gdi, "DeleteObject", wt.BOOL, handle)
         bind(gdi, "DeleteDC", wt.BOOL, handle)
         bind(gdi, "GdiFlush", wt.BOOL)
+
+    def foreground_pid(self):
+        hwnd = self.GetForegroundWindow()
+        if not hwnd:
+            return 0
+        pid = wt.DWORD()
+        self.GetWindowThreadProcessId(hwnd, ct.byref(pid))
+        return pid.value
 
     def identify(self, hwnd):
         if not hwnd or hwnd in (self.GetDesktopWindow(), self.GetShellWindow()):
@@ -319,6 +353,161 @@ def snapshot(api, target):
     return frame
 
 
+def monitor_snapshot(api, target, source_rect=None):
+    """Capture only the authorized window, optionally retaining its authorized crop."""
+    frame = snapshot(api, target)
+    if source_rect is None or source_rect == (0, 0, *target.size):
+        return frame
+    try:
+        if (not isinstance(source_rect, (tuple, list)) or len(source_rect) != 4
+                or any(type(value) is not int for value in source_rect)):
+            raise ValueError("Invalid selected-window crop")
+        left, top, right, bottom = source_rect
+        width, height = target.size
+        if not (0 <= left < right <= width and 0 <= top < bottom <= height):
+            raise ValueError("Selected-window crop is outside the authorized client area")
+        cropped = frame.crop(tuple(source_rect))
+    except Exception:
+        frame.close()
+        raise
+    frame.close()
+    return cropped
+
+
+def focus_was_lost(application_pid, foreground_pid):
+    """Fail closed when another process owns the foreground window."""
+    return foreground_pid != application_pid
+
+
+def save_monitor_log(path, entries, reviews):
+    """Save bounded status events and reviewed AI decisions to a new local JSON file."""
+    if (not isinstance(entries, (tuple, list)) or len(entries) > 200
+            or any(not isinstance(item, str) or len(item) > 2000 for item in entries)):
+        raise ValueError("Invalid monitor log entries")
+    if not isinstance(reviews, (tuple, list)) or len(reviews) > 64:
+        raise ValueError("Invalid AI review history")
+    decisions = []
+    for row in reviews:
+        decisions.append({
+            "action": row.action,
+            "accepted": row.accepted,
+            "reason": row.reason,
+            "suggestion_reason": row.suggestion_reason,
+            "confidence": row.confidence,
+            "provider_mode": row.provider_mode,
+            "provider": row.provider,
+            "model": row.model,
+        })
+    payload = json.dumps({
+        "schema": "shadowplayer-monitor-log/1",
+        "signature": "OpenAI-Codex",
+        "events": list(entries),
+        "ai_reviews": decisions,
+    }, ensure_ascii=False, allow_nan=False, indent=2).encode("utf-8")
+    target = Path(path)
+    temporary = NamedTemporaryFile(dir=target.parent, delete=False)
+    stage = Path(temporary.name)
+    try:
+        with temporary as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if os.name == "nt":
+            os.rename(stage, target)
+        else:
+            os.link(stage, target)
+        stage = None
+    finally:
+        if stage is not None:
+            stage.unlink(missing_ok=True)
+
+
+def app_preferences_path(local_app_data=None):
+    """Return the per-user preferences path without creating it."""
+    base = local_app_data if local_app_data is not None else os.environ.get("LOCALAPPDATA")
+    if not isinstance(base, str) or not base.strip():
+        return None
+    candidate = Path(base)
+    if not candidate.is_absolute() or str(candidate).startswith(("\\\\", "//")):
+        return None
+    return candidate / "ShadowPlayer" / "app-preferences.json"
+
+
+def _valid_recent_projects(value):
+    if not isinstance(value, list):
+        return []
+    accepted = []
+    for row in value[:10]:
+        if not isinstance(row, dict):
+            continue
+        path = row.get("path")
+        count = row.get("sample_count")
+        updated_at = row.get("updated_at")
+        if (not isinstance(path, str) or len(path) > 2048 or path.startswith(("\\\\", "//"))
+                or not Path(path).is_absolute() or Path(path).suffix.lower() != ".zip"
+                or type(count) is not int or not 0 <= count <= 2048
+                or not isinstance(updated_at, str) or len(updated_at) > 64):
+            continue
+        accepted.append({
+            "path": path,
+            "name": Path(path).name[:128],
+            "sample_count": count,
+            "updated_at": updated_at,
+        })
+    return accepted
+
+
+def load_app_preferences(path):
+    """Load only preferences that were previously saved with explicit consent."""
+    defaults = {"storage_consent": False, "sidebar_mode": "quick_links", "recent_projects": []}
+    if path is None:
+        return defaults
+    try:
+        payload = Path(path).read_bytes()
+        if len(payload) > 16 * 1024:
+            return defaults
+        document = json.loads(payload.decode("utf-8"))
+        if (not isinstance(document, dict) or document.get("schema") != APP_PREFERENCE_SCHEMA
+                or document.get("storage_consent") is not True
+                or document.get("sidebar_mode") not in HOME_PANEL_MODES):
+            return defaults
+        return {
+            "storage_consent": True,
+            "sidebar_mode": document["sidebar_mode"],
+            "recent_projects": _valid_recent_projects(document.get("recent_projects", [])),
+        }
+    except (OSError, UnicodeError, ValueError, TypeError):
+        return defaults
+
+
+def save_app_preferences(path, sidebar_mode, storage_consent, recent_projects=()):
+    """Save local sidebar preferences only after the user selects storage consent."""
+    if sidebar_mode not in HOME_PANEL_MODES or type(storage_consent) is not bool:
+        raise ValueError("Invalid app preference")
+    if path is None:
+        return False
+    document = {"schema": APP_PREFERENCE_SCHEMA, "storage_consent": storage_consent}
+    if storage_consent:
+        document["sidebar_mode"] = sidebar_mode
+        document["recent_projects"] = _valid_recent_projects(list(recent_projects))
+    encoded = json.dumps(document, ensure_ascii=False, allow_nan=False, indent=2).encode("utf-8")
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = NamedTemporaryFile(dir=target.parent, delete=False)
+    stage = Path(temporary.name)
+    try:
+        with temporary as stream:
+            stream.write(encoded)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(stage, target)
+        stage = None
+    finally:
+        if stage is not None:
+            stage.unlink(missing_ok=True)
+    return True
+
+
 def main():
     if sys.platform != "win32":
         raise SystemExit("Scope preview requires Windows")
@@ -332,6 +521,8 @@ def main():
         )
         from .play_style import PlayStyle
         from .learning_package import save_package
+        from .learning_workspace_ui import LearningWorkspacePanel
+        from .visual_play import main as create_embedded_play
     else:
         from ai_assist import (
             MultimodalClient, ProviderConfig, ProviderError, ReviewLedger,
@@ -339,82 +530,587 @@ def main():
         )
         from play_style import PlayStyle
         from learning_package import save_package
+        from learning_workspace_ui import LearningWorkspacePanel
+        from visual_play import main as create_embedded_play
 
     user = ct.WinDLL("user32")
     dpi = getattr(user, "SetThreadDpiAwarenessContext", None)
     region_enabled = bool(dpi and dpi(ct.c_void_p(-4)))
     api = Windows()
     root = tk.Tk()
-    root.title("ShadowPlayer  /  Scope preview and analysis")
-    box = ttk.Frame(root, padding=14)
-    box.pack()
-    ttk.Label(box, text="Choose a window. Allow takes one local snapshot of its entire client area.").pack(anchor="w")
-    ttk.Label(box, text="Drag to keep a smaller area, or select one exact 480x300 Signal Catch crop.").pack(anchor="w")
-    ttk.Label(box, text="Analysis uses only the retained preview and an optional local ZIP; it never sends game input.").pack(anchor="w")
-    ttk.Label(box, text="AI review is off by default. A configured model receives one selected crop only after per-request consent.").pack(anchor="w")
-    picker = ttk.Combobox(box, state="readonly", width=68)
-    picker.pack(fill="x", pady=8)
-    toolbar = ttk.Frame(box)
-    toolbar.pack(fill="x")
-    toolbar_top = ttk.Frame(toolbar)
-    toolbar_top.pack(fill="x")
-    toolbar_bottom = ttk.Frame(toolbar)
-    toolbar_bottom.pack(fill="x")
-    ai_toolbar = ttk.Frame(box)
-    ai_toolbar.pack(fill="x", pady=(2, 0))
-    ai_toolbar_top = ttk.Frame(ai_toolbar)
-    ai_toolbar_top.pack(fill="x")
-    ai_toolbar_bottom = ttk.Frame(ai_toolbar)
-    ai_toolbar_bottom.pack(fill="x")
-    canvas = tk.Canvas(box, width=640, height=360, bg="#101c28", highlightthickness=0)
-    canvas.pack(pady=10)
-    offsets = ttk.Frame(box)
-    offsets.pack(fill="x")
-    ttk.Label(offsets, text="Exact crop origin in current preview (pixels):").pack(side="left")
+    root.title("ShadowPlayer")
+    root.geometry("1600x900")
+    root.minsize(1180, 760)
+    root.configure(background="#000000")
+    style = ttk.Style(root)
+    style.theme_use("clam")
+    style.configure("Shell.TFrame", background="#000000")
+    style.configure("Panel.TFrame", background="#0D0D0D")
+    style.configure("Raised.TFrame", background="#111516")
+    style.configure("TLabel", background="#0D0D0D", foreground="#A3B4B7")
+    style.configure("Title.TLabel", background="#0D0D0D", foreground="#FFFFFF",
+                    font=("Segoe UI", 17, "bold"))
+    style.configure("Section.TLabel", background="#0D0D0D", foreground="#FFFFFF",
+                    font=("Segoe UI", 10, "bold"))
+    style.configure("Muted.TLabel", background="#0D0D0D", foreground="#A3B4B7")
+    style.configure("TButton", background="#111516", foreground="#FFFFFF", padding=(9, 6))
+    style.map("TButton", background=[("active", "#315778"), ("disabled", "#111516")],
+              foreground=[("disabled", "#718084")])
+    style.configure("Accent.TButton", background="#005F67", foreground="#FFFFFF",
+                    padding=(11, 7), font=("Segoe UI", 9, "bold"))
+    style.map("Accent.TButton", background=[("active", "#08727A"), ("disabled", "#111516")],
+              foreground=[("disabled", "#718084")])
+    style.configure("TCheckbutton", background="#0D0D0D", foreground="#C6D3DF")
+    style.map("TCheckbutton", background=[("active", "#0D0D0D")])
+
+    icon_dir = Path(__file__).resolve().parent / "assets"
+    icon_png = icon_dir / "shadowplayer-app-icon.png"
+    icon_ico = icon_dir / "shadowplayer-app-icon.ico"
+    try:
+        root.iconbitmap(str(icon_ico))
+    except tk.TclError:
+        pass
+    home_icon_photo = None
+    try:
+        with Image.open(icon_png) as icon_image:
+            icon_image = icon_image.convert("RGBA")
+            icon_image.thumbnail((46, 46), Image.Resampling.LANCZOS)
+            home_icon_photo = ImageTk.PhotoImage(icon_image)
+    except (OSError, ValueError):
+        pass
+
+    preferences_file = app_preferences_path()
+    saved_preferences = load_app_preferences(preferences_file)
+    home_panel_mode = tk.StringVar(value=saved_preferences["sidebar_mode"])
+    home_storage_consent = tk.BooleanVar(value=saved_preferences["storage_consent"])
+    recent_learning_projects = [
+        entry for entry in saved_preferences["recent_projects"] if Path(entry["path"]).is_file()
+    ]
+    active_page = None
+
+    page_host = ttk.Frame(root, style="Shell.TFrame")
+    page_host.pack(fill="both", expand=True)
+    page_host.rowconfigure(0, weight=1)
+    page_host.columnconfigure(0, weight=1)
+    home_page = ttk.Frame(page_host, style="Shell.TFrame")
+    monitor_page = ttk.Frame(page_host, style="Shell.TFrame")
+    teach_page = ttk.Frame(page_host, style="Shell.TFrame")
+    imitate_page = ttk.Frame(page_host, style="Shell.TFrame")
+    ai_page = ttk.Frame(page_host, style="Shell.TFrame")
+    learning_page = ttk.Frame(page_host, style="Shell.TFrame")
+    page_frames = {
+        "home": home_page, "monitor": monitor_page, "teach": teach_page,
+        "imitate": imitate_page, "ai_assist": ai_page, "learning_data": learning_page,
+    }
+    for page_frame in page_frames.values():
+        page_frame.grid(row=0, column=0, sticky="nsew")
+
+    page_labels = {
+        "home": "Home", "monitor": "Game monitor", "teach": "Teach",
+        "imitate": "Imitate", "ai_assist": "AI assist", "learning_data": "Learning data",
+    }
+    feature_page_content = {}
+    feature_nav_buttons = {}
+    for page, title, subtitle in (
+        ("teach", "TEACH · SIGNAL CATCH", "Learn only from actions delivered to the in-app practice canvas."),
+        ("imitate", "IMITATE · SIGNAL CATCH", "Use the local demonstration model in the in-app practice canvas."),
+        ("ai_assist", "AI ASSIST", "Review one explicitly authorized scope; suggestions never control a game."),
+        ("learning_data", "LEARNING DATA", "Manage the local Signal Catch demonstration and combined model ZIP."),
+    ):
+        shell = ttk.Frame(page_frames[page], style="Shell.TFrame", padding=18)
+        shell.pack(fill="both", expand=True)
+        header = ttk.Frame(shell, style="Panel.TFrame", padding=12)
+        header.pack(fill="x", pady=(0, 8))
+        ttk.Label(header, text=title, style="Title.TLabel").pack(anchor="w")
+        ttk.Label(header, text=subtitle, style="Muted.TLabel").pack(anchor="w", pady=(3, 0))
+        nav = ttk.Frame(shell, style="Panel.TFrame", padding=(8, 6))
+        nav.pack(fill="x", pady=(0, 8))
+        feature_nav_buttons[page] = {}
+        for nav_page, label in page_labels.items():
+            button = ttk.Button(
+                nav, text=label, style="Accent.TButton" if nav_page == page else "TButton",
+                command=lambda selected=nav_page: show_page(selected),
+            )
+            button.pack(side="left", padx=2)
+            feature_nav_buttons[page][nav_page] = button
+        content = ttk.Frame(shell, style="Panel.TFrame", padding=14)
+        content.pack(fill="both", expand=True)
+        feature_page_content[page] = content
+
+    home_shell = ttk.Frame(home_page, style="Shell.TFrame")
+    home_shell.pack(fill="both", expand=True, padx=10, pady=10)
+    home_shell.columnconfigure(0, weight=15, minsize=220)
+    home_shell.columnconfigure(1, weight=62, minsize=660)
+    home_shell.columnconfigure(2, weight=23, minsize=290)
+    home_shell.rowconfigure(0, weight=1)
+    home_nav = ttk.Frame(home_shell, style="Panel.TFrame", padding=12)
+    home_center = ttk.Frame(home_shell, style="Panel.TFrame", padding=12)
+    home_right = ttk.Frame(home_shell, style="Panel.TFrame", padding=12)
+    home_nav.grid(row=0, column=0, sticky="nsew", padx=(0, 6), pady=(0, 8))
+    home_center.grid(row=0, column=1, sticky="nsew", padx=6, pady=(0, 8))
+    home_right.grid(row=0, column=2, sticky="nsew", padx=(6, 0), pady=(0, 8))
+
+    home_brand = ttk.Frame(home_nav, style="Panel.TFrame")
+    home_brand.pack(fill="x", pady=(0, 6))
+    if home_icon_photo is not None:
+        ttk.Label(home_brand, image=home_icon_photo).pack(side="left", padx=(0, 8))
+    ttk.Label(home_brand, text="SHADOWPLAYER", style="Section.TLabel").pack(side="left", anchor="center")
+    profile_button = ttk.Button(
+        home_nav, text="KingsleyHK0323  ↗",
+        command=lambda: open_external("https://github.com/KingsleyHK0323"),
+    )
+    profile_button.pack(fill="x", pady=(0, 20))
+    ttk.Label(home_nav, text="PAGES", style="Muted.TLabel").pack(anchor="w", pady=(0, 5))
+    home_nav_buttons = {}
+    for page, label in page_labels.items():
+        button = ttk.Button(
+            home_nav, text=label, style="Accent.TButton" if page == "home" else "TButton",
+            command=lambda selected=page: show_page(selected),
+        )
+        button.pack(fill="x", pady=2)
+        home_nav_buttons[page] = button
+    home_settings_button = ttk.Button(
+        home_nav, text="Settings", command=lambda: open_settings(),
+    )
+    home_settings_button.pack(side="bottom", fill="x", pady=(8, 0))
+
+    home_center.columnconfigure(0, weight=0, minsize=160)
+    home_center.columnconfigure(1, weight=1)
+    home_center.rowconfigure(1, weight=1)
+    home_header = ttk.Frame(home_center, style="Panel.TFrame")
+    home_header.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 10))
+    ttk.Label(home_header, text="HOME", style="Title.TLabel").pack(side="left", anchor="w")
+    ttk.Label(home_header, text="Project overview and local previews",
+              style="Muted.TLabel").pack(side="left", padx=(12, 0), anchor="center")
+    home_subnav = ttk.Frame(home_center, style="Raised.TFrame", padding=8)
+    home_subnav.grid(row=1, column=0, sticky="nsew", padx=(0, 8))
+    ttk.Label(home_subnav, text="HOME", style="Section.TLabel").pack(anchor="w", pady=(0, 6))
+    home_section_heading = tk.StringVar(value="Welcome to ShadowPlayer")
+    home_section_copy = tk.StringVar(value="")
+    home_section_buttons = {}
+    for section, label in (("overview", "Overview"), ("learning", "Learning and AI"),
+                           ("scope", "Safety and scope")):
+        button = ttk.Button(
+            home_subnav, text=label,
+            command=lambda selected=section: show_home_section(selected),
+        )
+        button.pack(fill="x", pady=2)
+        home_section_buttons[section] = button
+    home_body = ttk.Frame(home_center, style="Panel.TFrame", padding=18)
+    home_body.grid(row=1, column=1, sticky="nsew")
+    home_body.columnconfigure(0, weight=1)
+    ttk.Label(home_body, textvariable=home_section_heading, style="Title.TLabel",
+              wraplength=650).pack(anchor="w", pady=(2, 12))
+    ttk.Label(home_body, textvariable=home_section_copy, wraplength=680,
+              justify="left").pack(anchor="w", pady=(0, 20))
+    home_monitor_button = ttk.Button(
+        home_body, text="Open Game Monitor", style="Accent.TButton",
+        command=lambda: show_page("monitor"),
+    )
+    home_monitor_button.pack(anchor="w", pady=(0, 20))
+    home_capability_card = ttk.Frame(home_body, style="Raised.TFrame", padding=12)
+    home_capability_card.pack(fill="x", pady=4)
+    ttk.Label(home_capability_card, text="SELECTED-WINDOW PREVIEW", style="Section.TLabel").pack(anchor="w")
+    ttk.Label(home_capability_card,
+              text="Authorize one window before preview. Focus loss stops capture; no external input is sent.",
+              wraplength=650, justify="left").pack(anchor="w", pady=(4, 0))
+    home_learning_card = ttk.Frame(home_body, style="Raised.TFrame", padding=12)
+    home_learning_card.pack(fill="x", pady=4)
+    ttk.Label(home_learning_card, text="LEARNING AND AI", style="Section.TLabel").pack(anchor="w")
+    ttk.Label(home_learning_card,
+              text="Signal Catch examples and per-request AI review are available in the local preview. External-game training and AI takeover are unavailable.",
+              wraplength=650, justify="left").pack(anchor="w", pady=(4, 0))
+    home_feedback = tk.StringVar(value="Local app preview · no account or cloud connection required to open Home.")
+    ttk.Label(home_center, textvariable=home_feedback, wraplength=760,
+              justify="left").grid(row=2, column=0, columnspan=2, sticky="ew", pady=(8, 0))
+
+    ttk.Button(home_right, text="Check update  ↗", command=lambda: open_external(
+        "https://github.com/KingsleyHK0323/ShadowPlayer"
+    )).pack(fill="x", pady=(0, 6))
+    ttk.Button(home_right, text="Star it on GitHub  ↗", command=lambda: open_external(
+        "https://github.com/KingsleyHK0323/ShadowPlayer"
+    )).pack(fill="x", pady=6)
+    ttk.Label(home_right, text="Both buttons open the repository. No update is installed and no star is added automatically.",
+              wraplength=260, justify="left").pack(anchor="w", pady=(0, 12))
+    ttk.Separator(home_right).pack(fill="x", pady=5)
+    home_quick_links = ttk.Frame(home_right, style="Panel.TFrame")
+    home_recent_projects = ttk.Frame(home_right, style="Panel.TFrame")
+    ttk.Label(home_quick_links, text="QUICK LINKS", style="Section.TLabel").pack(anchor="w", pady=(3, 8))
+    for label, url in (
+        ("User guide  ↗", "https://kingsleyhk0323.github.io/ShadowPlayer/usage-guide.html"),
+        ("Discord  ↗", "https://discord.gg/aaUQVJeCgC"),
+        ("Report an issue  ↗", "https://github.com/KingsleyHK0323/ShadowPlayer/issues"),
+    ):
+        ttk.Button(home_quick_links, text=label, command=lambda address=url: open_external(address)).pack(fill="x", pady=3)
+    ttk.Label(home_recent_projects, text="RECENT LEARNING PROJECTS", style="Section.TLabel").pack(anchor="w", pady=(3, 8))
+    recent_empty_state = ttk.Label(
+        home_recent_projects,
+        text="No recent learning projects yet. Load or export a local learning ZIP from Game Monitor to add one.",
+        wraplength=260, justify="left",
+    )
+    recent_empty_state.pack(anchor="w")
+    recent_project_list = ttk.Frame(home_recent_projects, style="Panel.TFrame")
+    recent_project_list.pack(fill="x", pady=(8, 0))
+    home_panel_mode.trace_add("write", lambda *_args: show_home_panel())
+
+    home_footer = ttk.Frame(home_shell, style="Panel.TFrame", padding=(12, 8))
+    home_footer.grid(row=1, column=0, columnspan=3, sticky="ew")
+    ttk.Label(home_footer, text="Terms and policies", style="Section.TLabel").pack(side="left", padx=(0, 10))
+    for label, anchor in (("Terms of use", "terms"), ("Privacy", "privacy"),
+                          ("Cookies", "cookies"), ("Disclaimer", "disclaimer"),
+                          ("Copyright", "copyright"), ("Community", "community"),
+                          ("Accessibility", "accessibility")):
+        ttk.Button(
+            home_footer, text=label,
+            command=lambda section=anchor: open_external(
+                f"https://kingsleyhk0323.github.io/ShadowPlayer/legal.html#{section}"
+            ),
+        ).pack(side="left", padx=2)
+
+    outer = ttk.Frame(monitor_page, style="Shell.TFrame")
+    outer.pack(fill="both", expand=True, padx=10, pady=(10, 0))
+    outer.columnconfigure(0, weight=15, minsize=220)
+    outer.columnconfigure(1, weight=62, minsize=660)
+    outer.columnconfigure(2, weight=23, minsize=290)
+    outer.rowconfigure(0, weight=1)
+    left = ttk.Frame(outer, style="Panel.TFrame", padding=12)
+    center = ttk.Frame(outer, style="Panel.TFrame", padding=12)
+    right = ttk.Frame(outer, style="Panel.TFrame", padding=12)
+    left.grid(row=0, column=0, sticky="nsew", padx=(0, 6), pady=(0, 8))
+    center.grid(row=0, column=1, sticky="nsew", padx=6, pady=(0, 8))
+    right.grid(row=0, column=2, sticky="nsew", padx=(6, 0), pady=(0, 8))
+
+    monitor_brand = ttk.Frame(left, style="Panel.TFrame")
+    monitor_brand.pack(fill="x")
+    if home_icon_photo is not None:
+        ttk.Label(monitor_brand, image=home_icon_photo).pack(side="left", padx=(0, 8))
+    ttk.Label(monitor_brand, text="SHADOWPLAYER", style="Section.TLabel").pack(side="left", anchor="center")
+    ttk.Label(left, text="Local Windows preview", style="Muted.TLabel").pack(anchor="w", pady=(2, 16))
+    ttk.Label(left, text="PAGES", style="Muted.TLabel").pack(anchor="w", pady=(0, 5))
+    monitor_nav_buttons = {}
+    for page, label in page_labels.items():
+        button = ttk.Button(
+            left, text=label, style="Accent.TButton" if page == "monitor" else "TButton",
+            command=lambda selected=page: show_page(selected),
+        )
+        button.pack(fill="x", pady=2)
+        monitor_nav_buttons[page] = button
+    ttk.Separator(left).pack(fill="x", pady=12)
+    target_panel = ttk.Frame(left, style="Panel.TFrame")
+    target_panel.pack(fill="x")
+    ttk.Label(target_panel, text="AUTHORIZED WINDOW", style="Section.TLabel").pack(anchor="w", pady=(0, 5))
+    picker = ttk.Combobox(target_panel, state="readonly", width=26)
+    picker.pack(fill="x", pady=(0, 7))
+    target_buttons = ttk.Frame(target_panel, style="Panel.TFrame")
+    target_buttons.pack(fill="x")
+    ttk.Button(target_buttons, text="Refresh list", command=lambda: refresh()).pack(fill="x", pady=2)
+    ttk.Button(target_buttons, text="Allow selected window", style="Accent.TButton",
+               command=lambda: allow()).pack(fill="x", pady=2)
+    ttk.Label(target_panel, text="Capture is limited to this window's client area. Select and allow it before monitoring.",
+              wraplength=190, justify="left").pack(anchor="w", pady=(7, 0))
+
+    source_controls = ttk.Frame(left, style="Panel.TFrame")
+    source_controls.pack(side="bottom", fill="x", pady=(10, 0))
+    source_toggle = ttk.Button(source_controls, text="Input sources  ▾",
+                               command=lambda: toggle_sources())
+    source_toggle.pack(fill="x", pady=(0, 6))
+    source_body = ttk.Frame(source_controls, style="Raised.TFrame", padding=8)
+    source_body.pack(fill="x")
+    ttk.Label(source_body, text="Preferences only — input capture is not connected.",
+              wraplength=185, justify="left").pack(anchor="w", pady=(0, 5))
+    input_source_vars = {}
+    for label in ("Keyboard", "Mouse", "Controller"):
+        input_source_vars[label] = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            source_body, text=label, variable=input_source_vars[label],
+            command=lambda name=label: status.set(
+                f"{name} preference changed; no external input is being captured."
+            ),
+        ).pack(anchor="w")
+
+    center_header = ttk.Frame(center, style="Panel.TFrame")
+    center_header.pack(fill="x")
+    ttk.Label(center_header, text="GAME MONITOR", style="Title.TLabel").pack(side="left", anchor="w")
+    live_badge = tk.StringVar(value="●  PREVIEW STOPPED")
+    ttk.Label(center_header, textvariable=live_badge, foreground="#E7BD70").pack(side="right", anchor="e")
+    ttk.Label(center, text="Selected-window observation · local scope · no external input control",
+              style="Muted.TLabel").pack(anchor="w", pady=(2, 10))
+    preview_toolbar = ttk.Frame(center, style="Panel.TFrame")
+    preview_toolbar.pack(fill="x", pady=(0, 8))
+    preview_start_button = ttk.Button(preview_toolbar, text="Start preview", style="Accent.TButton",
+                                      command=lambda: start_monitoring())
+    preview_start_button.pack(side="left", padx=(0, 5))
+    preview_pause_button = ttk.Button(preview_toolbar, text="Pause", command=lambda: pause_monitoring())
+    preview_pause_button.pack(side="left", padx=5)
+    preview_stop_button = ttk.Button(preview_toolbar, text="Stop and revoke", command=lambda: clear())
+    preview_stop_button.pack(side="left", padx=5)
+    learning_toolbar = ttk.Frame(center, style="Raised.TFrame", padding=(8, 7))
+    learning_toolbar.pack(fill="x", pady=(0, 8))
+    for label in ("Start learning — unavailable", "Pause learning", "Stop learning", "AI takeover — unavailable"):
+        ttk.Button(learning_toolbar, text=label, state="disabled").pack(side="left", padx=3)
+    ttk.Label(center, text="External keyboard/mouse capture, game training and AI takeover have no connected backend.",
+              wraplength=700, justify="left").pack(anchor="w", pady=(0, 7))
+    toolbar_top = ttk.Frame(center, style="Panel.TFrame")
+    toolbar_top.pack(fill="x", pady=(0, 4))
+    toolbar_bottom = ttk.Frame(center, style="Panel.TFrame")
+    toolbar_bottom.pack(fill="x", pady=(0, 4))
+    canvas = tk.Canvas(center, width=720, height=420, bg="#111516", highlightthickness=1,
+                       highlightbackground="#315778")
+    canvas.pack(fill="both", expand=True, pady=6)
+    offsets = ttk.Frame(center, style="Panel.TFrame")
+    offsets.pack(fill="x", pady=(3, 0))
+    ttk.Label(offsets, text="Exact crop origin in preview (px):").pack(side="left")
     offset_x = tk.StringVar(value="0")
     offset_y = tk.StringVar(value="0")
     offset_x_box = ttk.Spinbox(offsets, from_=0, to=0, width=6, textvariable=offset_x)
     offset_x_box.pack(side="left", padx=(6, 2))
     offset_y_box = ttk.Spinbox(offsets, from_=0, to=0, width=6, textvariable=offset_y)
     offset_y_box.pack(side="left", padx=2)
-    status = tk.StringVar(value="Choose a window to begin.")
-    ttk.Label(box, textvariable=status).pack(anchor="w")
-    analysis_text = tk.StringVar(value="")
-    ttk.Label(box, textvariable=analysis_text, justify="left", wraplength=640).pack(anchor="w", pady=(6, 0))
+    status = tk.StringVar(value="Choose a window, then allow it to capture.")
+    ttk.Label(center, textvariable=status, wraplength=720, justify="left").pack(anchor="w", pady=(5, 0))
+
+    ttk.Label(right, text="CONTROL / LEARNING LOG", style="Section.TLabel").pack(anchor="w")
+    ttk.Label(right, text="Live status and review activity", style="Muted.TLabel").pack(anchor="w", pady=(2, 7))
+    right_log_frame = ttk.Frame(right, style="Panel.TFrame")
+    right_log_frame.pack(fill="both", expand=True)
+    log_scroll = ttk.Scrollbar(right_log_frame, orient="vertical")
+    log_text_widget = tk.Text(right_log_frame, width=34, height=12, wrap="word", state="disabled",
+                              bg="#111516", fg="#C6D3DF", insertbackground="#FFFFFF",
+                              relief="flat", padx=8, pady=7, yscrollcommand=log_scroll.set)
+    log_text_widget.pack(side="left", fill="both", expand=True)
+    log_scroll.configure(command=log_text_widget.yview)
+    log_scroll.pack(side="right", fill="y")
+    auto_follow = tk.BooleanVar(value=True)
+    ttk.Checkbutton(right, text="Auto-follow log (clear to scroll manually)",
+                    variable=auto_follow).pack(anchor="w", pady=(5, 9))
+    ttk.Separator(right).pack(fill="x", pady=7)
+    analysis_text = tk.StringVar(value="No local analysis yet.")
+    ttk.Label(right, text="LOCAL ANALYSIS", style="Section.TLabel").pack(anchor="w")
+    ttk.Label(right, textvariable=analysis_text, justify="left", wraplength=270).pack(anchor="w", pady=(4, 8))
     ai_text = tk.StringVar(value="")
-    ttk.Label(box, textvariable=ai_text, justify="left", wraplength=640).pack(anchor="w", pady=(6, 0))
+    ttk.Label(right, text="AI REVIEW", style="Section.TLabel").pack(anchor="w", pady=(3, 0))
+    ttk.Label(right, textvariable=ai_text, justify="left", wraplength=270).pack(anchor="w", pady=(4, 6))
     ai_config_label = tk.StringVar(value="AI model: not configured (offline by default)")
-    ttk.Label(box, textvariable=ai_config_label).pack(anchor="w", pady=(4, 0))
+    ttk.Label(right, textvariable=ai_config_label, wraplength=270).pack(anchor="w", pady=(2, 4))
+    ai_toolbar = ttk.Frame(right, style="Panel.TFrame")
+    ai_toolbar.pack(fill="x", pady=(3, 0))
+    ai_toolbar_top = ttk.Frame(ai_toolbar, style="Panel.TFrame")
+    ai_toolbar_top.pack(fill="x")
+    ai_toolbar_bottom = ttk.Frame(ai_toolbar, style="Panel.TFrame")
+    ai_toolbar_bottom.pack(fill="x")
+    ttk.Button(ai_toolbar_top, text="Configure AI…", command=lambda: configure_ai()).pack(fill="x", pady=2)
+    ai_inspect_button = ttk.Button(ai_toolbar_top, text="AI review selected scope…",
+                                   command=lambda: inspect_with_ai())
+    ai_inspect_button.pack(fill="x", pady=2)
+    ai_accept_button = ttk.Button(ai_toolbar_bottom, text="Accept training label…",
+                                  command=lambda: review_ai(True), state="disabled")
+    ai_accept_button.pack(side="left", expand=True, fill="x", padx=(0, 2), pady=2)
+    ai_reject_button = ttk.Button(ai_toolbar_bottom, text="Reject suggestion…",
+                                  command=lambda: review_ai(False), state="disabled")
+    ai_reject_button.pack(side="left", expand=True, fill="x", padx=(2, 0), pady=2)
+
+    ai_content = feature_page_content["ai_assist"]
+    ai_scope_summary = tk.StringVar(value="No selected scope. Return to Game monitor and explicitly allow one window first.")
+    ttk.Label(ai_content, textvariable=ai_config_label, style="Section.TLabel").pack(anchor="w")
+    ttk.Label(ai_content, textvariable=ai_scope_summary, wraplength=1180,
+              justify="left").pack(anchor="w", pady=(8, 10))
+    ai_page_toolbar = ttk.Frame(ai_content, style="Panel.TFrame")
+    ai_page_toolbar.pack(fill="x", pady=(0, 8))
+    ai_page_config_button = ttk.Button(
+        ai_page_toolbar, text="Configure AI…", command=lambda: configure_ai(),
+    )
+    ai_page_config_button.pack(side="left", padx=(0, 5))
+    ai_page_inspect_button = ttk.Button(
+        ai_page_toolbar, text="AI review selected scope…", command=lambda: inspect_with_ai(),
+        state="disabled",
+    )
+    ai_page_inspect_button.pack(side="left", padx=5)
+    ai_page_accept_button = ttk.Button(
+        ai_page_toolbar, text="Accept training label…", command=lambda: review_ai(True),
+        state="disabled",
+    )
+    ai_page_accept_button.pack(side="left", padx=5)
+    ai_page_reject_button = ttk.Button(
+        ai_page_toolbar, text="Reject suggestion…", command=lambda: review_ai(False),
+        state="disabled",
+    )
+    ai_page_reject_button.pack(side="left", padx=5)
+    ttk.Label(ai_content, text="AI RESPONSE / REVIEW STATE", style="Section.TLabel").pack(anchor="w", pady=(4, 5))
+    ai_detail_frame = ttk.Frame(ai_content, style="Panel.TFrame")
+    ai_detail_frame.pack(fill="both", expand=True)
+    ai_detail_scroll = ttk.Scrollbar(ai_detail_frame, orient="vertical")
+    ai_detail_text = tk.Text(
+        ai_detail_frame, height=18, wrap="word", state="disabled",
+        bg="#111516", fg="#C6D3DF", insertbackground="#FFFFFF",
+        relief="flat", padx=10, pady=8, yscrollcommand=ai_detail_scroll.set,
+    )
+    ai_detail_text.pack(side="left", fill="both", expand=True)
+    ai_detail_scroll.configure(command=ai_detail_text.yview)
+    ai_detail_scroll.pack(side="right", fill="y")
+    ttk.Label(ai_content, textvariable=status, wraplength=1180,
+              justify="left").pack(anchor="w", pady=(8, 0))
+
+    def sync_ai_detail(*_args):
+        ai_detail_text.configure(state="normal")
+        ai_detail_text.delete("1.0", "end")
+        ai_detail_text.insert("end", ai_text.get() or "No AI result. Configure a provider and explicitly confirm each request.")
+        ai_detail_text.configure(state="disabled")
+
+    ai_text.trace_add("write", sync_ai_detail)
+    sync_ai_detail()
+
+    footer = ttk.Frame(monitor_page, style="Panel.TFrame", padding=(12, 8))
+    footer.pack(fill="x", padx=10, pady=(0, 10))
+    ttk.Label(footer, text="EXPORT", style="Section.TLabel").pack(side="left", padx=(0, 12))
+    export_training = tk.BooleanVar(value=True)
+    export_model = tk.BooleanVar(value=True)
+    export_log = tk.BooleanVar(value=False)
+    ttk.Checkbutton(footer, text="Learning data", variable=export_training).pack(side="left", padx=5)
+    ttk.Checkbutton(footer, text="Model (included in learning ZIP)", variable=export_model).pack(side="left", padx=5)
+    ttk.Checkbutton(footer, text="AI operation / review log", variable=export_log).pack(side="left", padx=5)
+    export_button = ttk.Button(footer, text="Export selected…", style="Accent.TButton",
+                               command=lambda: export_selected(), state="disabled")
+    export_button.pack(side="right", padx=(8, 0))
+    ttk.Label(footer, text="Current model format stores its training examples and KNN model together.",
+              wraplength=380, justify="left").pack(side="right", padx=8)
+
     items = []
     target = frame = photo = start = None
     source_label = source_rect = source_size = None
     frame_timestamp = None
     crop_mode = False
-    model = model_source = None
+    model = PlayStyle()
+    model_source = None
+    teach_controller = None
+    imitate_controller = None
+    learning_content = feature_page_content["learning_data"]
+    learning_summary = tk.StringVar(value="No Signal Catch demonstration is loaded or trained yet.")
+    ttk.Label(learning_content, text="CURRENT LOCAL DEMONSTRATION", style="Section.TLabel").pack(anchor="w")
+    ttk.Label(learning_content, textvariable=learning_summary, wraplength=1160,
+              justify="left").pack(anchor="w", pady=(5, 10))
+    ttk.Label(
+        learning_content,
+        text="Teach samples and the nearest-neighbor model share one local ZIP. Loading replaces the in-memory model only after confirmation. Exports create a new file and preserve existing files.",
+        wraplength=1160, justify="left",
+    ).pack(anchor="w", pady=(0, 12))
+    learning_export_choices = ttk.Frame(learning_content, style="Panel.TFrame")
+    learning_export_choices.pack(anchor="w", pady=(0, 10))
+    ttk.Checkbutton(learning_export_choices, text="Learning data", variable=export_training).pack(side="left", padx=(0, 10))
+    ttk.Checkbutton(learning_export_choices, text="Model (included in learning ZIP)", variable=export_model).pack(side="left", padx=10)
+    ttk.Checkbutton(learning_export_choices, text="AI operation / review log", variable=export_log).pack(side="left", padx=10)
+    learning_actions = ttk.Frame(learning_content, style="Panel.TFrame")
+    learning_actions.pack(anchor="w", pady=(0, 10))
+    ttk.Button(learning_actions, text="Load local learning ZIP…",
+               command=lambda: load_model()).pack(side="left", padx=(0, 6))
+    learning_export_button = ttk.Button(
+        learning_actions, text="Export selected…", style="Accent.TButton",
+        command=lambda: export_selected(), state="disabled",
+    )
+    learning_export_button.pack(side="left", padx=6)
+    workspace_panel = LearningWorkspacePanel(
+        learning_content, tk, ttk, messagebox, filedialog, simpledialog,
+        lambda selected_path: load_model(selected_path),
+    )
+    ttk.Label(learning_content, textvariable=status, wraplength=1160,
+              justify="left").pack(anchor="w", pady=(8, 0))
     session = AnalysisSession()
     ai_config = None
     ai_inspection = ai_observation = None
     ai_reviewed = False
     ai_reviews = ReviewLedger()
     ai_results = Queue(maxsize=1)
+    preview_results = Queue(maxsize=1)
+    preview_lock = Lock()
+    preview_stop_event = None
+    preview_poll_after = None
+    preview_generation = 0
+    preview_running = False
+    source_controls_open = True
     ai_worker_busy = False
     ai_worker_token = None
     ai_worker_after = None
-    ai_inspect_button = ai_accept_button = ai_reject_button = None
-    ai_save_reviews_button = ai_export_policy_button = None
+    log_lines = []
+
+    def toggle_sources():
+        nonlocal source_controls_open
+        source_controls_open = not source_controls_open
+        if source_controls_open:
+            source_body.pack(fill="x")
+            source_toggle.configure(text="Input sources  ▾")
+        else:
+            source_body.pack_forget()
+            source_toggle.configure(text="Input sources  ▸")
+
+    def record_status(*_args):
+        message = status.get().strip()
+        if not message or log_lines and log_lines[-1].endswith("  " + message):
+            return
+        timestamp = datetime.now().astimezone().isoformat(timespec="seconds")
+        log_lines.append(f"{timestamp}  {message}")
+        del log_lines[:-200]
+        log_text_widget.configure(state="normal")
+        log_text_widget.delete("1.0", "end")
+        log_text_widget.insert("end", "\n\n".join(log_lines))
+        log_text_widget.configure(state="disabled")
+        if auto_follow.get():
+            log_text_widget.see("end")
+
+    status.trace_add("write", record_status)
+    record_status()
+
+    def update_monitor_buttons():
+        has_target = target is not None and frame is not None
+        preview_start_button.configure(state="normal" if has_target and not preview_running else "disabled")
+        preview_pause_button.configure(state="normal" if preview_running else "disabled")
+        preview_stop_button.configure(state="normal" if has_target or preview_running else "disabled")
+        if preview_running:
+            live_badge.set("●  PREVIEW LIVE")
+        elif has_target:
+            live_badge.set("●  PREVIEW PAUSED")
+        else:
+            live_badge.set("●  PREVIEW STOPPED")
+
+    def update_export_button():
+        wants_package = export_training.get() or export_model.get()
+        package_ready = model is not None and model.ready
+        log_ready = bool(log_lines or ai_reviews.records)
+        requested_ready = (wants_package and package_ready) or (export_log.get() and log_ready)
+        export_button.configure(state="normal" if requested_ready else "disabled")
+        learning_export_button.configure(state="normal" if requested_ready else "disabled")
+        refresh_learning_summary()
+
+    def refresh_learning_summary():
+        sample_count = model.sample_count if model is not None else 0
+        ready = model is not None and model.ready
+        source = Path(model_source).name if model_source and Path(model_source).name else "in-memory session"
+        if sample_count == 0:
+            learning_summary.set("No samples are stored. Start Teach to record a new in-app Signal Catch demonstration.")
+        else:
+            readiness = "ready to imitate" if ready else "not ready to imitate (needs at least 12 samples and two actions)"
+            learning_summary.set(f"{sample_count} samples · {readiness} · Source: {source}. Screenshots are not stored.")
+
+    def update_ai_scope_summary():
+        if frame is None or source_rect is None or source_label is None:
+            ai_scope_summary.set("No selected scope. Return to Game monitor and explicitly allow one window or choose one display region.")
+            return
+        preview_state = "paused" if not preview_running else "live"
+        ai_scope_summary.set(
+            f"Selected scope: {source_label} · rectangle {source_rect} · frame {frame_timestamp or 'timestamp unavailable'} · preview {preview_state}. "
+            "Only one 480×300 crop or bounded numeric offsets are sent after per-request confirmation. Leaving AI Assist for another page clears this scope."
+        )
 
     def update_ai_buttons():
-        if ai_inspect_button is not None:
-            ai_inspect_button.configure(state=("normal" if frame is not None and not ai_worker_busy else "disabled"))
+        inspect_state = "normal" if frame is not None and not ai_worker_busy else "disabled"
+        ai_inspect_button.configure(state=inspect_state)
+        ai_page_inspect_button.configure(state=inspect_state)
         suggestion = getattr(ai_inspection, "suggestion", None)
         actionable = suggestion is not None and suggestion.action is not None and not ai_reviewed
         for button in (ai_accept_button, ai_reject_button):
-            if button is not None:
-                button.configure(state="normal" if actionable else "disabled")
-        if ai_save_reviews_button is not None:
-            ai_save_reviews_button.configure(state="normal" if ai_reviews.records else "disabled")
-        if ai_export_policy_button is not None:
-            ai_export_policy_button.configure(state="normal" if model is not None and model.ready else "disabled")
+            button.configure(state="normal" if actionable else "disabled")
+        for button in (ai_page_accept_button, ai_page_reject_button):
+            button.configure(state="normal" if actionable else "disabled")
+        update_ai_scope_summary()
+        update_export_button()
 
     def invalidate_analysis():
         nonlocal ai_inspection, ai_observation, ai_reviewed
@@ -428,8 +1124,154 @@ def main():
             ai_text.set("")
         update_ai_buttons()
 
+    def discard_preview_results():
+        with preview_lock:
+            while True:
+                try:
+                    _token, image, _timestamp, _error = preview_results.get_nowait()
+                except Empty:
+                    return
+                if image is not None:
+                    image.close()
+
+    def stop_monitoring(paused=False):
+        nonlocal preview_stop_event, preview_poll_after, preview_generation, preview_running
+        if preview_stop_event is not None:
+            preview_stop_event.set()
+        preview_stop_event = None
+        preview_running = False
+        preview_generation += 1
+        if preview_poll_after is not None:
+            try:
+                root.after_cancel(preview_poll_after)
+            except tk.TclError:
+                pass
+            preview_poll_after = None
+        discard_preview_results()
+        if paused and target is not None:
+            live_badge.set("●  PREVIEW PAUSED")
+        else:
+            live_badge.set("●  PREVIEW STOPPED")
+        update_monitor_buttons()
+
+    def publish_preview(entry, stop_event):
+        with preview_lock:
+            if stop_event.is_set():
+                if entry[1] is not None:
+                    entry[1].close()
+                return
+            while True:
+                try:
+                    _token, image, _timestamp, _error = preview_results.get_nowait()
+                except Empty:
+                    break
+                if image is not None:
+                    image.close()
+            try:
+                preview_results.put_nowait(entry)
+            except Exception:
+                if entry[1] is not None:
+                    entry[1].close()
+
+    def monitor_frames(authorized_target, authorized_rect, token, stop_event):
+        while not stop_event.is_set():
+            try:
+                image = monitor_snapshot(api, authorized_target, authorized_rect)
+                if stop_event.is_set():
+                    image.close()
+                    return
+                captured_at = datetime.now().astimezone().isoformat(timespec="seconds")
+                publish_preview((token, image, captured_at, None), stop_event)
+            except Exception as error:
+                detail = str(error) if isinstance(error, (OSError, ValueError, MemoryError)) else type(error).__name__
+                publish_preview((token, None, None, detail), stop_event)
+                return
+            if stop_event.wait(0.25):
+                return
+
+    def poll_preview():
+        nonlocal frame, photo, frame_timestamp, preview_poll_after
+        preview_poll_after = None
+        while True:
+            try:
+                token, image, captured_at, error = preview_results.get_nowait()
+            except Empty:
+                break
+            if token != preview_generation or not preview_running:
+                if image is not None:
+                    image.close()
+                continue
+            if error:
+                clear("Monitoring stopped; selected window is no longer available: " + error)
+                break
+            invalidate_analysis()
+            previous = frame
+            frame = image
+            frame_timestamp = captured_at
+            if previous is not None:
+                previous.close()
+            show()
+        update_monitor_buttons()
+        if preview_running:
+            preview_poll_after = root.after(50, poll_preview)
+
+    def start_monitoring():
+        nonlocal preview_stop_event, preview_generation, preview_running
+        if target is None or frame is None:
+            status.set("Select and allow one window before starting preview.")
+            return
+        if preview_running:
+            return
+        try:
+            if api.identify(target.handle) != target:
+                clear("Window changed. Select it again.")
+                return
+            if focus_was_lost(os.getpid(), api.foreground_pid()):
+                status.set("Bring ShadowPlayer to the foreground before starting preview.")
+                return
+        except OSError as error:
+            status.set("Foreground check failed; preview did not start: " + str(error))
+            return
+        authorized_target, authorized_rect = target, source_rect
+        preview_generation += 1
+        token = preview_generation
+        preview_stop_event = Event()
+        preview_running = True
+        try:
+            Thread(target=monitor_frames,
+                   args=(authorized_target, authorized_rect, token, preview_stop_event),
+                   daemon=True).start()
+        except RuntimeError:
+            preview_running = False
+            preview_stop_event = None
+            status.set("Preview thread could not start. No capture is running.")
+            update_monitor_buttons()
+            return
+        status.set("Selected-window preview is live at up to four snapshots per second.")
+        update_monitor_buttons()
+        preview_poll_after = root.after(50, poll_preview)
+
+    def pause_monitoring():
+        if not preview_running:
+            status.set("Preview is already paused or stopped.")
+            return
+        stop_monitoring(paused=True)
+        status.set("Preview paused. The selected-window authorization remains active until Stop or focus loss.")
+
+    def handle_focus_loss(_event=None):
+        if active_page not in ("monitor", "ai_assist") or (not preview_running and frame is None):
+            return
+
+        def stop_if_unfocused():
+            if (active_page in ("monitor", "ai_assist") and (preview_running or frame is not None)
+                    and focus_was_lost(os.getpid(), api.foreground_pid())):
+                clear("ShadowPlayer lost foreground focus; preview stopped and the selected scope was cleared.")
+
+        root.after(100, stop_if_unfocused)
+
     def clear(message="Preview cleared"):
         nonlocal target, frame, photo, start, source_label, source_rect, source_size, crop_mode, frame_timestamp
+        stop_monitoring()
         canvas.delete("all")
         if frame is not None:
             frame.close()
@@ -439,6 +1281,7 @@ def main():
         crop_mode = False
         invalidate_analysis()
         status.set(message)
+        update_monitor_buttons()
 
     def refresh():
         clear("Choose a window to begin.")
@@ -450,11 +1293,235 @@ def main():
             status.set(str(error))
         picker["values"] = [f"{t.title}  •  PID {t.pid}  •  {t.handle:#x}" for t in items]
 
+    def open_external(url):
+        try:
+            opened = webbrowser.open(url, new=2, autoraise=True)
+        except (OSError, webbrowser.Error) as error:
+            home_feedback.set(f"Could not open the requested link: {error}")
+            return
+        if opened:
+            home_feedback.set("Opened the selected link in your browser.")
+        else:
+            home_feedback.set("The browser did not confirm opening the selected link.")
+
+    def render_recent_projects():
+        for child in recent_project_list.winfo_children():
+            child.destroy()
+        if not recent_learning_projects:
+            recent_empty_state.pack(anchor="w")
+            return
+        recent_empty_state.pack_forget()
+        for entry in recent_learning_projects[:5]:
+            label = f"{entry['name']}  ·  {entry['sample_count']} samples"
+            ttk.Button(
+                recent_project_list, text=label, command=lambda item=entry: load_recent_project(item),
+            ).pack(fill="x", pady=2)
+        if len(recent_learning_projects) > 5:
+            ttk.Label(
+                recent_project_list, text=f"Showing 5 of {len(recent_learning_projects)} local projects.",
+                style="Muted.TLabel",
+            ).pack(anchor="w", pady=(4, 0))
+
+    def show_home_panel():
+        home_quick_links.pack_forget()
+        home_recent_projects.pack_forget()
+        if home_panel_mode.get() == "recent_projects":
+            render_recent_projects()
+            home_recent_projects.pack(fill="both", expand=True, pady=(8, 0))
+        else:
+            home_quick_links.pack(fill="both", expand=True, pady=(8, 0))
+
+    def show_home_section(section):
+        content = {
+            "overview": (
+                "Welcome to ShadowPlayer",
+                "A local-first player workspace for reviewing authorized views, learning examples, and optional AI assistance.",
+                True, True,
+            ),
+            "learning": (
+                "Learning and AI",
+                "Signal Catch supports local demonstrations and reviewed assistance. External-game training and AI takeover are unavailable because this preview has no connected game-control backend.",
+                False, True,
+            ),
+            "scope": (
+                "Safety and scope",
+                "The monitor captures only a window you explicitly select. Focus loss, stop, window changes, or closing the app clears the preview. No input is captured from another application.",
+                True, False,
+            ),
+        }.get(section)
+        if content is None:
+            return
+        heading, copy, show_capability, show_learning = content
+        home_section_heading.set(heading)
+        home_section_copy.set(copy)
+        if show_capability:
+            home_capability_card.pack(fill="x", pady=4)
+        else:
+            home_capability_card.pack_forget()
+        if show_learning:
+            home_learning_card.pack(fill="x", pady=4)
+        else:
+            home_learning_card.pack_forget()
+        for key, button in home_section_buttons.items():
+            button.configure(style="Accent.TButton" if key == section else "TButton")
+
+    def show_page(page):
+        nonlocal active_page
+        if page not in page_frames or page == active_page:
+            return
+        if active_page == "learning_data" and not workspace_panel.confirm_pending_changes():
+            return
+        previous_page = active_page
+        for action in page_transition_actions(previous_page, page):
+            if action == "stop_play":
+                if teach_controller is not None:
+                    teach_controller.stop("Teach page left; the in-app round and short-term memory were cleared.")
+                if imitate_controller is not None:
+                    imitate_controller.stop("Imitate page left; the in-app round and short-term memory were cleared.")
+            elif action == "pause_scope":
+                if preview_running:
+                    pause_monitoring()
+                else:
+                    status.set("AI Assist opened with a paused, user-authorized scope. No new frame was captured.")
+            elif action == "clear_scope":
+                clear("Page changed; the selected external scope and retained frame were cleared.")
+        active_page = page
+        page_frames[page].tkraise()
+        for nav_buttons in (home_nav_buttons, monitor_nav_buttons, *feature_nav_buttons.values()):
+            for nav_page, button in nav_buttons.items():
+                button.configure(style="Accent.TButton" if nav_page == page else "TButton")
+        if page == "home":
+            show_home_panel()
+        elif page == "monitor":
+            if previous_page == "ai_assist" and frame is not None:
+                status.set("AI Assist closed. The selected frame is retained but preview remains stopped; choose Start preview to resume.")
+                update_monitor_buttons()
+            else:
+                refresh()
+            check()
+        elif page == "ai_assist":
+            update_ai_scope_summary()
+            if frame is None:
+                status.set("No AI scope is active. Return to Game monitor and explicitly allow a window or display region.")
+            check()
+        elif page == "learning_data":
+            refresh_learning_summary()
+
+    def record_recent_project(path, sample_count):
+        nonlocal recent_learning_projects
+        try:
+            resolved = str(Path(path).resolve())
+        except (OSError, RuntimeError) as error:
+            home_feedback.set(f"The learning ZIP was saved or loaded, but its recent link was not recorded: {error}")
+            return
+        if resolved.startswith(("\\\\", "//")):
+            home_feedback.set("Network paths are excluded from Recent learning projects.")
+            return
+        row = {
+            "path": resolved,
+            "name": Path(resolved).name[:128],
+            "sample_count": int(sample_count),
+            "updated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        }
+        recent_learning_projects = _valid_recent_projects(
+            [row] + [item for item in recent_learning_projects if item["path"] != resolved]
+        )
+        render_recent_projects()
+        if home_storage_consent.get():
+            try:
+                saved = save_app_preferences(
+                    preferences_file, home_panel_mode.get(), True, recent_learning_projects,
+                )
+            except (OSError, ValueError, TypeError) as error:
+                home_feedback.set(f"Recent project is session-only; local preference save failed: {error}")
+            else:
+                if not saved:
+                    home_feedback.set("Recent project is session-only; a local preferences folder is unavailable.")
+
+    def open_settings():
+        dialog = tk.Toplevel(root)
+        dialog.title("ShadowPlayer settings")
+        dialog.transient(root)
+        dialog.resizable(False, False)
+        panel = ttk.Frame(dialog, padding=16, style="Panel.TFrame")
+        panel.pack(fill="both", expand=True)
+        ttk.Label(panel, text="HOME RIGHT PANEL", style="Section.TLabel").pack(anchor="w")
+        mode = tk.StringVar(value=home_panel_mode.get())
+        ttk.Radiobutton(panel, text="Quick links — guide, Discord, and issue reporting",
+                        variable=mode, value="quick_links").pack(anchor="w", pady=(9, 3))
+        ttk.Radiobutton(panel, text="Recent learning projects — local ZIP shortcuts",
+                        variable=mode, value="recent_projects").pack(anchor="w", pady=3)
+        consent = tk.BooleanVar(value=home_storage_consent.get())
+        ttk.Checkbutton(
+            panel, text="Save this preference and recent local ZIP metadata on this device",
+            variable=consent,
+        ).pack(anchor="w", pady=(12, 3))
+        ttk.Label(
+            panel,
+            text="When unchecked, the selection and recent projects stay in this app session only. Consent stores the panel choice and local ZIP path, name, sample count, and date in your user profile; ZIP contents are not copied.",
+            wraplength=520, justify="left",
+        ).pack(anchor="w", pady=(2, 12))
+
+        def save_settings():
+            home_panel_mode.set(mode.get() if mode.get() in HOME_PANEL_MODES else "quick_links")
+            home_storage_consent.set(consent.get())
+            try:
+                persisted = save_app_preferences(
+                    preferences_file, home_panel_mode.get(), home_storage_consent.get(),
+                    recent_learning_projects,
+                )
+            except (OSError, ValueError, TypeError) as error:
+                home_feedback.set(f"Settings apply for this session; local save failed: {error}")
+            else:
+                if persisted:
+                    home_feedback.set(
+                        "Home preference saved locally with consent." if consent.get()
+                        else "Storage consent is off; the selected preference applies to this session only."
+                    )
+                else:
+                    home_feedback.set("Settings apply for this session; local preferences storage is unavailable.")
+            show_home_panel()
+            dialog.destroy()
+
+        ttk.Button(panel, text="Save", style="Accent.TButton", command=save_settings).pack(anchor="e")
+
+    def replace_learning_model(candidate, path):
+        nonlocal model, model_source
+        invalidate_analysis()
+        model = candidate
+        model_source = str(Path(path).resolve())
+        if teach_controller is not None:
+            teach_controller.set_policy(model)
+        if imitate_controller is not None:
+            imitate_controller.set_policy(model)
+        refresh_learning_summary()
+        update_ai_buttons()
+
+    def load_recent_project(entry):
+        try:
+            loaded = load_local_learning_package(entry["path"])
+        except (OSError, ValueError, MemoryError, RuntimeError):
+            home_feedback.set("The selected recent ZIP could not be loaded; no learning package was activated.")
+            return
+        if model.sample_count and not messagebox.askokcancel(
+            "Replace local Signal Catch data",
+            f"Load {loaded.sample_count} samples from {Path(entry['path']).name} and replace the current {model.sample_count} in-memory samples?",
+            parent=root,
+        ):
+            home_feedback.set("Learning ZIP load cancelled. The current model and samples were kept.")
+            return
+        replace_learning_model(loaded, entry["path"])
+        status.set(f"Loaded local PlayStyle package ({model.sample_count} samples).")
+        home_feedback.set(f"Loaded {Path(model_source).name} from Recent learning projects.")
+        record_recent_project(model_source, model.sample_count)
+
     def show():
         nonlocal photo
+        canvas.update_idletasks()
+        display_size = (max(320, canvas.winfo_width() - 8), max(180, canvas.winfo_height() - 8))
         canvas.delete("all")
         with frame.copy() as small:
-            small.thumbnail((640, 360), Image.Resampling.LANCZOS)
+            small.thumbnail(display_size, Image.Resampling.LANCZOS)
             photo = ImageTk.PhotoImage(small)
         canvas.create_image(0, 0, anchor="nw", image=photo)
         max_x = max(0, frame.width - ANALYSIS_SIZE[0])
@@ -470,6 +1537,7 @@ def main():
         except ValueError:
             offset_x.set("0")
             offset_y.set("0")
+        update_ai_buttons()
 
     def allow():
         nonlocal frame, target, source_label, source_rect, source_size, frame_timestamp
@@ -486,12 +1554,15 @@ def main():
             source_rect = (0, 0, target.size[0], target.size[1])
             source_size = target.size
             show()
-            status.set("One retained snapshot. Select a crop; then review it before analysis.")
+            status.set("Window authorized. Start preview for continuous observation, or select a crop for analysis.")
+            update_monitor_buttons()
         except (OSError, ValueError, MemoryError) as error:
             clear(str(error))
 
     def select_crop_at(origin):
         nonlocal frame, source_rect, crop_mode
+        if preview_running:
+            pause_monitoring()
         if frame is None or source_rect is None:
             status.set("Retain a preview before selecting a crop.")
             return
@@ -531,6 +1602,8 @@ def main():
             except (OSError, ValueError, MemoryError) as error:
                 status.set(str(error) + " Click another upper-left point or clear the preview.")
             return
+        if preview_running:
+            pause_monitoring()
         invalidate_analysis()
         start = event.x, event.y
 
@@ -581,6 +1654,8 @@ def main():
 
     def select_fixed_crop():
         nonlocal crop_mode, start
+        if preview_running:
+            pause_monitoring()
         if frame is None or photo is None:
             status.set("Retain a preview before selecting a crop.")
             return
@@ -602,6 +1677,8 @@ def main():
             status.set(str(error))
 
     def analyze():
+        if preview_running:
+            pause_monitoring()
         if frame is None or source_rect is None or source_size is None or source_label is None:
             invalidate_analysis()
             status.set("Retain a preview and select a crop first.")
@@ -622,26 +1699,31 @@ def main():
                 session.result = None
                 status.set(str(error))
 
-    def load_model():
-        nonlocal model, model_source
-        from tkinter import filedialog
+    def load_model(selected_path=None):
         from pathlib import Path
 
-        path = filedialog.askopenfilename(
+        if preview_running:
+            pause_monitoring()
+        path = selected_path or filedialog.askopenfilename(
             parent=root, title="Load local Signal Catch ZIP",
             filetypes=[("Signal Catch ZIP", "*.zip")],
         )
         if not path:
             return
-        invalidate_analysis()
-        model = model_source = None
         try:
-            model = load_local_learning_package(path)
-            model_source = str(Path(path).resolve())
+            candidate = load_local_learning_package(path)
+            if model.sample_count and not messagebox.askokcancel(
+                "Replace local Signal Catch data",
+                f"Load {candidate.sample_count} samples from {Path(path).name} and replace the current {model.sample_count} in-memory samples?",
+                parent=root,
+            ):
+                status.set("Learning ZIP load cancelled. The current model and samples were kept.")
+                return
+            replace_learning_model(candidate, path)
             status.set(f"Loaded local PlayStyle package ({model.sample_count} samples).")
+            record_recent_project(model_source, model.sample_count)
         except (OSError, ValueError, MemoryError, RuntimeError):
-            model = model_source = None
-            status.set("Local ZIP was rejected; no learning package is active.")
+            status.set("Local ZIP was rejected; the current learning package remains unchanged.")
         update_ai_buttons()
 
     def configure_ai():
@@ -857,6 +1939,8 @@ def main():
         if ai_worker_busy:
             status.set("Wait for the current one-shot AI request to finish.")
             return
+        if preview_running:
+            pause_monitoring()
         token = session.generation
         image_png = None
         try:
@@ -977,9 +2061,12 @@ def main():
                     model, ai_inspection.suggestion, ai_observation[0], ai_observation[1],
                     accepted=True,
                 )
+                if imitate_controller is not None:
+                    imitate_controller.set_policy(model)
                 model_source = "AI-assisted in-memory update; export to persist"
                 session.result = None
                 analysis_text.set("")
+                refresh_learning_summary()
                 if trained:
                     status.set(f"Accepted one labeled sample; local model now has {model.sample_count} samples.")
                 else:
@@ -997,52 +2084,87 @@ def main():
         except (OSError, ValueError, RuntimeError) as error:
             status.set("Review could not be applied: " + str(error))
 
-    def export_policy():
+    def export_selected():
         nonlocal model_source
         from pathlib import Path
-        if model is None or not model.ready:
-            status.set("Accept enough varied labels or load a trained model first.")
+        wants_package = export_training.get() or export_model.get()
+        wants_log = export_log.get()
+        if not wants_package and not wants_log:
+            status.set("Select at least one export type.")
             return
-        path = filedialog.asksaveasfilename(
-            parent=root, title="Export AI-assisted learning ZIP",
-            filetypes=[("Signal Catch ZIP", "*.zip")], defaultextension=".zip",
-            confirmoverwrite=False,
-        )
-        if not path:
+        if wants_package and (model is None or not model.ready):
+            status.set("Learning data and the KNN model share one ZIP; load a model or accept enough varied labels first.")
             return
-        try:
-            save_package(model, Path(path))
-            model_source = str(Path(path).resolve())
-            status.set(f"Saved a new local learning ZIP with {model.sample_count} samples.")
-            update_ai_buttons()
-        except FileExistsError:
-            status.set("That file already exists. Choose a new name.")
-        except (OSError, ValueError, RuntimeError):
-            status.set("Learning ZIP export failed; the current model remains in memory.")
+        if wants_log and not (log_lines or ai_reviews.records):
+            status.set("There is no monitor or AI review activity to export.")
+            return
 
-    def export_reviews():
-        from pathlib import Path
-        if ai_config is None or not ai_reviews.records:
-            status.set("There are no AI review decisions to export.")
+        package_path = None
+        log_path = None
+        if wants_package:
+            selected = filedialog.asksaveasfilename(
+                parent=root, title="Export Signal Catch learning data and model",
+                filetypes=[("Signal Catch learning ZIP", "*.zip")],
+                defaultextension=".zip", confirmoverwrite=False,
+            )
+            if not selected:
+                return
+            package_path = Path(selected)
+        if wants_log:
+            selected = filedialog.asksaveasfilename(
+                parent=root, title="Export monitor operation and review log",
+                filetypes=[("JSON", "*.json")], defaultextension=".json",
+                confirmoverwrite=False,
+            )
+            if not selected:
+                return
+            log_path = Path(selected)
+        requested_paths = [path.resolve() for path in (package_path, log_path) if path is not None]
+        if len(set(requested_paths)) != len(requested_paths):
+            status.set("Choose separate paths for the ZIP and JSON log.")
             return
-        path = filedialog.asksaveasfilename(
-            parent=root, title="Export AI review log", filetypes=[("JSON", "*.json")],
-            defaultextension=".json", confirmoverwrite=False,
-        )
-        if not path:
+        if any(path.exists() for path in requested_paths):
+            status.set("An export path already exists. Choose new names; existing files were preserved.")
             return
+
+        saved = []
         try:
-            ai_reviews.save(path)
-            status.set("Saved a new AI review log without screenshots or credentials.")
+            if package_path is not None:
+                save_package(model, package_path)
+                model_source = str(package_path.resolve())
+                record_recent_project(model_source, model.sample_count)
+                saved.append("learning ZIP")
+            if log_path is not None:
+                save_monitor_log(log_path, log_lines, ai_reviews.records)
+                saved.append("operation log")
+            status.set("Saved new " + " and ".join(saved) + "; no screenshots or credentials were included.")
         except FileExistsError:
-            status.set("That file already exists. Choose a new name.")
+            status.set("An export path already exists; existing files were preserved.")
         except (OSError, ValueError, RuntimeError):
-            status.set("AI review-log export failed; the in-memory review remains available.")
+            detail = " Previously saved: " + ", ".join(saved) + "." if saved else ""
+            status.set("Export failed; in-memory data remains available." + detail)
+        update_ai_buttons()
 
     def check():
+        if active_page not in ("monitor", "ai_assist"):
+            return
+        if active_page == "ai_assist" and target is None:
+            return
         if target and api.identify(target.handle) != target:
             clear("Window changed. Select it again.")
         root.after(250, check)
+
+    def game_policy_changed(updated, reason):
+        nonlocal model, model_source
+        model = updated
+        if reason == "teach_reset":
+            model_source = None
+        elif reason == "teach_trained":
+            model_source = "Unsaved in-app Teach demonstration"
+        if imitate_controller is not None:
+            imitate_controller.set_policy(updated)
+        refresh_learning_summary()
+        update_ai_buttons()
 
     def region():
         if __package__:
@@ -1061,41 +2183,63 @@ def main():
             crop_mode = False
             show()
             status.set(f"Primary display {area}. Select a 480x300 crop, then analyze the retained image.")
+            update_monitor_buttons()
 
         clear()
         picker.set("")
         select_region(root, api, receive, status)
 
     if region_enabled:
-        ttk.Button(toolbar_top, text="Select screen area", command=region).pack(side="left", padx=4)
-        ttk.Label(box, text="Screen area includes any windows visible inside the rectangle.").pack()
-    for label, command in (("Refresh list", refresh), ("Allow one snapshot", allow),
-                           ("Select 480x300 crop", select_fixed_crop),
+        ttk.Button(toolbar_top, text="Allow one screen region…", command=region).pack(side="left", padx=4)
+        ttk.Label(toolbar_top, text="A selected region can contain overlapping windows.").pack(side="left", padx=4)
+    for label, command in (("Select 480x300 crop", select_fixed_crop),
                            ("Analyze Signal Catch", analyze)):
         ttk.Button(toolbar_top, text=label, command=command).pack(side="left", padx=4)
     for label, command in (("Apply x/y crop", select_crop_offsets),
                            ("Load local learning ZIP…", load_model), ("Clear (Esc)", clear)):
         ttk.Button(toolbar_bottom, text=label, command=command).pack(side="left", padx=4)
-    ttk.Button(ai_toolbar_top, text="Configure AI…", command=configure_ai).pack(side="left", padx=4)
-    ai_inspect_button = ttk.Button(ai_toolbar_top, text="AI review selected scope…", command=inspect_with_ai)
-    ai_inspect_button.pack(side="left", padx=4)
-    ai_accept_button = ttk.Button(ai_toolbar_bottom, text="Accept as training label…", command=lambda: review_ai(True), state="disabled")
-    ai_accept_button.pack(side="left", padx=4)
-    ai_reject_button = ttk.Button(ai_toolbar_bottom, text="Reject suggestion…", command=lambda: review_ai(False), state="disabled")
-    ai_reject_button.pack(side="left", padx=4)
-    ai_export_policy_button = ttk.Button(ai_toolbar_bottom, text="Export learning ZIP…", command=export_policy, state="disabled")
-    ai_export_policy_button.pack(side="left", padx=4)
-    ai_save_reviews_button = ttk.Button(ai_toolbar_bottom, text="Export AI review log…", command=export_reviews, state="disabled")
-    ai_save_reviews_button.pack(side="left", padx=4)
+    teach_controller = create_embedded_play(
+        feature_page_content["teach"], model, embedded_mode="Teach",
+        policy_changed=game_policy_changed,
+    )
+    imitate_controller = create_embedded_play(
+        feature_page_content["imitate"], model, embedded_mode="Imitation",
+        policy_changed=game_policy_changed,
+    )
+    for selection_var in (export_training, export_model, export_log):
+        selection_var.trace_add("write", lambda *_args: update_export_button())
     update_ai_buttons()
-    picker.bind("<<ComboboxSelected>>", lambda _: clear("Press Allow to preview this window."))
+    update_monitor_buttons()
+    picker.bind("<<ComboboxSelected>>", lambda _: clear("Select Allow selected window to preview it."))
     canvas.bind("<ButtonPress-1>", begin)
     canvas.bind("<B1-Motion>", drag)
     canvas.bind("<ButtonRelease-1>", finish)
     canvas.bind("<Motion>", drag)
-    root.bind("<Escape>", lambda _: clear())
-    refresh()
-    check()
+    def handle_escape(_event=None):
+        if active_page == "teach" and teach_controller is not None:
+            teach_controller.stop("Teach stopped with Esc; in-app observation memory was cleared.")
+        elif active_page == "imitate" and imitate_controller is not None:
+            imitate_controller.stop("Imitate stopped with Esc; in-app observation memory was cleared.")
+        elif active_page in ("monitor", "ai_assist"):
+            clear("Escape stopped preview and cleared the selected scope.")
+        return "break"
+
+    def close_app():
+        if not workspace_panel.confirm_pending_changes():
+            return
+        if teach_controller is not None:
+            teach_controller.stop("Application closed; Teach session stopped.")
+        if imitate_controller is not None:
+            imitate_controller.stop("Application closed; Imitate session stopped.")
+        clear("Application closed.")
+        root.destroy()
+
+    root.bind("<Escape>", handle_escape)
+    root.bind("<FocusOut>", handle_focus_loss)
+    root.protocol("WM_DELETE_WINDOW", close_app)
+    show_home_section("overview")
+    show_home_panel()
+    show_page("home")
     root.mainloop()
 
 

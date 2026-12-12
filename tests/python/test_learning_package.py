@@ -1,5 +1,6 @@
-"""Signal Catch package checks. OpenAI-Codex_learning_package."""
+"""Signal Catch package checks. Phase 31 A4 round-trip OpenAI-Codex."""
 
+import hashlib
 import json
 from pathlib import Path
 import sys
@@ -32,25 +33,31 @@ class PackageTests(unittest.TestCase):
 
     def test_round_trip_only_frozen_examples(self):
         self.policy.record(978001, 12, 4, 0)
+        probes = [(-80, 5), (80, 5), (0, 5), (-60, 5), (60, 5),
+                  (-80, 299), (300, 5)]
+        expected = [self.policy.predict(dx, dy) for dx, dy in probes]
+        self.assertEqual(expected, [-1, 1, None, -1, 1, None, None])
         package.save_package(self.policy, self.path)
         with ZipFile(self.path) as archive:
             self.assertEqual(archive.namelist(), ["manifest.json", "samples.json"])
             self.assertEqual(json.loads(archive.read("samples.json"))[0], [0, -80, 5, -1])
         before = self.path.read_bytes()
+        source_hash = hashlib.sha256(before).hexdigest()
         restored = package.load_package(self.path)
         self.assertEqual(restored.sample_count, 20)
         self.assertEqual(restored.trained_samples(), self.policy.trained_samples())
-        self.assertEqual([restored.predict(x, 5) for x in [-80, 80, 0]], [-1, 1, None])
-        self.assertEqual(before, self.path.read_bytes())
+        self.assertEqual([restored.predict(dx, dy) for dx, dy in probes], expected)
+        self.assertEqual(hashlib.sha256(self.path.read_bytes()).hexdigest(), source_hash)
 
     def test_no_overwrite_or_partial_output(self):
         self.path.write_bytes(b"original")
+        source_hash = hashlib.sha256(self.path.read_bytes()).hexdigest()
         with self.assertRaises(FileExistsError):
             package.save_package(self.policy, self.path)
         with patch.object(package.os, "fsync", side_effect=OSError("mock failure")):
             with self.assertRaises(OSError):
                 package.save_package(self.policy, self.path.with_suffix(".new"))
-        self.assertEqual(self.path.read_bytes(), b"original")
+        self.assertEqual(hashlib.sha256(self.path.read_bytes()).hexdigest(), source_hash)
         self.assertEqual(list(self.path.parent.iterdir()), [self.path])
 
     def test_reject_untrained(self):
@@ -60,6 +67,11 @@ class PackageTests(unittest.TestCase):
         self.assertFalse(self.path.exists())
 
     def test_reject_corruption_and_unexpected_members(self):
+        source_path = self.path.with_name("source.zip")
+        package.save_package(self.policy, source_path)
+        source_hash = hashlib.sha256(source_path.read_bytes()).hexdigest()
+        original_predictions = [self.policy.predict(dx, dy)
+                                for dx, dy in ((-80, 5), (80, 5), (0, 5))]
         self.archive(self.policy.trained_samples(), False)
         with self.assertRaises(ValueError):
             package.load_package(self.path)
@@ -72,6 +84,10 @@ class PackageTests(unittest.TestCase):
             self.path.write_bytes(value)
             with self.assertRaises(ValueError):
                 package.load_package(self.path)
+        self.assertEqual(self.policy.sample_count, 20)
+        self.assertEqual([self.policy.predict(dx, dy)
+                          for dx, dy in ((-80, 5), (80, 5), (0, 5))], original_predictions)
+        self.assertEqual(hashlib.sha256(source_path.read_bytes()).hexdigest(), source_hash)
 
     def test_reject_invalid_samples_even_with_matching_checksum(self):
         rows = list(self.policy.trained_samples())
