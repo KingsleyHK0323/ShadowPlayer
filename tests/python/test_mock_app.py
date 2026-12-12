@@ -32,6 +32,7 @@ class TestMockApp(unittest.TestCase):
         self.assertIn("--save-progress", result.stderr)
         self.assertIn("--record-demonstration", result.stderr)
         self.assertIn("--record-obstacle-demonstration", result.stderr)
+        self.assertIn("--record-diverse-obstacle-demonstration", result.stderr)
         self.assertIn("--verify-demonstration", result.stderr)
 
     def test_unknown_arg_returns_2(self):
@@ -518,6 +519,120 @@ class TestMockApp(unittest.TestCase):
             )
             self.assertEqual(invalid_map.returncode, 1)
             self.assertIn("visible_walls must match", json.loads(invalid_map.stdout)["errors"][0]["error"])
+
+    def test_diverse_obstacle_export_covers_orientations_and_multiple_barriers(self):
+        """The opt-in schema 3 export should be deterministic and include varied layouts."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            folder = Path(tmpdir)
+            first_path = folder / "diverse-a.jsonl"
+            second_path = folder / "diverse-b.jsonl"
+            summary = None
+            for output_path in (first_path, second_path):
+                result = subprocess.run(
+                    [
+                        sys.executable,
+                        str(MOCK_APP_PATH),
+                        "--record-diverse-obstacle-demonstration",
+                        str(output_path),
+                        "--seed",
+                        "1801",
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(result.returncode, 0, msg=result.stderr)
+                if output_path == first_path:
+                    summary = json.loads(result.stdout)
+
+            self.assertEqual(first_path.read_bytes(), second_path.read_bytes())
+            self.assertEqual(summary["schema_version"], "3.0.0")
+            self.assertEqual(len(summary["scenario_ids"]), 14)
+            self.assertGreater(summary["sample_count"], 2394)
+            self.assertGreater(summary["episode_count"], 336)
+
+            records = [
+                json.loads(line)
+                for line in first_path.read_text(encoding="utf-8").splitlines()
+            ]
+            scenes = {}
+            for record in records:
+                scenes.setdefault(record["scenario_id"], record["scene"])
+            diverse_scenes = {
+                scenario_id: scenes[scenario_id]
+                for scenario_id in summary["scenario_ids"]
+                if scenario_id.startswith(("train-diverse-", "holdout-diverse-"))
+            }
+            self.assertEqual(len(diverse_scenes), 8)
+            has_horizontal = False
+            has_vertical = False
+            for scenario_id, scene in diverse_scenes.items():
+                walls = {(wall["x"], wall["y"]) for wall in scene["walls"]}
+                self.assertEqual(len(walls), len(scene["walls"]))
+                row_counts = {
+                    y: sum(1 for x in range(scene["width"]) if (x, y) in walls)
+                    for y in range(scene["height"])
+                }
+                column_counts = {
+                    x: sum(1 for y in range(scene["height"]) if (x, y) in walls)
+                    for x in range(scene["width"])
+                }
+                has_horizontal |= any(
+                    count == scene["width"] - 1 for count in row_counts.values()
+                )
+                has_vertical |= any(
+                    count == scene["height"] - 1 for count in column_counts.values()
+                )
+                if "double" in scenario_id or "mixed" in scenario_id:
+                    self.assertGreater(len(walls), 8)
+            self.assertTrue(has_horizontal)
+            self.assertTrue(has_vertical)
+
+            verification = subprocess.run(
+                [
+                    sys.executable,
+                    str(MOCK_APP_PATH),
+                    "--verify-demonstration",
+                    str(first_path),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(verification.returncode, 0, msg=verification.stdout)
+            self.assertTrue(json.loads(verification.stdout)["valid"])
+
+            protected_path = folder / "existing-diverse.jsonl"
+            protected_path.write_text("preserve this data\n", encoding="utf-8")
+            protected_result = subprocess.run(
+                [
+                    sys.executable,
+                    str(MOCK_APP_PATH),
+                    "--record-diverse-obstacle-demonstration",
+                    str(protected_path),
+                    "--seed",
+                    "1801",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(protected_result.returncode, 1)
+            self.assertEqual(
+                protected_path.read_text(encoding="utf-8"), "preserve this data\n"
+            )
+
+            conflict = subprocess.run(
+                [
+                    sys.executable,
+                    str(MOCK_APP_PATH),
+                    "--record-obstacle-demonstration",
+                    str(folder / "legacy.jsonl"),
+                    "--record-diverse-obstacle-demonstration",
+                    str(folder / "other.jsonl"),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(conflict.returncode, 2)
+            self.assertIn("Select only one demonstration", conflict.stderr)
 
 
 if __name__ == "__main__":

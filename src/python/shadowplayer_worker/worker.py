@@ -69,6 +69,11 @@ def main(argv: list[str] | None = None) -> int:
         description="ShadowPlayer Python worker health check and game adapter interaction.",
     )
     parser.add_argument(
+        "--visual-play",
+        action="store_true",
+        help="Open the local catch game for manual play and visual control.",
+    )
+    parser.add_argument(
         "--health",
         action="store_true",
         help="Emit a JSON health response and exit.",
@@ -98,6 +103,19 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
+    if args.visual_play:
+        if len(sys.argv[1:] if argv is None else argv) != 1:
+            parser.error("--visual-play must be used on its own")
+        try:
+            if __package__:
+                from .visual_play import main as play
+            else:
+                from visual_play import main as play
+            return play() or 0
+        except ImportError as exc:
+            print(f"Visual play requires Tk and Pillow: {exc}", file=sys.stderr)
+            return 1
+
     if args.health:
         response = build_health_response()
         print(json.dumps(response, separators=(",", ":")))
@@ -113,3 +131,4 @@ def main(argv: list[str] | None = None) -> int:
 if __name__ == "__main__":
     sys.exit(main())
 # Signature: OpenCode
+# Visual play entry point: OpenAI-Codex

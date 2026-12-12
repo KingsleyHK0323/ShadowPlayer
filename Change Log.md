@@ -1,5 +1,52 @@
 # Change Log
 
+## 2026-12-12 — AI provider protocols and explicit request modes
+
+- Add presets for DeepSeek, Anthropic, OpenAI, OpenRouter, Kimi (Moonshot), Ollama Cloud, and local Ollama, while retaining custom OpenAI-compatible endpoints.
+- Use each provider's chat protocol and authentication header. Ollama uses `/api/chat`; Anthropic uses Messages; DeepSeek, OpenAI, OpenRouter, Moonshot, and custom endpoints use chat completions.
+- Default to text-only numeric advice. It sends no crop and rejects visual text/event output. Vision must be explicitly selected and shows the exact crop hash, bounds, dimensions, and numeric offsets before each confirmed request; model image support remains provider/model dependent.
+- Clear the active key and displayed result when the provider, endpoint, or custom connection mode changes. Reject local Ollama model identifiers ending in `:cloud` or `-cloud`.
+- Include the selected provider in the separate AI review export for attribution.
+- Verify all seven provider request/response shapes with injected fake transports and rerun the seven selected regression suites (61/61). No credentials or service endpoint were used.
+<!-- OpenAI-Codex -->
+
+## 2026-12-12 — Phase 26 continuous Signal Catch observation
+
+- Connect the explicitly started Signal Catch canvas loop to an eight-observation in-memory history with signal/paddle movement estimates and pixel-derived catch/miss event estimates.
+- Move the existing canvas-only image request to one in-process daemon thread. The Tk loop stops the session after a 100 ms timeout, discards and closes late images, and refuses overlapping captures.
+- Use a bounded 50 ms motion look-ahead for the visual-rule paddle decision. Imitation continues to use its trained position examples.
+- Clear observation memory on Stop, Esc, focus loss, window close, malformed frames, observation/update exceptions, capture timeouts, and frame gaps over 100 ms. No screenshots are retained, and no external capture or system input path was added.
+- In Teach mode, align arrow-key press/release events to each captured frame timestamp; keep the bounded event history in memory only.
+- Verify the visual-play suite (14/14); Python compilation passed. UI interaction with external games remains unverified.
+
+## 2026-12-12 — Phases 27–30 scoped AI assistance
+
+- Add optional multimodal OCR and game-UI interpretation for one user-selected 480 × 300 crop, returning multilingual text/numbers, normalized bounds, model-reported confidence, ordered visible events, and optional advice.
+- Add an in-memory OpenAI-compatible endpoint UI for numeric-loopback local models and HTTPS cloud models. Each request requires explicit confirmation; the dialog shows the crop hash, bounds and numeric offsets. Cloud calls warn about possible charges and send the API key only in the authorization header.
+- Validate response size and schema, reject redirects and local-scope violations, make low-confidence advice non-actionable, and never execute AI suggestions.
+- Let users accept or reject suggestions with a reason. Accepted labels enter the local PlayStyle examples; users can export a new learning ZIP and a separate review log. Neither export includes screenshots or credentials.
+- Verify seven selected suites (58/58), including mocked transport, malformed/low-confidence responses, accepted-label gating, no-overwrite review export, timestamped human input alignment, canvas capture expiry, and prior scope/package compatibility. No local/cloud endpoint or real OCR model was connected; live UI and game acceptance remain unverified.
+
+## 2026-12-12 — Phase 25 scoped Signal Catch analysis
+
+- Analyze the retained Signal Catch playfield locally and compare it with a saved demonstration without sending controls to the game.
+- Check marker color and geometry to reject ambiguous observations before prediction.
+
+<!-- OpenAI-Codex -->
+
+## 2026-12-12 — Phase 24 learning data and capture scope
+
+- Export and reload Signal Catch demonstrations with package integrity checks.
+- Add separate one-shot Windows previews for a selected client or a primary-screen rectangle.
+- Require learning, visual understanding, both local and cloud AI assistance, portable data and scope controls for both 1.0.0 releases. Full integration remains pending.
+
+<!-- OpenAI-Codex -->
+
+## 2026-12-12 — Phase 23 visual play preview
+
+- Add Signal Catch through `worker.py --visual-play` with manual play, opt-in teaching, pixel-based imitation, a separate rule baseline and focus-loss stopping. The controller is scoped to its own canvas.
+- Verify 15 targeted tests and Windows canvas capture with automated demonstrations. Human similarity and external game support remain unverified. <!-- OpenAI-Codex -->
+
 ## 2026-12-10
 
 - Added `mock_app.py --record-demonstration` to save paired synthetic screen-observation metadata and input events as a local JSONL dataset.
@@ -9,6 +56,7 @@
 
 ## 2026-12-11
 
+- Clarified the Windows-only development scope, Windows 10 and 11 targets, separate validation for later Windows releases, and plans for Linux. No desktop package has been verified yet. <!-- OpenAI-Codex_platform_docs -->
 - Added `mock_app.py --verify-demonstration` to read and validate the generated JSONL schema without modifying the file.
 - Reports JSON, UTF-8, and schema errors with JSONL line numbers, and returns exit status 1 when the file is invalid or cannot be read.
 - Updated `README.md` with the validation command and its result format.
@@ -27,5 +75,51 @@
 - Extended the training CLI with obstacle-aware visible-map features and repeated held-out scenarios. Added paired comparison of the prior open-grid baseline and new obstacle model, recording every start plus full failure trajectories to a new JSON report.
 - Seed 1601 produced 2,394 samples and 336 episodes, including 219 temporary Manhattan-distance increases. The model trained on 1,500 samples across four layouts and held out two layouts. Across 112 paired starts, the baseline succeeded 57 times (50.9%) and the obstacle model succeeded 100 times (89.3%); failures were retained in `Resource/ShadowPlayer_Docment/Phase16_Cross_Scene_Evaluation_2026-12-11.json`.
 - Added `Resource/ShadowPlayer_Docment/Phase16_Report_2026-12-11.md` with methodology, results, reproduction commands, limitations, and reprioritized follow-up work. Verified with `test_mock_app.py` (14/14) and `test_imitation_learning.py` (6/6); the full suite and .NET build were not run.
+
+## 2026-12-11 — Phase 17 history-aware rollout preview
+
+- Added model v3 metadata and an inference-time action-selection policy that uses the rollout's last three observed position/action pairs and visited cells while retaining the v2 classifier weights. It filters illegal wall and boundary moves, prefers an unvisited legal destination, and falls back to the highest-scoring legal move when needed.
+- Preserved v1/v2 model loading and CLI behavior. Rollout traces record observed history and whether history changed the classifier's top-ranked legal action; prediction does not read teacher routes or actions.
+- Compared v2 and v3 with seed 1601 and 120 epochs on the same 56 free starts in each of two held-out layouts. V2 succeeded on 100/112 starts and v3 on 112/112; the candidate resolved 12 cycles with 12 improvements and no regressions. Retained all per-start outcomes and baseline failure traces in `Resource/ShadowPlayer_Docment/Phase17_History_Evaluation_VisitedSet_2026-12-11.json`.
+- Added `Resource/ShadowPlayer_Docment/Phase17_Report_2026-12-11.md` with the experiment method, rejected iterations, exact reproduction commands, limitations, and follow-up priorities.
+- Verified five selected Python suites (37/37) and `git diff --check`. The Host–Worker integration suite was skipped because it starts `dotnet run`; no .NET build, local runner, or workflow was used.
+
+## 2026-12-11 — Phase 18 diverse obstacle layouts
+
+- Added `mock_app.py --record-diverse-obstacle-demonstration` for schema 3.0.0 data covering the six original layouts plus eight horizontal, double-barrier, and mixed-orientation layouts. The original `--record-obstacle-demonstration` output remains at 2,394 samples and 336 episodes for seed 1601.
+- Added built-in scene loading for every new layout and preserved the existing prediction, training, comparison, and model formats.
+- Seed 1801 produced 5,546 samples across 744 episodes. With six complete layouts excluded, training used 3,085 samples from eight layouts.
+- On 200 starts in four new held-out layouts, the Phase 16 V2 model reached 133/200 (66.5%); expanded-data V2 reached 175/200 (87.5%) with 45 paired improvements and 3 regressions; expanded-data V3 reached 194/200 (97.0%) with 19 improvements and no regressions over expanded V2. Both paired reports retain per-start outcomes and failures, with no split leakage or teacher-path/action inference.
+- Added `Resource/ShadowPlayer_Docment/Phase18_Report_2026-12-11.md` with exact commands, scene-by-scene results, limitations, and follow-up priorities.
+- Verified the new diverse demonstration suite and ran the five selected Python suites (38/38); `git diff --check` passed. The Host–Worker E2E suite was skipped because it starts `dotnet run`; no .NET build, local runner, or workflow was used.
+
+## 2026-12-11 — Phase 19 multi-seed stability study
+
+- Generated and verified the 14-layout schema 3.0.0 dataset with five paired data-generation/training seeds: 1601, 1801, 2027, 31415, and 27182. Each split used 3,085 training records from eight layouts and held out six complete scenarios.
+- Compared same-seed V2 and V3 models on the same 200 starts in four held-out diverse layouts. Across 1,000 paired starts, V2 succeeded 830 times (83.0%; per-seed range 79.5–87.5%), while V3 succeeded 960 times (96.0%; range 95.0–97.0%). V3 recorded 130 improvements and zero regressions; per-seed population standard deviations were 2.59 and 0.84 percentage points, respectively.
+- Confirmed identical V2/V3 weights within each seed, no scenario leakage, no teacher-action/path inference, and complete failure traces in all five reports. Added `Resource/ShadowPlayer_Docment/Phase19_Report_2026-12-11.md` and the aggregate/per-seed JSON artifacts.
+- Verified all five generated datasets and paired CLI reports. Ran `test_imitation_learning.py` (8/8) and `git diff --check`; no .NET build, local runner, or workflow was used.
+
+## 2026-12-11 — Phase 20 resumable training checkpoints
+
+- Added epoch-boundary JSON checkpoints for open-grid, obstacle-aware, and history-aware training. Checkpoints bind the dataset SHA-256 and training configuration, preserve weights, record order, and RNG state, and resume from a read-only source into a new output path.
+- Added atomic checkpoint updates with a content-hash guard, pause/resume CLI options, malformed or incompatible checkpoint validation, and no-overwrite checks. Uninterrupted CLI training and staged resume produce byte-identical final model JSON in both schema 2.0.0 and schema 3.0.0 history-aware cases.
+- Added `Resource/ShadowPlayer_Docment/Phase20_Report_2026-12-11.md` with the invocation sequence, verification, and recovery limits.
+- Verified with `test_imitation_learning.py` (11/11) and `git diff --check`; no .NET build, local runner, or workflow was used.
+
+## 2026-12-11 — Phase 21 bounded cycle escape
+
+- Added the opt-in `--cycle-escape` v4 obstacle model. On revisiting a cell, inference selects the highest-scoring legal action not yet attempted from that cell, with a maximum of three escape actions per rollout. The classifier weights remain identical to the paired v3 model; teacher actions and routes are not used during rollout.
+- Analyzed all 40 Phase 19 v3 cycle failures and retained their positions, legal/untried actions, and cycle lengths in the aggregate report.
+- Across five paired seeds and 1,000 starts in four held-out synthetic layouts, v3 reached 960 goals (96.0%) and v4 reached 971 (97.1%), with 11 improvements and no regressions. V4 resolved 11 prior cycles; 29 cycle failures remain and are retained in the reports.
+- Added the Phase 21 evaluation report, aggregate summary, and five per-seed paired JSON reports. Cross-referenced the public beta B1–B8 gates; the release remains at 0/8 complete.
+- Verified the five-seed CLI comparisons and `test_imitation_learning.py` (12/12). Python compilation passed. No full Python suite, .NET build, Host–Worker E2E, local runner, workflow, or real-game test was run.
+
+## 2026-12-11 — Phase 22 checkpoint failure protection
+
+- Added a mocked `os.fsync` failure test for an atomic checkpoint update. It verifies the resume-source checkpoint and prior output checkpoint remain byte-identical and the temporary update file is removed.
+- Existing tests already covered no-overwrite behavior, malformed/configuration-mismatched checkpoint rejection, read-only resume sources, and byte-identical resumed models; the new test covers the previously untested save-failure boundary.
+- The fault is injected in memory with `unittest.mock`; no disk was filled. Real disk-full, abrupt process termination, power-loss, and hardware write failures remain unverified.
+- Added `Resource/ShadowPlayer_Docment/Phase22_Report_2026-12-11.md` with the B5 evidence, exact test commands, and limitations. No production checkpoint code changed.
 
 <!-- Signature: OpenAI-Codex -->

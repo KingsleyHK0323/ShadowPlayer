@@ -15,16 +15,20 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import random
 import sys
+import uuid
 from pathlib import Path
+from typing import Callable
 
 from mock_app import (
     GRID_ACTION_DELTAS,
     GRID_DEMONSTRATION_SCHEMA_VERSION,
     GRID_SCENARIOS,
+    ALL_OBSTACLE_SCENARIOS,
     OBSTACLE_DEMONSTRATION_SCHEMA_VERSION,
-    OBSTACLE_SCENARIOS,
+    _obstacle_scene,
     verify_demonstration,
 )
 
@@ -33,6 +37,13 @@ MODEL_VERSION = "1.0.0"
 FEATURE_SPEC = ("relative_goal_x_normalized", "relative_goal_y_normalized", "bias")
 OBSTACLE_MODEL_VERSION = "2.0.0"
 OBSTACLE_ALGORITHM = "multiclass-softmax-regression-sgd-obstacle-features"
+HISTORY_MODEL_VERSION = "3.0.0"
+HISTORY_ALGORITHM = "multiclass-softmax-regression-sgd-obstacle-history"
+HISTORY_WINDOW = 3
+CYCLE_ESCAPE_MODEL_VERSION = "4.0.0"
+CYCLE_ESCAPE_ALGORITHM = "multiclass-softmax-regression-sgd-obstacle-cycle-escape"
+CYCLE_ESCAPE_ACTION_BUDGET = 3
+TRAINING_CHECKPOINT_SCHEMA_VERSION = "1.0.0"
 OBSTACLE_LOCAL_OFFSETS = tuple(
     (dx, dy)
     for dy in range(-2, 3)
@@ -182,15 +193,74 @@ def _train_weights(
     seed: int,
     feature_spec: tuple[str, ...] = FEATURE_SPEC,
 ) -> list[list[float]]:
-    weights = [[0.0 for _ in feature_spec] for _ in ACTION_LABELS]
+    weights, _ = _fit_weights(records, epochs, seed, feature_spec)
+    return weights
+
+
+def _to_json_value(value):
+    if isinstance(value, tuple):
+        return [_to_json_value(item) for item in value]
+    return value
+
+
+def _from_json_value(value):
+    if isinstance(value, list):
+        return tuple(_from_json_value(item) for item in value)
+    return value
+
+
+def _fit_weights(
+    records: list[dict],
+    total_epochs: int,
+    seed: int,
+    feature_spec: tuple[str, ...] = FEATURE_SPEC,
+    resume_state: dict | None = None,
+    max_epochs_this_run: int | None = None,
+    checkpoint_callback: Callable[[dict], None] | None = None,
+) -> tuple[list[list[float]], dict]:
+    """Fit deterministic SGD weights and optionally persist each epoch boundary."""
+    if total_epochs < 1:
+        raise ValueError("epochs must be at least 1.")
+    if not records:
+        raise ValueError("At least one training record is required.")
+    if max_epochs_this_run is not None and max_epochs_this_run < 1:
+        raise ValueError("max_epochs_this_run must be at least 1.")
+
     rng = random.Random(seed)
+    if resume_state is None:
+        weights = [[0.0 for _ in feature_spec] for _ in ACTION_LABELS]
+        ordered_record_indices = list(range(len(records)))
+        completed_epochs = 0
+    else:
+        weights = [list(row) for row in resume_state["weights"]]
+        ordered_record_indices = list(resume_state["ordered_record_indices"])
+        completed_epochs = resume_state["completed_epochs"]
+        rng.setstate(_from_json_value(resume_state["random_state"]))
+
+    if completed_epochs > total_epochs:
+        raise ValueError("Checkpoint progress exceeds the requested total epoch count.")
+
+    def snapshot() -> dict:
+        return {
+            "completed_epochs": completed_epochs,
+            "weights": [list(row) for row in weights],
+            "ordered_record_indices": list(ordered_record_indices),
+            "random_state": _to_json_value(rng.getstate()),
+        }
+
+    if checkpoint_callback is not None:
+        checkpoint_callback(snapshot())
+
+    end_epoch = total_epochs
+    if max_epochs_this_run is not None:
+        end_epoch = min(total_epochs, completed_epochs + max_epochs_this_run)
+
     learning_rate = 0.12
     l2 = 0.0001
-    ordered = list(records)
-
-    for _ in range(epochs):
-        rng.shuffle(ordered)
-        for record in ordered:
+    for _ in range(completed_epochs, end_epoch):
+        rng.shuffle(ordered_record_indices)
+        for record_index in ordered_record_indices:
+            record = records[record_index]
             features = _features_for_spec(record, feature_spec)
             probabilities = _softmax(
                 [sum(weight * value for weight, value in zip(row, features)) for row in weights]
@@ -203,8 +273,185 @@ def _train_weights(
                     row[feature_index] -= learning_rate * (
                         gradient_scale * feature_value + regularization
                     )
+        completed_epochs += 1
+        if checkpoint_callback is not None:
+            checkpoint_callback(snapshot())
 
-    return weights
+    return weights, snapshot()
+
+
+def _training_configuration(
+    dataset_sha256: str,
+    training_records: list[dict],
+    holdout_scenarios: list[str],
+    epochs: int,
+    seed: int,
+    feature_spec: tuple[str, ...],
+    model_version: str,
+    algorithm: str,
+    history_aware: bool,
+    cycle_escape: bool = False,
+) -> dict:
+    configuration = {
+        "dataset_sha256": dataset_sha256,
+        "sample_count": len(training_records),
+        "scenario_ids": sorted({record["scenario_id"] for record in training_records}),
+        "excluded_scenario_ids": list(holdout_scenarios),
+        "epochs": epochs,
+        "seed": seed,
+        "feature_spec": list(feature_spec),
+        "model_version": model_version,
+        "algorithm": algorithm,
+        "history_aware": history_aware,
+    }
+    if cycle_escape:
+        configuration["cycle_escape"] = True
+    return configuration
+
+
+def _load_training_checkpoint(
+    checkpoint_path: Path,
+    expected_configuration: dict,
+    sample_count: int,
+    feature_count: int,
+) -> dict:
+    """Read and validate a checkpoint without modifying its source file."""
+    try:
+        document = json.loads(checkpoint_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as error:
+        raise ValueError(f"Checkpoint JSON is invalid: {error}") from error
+    if not isinstance(document, dict) or document.get("schema_version") != TRAINING_CHECKPOINT_SCHEMA_VERSION:
+        raise ValueError("Unsupported or invalid training checkpoint schema.")
+    if document.get("training_configuration") != expected_configuration:
+        raise ValueError("Checkpoint configuration does not match the dataset or training arguments.")
+    state = document.get("state")
+    if not isinstance(state, dict):
+        raise ValueError("Checkpoint state must be an object.")
+
+    completed = state.get("completed_epochs")
+    if not isinstance(completed, int) or isinstance(completed, bool):
+        raise ValueError("Checkpoint completed_epochs must be an integer.")
+    if completed < 0 or completed > expected_configuration["epochs"]:
+        raise ValueError("Checkpoint completed_epochs is outside the valid range.")
+
+    weights = state.get("weights")
+    if (
+        not isinstance(weights, list)
+        or len(weights) != len(ACTION_LABELS)
+        or any(
+            not isinstance(row, list)
+            or len(row) != feature_count
+            or any(not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value) for value in row)
+            for row in weights
+        )
+    ):
+        raise ValueError("Checkpoint weights do not match the model feature dimensions.")
+
+    order = state.get("ordered_record_indices")
+    if (
+        not isinstance(order, list)
+        or len(order) != sample_count
+        or any(not isinstance(index, int) or isinstance(index, bool) for index in order)
+        or sorted(order) != list(range(sample_count))
+    ):
+        raise ValueError("Checkpoint record order is invalid for this training dataset.")
+
+    random_state = state.get("random_state")
+    try:
+        random.Random().setstate(_from_json_value(random_state))
+    except (TypeError, ValueError) as error:
+        raise ValueError("Checkpoint random state is invalid or incompatible with this Python runtime.") from error
+
+    return {
+        "completed_epochs": completed,
+        "weights": [list(row) for row in weights],
+        "ordered_record_indices": list(order),
+        "random_state": random_state,
+    }
+
+
+def _write_training_checkpoint(
+    checkpoint_path: Path,
+    configuration: dict,
+    state: dict,
+    previous_sha256: str | None,
+) -> str:
+    document = {
+        "schema_version": TRAINING_CHECKPOINT_SCHEMA_VERSION,
+        "training_configuration": configuration,
+        "state": state,
+    }
+    encoded = (json.dumps(document, separators=(",", ":"), sort_keys=True) + "\n").encode("utf-8")
+    digest = hashlib.sha256(encoded).hexdigest()
+    checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+
+    if previous_sha256 is None:
+        with checkpoint_path.open("xb") as output_file:
+            output_file.write(encoded)
+            output_file.flush()
+            os.fsync(output_file.fileno())
+        return digest
+
+    current_digest = hashlib.sha256(checkpoint_path.read_bytes()).hexdigest()
+    if current_digest != previous_sha256:
+        raise ValueError("Checkpoint output changed during training; refusing to replace it.")
+
+    temporary_path = checkpoint_path.with_name(
+        f".{checkpoint_path.name}.{uuid.uuid4().hex}.tmp"
+    )
+    try:
+        with temporary_path.open("xb") as output_file:
+            output_file.write(encoded)
+            output_file.flush()
+            os.fsync(output_file.fileno())
+        os.replace(temporary_path, checkpoint_path)
+    finally:
+        if temporary_path.exists():
+            temporary_path.unlink()
+    return digest
+
+
+def _fit_training_weights(
+    records: list[dict],
+    epochs: int,
+    seed: int,
+    feature_spec: tuple[str, ...],
+    configuration: dict,
+    checkpoint_output_path: Path | None,
+    resume_from_path: Path | None,
+    max_epochs_this_run: int | None,
+) -> tuple[list[list[float]], dict]:
+    resume_state = None
+    if resume_from_path is not None:
+        resume_state = _load_training_checkpoint(
+            resume_from_path,
+            configuration,
+            len(records),
+            len(feature_spec),
+        )
+
+    checkpoint_callback = None
+    if checkpoint_output_path is not None:
+        last_digest = None
+
+        def checkpoint_callback(state: dict) -> None:
+            nonlocal last_digest
+            last_digest = _write_training_checkpoint(
+                checkpoint_output_path,
+                configuration,
+                state,
+                last_digest,
+            )
+
+    return _fit_weights(
+        records,
+        epochs,
+        seed,
+        feature_spec,
+        resume_state,
+        max_epochs_this_run,
+        checkpoint_callback,
+    )
 
 
 def _evaluate_action_accuracy(
@@ -213,10 +460,73 @@ def _evaluate_action_accuracy(
     feature_spec: tuple[str, ...] = FEATURE_SPEC,
 ) -> float:
     correct = sum(
-        _predict(weights, _features_for_spec(record, feature_spec)) == record["action"]["input_event"]
+        _predict(weights, _features_for_spec(record, feature_spec))
+        == record["action"]["input_event"]
         for record in records
     )
     return correct / len(records)
+
+
+def _select_history_action(
+    probabilities: list[float],
+    position: dict,
+    scene: dict,
+    history: list[dict],
+    visited_positions: set[tuple[int, int]] | None = None,
+) -> tuple[int, bool]:
+    """Prefer a high-scoring legal move outside the recent and visited positions."""
+    ranked = sorted(range(len(probabilities)), key=lambda index: (-probabilities[index], index))
+    width, height = scene["width"], scene["height"]
+    walls = {(wall["x"], wall["y"]) for wall in scene.get("walls", [])}
+    recent_positions = {
+        (entry["position"]["x"], entry["position"]["y"])
+        for entry in history[-HISTORY_WINDOW:]
+    }
+    observed_positions = set(visited_positions or ()) | recent_positions
+    legal = []
+    for action_index in ranked:
+        action = ACTION_LABELS[action_index]
+        dx, dy = GRID_ACTION_DELTAS[action]
+        destination = (position["x"] + dx, position["y"] + dy)
+        if (
+            0 <= destination[0] < width
+            and 0 <= destination[1] < height
+            and destination not in walls
+        ):
+            legal.append((action_index, destination))
+
+    candidates = [item for item in legal if item[1] not in observed_positions]
+    if candidates:
+        selected = candidates[0][0]
+    elif legal:
+        selected = legal[0][0]
+    else:
+        selected = ranked[0]
+    return selected, selected != ranked[0]
+
+
+def _select_untried_cycle_action(
+    probabilities: list[float],
+    position: dict,
+    scene: dict,
+    attempted_actions: set[str],
+) -> tuple[int | None, bool]:
+    """Select the highest-scoring legal action not yet attempted from this cell."""
+    ranked = sorted(range(len(probabilities)), key=lambda index: (-probabilities[index], index))
+    walls = {(wall["x"], wall["y"]) for wall in scene.get("walls", [])}
+    for action_index in ranked:
+        action = ACTION_LABELS[action_index]
+        if action in attempted_actions:
+            continue
+        dx, dy = GRID_ACTION_DELTAS[action]
+        destination = (position["x"] + dx, position["y"] + dy)
+        if (
+            0 <= destination[0] < scene["width"]
+            and 0 <= destination[1] < scene["height"]
+            and destination not in walls
+        ):
+            return action_index, action_index != ranked[0]
+    return None, False
 
 
 def _run_rollout(
@@ -225,6 +535,8 @@ def _run_rollout(
     start: dict,
     max_steps: int,
     feature_spec: tuple[str, ...] = FEATURE_SPEC,
+    history_policy: bool = False,
+    cycle_escape_policy: bool = False,
 ) -> dict:
     """Run one prediction-only episode and keep every attempted action."""
     width, height = scene["width"], scene["height"]
@@ -232,6 +544,42 @@ def _run_rollout(
     position = {"x": start["x"], "y": start["y"]}
     trajectory = []
     visited = set()
+    first_visit_index = {}
+    history = []
+    attempted_actions_by_position: dict[tuple[int, int], set[str]] = {}
+    cycle_escape_actions = 0
+    walls = {(wall["x"], wall["y"]) for wall in scene.get("walls", [])}
+
+    def cycle_failure(current: tuple[int, int]) -> dict:
+        first_index = first_visit_index.get(current, len(trajectory))
+        legal_actions = []
+        for action in ACTION_LABELS:
+            dx, dy = GRID_ACTION_DELTAS[action]
+            destination = (current[0] + dx, current[1] + dy)
+            if (
+                0 <= destination[0] < width
+                and 0 <= destination[1] < height
+                and destination not in walls
+            ):
+                legal_actions.append(action)
+        attempted = attempted_actions_by_position.get(current, set())
+        return {
+            "success": False,
+            "status": "failed",
+            "failure_reason": "cycle",
+            "final_position": {"x": current[0], "y": current[1]},
+            "trajectory": trajectory,
+            "cycle_diagnostic": {
+                "repeated_position": {"x": current[0], "y": current[1]},
+                "cycle_start_step": first_index + 1,
+                "cycle_length_steps": len(trajectory) - first_index,
+                "legal_actions": legal_actions,
+                "untried_legal_actions": [
+                    action for action in legal_actions if action not in attempted
+                ],
+                "cycle_escape_actions_used": cycle_escape_actions,
+            },
+        }
 
     if position == goal:
         return {
@@ -244,7 +592,8 @@ def _run_rollout(
 
     for step_number in range(1, max_steps + 1):
         current = (position["x"], position["y"])
-        if current in visited:
+        revisited = current in visited
+        if revisited and not cycle_escape_policy:
             return {
                 "success": False,
                 "status": "failed",
@@ -252,6 +601,9 @@ def _run_rollout(
                 "final_position": position,
                 "trajectory": trajectory,
             }
+        if revisited and cycle_escape_actions >= CYCLE_ESCAPE_ACTION_BUDGET:
+            return cycle_failure(current)
+        first_visit_index.setdefault(current, len(trajectory))
         visited.add(current)
 
         observation = {"position": position}
@@ -260,19 +612,46 @@ def _run_rollout(
         record = {"scene": scene, "observation": observation}
         features = _features_for_spec(record, feature_spec)
         probabilities = _softmax(_scores(weights, features))
-        action_index = max(range(len(probabilities)), key=probabilities.__getitem__)
+        cycle_escape_step = False
+        if cycle_escape_policy and revisited:
+            action_index, history_reranked = _select_untried_cycle_action(
+                probabilities,
+                position,
+                scene,
+                attempted_actions_by_position.get(current, set()),
+            )
+            if action_index is None:
+                return cycle_failure(current)
+            cycle_escape_actions += 1
+            cycle_escape_step = True
+        elif history_policy:
+            action_index, history_reranked = _select_history_action(
+                probabilities, position, scene, history, visited
+            )
+        else:
+            action_index = max(range(len(probabilities)), key=probabilities.__getitem__)
+            history_reranked = False
         action = ACTION_LABELS[action_index]
         dx, dy = GRID_ACTION_DELTAS[action]
         next_position = {"x": position["x"] + dx, "y": position["y"] + dy}
-        trajectory.append(
-            {
-                "step": step_number,
-                "from": dict(position),
-                "action": action,
-                "confidence": probabilities[action_index],
-                "to": dict(next_position),
-            }
-        )
+        trajectory_step = {
+            "step": step_number,
+            "from": dict(position),
+            "action": action,
+            "confidence": probabilities[action_index],
+            "to": dict(next_position),
+        }
+        if history_policy:
+            trajectory_step["history_before_action"] = [
+                {"position": dict(entry["position"]), "action": entry["action"]}
+                for entry in history[-HISTORY_WINDOW:]
+            ]
+            trajectory_step["history_reranked"] = history_reranked
+        if cycle_escape_policy:
+            trajectory_step["cycle_escape"] = cycle_escape_step
+        if cycle_escape_policy:
+            attempted_actions_by_position.setdefault(current, set()).add(action)
+        trajectory.append(trajectory_step)
 
         if not (0 <= next_position["x"] < width and 0 <= next_position["y"] < height):
             return {
@@ -282,7 +661,6 @@ def _run_rollout(
                 "final_position": position,
                 "trajectory": trajectory,
             }
-        walls = {(wall["x"], wall["y"]) for wall in scene.get("walls", [])}
         if (next_position["x"], next_position["y"]) in walls:
             return {
                 "success": False,
@@ -291,6 +669,8 @@ def _run_rollout(
                 "final_position": position,
                 "trajectory": trajectory,
             }
+        history.append({"position": dict(position), "action": action})
+        history = history[-HISTORY_WINDOW:]
         position = next_position
         if position == goal:
             return {
@@ -314,6 +694,8 @@ def _evaluate_rollouts(
     weights: list[list[float]],
     scene: dict,
     feature_spec: tuple[str, ...] = FEATURE_SPEC,
+    history_policy: bool = False,
+    cycle_escape_policy: bool = False,
 ) -> dict:
     width, height = scene["width"], scene["height"]
     goal = scene["goal"]
@@ -330,7 +712,15 @@ def _evaluate_rollouts(
             if start == goal or (start_x, start_y) in walls:
                 continue
             episodes += 1
-            rollout = _run_rollout(weights, scene, start, max_steps, feature_spec)
+            rollout = _run_rollout(
+                weights,
+                scene,
+                start,
+                max_steps,
+                feature_spec,
+                history_policy,
+                cycle_escape_policy,
+            )
             total_steps += len(rollout["trajectory"])
             if rollout["success"]:
                 successes += 1
@@ -362,9 +752,16 @@ def _load_model_weights(model_path: Path) -> tuple[dict, list[list[float]], tupl
     elif model_version == OBSTACLE_MODEL_VERSION:
         expected_algorithm = OBSTACLE_ALGORITHM
         expected_features = OBSTACLE_FEATURE_SPEC
+    elif model_version == HISTORY_MODEL_VERSION:
+        expected_algorithm = HISTORY_ALGORITHM
+        expected_features = OBSTACLE_FEATURE_SPEC
+    elif model_version == CYCLE_ESCAPE_MODEL_VERSION:
+        expected_algorithm = CYCLE_ESCAPE_ALGORITHM
+        expected_features = OBSTACLE_FEATURE_SPEC
     else:
         raise ValueError(
-            f"model_version must be {MODEL_VERSION!r} or {OBSTACLE_MODEL_VERSION!r}."
+            f"model_version must be {MODEL_VERSION!r}, {OBSTACLE_MODEL_VERSION!r}, "
+            f"{HISTORY_MODEL_VERSION!r}, or {CYCLE_ESCAPE_MODEL_VERSION!r}."
         )
     if model.get("algorithm") != expected_algorithm:
         raise ValueError("Model algorithm is not supported.")
@@ -405,19 +802,9 @@ def _scene_for_scenario(scenario_id: str) -> dict | None:
     for scenario in GRID_SCENARIOS:
         if scenario["scenario_id"] == scenario_id:
             return scenario
-    for scenario in OBSTACLE_SCENARIOS:
+    for scenario in ALL_OBSTACLE_SCENARIOS:
         if scenario["scenario_id"] == scenario_id:
-            return {
-                "scenario_id": scenario["scenario_id"],
-                "width": scenario["width"],
-                "height": scenario["height"],
-                "goal": dict(scenario["goal"]),
-                "walls": [
-                    {"x": scenario["wall_x"], "y": y}
-                    for y in range(scenario["height"])
-                    if y != scenario["gap_y"]
-                ],
-            }
+            return _obstacle_scene(scenario)
     return None
 
 
@@ -433,7 +820,7 @@ def predict_from_model(
     scene = _scene_for_scenario(scenario_id)
     if scene is None:
         valid_scenarios = ", ".join(
-            scenario["scenario_id"] for scenario in GRID_SCENARIOS + OBSTACLE_SCENARIOS
+            scenario["scenario_id"] for scenario in GRID_SCENARIOS + ALL_OBSTACLE_SCENARIOS
         )
         raise ValueError(f"Unknown scenario_id {scenario_id!r}. Choose one of: {valid_scenarios}.")
     if not (0 <= start_x < scene["width"] and 0 <= start_y < scene["height"]):
@@ -454,6 +841,8 @@ def predict_from_model(
         {"x": start_x, "y": start_y},
         max_steps,
         feature_spec,
+        model["model_version"] in (HISTORY_MODEL_VERSION, CYCLE_ESCAPE_MODEL_VERSION),
+        model["model_version"] == CYCLE_ESCAPE_MODEL_VERSION,
     )
     return {
         "model_input": str(model_path),
@@ -479,10 +868,20 @@ def compare_obstacle_models(
         raise ValueError("Comparison requires at least two unique held-out obstacle scenarios.")
     baseline, baseline_weights, baseline_features = _load_model_weights(baseline_path)
     candidate, candidate_weights, candidate_features = _load_model_weights(candidate_path)
-    if baseline["model_version"] != MODEL_VERSION:
-        raise ValueError("The baseline model must use the earlier model version 1.0.0.")
-    if candidate["model_version"] != OBSTACLE_MODEL_VERSION:
-        raise ValueError("The candidate model must use obstacle-aware model version 2.0.0.")
+    model_pair = (baseline["model_version"], candidate["model_version"])
+    supported_pairs = {
+        (MODEL_VERSION, OBSTACLE_MODEL_VERSION),
+        (OBSTACLE_MODEL_VERSION, OBSTACLE_MODEL_VERSION),
+        (OBSTACLE_MODEL_VERSION, HISTORY_MODEL_VERSION),
+        (HISTORY_MODEL_VERSION, HISTORY_MODEL_VERSION),
+        (OBSTACLE_MODEL_VERSION, CYCLE_ESCAPE_MODEL_VERSION),
+        (HISTORY_MODEL_VERSION, CYCLE_ESCAPE_MODEL_VERSION),
+        (CYCLE_ESCAPE_MODEL_VERSION, CYCLE_ESCAPE_MODEL_VERSION),
+    }
+    if model_pair not in supported_pairs:
+        raise ValueError(
+            "Comparison supports v1-to-v2, v2-to-v2/v3/v4, v3-to-v3/v4, or v4-to-v4 model pairs."
+        )
 
     candidate_training_scenarios = set(candidate["training"].get("scenario_ids", []))
     candidate_excluded_scenarios = set(candidate["training"].get("excluded_scenario_ids", []))
@@ -511,9 +910,23 @@ def compare_obstacle_models(
             if (x, y) not in wall_set and (x, y) != (goal["x"], goal["y"])
         ]
         model_rollouts = {}
-        for model_name, model_doc, weights, features in (
-            ("baseline", baseline, baseline_weights, baseline_features),
-            ("candidate", candidate, candidate_weights, candidate_features),
+        for model_name, model_doc, weights, features, history_policy, cycle_escape_policy in (
+            (
+                "baseline",
+                baseline,
+                baseline_weights,
+                baseline_features,
+                baseline["model_version"] in (HISTORY_MODEL_VERSION, CYCLE_ESCAPE_MODEL_VERSION),
+                baseline["model_version"] == CYCLE_ESCAPE_MODEL_VERSION,
+            ),
+            (
+                "candidate",
+                candidate,
+                candidate_weights,
+                candidate_features,
+                candidate["model_version"] in (HISTORY_MODEL_VERSION, CYCLE_ESCAPE_MODEL_VERSION),
+                candidate["model_version"] == CYCLE_ESCAPE_MODEL_VERSION,
+            ),
         ):
             per_start = []
             failure_instances = []
@@ -527,6 +940,8 @@ def compare_obstacle_models(
                     start,
                     scene["width"] * scene["height"] * 4,
                     features,
+                    history_policy,
+                    cycle_escape_policy,
                 )
                 steps_taken = len(rollout["trajectory"])
                 total_steps += steps_taken
@@ -538,6 +953,8 @@ def compare_obstacle_models(
                     "final_position": rollout["final_position"],
                     "failure_reason": rollout["failure_reason"],
                 }
+                if "cycle_diagnostic" in rollout:
+                    result["cycle_diagnostic"] = rollout["cycle_diagnostic"]
                 per_start.append(result)
                 if rollout["success"]:
                     successes += 1
@@ -561,6 +978,59 @@ def compare_obstacle_models(
                 "per_start": per_start,
                 "failure_instances": failure_instances,
             }
+        baseline_by_start = {
+            (item["start"]["x"], item["start"]["y"]): item
+            for item in model_rollouts["baseline"]["per_start"]
+        }
+        candidate_by_start = {
+            (item["start"]["x"], item["start"]["y"]): item
+            for item in model_rollouts["candidate"]["per_start"]
+        }
+        both_successful = 0
+        both_failed = 0
+        candidate_improvements = []
+        candidate_regressions = []
+        for start in starts:
+            start_key = (start["x"], start["y"])
+            baseline_result = baseline_by_start[start_key]
+            candidate_result = candidate_by_start[start_key]
+            if baseline_result["success"] and candidate_result["success"]:
+                both_successful += 1
+            elif not baseline_result["success"] and not candidate_result["success"]:
+                both_failed += 1
+            elif candidate_result["success"]:
+                candidate_improvements.append(
+                    {
+                        "start": dict(start),
+                        "baseline_failure_reason": baseline_result["failure_reason"],
+                        "candidate_steps_taken": candidate_result["steps_taken"],
+                    }
+                )
+            else:
+                candidate_regressions.append(
+                    {
+                        "start": dict(start),
+                        "baseline_steps_taken": baseline_result["steps_taken"],
+                        "candidate_failure_reason": candidate_result["failure_reason"],
+                    }
+                )
+        paired_comparison = {
+            "paired_start_count": len(starts),
+            "both_successful": both_successful,
+            "both_failed": both_failed,
+            "candidate_improvements": len(candidate_improvements),
+            "candidate_regressions": len(candidate_regressions),
+            "candidate_success_delta": (
+                model_rollouts["candidate"]["successes"]
+                - model_rollouts["baseline"]["successes"]
+            ),
+            "candidate_success_rate_delta": (
+                model_rollouts["candidate"]["success_rate"]
+                - model_rollouts["baseline"]["success_rate"]
+            ),
+            "improved_starts": candidate_improvements,
+            "regression_instances": candidate_regressions,
+        }
         scenario_reports.append(
             {
                 "scenario_id": scenario_id,
@@ -569,14 +1039,20 @@ def compare_obstacle_models(
                 "wall_count": len(wall_set),
                 "start_count": len(starts),
                 "models": model_rollouts,
+                "paired_comparison": paired_comparison,
             }
         )
 
     report = {
-        "report_version": "1.0.0",
+        "report_version": (
+            "3.0.0"
+            if CYCLE_ESCAPE_MODEL_VERSION in model_pair
+            else "2.0.0" if HISTORY_MODEL_VERSION in model_pair else "1.0.0"
+        ),
         "signature": "OpenAI-Codex",
         "synthetic_environment": True,
         "evaluation_uses_teacher_paths": False,
+        "evaluation_uses_teacher_actions": False,
         "scenario_split_leakage": False,
         "baseline_model": {
             "artifact_name": baseline_path.name,
@@ -613,14 +1089,39 @@ def train_and_evaluate(
     holdout_scenario: str | list[str],
     epochs: int = 400,
     seed: int = 2026,
+    history_aware: bool = False,
+    checkpoint_output_path: Path | None = None,
+    resume_from_path: Path | None = None,
+    max_epochs_this_run: int | None = None,
+    cycle_escape: bool = False,
 ) -> dict:
     """Train on all but one scenario and save metrics plus learned weights."""
     holdout_scenarios = [holdout_scenario] if isinstance(holdout_scenario, str) else list(holdout_scenario)
     if not holdout_scenarios or len(set(holdout_scenarios)) != len(holdout_scenarios):
         raise ValueError("At least one unique holdout scenario is required.")
+    if history_aware and cycle_escape:
+        raise ValueError("--cycle-escape already includes the history-aware policy; choose one option.")
+    if resume_from_path is not None and checkpoint_output_path is None:
+        raise ValueError("--resume-from requires a new --checkpoint-output path.")
+    if max_epochs_this_run is not None and max_epochs_this_run < 1:
+        raise ValueError("--max-epochs-this-run must be at least 1.")
+    if max_epochs_this_run is not None and checkpoint_output_path is None:
+        raise ValueError("--max-epochs-this-run requires --checkpoint-output.")
+    if checkpoint_output_path is not None:
+        protected_paths = [dataset_path.resolve(), model_output_path.resolve()]
+        if resume_from_path is not None:
+            protected_paths.append(resume_from_path.resolve())
+        if checkpoint_output_path.resolve() in protected_paths:
+            raise ValueError("Checkpoint output must use a new path distinct from the dataset, model, and source checkpoint.")
+        if checkpoint_output_path.exists():
+            raise FileExistsError(f"Checkpoint output already exists: {checkpoint_output_path}")
+        if model_output_path.exists():
+            raise FileExistsError(f"Model output already exists: {model_output_path}")
+
     verification = verify_demonstration(dataset_path)
     if not verification["valid"]:
         raise ValueError(f"Dataset failed demonstration validation: {verification['errors']}")
+    dataset_sha256 = hashlib.sha256(dataset_path.read_bytes()).hexdigest()
 
     records = []
     schema_versions = set()
@@ -649,7 +1150,16 @@ def train_and_evaluate(
             holdout_scenarios,
             epochs,
             seed,
+            history_aware,
+            dataset_sha256,
+            checkpoint_output_path,
+            resume_from_path,
+            max_epochs_this_run,
+            cycle_escape,
         )
+    if history_aware or cycle_escape:
+        option = "--cycle-escape" if cycle_escape else "--history-aware"
+        raise ValueError(f"{option} requires obstacle demonstration schema 3.0.0.")
 
     scenario_ids = {record["scenario_id"] for record in records}
     if len(holdout_scenarios) != 1:
@@ -664,7 +1174,38 @@ def train_and_evaluate(
     if epochs < 1:
         raise ValueError("epochs must be at least 1.")
 
-    weights = _train_weights(training_records, epochs, seed)
+    configuration = _training_configuration(
+        dataset_sha256,
+        training_records,
+        [holdout_id],
+        epochs,
+        seed,
+        FEATURE_SPEC,
+        MODEL_VERSION,
+        "multiclass-softmax-regression-sgd",
+        False,
+    )
+    weights, progress = _fit_training_weights(
+        training_records,
+        epochs,
+        seed,
+        FEATURE_SPEC,
+        configuration,
+        checkpoint_output_path,
+        resume_from_path,
+        max_epochs_this_run,
+    )
+    if progress["completed_epochs"] < epochs:
+        return {
+            "saved": False,
+            "status": "paused",
+            "checkpoint_output": str(checkpoint_output_path),
+            "training_progress": {
+                "completed_epochs": progress["completed_epochs"],
+                "total_epochs": epochs,
+            },
+        }
+
     scene = holdout_records[0]["scene"]
     action_accuracy = _evaluate_action_accuracy(weights, holdout_records)
     rollouts = _evaluate_rollouts(weights, scene)
@@ -698,13 +1239,17 @@ def train_and_evaluate(
         json.dump(report, output_file, separators=(",", ":"))
         output_file.write("\n")
 
-    return {
+    result = {
         "saved": True,
+        "status": "completed",
         "model_output": str(model_output_path),
         "training": report["training"],
         "evaluation": report["evaluation"],
         "synthetic_data": True,
     }
+    if checkpoint_output_path is not None:
+        result["checkpoint_output"] = str(checkpoint_output_path)
+    return result
 
 
 def _train_obstacle_model(
@@ -713,6 +1258,12 @@ def _train_obstacle_model(
     holdout_scenarios: list[str],
     epochs: int,
     seed: int,
+    history_aware: bool = False,
+    dataset_sha256: str = "",
+    checkpoint_output_path: Path | None = None,
+    resume_from_path: Path | None = None,
+    max_epochs_this_run: int | None = None,
+    cycle_escape: bool = False,
 ) -> dict:
     """Fit on obstacle layouts while excluding complete held-out scenes."""
     if epochs < 1:
@@ -730,7 +1281,51 @@ def _train_obstacle_model(
     if set(training_scenarios) & set(holdout_scenarios):
         raise RuntimeError("Obstacle scenario-level holdout isolation failed.")
 
-    weights = _train_weights(records=training_records, epochs=epochs, seed=seed, feature_spec=OBSTACLE_FEATURE_SPEC)
+    feature_spec = OBSTACLE_FEATURE_SPEC
+    uses_history = history_aware or cycle_escape
+    model_version = (
+        CYCLE_ESCAPE_MODEL_VERSION
+        if cycle_escape
+        else HISTORY_MODEL_VERSION if history_aware else OBSTACLE_MODEL_VERSION
+    )
+    algorithm = (
+        CYCLE_ESCAPE_ALGORITHM
+        if cycle_escape
+        else HISTORY_ALGORITHM if history_aware else OBSTACLE_ALGORITHM
+    )
+    configuration = _training_configuration(
+        dataset_sha256,
+        training_records,
+        holdout_scenarios,
+        epochs,
+        seed,
+        feature_spec,
+        model_version,
+        algorithm,
+        history_aware,
+        cycle_escape,
+    )
+    weights, progress = _fit_training_weights(
+        records=training_records,
+        epochs=epochs,
+        seed=seed,
+        feature_spec=feature_spec,
+        configuration=configuration,
+        checkpoint_output_path=checkpoint_output_path,
+        resume_from_path=resume_from_path,
+        max_epochs_this_run=max_epochs_this_run,
+    )
+    if progress["completed_epochs"] < epochs:
+        return {
+            "saved": False,
+            "status": "paused",
+            "checkpoint_output": str(checkpoint_output_path),
+            "training_progress": {
+                "completed_epochs": progress["completed_epochs"],
+                "total_epochs": epochs,
+            },
+        }
+
     per_scenario = {}
     for scenario_id in holdout_scenarios:
         holdout_records = [record for record in records if record["scenario_id"] == scenario_id]
@@ -741,42 +1336,100 @@ def _train_obstacle_model(
         per_scenario[scenario_id] = {
             "sample_count": len(holdout_records),
             "action_accuracy": _evaluate_action_accuracy(
-                weights, holdout_records, OBSTACLE_FEATURE_SPEC
+                weights,
+                holdout_records,
+                feature_spec,
             ),
-            "rollouts": _evaluate_rollouts(weights, scene, OBSTACLE_FEATURE_SPEC),
+            "rollouts": _evaluate_rollouts(
+                weights,
+                scene,
+                feature_spec,
+                history_policy=uses_history,
+                cycle_escape_policy=cycle_escape,
+            ),
         }
 
+    training_metadata = {
+        "sample_count": len(training_records),
+        "scenario_ids": training_scenarios,
+        "excluded_scenario_ids": list(holdout_scenarios),
+        "epochs": epochs,
+        "seed": seed,
+    }
+    evaluation_metadata = {
+        "holdout_scenario_ids": list(holdout_scenarios),
+        "per_scenario": per_scenario,
+        "predictions_use_only_model_features": True,
+    }
+    if history_aware:
+        evaluation_metadata.update(
+            {
+                "predictions_use_only_model_features": False,
+                "predictions_use_model_features_and_observed_history": True,
+                "action_accuracy_uses_only_model_features": True,
+                "rollout_uses_teacher_actions": False,
+                "history_window": HISTORY_WINDOW,
+                "history_action_selection": (
+                    f"Rank legal actions by model probability; skip episode-visited destinations and "
+                    f"the last {HISTORY_WINDOW} observed positions when another legal destination "
+                    "exists, then fall back to the highest-ranked legal action."
+                ),
+            }
+        )
+    elif cycle_escape:
+        evaluation_metadata.update(
+            {
+                "predictions_use_only_model_features": False,
+                "predictions_use_model_features_and_observed_history": True,
+                "action_accuracy_uses_only_model_features": True,
+                "rollout_uses_teacher_actions": False,
+                "history_window": HISTORY_WINDOW,
+                "cycle_escape_action_budget": CYCLE_ESCAPE_ACTION_BUDGET,
+                "cycle_escape_action_selection": (
+                    "At a repeated position, choose the highest-scoring legal action not yet "
+                    f"attempted from that position; allow at most {CYCLE_ESCAPE_ACTION_BUDGET} "
+                    "such actions per rollout, then report a cycle failure."
+                ),
+            }
+        )
     report = {
-        "model_version": OBSTACLE_MODEL_VERSION,
-        "algorithm": OBSTACLE_ALGORITHM,
-        "feature_spec": list(OBSTACLE_FEATURE_SPEC),
+        "model_version": model_version,
+        "algorithm": algorithm,
+        "feature_spec": list(feature_spec),
         "class_labels": list(ACTION_LABELS),
         "weights": weights,
         "synthetic_data": True,
-        "training": {
-            "sample_count": len(training_records),
-            "scenario_ids": training_scenarios,
-            "excluded_scenario_ids": list(holdout_scenarios),
-            "epochs": epochs,
-            "seed": seed,
-        },
-        "evaluation": {
-            "holdout_scenario_ids": list(holdout_scenarios),
-            "per_scenario": per_scenario,
-            "predictions_use_only_model_features": True,
-        },
+        "training": training_metadata,
+        "evaluation": evaluation_metadata,
     }
+    if cycle_escape:
+        report["inference_policy"] = {
+            "history_window": HISTORY_WINDOW,
+            "history_contents": "prior observed positions and actions from this rollout only",
+            "selection": evaluation_metadata["cycle_escape_action_selection"],
+            "cycle_escape_action_budget": CYCLE_ESCAPE_ACTION_BUDGET,
+        }
+    elif history_aware:
+        report["inference_policy"] = {
+            "history_window": HISTORY_WINDOW,
+            "history_contents": "prior observed positions and actions from this rollout only",
+            "selection": evaluation_metadata["history_action_selection"],
+        }
     model_output_path.parent.mkdir(parents=True, exist_ok=True)
     with model_output_path.open("x", encoding="utf-8") as output_file:
         json.dump(report, output_file, separators=(",", ":"))
         output_file.write("\n")
-    return {
+    result = {
         "saved": True,
+        "status": "completed",
         "model_output": str(model_output_path),
         "training": report["training"],
         "evaluation": report["evaluation"],
         "synthetic_data": True,
     }
+    if checkpoint_output_path is not None:
+        result["checkpoint_output"] = str(checkpoint_output_path)
+    return result
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -792,16 +1445,32 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--start-x", type=int, help="Chosen start cell x coordinate for prediction.")
     parser.add_argument("--start-y", type=int, help="Chosen start cell y coordinate for prediction.")
     parser.add_argument("--max-steps", type=int, help="Prediction step limit (default: four times the grid area).")
-    parser.add_argument("--compare-models", nargs=2, metavar=("BASELINE_MODEL", "CANDIDATE_MODEL"), help="Compare the v1 baseline and v2 obstacle-aware model on held-out obstacle layouts.")
+    parser.add_argument("--compare-models", nargs=2, metavar=("BASELINE_MODEL", "CANDIDATE_MODEL"), help="Compare a supported model pair on identical held-out obstacle starts.")
     parser.add_argument("--report-output", metavar="OUTPUT_PATH", help="New JSON path for cross-scenario paired results and retained failures.")
+    parser.add_argument("--history-aware", action="store_true", help="Create model v3 with a three-step observed position/action history and visited-cell-aware action selection. Requires obstacle schema 3.0.0.")
+    parser.add_argument("--cycle-escape", action="store_true", help="Create model v4 with history-aware, model-ranked retries from repeated cells; bounded to three escape actions per rollout. Requires obstacle schema 3.0.0.")
     parser.add_argument("--epochs", type=int, default=400, help="SGD passes over training records (default: 400).")
     parser.add_argument("--seed", type=int, default=2026, help="Shuffle seed (default: 2026).")
+    parser.add_argument("--checkpoint-output", metavar="NEW_PATH", help="Create and update a new resumable training checkpoint after every epoch. Existing paths are preserved.")
+    parser.add_argument("--resume-from", metavar="CHECKPOINT_PATH", help="Read a prior checkpoint and continue without modifying its source file.")
+    parser.add_argument("--max-epochs-this-run", type=int, metavar="COUNT", help="Pause after this many additional epochs and save progress; requires --checkpoint-output.")
     args = parser.parse_args(argv)
 
     prediction_args = (args.scenario_id, args.start_x, args.start_y, args.max_steps)
-    training_args = (args.dataset, args.holdout_scenario, args.model_output)
+    required_training_args = (args.dataset, args.holdout_scenario, args.model_output)
+    training_options = (
+        *required_training_args,
+        args.checkpoint_output,
+        args.resume_from,
+        args.max_epochs_this_run,
+    )
     if args.compare_models is not None:
-        if args.model_input is not None or any(value is not None for value in training_args):
+        if (
+            args.model_input is not None
+            or any(value is not None for value in training_options)
+            or args.history_aware
+            or args.cycle_escape
+        ):
             parser.error("--compare-models cannot be combined with prediction or training options.")
         if args.start_x is not None or args.start_y is not None or args.max_steps is not None:
             parser.error("--compare-models uses every free start; do not pass start coordinates or --max-steps.")
@@ -823,7 +1492,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.model_input is not None:
-        if any(value is not None for value in training_args) or args.report_output is not None:
+        if (
+            any(value is not None for value in training_options)
+            or args.report_output is not None
+            or args.history_aware
+            or args.cycle_escape
+        ):
             parser.error("--model-input prediction cannot be combined with training options.")
         if args.scenario_id is None or len(args.scenario_id) != 1 or args.start_x is None or args.start_y is None:
             parser.error("--model-input requires --scenario-id, --start-x, and --start-y.")
@@ -843,8 +1517,16 @@ def main(argv: list[str] | None = None) -> int:
 
     if any(value is not None for value in prediction_args) or args.report_output is not None:
         parser.error("Prediction and comparison options require --model-input or --compare-models.")
-    if any(value is None for value in training_args):
+    if any(value is None for value in required_training_args):
         parser.error("Training requires --dataset, --holdout-scenario, and --model-output.")
+    if args.history_aware and args.cycle_escape:
+        parser.error("Choose either --history-aware or --cycle-escape; the latter already includes history awareness.")
+    if args.resume_from is not None and args.checkpoint_output is None:
+        parser.error("--resume-from requires a new --checkpoint-output path.")
+    if args.max_epochs_this_run is not None and args.max_epochs_this_run < 1:
+        parser.error("--max-epochs-this-run must be at least 1.")
+    if args.max_epochs_this_run is not None and args.checkpoint_output is None:
+        parser.error("--max-epochs-this-run requires --checkpoint-output.")
 
     try:
         result = train_and_evaluate(
@@ -853,6 +1535,11 @@ def main(argv: list[str] | None = None) -> int:
             args.holdout_scenario,
             args.epochs,
             args.seed,
+            args.history_aware,
+            Path(args.checkpoint_output) if args.checkpoint_output is not None else None,
+            Path(args.resume_from) if args.resume_from is not None else None,
+            args.max_epochs_this_run,
+            args.cycle_escape,
         )
     except (OSError, ValueError, json.JSONDecodeError) as error:
         print(json.dumps({"error": str(error)}, separators=(",", ":")), file=sys.stderr)

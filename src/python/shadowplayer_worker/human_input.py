@@ -1,0 +1,144 @@
+"""Timestamp-aligned, in-memory keyboard demonstrations. OpenAI-Codex."""
+
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass
+from math import isfinite
+
+
+@dataclass(frozen=True)
+class InputEvent:
+    timestamp: float
+    key: str
+    pressed: bool
+
+
+@dataclass(frozen=True)
+class AlignedSample:
+    timestamp: float
+    dx: float
+    dy: float
+    action: int
+    events: tuple[InputEvent, ...]
+
+
+class HumanInputTimeline:
+    """Pair captured numeric observations with key state at capture time."""
+
+    EVENT_CAPACITY = 4096
+    PENDING_CAPACITY = 512
+    SAMPLE_CAPACITY = 2048
+
+    def __init__(self):
+        self._active = False
+        self._physical = set()
+        self._observed = set()
+        self._pending = deque()
+        self._events = deque(maxlen=self.EVENT_CAPACITY)
+        self._samples = deque(maxlen=self.SAMPLE_CAPACITY)
+        self._last_event_at = None
+        self._last_sample_at = None
+
+    @property
+    def active(self):
+        return self._active
+
+    @property
+    def event_count(self):
+        return len(self._events)
+
+    @property
+    def sample_count(self):
+        return len(self._samples)
+
+    @property
+    def events(self):
+        return tuple(self._events)
+
+    @property
+    def samples(self):
+        return tuple(self._samples)
+
+    def activate(self):
+        self.clear()
+        self._active = True
+
+    def clear(self):
+        self._active = False
+        self._physical.clear()
+        self._observed.clear()
+        self._pending.clear()
+        self._events.clear()
+        self._samples.clear()
+        self._last_event_at = None
+        self._last_sample_at = None
+
+    @staticmethod
+    def _time(value):
+        if type(value) not in (int, float):
+            raise ValueError("Expected a monotonic timestamp")
+        try:
+            result = float(value)
+        except OverflowError as error:
+            raise ValueError("Timestamp is outside numeric range") from error
+        if not isfinite(result):
+            raise ValueError("Expected a finite timestamp")
+        return result
+
+    def record_key(self, key: str, pressed: bool, timestamp: float) -> bool:
+        if not self._active:
+            raise RuntimeError("Start Teach before recording key events")
+        if key not in ("Left", "Right") or type(pressed) is not bool:
+            raise ValueError("Only left and right key transitions are supported")
+        timestamp = self._time(timestamp)
+        if self._last_event_at is not None and timestamp < self._last_event_at:
+            raise ValueError("Input timestamps must be nondecreasing")
+        if self._last_sample_at is not None and timestamp < self._last_sample_at:
+            raise ValueError("Input event predates the latest captured observation")
+        already_down = key in self._physical
+        if already_down == pressed:
+            return False
+        if len(self._pending) >= self.PENDING_CAPACITY:
+            raise ValueError("Too many key transitions between observations")
+        event = InputEvent(timestamp, key, pressed)
+        self._pending.append(event)
+        self._events.append(event)
+        self._last_event_at = timestamp
+        if pressed:
+            self._physical.add(key)
+        else:
+            self._physical.remove(key)
+        return True
+
+    def sample(self, timestamp: float, dx: float, dy: float) -> AlignedSample:
+        if not self._active:
+            raise RuntimeError("Start Teach before sampling observations")
+        timestamp = self._time(timestamp)
+        for value in (dx, dy):
+            if type(value) not in (int, float):
+                raise ValueError("Observation coordinates must be finite")
+            try:
+                numeric = float(value)
+            except OverflowError as error:
+                raise ValueError("Observation coordinates are outside numeric range") from error
+            if not isfinite(numeric):
+                raise ValueError("Observation coordinates must be finite")
+        if self._last_sample_at is not None and timestamp <= self._last_sample_at:
+            raise ValueError("Observation timestamps must increase")
+        included = []
+        while self._pending and self._pending[0].timestamp <= timestamp:
+            event = self._pending.popleft()
+            included.append(event)
+            if event.pressed:
+                self._observed.add(event.key)
+            else:
+                self._observed.discard(event.key)
+        action = int("Right" in self._observed) - int("Left" in self._observed)
+        sample = AlignedSample(timestamp, float(dx), float(dy), action, tuple(included))
+        self._samples.append(sample)
+        self._last_sample_at = timestamp
+        return sample
+
+
+# Signature: OpenAI-Codex

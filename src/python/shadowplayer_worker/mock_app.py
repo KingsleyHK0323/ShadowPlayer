@@ -11,6 +11,7 @@ Usage:
     python mock_app.py --record-demonstration <output_path>
     python mock_app.py --record-grid-demonstration <output_path> [--seed <seed>]
     python mock_app.py --record-obstacle-demonstration <output_path> [--seed <seed>]
+    python mock_app.py --record-diverse-obstacle-demonstration <output_path> [--seed <seed>]
     python mock_app.py --verify-demonstration <input_path>
 
 Output:
@@ -49,6 +50,76 @@ OBSTACLE_SCENARIOS = (
     {"scenario_id": "holdout-barrier-x2-gap-y0", "width": 9, "height": 7, "goal": {"x": 8, "y": 3}, "wall_x": 2, "gap_y": 0},
     {"scenario_id": "holdout-barrier-x6-gap-y6", "width": 9, "height": 7, "goal": {"x": 8, "y": 3}, "wall_x": 6, "gap_y": 6},
 )
+
+
+def _vertical_barrier(x: int, gap_y: int | tuple[int, ...]) -> dict:
+    gaps = list(gap_y) if isinstance(gap_y, tuple) else [gap_y]
+    return {"orientation": "vertical", "coordinate": x, "gaps": gaps}
+
+
+def _horizontal_barrier(y: int, gap_x: int) -> dict:
+    return {"orientation": "horizontal", "coordinate": y, "gap": gap_x}
+
+
+DIVERSE_OBSTACLE_SCENARIOS = (
+    {
+        "scenario_id": "train-diverse-horizontal-y1-gap-x1",
+        "width": 9,
+        "height": 7,
+        "goal": {"x": 8, "y": 3},
+        "barriers": [_horizontal_barrier(1, 1)],
+    },
+    {
+        "scenario_id": "train-diverse-horizontal-y5-gap-x7",
+        "width": 9,
+        "height": 7,
+        "goal": {"x": 8, "y": 3},
+        "barriers": [_horizontal_barrier(5, 7)],
+    },
+    {
+        "scenario_id": "train-diverse-double-vertical-x2-gap-y1-x6-gap-y5",
+        "width": 9,
+        "height": 7,
+        "goal": {"x": 8, "y": 3},
+        "barriers": [_vertical_barrier(2, 1), _vertical_barrier(6, 5)],
+    },
+    {
+        "scenario_id": "train-diverse-mixed-v3-gap-y0-y6-h5-gap-x1",
+        "width": 9,
+        "height": 7,
+        "goal": {"x": 8, "y": 3},
+        "barriers": [_vertical_barrier(3, (0, 6)), _horizontal_barrier(5, 1)],
+    },
+    {
+        "scenario_id": "holdout-diverse-horizontal-y3-gap-x8",
+        "width": 9,
+        "height": 7,
+        "goal": {"x": 8, "y": 3},
+        "barriers": [_horizontal_barrier(3, 8)],
+    },
+    {
+        "scenario_id": "holdout-diverse-double-horizontal-y1-gap-x2-y5-gap-x7",
+        "width": 9,
+        "height": 7,
+        "goal": {"x": 8, "y": 3},
+        "barriers": [_horizontal_barrier(1, 2), _horizontal_barrier(5, 7)],
+    },
+    {
+        "scenario_id": "holdout-diverse-double-vertical-x2-gap-y6-x6-gap-y0",
+        "width": 9,
+        "height": 7,
+        "goal": {"x": 8, "y": 3},
+        "barriers": [_vertical_barrier(2, 6), _vertical_barrier(6, 0)],
+    },
+    {
+        "scenario_id": "holdout-diverse-mixed-v2-gap-y1-y6-h5-gap-x1",
+        "width": 9,
+        "height": 7,
+        "goal": {"x": 8, "y": 3},
+        "barriers": [_vertical_barrier(2, (1, 6)), _horizontal_barrier(5, 1)],
+    },
+)
+ALL_OBSTACLE_SCENARIOS = OBSTACLE_SCENARIOS + DIVERSE_OBSTACLE_SCENARIOS
 GRID_ACTION_DELTAS = {
     "up": (0, -1),
     "down": (0, 1),
@@ -222,11 +293,32 @@ def record_grid_demonstration(output_path: Path, seed: int = 2026) -> dict:
 
 def _obstacle_scene(scenario: dict) -> dict:
     """Return the visible grid scene represented by an obstacle scenario."""
-    walls = [
-        {"x": scenario["wall_x"], "y": y}
-        for y in range(scenario["height"])
-        if y != scenario["gap_y"]
-    ]
+    if "barriers" not in scenario:
+        walls = [
+            {"x": scenario["wall_x"], "y": y}
+            for y in range(scenario["height"])
+            if y != scenario["gap_y"]
+        ]
+    else:
+        wall_cells = set()
+        for barrier in scenario["barriers"]:
+            orientation = barrier["orientation"]
+            coordinate = barrier["coordinate"]
+            gaps = set(barrier.get("gaps", [barrier.get("gap")]))
+            if orientation == "vertical":
+                wall_cells.update(
+                    (coordinate, y) for y in range(scenario["height"]) if y not in gaps
+                )
+            elif orientation == "horizontal":
+                wall_cells.update(
+                    (x, coordinate) for x in range(scenario["width"]) if x not in gaps
+                )
+            else:
+                raise ValueError(f"Unknown barrier orientation: {orientation!r}.")
+        walls = [
+            {"x": x, "y": y}
+            for x, y in sorted(wall_cells, key=lambda cell: (cell[1], cell[0]))
+        ]
     return {
         "scenario_id": scenario["scenario_id"],
         "width": scenario["width"],
@@ -273,14 +365,18 @@ def _obstacle_teacher_path(scene: dict, start: tuple[int, int], rng: random.Rand
     return path
 
 
-def record_obstacle_demonstration(output_path: Path, seed: int = 2026) -> dict:
-    """Write synthetic trajectories around visible walls for six layouts."""
+def _record_obstacle_scenarios(
+    output_path: Path,
+    seed: int,
+    scenarios: tuple[dict, ...],
+) -> dict:
+    """Write synthetic trajectories for the supplied obstacle layouts."""
     rng = random.Random(seed)
     records = []
     episode_count = 0
     temporary_manhattan_increase_count = 0
 
-    for scenario in OBSTACLE_SCENARIOS:
+    for scenario in scenarios:
         scene = _obstacle_scene(scenario)
         walls = {(wall["x"], wall["y"]) for wall in scene["walls"]}
         goal = (scene["goal"]["x"], scene["goal"]["y"])
@@ -331,10 +427,20 @@ def record_obstacle_demonstration(output_path: Path, seed: int = 2026) -> dict:
         "sample_count": len(records),
         "episode_count": episode_count,
         "temporary_manhattan_increase_count": temporary_manhattan_increase_count,
-        "scenario_ids": [scenario["scenario_id"] for scenario in OBSTACLE_SCENARIOS],
+        "scenario_ids": [scenario["scenario_id"] for scenario in scenarios],
         "source": APP_IDENTITY,
         "synthetic": True,
     }
+
+
+def record_obstacle_demonstration(output_path: Path, seed: int = 2026) -> dict:
+    """Write synthetic trajectories for the six original vertical-barrier layouts."""
+    return _record_obstacle_scenarios(output_path, seed, OBSTACLE_SCENARIOS)
+
+
+def record_diverse_obstacle_demonstration(output_path: Path, seed: int = 2026) -> dict:
+    """Write original and diverse-orientation, multi-barrier obstacle layouts."""
+    return _record_obstacle_scenarios(output_path, seed, ALL_OBSTACLE_SCENARIOS)
 
 
 def _is_finite_number(value: object) -> bool:
@@ -739,6 +845,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Save synthetic grid episodes that navigate around visible walls.",
     )
     parser.add_argument(
+        "--record-diverse-obstacle-demonstration",
+        metavar="OUTPUT_PATH",
+        help="Save schema 3.0.0 episodes across vertical, horizontal, and multi-barrier layouts.",
+    )
+    parser.add_argument(
         "--seed",
         type=int,
         default=2026,
@@ -750,6 +861,15 @@ def main(argv: list[str] | None = None) -> int:
         help="Read and validate a demonstration JSONL file.",
     )
     args = parser.parse_args(argv)
+
+    record_outputs = (
+        args.record_demonstration,
+        args.record_grid_demonstration,
+        args.record_obstacle_demonstration,
+        args.record_diverse_obstacle_demonstration,
+    )
+    if sum(output is not None for output in record_outputs) > 1:
+        parser.error("Select only one demonstration recording command.")
 
     if args.verify_demonstration is not None:
         result = verify_demonstration(Path(args.verify_demonstration))
@@ -795,6 +915,23 @@ def main(argv: list[str] | None = None) -> int:
     if args.record_obstacle_demonstration is not None:
         try:
             result = record_obstacle_demonstration(Path(args.record_obstacle_demonstration), args.seed)
+        except FileExistsError:
+            print(
+                json.dumps({"error": "Output file already exists."}, separators=(",", ":")),
+                file=sys.stderr,
+            )
+            return 1
+        except (OSError, ValueError) as error:
+            print(json.dumps({"error": str(error)}, separators=(",", ":")), file=sys.stderr)
+            return 1
+        print(json.dumps(result, separators=(",", ":")))
+        return 0
+
+    if args.record_diverse_obstacle_demonstration is not None:
+        try:
+            result = record_diverse_obstacle_demonstration(
+                Path(args.record_diverse_obstacle_demonstration), args.seed
+            )
         except FileExistsError:
             print(
                 json.dumps({"error": "Output file already exists."}, separators=(",", ":")),
