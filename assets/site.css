@@ -70,8 +70,10 @@ a:hover { color: var(--accent); }
 .theme-picker select { max-width: 6rem; min-height: 2.75rem; border: 1px solid var(--control-edge); border-radius: .55rem; background: var(--surface); color: var(--ink); padding: .35rem .5rem; cursor: pointer; }
 .locale-picker { display: inline-flex; align-items: center; gap: .4rem; color: var(--muted); font-size: .8rem; font-weight: 600; white-space: nowrap; }
 .locale-picker select { width: 7.5rem; max-width: 8rem; min-height: 2.75rem; border: 1px solid var(--control-edge); border-radius: .55rem; background: var(--surface); color: var(--ink); padding: .35rem .45rem; cursor: pointer; }
-.locale-status { position: fixed; z-index: 1200; inset-block-start: max(1rem, env(safe-area-inset-top, 0px)); inset-inline-end: 1rem; box-sizing: border-box; width: max-content; max-width: min(22rem, calc(100vw - 2rem)); margin: 0; padding: .65rem .85rem; border: 1px solid var(--control-edge); border-radius: .6rem; background: var(--surface); color: var(--ink); box-shadow: 0 10px 30px rgba(0, 0, 0, .16); font-size: .75rem; line-height: 1.35; overflow-wrap: anywhere; pointer-events: none; }
-.locale-status:empty { opacity: 0; }
+/* Updated by: OpenAI-Codex */
+.locale-announcer { position: absolute !important; width: 1px !important; height: 1px !important; padding: 0 !important; margin: -1px !important; overflow: hidden !important; clip: rect(0, 0, 0, 0) !important; clip-path: inset(50%) !important; white-space: nowrap !important; border: 0 !important; }
+.locale-notice { position: fixed; z-index: 1200; inset-block-start: max(1rem, env(safe-area-inset-top, 0px)); inset-inline-end: 1rem; box-sizing: border-box; width: max-content; max-width: min(22rem, calc(100vw - 2rem)); margin: 0; padding: .65rem .85rem; border: 1px solid var(--control-edge); border-radius: .6rem; background: var(--surface); color: var(--ink); box-shadow: 0 10px 30px rgba(0, 0, 0, .16); font-size: .75rem; line-height: 1.35; overflow-wrap: anywhere; pointer-events: none; }
+.locale-notice[hidden] { display: none !important; }
 .hero { min-height: 38rem; display: grid; grid-template-columns: 1fr 1fr; gap: clamp(2rem, 5vw, 6rem); align-items: center; padding-block: 5.75rem 5.5rem; }
 .hero-copy { max-width: 37rem; }
 .status-pill { display: inline-flex; align-items: center; gap: .55rem; margin: 0 0 1.8rem; padding: .42rem .75rem; border-radius: 100px; background: var(--pill); color: var(--ink); font-size: .81rem; font-weight: 650; }

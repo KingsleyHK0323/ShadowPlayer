@@ -1,4 +1,4 @@
-import { initI18n } from "./i18n.js";
+import { initI18n } from "./i18n.js?v=20261212-locale-announcement-1";
 
 await initI18n();
 
@@ -19,4 +19,4 @@ if (isHome) {
   }
 }
 
-// Modified by: OpenAI-Codex
+// Updated by: OpenAI-Codex

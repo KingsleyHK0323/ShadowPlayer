@@ -1,5 +1,5 @@
 // OpenAI-Codex
-import { initI18n } from "./i18n.js";
+import { initI18n } from "./i18n.js?v=20261212-locale-announcement-1";
 
 const blocks = Array.from(document.querySelectorAll("[data-policy]"), element => ({
   element, source: element.cloneNode(true),

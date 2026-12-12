@@ -33,23 +33,32 @@ let currentLocale = null;
 let currentRequestedLocale = "en";
 let picker = null;
 let liveStatus = null;
+let visibleNotice = null;
 let pickerLabel = null;
 let localeRequestId = 0;
 let localeStatusTimer = null;
 let localeStatusAnnouncementId = 0;
 
-function setLocaleStatus(text) {
-  if (!liveStatus) return;
+function setLocaleStatus(text, { visible = false } = {}) {
   const announcementId = ++localeStatusAnnouncementId;
   if (localeStatusTimer !== null) {
     window.clearTimeout(localeStatusTimer);
     localeStatusTimer = null;
   }
-  liveStatus.textContent = text;
+  if (liveStatus) liveStatus.textContent = text;
+  if (visibleNotice) {
+    const showNotice = visible && Boolean(text);
+    visibleNotice.textContent = showNotice ? text : "";
+    visibleNotice.hidden = !showNotice;
+  }
   if (!text) return;
   localeStatusTimer = window.setTimeout(() => {
     if (announcementId !== localeStatusAnnouncementId) return;
-    liveStatus.textContent = "";
+    if (liveStatus) liveStatus.textContent = "";
+    if (visibleNotice) {
+      visibleNotice.textContent = "";
+      visibleNotice.hidden = true;
+    }
     localeStatusTimer = null;
   }, localeStatusDurationMs);
 }
@@ -209,12 +218,16 @@ function createPicker() {
   }
   wrapper.append(picker);
   liveStatus = document.createElement("span");
-  liveStatus.className = "locale-status";
+  liveStatus.className = "locale-announcer";
   liveStatus.setAttribute("role", "status");
   liveStatus.setAttribute("aria-live", "polite");
   liveStatus.setAttribute("aria-atomic", "true");
+  visibleNotice = document.createElement("div");
+  visibleNotice.className = "locale-notice";
+  visibleNotice.setAttribute("aria-hidden", "true");
+  visibleNotice.hidden = true;
   host.append(wrapper);
-  document.body.append(liveStatus);
+  document.body.append(liveStatus, visibleNotice);
   picker.addEventListener("change", () => void selectLocale(picker.value, true));
 }
 
@@ -222,10 +235,18 @@ async function selectLocale(requested, persist) {
   const requestId = ++localeRequestId;
   setLocaleStatus("");
   const requestedEntry = localeCatalog.find((item) => item.code === requested) || localeCatalog[0];
-  const [loaded, policy] = await Promise.all([
-    fetchLocale(requestedEntry.code),
-    loadPolicy ? loadPolicy(requestedEntry.code) : true,
-  ]);
+  let loaded = null;
+  let policy = true;
+  try {
+    [loaded, policy] = await Promise.all([
+      fetchLocale(requestedEntry.code),
+      loadPolicy ? loadPolicy(requestedEntry.code) : true,
+    ]);
+  } catch {
+    if (requestId !== localeRequestId) return;
+    loaded = null;
+    policy = false;
+  }
   if (requestId !== localeRequestId) return;
   const isAvailable = Boolean(policy && loaded && ["complete", "source-complete", "translated"].includes(loaded.status));
   const resolved = isAvailable ? loaded : english;
@@ -244,11 +265,12 @@ async function selectLocale(requested, persist) {
   if (persist && window.shadowPrivacy?.preferences) {
     try { localStorage.setItem(localeStorageKey, currentRequestedLocale); } catch { /* Keep the locale for this page. */ }
   }
-  setLocaleStatus(!isAvailable && requestedEntry.code !== "en"
+  const translationUnavailable = !isAvailable && requestedEntry.code !== "en";
+  setLocaleStatus(translationUnavailable
     ? message("The {language} translation is not available yet; English is shown.", { language: requestedEntry.label })
     : persist
       ? message("Language changed to {language}.", { language: requestedEntry.label })
-      : "");
+      : "", { visible: translationUnavailable });
   window.dispatchEvent(new CustomEvent("shadowplayer:localechange", { detail: { locale: resolved.locale, requested: requestedEntry.code } }));
   requestAnimationFrame(() => {
     if (currentHash && !persist) {
@@ -300,3 +322,5 @@ window.shadowPlayerI18n = {
   get requestedLocale() { return currentRequestedLocale; },
   locales: localeCatalog,
 };
+
+// Updated by: OpenAI-Codex

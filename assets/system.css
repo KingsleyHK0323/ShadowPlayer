@@ -688,8 +688,10 @@ html:not([data-tone="dark"]) :is(.frame--cta, .frame--lit, .footer--statement) {
 .nav__actions { display: flex; align-items: center; gap: var(--s-4); flex: none; }
 .locale-picker { display: inline-flex; align-items: center; gap: var(--s-2); color: var(--muted); font-size: var(--t-small); white-space: nowrap; }
 .locale-picker select { min-height: 44px; max-width: 9rem; padding: 0 var(--s-2); border: 1px solid var(--control-edge); border-radius: var(--r-btn); background: var(--bg); color: var(--ink); }
-.locale-status { position: fixed; z-index: 1200; inset-block-start: max(1rem, env(safe-area-inset-top, 0px)); inset-inline-end: 1rem; box-sizing: border-box; width: max-content; max-width: min(22rem, calc(100vw - 2rem)); margin: 0; padding: .65rem .85rem; border: 1px solid var(--control-edge); border-radius: var(--r-btn); background: var(--card, var(--surface)); color: var(--ink); box-shadow: 0 10px 30px rgba(0, 0, 0, .16); font-size: var(--t-small); line-height: 1.35; overflow-wrap: anywhere; pointer-events: none; }
-.locale-status:empty { opacity: 0; }
+/* Updated by: OpenAI-Codex */
+.locale-announcer { position: absolute !important; width: 1px !important; height: 1px !important; padding: 0 !important; margin: -1px !important; overflow: hidden !important; clip: rect(0, 0, 0, 0) !important; clip-path: inset(50%) !important; white-space: nowrap !important; border: 0 !important; }
+.locale-notice { position: fixed; z-index: 1200; inset-block-start: max(1rem, env(safe-area-inset-top, 0px)); inset-inline-end: 1rem; box-sizing: border-box; width: max-content; max-width: min(22rem, calc(100vw - 2rem)); margin: 0; padding: .65rem .85rem; border: 1px solid var(--control-edge); border-radius: var(--r-btn); background: var(--card, var(--surface)); color: var(--ink); box-shadow: 0 10px 30px rgba(0, 0, 0, .16); font-size: var(--t-small); line-height: 1.35; overflow-wrap: anywhere; pointer-events: none; }
+.locale-notice[hidden] { display: none !important; }
 /* the bar's button: the page's primary at the one button height (44, 48 with data-buttons="block"; ST-09) */
 .nav__actions .btn { height: var(--btn-h); padding-inline: var(--s-5); font-size: 15px; }
 .nav__actions > .nav__link { padding-inline: var(--s-2); }
