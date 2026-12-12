@@ -6,17 +6,21 @@
   <link rel="icon" href="../assets/brand/shadowplayer-app-icon-96.png" type="image/png">
   <meta name="theme-color" content="#000000">
   <meta name="author" content="OpenAI-Codex">
-  <meta name="description" content="A local visual demonstration of the ShadowPlayer learning-data interface.">
+  <meta name="description" content="Learning workspace">
   <title>ShadowPlayer</title>
-  <link rel="stylesheet" href="app.css?v=20261212-locale-announcement-1">
+  <link rel="stylesheet" href="app.css?v=20261213-learning-data-1">
   <link rel="stylesheet" href="feature-pages.css">
-  <script src="feature-pages.js" defer></script>
+  <link rel="stylesheet" href="learning-data.css?v=20261213-learning-data-1">
+  <script type="module" src="learning-data.mjs?v=20261213-learning-data-1"></script>
   <script type="module" src="../assets/i18n-boot.js?v=20261212-locale-announcement-1"></script>
   <!-- OpenAI-Codex -->
 </head>
-<body data-locale-flow data-feature-screen="learning-data">
-  <div class="app-window feature-window">
-    <header class="window-bar"><div class="window-brand"><img src="../assets/brand/shadowplayer-app-icon-96.png" alt="" width="22" height="22"><span>ShadowPlayer</span><span class="window-context">Desktop preview</span></div><div class="window-controls" aria-hidden="true"><span class="window-control window-control--minimize"></span><span class="window-control window-control--maximize"></span><span class="window-control window-control--close">×</span></div></header>
+<body data-locale-flow data-feature-screen="learning-data" data-learning-data>
+  <div class="app-window feature-window ld-window">
+    <header class="window-bar">
+      <div class="window-brand"><img src="../assets/brand/shadowplayer-app-icon-96.png" alt="" width="22" height="22"><span>ShadowPlayer</span><span class="window-context">Desktop preview</span></div>
+      <div class="window-controls" aria-hidden="true"><span class="window-control window-control--minimize"></span><span class="window-control window-control--maximize"></span><span class="window-control window-control--close">×</span></div>
+    </header>
     <a class="skip-link" href="#screen-main">Skip to content</a>
     <div class="feature-shell">
       <aside class="feature-sidebar">
@@ -24,44 +28,121 @@
         <nav class="feature-app-menu" aria-label="Home navigation">
           <a href="index.html">Home</a><a href="monitor.html">Observe</a><a href="teach.html">Teach</a><a href="imitate.html">Imitate</a><a href="ai-assist.html" aria-label="AI assist, optional">AI assist</a><a href="learning-data.html" aria-current="page">Learning data</a>
         </nav>
+        <details class="ld-settings">
+          <summary>Settings</summary>
+          <p>No device files are read or written. Changes disappear when you leave or reload.</p>
+        </details>
         <a class="feature-guide-link" data-feature="nav-data" href="../features/nav-data.html">Open feature guide</a>
       </aside>
-      <main class="feature-main" id="screen-main" tabindex="-1">
+      <main class="feature-main ld-main" id="screen-main" tabindex="-1">
         <div class="feature-locale-row"><p>Preview links open feature guides; they do not operate the Windows application.</p><div class="locale-host" data-locale-host></div></div>
-        <header class="feature-screen-heading"><div><p class="eyebrow">Learning data</p><h1>Learning data</h1><p>Inspect synthetic sample records and preview a selection for export.</p></div><span class="feature-demo-boundary">Demo only · no game input or model request</span></header>
-        <section class="feature-workspace data-workspace" aria-labelledby="data-title">
-          <div class="feature-workspace-heading"><h2 id="data-title">Learning data</h2><p class="feature-state" data-data-status role="status" aria-live="polite">Selected items: {count}</p></div>
-          <div class="data-table-scroll" tabindex="0" role="region" aria-label="Synthetic sample records">
-            <table class="data-sample-table">
-              <caption>Synthetic sample records</caption>
-              <thead><tr><th scope="col">Record</th><th scope="col">Data type</th><th scope="col">Preview value</th></tr></thead>
-              <tbody>
-                <tr><th scope="row"><code translate="no">sample.route.01</code></th><td><code translate="no">route</code></td><td><code translate="no">signal-catch · demo</code></td></tr>
-                <tr><th scope="row"><code translate="no">sample.action.04</code></th><td><code translate="no">action</code></td><td><code translate="no">move_right · 0.82</code></td></tr>
-                <tr><th scope="row"><code translate="no">sample.frame.01</code></th><td><code translate="no">frame</code></td><td><code translate="no">synthetic · placeholder</code></td></tr>
-              </tbody>
-            </table>
+        <header class="feature-screen-heading ld-heading">
+          <div><p class="eyebrow">Learning data</p><h1>Learning data</h1><p>Learning workspace</p></div>
+          <span class="feature-demo-boundary">Simulation only · no game input or model request</span>
+        </header>
+
+        <section class="ld-workspace" aria-label="Learning workspace">
+          <div class="ld-workspace-top">
+            <div class="ld-path-block">
+              <h2>Workspace path</h2>
+              <p class="ld-current-path" data-current-path translate="no"></p>
+            </div>
+            <button class="button button--secondary" type="button" data-add-root>Add sample game</button>
           </div>
-          <p class="feature-boundary-note">In the Windows prototype, the KNN model and learning examples are exported together in one ZIP. The operation/review log is exported separately as JSON.</p>
-          <p class="feature-boundary-note">This website interface is a visual demonstration only; it does not create or inspect files.</p>
-          <fieldset class="data-export-options"><legend>Choose items to export</legend>
-            <label><input type="checkbox" data-data-export value="learning" checked><span>Learning data</span></label>
-            <label><input type="checkbox" data-data-export value="model"><span>Model snapshot</span></label>
-            <label><input type="checkbox" data-data-export value="log" checked><span>Operation log</span></label>
-          </fieldset>
-          <div class="data-export-actions"><p data-data-selection aria-live="off">Selected items: {count}</p><button class="button button--secondary" type="button" data-data-preview>Preview export selection</button></div>
-          <section class="data-export-preview" data-data-preview-result aria-labelledby="data-preview-heading" aria-live="polite" hidden>
-            <h3 id="data-preview-heading">Preview export selection</h3>
-            <p data-data-preview-count>Selected items: {count}</p>
-            <ul data-data-preview-items></ul>
-            <p class="feature-boundary-note">This is a visual demonstration only. No file is created by this button.</p>
-          </section>
-          <p class="feature-boundary-note">These records are synthetic placeholders. No player data is stored and no files are created.</p>
+
+          <p class="feature-boundary-note ld-boundary">No device files are read or written. Changes disappear when you leave or reload.</p>
+          <p class="ld-format-note"><span>The learning ZIP contains manifest.json, samples.json and the KNN model.</span> <span>The operation/review log is a separate JSON file.</span></p>
+
+          <div class="ld-filterbar">
+            <label class="ld-field ld-search-field"><span>Search files and folders</span><input type="search" data-search data-focus-key="search" autocomplete="off"></label>
+            <label class="ld-field"><span>Search scope</span><select data-search-scope><option value="all">All open roots</option><option value="current">Current root</option></select></label>
+            <label class="ld-field"><span>File type</span><select data-file-filter><option value="all">All types</option><option value="json">JSON</option><option value="jsonl">JSONL</option><option value="zip">Learning ZIP</option><option value="folder">Folders</option></select></label>
+            <label class="ld-field"><span>Sort</span><select data-sort><option value="name">Sort alphabetically</option><option value="recent">Recently changed</option></select></label>
+          </div>
+          <p class="ld-search-help">Search names and paths only; file contents are not searched.</p>
+
+          <div class="ld-toolbar" role="group" aria-label="Workspace actions">
+            <button class="button button--primary" type="button" data-create="file">New file</button>
+            <button class="button button--secondary" type="button" data-create="folder">New folder</button>
+            <button class="button button--secondary" type="button" data-save>Save</button>
+            <button class="button button--secondary" type="button" data-import>Import sample</button>
+            <button class="button button--secondary" type="button" data-load-package>Load sample ZIP</button>
+            <button class="button button--secondary" type="button" data-export>Export preview</button>
+            <details class="ld-actions-menu">
+              <summary>Workspace actions</summary>
+              <div class="ld-actions-list">
+                <button type="button" data-organize>Organize</button>
+                <button type="button" data-action="rename">Rename</button>
+                <button type="button" data-action="move">Move</button>
+                <button type="button" data-action="delete">Delete</button>
+                <button type="button" data-action="restore">Restore</button>
+              </div>
+            </details>
+          </div>
+          <p class="ld-workspace-status" data-workspace-status role="status" aria-live="polite"></p>
+
+          <div class="ld-mobile-switch" role="group" aria-label="Learning workspace panels">
+            <button type="button" aria-pressed="true" aria-controls="ld-tree-panel" data-pane="tree">Folder tree</button>
+            <button type="button" aria-pressed="false" aria-controls="ld-editor-panel" data-pane="editor">JSON / JSONL editor</button>
+          </div>
+
+          <label class="ld-pane-size" for="ld-tree-width">
+            <span>Folder tree width</span>
+            <input id="ld-tree-width" type="range" min="25" max="55" step="1" value="36" data-tree-width aria-describedby="ld-tree-width-value">
+            <output id="ld-tree-width-value" data-tree-width-value for="ld-tree-width" aria-live="polite">36%</output>
+          </label>
+
+          <div class="ld-split-workspace" data-active-pane="tree">
+            <section class="ld-tree-pane" id="ld-tree-panel" data-tree-pane aria-labelledby="ld-tree-heading">
+              <div class="ld-pane-heading"><h2 id="ld-tree-heading">Files and folders</h2><span data-item-count aria-hidden="true"></span></div>
+              <nav class="ld-tree" data-tree aria-label="Folder tree"></nav>
+              <details class="ld-recycle">
+                <summary>Recycle bin <span data-recycle-count></span></summary>
+                <div class="ld-recycle-list" data-recycle></div>
+              </details>
+            </section>
+
+            <section class="ld-editor-pane" id="ld-editor-panel" data-editor-pane aria-labelledby="ld-editor-heading">
+              <div class="ld-pane-heading"><h2 id="ld-editor-heading">JSON / JSONL editor</h2><span data-tab-count role="status" aria-live="polite">Open tabs: {count}</span></div>
+              <div class="ld-tabs" data-tabs role="group" aria-label="Open file tabs"></div>
+              <div class="ld-editor-content" data-editor-content>
+                <p class="ld-empty-editor" data-empty-editor>Select a file to edit.</p>
+              </div>
+              <div class="ld-validation" id="ld-validation-region" data-validation role="status" aria-live="polite"></div>
+              <div class="ld-editor-status"><span data-save-state>Saved</span><span data-editor-path translate="no"></span></div>
+            </section>
+          </div>
+
+          <div class="ld-bottom-grid">
+            <section class="ld-activity" aria-labelledby="ld-activity-heading">
+              <h2 id="ld-activity-heading">Recent activity</h2>
+              <ol data-activity></ol>
+            </section>
+            <section class="ld-export" data-export-heading aria-labelledby="ld-export-heading">
+              <h2 id="ld-export-heading">Export preview</h2>
+              <fieldset class="ld-export-options">
+                <legend>Choose items to export</legend>
+                <label><input type="checkbox" data-export-package checked><span>Learning ZIP</span></label>
+                <label><input type="checkbox" data-export-log checked><span>Operation log</span></label>
+              </fieldset>
+              <button class="button button--secondary" type="button" data-export-preview>Preview export selection</button>
+              <div class="ld-export-result" data-export-result aria-live="polite"><p>This is a visual demonstration only. No file is created by this button.</p></div>
+            </section>
+          </div>
         </section>
       </main>
     </div>
     <footer class="app-statusbar"><span><i class="status-dot" aria-hidden="true"></i><span data-page-status>Prototype interactions only</span></span><span class="statusbar-right">Windows desktop shell <span aria-hidden="true">·</span> responsive web handoff</span></footer>
   </div>
+
+  <dialog class="ld-dialog" data-workspace-dialog aria-labelledby="ld-dialog-title">
+    <form method="dialog" data-dialog-form>
+      <h2 id="ld-dialog-title" data-dialog-title></h2>
+      <p data-dialog-message></p>
+      <div class="ld-dialog-fields" data-dialog-fields></div>
+      <div class="ld-dialog-actions" data-dialog-actions></div>
+    </form>
+  </dialog>
   <!-- Modified by: OpenAI-Codex -->
 </body>
 </html>
