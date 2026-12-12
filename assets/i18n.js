@@ -22,6 +22,7 @@ const localeCatalog = [
 
 const localeStorageKey = "shadowplayer-locale";
 const localeQueryKey = "lang";
+const localeStatusDurationMs = 6000;
 const textSources = new WeakMap();
 const attributeSources = new WeakMap();
 const diagramSources = new WeakMap();
@@ -34,6 +35,24 @@ let picker = null;
 let liveStatus = null;
 let pickerLabel = null;
 let localeRequestId = 0;
+let localeStatusTimer = null;
+let localeStatusAnnouncementId = 0;
+
+function setLocaleStatus(text) {
+  if (!liveStatus) return;
+  const announcementId = ++localeStatusAnnouncementId;
+  if (localeStatusTimer !== null) {
+    window.clearTimeout(localeStatusTimer);
+    localeStatusTimer = null;
+  }
+  liveStatus.textContent = text;
+  if (!text) return;
+  localeStatusTimer = window.setTimeout(() => {
+    if (announcementId !== localeStatusAnnouncementId) return;
+    liveStatus.textContent = "";
+    localeStatusTimer = null;
+  }, localeStatusDurationMs);
+}
 
 function message(key, params = {}, locale = currentLocale) {
   const template = locale?.messages?.[key] ?? english?.messages?.[key] ?? key;
@@ -194,12 +213,14 @@ function createPicker() {
   liveStatus.setAttribute("role", "status");
   liveStatus.setAttribute("aria-live", "polite");
   liveStatus.setAttribute("aria-atomic", "true");
-  host.append(wrapper, liveStatus);
+  host.append(wrapper);
+  document.body.append(liveStatus);
   picker.addEventListener("change", () => void selectLocale(picker.value, true));
 }
 
 async function selectLocale(requested, persist) {
   const requestId = ++localeRequestId;
+  setLocaleStatus("");
   const requestedEntry = localeCatalog.find((item) => item.code === requested) || localeCatalog[0];
   const [loaded, policy] = await Promise.all([
     fetchLocale(requestedEntry.code),
@@ -223,14 +244,14 @@ async function selectLocale(requested, persist) {
   if (persist && window.shadowPrivacy?.preferences) {
     try { localStorage.setItem(localeStorageKey, currentRequestedLocale); } catch { /* Keep the locale for this page. */ }
   }
-  if (liveStatus) liveStatus.textContent = !isAvailable && requestedEntry.code !== "en"
+  setLocaleStatus(!isAvailable && requestedEntry.code !== "en"
     ? message("The {language} translation is not available yet; English is shown.", { language: requestedEntry.label })
     : persist
       ? message("Language changed to {language}.", { language: requestedEntry.label })
-      : "";
+      : "");
   window.dispatchEvent(new CustomEvent("shadowplayer:localechange", { detail: { locale: resolved.locale, requested: requestedEntry.code } }));
   requestAnimationFrame(() => {
-    if (currentHash) {
+    if (currentHash && !persist) {
       let anchor = currentHash.slice(1);
       try { anchor = decodeURIComponent(anchor); } catch { /* Keep the encoded fragment when it is malformed. */ }
       document.getElementById(anchor)?.scrollIntoView({ block: "start" });

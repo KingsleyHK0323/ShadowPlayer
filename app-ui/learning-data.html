@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" href="../assets/brand/shadowplayer-app-icon-96.png" type="image/png">
+  <meta name="theme-color" content="#000000">
+  <meta name="author" content="OpenAI-Codex">
+  <meta name="description" content="A local visual demonstration of the ShadowPlayer learning-data interface.">
+  <title>ShadowPlayer</title>
+  <link rel="stylesheet" href="app.css">
+  <link rel="stylesheet" href="feature-pages.css">
+  <script src="feature-pages.js" defer></script>
+  <script type="module" src="../assets/i18n-boot.js"></script>
+  <!-- OpenAI-Codex -->
+</head>
+<body data-locale-flow data-feature-screen="learning-data">
+  <div class="app-window feature-window">
+    <header class="window-bar"><div class="window-brand"><img src="../assets/brand/shadowplayer-app-icon-96.png" alt="" width="22" height="22"><span>ShadowPlayer</span><span class="window-context">Desktop preview</span></div><div class="window-controls" aria-hidden="true"><span class="window-control window-control--minimize"></span><span class="window-control window-control--maximize"></span><span class="window-control window-control--close">×</span></div></header>
+    <a class="skip-link" href="#screen-main">Skip to content</a>
+    <div class="feature-shell">
+      <aside class="feature-sidebar">
+        <a class="feature-brand" href="index.html"><img src="../assets/brand/shadowplayer-app-icon-96.png" alt="" width="34" height="34"><span>ShadowPlayer</span></a>
+        <nav class="feature-app-menu" aria-label="Home navigation">
+          <a href="index.html">Home</a><a href="monitor.html">Observe</a><a href="teach.html">Teach</a><a href="imitate.html">Imitate</a><a href="ai-assist.html" aria-label="AI assist, optional">AI assist</a><a href="learning-data.html" aria-current="page">Learning data</a>
+        </nav>
+        <a class="feature-guide-link" data-feature="nav-data" href="../features/nav-data.html">Open feature guide</a>
+      </aside>
+      <main class="feature-main" id="screen-main" tabindex="-1">
+        <div class="feature-locale-row"><p>Preview links open feature guides; they do not operate the Windows application.</p><div class="locale-host" data-locale-host></div></div>
+        <header class="feature-screen-heading"><div><p class="eyebrow">Learning data</p><h1>Learning data</h1><p>Inspect synthetic sample records and preview a selection for export.</p></div><span class="feature-demo-boundary">Demo only · no game input or model request</span></header>
+        <section class="feature-workspace data-workspace" aria-labelledby="data-title">
+          <div class="feature-workspace-heading"><h2 id="data-title">Learning data</h2><p class="feature-state" data-data-status role="status" aria-live="polite">Selected items: {count}</p></div>
+          <div class="data-table-scroll" tabindex="0" role="region" aria-label="Synthetic sample records">
+            <table class="data-sample-table">
+              <caption>Synthetic sample records</caption>
+              <thead><tr><th scope="col">Record</th><th scope="col">Data type</th><th scope="col">Preview value</th></tr></thead>
+              <tbody>
+                <tr><th scope="row"><code translate="no">sample.route.01</code></th><td><code translate="no">route</code></td><td><code translate="no">signal-catch · demo</code></td></tr>
+                <tr><th scope="row"><code translate="no">sample.action.04</code></th><td><code translate="no">action</code></td><td><code translate="no">move_right · 0.82</code></td></tr>
+                <tr><th scope="row"><code translate="no">sample.frame.01</code></th><td><code translate="no">frame</code></td><td><code translate="no">synthetic · placeholder</code></td></tr>
+              </tbody>
+            </table>
+          </div>
+          <p class="feature-boundary-note">In the Windows prototype, the KNN model and learning examples are exported together in one ZIP. The operation/review log is exported separately as JSON.</p>
+          <p class="feature-boundary-note">This website interface is a visual demonstration only; it does not create or inspect files.</p>
+          <fieldset class="data-export-options"><legend>Choose items to export</legend>
+            <label><input type="checkbox" data-data-export value="learning" checked><span>Learning data</span></label>
+            <label><input type="checkbox" data-data-export value="model"><span>Model snapshot</span></label>
+            <label><input type="checkbox" data-data-export value="log" checked><span>Operation log</span></label>
+          </fieldset>
+          <div class="data-export-actions"><p data-data-selection aria-live="off">Selected items: {count}</p><button class="button button--secondary" type="button" data-data-preview>Preview export selection</button></div>
+          <section class="data-export-preview" data-data-preview-result aria-labelledby="data-preview-heading" aria-live="polite" hidden>
+            <h3 id="data-preview-heading">Preview export selection</h3>
+            <p data-data-preview-count>Selected items: {count}</p>
+            <ul data-data-preview-items></ul>
+            <p class="feature-boundary-note">This is a visual demonstration only. No file is created by this button.</p>
+          </section>
+          <p class="feature-boundary-note">These records are synthetic placeholders. No player data is stored and no files are created.</p>
+        </section>
+      </main>
+    </div>
+    <footer class="app-statusbar"><span><i class="status-dot" aria-hidden="true"></i><span data-page-status>Prototype interactions only</span></span><span class="statusbar-right">Windows desktop shell <span aria-hidden="true">·</span> responsive web handoff</span></footer>
+  </div>
+  <!-- Modified by: OpenAI-Codex -->
+</body>
+</html>

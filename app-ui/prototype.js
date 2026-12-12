@@ -196,8 +196,233 @@
     });
   });
 
+  const sessionStatus = document.querySelector("[data-session-status]");
+  const sessionStart = document.querySelector("[data-session-start]");
+  const sessionPause = document.querySelector("[data-session-pause]");
+  const sessionStop = document.querySelector("[data-session-stop]");
+  const sessionTakeover = document.querySelector("[data-session-takeover]");
+  const monitorPreview = document.querySelector("[data-monitor-preview]");
+  const previewCursor = document.querySelector("[data-preview-cursor]");
+  const takeoverBadge = document.querySelector("[data-ai-preview-badge]");
+  const activityLog = document.querySelector("[data-activity-log]");
+  const activityEmpty = document.querySelector("[data-activity-empty]");
+  const activityList = document.querySelector("[data-activity-list]");
+  const exportSelection = document.querySelector("[data-export-selection]");
+  const exportPreview = document.querySelector("[data-export-preview]");
+  let sessionState = "idle";
+  let takeoverActive = false;
+  let followMode = "auto";
+  let activityEntries = [];
+  let capturedPointerId = null;
+  let previewPosition = { x: 50, y: 54 };
+  const inputLabels = { keyboard: "Keyboard", mouse: "Mouse / touch", controller: "Controller" };
+  const sessionStateLabels = {
+    idle: "No session running",
+    learning: "Learning",
+    paused: "Paused",
+    stopped: "Stopped",
+  };
+
+  function selectedInput(source) {
+    return document.querySelector(`[data-input-source="${source}"]`)?.checked === true;
+  }
+
+  function renderSessionState() {
+    const stateLabel = takeoverActive ? "AI takeover" : (sessionStateLabels[sessionState] || sessionStateLabels.idle);
+    if (sessionStatus) sessionStatus.textContent = t(stateLabel);
+    body.dataset.sessionState = sessionState;
+    body.dataset.aiTakeover = String(takeoverActive);
+    if (sessionStart) sessionStart.disabled = sessionState === "learning" || sessionState === "paused";
+    if (sessionPause) {
+      sessionPause.disabled = sessionState !== "learning" && sessionState !== "paused";
+      sessionPause.textContent = t(sessionState === "paused" ? "Resume" : "Pause");
+      sessionPause.setAttribute("aria-pressed", String(sessionState === "paused"));
+    }
+    if (sessionStop) sessionStop.disabled = sessionState === "idle" || sessionState === "stopped";
+    if (sessionTakeover) {
+      sessionTakeover.setAttribute("aria-pressed", String(takeoverActive));
+      sessionTakeover.classList.toggle("is-selected", takeoverActive);
+    }
+    if (monitorPreview) {
+      monitorPreview.classList.toggle("is-learning-preview", sessionState === "learning");
+      monitorPreview.classList.toggle("is-paused-preview", sessionState === "paused");
+      monitorPreview.classList.toggle("is-ai-preview", takeoverActive);
+    }
+    if (takeoverBadge) takeoverBadge.hidden = !takeoverActive;
+  }
+
+  function renderActivityLog() {
+    if (!activityLog || !activityList) return;
+    activityList.replaceChildren();
+    if (activityEmpty) activityEmpty.hidden = activityEntries.length > 0;
+    activityEntries.forEach((entry) => {
+      const row = document.createElement("li");
+      const time = document.createElement("time");
+      const message = document.createElement("span");
+      time.dateTime = new Date(entry.createdAt).toISOString();
+      time.textContent = new Intl.DateTimeFormat(document.documentElement.lang || "en", {
+        hour: "2-digit",
+        minute: "2-digit",
+      }).format(entry.createdAt);
+      const params = { ...entry.params };
+      Object.entries(entry.parameterKeys).forEach(([name, key]) => { params[name] = t(key); });
+      message.textContent = t(entry.key, params);
+      row.append(time, message);
+      activityList.append(row);
+    });
+    if (followMode === "auto") activityLog.scrollTop = activityLog.scrollHeight;
+  }
+
+  function recordActivity(key, params = {}, parameterKeys = {}) {
+    activityEntries.push({ key, params, parameterKeys, createdAt: Date.now() });
+    activityEntries = activityEntries.slice(-12);
+    renderActivityLog();
+  }
+
+  function renderExportSelection() {
+    if (!exportSelection) return;
+    const count = document.querySelectorAll("[data-export-item]:checked").length;
+    exportSelection.textContent = t("Selected items: {count}", { count });
+  }
+
+  function setPreviewPosition(x, y) {
+    previewPosition = {
+      x: Math.max(5, Math.min(95, Math.round(x))),
+      y: Math.max(5, Math.min(95, Math.round(y))),
+    };
+    if (monitorPreview) {
+      monitorPreview.style.setProperty("--preview-x", `${previewPosition.x}%`);
+      monitorPreview.style.setProperty("--preview-y", `${previewPosition.y}%`);
+      monitorPreview.classList.add("has-preview-cursor");
+    }
+  }
+
+  function reportPreviewPosition() {
+    const params = { x: `${previewPosition.x}%`, y: `${previewPosition.y}%` };
+    recordActivity("Preview position: {x}, {y}", params);
+    announce("Preview position: {x}, {y}", params);
+  }
+
+  function movePreviewBy(dx, dy) {
+    setPreviewPosition(previewPosition.x + dx, previewPosition.y + dy);
+    reportPreviewPosition();
+  }
+
+  if (sessionStart) {
+    sessionStart.addEventListener("click", () => {
+      sessionState = "learning";
+      renderSessionState();
+      recordActivity("Start learning");
+      announce("Start learning");
+    });
+  }
+  if (sessionPause) {
+    sessionPause.addEventListener("click", () => {
+      sessionState = sessionState === "paused" ? "learning" : "paused";
+      renderSessionState();
+      const action = sessionState === "paused" ? "Pause" : "Resume";
+      recordActivity(action);
+      announce(action);
+    });
+  }
+  if (sessionStop) {
+    sessionStop.addEventListener("click", () => {
+      sessionState = "stopped";
+      takeoverActive = false;
+      renderSessionState();
+      recordActivity("Stop learning");
+      announce("Stop learning");
+    });
+  }
+  if (sessionTakeover) {
+    sessionTakeover.addEventListener("click", () => {
+      takeoverActive = !takeoverActive;
+      renderSessionState();
+      const action = "AI takeover";
+      recordActivity(action);
+      announce(action);
+    });
+  }
+
+  document.querySelectorAll("[data-input-source]").forEach((input) => {
+    input.addEventListener("change", () => {
+      const action = input.checked ? "Selected {device}" : "Removed {device}";
+      recordActivity(action, {}, { device: inputLabels[input.dataset.inputSource] });
+      announce(action, { device: t(inputLabels[input.dataset.inputSource]) });
+    });
+  });
+
+  document.querySelectorAll("[data-follow-mode]").forEach((button) => {
+    button.addEventListener("click", () => {
+      followMode = button.dataset.followMode === "manual" ? "manual" : "auto";
+      document.querySelectorAll("[data-follow-mode]").forEach((option) => {
+        const selected = option.dataset.followMode === followMode;
+        option.classList.toggle("is-selected", selected);
+        option.setAttribute("aria-pressed", String(selected));
+      });
+      if (followMode === "auto" && activityLog) activityLog.scrollTop = activityLog.scrollHeight;
+    });
+  });
+
+  if (monitorPreview) {
+    monitorPreview.addEventListener("pointerdown", (event) => {
+      if (!selectedInput("mouse")) {
+        announce("Input disabled for this preview.");
+        return;
+      }
+      monitorPreview.focus({ preventScroll: true });
+      capturedPointerId = event.pointerId;
+      monitorPreview.setPointerCapture?.(event.pointerId);
+      const rect = monitorPreview.getBoundingClientRect();
+      setPreviewPosition(((event.clientX - rect.left) / rect.width) * 100, ((event.clientY - rect.top) / rect.height) * 100);
+      event.preventDefault();
+    });
+    monitorPreview.addEventListener("pointermove", (event) => {
+      if (capturedPointerId !== event.pointerId) return;
+      const rect = monitorPreview.getBoundingClientRect();
+      setPreviewPosition(((event.clientX - rect.left) / rect.width) * 100, ((event.clientY - rect.top) / rect.height) * 100);
+    });
+    const finishPointer = (event) => {
+      if (capturedPointerId !== event.pointerId) return;
+      capturedPointerId = null;
+      reportPreviewPosition();
+    };
+    monitorPreview.addEventListener("pointerup", finishPointer);
+    monitorPreview.addEventListener("pointercancel", (event) => {
+      if (capturedPointerId === event.pointerId) capturedPointerId = null;
+    });
+    monitorPreview.addEventListener("keydown", (event) => {
+      const directions = {
+        ArrowLeft: [-5, 0],
+        ArrowRight: [5, 0],
+        ArrowUp: [0, -5],
+        ArrowDown: [0, 5],
+      };
+      const direction = directions[event.key];
+      if (!direction) return;
+      if (!selectedInput("keyboard")) {
+        announce("Input disabled for this preview.");
+        return;
+      }
+      event.preventDefault();
+      movePreviewBy(...direction);
+    });
+  }
+
+  document.querySelectorAll("[data-export-item]").forEach((input) => input.addEventListener("change", renderExportSelection));
+  exportPreview?.addEventListener("click", () => {
+    recordActivity("Preview export selection");
+    announce("This is a visual demonstration only. No file is created by this button.");
+  });
+
+  renderSessionState();
+  renderExportSelection();
+
   window.addEventListener("shadowplayer:localechange", () => {
     setMode(body.dataset.mode || "manual", false);
+    renderSessionState();
+    renderActivityLog();
+    renderExportSelection();
     document.querySelectorAll("[data-demo='record']").forEach((button) => {
       renderRecordState(button, button.getAttribute("aria-pressed") === "true");
     });

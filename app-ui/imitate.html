@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" href="../assets/brand/shadowplayer-app-icon-96.png" type="image/png">
+  <meta name="theme-color" content="#000000">
+  <meta name="author" content="OpenAI-Codex">
+  <meta name="description" content="A local visual demonstration of the ShadowPlayer Imitate interface.">
+  <title>ShadowPlayer</title>
+  <link rel="stylesheet" href="app.css">
+  <link rel="stylesheet" href="feature-pages.css">
+  <script src="feature-pages.js" defer></script>
+  <script type="module" src="../assets/i18n-boot.js"></script>
+  <!-- OpenAI-Codex -->
+</head>
+<body data-locale-flow data-feature-screen="imitate">
+  <div class="app-window feature-window">
+    <header class="window-bar"><div class="window-brand"><img src="../assets/brand/shadowplayer-app-icon-96.png" alt="" width="22" height="22"><span>ShadowPlayer</span><span class="window-context">Desktop preview</span></div><div class="window-controls" aria-hidden="true"><span class="window-control window-control--minimize"></span><span class="window-control window-control--maximize"></span><span class="window-control window-control--close">×</span></div></header>
+    <a class="skip-link" href="#screen-main">Skip to content</a>
+    <div class="feature-shell">
+      <aside class="feature-sidebar">
+        <a class="feature-brand" href="index.html"><img src="../assets/brand/shadowplayer-app-icon-96.png" alt="" width="34" height="34"><span>ShadowPlayer</span></a>
+        <nav class="feature-app-menu" aria-label="Home navigation">
+          <a href="index.html">Home</a><a href="monitor.html">Observe</a><a href="teach.html">Teach</a><a href="imitate.html" aria-current="page">Imitate</a><a href="ai-assist.html" aria-label="AI assist, optional">AI assist</a><a href="learning-data.html">Learning data</a>
+        </nav>
+        <a class="feature-guide-link" data-feature="nav-imitate" href="../features/nav-imitate.html">Open feature guide</a>
+      </aside>
+      <main class="feature-main" id="screen-main" tabindex="-1">
+        <div class="feature-locale-row"><p>Preview links open feature guides; they do not operate the Windows application.</p><div class="locale-host" data-locale-host></div></div>
+        <header class="feature-screen-heading"><div><p class="eyebrow">Imitate</p><h1>Replay a sample route</h1><p>Step through an illustrative player path and compare it with a separate example route.</p></div><span class="feature-demo-boundary">Demo only · no game input or model request</span></header>
+        <section class="feature-workspace imitate-workspace" aria-labelledby="imitate-title">
+          <div class="feature-workspace-heading"><h2 id="imitate-title">Player example and imitation path</h2><p class="feature-state" data-imitate-status role="status" aria-live="polite">Step {current} of {total}</p></div>
+          <div class="imitate-stage" data-imitate-stage data-step="0" data-compare="true" role="img" aria-label="Player example and imitation path">
+            <svg viewBox="0 0 720 360" aria-hidden="true" focusable="false"><defs><pattern id="imitate-grid" width="36" height="36" patternUnits="userSpaceOnUse"><path d="M36 0H0V36" fill="none" stroke="#213033" stroke-width="1"/></pattern></defs><rect width="720" height="360" rx="12" fill="#080d0e"/><rect width="720" height="360" rx="12" fill="url(#imitate-grid)"/><path class="imitate-route imitate-route--player" d="M72 278 C150 240 155 182 242 202 S340 280 416 190 S520 144 646 76"/><path class="imitate-route imitate-route--model" d="M72 278 C132 221 182 194 250 210 S334 248 414 185 S540 165 646 76"/><circle class="imitate-goal" cx="646" cy="76" r="13"/><circle class="imitate-marker" data-imitate-marker cx="72" cy="278" r="10"/></svg>
+            <div class="imitate-legend"><span><i class="imitate-dot imitate-dot--player"></i>Player example</span><span><i class="imitate-dot imitate-dot--model"></i>Illustrative imitation</span></div>
+          </div>
+          <div class="imitate-controls">
+            <div class="feature-controls" role="group" aria-label="Replay controls">
+              <button class="button button--primary" type="button" data-imitate-play>Play replay</button>
+              <button class="button button--secondary" type="button" data-imitate-pause disabled>Pause replay</button>
+              <button class="button button--quiet" type="button" data-imitate-reset>Reset replay</button>
+              <button class="button button--quiet" type="button" data-imitate-previous>Previous step</button>
+              <button class="button button--quiet" type="button" data-imitate-next>Next step</button>
+            </div>
+            <label class="imitate-range-label" for="imitate-range">Replay step</label>
+            <input id="imitate-range" type="range" min="0" max="5" value="0" data-imitate-range aria-valuetext="Step {current} of {total}">
+            <button class="button button--quiet compare-toggle" type="button" data-imitate-compare aria-pressed="true">Compare example and imitation paths</button>
+          </div>
+          <p class="feature-boundary-note">This is a visual website prototype. It does not operate the Windows application.</p>
+        </section>
+      </main>
+    </div>
+    <footer class="app-statusbar"><span><i class="status-dot" aria-hidden="true"></i><span data-page-status>Prototype interactions only</span></span><span class="statusbar-right">Windows desktop shell <span aria-hidden="true">·</span> responsive web handoff</span></footer>
+  </div>
+  <!-- Modified by: OpenAI-Codex -->
+</body>
+</html>

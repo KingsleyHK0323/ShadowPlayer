@@ -56,7 +56,7 @@ The `Website` branch hosts the static project site and documentation. Applicatio
   <tr>
     <td colspan="2">
       <h3>Interactive desktop-shell preview</h3>
-      <p>Open the English-language VS-Designer interface reproduction and follow 17 directly addressable feature walkthroughs. Each walkthrough has a keyboard-operable, reduced-motion-aware browser simulation with readable narrow-screen captions; action choices wrap without clipping. None connects to a game, model provider, screen, input source, or file operation.</p>
+      <p>Explore six responsive, 18-language app-preview screens: Home, Observe, Teach, Imitate, AI Assist, and Learning data. Move the illustrative game-view cursor, record sample actions, replay a sample route, preview a synthetic AI analysis, and select sample export items. Home settings offer quick links or a recent-project empty state; the panel choice is stored only when optional preference storage is enabled. Follow 17 directly addressable feature walkthroughs with keyboard controls, reduced-motion support, and readable narrow-screen captions. All interactions are visual demonstrations: no game, physical input device, model request, screen capture, player data, or export file is connected. The Windows prototype exports the KNN model and learning examples together in one ZIP and the operation/review log separately as JSON; the website's category picker only previews a selection. The Observe screen's AI takeover control is a visual mock because AI takeover is not enabled in the Windows prototype.</p>
     </td>
   </tr>
 </table>
@@ -70,13 +70,19 @@ The `Website` branch hosts the static project site and documentation. Applicatio
 | [User guide](usage-guide.html) | Python worker and .NET host prototype commands, plus the action and image demonstrations |
 | [Architecture](architecture.html) | Prototype boundaries and the host-worker health-check flow |
 | [API reference](api-docs.html) | Python worker, adapter, mock CLI, and .NET host details |
-| [Interactive app UI preview](app-ui/index.html) | Responsive 18-language desktop-shell design preview with 17 unique feature walkthrough routes in `features/` |
+| [App home preview](app-ui/index.html) | Home screen with project status, quick links, and a consent-aware right-panel preference |
+| [Observe preview](app-ui/monitor.html) | Simulated game view, session controls, learning log, and export selection |
+| [Teach preview](app-ui/teach.html) | Start and stop a synthetic demonstration, add sample actions, and inspect the illustrative sequence |
+| [Imitate preview](app-ui/imitate.html) | Play, pause, step through, reset, and compare two illustrative routes |
+| [AI Assist preview](app-ui/ai-assist.html) | Select an example provider and request mode, then preview a local synthetic analysis |
+| [Learning data preview](app-ui/learning-data.html) | Inspect synthetic records and preview a selected export without creating a file |
+| [Feature walkthroughs](features/) | Seventeen individually addressable demonstrations with dedicated links back to their matching app-preview screen |
 
 ## Languages
 
-English is the default source, and the site includes translated catalogs for all 17 additional locales: `zh-Hant`, `zh-Hans`, `ja`, `ko`, `fr`, `de`, `es`, `pt-BR`, `it`, `ru`, `pl`, `tr`, `ar`, `hi`, `id`, `th`, and `vi`. The app UI preview and its 17 feature walkthroughs use the same language picker; internal links retain the selected locale with `?lang=`. A locale without an available translated catalog falls back to English and announces that fallback. Arabic uses right-to-left layout while keeping game-scene coordinates left-to-right.
+English is the default source, and the site includes translated catalogs for all 17 additional locales: `zh-Hant`, `zh-Hans`, `ja`, `ko`, `fr`, `de`, `es`, `pt-BR`, `it`, `ru`, `pl`, `tr`, `ar`, `hi`, `id`, `th`, and `vi`. All six app-preview screens and the 17 feature walkthroughs use the same language picker; internal links retain the selected locale with `?lang=`. A locale without an available translated catalog falls back to English and announces that fallback. Arabic uses right-to-left layout while keeping game-scene coordinates left-to-right.
 
-Locale files live in [`assets/locales/`](assets/locales/). `en.json` is the source dictionary: preserve its `messages` keys, translate only the matching values, and keep `{name}` placeholders intact. Set translated locale files to `"status": "translated"`; the site retains the current page, section, and app UI walkthrough when the visitor switches languages.
+Locale files live in [`assets/locales/`](assets/locales/). `en.json` is the 1,170-message source dictionary: preserve its `messages` keys, translate only matching values, and keep each placeholder token intact. Set translated locale files to `"status": "translated"`; the site retains the current page, section, app-preview screen, walkthrough, and scroll position when the visitor switches languages. A polite status notice confirms the change for six seconds, then clears without changing page layout. URL-selected deep links remain honored during initial load. <!-- Updated by: OpenAI-Codex -->
 
 ## Project status
 
@@ -106,7 +112,7 @@ The [legal and privacy page](legal.html) covers terms, privacy, browser storage,
 
 The [Website Pages workflow](.github/workflows/website-pages.yml) runs checks on pull requests and pushes to `Website`. On a push, it packages and deploys the repository root to GitHub Pages when the root `index.html` exists and the tree contains no symbolic links. A pull request runs validation without deploying.
 
-Original v4 branding assets are kept in `assets/brand/`: the PNG/ICO app icon, homepage banner, and shared Open Graph/Twitter preview. The repository-root Pages artifact includes this directory.
+Original v4 branding assets are kept in `assets/brand/`: the PNG/ICO app icon, homepage banner, and shared Open Graph/Twitter preview. The site uses a 96 × 96 transparent PNG for in-page icons and favicons and a 1600 × 533 JPEG for the homepage banner; the original PNG artwork remains unchanged, and the full-size PNG remains available for the Apple touch icon. The repository-root Pages artifact includes this directory.
 
 ## Licenses
 

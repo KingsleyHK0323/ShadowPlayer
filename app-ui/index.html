@@ -3,21 +3,22 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <link rel="icon" href="../assets/brand/shadowplayer-app-icon.png" type="image/png">
+  <link rel="icon" href="../assets/brand/shadowplayer-app-icon-96.png" type="image/png">
   <meta name="theme-color" content="#000000">
   <meta name="author" content="OpenAI-Codex">
-  <meta name="description" content="Explore the ShadowPlayer interface and 17 feature walkthroughs. Every interaction is illustrative.">
-  <title>ShadowPlayer — Desktop UI Prototype</title>
+  <meta name="description" content="ShadowPlayer">
+  <title>ShadowPlayer</title>
   <link rel="stylesheet" href="app.css">
-  <script src="prototype.js" defer></script>
+  <link rel="stylesheet" href="home.css">
+  <script src="home.js" defer></script>
   <script type="module" src="../assets/i18n-boot.js"></script>
   <!-- OpenAI-Codex -->
 </head>
 <body data-locale-flow>
-  <div class="app-window" data-app-shell>
+  <div class="app-window home-window">
     <header class="window-bar">
       <div class="window-brand">
-        <img src="../assets/brand/shadowplayer-app-icon.png" alt="" width="22" height="22">
+        <img src="../assets/brand/shadowplayer-app-icon-96.png" alt="" width="22" height="22">
         <span>ShadowPlayer</span>
         <span class="window-context">Desktop preview</span>
       </div>
@@ -28,289 +29,161 @@
       </div>
     </header>
 
-  <a class="skip-link" href="#main-content">Skip to content</a>
+    <a class="skip-link" href="#home-main">Skip to content</a>
 
-    <header class="app-toolbar">
-      <div class="toolbar-context">
-        <span class="toolbar-kicker">LOCAL VISUAL PREVIEW</span>
-        <span class="toolbar-separator" aria-hidden="true">/</span>
-        <strong>Signal Catch</strong>
-        <span class="status-pill status-pill--idle"><span aria-hidden="true"></span>Session idle</span>
-      </div>
-      <div class="toolbar-actions">
-        <span class="prototype-tag">UI prototype</span>
-        <a class="toolbar-help" data-feature="keyboard-safety" href="../features/keyboard-safety.html" aria-label="Controls and safety feature guide">
-          <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#help"></use></svg>
-          <span>Controls &amp; safety</span>
-        </a>
-      </div>
-    </header>
+    <div class="home-shell">
+      <aside class="home-sidebar">
+        <div class="home-brand-block">
+          <a class="home-brand" href="index.html" aria-label="ShadowPlayer home">
+            <img src="../assets/brand/shadowplayer-app-icon-96.png" alt="" width="42" height="42">
+            <span>ShadowPlayer</span>
+          </a>
+          <a class="home-profile-link" href="https://github.com/KingsleyHK0323" target="_blank" rel="noopener noreferrer" aria-label="KingsleyHK0323 GitHub profile">
+            <span>KingsleyHK0323</span>
+            <span aria-hidden="true">↗</span>
+          </a>
+        </div>
 
-    <div class="app-locale-bar">
-      <p id="feature-link-note">Preview links open feature guides; they do not operate the Windows application.</p>
-      <div class="locale-host" data-locale-host></div>
-    </div>
-
-    <div class="shell-grid">
-      <nav class="sidebar" aria-label="ShadowPlayer workspace">
-        <div class="sidebar-group">
+        <nav class="home-menu" aria-label="Home navigation">
           <p class="sidebar-heading">WORKSPACE</p>
-          <a class="nav-item is-active" aria-label="Observe" data-feature="nav-observe" href="../features/nav-observe.html">
-            <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#observe"></use></svg>
-            <span>Observe</span>
+          <a class="nav-item is-active" href="index.html" aria-current="page">
+            <span class="home-mark" aria-hidden="true">⌂</span><span>Home</span>
           </a>
-          <a class="nav-item" aria-label="Teach" data-feature="nav-teach" href="../features/nav-teach.html">
-            <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#teach"></use></svg>
-            <span>Teach</span>
+          <a class="nav-item" href="monitor.html">
+            <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#observe"></use></svg><span>Observe</span>
           </a>
-          <a class="nav-item" aria-label="Imitate" data-feature="nav-imitate" href="../features/nav-imitate.html">
-            <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#imitate"></use></svg>
-            <span>Imitate</span>
+          <a class="nav-item" href="teach.html">
+            <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#teach"></use></svg><span>Teach</span>
           </a>
-          <a class="nav-item" aria-label="AI assist, optional" data-feature="nav-ai" href="../features/nav-ai.html">
-            <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#assist"></use></svg>
-            <span>AI assist</span>
-            <span class="nav-optional">OPTIONAL</span>
+          <a class="nav-item" href="imitate.html">
+            <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#imitate"></use></svg><span>Imitate</span>
           </a>
-          <a class="nav-item" aria-label="Learning data" data-feature="nav-data" href="../features/nav-data.html">
-            <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#package"></use></svg>
-            <span>Learning data</span>
+          <a class="nav-item" href="ai-assist.html" aria-label="AI assist, optional">
+            <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#assist"></use></svg><span>AI assist</span><span class="nav-optional">OPTIONAL</span>
           </a>
+          <a class="nav-item" href="learning-data.html">
+            <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#package"></use></svg><span>Learning data</span>
+          </a>
+        </nav>
+
+        <details class="home-settings">
+          <summary><span aria-hidden="true">⚙</span><span>Settings</span></summary>
+          <fieldset>
+            <legend>Right panel</legend>
+            <label><input type="radio" name="home-panel" value="quick" checked><span>Quick links</span></label>
+            <label><input type="radio" name="home-panel" value="recent"><span>Recent learning projects</span></label>
+          </fieldset>
+          <p>Panel choice is saved only if optional preference storage is enabled.</p>
+          <a href="../legal.html#cookies">Cookie policy</a>
+        </details>
+      </aside>
+
+      <main class="home-main" id="home-main" tabindex="-1">
+        <div class="home-locale-row">
+          <p>Preview links open feature guides; they do not operate the Windows application.</p>
+          <div class="locale-host" data-locale-host></div>
         </div>
 
-        <div class="sidebar-foot">
-          <div class="boundary-mark">
-            <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#shield"></use></svg>
-            <span>Canvas-only input</span>
-          </div>
-          <p>Preview shell<br>Not a packaged application</p>
-        </div>
-      </nav>
-
-      <div class="workspace">
-
-        <main class="main-column" id="main-content" tabindex="-1">
-          <section class="page-heading" aria-labelledby="page-title">
+        <section class="home-content" aria-labelledby="home-title">
+          <div class="home-page-heading">
             <div>
-              <p class="eyebrow">Player demonstration <span aria-hidden="true">/</span> MACHINE LEARNING</p>
-              <h1 id="page-title">Learn from player input.</h1>
-              <p class="page-subtitle">Machine learning leads the play loop. AI assistance stays optional.</p>
+              <p class="eyebrow">Home</p>
+              <h1 id="home-title">Learn from player input.</h1>
+              <p>Machine learning leads the play loop. AI assistance stays optional.</p>
             </div>
-            <div class="heading-state">
-              <span class="state-dot" aria-hidden="true"></span>
-              <span data-session-status>No session running</span>
-            </div>
-          </section>
-
-          <section class="mode-section" aria-label="Feature navigation">
-            <nav class="mode-switch" aria-label="Mode feature walkthroughs" aria-describedby="feature-link-note">
-              <a class="mode-button is-selected" data-feature="mode-manual" href="../features/mode-manual.html">
-                <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#hand"></use></svg>
-                <span>Manual</span>
-              </a>
-              <a class="mode-button" data-feature="mode-teach" href="../features/mode-teach.html">
-                <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#teach"></use></svg>
-                <span>Teach</span>
-              </a>
-              <a class="mode-button" data-feature="mode-imitate" href="../features/mode-imitate.html">
-                <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#imitate"></use></svg>
-                <span>Imitate</span>
-              </a>
-              <a class="mode-button" data-feature="mode-visual-rule" href="../features/mode-visual-rule.html">
-                <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#rule"></use></svg>
-                <span>Visual rule</span>
-              </a>
-            </nav>
-            <span class="mode-context">Signal Catch <span aria-hidden="true">·</span> local preview</span>
-          </section>
-
-          <section class="surface-card observation-card" id="observation" aria-labelledby="observation-title">
-            <div class="surface-header">
-              <div class="surface-heading">
-                <span class="surface-index">01</span>
-                <div>
-                  <h2 id="observation-title">Observation canvas</h2>
-                  <p>Illustrative Signal Catch scene <span aria-hidden="true">·</span> no external game connected</p>
-                </div>
-              </div>
-              <a class="button button--quiet button--compact" data-feature="scope-select" href="../features/scope-select.html">
-                <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#select"></use></svg>
-                <span>Select window or area</span>
-              </a>
-            </div>
-
-            <div class="scene-frame" data-scene-frame>
-              <img class="scene-art" src="assets/signal-catch-scene.svg" alt="Illustrative Signal Catch playfield: a gold signal falls toward a cyan paddle inside a dark game scene.">
-              <svg class="scene-trails" viewBox="0 0 960 540" aria-hidden="true">
-                <path class="trail-path trail-path--imitation" d="M315 425 C365 392 408 361 445 323 C489 279 519 245 551 203"></path>
-                <path class="trail-path trail-path--rule" d="M318 425 C360 398 394 372 419 344 C454 304 480 277 503 247"></path>
-                <circle class="trail-node trail-node--imitation" cx="445" cy="323" r="5"></circle>
-                <circle class="trail-node trail-node--rule" cx="419" cy="344" r="5"></circle>
-              </svg>
-              <div class="scope-overlay" aria-hidden="true">
-                <span class="scope-label">Selected playfield · illustrative</span>
-                <i class="scope-handle scope-handle--tl"></i>
-                <i class="scope-handle scope-handle--tr"></i>
-                <i class="scope-handle scope-handle--bl"></i>
-                <i class="scope-handle scope-handle--br"></i>
-              </div>
-              <div class="scene-top-label">
-                <span class="live-indicator" aria-hidden="true"></span>
-                <span data-scene-mode>MANUAL PREVIEW</span>
-              </div>
-              <div class="scene-legend" aria-label="Scene legend">
-                <span><i class="legend-dot legend-dot--signal"></i>Signal</span>
-                <span><i class="legend-dot legend-dot--paddle"></i>Paddle</span>
-                <span class="legend-trail"><i class="legend-line"></i>Learned path</span>
-              </div>
-            </div>
-
-            <div class="surface-footer observation-footer">
-              <span><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#eye"></use></svg>Preview only <span aria-hidden="true">·</span> not a live capture</span>
-              <span>Signal Catch is a local visual-play preview</span>
-            </div>
-          </section>
-
-          <section class="surface-card trace-card" id="demonstration" aria-labelledby="trace-title">
-            <div class="trace-head">
-              <div class="surface-heading">
-                <span class="surface-index">02</span>
-                <div>
-                  <h2 id="trace-title">Player demonstration</h2>
-                  <p data-trace-status>No demonstration in this UI prototype</p>
-                </div>
-              </div>
-              <a class="button button--primary button--compact" data-feature="record-demonstration" href="../features/record-demonstration.html">
-                <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#record"></use></svg>
-                <span data-record-label>Preview Teach mode</span>
-              </a>
-            </div>
-            <div class="trace-track" aria-hidden="true">
-              <span class="trace-axis"></span>
-              <span class="trace-point trace-point--one"></span>
-              <span class="trace-point trace-point--two"></span>
-              <span class="trace-point trace-point--three"></span>
-              <span class="trace-point trace-point--four"></span>
-              <span class="trace-empty-label">Input events appear here in a real local preview</span>
-            </div>
-            <div class="trace-foot">
-              <span><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#keyboard"></use></svg>Teach records keys delivered to this canvas only.</span>
-              <span>Samples remain in memory until exported.</span>
-            </div>
-          </section>
-        </main>
-
-        <aside class="inspector" aria-label="Session details">
-          <section class="inspector-section scope-panel" aria-labelledby="scope-title">
-            <div class="inspector-title">
-              <p class="eyebrow">OBSERVATION BOUNDARY</p>
-              <h2 id="scope-title">Choose what to inspect.</h2>
-            </div>
-            <div class="scope-summary">
-              <span class="scope-icon"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#select"></use></svg></span>
-              <div>
-                <strong>One-shot scope preview</strong>
-                <span>Window or screen region</span>
-              </div>
-            </div>
-            <p class="inspector-copy">The preview reads a selected view once. It does not establish broad game compatibility or continuous desktop capture.</p>
-            <a class="button button--secondary button--full" data-feature="scope-boundaries" href="../features/scope-boundaries.html">
-              <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#shield"></use></svg>
-              <span>Review capture boundaries</span>
-              <svg class="icon button-arrow" aria-hidden="true"><use href="assets/icons.svg#arrow"></use></svg>
+            <a class="button button--primary home-open-monitor" href="monitor.html">
+              <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#observe"></use></svg>
+              <span>Open monitor preview</span>
             </a>
-          </section>
-
-          <section class="inspector-section learning-panel" id="imitation" aria-labelledby="learning-title">
-            <div class="inspector-title">
-              <p class="eyebrow">LOCAL IMITATION</p>
-              <h2 id="learning-title">From example to replay.</h2>
-            </div>
-            <div class="learning-flow" aria-label="Player input flows into learned actions">
-              <span class="flow-node flow-node--player"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#hand"></use></svg><b>Player</b></span>
-              <span class="flow-connector" aria-hidden="true"></span>
-              <span class="flow-node flow-node--model"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#learn"></use></svg><b>Model</b></span>
-              <span class="flow-connector" aria-hidden="true"></span>
-              <span class="flow-node flow-node--replay"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#imitate"></use></svg><b>Replay</b></span>
-            </div>
-            <div class="learning-status">
-              <span>Model status</span>
-              <strong><i aria-hidden="true"></i>Not trained</strong>
-            </div>
-            <p class="inspector-copy">The local Signal Catch preview requires at least 12 samples and two distinct actions.</p>
-            <a class="button button--secondary button--full" data-feature="imitation-preview" href="../features/imitation-preview.html">
-              <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#play"></use></svg>
-              <span>Show imitation path</span>
-              <svg class="icon button-arrow" aria-hidden="true"><use href="assets/icons.svg#arrow"></use></svg>
-            </a>
-          </section>
-
-          <section class="inspector-section ai-panel" id="ai-panel" aria-labelledby="ai-title">
-            <div class="ai-heading">
-              <span class="ai-icon"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#assist"></use></svg></span>
-              <div class="inspector-title">
-                <p class="eyebrow">OPTIONAL AI ASSIST</p>
-                <h2 id="ai-title">Review a selected scope.</h2>
-              </div>
-            </div>
-            <div class="ai-state"><span class="state-dot" aria-hidden="true"></span>Not configured</div>
-            <p class="inspector-copy">Text is the default. Vision is opt-in, and every request needs confirmation.</p>
-            <a class="button button--secondary button--full" data-feature="configure-ai" href="../features/configure-ai.html">
-              <span>View AI setup</span>
-              <svg class="icon button-arrow" aria-hidden="true"><use href="assets/icons.svg#arrow"></use></svg>
-            </a>
-          </section>
-
-          <section class="inspector-section package-panel" id="package-panel" aria-labelledby="package-title">
-            <div class="inspector-title">
-              <p class="eyebrow">PORTABLE LEARNING DATA</p>
-              <h2 id="package-title">Keep the example local.</h2>
-            </div>
-            <div class="package-file-list">
-              <span><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#file"></use></svg>manifest.json</span>
-              <span><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#file"></use></svg>samples.json</span>
-            </div>
-            <p class="inspector-copy">A learning ZIP contains observations, timing, and actions. It excludes raw screenshots.</p>
-            <div class="package-actions">
-              <a class="button button--secondary" data-feature="export-learning-package" href="../features/export-learning-package.html">
-                <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#download"></use></svg><span>Export ZIP</span>
-              </a>
-              <a class="button button--quiet" data-feature="load-learning-package" href="../features/load-learning-package.html">
-                <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#upload"></use></svg><span>Load ZIP</span>
-              </a>
-            </div>
-          </section>
-
-          <div class="inspector-foot">
-            <span class="status-dot" aria-hidden="true"></span>
-            <p>This shell is a design prototype. No game, model provider, capture source, or file operation is connected.</p>
           </div>
-        </aside>
-      </div>
+
+          <div class="home-tabs" role="tablist" aria-label="Home">
+            <button id="home-tab-overview" type="button" role="tab" aria-selected="true" aria-controls="home-panel-overview" tabindex="0" data-home-tab="overview">Overview</button>
+            <button id="home-tab-workflow" type="button" role="tab" aria-selected="false" aria-controls="home-panel-workflow" tabindex="-1" data-home-tab="workflow">Learning workflow</button>
+            <button id="home-tab-status" type="button" role="tab" aria-selected="false" aria-controls="home-panel-status" tabindex="-1" data-home-tab="status">Project status</button>
+          </div>
+
+          <section class="home-tab-panel" id="home-panel-overview" role="tabpanel" aria-labelledby="home-tab-overview" tabindex="0" data-home-panel-content="overview">
+            <div class="home-overview-copy">
+              <p class="eyebrow">Player demonstrations</p>
+              <h2>Player demonstrations</h2>
+              <p>Show player examples and explore the learning workflow.</p>
+              <p class="home-boundary-note">This is a visual website prototype. It does not operate the Windows application.</p>
+            </div>
+            <figure class="home-scene-card">
+              <img src="assets/signal-catch-scene.svg" alt="Illustrative Signal Catch scene. No game is connected.">
+              <figcaption>Illustrative Signal Catch scene. No game is connected.</figcaption>
+            </figure>
+          </section>
+
+          <section class="home-tab-panel home-tab-panel--steps" id="home-panel-workflow" role="tabpanel" aria-labelledby="home-tab-workflow" tabindex="0" data-home-panel-content="workflow" hidden>
+            <div class="home-step-card">
+              <span class="home-step-index">01</span><h2>Observe a game view</h2>
+              <p>Choose a game window or region to inspect.</p>
+            </div>
+            <div class="home-step-card">
+              <span class="home-step-index">02</span><h2>Demonstrate actions</h2>
+              <p>Use examples to illustrate a machine-learning workflow.</p>
+            </div>
+            <div class="home-step-card">
+              <span class="home-step-index">03</span><h2>Review the preview</h2>
+              <p>Explore the route and session controls without connecting to a game.</p>
+            </div>
+            <a class="button button--secondary home-workflow-link" href="monitor.html">Open monitor preview</a>
+          </section>
+
+          <section class="home-tab-panel home-status-panel" id="home-panel-status" role="tabpanel" aria-labelledby="home-tab-status" tabindex="0" data-home-panel-content="status" hidden>
+            <p class="eyebrow">Early-stage project</p>
+            <h2>Initial target versions</h2>
+            <p>Windows 10 and Windows 11 are initial targets; compatibility is unverified.</p>
+            <p>Linux is planned for future evaluation.</p>
+            <p>AI model providers are illustrative here; this website sends no model requests.</p>
+            <a class="text-link" href="../guide.html#compatibility">Project guide</a>
+          </section>
+          <p class="home-tab-status" role="status" aria-live="polite" data-home-tab-status></p>
+        </section>
+      </main>
+
+      <aside class="home-right" aria-labelledby="home-right-title">
+        <div class="home-global-actions">
+          <a class="button button--secondary" href="https://github.com/KingsleyHK0323/ShadowPlayer/releases" target="_blank" rel="noopener noreferrer">
+            <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#download"></use></svg><span>Check for updates</span>
+          </a>
+          <a class="button button--quiet" href="https://github.com/KingsleyHK0323/ShadowPlayer" target="_blank" rel="noopener noreferrer">
+            <span class="home-star-mark" aria-hidden="true">☆</span><span>Star on GitHub</span>
+          </a>
+        </div>
+
+        <section class="home-right-panel" id="home-right-panel">
+          <div class="home-right-heading">
+            <p class="eyebrow">Home</p>
+            <h2 id="home-right-title">Quick links</h2>
+          </div>
+          <div data-home-right-content="quick">
+            <a class="home-quick-link" href="../usage-guide.html"><span>Read the user guide</span><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#arrow"></use></svg></a>
+            <a class="home-quick-link" href="https://discord.gg/aaUQVJeCgC" target="_blank" rel="noopener noreferrer"><span>Discord Community</span><span aria-hidden="true">↗</span></a>
+            <a class="home-quick-link" href="https://github.com/KingsleyHK0323/ShadowPlayer/issues/new" target="_blank" rel="noopener noreferrer"><span>Report an issue</span><span aria-hidden="true">↗</span></a>
+          </div>
+          <div class="home-recent-empty" data-home-right-content="recent" hidden>
+            <span class="home-empty-mark" aria-hidden="true">—</span>
+            <h3>No recent learning projects</h3>
+            <p>This website preview has no Windows app project history.</p>
+          </div>
+        </section>
+      </aside>
+
+      <footer class="home-policy-bar">
+        <span>ShadowPlayer</span>
+        <nav aria-label="Footer policies">
+          <a href="../legal.html#terms">Terms of use</a>
+          <a href="../legal.html#privacy">Privacy policy</a>
+          <a href="../legal.html#cookies">Cookie policy</a>
+          <a href="../legal.html#disclaimer">Disclaimer</a>
+        </nav>
+        <p>This is a visual website prototype. It does not operate the Windows application.</p>
+      </footer>
     </div>
-
-    <footer class="app-statusbar">
-      <span><i class="status-dot" aria-hidden="true"></i><span data-live-status>Prototype interactions only</span></span>
-      <span class="statusbar-right">Windows desktop shell <span aria-hidden="true">·</span> responsive web handoff</span>
-    </footer>
   </div>
-
-  <dialog class="feature-dialog" id="feature-dialog" aria-labelledby="dialog-title">
-    <form method="dialog" class="dialog-card">
-      <button class="dialog-close" type="button" data-dialog-close aria-label="Close dialog">×</button>
-      <p class="eyebrow" data-dialog-kicker>PROTOTYPE DETAIL</p>
-      <h2 id="dialog-title" data-dialog-title>Feature detail</h2>
-      <p class="dialog-copy" data-dialog-copy></p>
-      <div class="dialog-note">
-        <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#shield"></use></svg>
-        <p data-dialog-note></p>
-      </div>
-      <div class="dialog-actions">
-        <button class="button button--primary" type="button" data-dialog-close>Close preview</button>
-      </div>
-    </form>
-  </dialog>
-
-  <div class="toast" role="status" aria-live="polite" data-toast hidden></div>
+  <!-- Modified by: OpenAI-Codex -->
 </body>
 </html>

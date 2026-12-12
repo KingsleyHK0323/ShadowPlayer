@@ -152,6 +152,7 @@ html[data-radius] .panel { --p-r: var(--r-md); }
 :root, .ground-base, .ground-surface, .ground-inverse {
   --line: color-mix(in oklab, var(--ink) 11%, transparent);
   --line-strong: color-mix(in oklab, var(--ink) 20%, transparent);
+  --control-edge: color-mix(in srgb, var(--ink) 50%, var(--bg));
   /* effects (fx.js) and UI fragments (assets/ui) take the colours of the ground they sit on */
   --fx-bg: var(--bg); --fx-surface: var(--surface); --fx-ink: var(--ink); --fx-muted: var(--muted);
   --fx-accent: var(--accent); --fx-accent-ink: var(--accent-ink);
@@ -435,8 +436,8 @@ main > :is(.hero, .section--hero) {
 /* an inverted primary (the action is the ground's ink: a brand band, a lit ground): its hover steps toward the ground, as the filled one steps toward the ink */
 .ground-brand .btn--primary:hover { background: color-mix(in oklab, var(--action) 88%, var(--bg)); }
 /* the ground's own colour with a clear border: never grey on grey, readable on an effect too */
-.btn--secondary { background: var(--bg); color: var(--ink); border-color: var(--line-strong); }
-.btn--secondary:hover { background: color-mix(in oklab, var(--bg) 94%, var(--ink)); border-color: color-mix(in oklab, var(--ink) 35%, transparent); }
+.btn--secondary { background: var(--bg); color: var(--ink); border-color: var(--control-edge); }
+.btn--secondary:hover { background: color-mix(in oklab, var(--bg) 94%, var(--ink)); border-color: var(--control-edge); }
 .btn--sm { height: var(--btn-h-sm); padding: 0 var(--s-4); font-size: var(--t-small); }
 html[data-buttons="pill"] { --r-btn: 999px; }
 html[data-buttons="block"] { --r-btn: 2px; --btn-h: 48px; }
@@ -686,10 +687,9 @@ html:not([data-tone="dark"]) :is(.frame--cta, .frame--lit, .footer--statement) {
 .nav__expand { display: none; }
 .nav__actions { display: flex; align-items: center; gap: var(--s-4); flex: none; }
 .locale-picker { display: inline-flex; align-items: center; gap: var(--s-2); color: var(--muted); font-size: var(--t-small); white-space: nowrap; }
-.locale-picker select { min-height: 44px; max-width: 9rem; padding: 0 var(--s-2); border: 1px solid var(--line); border-radius: var(--r-btn); background: var(--bg); color: var(--ink); }
-.locale-status { flex: 1 1 100%; max-width: 22rem; color: var(--muted); font-size: var(--t-small); line-height: 1.35; overflow-wrap: anywhere; }
-.locale-status:empty { display: none; }
-.nav__actions:has(.locale-status:not(:empty)) { flex-wrap: wrap; }
+.locale-picker select { min-height: 44px; max-width: 9rem; padding: 0 var(--s-2); border: 1px solid var(--control-edge); border-radius: var(--r-btn); background: var(--bg); color: var(--ink); }
+.locale-status { position: fixed; z-index: 1200; inset-block-start: max(1rem, env(safe-area-inset-top, 0px)); inset-inline-end: 1rem; box-sizing: border-box; width: max-content; max-width: min(22rem, calc(100vw - 2rem)); margin: 0; padding: .65rem .85rem; border: 1px solid var(--control-edge); border-radius: var(--r-btn); background: var(--card, var(--surface)); color: var(--ink); box-shadow: 0 10px 30px rgba(0, 0, 0, .16); font-size: var(--t-small); line-height: 1.35; overflow-wrap: anywhere; pointer-events: none; }
+.locale-status:empty { opacity: 0; }
 /* the bar's button: the page's primary at the one button height (44, 48 with data-buttons="block"; ST-09) */
 .nav__actions .btn { height: var(--btn-h); padding-inline: var(--s-5); font-size: 15px; }
 .nav__actions > .nav__link { padding-inline: var(--s-2); }
@@ -721,7 +721,7 @@ html:not([data-tone="dark"]) :is(.frame--cta, .frame--lit, .footer--statement) {
   /* the menu button takes the secondary button's look on a 44px tap area */
   .nav__toggle {
     display: inline-grid; place-items: center; margin-left: auto; width: 44px; height: 44px; border-radius: var(--r-btn);
-    border: 1px solid var(--line-strong); background: transparent; color: var(--ink); cursor: pointer; flex: none;
+    border: 1px solid var(--control-edge); background: transparent; color: var(--ink); cursor: pointer; flex: none;
   }
   .nav.is-open .nav__links {
     display: flex; flex-direction: column; position: fixed; top: var(--nav); left: 0; right: 0; bottom: 0;
@@ -862,11 +862,11 @@ html[dir="rtl"] .nav__link::before, html[dir="rtl"] .nav__link[aria-current="pag
 /* ---------------------------------------------------------------- tabs */
 .tabs { display: flex; flex-wrap: wrap; gap: var(--s-2); }
 .tab {
-  height: var(--btn-h-sm); padding: 0 var(--s-4); border-radius: var(--r-btn); border: 1px solid var(--line);
+  height: var(--btn-h-sm); padding: 0 var(--s-4); border-radius: var(--r-btn); border: 1px solid var(--control-edge);
   background: transparent; color: var(--muted); font-size: var(--t-small); font-weight: 500; cursor: pointer;
   transition: background-color var(--dur) var(--ease), color var(--dur) var(--ease), border-color var(--dur) var(--ease);
 }
-.tab:hover { color: var(--ink); border-color: var(--line-strong); }
+.tab:hover { color: var(--ink); border-color: var(--control-edge); }
 .tab[aria-selected="true"] { background: var(--ink); color: var(--bg); border-color: var(--ink); }
 /* the panel shown at load is there on the first frame (MO-62); system.js fades a chosen one in */
 [role="tabpanel"][hidden] { display: none; }
@@ -904,8 +904,8 @@ html[dir="rtl"] .nav__link::before, html[dir="rtl"] .nav__link[aria-current="pag
                  margin-top: var(--s-8); padding-top: var(--s-5); border-top: 1px solid var(--line);
                  font-size: var(--t-label); color: var(--muted); }
 .socials { display: flex; gap: var(--s-2); }
-.socials a { display: inline-grid; place-items: center; width: 36px; height: 36px; border-radius: 999px; border: 1px solid var(--line); color: var(--ink); }
-.socials a:hover { border-color: var(--line-strong); }
+.socials a { display: inline-grid; place-items: center; width: 36px; height: 36px; border-radius: 999px; border: 1px solid var(--control-edge); color: var(--ink); }
+.socials a:hover { border-color: var(--control-edge); }
 .socials svg, .socials img, .socials .icon-mono { width: var(--icon); height: var(--icon); }
 /* a brand mark in the text colour (icons.mjs --mono prints these): the SVG is a mask, so it
    follows currentColor on every ground. The mask image is set in the tag's style attribute. */
@@ -1094,10 +1094,6 @@ html[data-buttons] .btn--xl::after { width: 0.6em; height: 0.6em; }
   .nav.is-open .nav__actions .locale-picker select {
     width: min(18rem, calc(100% - 6rem)); min-width: 0; max-width: 100%;
   }
-  .nav.is-open .nav__actions .locale-status {
-    box-sizing: border-box; display: block; min-width: 0; width: 100%; max-width: 100%;
-    overflow-wrap: anywhere;
-  }
 }
 
 /* ---------------------------------------------------------------- photographs
@@ -1275,7 +1271,7 @@ main > .photo-band--hero:first-child > .photo-band__text { padding-top: calc(var
 .form > :is(.field--full, .btn-row, p) { grid-column: 1 / -1; }
 .field { display: grid; gap: var(--s-2); font-size: var(--t-small); font-weight: 500; }
 .field :is(input, select, textarea) {
-  width: 100%; height: var(--btn-h); padding: 0 var(--s-3); border: 1px solid var(--line-strong); border-radius: var(--r-sm);
+  width: 100%; height: var(--btn-h); padding: 0 var(--s-3); border: 1px solid var(--control-edge); border-radius: var(--r-sm);
   background: var(--bg); color: var(--ink); font: 400 var(--t-body)/1.4 var(--font-text);
 }
 .field textarea { height: auto; min-height: 120px; padding-block: var(--s-3); resize: vertical; }

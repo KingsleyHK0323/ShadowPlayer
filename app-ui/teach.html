@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" href="../assets/brand/shadowplayer-app-icon-96.png" type="image/png">
+  <meta name="theme-color" content="#000000">
+  <meta name="author" content="OpenAI-Codex">
+  <meta name="description" content="A local visual demonstration of the ShadowPlayer Teach interface.">
+  <title>ShadowPlayer</title>
+  <link rel="stylesheet" href="app.css">
+  <link rel="stylesheet" href="feature-pages.css">
+  <script src="feature-pages.js" defer></script>
+  <script type="module" src="../assets/i18n-boot.js"></script>
+  <!-- OpenAI-Codex -->
+</head>
+<body data-locale-flow data-feature-screen="teach">
+  <div class="app-window feature-window">
+    <header class="window-bar"><div class="window-brand"><img src="../assets/brand/shadowplayer-app-icon-96.png" alt="" width="22" height="22"><span>ShadowPlayer</span><span class="window-context">Desktop preview</span></div><div class="window-controls" aria-hidden="true"><span class="window-control window-control--minimize"></span><span class="window-control window-control--maximize"></span><span class="window-control window-control--close">×</span></div></header>
+    <a class="skip-link" href="#screen-main">Skip to content</a>
+    <div class="feature-shell">
+      <aside class="feature-sidebar">
+        <a class="feature-brand" href="index.html"><img src="../assets/brand/shadowplayer-app-icon-96.png" alt="" width="34" height="34"><span>ShadowPlayer</span></a>
+        <nav class="feature-app-menu" aria-label="Home navigation">
+          <a href="index.html">Home</a><a href="monitor.html">Observe</a><a href="teach.html" aria-current="page">Teach</a><a href="imitate.html">Imitate</a><a href="ai-assist.html" aria-label="AI assist, optional">AI assist</a><a href="learning-data.html">Learning data</a>
+        </nav>
+        <a class="feature-guide-link" data-feature="nav-teach" href="../features/nav-teach.html">Open feature guide</a>
+      </aside>
+      <main class="feature-main" id="screen-main" tabindex="-1">
+        <div class="feature-locale-row"><p>Preview links open feature guides; they do not operate the Windows application.</p><div class="locale-host" data-locale-host></div></div>
+        <header class="feature-screen-heading"><div><p class="eyebrow">Teach</p><h1>Teach a sample route</h1><p>Build a synthetic action sequence with the controls below.</p></div><span class="feature-demo-boundary">Demo only · no game input or model request</span></header>
+        <section class="feature-workspace teach-workspace" aria-labelledby="teach-title">
+          <div class="feature-workspace-heading"><h2 id="teach-title">Recorded action sequence</h2><p class="feature-state" data-teach-status role="status" aria-live="polite">No sample actions yet.</p></div>
+          <div class="feature-controls" role="group" aria-label="Demonstration controls">
+            <button class="button button--primary" type="button" data-teach-start>Start demonstration</button>
+            <button class="button button--secondary" type="button" data-teach-stop disabled>Stop demonstration</button>
+            <button class="button button--quiet" type="button" data-teach-clear>Clear sequence</button>
+          </div>
+          <div class="teach-layout">
+            <div class="teach-scene" aria-label="Illustrative Signal Catch scene. No game is connected.">
+              <div class="teach-signal" data-teach-signal aria-hidden="true"></div>
+              <div class="teach-player" data-teach-player aria-hidden="true"><span></span></div>
+              <span class="teach-scene-label" aria-hidden="true">Signal Catch</span>
+            </div>
+            <section class="teach-action-panel" aria-labelledby="teach-actions-title">
+              <h3 id="teach-actions-title">Add a sample action</h3>
+              <div class="teach-action-buttons">
+                <button class="button button--quiet" type="button" data-teach-action="Move right" disabled>Move right</button>
+                <button class="button button--quiet" type="button" data-teach-action="Jump" disabled>Jump</button>
+                <button class="button button--quiet" type="button" data-teach-action="Interact" disabled>Interact</button>
+              </div>
+              <ol class="teach-action-list" data-teach-list aria-label="Recorded action sequence" aria-live="off"><li class="teach-empty">No sample actions yet.</li></ol>
+            </section>
+          </div>
+          <p class="feature-boundary-note">This is a visual website prototype. It does not operate the Windows application.</p>
+        </section>
+      </main>
+    </div>
+    <footer class="app-statusbar"><span><i class="status-dot" aria-hidden="true"></i><span data-page-status>Prototype interactions only</span></span><span class="statusbar-right">Windows desktop shell <span aria-hidden="true">·</span> responsive web handoff</span></footer>
+  </div>
+  <!-- Modified by: OpenAI-Codex -->
+</body>
+</html>
