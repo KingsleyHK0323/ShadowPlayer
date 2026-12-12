@@ -38,6 +38,68 @@ class HumanInputTests(unittest.TestCase):
         self.assertEqual([(item.key, item.pressed) for item in during_press.events], [("Right", True)])
         self.assertEqual([(item.key, item.pressed) for item in after_release.events], [("Right", False)])
 
+    def test_short_press_and_release_between_frames_keeps_one_action_label(self):
+        timeline = HumanInputTimeline()
+        timeline.activate()
+        timeline.sample(3.00, -80, 120)
+        timeline.record_key("Right", True, 3.02)
+        timeline.record_key("Right", False, 3.04)
+
+        next_frame = timeline.sample(3.05, -76, 120)
+
+        self.assertEqual(next_frame.action, 1)
+        self.assertEqual([(event.key, event.pressed) for event in next_frame.events],
+                         [("Right", True), ("Right", False)])
+        self.assertEqual(timeline.sample_count, 2)
+        with self.assertRaisesRegex(ValueError, "timestamps must increase"):
+            timeline.sample(3.05, -76, 120)
+        self.assertEqual(timeline.sample_count, 2)
+        following_frame = timeline.sample(3.06, -74, 120)
+        self.assertEqual((following_frame.action, following_frame.events), (0, ()))
+        self.assertEqual((timeline.event_count, timeline.sample_count), (2, 3))
+
+    def test_opposite_unobserved_taps_in_one_interval_remain_ambiguous(self):
+        timeline = HumanInputTimeline()
+        timeline.activate()
+        timeline.sample(3.50, 0, 100)
+        for offset, key in ((0.01, "Left"), (0.03, "Right")):
+            timeline.record_key(key, True, 3.50 + offset)
+            timeline.record_key(key, False, 3.50 + offset + 0.01)
+        sample = timeline.sample(3.55, 0, 100)
+        self.assertEqual(sample.action, 0)
+        self.assertEqual(len(sample.events), 4)
+        self.assertEqual(timeline.sample_count, 2)
+
+    def test_new_short_tap_after_a_held_key_was_observed_is_preserved(self):
+        timeline = HumanInputTimeline()
+        timeline.activate()
+        timeline.sample(3.70, 0, 100)
+        timeline.record_key("Right", True, 3.71)
+        held = timeline.sample(3.72, 0, 100)
+        self.assertEqual(held.action, 1)
+
+        timeline.record_key("Right", False, 3.73)
+        timeline.record_key("Right", True, 3.74)
+        timeline.record_key("Right", False, 3.75)
+        tapped = timeline.sample(3.76, 0, 100)
+        self.assertEqual(tapped.action, 1)
+        self.assertEqual([(event.key, event.pressed) for event in tapped.events],
+                         [("Right", False), ("Right", True), ("Right", False)])
+
+    def test_stop_clears_unpaired_press_before_the_next_teach_round(self):
+        timeline = HumanInputTimeline()
+        timeline.activate()
+        timeline.sample(4.00, 10, 100)
+        timeline.record_key("Left", True, 4.01)
+        timeline.clear()
+
+        self.assertEqual((timeline.event_count, timeline.sample_count), (0, 0))
+        with self.assertRaises(RuntimeError):
+            timeline.record_key("Left", False, 4.02)
+        timeline.activate()
+        fresh = timeline.sample(5.00, 20, 100)
+        self.assertEqual((fresh.action, fresh.events), (0, ()))
+
     def test_simultaneous_opposite_keys_and_repeat_events(self):
         timeline = HumanInputTimeline()
         timeline.activate()

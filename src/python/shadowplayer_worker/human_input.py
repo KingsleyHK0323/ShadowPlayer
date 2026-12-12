@@ -24,7 +24,7 @@ class AlignedSample:
 
 
 class HumanInputTimeline:
-    """Pair captured numeric observations with key state at capture time."""
+    """Pair captured numeric observations with held keys and one-frame taps."""
 
     EVENT_CAPACITY = 4096
     PENDING_CAPACITY = 512
@@ -127,14 +127,25 @@ class HumanInputTimeline:
         if self._last_sample_at is not None and timestamp <= self._last_sample_at:
             raise ValueError("Observation timestamps must increase")
         included = []
+        press_since_neutral = set()
+        completed_taps = set()
         while self._pending and self._pending[0].timestamp <= timestamp:
             event = self._pending.popleft()
             included.append(event)
             if event.pressed:
+                if event.key not in self._observed:
+                    press_since_neutral.add(event.key)
                 self._observed.add(event.key)
             else:
+                if event.key in self._observed:
+                    if event.key in press_since_neutral:
+                        completed_taps.add(event.key)
+                        press_since_neutral.discard(event.key)
                 self._observed.discard(event.key)
         action = int("Right" in self._observed) - int("Left" in self._observed)
+        if not self._observed and len(completed_taps) == 1:
+            key = next(iter(completed_taps))
+            action = 1 if key == "Right" else -1
         sample = AlignedSample(timestamp, float(dx), float(dy), action, tuple(included))
         self._samples.append(sample)
         self._last_sample_at = timestamp

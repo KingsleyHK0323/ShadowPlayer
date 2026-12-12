@@ -1,5 +1,11 @@
 # Change Log
 
+## 2026-12-13 — Phase 32 Teach short-press alignment
+
+- Label a complete single-direction press/release pulse that falls between two captures on the next observation exactly once. Keep an unobserved pulse neutral when both directions occur in the interval and no key remains held.
+- Keep key transitions bounded and consume each transition once; strictly increasing capture timestamps prevent duplicate samples. The existing Stop/focus-loss path clears pending transitions, pressed-key state, and canvas observation history.
+- Use offline synthetic traces to reproduce the original zero-label case, verify stop/restart isolation, train PlayStyle, export/reload the learning ZIP, and compare Imitate predictions. Run 56 targeted tests (56 passed); no GUI or real input/capture was used. <!-- OpenAI-Codex -->
+
 ## 2026-12-13 — Learning-data tree context menu and reparse checks
 
 - Add a supplemental right-click menu to the learning-data tree. It selects the row under the pointer, reuses the visible action buttons, and clears stale selection without opening a menu on blank space. No custom shortcuts were added.

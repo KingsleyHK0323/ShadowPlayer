@@ -36,12 +36,12 @@ The grid baseline uses synthetic data. Signal Catch below can learn from manual 
 From the Source_Code directory on Windows, run `python src/python/shadowplayer_worker/worker.py --visual-play`. The preview was tested with Python 3.14, Tk and Pillow 13.0.0. Visual modes require Pillow with Windows window capture support.
 
 1. Choose **Manual** and move the paddle with the left and right arrows. Catch ten falling signals.
-2. Choose **Teach** and play a complete round. If a demonstration already exists, confirm before replacing it. The app samples relative positions from canvas pixels and pairs each observed action with left/right key press and release events using the frame's monotonic capture timestamp. The detailed event journal is bounded and memory-only; sampled state/action examples stay in memory until you choose to export them. Training requires at least 12 samples and two distinct actions.
+2. Choose **Teach** and play a complete round. If a demonstration already exists, confirm before replacing it. The app samples relative positions from canvas pixels and aligns left/right key transitions to monotonic frame-capture timestamps. A single-direction tap completed between consecutive captures labels the next observation once; if both directions are tapped and no key remains held at that capture, the ambiguous sample stays neutral. Repeated or stale capture timestamps stop recording instead of adding the same observation twice. The detailed event journal is bounded and memory-only; sampled state/action examples stay in memory until you choose to export them. Training requires at least 12 samples and two distinct actions.
 3. Choose **Imitate** to see the nearest-neighbor model play. It stays still when evidence is insufficient. **Visual rule** is a separate color-tracking baseline. Compare catches, travel, direction changes and duration.
 4. Press **Esc**, select **Stop**, or move focus away to stop. The controller moves only this game's paddle and sends no system input.
 5. Use **Export learning data…** to save a new ZIP before closing. **Load learning data…** validates the package before replacing the demonstration. Select **Imitate** to use it. Unsaved samples disappear on close. The package contains gameplay observations, timing and actions without raw screenshots. Keep it private.
 
-Each non-manual mode starts its canvas observer only after you select that mode. A dedicated in-process capture thread requests only this canvas window and keeps the Tk interface responsive. The session keeps up to eight numeric position and movement observations in memory and detects estimated catch/miss transitions from visible signal resets. The Visual rule uses a motion estimate with at most 50 ms of look-ahead. Stop, Esc, focus loss, window close, malformed frames, exceptions, or a capture/frame gap over 100 ms clears this short-term memory and stops the round. Late images are discarded and closed. The observer adds no desktop-wide capture or system input. Teach records only keys delivered to this canvas; it does not capture mouse position or read input from other applications.
+Each non-manual mode starts its canvas observer only after you select that mode. A dedicated in-process capture thread requests only this canvas window and keeps the Tk interface responsive. The session keeps up to eight numeric position and movement observations in memory and detects estimated catch/miss transitions from visible signal resets. The Visual rule uses a motion estimate with at most 50 ms of look-ahead. Stop, Esc, focus loss, window close, malformed frames, exceptions, or a capture/frame gap over 100 ms clears the observation history, pending key transitions, and pressed-key state, then stops the round. Late images are discarded and closed. The observer adds no desktop-wide capture or system input. Teach records only keys delivered to this canvas; it does not capture mouse position or read input from other applications. <!-- OpenAI-Codex -->
 
 ### Windows app shell — six integrated pages
 
@@ -292,6 +292,8 @@ For the 2026-12-13 Phase 31 A4 package checks, `python -B -m unittest tests.pyth
 
 For the 2026-12-13 Learning data workspace, `python -B -m unittest tests.python.test_learning_workspace tests.python.test_learning_package tests.python.test_scope_preview` ran 40 tests: 39 passed and one Windows symlink-creation test was skipped because the environment denied the required privilege. Synthetic checks cover explicit-root boundaries, malformed JSON/JSONL text editing and diagnostics, line-ending/BOM preservation, external-change save conflicts, no-overwrite file operations, folder import/export, recoverable delete/restore, mocked reparse-point rejection, and mocked tree-menu selection/blank-space behavior. Python AST parsing and import of the UI module passed without creating Tk. The rendered Windows interface, minimum-size layout, 200% scaling, Narrator/NVDA, and physical symlink/junction behavior could not be accepted in this code-only run. <!-- OpenAI-Codex -->
 
+For the 2026-12-13 Phase 32 Teach short-press alignment, `python -B -m unittest tests.python.test_human_input tests.python.test_teach_recording_roundtrip tests.python.test_visual_play tests.python.test_play_style tests.python.test_learning_package tests.python.test_scope_preview` passed 56/56 tests. A regression test first reproduced the gap: a Right press/release between captures produced action `0` despite two input events. The fix assigns one completed single-direction tap to the next observation once, keeps conflicting pulses neutral, and preserves the existing Stop/focus-loss clear path. A synthetic 25-observation demonstration with 48 transitions trained and round-tripped through the learning ZIP; imitation predictions matched before and after (`[1, -1, null]`). No GUI, real input, screen capture, game, runner, or workflow was used. <!-- OpenAI-Codex -->
+
 ## Project layout
 
 ```text
@@ -315,6 +317,8 @@ Source_Code/
 └── tests/python/
     ├── test_mock_app.py
     ├── test_learning_workspace.py
+    ├── test_human_input.py
+    ├── test_teach_recording_roundtrip.py
     └── test_imitation_learning.py
 ```
 
