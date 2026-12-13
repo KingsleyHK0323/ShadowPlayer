@@ -24,6 +24,8 @@ from shadowplayer_worker.scope_preview import (
     UI_TEST_SCREEN2_ARGUMENT, UI_TEST_SCREEN2_GEOMETRY, UI_TEST_SCREEN2_TITLE,
     app_preferences_path, confirmed_learning_candidate, confirmed_package_replacement,
     format_example_removal_status,
+    format_learning_candidate_preview, format_visual_bundle_preview,
+    format_visual_example_action, learning_io_preflight_actions,
     focus_was_lost, foreground_application_is_current, foreground_scope_is_current,
     authorized_source_is_current, authorized_monitor_snapshot, preview_delivery_is_current,
     authorize_ai_transport, ai_result_scope_is_current, format_ai_result,
@@ -37,8 +39,10 @@ from shadowplayer_worker.scope_preview import (
 )
 from shadowplayer_worker.learning_package import (
     load_package, save_package, prepare_package_preview, save_package_preview,
+    prepare_learning_bundle_preview, load_learning_project_bytes,
 )
 from shadowplayer_worker.play_style import PlayStyle
+from shadowplayer_worker.visual_teaching import VisualExample, VisualFeature
 
 
 class ScopeTests(unittest.TestCase):
@@ -677,22 +681,57 @@ class ScopeTests(unittest.TestCase):
 
         for name in ("load_model", "load_recent_project"):
             calls = call_names(nested[name])
-            self.assertIn("askokcancel", calls)
-            self.assertIn("confirmed_learning_candidate", calls)
-            self.assertIn("replace_learning_model", calls)
-            candidate_line = min(
+            self.assertIn("prepare_learning_file_dialog", calls)
+            self.assertIn("load_local_learning_package", calls)
+            self.assertIn("apply_learning_candidate", calls)
+            self.assertNotIn("askokcancel", calls)
+            self.assertNotIn("confirmed_learning_candidate", calls)
+            self.assertNotIn("replace_learning_model", calls)
+            preflight_line = min(
                 node.lineno for node in ast.walk(nested[name])
-                if isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Name)
-                and node.func.id == "confirmed_learning_candidate"
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                and node.func.id == "prepare_learning_file_dialog"
             )
-            replace_line = min(
+            load_line = min(
                 node.lineno for node in ast.walk(nested[name])
-                if isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Name)
-                and node.func.id == "replace_learning_model"
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                and node.func.id == "load_local_learning_package"
             )
-            self.assertLess(candidate_line, replace_line)
+            apply_line = min(
+                node.lineno for node in ast.walk(nested[name])
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                and node.func.id == "apply_learning_candidate"
+            )
+            self.assertLess(preflight_line, load_line)
+            self.assertLess(load_line, apply_line)
+
+        apply_candidate = nested["apply_learning_candidate"]
+        apply_calls = [node for node in ast.walk(apply_candidate) if isinstance(node, ast.Call)]
+        confirm_lines = sorted(
+            node.lineno for node in apply_calls
+            if isinstance(node.func, ast.Attribute) and node.func.attr == "askokcancel"
+        )
+        self.assertEqual(len(confirm_lines), 2)
+        mutation_lines = sorted(
+            node.lineno for node in apply_calls
+            if (isinstance(node.func, ast.Name)
+                and node.func.id in ("replace_learning_model", "_install_visual_import"))
+            or (isinstance(node.func, ast.Name) and node.func.id == "clear")
+        )
+        self.assertEqual(len(mutation_lines), 4)
+        self.assertLess(confirm_lines[0], min(mutation_lines[:3]))
+        self.assertLess(confirm_lines[1], mutation_lines[3])
+        legacy_confirmation = next(
+            node for node in apply_calls
+            if isinstance(node.func, ast.Name)
+            and node.func.id == "confirmed_learning_candidate"
+        )
+        self.assertLess(confirm_lines[1], legacy_confirmation.lineno)
+        legacy_replace = max(
+            node.lineno for node in apply_calls
+            if isinstance(node.func, ast.Name) and node.func.id == "replace_learning_model"
+        )
+        self.assertLess(legacy_confirmation.lineno, legacy_replace)
 
         replacement_function = nested["replace_learning_model"]
         replacement_call = next(
@@ -1128,6 +1167,173 @@ class ScopeTests(unittest.TestCase):
         self.assertIsNone(result.model_action)
         self.assertIn("TemporalImitation prediction: Unknown", format_analysis(result))
         self.assertIn("did not advance or reset", format_analysis(result))
+
+    def test_learning_file_preflight_stops_teaching_then_pauses_without_resume(self):
+        self.assertEqual(learning_io_preflight_actions("stopped", False, False), ())
+        self.assertEqual(learning_io_preflight_actions("stopped", False, True), ("pause_preview",))
+        self.assertEqual(
+            learning_io_preflight_actions("recording", True, True),
+            ("stop_visual_teaching", "pause_preview"),
+        )
+        self.assertEqual(
+            learning_io_preflight_actions("paused", False, True),
+            ("stop_visual_teaching", "pause_preview"),
+        )
+
+        source = Path(__file__).resolve().parents[2] / "src" / "python" / "shadowplayer_worker" / "scope_preview.py"
+        module = ast.parse(source.read_text(encoding="utf-8"))
+        main = next(node for node in module.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        nested = {node.name: node for node in ast.walk(main)
+                  if isinstance(node, ast.FunctionDef)}
+        prepare = nested["prepare_learning_file_dialog"]
+        calls = [node for node in ast.walk(prepare) if isinstance(node, ast.Call)]
+        action_call = next(node for node in calls
+                           if isinstance(node.func, ast.Name)
+                           and node.func.id == "learning_io_preflight_actions")
+        self.assertEqual(len(action_call.args), 3)
+        for action in ("stop_visual_teaching", "pause_monitoring"):
+            self.assertTrue(any(
+                isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                and node.func.id == action
+                for node in calls
+            ))
+
+        for name, dialog_name in (
+            ("load_model", "askopenfilename"),
+            ("load_visual_project", "askopenfilename"),
+            ("export_visual_project", "asksaveasfilename"),
+            ("export_selected", "asksaveasfilename"),
+        ):
+            body = nested[name]
+            lines = {node.lineno: node for node in ast.walk(body) if isinstance(node, ast.Call)}
+            preflight_line = min(
+                line for line, node in lines.items()
+                if isinstance(node.func, ast.Name)
+                and node.func.id == "prepare_learning_file_dialog"
+            )
+            dialog_line = min(
+                line for line, node in lines.items()
+                if isinstance(node.func, ast.Attribute) and node.func.attr == dialog_name
+            )
+            self.assertLess(preflight_line, dialog_line, name)
+        self.assertNotIn("start_monitoring", {
+            node.func.id for node in ast.walk(nested["load_model"])
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+        })
+        self.assertLess(
+            min(node.lineno for node in ast.walk(nested["load_recent_project"])
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                and node.func.id == "prepare_learning_file_dialog"),
+            min(node.lineno for node in ast.walk(nested["load_recent_project"])
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                and node.func.id == "load_local_learning_package"),
+        )
+
+    def test_visual_bundle_preview_uses_validated_rows_and_shared_region_grouping(self):
+        feature = VisualFeature(
+            luma_grid=(100,) * 384,
+            chroma_grid=(60, 60) * 24,
+            aspect_ratio_milli=1000,
+            mean_luminance_q255=100,
+            contrast_q255=20,
+        )
+        bounds = (0.1, 0.2, 0.3, 0.4)
+        rows = tuple(
+            VisualExample(
+                example_id=index,
+                feature=feature,
+                label_id=1 if index < 3 else 2,
+                confirmed_label="Menu" if index < 3 else "Play",
+                relative_time_ms=0,
+                segment_id=index,
+                action=None,
+                normalized_region=bounds,
+                input_source="no_action",
+            )
+            for index in range(1, 5)
+        )
+        plan = prepare_learning_bundle_preview(
+            None, source_category="unknown", consent_scope="this_local_export_only",
+            sample_sources=(), visual_examples=rows,
+        )
+        text = format_visual_bundle_preview(plan)
+        self.assertIn("4 visual example(s) · 1 region group(s)", text)
+        self.assertIn("PlayStyle row(s)", text)
+        self.assertIn("Labels: Menu, Play", text)
+        self.assertIn("Source category: unknown (describes PlayStyle rows only)", text)
+
+        candidate = load_learning_project_bytes(plan.data)
+        candidate_text = format_learning_candidate_preview(candidate, "visual.zip", "Temporal")
+        self.assertIn("Visual teaching: 4 reviewed example(s) across 1 region group(s)", candidate_text)
+        self.assertIn("Current selected imitation strategy remains Temporal", candidate_text)
+        self.assertIsNone(candidate.play_style)
+        self.assertNotIn("Visual-only", candidate_text)
+
+        model = PlayStyle()
+        for index in range(20):
+            action = -1 if index < 10 else 1
+            model.record(index / 30, action * 40, 8, action)
+        self.assertTrue(model.train())
+        mixed_plan = prepare_learning_bundle_preview(
+            model, source_category="manual_keyboard",
+            consent_scope="this_local_export_only",
+            sample_sources=("manual_keyboard",) * model.sample_count,
+            visual_examples=rows,
+        )
+        mixed_text = format_visual_bundle_preview(mixed_plan)
+        self.assertIn("20 PlayStyle row(s) · 0 temporal row(s) · 4 visual example(s)", mixed_text)
+        self.assertIn("Source category: manual_keyboard (describes PlayStyle rows only)", mixed_text)
+        mixed_candidate = load_learning_project_bytes(mixed_plan.data)
+        mixed_candidate_text = format_learning_candidate_preview(
+            mixed_candidate, "mixed.zip", "PlayStyle",
+        )
+        self.assertIn("PlayStyle: 20 row(s)", mixed_candidate_text)
+        self.assertIn("Temporal mapping: 0 row(s); temporal policy: not included", mixed_candidate_text)
+        self.assertIn("Visual teaching: 4 reviewed example(s) across 1 region group(s)", mixed_candidate_text)
+        self.assertIn("Current selected imitation strategy remains PlayStyle", mixed_candidate_text)
+
+        changed = rows[:-1] + (replace(rows[-1], action=0.5, input_source="controller"),)
+        with self.assertRaisesRegex(ValueError, "validated ZIP rows"):
+            format_visual_bundle_preview(plan, changed)
+        self.assertEqual(format_visual_example_action(None, "no_action"), "No action label")
+        self.assertIn("Explicit neutral 0.000", format_visual_example_action(0.0, "keyboard"))
+
+    def test_monitor_scroll_container_and_ttk_checkbox_options_are_static_safe(self):
+        source = Path(__file__).resolve().parents[2] / "src" / "python" / "shadowplayer_worker" / "scope_preview.py"
+        module = ast.parse(source.read_text(encoding="utf-8"))
+        main = next(node for node in module.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        calls = [node for node in ast.walk(main) if isinstance(node, ast.Call)]
+        checkbuttons = [
+            node for node in calls
+            if isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "ttk"
+            and node.func.attr == "Checkbutton"
+        ]
+        self.assertTrue(checkbuttons)
+        for call in checkbuttons:
+            self.assertFalse({keyword.arg for keyword in call.keywords} & {"wraplength", "justify"})
+        scrollbars = [
+            node for node in calls
+            if isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "ttk"
+            and node.func.attr == "Scrollbar"
+        ]
+        orientations = {
+            keyword.value.value for node in scrollbars for keyword in node.keywords
+            if keyword.arg == "orient" and isinstance(keyword.value, ast.Constant)
+        }
+        self.assertTrue({"horizontal", "vertical"}.issubset(orientations))
+        self.assertTrue(any(
+            isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "minsize"
+            and len(node.args) == 2
+            and [arg.value for arg in node.args if isinstance(arg, ast.Constant)] == [1180, 760]
+            for node in calls
+        ))
 
 
 if __name__ == "__main__":

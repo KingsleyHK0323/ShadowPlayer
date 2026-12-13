@@ -724,6 +724,8 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
         def apply_settings():
             try:
                 selected = {source for source, variable in source_vars.items() if variable.get()}
+                if not selected:
+                    raise ValueError("Select at least one input source before applying Teach settings")
                 bindings = {}
                 for source, values in binding_vars.items():
                     calibration = AxisCalibration(
@@ -862,6 +864,9 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
         action = int("Right" in keys) - int("Left" in keys)
         teach_control = None
         if embedded_mode == "Teach" and game.mode == "Teach":
+            if not input_session.enabled_sources:
+                stop("Teach stopped because no input source is selected; no neutral action was recorded.")
+                return
             try:
                 poll_at = time.monotonic()
                 if not input_session.active or poll_at - last_device_poll_at >= 0.02:
@@ -870,6 +875,9 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
                         paddle_x=game.x, canvas_width=WIDTH,
                     )
                     last_device_poll_at = poll_at
+                if input_session.selected_sources_are_unavailable:
+                    stop("Teach stopped because every selected input source is unavailable; no neutral action was recorded.")
+                    return
                 teach_control = current_teach_control()
                 sync_teach_input(teach_control, time.monotonic())
                 if latest_device_control is not None and input_session.status:
@@ -986,6 +994,9 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
 
     def start(mode):
         nonlocal game, previous, pending, session, latest_device_control, last_device_poll_at
+        if mode == "Teach" and not input_session.enabled_sources:
+            status.set("Select at least one input source before starting Teach. No samples were changed.")
+            return
         stop("Stopped")
         # Import capture dependencies before starting the frame deadline.
         if mode != "Human":

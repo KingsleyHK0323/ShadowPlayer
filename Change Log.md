@@ -1,5 +1,12 @@
 # Change Log
 
+## 2026-12-14 — v1.0.0 Public Beta visual teaching integration (batch 4; development code only)
+
+- Add local, user-directed teaching for one explicitly authorized, masked visible region. Keep one-shot display selections to one example per source generation; selected-window preview continues only after the user starts teaching. Require a separate session consent and explicit in-app input source, and keep unknown, conflict, no action, and neutral action distinct.
+- Keep the app's visual export limited to the selected visual-region project and preview the exact validated ZIP bytes, including archive and entry sizes, SHA-256, row counts, region groups, labels, actions, provenance, and included data. The package API can create mixed v6 bundles, and the general learning-package import route reviews and routes them; the app does not yet offer controls to combine selected sections for export. Loading requires explicit confirmation, preserves the selected strategy and unrelated model data, and restores no capture, input, or AI permission.
+- Stop teaching before learning-file operations and pause an active preview before opening file dialogs, including Learning data workspace operations. Cancellation and load failure leave preview paused; they do not resume capture automatically. Keep the UI reachable with a scrollable monitor layout and use only supported `ttk.Checkbutton` options.
+- Verify eight bounded offline Python test modules directly (200 tests: 199 passed, one file-symlink test skipped because the environment could not create symlinks). The run excluded full discovery and the separately restricted worker-health integration test. No GUI, real screen capture, hardware, external game, live model/provider, runner, or workflow was used. <!-- OpenAI-Codex -->
+
 ## 2026-12-14 — v1.0.0 Public Beta development follow-up (batch 3; not a release)
 
 - Integrate the opt-in temporal imitation strategy with the main app's selection, review and v5 ZIP path. Keep versions 1–4 and continuous PlayStyle behavior compatible; no strategy is switched automatically. Reject v5 strategy packages in the standalone Signal Catch window, which cannot preserve or select their metadata.

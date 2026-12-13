@@ -21,13 +21,14 @@ class LearningWorkspacePanel:
     def __init__(
         self, parent, tk, ttk, messagebox, filedialog, simpledialog, on_load_package,
         *, get_model=None, get_model_source=None, get_temporal_model=None,
-        get_active_strategy=None,
+        get_active_strategy=None, before_file_dialog=None,
     ):
         self.tk = tk
         self.ttk = ttk
         self.messagebox = messagebox
         self.filedialog = filedialog
         self.simpledialog = simpledialog
+        self.before_file_dialog = before_file_dialog
         self.on_load_package = on_load_package
         self.get_model = get_model
         self.get_model_source = get_model_source
@@ -554,6 +555,8 @@ class LearningWorkspacePanel:
             return False
 
     def add_root_dialog(self):
+        if not self._before_file_dialog():
+            return
         path = self.filedialog.askdirectory(title="Select a local game or learning-data folder", mustexist=True)
         if not path:
             return
@@ -849,6 +852,21 @@ class LearningWorkspacePanel:
     def _parent(self):
         return self.shell.winfo_toplevel()
 
+    def _before_file_dialog(self):
+        callback = getattr(self, "before_file_dialog", None)
+        if callback is None:
+            return True
+        try:
+            if callback() is False:
+                return False
+        except Exception as error:
+            self._set_status(
+                "The file dialog was not opened because capture could not be safely paused. "
+                + str(error)
+            )
+            return False
+        return True
+
     def _is_dirty(self, state):
         return self._editor_text(state) != state["document"].text
 
@@ -1009,11 +1027,24 @@ class LearningWorkspacePanel:
             model = report["model"]
             actions = model["action_counts"]
             lines.extend((
-                f"Model: {model['algorithm']} · v{model['package_version']} package · {model['sample_count']:,} samples · "
+                f"Model data: {model['algorithm']} · v{model['package_version']} package · "
+                f"{model['sample_count']:,} Signal Catch sample(s) · "
                 f"actions left/neutral/right: {actions[-1]}/{actions[0]}/{actions[1]}",
                 "Teach quality: " + workspace.format_quality_summary(model.get("teach_quality")),
                 "The ZIP was inspected without replacing the active in-memory model.",
             ))
+            if model.get("visual_example_count", 0):
+                visual_actions = model["visual_action_counts"]
+                lines.append(
+                    "Visual teaching data only: "
+                    f"{model['visual_example_count']:,} example(s) across "
+                    f"{model['visual_project_count']:,} region project(s), "
+                    f"{model['visual_label_count']:,} confirmed label(s); actions "
+                    f"left/neutral/right/unlabeled: "
+                    f"{visual_actions['left']}/{visual_actions['neutral']}/"
+                    f"{visual_actions['right']}/{visual_actions['unlabeled']}. "
+                    "Inspection did not fit or activate a visual model."
+                )
             if model.get("continuous_action_min") is not None:
                 lines.append(
                     "Continuous action range retained: "
@@ -1023,15 +1054,39 @@ class LearningWorkspacePanel:
                 f"Temporal policy: {model['temporal_status']} · "
                 f"{model['temporal_sample_count']:,} mapped demonstration row(s)."
             )
-            if model.get("sample_source_counts") is not None:
-                ai_rows = model["sample_source_counts"].get("reviewed_ai_annotation", 0)
+            version = model.get("package_version")
+            visual_count = model.get("visual_example_count", 0)
+            if version == 6:
+                source_counts = model.get("sample_source_counts") or {}
+                if model.get("sample_count", 0) and source_counts:
+                    ai_rows = source_counts.get("reviewed_ai_annotation", 0)
+                    lines.append(
+                        f"PlayStyle row provenance is present; {ai_rows:,} explicitly reviewed AI label(s)."
+                    )
+                elif visual_count:
+                    lines.append(
+                        "Visual example rows carry their own input-source labels; "
+                        "the PlayStyle source category does not describe those rows."
+                    )
+                elif model.get("sample_count", 0):
+                    lines.append("PlayStyle per-row provenance is unavailable.")
+                if model.get("sample_count", 0):
+                    lines.append(f"PlayStyle source category: {model['source_category']}.")
                 lines.append(
-                    f"Per-row provenance is present; {ai_rows:,} explicitly reviewed AI label(s)."
+                    f"Export scope: {model['consent_scope']}. "
+                    "PlayStyle sample times are relative seconds; visual times are relative milliseconds within each segment. "
+                    "Neither stores wall-clock timestamps."
                 )
-            lines.append(
-                f"Source category: {model['source_category']} · export scope: {model['consent_scope']} · "
-                "sample times are relative elapsed seconds, not wall-clock timestamps."
-            )
+            else:
+                if model.get("sample_source_counts") is not None:
+                    ai_rows = model["sample_source_counts"].get("reviewed_ai_annotation", 0)
+                    lines.append(
+                        f"Per-row provenance is present; {ai_rows:,} explicitly reviewed AI label(s)."
+                    )
+                lines.append(
+                    f"Source category: {model['source_category']} · export scope: {model['consent_scope']} · "
+                    "sample times are relative elapsed seconds, not wall-clock timestamps."
+                )
         if external_change:
             lines.append("Disk SHA-256 differs from the open editor snapshot; reload or compare before saving.")
         if report["issues"]:
@@ -1057,6 +1112,7 @@ class LearningWorkspacePanel:
             f"JSONL: {summary['jsonl_records']} nonblank rows / {summary['jsonl_invalid_lines']} invalid rows",
             f"Learning ZIPs: {summary['valid_models']} valid / {summary['invalid_models']} invalid · {summary['model_samples']} model samples",
             f"ZIP action rows left/neutral/right: {counts[-1]}/{counts[0]}/{counts[1]}",
+            f"Visual teaching data: {summary['visual_examples']} example(s) across {summary['visual_projects']} region project(s); counted separately from Signal Catch samples.",
             f"Skipped: {summary['skipped_files']} by analysis bounds · {summary['skipped_sensitive']} sensitive paths · {summary['skipped_links']} links",
         ]
         if summary["model_continuous_action_min"] is not None:
@@ -1234,6 +1290,8 @@ class LearningWorkspacePanel:
             paths = tuple(view[1] for view in views)
             if any(view[0] != root for view in views) or any(path == root for path in paths):
                 raise workspace.WorkspaceError("Move selected items from one workspace root; roots cannot be moved")
+            if not self._before_file_dialog():
+                return
             destination = self.filedialog.askdirectory(
                 parent=self._parent(), title="Choose a destination inside the selected root",
                 initialdir=str(root), mustexist=True,
@@ -1394,6 +1452,8 @@ class LearningWorkspacePanel:
             if any(view[0] != root or view[1] == root for view in views):
                 raise workspace.WorkspaceError("Export selected items from one workspace root")
             paths = tuple(view[1] for view in views)
+            if not self._before_file_dialog():
+                return
             destination = self.filedialog.askdirectory(
                 parent=self._parent(), title="Choose an empty local folder for exported copies",
                 mustexist=True,
@@ -1420,6 +1480,8 @@ class LearningWorkspacePanel:
             root, folder = self.active_root, self._target_folder()
             if root is None or folder is None:
                 raise workspace.WorkspaceError("Select a workspace root first")
+            if not self._before_file_dialog():
+                return
             source = self.filedialog.askopenfilename(
                 parent=self._parent(), title="Import a copy into the selected workspace",
                 filetypes=(("Learning data and package files", "*.json *.jsonl *.zip"), ("All files", "*.*")),
@@ -1445,6 +1507,8 @@ class LearningWorkspacePanel:
             root, folder = self.active_root, self._target_folder()
             if root is None or folder is None:
                 raise workspace.WorkspaceError("Select a workspace root first")
+            if not self._before_file_dialog():
+                return
             source = self.filedialog.askdirectory(parent=self._parent(), title="Choose a folder to copy", mustexist=True)
             if not source:
                 return
@@ -1475,7 +1539,7 @@ class LearningWorkspacePanel:
                 targets += f"\n…and {len(plan.items) - 8} more item(s)"
             approved = self.messagebox.askyesno(
                 "Copy local files into workspace?",
-                f"Copy {len(plan.items)} local item(s) into:\n{plan.destination}\n\n{targets}\n\nOnly UTF-8 JSON/JSONL and validated Signal Catch ZIPs are accepted. Folder imports reject secrets, links, unsupported files, and conflicts. Sources are never moved. A failed batch is rolled back.",
+                f"Copy {len(plan.items)} local item(s) into:\n{plan.destination}\n\n{targets}\n\nOnly UTF-8 JSON/JSONL and validated ShadowPlayer learning ZIPs are accepted. Folder imports reject secrets, links, unsupported files, and conflicts. Sources are never moved. A failed batch is rolled back.",
                 parent=self._parent(),
             )
             if not approved:
@@ -1494,6 +1558,8 @@ class LearningWorkspacePanel:
             root, source, is_directory = self._selected_path()
             if is_directory:
                 raise workspace.WorkspaceError("Select a file to export")
+            if not self._before_file_dialog():
+                return
             destination = self.filedialog.asksaveasfilename(
                 parent=self._parent(), title="Export a copy outside this workspace",
                 initialfile=source.name, confirmoverwrite=False,
@@ -1515,6 +1581,8 @@ class LearningWorkspacePanel:
             root, source, is_directory = self._selected_path()
             if not is_directory or source == root:
                 raise workspace.WorkspaceError("Select a folder inside the workspace to export")
+            if not self._before_file_dialog():
+                return
             destination = self.filedialog.askdirectory(parent=self._parent(), title="Choose an export parent folder",
                                                        mustexist=True)
             if not destination:

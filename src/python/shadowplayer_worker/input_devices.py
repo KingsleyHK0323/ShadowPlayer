@@ -79,6 +79,37 @@ def validate_sources(sources) -> frozenset[str]:
     return selected
 
 
+def only_selected_joystick_sources_unavailable(enabled_sources, unavailable_sources) -> bool:
+    """Report total loss only when every selected source is an unavailable joystick."""
+    try:
+        selected = frozenset(enabled_sources)
+        unavailable = frozenset(unavailable_sources)
+    except TypeError as error:
+        raise ValueError("Input availability sources must be iterable") from error
+    if (any(type(source) is not str or source not in SUPPORTED_SOURCES for source in selected)
+            or any(type(source) is not str or source not in JOYSTICK_SOURCES
+                   for source in unavailable)):
+        raise ValueError("Input availability contains an unsupported source")
+    joystick_sources = frozenset(JOYSTICK_SOURCES)
+    selected_joysticks = selected.intersection(joystick_sources)
+    return bool(selected_joysticks) and selected.issubset(joystick_sources) and selected_joysticks.issubset(unavailable)
+
+
+def selected_sources_are_unavailable(enabled_sources, unavailable_sources) -> bool:
+    """Report a failed Teach source only when every selected source is unavailable."""
+    try:
+        selected = validate_sources(enabled_sources)
+        unavailable = frozenset(unavailable_sources)
+    except TypeError as error:
+        raise ValueError("Input availability sources must be iterable") from error
+    if any(type(source) is not str or source not in SUPPORTED_SOURCES
+           for source in unavailable):
+        raise ValueError("Input availability contains an unsupported source")
+    if not unavailable.issubset(selected):
+        raise ValueError("Unavailable inputs must also be selected")
+    return bool(selected) and selected.issubset(unavailable)
+
+
 def combine_controls(values) -> float:
     """Combine concurrent sources; equal opposing inputs safely cancel."""
     checked = []
@@ -815,6 +846,8 @@ class InputDeviceSession:
         self.pointers = PointerAccumulator()
         self.active = False
         self.status: dict[str, str] = {}
+        self.unavailable_sources: frozenset[str] = frozenset()
+        self._pointer_unavailable_sources: frozenset[str] = frozenset()
         self._last_native_pointer_at = 0.0
 
     @property
@@ -836,6 +869,20 @@ class InputDeviceSession:
                 updated[source] = binding
             self.bindings = updated
         self.status = {}
+        self.unavailable_sources = frozenset()
+        self._pointer_unavailable_sources = frozenset()
+
+    @property
+    def only_selected_joystick_sources_unavailable(self):
+        return only_selected_joystick_sources_unavailable(
+            self.enabled_sources, self.unavailable_sources,
+        )
+
+    @property
+    def selected_sources_are_unavailable(self):
+        return selected_sources_are_unavailable(
+            self.enabled_sources, self.unavailable_sources,
+        )
 
     def receive_pointer(self, event: PointerInput):
         if _POINTER_SOURCE_NAMES[event.source] not in self.enabled_sources or not self.active:
@@ -862,6 +909,7 @@ class InputDeviceSession:
         if not focused:
             self.stop()
             return None
+        self.unavailable_sources = self._pointer_unavailable_sources
         if not self.active:
             self.active = True
             self.status = {}
@@ -874,6 +922,11 @@ class InputDeviceSession:
                     )
                 except (OSError, RuntimeError, AttributeError) as error:
                     self.status["pointer"] = f"unavailable ({type(error).__name__}); no pointer input is active"
+                    pointer_sources = selected_pointer.intersection(
+                        (SOURCE_TOUCHSCREEN, SOURCE_STYLUS),
+                    )
+                    self._pointer_unavailable_sources = frozenset(pointer_sources)
+                    self.unavailable_sources = self._pointer_unavailable_sources
         joystick_sources = self.enabled_sources.intersection(JOYSTICK_SOURCES)
         controls = []
         if joystick_sources:
@@ -882,6 +935,7 @@ class InputDeviceSession:
                 (binding.slot for binding in selected.values()), enabled=True, focused=True,
             )
             slot_labels = {}
+            unavailable_sources = set()
             for source, binding in selected.items():
                 slot_state = slot_status.get(binding.slot, "disconnected")
                 self.status[source] = f"{slot_state} · WinMM slot {binding.slot}"
@@ -889,6 +943,9 @@ class InputDeviceSession:
                 reading = readings.get(binding.slot)
                 if reading is not None:
                     controls.append(map_joystick_reading(binding, reading))
+                else:
+                    unavailable_sources.add(source)
+            self.unavailable_sources = self.unavailable_sources.union(unavailable_sources)
             for slot, state in slot_labels.items():
                 if state != "connected":
                     for source, binding in selected.items():
@@ -918,6 +975,8 @@ class InputDeviceSession:
                 cleanup_pending = True
         self.pointers.clear()
         self.active = False
+        self.unavailable_sources = frozenset()
+        self._pointer_unavailable_sources = frozenset()
         self._last_native_pointer_at = 0.0
         for source in JOYSTICK_SOURCES:
             if source in self.enabled_sources:

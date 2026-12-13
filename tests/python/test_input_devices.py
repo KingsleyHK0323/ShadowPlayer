@@ -298,6 +298,110 @@ class InputDeviceTests(unittest.TestCase):
         self.assertFalse(session.active)
         self.assertIsNone(session.poll(focused=False, canvas_handle=77))
 
+    def test_controller_availability_distinguishes_disconnect_from_explicit_neutral(self):
+        disconnected_api = FakeWinMM({0: None}, count=1)
+        disconnected = devices.InputDeviceSession(
+            joystick_backend=devices.WinMMJoystickBackend(disconnected_api),
+        )
+        disconnected.configure({"Game controller"})
+        self.assertEqual(disconnected.poll(focused=True), 0.0)
+        self.assertTrue(disconnected.only_selected_joystick_sources_unavailable)
+        self.assertEqual(disconnected.unavailable_sources, frozenset({"Game controller"}))
+
+        neutral_api = FakeWinMM({
+            0: devices.JoystickReading((32767,) * 6, 0),
+        }, count=1)
+        neutral = devices.InputDeviceSession(
+            joystick_backend=devices.WinMMJoystickBackend(neutral_api),
+        )
+        neutral.configure({"Game controller"})
+        self.assertEqual(neutral.poll(focused=True), 0.0)
+        self.assertFalse(neutral.only_selected_joystick_sources_unavailable)
+        self.assertEqual(neutral.unavailable_sources, frozenset())
+
+        mixed = devices.InputDeviceSession(
+            joystick_backend=devices.WinMMJoystickBackend(FakeWinMM({0: None}, count=1)),
+        )
+        mixed.configure({devices.SOURCE_KEYBOARD, "Game controller"})
+        self.assertEqual(mixed.poll(focused=True), 0.0)
+        self.assertFalse(mixed.only_selected_joystick_sources_unavailable)
+
+    def test_controller_oserror_is_reported_as_unavailable_without_status_parsing(self):
+        class FailingWinMM(FakeWinMM):
+            def joy_get_pos_ex(self, slot):
+                self.calls.append(("read", slot))
+                raise OSError("synthetic failure")
+
+        session = devices.InputDeviceSession(
+            joystick_backend=devices.WinMMJoystickBackend(FailingWinMM(count=1)),
+        )
+        session.configure({"Game controller"})
+        self.assertEqual(session.poll(focused=True), 0.0)
+        self.assertTrue(session.only_selected_joystick_sources_unavailable)
+        self.assertTrue(session.selected_sources_are_unavailable)
+        self.assertEqual(session.unavailable_sources, frozenset({"Game controller"}))
+
+    def test_pointer_initialization_failure_is_structured_but_shared_pointer_falls_back(self):
+        class FailingBridge(FakeBridge):
+            def install(self, hwnd, enabled_sources):
+                self.installs.append((hwnd, enabled_sources))
+                raise OSError("synthetic bridge failure")
+
+        for source in ("Touchscreen", "Stylus / pen"):
+            with self.subTest(source=source):
+                session = devices.InputDeviceSession(pointer_bridge=FailingBridge())
+                session.configure({source})
+                session.poll(focused=True, canvas_handle=77)
+                self.assertEqual(session.unavailable_sources, frozenset({source}))
+                self.assertTrue(session.selected_sources_are_unavailable)
+        shared = devices.InputDeviceSession(pointer_bridge=FailingBridge())
+        shared.configure({devices.SOURCE_SHARED_POINTER})
+        self.assertEqual(shared.poll(focused=True, canvas_handle=77), 0.0)
+        self.assertEqual(shared.unavailable_sources, frozenset())
+        self.assertFalse(shared.selected_sources_are_unavailable)
+
+        mixed = devices.InputDeviceSession(pointer_bridge=FailingBridge())
+        mixed.configure({"Touchscreen", devices.SOURCE_KEYBOARD})
+        mixed.poll(focused=True, canvas_handle=77)
+        self.assertEqual(mixed.unavailable_sources, frozenset({"Touchscreen"}))
+        self.assertFalse(mixed.selected_sources_are_unavailable)
+
+    def test_pointer_initialization_failure_survives_later_polls_until_stop(self):
+        api = FakeWinMM({
+            0: devices.JoystickReading((32767,) * 6, 0),
+        }, count=1)
+        class FailingBridge(FakeBridge):
+            def install(self, hwnd, enabled_sources):
+                raise RuntimeError("synthetic bridge failure")
+
+        session = devices.InputDeviceSession(
+            joystick_backend=devices.WinMMJoystickBackend(api),
+            pointer_bridge=FailingBridge(),
+        )
+        session.configure({"Stylus / pen", "Game controller"})
+        session.poll(focused=True, canvas_handle=77)
+        self.assertEqual(session.unavailable_sources, frozenset({"Stylus / pen"}))
+        self.assertFalse(session.selected_sources_are_unavailable)
+        api.readings[0] = None
+        session.poll(focused=True, canvas_handle=77)
+        self.assertEqual(session.unavailable_sources,
+                         frozenset({"Stylus / pen", "Game controller"}))
+        self.assertTrue(session.selected_sources_are_unavailable)
+        session.stop()
+        self.assertEqual(session.unavailable_sources, frozenset())
+
+    def test_teach_consumer_rejects_empty_sources_and_all_selected_input_loss(self):
+        path = Path(__import__("shadowplayer_worker.visual_play", fromlist=["__file__"]).__file__)
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        main = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "main")
+        nested = {node.name: node for node in ast.walk(main) if isinstance(node, ast.FunctionDef)}
+        tick = ast.unparse(nested["tick"])
+        self.assertIn("if not input_session.enabled_sources", tick)
+        self.assertIn("input_session.selected_sources_are_unavailable", tick)
+        self.assertLess(tick.index("if not input_session.enabled_sources"), tick.index("input_session.poll"))
+        self.assertLess(tick.index("input_session.selected_sources_are_unavailable"), tick.index("sync_teach_input"))
+        self.assertIn("if not selected", ast.unparse(nested["open_input_settings"]))
+
     def test_source_and_control_validation_rejects_corrupt_native_values(self):
         with self.assertRaises(ValueError):
             devices.validate_sources(["Keyboard", "Gyroscope"])
@@ -608,6 +712,9 @@ class InputDeviceTests(unittest.TestCase):
         text = ast.unparse(tick)
         self.assertIn("embedded_mode == 'Teach' and game.mode == 'Teach'", text)
         self.assertIn("input_session.poll", text)
+        self.assertIn("input_session.selected_sources_are_unavailable", text)
+        self.assertLess(text.index("input_session.selected_sources_are_unavailable"),
+                        text.index("sync_teach_input"))
         self.assertIn("root.focus_get() is not canvas", text)
         self.assertIn("timed_controls.at(observation.captured_at)", text)
         self.assertIn("input_session.stop()", ast.unparse(nested["stop"]))

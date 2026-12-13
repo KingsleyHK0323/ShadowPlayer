@@ -597,10 +597,14 @@ class LearningWorkspaceTests(unittest.TestCase):
         source.write_bytes(b'{"manual":true}')
         source_hash = hashlib.sha256(source.read_bytes()).hexdigest()
         messages = []
+        events = []
         panel = object.__new__(LearningWorkspacePanel)
         panel.active_root = self.root
         panel._target_folder = lambda: self.root
-        panel.filedialog = SimpleNamespace(askopenfilename=lambda **kwargs: str(source))
+        panel.before_file_dialog = lambda: events.append("pause")
+        panel.filedialog = SimpleNamespace(
+            askopenfilename=lambda **kwargs: events.append("dialog") or str(source)
+        )
         panel.messagebox = SimpleNamespace(askyesno=lambda *args, **kwargs: False)
         panel._parent = lambda: None
         panel._set_status = messages.append
@@ -610,6 +614,47 @@ class LearningWorkspaceTests(unittest.TestCase):
         self.assertEqual(hashlib.sha256(source.read_bytes()).hexdigest(), source_hash)
         self.assertEqual(tuple(self.root.iterdir()), ())
         self.assertIn("cancelled", messages[-1].casefold())
+        self.assertEqual(events, ["pause", "dialog"])
+
+    def test_workspace_file_dialog_is_blocked_if_scope_cannot_be_paused(self):
+        messages = []
+        dialog_calls = []
+        panel = object.__new__(LearningWorkspacePanel)
+        panel.before_file_dialog = lambda: (_ for _ in ()).throw(RuntimeError("test pause failure"))
+        panel.filedialog = SimpleNamespace(
+            askdirectory=lambda **kwargs: dialog_calls.append(kwargs),
+        )
+        panel._set_status = messages.append
+
+        panel.add_root_dialog()
+
+        self.assertEqual(dialog_calls, [])
+        self.assertIn("could not be safely paused", messages[-1])
+
+    def test_every_workspace_file_chooser_runs_the_capture_preflight_first(self):
+        source = Path(__file__).resolve().parents[2] / "src" / "python" / "shadowplayer_worker" / "learning_workspace_ui.py"
+        tree = ast.parse(source.read_text(encoding="utf-8"))
+        panel = next(node for node in tree.body
+                     if isinstance(node, ast.ClassDef) and node.name == "LearningWorkspacePanel")
+        methods = {node.name: node for node in panel.body if isinstance(node, ast.FunctionDef)}
+        for name in (
+            "add_root_dialog", "move_selected", "export_selected",
+            "import_file_dialog", "import_folder_dialog",
+            "export_file_dialog", "export_folder_dialog",
+        ):
+            with self.subTest(method=name):
+                method = methods[name]
+                preflight = min(
+                    node.lineno for node in ast.walk(method)
+                    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "_before_file_dialog"
+                )
+                chooser = min(
+                    node.lineno for node in ast.walk(method)
+                    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                    and node.func.attr in ("askopenfilename", "askdirectory", "asksaveasfilename")
+                )
+                self.assertLess(preflight, chooser)
 
     def test_drop_cancel_preserves_all_source_hashes_and_workspace(self):
         sources = []

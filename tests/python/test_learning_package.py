@@ -212,6 +212,39 @@ class PackageTests(unittest.TestCase):
         self.assertTrue(policy.train())
         return policy
 
+    def _visual_examples(self, count=1, *, pillow_versions=None,
+                         input_sources=None, label="目標"):
+        from shadowplayer_worker import visual_teaching
+        VisualExample = visual_teaching.VisualExample
+        VisualFeature = visual_teaching.VisualFeature
+
+        versions = pillow_versions or (None,) * count
+        sources = input_sources or ("no_action",) * count
+        self.assertEqual(len(versions), count)
+        self.assertEqual(len(sources), count)
+        result = []
+        for index in range(count):
+            feature = VisualFeature(
+                luma_grid=(128,) * visual_teaching.LUMA_VALUE_COUNT,
+                chroma_grid=(85,) * visual_teaching.CHROMA_VALUE_COUNT,
+                aspect_ratio_milli=1000,
+                mean_luminance_q255=128,
+                contrast_q255=32,
+                pillow_version=versions[index],
+            )
+            result.append(VisualExample(
+                example_id=index + 1,
+                feature=feature,
+                label_id=1,
+                confirmed_label=label,
+                relative_time_ms=0,
+                segment_id=index + 1,
+                action=None,
+                normalized_region=(0.1, 0.1, 0.9, 0.9),
+                input_source=sources[index],
+            ))
+        return tuple(result)
+
     def _temporal_demonstrations(self):
         rows = []
         segments = []
@@ -253,6 +286,9 @@ class PackageTests(unittest.TestCase):
                     self.assertEqual(json.loads(archive.read("manifest.json"))["version"], version)
                 restored = package.load_package(self.path)
                 self.assertEqual(restored.trained_samples(), policy.trained_samples())
+                routed = package.load_learning_project(self.path)
+                self.assertIsInstance(routed, package.PlayStyle)
+                self.assertEqual(routed.trained_samples(), policy.trained_samples())
                 self.assertEqual(restored.teach_quality, policy_quality)
                 self.path.unlink()
 
@@ -300,6 +336,9 @@ class PackageTests(unittest.TestCase):
                 restored = package.load_package(self.path)
                 self.assertEqual(restored.trained_samples(), before_rows)
                 self.assertEqual(tuple(restored.predict(*probe) for probe in probes), expected)
+                routed = package.load_learning_project(self.path)
+                self.assertIsInstance(routed, package.PlayStyle)
+                self.assertEqual(routed.trained_samples(), before_rows)
                 with ZipFile(self.path) as archive:
                     self.assertEqual(
                         json.loads(archive.read("manifest.json"))["evaluation"],
@@ -514,7 +553,9 @@ class PackageTests(unittest.TestCase):
 
         package.save_package_preview(plan, self.path)
         loaded = package.load_package(self.path)
+        routed = package.load_learning_project(self.path)
         self.assertIsInstance(loaded, package.LearningPackage)
+        self.assertIsInstance(routed, package.LearningPackage)
         self.assertEqual(loaded.teach_quality, quality)
         self.assertEqual(loaded.sample_sources, sources)
         self.assertEqual(loaded.temporal_indices, tuple(range(len(rows))))
@@ -590,6 +631,337 @@ class PackageTests(unittest.TestCase):
                     package._load_package_bytes(damaged)
                 self.assertEqual(policy.recorded_samples(), source_rows)
                 self.assertEqual(hashlib.sha256(plan.data).hexdigest(), source_hash)
+
+    def test_v6_visual_only_preview_routes_once_and_does_not_claim_readiness(self):
+        examples = self._visual_examples(
+            1, pillow_versions=(None,), input_sources=("no_action",)
+        )
+        preview = package.prepare_learning_bundle_preview(
+            None, source_category="unknown", consent_scope="this_local_export_only",
+            sample_sources=(), visual_examples=examples,
+        )
+        manifest = preview.manifest
+        self.assertEqual(manifest["version"], package.PACKAGE_V6)
+        self.assertEqual(manifest["package_schema"], package.LEARNING_BUNDLE_SCHEMA_V6)
+        self.assertEqual(manifest["visual_model_status"], "not_included")
+        self.assertEqual(manifest["visual_evaluation"]["status"], "not_evaluated")
+        self.assertEqual(manifest["algorithms"], {
+            "play_style": None, "temporal": None, "visual_rebuild": "visual-knn-v2",
+        })
+        self.assertEqual(manifest["visual_schema"], {
+            "dataset": "shadowplayer-visual-dataset/2",
+            "feature": "shadowplayer-visual-feature/2",
+            "example": "shadowplayer-visual-example/2",
+        })
+        self.assertEqual(preview.size_bytes, len(preview.data))
+        self.assertEqual(preview.sha256, hashlib.sha256(preview.data).hexdigest())
+        self.assertEqual([entry.name for entry in preview.entries], list(package.FILES))
+        for entry in preview.entries:
+            encoded = entry.content_preview.encode("ascii")
+            self.assertEqual(len(encoded), entry.size_bytes)
+            self.assertEqual(hashlib.sha256(encoded).hexdigest(), entry.sha256)
+        self.assertFalse(self.path.exists())
+
+        package.save_package_preview(preview, self.path)
+        before_hash = hashlib.sha256(self.path.read_bytes()).hexdigest()
+        loaded = package.load_learning_bundle(self.path)
+        self.assertIsInstance(loaded, package.LearningBundle)
+        self.assertIsNone(loaded.play_style)
+        self.assertIsNone(loaded.temporal_policy)
+        self.assertFalse(loaded.ready)
+        self.assertEqual(loaded.visual_examples, examples)
+        self.assertEqual(loaded.provenance.source_category, "unknown")
+        self.assertEqual(loaded.provenance.consent_scope, "this_local_export_only")
+        self.assertEqual(loaded.provenance.package_version, 6)
+        self.assertEqual(loaded.provenance.third_party_dependencies, (
+            package.DependencyProvenance("Pillow", (), 1),
+        ))
+
+        original_open = Path.open
+        opened = []
+
+        def count_open(path, *args, **kwargs):
+            opened.append(path)
+            return original_open(path, *args, **kwargs)
+
+        with patch.object(Path, "open", count_open):
+            routed = package.load_learning_project(self.path)
+        self.assertEqual(opened, [self.path])
+        self.assertIsInstance(routed, package.LearningBundle)
+        self.assertEqual(routed.visual_examples, examples)
+        routed_from_bytes = package.load_learning_project_bytes(preview.data)
+        self.assertIsInstance(routed_from_bytes, package.LearningBundle)
+        self.assertEqual(routed_from_bytes.visual_examples, examples)
+        with self.assertRaises(ValueError):
+            package.load_learning_project_bytes(b"invalid")
+        self.assertEqual(hashlib.sha256(self.path.read_bytes()).hexdigest(), before_hash)
+        with self.assertRaises(ValueError):
+            package.load_package(self.path)
+
+    def test_v6_mixed_bundle_rebuilds_play_style_temporal_and_quality(self):
+        rows, segments = self._temporal_demonstrations()
+        policy = package.PlayStyle()
+        for row in rows:
+            policy.record(*row)
+        self.assertTrue(policy.train())
+        quality = {
+            "schema": "shadowplayer-teach-quality/1",
+            "observations": len(rows),
+            "direction_labels": 16,
+            "merged_short_press_intervals": 0,
+            "merged_short_press_extra_taps": 0,
+            "ambiguous_skipped_intervals": 0,
+        }
+        policy.teach_quality = quality
+        sources = ("manual_keyboard",) * len(rows)
+        temporal = TemporalImitation.fit(rows, segments)
+        visual_examples = self._visual_examples(
+            2, pillow_versions=("12.0.0", None),
+            input_sources=("keyboard", "controller"),
+        )
+        plan = package.prepare_learning_bundle_preview(
+            policy, source_category="manual_keyboard",
+            consent_scope="this_local_export_only", sample_sources=sources,
+            temporal_policy=temporal, temporal_indices=tuple(range(len(rows))),
+            visual_examples=visual_examples,
+        )
+        manifest = plan.manifest
+        self.assertEqual(manifest["version"], 6)
+        self.assertEqual(manifest["dependencies"]["third_party"], [{
+            "name": "Pillow", "versions": ["12.0.0"],
+            "unknown_version_examples": 1,
+        }])
+        self.assertEqual(manifest["evaluation"], package._chronological_evaluation(
+            list(policy.trained_samples())
+        ))
+        self.assertEqual(manifest["teach_quality"], quality)
+        self.assertEqual(manifest["counts"], {
+            "play_style": len(rows), "temporal": len(rows), "visual": 2,
+        })
+        self.assertEqual(manifest["visual_evaluation"]["status"], "not_evaluated")
+        play_probes = ((-80, 50), (10, 50), (80, 50))
+        expected_play = tuple(policy.predict(*probe) for probe in play_probes)
+        temporal_trace = ((0.0, 10, 50), (0.05, 0, 50), (0.1, 0, 50), (0.15, 10, 50))
+        temporal.reset()
+        expected_temporal = tuple(temporal.observe(*sample) for sample in temporal_trace)
+
+        package.save_package_preview(plan, self.path)
+        loaded = package.load_learning_project(self.path)
+        self.assertIsInstance(loaded, package.LearningBundle)
+        self.assertTrue(loaded.ready)
+        self.assertEqual(loaded.sample_sources, sources)
+        self.assertEqual(loaded.temporal_indices, tuple(range(len(rows))))
+        self.assertEqual(loaded.play_style.teach_quality, quality)
+        self.assertEqual(loaded.play_style.trained_samples(), policy.trained_samples())
+        self.assertEqual(tuple(loaded.play_style.predict(*probe) for probe in play_probes),
+                         expected_play)
+        self.assertEqual(loaded.visual_examples, visual_examples)
+        loaded.temporal_policy.reset()
+        self.assertEqual(tuple(loaded.temporal_policy.observe(*sample) for sample in temporal_trace),
+                         expected_temporal)
+        self.assertEqual(loaded.provenance.algorithms, (
+            "signal-catch-knn-v1", package.TEMPORAL_ALGORITHM, "visual-knn-v2",
+        ))
+
+    def test_v6_visual_dataset_capacity_and_pillow_versions_round_trip(self):
+        count = 512
+        versions = tuple(
+            None if index % 3 == 0 else "11.2.0" if index % 2 == 0 else "12.0.0"
+            for index in range(count)
+        )
+        examples = self._visual_examples(
+            count, pillow_versions=versions, label="界" * 32,
+        )
+        preview = package.prepare_learning_bundle_preview(
+            None, source_category="unknown", consent_scope="this_local_export_only",
+            sample_sources=(), visual_examples=examples,
+        )
+        self.assertLessEqual(preview.size_bytes, package.LEARNING_BUNDLE_LIMIT)
+        manifest, payload = package._read_archive(
+            preview.data, limit=package.LEARNING_BUNDLE_LIMIT
+        )
+        document = json.loads(payload.decode("ascii"))
+        visual_data = document["visual_examples"]
+        self.assertLessEqual(len(package._encode(visual_data)), package.VISUAL_DATASET_LIMIT)
+        self.assertEqual(json.loads(manifest)["counts"]["visual"], count)
+        self.assertEqual(json.loads(manifest)["dependencies"]["third_party"], [{
+            "name": "Pillow", "versions": ["11.2.0", "12.0.0"],
+            "unknown_version_examples": sum(version is None for version in versions),
+        }])
+        loaded = package.load_learning_project_bytes(preview.data)
+        self.assertEqual(loaded.visual_examples, examples)
+        self.assertEqual(
+            tuple(example.feature.pillow_version for example in loaded.visual_examples),
+            versions,
+        )
+
+    def test_v6_accepts_maximum_legal_visual_dataset_under_size_caps(self):
+        from shadowplayer_worker import visual_teaching as vt
+
+        feature = vt.VisualFeature(
+            luma_grid=(255,) * vt.LUMA_VALUE_COUNT,
+            chroma_grid=tuple(value for _ in range(vt.CHROMA_VALUE_COUNT // 2)
+                              for value in (254, 1)),
+            aspect_ratio_milli=16_000,
+            mean_luminance_q255=250,
+            contrast_q255=255,
+            pillow_version="1." + "a" * 62,
+        )
+        examples = tuple(
+            vt.VisualExample(
+                example_id=vt.MAX_IDENTIFIER - 511 + index,
+                feature=feature,
+                label_id=1,
+                confirmed_label="界" * 32,
+                relative_time_ms=index * 169_000,
+                segment_id=1,
+                action=0.999999999,
+                normalized_region=(
+                    0.0123456789, 0.0234567891, 0.9765432109, 0.9876543211,
+                ),
+                input_source="controller",
+            )
+            for index in range(512)
+        )
+        preview = package.prepare_learning_bundle_preview(
+            None, source_category="unknown", consent_scope="this_local_export_only",
+            sample_sources=(), visual_examples=examples,
+        )
+        self.assertLessEqual(preview.size_bytes, package.LEARNING_BUNDLE_LIMIT)
+        _manifest, payload = package._read_archive(
+            preview.data, limit=package.LEARNING_BUNDLE_LIMIT
+        )
+        visual_bytes = package._encode(json.loads(payload.decode("ascii"))["visual_examples"])
+        self.assertGreater(len(visual_bytes), 1_200_000)
+        self.assertLessEqual(len(visual_bytes), package.VISUAL_DATASET_LIMIT)
+        restored = package.load_learning_project_bytes(preview.data)
+        self.assertEqual(restored.visual_examples, examples)
+
+        with self.assertRaises(ValueError):
+            package.prepare_learning_bundle_preview(
+                None, source_category="unknown", consent_scope="unknown",
+                sample_sources=(), visual_examples=(row for row in examples[:1]),
+            )
+
+    def test_v6_export_and_load_do_not_fit_or_activate_visual_model(self):
+        from shadowplayer_worker.visual_teaching import VisualTeachingModel
+
+        examples = self._visual_examples(1)
+        with patch.object(VisualTeachingModel, "fit", side_effect=AssertionError("fit called")):
+            preview = package.prepare_learning_bundle_preview(
+                None, source_category="unknown", consent_scope="unknown",
+                sample_sources=(), visual_examples=examples,
+            )
+            loaded = package.load_learning_project_bytes(preview.data)
+        self.assertIsNone(loaded.play_style)
+        self.assertIsNone(loaded.temporal_policy)
+        self.assertFalse(loaded.ready)
+        self.assertEqual(loaded.visual_examples, examples)
+
+    def test_v6_rejects_tampered_preview_and_preserves_existing_output(self):
+        preview = package.prepare_learning_bundle_preview(
+            None, source_category="unknown", consent_scope="this_local_export_only",
+            sample_sources=(), visual_examples=self._visual_examples(1),
+        )
+        self.assertFalse(self.path.exists())
+        for modified in (
+            replace(preview, data=b"arbitrary bytes"),
+            replace(preview, size_bytes=preview.size_bytes + 1),
+            replace(preview, entries=()),
+            replace(preview, _manifest_json="{}"),
+        ):
+            with self.subTest(modified=modified.size_bytes):
+                with self.assertRaises(ValueError):
+                    package.save_package_preview(modified, self.path)
+                self.assertFalse(self.path.exists())
+
+        package.save_package_preview(preview, self.path)
+        before_hash = hashlib.sha256(self.path.read_bytes()).hexdigest()
+        with self.assertRaises(FileExistsError):
+            package.save_package_preview(preview, self.path)
+        self.assertEqual(hashlib.sha256(self.path.read_bytes()).hexdigest(), before_hash)
+        failed_path = self.path.with_name("io-failure.zip")
+        with patch.object(package.os, "fsync", side_effect=OSError("mock failure")):
+            with self.assertRaises(OSError):
+                package.save_package_preview(preview, failed_path)
+        self.assertFalse(failed_path.exists())
+        self.assertEqual(hashlib.sha256(self.path.read_bytes()).hexdigest(), before_hash)
+        self.assertEqual(list(self.path.parent.iterdir()), [self.path])
+
+    def test_v6_rejects_extra_fields_bad_bounds_schema_and_versions(self):
+        preview = package.prepare_learning_bundle_preview(
+            None, source_category="unknown", consent_scope="this_local_export_only",
+            sample_sources=(), visual_examples=self._visual_examples(1),
+        )
+        manifest_bytes, payload_bytes = package._read_archive(
+            preview.data, limit=package.LEARNING_BUNDLE_LIMIT
+        )
+        payload_document = json.loads(payload_bytes.decode("ascii"))
+        cases = []
+
+        document = dict(payload_document)
+        document["unexpected"] = True
+        cases.append(("extra-payload-field", package._archive_bytes(
+            manifest_bytes, package._encode(document), limit=package.LEARNING_BUNDLE_LIMIT
+        )))
+
+        document = json.loads(payload_bytes.decode("ascii"))
+        document["visual_examples"]["feature_schema"] = "shadowplayer-visual-feature/1"
+        cases.append(("feature-schema", package._archive_bytes(
+            manifest_bytes, package._encode(document), limit=package.LEARNING_BUNDLE_LIMIT
+        )))
+
+        document = json.loads(payload_bytes.decode("ascii"))
+        document["visual_examples"]["examples"][0]["feature"]["luma_grid"][0] = 999
+        cases.append(("out-of-bounds-feature", package._archive_bytes(
+            manifest_bytes, package._encode(document), limit=package.LEARNING_BUNDLE_LIMIT
+        )))
+
+        manifest_document = json.loads(manifest_bytes.decode("ascii"))
+        manifest_document["version"] = 7
+        cases.append(("incompatible-version", package._archive_bytes(
+            package._encode(manifest_document), payload_bytes,
+            limit=package.LEARNING_BUNDLE_LIMIT,
+        )))
+        cases.append(("sample-checksum", package._archive_bytes(
+            manifest_bytes, payload_bytes + b" ", limit=package.LEARNING_BUNDLE_LIMIT
+        )))
+        cases.append(("zip-tail", preview.data + b"unlisted trailing data"))
+
+        for name, data in cases:
+            with self.subTest(name=name):
+                self.path.write_bytes(data)
+                with self.assertRaises(ValueError):
+                    package.load_learning_project(self.path)
+
+    def test_learning_project_malformed_archives_normalize_to_value_error(self):
+        preview = package.prepare_learning_bundle_preview(
+            None, source_category="unknown", consent_scope="this_local_export_only",
+            sample_sources=(), visual_examples=self._visual_examples(1),
+        )
+        crc_corrupted = bytearray(preview.data)
+        needle = b"shadowplayer-learning-bundle/6"
+        marker = crc_corrupted.find(needle)
+        self.assertGreaterEqual(marker, 0)
+        crc_corrupted[marker + len(needle) - 1] = ord("7")
+        deep_manifest = (b'{"version":6,"nested":'
+                         + b"[" * 2000 + b"0" + b"]" * 2000 + b"}")
+        cases = (
+            ("short-header", b"PK\x03\x04" + b"\x00" * 11),
+            ("truncated", preview.data[:-25]),
+            ("crc", bytes(crc_corrupted)),
+            ("non-ascii-manifest", package._archive_bytes(
+                b"\xff", b"{}", limit=package.LEARNING_BUNDLE_LIMIT
+            )),
+            ("deep-json", package._archive_bytes(
+                deep_manifest, b"{}", limit=package.LEARNING_BUNDLE_LIMIT
+            )),
+        )
+        for name, data in cases:
+            with self.subTest(name=name):
+                self.path.write_bytes(data)
+                with self.assertRaises(ValueError):
+                    package.load_learning_project(self.path)
 
 
 if __name__ == "__main__":

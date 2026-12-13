@@ -19,6 +19,7 @@ from queue import Empty, Queue
 import sys
 from tempfile import NamedTemporaryFile
 from threading import Event, Lock, Thread
+from time import monotonic
 import webbrowser
 
 ANALYSIS_SIZE = (480, 300)
@@ -42,6 +43,16 @@ UI_TEST_SCREEN2_ARGUMENT = "--ui-test-screen2"
 UI_TEST_SCREEN2_TITLE = "ShadowPlayer UI Test — Screen 2"
 UI_TEST_SCREEN2_GEOMETRY = "1600x900+2000+50"
 MAX_MONITOR_LOG_LINES = 200
+
+
+def learning_io_preflight_actions(teaching_state, teaching_consent, preview_running):
+    """Return cleanup actions required before a learning-file operation starts."""
+    actions = []
+    if teaching_state in ("recording", "paused") or teaching_consent is True:
+        actions.append("stop_visual_teaching")
+    if preview_running is True:
+        actions.append("pause_preview")
+    return tuple(actions)
 
 
 def append_bounded_log(lines, entry, maximum=MAX_MONITOR_LOG_LINES):
@@ -267,6 +278,159 @@ def format_package_preview(plan, *, maximum_rows=3):
     return "\n".join(lines)
 
 
+def format_visual_example_action(action, input_source):
+    """Describe a reviewed visual action without confusing unknown with neutral."""
+    if type(input_source) is not str or input_source not in (
+            "keyboard", "mouse", "controller", "no_action"):
+        raise ValueError("Unsupported visual teaching input source")
+    if action is None:
+        return "No action label" if input_source == "no_action" else f"No action label · {input_source}"
+    if (isinstance(action, bool) or not isinstance(action, (int, float))
+            or not isfinite(float(action)) or not -1.0 <= float(action) <= 1.0
+            or input_source == "no_action"):
+        raise ValueError("Invalid visual action label")
+    value = float(action)
+    if value == 0.0:
+        return f"Explicit neutral 0.000 · {input_source}"
+    direction = "Left" if value < 0 else "Right"
+    return f"{direction} · strength {abs(value):.3f} · {input_source}"
+
+
+def format_visual_bundle_preview(plan, examples=None):
+    """Summarize validated v6 rows from the exact plan without exposing feature grids."""
+    import io
+    import hashlib
+    from zipfile import ZipFile
+    if __package__:
+        from .learning_package import load_learning_project_bytes
+        from .visual_teaching_session import group_visual_examples
+    else:
+        from learning_package import load_learning_project_bytes
+        from visual_teaching_session import group_visual_examples
+    try:
+        data = plan.data
+        manifest = plan.manifest
+        entries = tuple(plan.entries)
+        entry_map = {entry.name: entry for entry in entries}
+        provenance = manifest["provenance"]
+        counts = manifest["counts"]
+    except (AttributeError, KeyError, TypeError, ValueError) as error:
+        raise ValueError("The visual bundle preview is incomplete") from error
+    if (type(data) is not bytes or manifest.get("version") != 6
+            or type(plan.size_bytes) is not int
+            or plan.size_bytes <= 0 or type(plan.sha256) is not str
+            or hashlib.sha256(data).hexdigest() != plan.sha256
+            or plan.size_bytes != len(data)
+            or len(plan.sha256) != 64 or type(counts) is not dict
+            or any(name not in entry_map for name in ("manifest.json", "samples.json"))):
+        raise ValueError("The visual bundle preview does not match its exact ZIP snapshot")
+    try:
+        with ZipFile(io.BytesIO(data)) as archive:
+            if tuple(archive.namelist()) != ("manifest.json", "samples.json"):
+                raise ValueError("The package entry list changed")
+            actual_entries = {
+                name: archive.read(name) for name in ("manifest.json", "samples.json")
+            }
+        loaded = load_learning_project_bytes(data)
+    except (OSError, ValueError, TypeError, RuntimeError, KeyError) as error:
+        raise ValueError("The visual bundle snapshot failed package validation") from error
+    rows = tuple(getattr(loaded, "visual_examples", ()))
+    play_style = getattr(loaded, "play_style", None)
+    temporal_indices = tuple(getattr(loaded, "temporal_indices", ()))
+    actual_counts = {
+        "play_style": play_style.sample_count if play_style is not None else 0,
+        "temporal": len(temporal_indices),
+        "visual": len(rows),
+    }
+    loaded_provenance = getattr(loaded, "provenance", None)
+    actual_provenance = {
+        "source_category": getattr(loaded_provenance, "source_category", None),
+        "consent_scope": getattr(loaded_provenance, "consent_scope", None),
+    }
+    if (not rows or counts != actual_counts or provenance != actual_provenance
+            or (examples is not None and tuple(examples) != rows)):
+        raise ValueError("The displayed visual examples do not match the validated ZIP rows")
+    lines = [
+        "Review this exact v6 local ZIP snapshot. It is not saved until you confirm.",
+        f"Archive: {plan.size_bytes:,} bytes · SHA-256 {plan.sha256}",
+        "Entries:",
+    ]
+    for name in ("manifest.json", "samples.json"):
+        entry = entry_map[name]
+        content = actual_entries[name]
+        if (type(entry.size_bytes) is not int or entry.size_bytes < 0
+                or type(entry.sha256) is not str or len(entry.sha256) != 64
+                or entry.size_bytes != len(content)
+                or entry.sha256 != hashlib.sha256(content).hexdigest()):
+            raise ValueError("The visual bundle entry preview is invalid")
+        lines.append(f"- {name}: {entry.size_bytes:,} bytes · SHA-256 {entry.sha256}")
+    labels = sorted({row.confirmed_label for row in rows})
+    actions = sorted({format_visual_example_action(row.action, row.input_source) for row in rows})
+    groups = group_visual_examples(rows)
+    lines.extend((
+        f"Format: v6 · {actual_counts['play_style']} PlayStyle row(s) · "
+        f"{actual_counts['temporal']} temporal row(s) · {len(rows)} visual example(s) · "
+        f"{len(groups)} region group(s).",
+        "Fields: reduced brightness and colour grids, aspect/contrast summaries, confirmed label, "
+        "normalized selected-region bounds, per-segment relative milliseconds, segment, action and input source.",
+        "Labels: " + ", ".join(labels[:12]) + (f"; and {len(labels) - 12} more" if len(labels) > 12 else "."),
+        "Action labels: " + "; ".join(actions[:8]) + (f"; and {len(actions) - 8} more" if len(actions) > 8 else "."),
+        f"Source category: {actual_provenance['source_category']} (describes PlayStyle rows only); "
+        f"consent scope: {actual_provenance['consent_scope']}.",
+        "The selected region's reduced numeric values and labels may reveal visible details. "
+        "Original images, unselected areas, window titles, file paths, API keys and device IDs are not included. "
+        "ZIPs are not encrypted and no capture, input or AI permission is restored by loading.",
+        "Visual model evaluation is unavailable for this bundle; the saved rows are user-reviewed examples, not a live model result.",
+    ))
+    return "\n".join(lines)
+
+
+def format_learning_candidate_preview(candidate, filename, selected_strategy):
+    """Describe a validated v1-v6 package before any active model or scope changes."""
+    name = Path(filename).name
+    if (hasattr(candidate, "play_style")
+            and hasattr(candidate, "temporal_policy")
+            and hasattr(candidate, "visual_examples")
+            and hasattr(candidate, "provenance")):
+        if __package__:
+            from .visual_teaching_session import group_visual_examples
+        else:
+            from visual_teaching_session import group_visual_examples
+        play_style = candidate.play_style
+        visual_rows = tuple(candidate.visual_examples)
+        temporal_rows = tuple(candidate.temporal_indices)
+        provenance = candidate.provenance
+        groups = group_visual_examples(visual_rows) if visual_rows else ()
+        labels = sorted({row.confirmed_label for row in visual_rows})
+        algorithms = tuple(getattr(provenance, "algorithms", ()))
+        return "\n".join((
+            f"Review validated v6 learning bundle: {name}",
+            f"PlayStyle: {play_style.sample_count if play_style is not None else 0} row(s).",
+            f"Temporal mapping: {len(temporal_rows)} row(s); temporal policy: "
+            f"{'included' if candidate.temporal_policy is not None else 'not included'}.",
+            f"Visual teaching: {len(visual_rows)} reviewed example(s) across {len(groups)} region group(s).",
+            "Visual labels: " + (", ".join(labels[:12]) + (" …" if len(labels) > 12 else "")
+                                 if labels else "none"),
+            "Algorithms: " + (", ".join(algorithms) if algorithms else "not recorded"),
+            f"PlayStyle source category: {provenance.source_category}; "
+            f"export scope: {provenance.consent_scope}.",
+            f"Current selected imitation strategy remains {selected_strategy}; loading will not switch it.",
+            "Only confirmed rows and reduced numeric features are included. The ZIP is not encrypted. "
+            "Loading does not restore capture, input or AI permission.",
+        ))
+    version = getattr(candidate, "package_version", None)
+    version_text = f"v{version}" if type(version) is int else "legacy compatible format"
+    sample_count = getattr(candidate, "sample_count", None)
+    if type(sample_count) is not int or sample_count < 0:
+        raise ValueError("The validated learning package has no supported PlayStyle data")
+    return "\n".join((
+        f"Review validated local learning package: {name} · {version_text}",
+        f"PlayStyle: {sample_count} sample(s).",
+        f"Current selected imitation strategy remains {selected_strategy}; loading will not switch it.",
+        "Loading does not restore capture, input or AI permission. Existing files are not changed.",
+    ))
+
+
 def preview_point(point, displayed_size, source_size):
     """Map a displayed preview click to its exact source pixel, rounding inward."""
     if (not isinstance(point, (tuple, list)) or len(point) != 2
@@ -303,10 +467,10 @@ def load_local_learning_package(path):
         if get_drive_type(drive + "\\") == 4:  # DRIVE_REMOTE
             raise ValueError("Network locations are not supported")
     if __package__:
-        from .learning_package import load_package
+        from .learning_package import load_learning_project
     else:
-        from learning_package import load_package
-    return load_package(candidate)
+        from learning_package import load_learning_project
+    return load_learning_project(candidate)
 
 
 def confirmed_learning_candidate(current, candidate, confirmed):
@@ -1162,7 +1326,9 @@ def main(argv=None):
         )
         from .play_style import PlayStyle
         from .learning_package import (
-            SOURCE_CATEGORIES, prepare_package_preview, save_package_preview,
+            SOURCE_CATEGORIES, load_learning_project,
+            prepare_learning_bundle_preview, prepare_package_preview,
+            save_package_preview,
         )
         from .learning_review import (
             aggregate_source_categories, append_reviewed_ai_example,
@@ -1171,7 +1337,15 @@ def main(argv=None):
         from .temporal_imitation import TemporalImitation
         from .scope_reading import prepare_masked_png, summarize_frame_changes
         from .human_input import format_quality_summary
+        from .input_devices import InputDeviceSession, JOYSTICK_SOURCES
         from .learning_workspace_ui import LearningWorkspacePanel
+        from .preview_polling import SingleCallbackLoop, discard_dimension_mismatch
+        from .visual_teaching_runtime import (
+            VisualTeachingFrameLedger, VisualTeachingProject,
+            format_visual_prediction, resolve_visual_action,
+        )
+        from .visual_teaching_session import group_visual_examples
+        from .visual_teaching_session import validate_confirmed_label
         from .visual_play import main as create_embedded_play
         from .privacy_notice import (
             LEGAL_LINKS, NOTICE_LAST_UPDATED, NOTICE_VERSION, complete_notice_decision,
@@ -1188,7 +1362,9 @@ def main(argv=None):
         )
         from play_style import PlayStyle
         from learning_package import (
-            SOURCE_CATEGORIES, prepare_package_preview, save_package_preview,
+            SOURCE_CATEGORIES, load_learning_project,
+            prepare_learning_bundle_preview, prepare_package_preview,
+            save_package_preview,
         )
         from learning_review import (
             aggregate_source_categories, append_reviewed_ai_example,
@@ -1197,7 +1373,15 @@ def main(argv=None):
         from temporal_imitation import TemporalImitation
         from scope_reading import prepare_masked_png, summarize_frame_changes
         from human_input import format_quality_summary
+        from input_devices import InputDeviceSession, JOYSTICK_SOURCES
         from learning_workspace_ui import LearningWorkspacePanel
+        from preview_polling import SingleCallbackLoop, discard_dimension_mismatch
+        from visual_teaching_runtime import (
+            VisualTeachingFrameLedger, VisualTeachingProject,
+            format_visual_prediction, resolve_visual_action,
+        )
+        from visual_teaching_session import group_visual_examples
+        from visual_teaching_session import validate_confirmed_label
         from visual_play import main as create_embedded_play
         from privacy_notice import (
             LEGAL_LINKS, NOTICE_LAST_UPDATED, NOTICE_VERSION, complete_notice_decision,
@@ -1443,7 +1627,38 @@ def main(argv=None):
             command=lambda address=url: open_external(address),
         ).pack(side="left", padx=2)
 
-    outer = ttk.Frame(monitor_page, style="Shell.TFrame")
+    monitor_scroll_shell = ttk.Frame(monitor_page, style="Shell.TFrame")
+    monitor_scroll_shell.pack(fill="both", expand=True)
+    monitor_scroll_shell.rowconfigure(0, weight=1)
+    monitor_scroll_shell.columnconfigure(0, weight=1)
+    monitor_scroll_canvas = tk.Canvas(
+        monitor_scroll_shell, bg="#000000", highlightthickness=0,
+        xscrollincrement=24, yscrollincrement=24,
+    )
+    monitor_scroll_canvas.grid(row=0, column=0, sticky="nsew")
+    monitor_horizontal_scroll = ttk.Scrollbar(
+        monitor_scroll_shell, orient="horizontal", command=monitor_scroll_canvas.xview,
+    )
+    monitor_horizontal_scroll.grid(row=1, column=0, sticky="ew")
+    monitor_vertical_scroll = ttk.Scrollbar(
+        monitor_scroll_shell, orient="vertical", command=monitor_scroll_canvas.yview,
+    )
+    monitor_vertical_scroll.grid(row=0, column=1, sticky="ns")
+    monitor_scroll_canvas.configure(
+        xscrollcommand=monitor_horizontal_scroll.set,
+        yscrollcommand=monitor_vertical_scroll.set,
+    )
+    monitor_content = ttk.Frame(monitor_scroll_canvas, style="Shell.TFrame")
+    monitor_scroll_window = monitor_scroll_canvas.create_window(
+        (0, 0), window=monitor_content, anchor="nw",
+    )
+    monitor_content.bind(
+        "<Configure>",
+        lambda _event: monitor_scroll_canvas.configure(
+            scrollregion=monitor_scroll_canvas.bbox("all"),
+        ),
+    )
+    outer = ttk.Frame(monitor_content, style="Shell.TFrame")
     outer.pack(fill="both", expand=True, padx=10, pady=(10, 0))
     outer.columnconfigure(0, weight=15, minsize=220)
     outer.columnconfigure(1, weight=62, minsize=660)
@@ -1474,6 +1689,34 @@ def main(argv=None):
     ttk.Label(target_panel, text="Capture is limited to this window's client area. Select and allow it before monitoring.",
               wraplength=190, justify="left").pack(anchor="w", pady=(7, 0))
 
+    visual_source_vars = {
+        source: tk.BooleanVar(master=root, value=False)
+        for source in ("keyboard", "mouse", "controller")
+    }
+    visual_action_source = tk.StringVar(master=root, value="No action")
+    visual_action_states = {}
+    visual_teach_consent = tk.BooleanVar(master=root, value=False)
+    visual_label_text = tk.StringVar(master=root, value="")
+    visual_project_var = tk.StringVar(master=root, value="Visual project 1")
+    visual_prediction_text = tk.StringVar(master=root, value="No visual prediction. Select an authorized region.")
+    visual_project_status = tk.StringVar(master=root, value="No visual examples recorded.")
+    visual_region_status = tk.StringVar(master=root, value="No visual region selected.")
+    visual_scope_generation = 0
+    visual_frame_id = 0
+    visual_frame_timestamp_ms = None
+    visual_region_frame_id = None
+    visual_region_generation = None
+    visual_scope_mode = None
+    visual_region_mode = False
+    visual_pressed_keys = set()
+    visual_keyboard_focus = False
+    visual_controller_session = None
+    visual_controller_after = None
+    visual_projects = {"Visual project 1": VisualTeachingProject()}
+    visual_project_number = 1
+    visual_project = visual_projects[visual_project_var.get()]
+    visual_frame_ledger = VisualTeachingFrameLedger()
+
     source_controls = ttk.Frame(left, style="Panel.TFrame")
     source_controls.pack(side="bottom", fill="x", pady=(10, 0))
     source_toggle = ttk.Button(source_controls, text="Input sources  ▾",
@@ -1481,16 +1724,19 @@ def main(argv=None):
     source_toggle.pack(fill="x", pady=(0, 6))
     source_body = ttk.Frame(source_controls, style="Raised.TFrame", padding=8)
     source_body.pack(fill="x")
-    ttk.Label(source_body, text="Preferences only — input capture is not connected.",
-              wraplength=185, justify="left").pack(anchor="w", pady=(0, 5))
-    input_source_vars = {}
-    for label in ("Keyboard", "Mouse", "Controller"):
-        input_source_vars[label] = tk.BooleanVar(value=False)
+    ttk.Label(
+        source_body,
+        text=("Select allowed sources for this session. Click the preview to focus local teaching keys. "
+              "Keyboard arrows / A-D label left or right; Space / Down labels neutral. "
+              "No keys are read outside this app."),
+        wraplength=185, justify="left",
+    ).pack(anchor="w", pady=(0, 5))
+    for label, value in (("Keyboard · preview keys", "keyboard"),
+                         ("Mouse · in-app action buttons", "mouse"),
+                         ("Controller · WinMM slot 0 X/buttons", "controller")):
         ttk.Checkbutton(
-            source_body, text=label, variable=input_source_vars[label],
-            command=lambda name=label: status.set(
-                f"{name} preference changed; no external input is being captured."
-            ),
+            source_body, text=label, variable=visual_source_vars[value],
+            command=lambda source=value: visual_input_source_changed(source),
         ).pack(anchor="w")
 
     center_header = ttk.Frame(center, style="Panel.TFrame")
@@ -1511,10 +1757,84 @@ def main(argv=None):
     preview_stop_button.pack(side="left", padx=5)
     learning_toolbar = ttk.Frame(center, style="Raised.TFrame", padding=(8, 7))
     learning_toolbar.pack(fill="x", pady=(0, 8))
-    for label in ("Start learning — unavailable", "Pause learning", "Stop learning", "AI takeover — unavailable"):
-        ttk.Button(learning_toolbar, text=label, state="disabled").pack(side="left", padx=3)
-    ttk.Label(center, text="External keyboard/mouse capture, game training and AI takeover have no connected backend.",
-              wraplength=700, justify="left").pack(anchor="w", pady=(0, 7))
+    visual_toolbar_top = ttk.Frame(learning_toolbar, style="Raised.TFrame")
+    visual_toolbar_top.pack(fill="x")
+    visual_select_region_button = ttk.Button(
+        visual_toolbar_top, text="Select visible teaching region",
+        command=lambda: begin_visual_region_selection(),
+    )
+    visual_select_region_button.pack(side="left", padx=2)
+    visual_start_button = ttk.Button(
+        visual_toolbar_top, text="Start teaching", style="Accent.TButton",
+        command=lambda: start_visual_teaching(),
+    )
+    visual_start_button.pack(side="left", padx=2)
+    visual_pause_button = ttk.Button(
+        visual_toolbar_top, text="Pause", command=lambda: pause_visual_teaching(),
+    )
+    visual_pause_button.pack(side="left", padx=2)
+    visual_stop_button = ttk.Button(
+        visual_toolbar_top, text="Stop", command=lambda: stop_visual_teaching_from_button(),
+    )
+    visual_stop_button.pack(side="left", padx=2)
+    visual_toolbar_second = ttk.Frame(learning_toolbar, style="Raised.TFrame")
+    visual_toolbar_second.pack(fill="x", pady=(5, 0))
+    visual_toolbar_record_row = ttk.Frame(visual_toolbar_second, style="Raised.TFrame")
+    visual_toolbar_record_row.pack(fill="x")
+    ttk.Label(visual_toolbar_record_row, text="Confirmed label").pack(side="left", padx=(2, 4))
+    visual_label_entry = ttk.Entry(visual_toolbar_record_row, textvariable=visual_label_text, width=16)
+    visual_label_entry.pack(side="left", padx=(0, 5))
+    visual_record_button = ttk.Button(
+        visual_toolbar_record_row, text="Record shown example",
+        command=lambda: capture_visual_example(),
+    )
+    visual_record_button.pack(side="left", padx=2)
+    visual_toolbar_action_row = ttk.Frame(visual_toolbar_second, style="Raised.TFrame")
+    visual_toolbar_action_row.pack(fill="x", pady=(4, 0))
+    visual_predict_button = ttk.Button(
+        visual_toolbar_action_row, text="Preview label / unknown",
+        command=lambda: predict_visual_example(),
+    )
+    visual_predict_button.pack(side="left", padx=(2, 6))
+    ttk.Label(visual_toolbar_action_row, text="Action source").pack(side="left", padx=(4, 3))
+    visual_action_source_combo = ttk.Combobox(
+        visual_toolbar_action_row, textvariable=visual_action_source,
+        values=("No action", "Keyboard", "Mouse", "Controller"),
+        state="readonly", width=12,
+    )
+    visual_action_source_combo.pack(side="left", padx=2)
+    visual_toolbar_consent = ttk.Frame(learning_toolbar, style="Raised.TFrame")
+    visual_toolbar_consent.pack(fill="x", pady=(5, 0))
+    ttk.Checkbutton(
+        visual_toolbar_consent,
+        text="Allow teaching this selected visual region during this session",
+        variable=visual_teach_consent,
+        command=lambda: visual_consent_changed(),
+    ).pack(anchor="w", fill="x", padx=2)
+    ttk.Label(
+        visual_toolbar_consent,
+        text=("Stores reduced numeric features (24×16 brightness and 6×4 colour values), confirmed labels, "
+              "relative milliseconds, and action/source categories. These values may still reveal details "
+              "of the selected area. Source images, window titles, paths, API keys, and device IDs are not stored. "
+              "Start teaching on a selected window starts continuous preview if it is paused; one-shot display "
+              "selection can record only one example per selection."),
+        wraplength=640, justify="left", style="Muted.TLabel",
+    ).pack(anchor="w", padx=(24, 2), pady=(2, 4))
+    visual_toolbar_actions = ttk.Frame(learning_toolbar, style="Raised.TFrame")
+    visual_toolbar_actions.pack(fill="x", pady=(4, 0))
+    ttk.Label(visual_toolbar_actions, text="Explicit mouse action:").pack(side="left", padx=(2, 5))
+    ttk.Button(visual_toolbar_actions, text="← Left", width=9,
+               command=lambda: set_visual_action(-1.0, "mouse")).pack(side="left", padx=2)
+    ttk.Button(visual_toolbar_actions, text="Stop 0", width=9,
+               command=lambda: set_visual_action(0.0, "mouse")).pack(side="left", padx=2)
+    ttk.Button(visual_toolbar_actions, text="Right →", width=9,
+               command=lambda: set_visual_action(1.0, "mouse")).pack(side="left", padx=2)
+    ttk.Button(visual_toolbar_actions, text="Privacy & data use…",
+               command=lambda: open_about()).pack(side="right", padx=2)
+    ttk.Label(center, textvariable=visual_region_status, style="Muted.TLabel",
+              wraplength=700, justify="left").pack(anchor="w", pady=(0, 2))
+    ttk.Label(center, textvariable=visual_prediction_text,
+              wraplength=700, justify="left").pack(anchor="w", pady=(0, 4))
     toolbar_top = ttk.Frame(center, style="Panel.TFrame")
     toolbar_top.pack(fill="x", pady=(0, 4))
     toolbar_bottom = ttk.Frame(center, style="Panel.TFrame")
@@ -1526,7 +1846,8 @@ def main(argv=None):
         variable=vision_scope_reviewed,
     )
     vision_scope_review_check.pack(side="left", anchor="w")
-    canvas = tk.Canvas(center, width=720, height=420, bg="#111516", highlightthickness=1,
+    canvas = tk.Canvas(center, width=720, height=420, takefocus=True,
+                       bg="#111516", highlightthickness=1,
                        highlightbackground="#315778")
     canvas.pack(fill="both", expand=True, pady=6)
     offsets = ttk.Frame(center, style="Panel.TFrame")
@@ -1658,7 +1979,7 @@ def main(argv=None):
     ai_text.trace_add("write", sync_ai_detail)
     sync_ai_detail()
 
-    footer = ttk.Frame(monitor_page, style="Panel.TFrame", padding=(12, 8))
+    footer = ttk.Frame(monitor_content, style="Panel.TFrame", padding=(12, 8))
     footer.pack(fill="x", padx=10, pady=(0, 10))
     ttk.Label(footer, text="EXPORT", style="Section.TLabel").pack(side="left", padx=(0, 12))
     export_training = tk.BooleanVar(value=True)
@@ -1692,7 +2013,13 @@ def main(argv=None):
     workspace_panel = None
     teach_controller = None
     imitate_controller = None
-    learning_content = feature_page_content["learning_data"]
+    learning_page_host = feature_page_content["learning_data"]
+    learning_tabs = ttk.Notebook(learning_page_host)
+    learning_tabs.pack(fill="both", expand=True)
+    learning_content = ttk.Frame(learning_tabs, style="Shell.TFrame", padding=6)
+    visual_data_content = ttk.Frame(learning_tabs, style="Shell.TFrame", padding=12)
+    learning_tabs.add(learning_content, text="Learning data workspace")
+    learning_tabs.add(visual_data_content, text="Visual teaching projects")
     learning_summary = tk.StringVar(value="No Signal Catch demonstration is loaded or trained yet.")
     ttk.Label(learning_content, text="CURRENT LOCAL DEMONSTRATION", style="Section.TLabel").pack(anchor="w")
     ttk.Button(learning_content, text="Privacy & local file use…",
@@ -1769,6 +2096,94 @@ def main(argv=None):
         get_model_source=lambda: model_source,
         get_temporal_model=lambda: temporal_policy,
         get_active_strategy=lambda: imitation_strategy.get(),
+        before_file_dialog=lambda: prepare_learning_file_dialog(),
+    )
+    visual_data_content.columnconfigure(0, weight=1)
+    visual_data_content.rowconfigure(2, weight=1)
+    ttk.Label(visual_data_content, text="LOCAL VISUAL TEACHING",
+              style="Title.TLabel").grid(row=0, column=0, sticky="w")
+    ttk.Label(
+        visual_data_content,
+        text=("Each project contains one user-selected visible region. Only reduced numeric features, "
+              "confirmed labels, relative times and selected action labels are retained; source images, "
+              "window names, file paths and permissions are not stored in the bundle."),
+        wraplength=1120, justify="left",
+    ).grid(row=1, column=0, sticky="ew", pady=(4, 10))
+    visual_projects_row = ttk.Frame(visual_data_content, style="Panel.TFrame")
+    visual_projects_row.grid(row=2, column=0, sticky="nsew")
+    visual_projects_row.columnconfigure(0, weight=1)
+    ttk.Label(visual_projects_row, text="In-memory region project").grid(
+        row=0, column=0, sticky="w", padx=6, pady=(5, 2),
+    )
+    visual_project_combo = ttk.Combobox(
+        visual_projects_row, textvariable=visual_project_var,
+        values=tuple(visual_projects), state="readonly", width=30,
+    )
+    visual_project_combo.grid(row=0, column=1, sticky="w", padx=4, pady=(5, 2))
+    ttk.Button(visual_projects_row, text="New region project",
+               command=lambda: create_visual_project()).grid(
+        row=0, column=2, sticky="w", padx=4, pady=(5, 2),
+    )
+    ttk.Button(visual_projects_row, text="Load v6 visual rows…",
+               command=lambda: load_visual_project()).grid(
+        row=0, column=3, sticky="w", padx=4, pady=(5, 2),
+    )
+    ttk.Label(visual_projects_row, textvariable=visual_project_status,
+              wraplength=1050, justify="left").grid(
+        row=1, column=0, columnspan=4, sticky="ew", padx=6, pady=(2, 7),
+    )
+    visual_review_frame = ttk.Frame(visual_projects_row, style="Raised.TFrame", padding=6)
+    visual_review_frame.grid(row=2, column=0, columnspan=4, sticky="nsew", padx=6, pady=4)
+    visual_review_frame.rowconfigure(0, weight=1)
+    visual_review_frame.columnconfigure(0, weight=1)
+    visual_review_frame.rowconfigure(1, weight=0)
+    visual_review_tree = ttk.Treeview(
+        visual_review_frame,
+        columns=("label", "source", "elapsed", "action", "region", "segment"),
+        show="headings", height=12, selectmode="extended",
+    )
+    for name, title, width in (
+        ("label", "Confirmed visible state / item", 260),
+        ("source", "Teaching input", 150),
+        ("elapsed", "Relative time (ms)", 140),
+        ("action", "Action label", 130),
+        ("region", "Normalized region", 260),
+        ("segment", "Segment", 80),
+    ):
+        visual_review_tree.heading(name, text=title)
+        visual_review_tree.column(name, width=width, anchor="w", stretch=name in ("label", "region"))
+    visual_review_scroll = ttk.Scrollbar(
+        visual_review_frame, orient="vertical", command=visual_review_tree.yview,
+    )
+    visual_review_horizontal_scroll = ttk.Scrollbar(
+        visual_review_frame, orient="horizontal", command=visual_review_tree.xview,
+    )
+    visual_review_tree.configure(
+        yscrollcommand=visual_review_scroll.set,
+        xscrollcommand=visual_review_horizontal_scroll.set,
+    )
+    visual_review_tree.grid(row=0, column=0, sticky="nsew")
+    visual_review_scroll.grid(row=0, column=1, sticky="ns")
+    visual_review_horizontal_scroll.grid(row=1, column=0, sticky="ew")
+    visual_review_actions = ttk.Frame(visual_projects_row, style="Panel.TFrame")
+    visual_review_actions.grid(row=3, column=0, columnspan=4, sticky="ew", padx=6, pady=6)
+    visual_remove_button = ttk.Button(
+        visual_review_actions, text="Remove selected visual examples…",
+        command=lambda: remove_visual_examples(), state="disabled",
+    )
+    visual_remove_button.pack(side="left", padx=(0, 6))
+    visual_export_button = ttk.Button(
+        visual_review_actions, text="Preview and export v6 visual bundle…",
+        command=lambda: export_visual_project(), state="disabled",
+    )
+    visual_export_button.pack(side="left", padx=6)
+    ttk.Button(visual_review_actions, text="Privacy & local data use…",
+               command=lambda: open_about()).pack(side="right")
+    visual_review_tree.bind(
+        "<<TreeviewSelect>>",
+        lambda _event: visual_remove_button.configure(
+            state="normal" if visual_review_tree.selection() else "disabled"
+        ),
     )
     imitate_strategy_panel = ttk.Frame(feature_page_content["imitate"], style="Panel.TFrame")
     imitate_strategy_panel.pack(fill="x", pady=(0, 8))
@@ -1804,9 +2219,16 @@ def main(argv=None):
     preview_results = Queue(maxsize=1)
     preview_lock = Lock()
     preview_stop_event = None
-    preview_poll_after = None
     preview_generation = 0
     preview_running = False
+
+    def cancel_preview_poll(handle):
+        try:
+            root.after_cancel(handle)
+        except tk.TclError:
+            pass
+
+    preview_poll_loop = SingleCallbackLoop(root.after, cancel_preview_poll, delay_ms=50)
     source_controls_open = True
     ai_worker_busy = False
     ai_worker_token = None
@@ -2052,8 +2474,19 @@ def main(argv=None):
 
     def load_review_examples(candidate):
         nonlocal review_examples
-        rows = candidate.recorded_samples()
-        if hasattr(candidate, "model") and hasattr(candidate, "temporal_model"):
+        if (hasattr(candidate, "play_style")
+                and hasattr(candidate, "temporal_policy")
+                and hasattr(candidate, "visual_examples")):
+            play_style = candidate.play_style
+            rows = play_style.recorded_samples() if play_style is not None else ()
+            source = candidate.sample_sources
+            temporal_indices = candidate.temporal_indices
+            temporal_segments = (
+                candidate.temporal_policy.to_dict()["segments"]
+                if candidate.temporal_policy is not None else ()
+            )
+        elif hasattr(candidate, "model") and hasattr(candidate, "temporal_model"):
+            rows = candidate.recorded_samples()
             source = candidate.sample_sources
             temporal_indices = candidate.temporal_indices
             temporal_segments = (
@@ -2061,6 +2494,7 @@ def main(argv=None):
                 if candidate.temporal_model is not None else ()
             )
         else:
+            rows = candidate.recorded_samples()
             category = getattr(candidate, "source_category", "unknown")
             if type(category) is not str or category not in SOURCE_CATEGORIES:
                 category = "unknown"
@@ -2130,19 +2564,14 @@ def main(argv=None):
                     image.close()
 
     def stop_monitoring(paused=False):
-        nonlocal preview_stop_event, preview_poll_after, preview_generation, preview_running
+        nonlocal preview_stop_event, preview_generation, preview_running
         with preview_lock:
             if preview_stop_event is not None:
                 preview_stop_event.set()
             preview_stop_event = None
             preview_running = False
             preview_generation += 1
-        if preview_poll_after is not None:
-            try:
-                root.after_cancel(preview_poll_after)
-            except tk.TclError:
-                pass
-            preview_poll_after = None
+        preview_poll_loop.cancel()
         discard_preview_results()
         if paused and target is not None:
             live_badge.set("●  PREVIEW PAUSED")
@@ -2160,6 +2589,660 @@ def main(argv=None):
             preview_results, preview_lock, token, stop_event, reason,
             lambda: preview_generation,
         )
+
+    def _visual_enabled_sources():
+        return frozenset(
+            source for source, variable in visual_source_vars.items()
+            if variable.get() is True
+        )
+
+    def _visual_scope_is_current(*, require_region=True):
+        return bool(
+            active_page == "monitor"
+            and frame is not None
+            and source_label is not None
+            and visual_scope_mode in ("selected_window", "one_shot_region")
+            and authorized_source_is_current(api, target, source_label)
+            and (not require_region or (
+                visual_project.region_selection is not None
+                and visual_region_generation == visual_scope_generation
+            ))
+        )
+
+    def render_visual_examples():
+        for item_id in visual_review_tree.get_children(""):
+            visual_review_tree.delete(item_id)
+        for row in visual_project.examples:
+            region = ", ".join(f"{value:.3f}" for value in row.normalized_region)
+            visual_review_tree.insert(
+                "", "end", iid=str(row.example_id),
+                values=(
+                    row.confirmed_label, row.input_source,
+                    str(row.relative_time_ms),
+                    format_visual_example_action(row.action, row.input_source),
+                    region, str(row.segment_id),
+                ),
+            )
+        count = len(visual_project.examples)
+        if not count:
+            visual_project_status.set("No visual examples recorded. Select and authorize a region first.")
+        elif visual_project.model is None:
+            labels = len({row.label_id for row in visual_project.examples})
+            visual_project_status.set(
+                f"{count} reviewable visual example(s) · {labels} confirmed label(s) · "
+                "not trained; additional examples may be required."
+            )
+        else:
+            visual_project_status.set(
+                f"{count} reviewed visual example(s) · local visual model is fitted from these labels. "
+                "Predictions remain suggestions only."
+            )
+        visual_remove_button.configure(state="disabled")
+        visual_export_button.configure(state="normal" if count else "disabled")
+
+    def _visual_action_source_token():
+        return {
+            "No action": "no_action", "Keyboard": "keyboard",
+            "Mouse": "mouse", "Controller": "controller",
+        }.get(visual_action_source.get())
+
+    def _visual_scope_or_clear(*, require_region=True):
+        if _visual_scope_is_current(require_region=require_region):
+            return True
+        clear(
+            "Visual source authorization is stale, unfocused, or unavailable; "
+            "the retained scope was cleared. Select and authorize it again."
+        )
+        return False
+
+    def visual_input_source_changed(_source=None):
+        if visual_project.recorder.state in ("recording", "paused") or visual_teach_consent.get():
+            stop_visual_teaching(
+                "Input-source selection changed. Select the region and consent again before teaching."
+            )
+            status.set("Input-source selection changed; teaching stopped and pending inputs were released.")
+
+    def visual_action_source_changed(_event=None):
+        if visual_project.recorder.state in ("recording", "paused"):
+            stop_visual_teaching(
+                "Action source changed. Select the region and consent again before teaching."
+            )
+            status.set("Action source changed; teaching stopped and pending actions were cleared.")
+
+    def visual_consent_changed():
+        if not visual_teach_consent.get():
+            stop_visual_teaching(
+                "Visual teaching consent was withdrawn; the region selection and pending input were cleared."
+            )
+            status.set("Visual teaching consent withdrawn. Stored examples were kept; no further rows can be added.")
+            return
+        if not _visual_scope_or_clear(require_region=False):
+            visual_teach_consent.set(False)
+            return
+        if (visual_project.region_selection is None
+                or visual_region_generation != visual_scope_generation):
+            visual_teach_consent.set(False)
+            status.set("Select a visible region before granting session-only teaching consent.")
+            return
+        status.set(
+            "Visual teaching is authorized for this selected region and session only. "
+            "Start teaching explicitly to record examples."
+        )
+
+    def begin_visual_region_selection():
+        nonlocal start, crop_mode, mask_mode, visual_region_mode
+        if not _visual_scope_or_clear(require_region=False):
+            return
+        if preview_running and target is None:
+            pause_monitoring()
+        stop_visual_teaching(
+            "Previous visual region selection was revoked. Select a region and give fresh session consent."
+        )
+        if frame is None or photo is None:
+            status.set("Retain one explicitly authorized image before selecting a visual teaching region.")
+            return
+        crop_mode = False
+        mask_mode = False
+        start = None
+        visual_region_mode = True
+        invalidate_analysis()
+        canvas.focus_set()
+        status.set(
+            "Drag over one visible region. The outline must stay within this retained image and must not touch a black exclusion mask."
+        )
+
+    def _visual_set_recorder_action(action, source):
+        if visual_project.recorder.state != "recording":
+            status.set("Start visual teaching before setting an action label.")
+            return False
+        if not _visual_scope_or_clear(require_region=True):
+            return False
+        try:
+            visual_project.set_action(
+                action, source,
+                source_generation=visual_scope_generation,
+                scope_current=True, focused=True,
+            )
+        except (OSError, ValueError, RuntimeError, PermissionError) as error:
+            stop_visual_teaching("Visual teaching stopped because its action source was invalid.")
+            status.set("Action was not recorded. Select and authorize the region again. " + str(error))
+            return False
+        return True
+
+    def _visual_keyboard_value():
+        left = bool(visual_pressed_keys.intersection({"Left", "a"}))
+        right = bool(visual_pressed_keys.intersection({"Right", "d"}))
+        neutral = bool(visual_pressed_keys.intersection({"space", "Down"}))
+        active = int(left) + int(right) + int(neutral)
+        if active != 1:
+            return None, active > 1
+        if left:
+            return -1.0, False
+        if right:
+            return 1.0, False
+        return 0.0, False
+
+    def visual_key_press(event):
+        if (active_page != "monitor" or not visual_keyboard_focus
+                or visual_action_source.get() != "Keyboard"
+                or "keyboard" not in _visual_enabled_sources()
+                or visual_project.recorder.state != "recording"):
+            return None
+        key = getattr(event, "keysym", "")
+        if key in ("Return", "KP_Enter"):
+            if visual_teach_consent.get() and _visual_scope_or_clear(require_region=True):
+                capture_visual_example()
+            return "break"
+        if key not in ("Left", "Right", "a", "d", "space", "Down"):
+            return None
+        if key in visual_pressed_keys:
+            return "break"
+        if not _visual_scope_or_clear(require_region=True):
+            return "break"
+        visual_pressed_keys.add(key)
+        value, conflict = _visual_keyboard_value()
+        if conflict:
+            _visual_set_recorder_action(None, "no_action")
+            status.set("Opposing or mixed keyboard inputs are ambiguous; no action label was set.")
+        else:
+            _visual_set_recorder_action(value, "keyboard")
+            action_text = "explicit neutral 0" if value == 0.0 else ("left" if value < 0 else "right")
+            status.set(f"Keyboard {action_text} action is pending for the next explicitly recorded example.")
+        return "break"
+
+    def visual_key_release(event):
+        visual_pressed_keys.discard(getattr(event, "keysym", ""))
+        return "break" if visual_keyboard_focus else None
+
+    def visual_canvas_focus_in(_event=None):
+        nonlocal visual_keyboard_focus
+        visual_keyboard_focus = True
+
+    def visual_canvas_focus_out(_event=None):
+        nonlocal visual_keyboard_focus
+        visual_keyboard_focus = False
+        visual_pressed_keys.clear()
+        if (visual_project.recorder.state == "recording"
+                and visual_project.recorder.pending_action[1] == "keyboard"):
+            visual_project.recorder.clear_action()
+            status.set("Keyboard focus left the preview; the pending keyboard label was cleared.")
+        visual_prediction_text.set("No current visual prediction. Focus returned to the authorized preview to continue.")
+
+    def set_visual_action(action, source):
+        selected_source = _visual_action_source_token()
+        if source != selected_source:
+            status.set("Choose the matching action source before setting this demonstrated action.")
+            return
+        if source not in _visual_enabled_sources():
+            status.set("Select this input source for the current session before using it.")
+            return
+        if _visual_set_recorder_action(action, source):
+            shown = format_visual_example_action(action, source)
+            status.set(f"{shown} is pending. Press Record shown example to save one labeled row.")
+
+    def poll_visual_controller():
+        nonlocal visual_controller_after
+        visual_controller_after = None
+        session = visual_controller_session
+        if session is None or visual_project.recorder.state != "recording":
+            return
+        if not _visual_scope_or_clear(require_region=True):
+            return
+        try:
+            value = session.poll(focused=True)
+            if session.selected_sources_are_unavailable:
+                raise PermissionError("The selected controller became unavailable")
+            if value is None:
+                updated = _visual_set_recorder_action(None, "no_action")
+            else:
+                updated = _visual_set_recorder_action(value, "controller")
+            if not updated:
+                return
+        except (OSError, ValueError, RuntimeError, PermissionError) as error:
+            stop_visual_teaching("The selected controller became unavailable; pending input was released.")
+            status.set("Visual teaching stopped after controller loss. No fallback action was recorded. " + str(error))
+            return
+        visual_controller_after = root.after(50, poll_visual_controller)
+
+    def _start_visual_controller(*, continuous):
+        nonlocal visual_controller_session
+        if _visual_action_source_token() != "controller":
+            return True
+        if "controller" not in _visual_enabled_sources():
+            status.set("Select Controller in Input sources before choosing Controller as the action source.")
+            return False
+        session = InputDeviceSession()
+        try:
+            session.configure((JOYSTICK_SOURCES[0],))
+            value = session.poll(focused=True)
+            if session.selected_sources_are_unavailable:
+                raise PermissionError("The selected controller is unavailable")
+            visual_controller_session = session
+            if value is None:
+                _visual_set_recorder_action(None, "no_action")
+            else:
+                _visual_set_recorder_action(value, "controller")
+            if continuous:
+                poll_visual_controller()
+            return True
+        except (OSError, ValueError, RuntimeError, PermissionError) as error:
+            session.stop()
+            visual_controller_session = None
+            stop_visual_teaching("The selected controller is unavailable; teaching stopped without inventing a neutral action.")
+            status.set("Controller input could not be read. Select another source or reconnect it. " + str(error))
+            return False
+
+    def start_visual_teaching():
+        if not visual_teach_consent.get():
+            status.set("Select the visual teaching consent before starting this session.")
+            return
+        if not _visual_scope_or_clear(require_region=True):
+            return
+        if visual_project.recorder.state == "recording":
+            status.set("Visual teaching is already recording. Use Pause or Stop explicitly.")
+            return
+        source = _visual_action_source_token()
+        selected = _visual_enabled_sources()
+        if source is None or (source != "no_action" and source not in selected):
+            status.set("Choose one action source that is selected in Input sources, or choose No action.")
+            return
+        if visual_project.recorder.state == "paused":
+            resumed = visual_project.resume(
+                source_generation=visual_scope_generation,
+                scope_current=True, focused=True,
+            )
+            if not resumed:
+                stop_visual_teaching("Visual session could not resume; select and authorize the region again.")
+                status.set("Visual teaching did not resume because its scope changed.")
+                return
+        else:
+            try:
+                visual_project.start(
+                    scope_mode=visual_scope_mode,
+                    source_generation=visual_scope_generation,
+                    selected_inputs=selected,
+                    scope_authorized=True,
+                    explicit_teach_consent=True,
+                    focused=True,
+                )
+            except (OSError, ValueError, RuntimeError, PermissionError) as error:
+                stop_visual_teaching("Visual teaching could not start; select the region and consent again.")
+                status.set("Visual teaching did not start. " + str(error))
+                return
+        continuous = visual_scope_mode == "selected_window"
+        if not _start_visual_controller(continuous=False):
+            return
+        if continuous and visual_controller_session is not None:
+            # Preflight a scheduled poll before starting any new capture.
+            poll_visual_controller()
+            if visual_project.recorder.state != "recording":
+                return
+        if continuous and not preview_running:
+            start_monitoring()
+            if not preview_running:
+                stop_visual_teaching(
+                    "Selected-window preview did not start; teaching was stopped and inputs were released."
+                )
+                status.set("Selected-window preview did not start; no teaching example was recorded.")
+                return
+        if visual_project.recorder.state != "recording":
+            return
+        status.set(
+            "Visual teaching is recording only user-labeled examples from the selected region. "
+            "Press Pause or Stop to release actions and end this session."
+        )
+        visual_project_status.set(
+            f"Recording · {len(visual_project.examples)} reviewed example(s) retained; "
+            "new rows are stored only after Record shown example."
+        )
+
+    def capture_visual_example():
+        if not visual_teach_consent.get() or not _visual_scope_or_clear(require_region=True):
+            return
+        if visual_project.recorder.state != "recording":
+            status.set("Start visual teaching and explicitly consent before recording an example.")
+            return
+        if frame is None or visual_frame_timestamp_ms is None:
+            status.set("No current authorized frame is available; no example was recorded.")
+            return
+        if (visual_scope_mode == "one_shot_region"
+                and visual_region_frame_id != visual_frame_id):
+            stop_visual_teaching("The one-shot image changed; select and authorize a new region.")
+            status.set("The selected one-shot image is no longer current; no example was recorded.")
+            return
+        label = visual_label_text.get()
+        existing_ids = {
+            row.confirmed_label: row.label_id for row in visual_project.examples
+        }
+        label_id = existing_ids.get(label, max((row.label_id for row in visual_project.examples), default=0) + 1)
+        try:
+            validate_confirmed_label(label_id, label)
+            action, input_source = visual_project.recorder.pending_action
+            selected_action = _visual_action_source_token()
+            if action is not None and selected_action != input_source:
+                raise ValueError("The pending action does not match the selected action source")
+            row = visual_project.capture(
+                frame, masks=tuple(vision_masks), label_id=label_id,
+                confirmed_label=label, frame_timestamp_ms=visual_frame_timestamp_ms,
+                frame_id=visual_frame_id, source_generation=visual_scope_generation,
+                scope_current=True, focused=True, frame_ledger=visual_frame_ledger,
+            )
+        except PermissionError as error:
+            stop_visual_teaching("The region or frame permission was invalidated; select it again.")
+            status.set("No visual example was recorded. " + str(error))
+            return
+        except (OSError, ValueError, RuntimeError, MemoryError) as error:
+            status.set("No visual example was recorded; the existing rows were kept. " + str(error))
+            return
+        render_visual_examples()
+        if visual_scope_mode == "one_shot_region":
+            stop_visual_teaching(
+                "One visual example was recorded from this single authorized image. "
+                "Select a new source generation for another image."
+            )
+            status.set("One-shot visual teaching recorded one row and stopped. Select a new image to continue.")
+        else:
+            visual_region_status.set(
+                f"Selected region {row.normalized_region} · {len(visual_project.examples)} reviewed example(s)."
+            )
+            status.set("One user-confirmed visual example was recorded. No source image was saved.")
+
+    def predict_visual_example():
+        if not _visual_scope_or_clear(require_region=True):
+            return
+        if frame is None:
+            status.set("No retained authorized frame is available for visual prediction.")
+            return
+        try:
+            prediction = visual_project.predict(
+                frame, masks=tuple(vision_masks), scope_current=True, focused=True,
+            )
+        except PermissionError as error:
+            stop_visual_teaching("The selected region no longer matches this frame; select it again.")
+            visual_prediction_text.set("Unknown — the region or mask changed; no label or action was suggested.")
+            status.set("Visual prediction was rejected. " + str(error))
+            return
+        except (OSError, ValueError, RuntimeError, MemoryError) as error:
+            visual_prediction_text.set("Unknown — no supported visual result is available.")
+            status.set("Visual prediction was not available. " + str(error))
+            return
+        visual_prediction_text.set(format_visual_prediction(prediction))
+        status.set("Local visual result shown. It is a suggestion only; no action was sent.")
+
+    def create_visual_project():
+        nonlocal visual_project, visual_project_number
+        clear("A new visual project was created. Select and authorize a region before use.")
+        visual_project_number += 1
+        name = f"Visual project {visual_project_number}"
+        visual_project = VisualTeachingProject()
+        visual_projects[name] = visual_project
+        visual_project_var.set(name)
+        visual_project_combo.configure(values=tuple(visual_projects))
+        render_visual_examples()
+        status.set("New in-memory visual project created. No view, input, or teaching permission was restored.")
+
+    def _prepare_visual_import(examples):
+        projects = []
+        for _anchor, rows in group_visual_examples(tuple(examples)):
+            project = VisualTeachingProject()
+            project.replace_examples(rows)
+            projects.append(project)
+        return tuple(projects)
+
+    def _install_visual_import(projects):
+        nonlocal visual_project, visual_project_number
+        if not projects:
+            return ()
+        names = []
+        for project in projects:
+            visual_project_number += 1
+            name = f"Visual project {visual_project_number}"
+            visual_projects[name] = project
+            names.append(name)
+        visual_project_combo.configure(values=tuple(visual_projects))
+        visual_project_var.set(names[0])
+        visual_project = visual_projects[names[0]]
+        visual_teach_consent.set(False)
+        render_visual_examples()
+        return tuple(names)
+
+    def visual_project_changed(_event=None):
+        nonlocal visual_project
+        selected = visual_project_var.get()
+        if selected not in visual_projects:
+            return
+        if visual_projects[selected] is visual_project:
+            return
+        clear("Visual project changed. Re-select and authorize a region; no permission carries between projects.")
+        visual_project = visual_projects[selected]
+        render_visual_examples()
+        status.set("Visual project changed. Select and authorize its region again before use.")
+
+    def remove_visual_examples():
+        selected = tuple(visual_review_tree.selection())
+        if not selected:
+            status.set("Select one or more visual examples to remove.")
+            return
+        try:
+            ids = tuple(int(item) for item in selected)
+            plan = visual_project.prepare_removal(ids)
+        except (TypeError, ValueError, RuntimeError) as error:
+            status.set("The selected rows could not be prepared for removal; examples were kept. " + str(error))
+            return
+        if not messagebox.askokcancel(
+                "Remove reviewed visual examples",
+                f"Remove {len(plan.removed_ids)} selected visual example(s) from this in-memory project? "
+                "The remaining rows will be revalidated and the local model refitted only if supported. "
+                "No ZIP or source image will be changed.",
+                parent=root,
+        ):
+            status.set("Visual example removal cancelled; rows and model were kept.")
+            return
+        try:
+            changed = visual_project.commit_removal(plan, confirmed=True)
+        except (TypeError, ValueError, RuntimeError, MemoryError) as error:
+            status.set("Visual examples were kept because the removal could not be revalidated. " + str(error))
+            return
+        if changed:
+            stop_visual_teaching("Visual examples were removed. Select and authorize the region again.")
+            render_visual_examples()
+            status.set("Selected visual examples were removed; remaining data was revalidated.")
+
+    def prepare_learning_file_dialog():
+        """Stop action teaching and pause capture before any local file chooser."""
+        try:
+            actions = learning_io_preflight_actions(
+                visual_project.recorder.state,
+                visual_teach_consent.get(),
+                preview_running,
+            )
+            if "stop_visual_teaching" in actions:
+                stop_visual_teaching(
+                    "A learning-file operation stopped visual teaching. Select and authorize the region again."
+                )
+            if "pause_preview" in actions:
+                pause_monitoring()
+        except Exception as error:
+            status.set(
+                "The learning-file operation was not opened because capture could not be safely paused. "
+                + str(error)
+            )
+            return False
+        return True
+
+    def export_visual_project():
+        rows = tuple(visual_project.examples)
+        if not rows:
+            status.set("Record or load visual examples before exporting a visual bundle.")
+            return
+        if not prepare_learning_file_dialog():
+            return
+        path = filedialog.asksaveasfilename(
+            parent=root, title="Export reviewed visual examples",
+            defaultextension=".zip", confirmoverwrite=False,
+            filetypes=[("ShadowPlayer learning ZIP", "*.zip")],
+        )
+        if not path:
+            status.set("Visual bundle export cancelled; no file was written. Preview remains paused.")
+            return
+        try:
+            plan = prepare_learning_bundle_preview(
+                None, source_category="unknown", consent_scope="this_local_export_only",
+                sample_sources=(), visual_examples=rows,
+            )
+            preview = format_visual_bundle_preview(plan, rows)
+        except (OSError, ValueError, TypeError, MemoryError) as error:
+            status.set("Visual bundle preview failed; no file was written. " + str(error))
+            return
+        if not messagebox.askokcancel(
+                "Confirm local visual bundle export",
+                f"Destination: {Path(path).name}\n\n{preview}", parent=root,
+        ):
+            status.set("Visual bundle export declined; no file was written.")
+            return
+        try:
+            save_package_preview(plan, path)
+        except FileExistsError:
+            status.set("Export refused because the destination already exists; no file was overwritten.")
+            return
+        except (OSError, ValueError, TypeError, MemoryError) as error:
+            status.set("Visual bundle export failed; the source project was preserved. " + str(error))
+            return
+        record_recent_project(path, len(rows))
+        status.set(f"Exported the confirmed v6 visual bundle ({plan.size_bytes:,} bytes). Existing files were not overwritten.")
+
+    def load_visual_project(selected_path=None, loaded_candidate=None, *, confirmed=False):
+        if not prepare_learning_file_dialog():
+            return False
+        path = selected_path or filedialog.askopenfilename(
+            parent=root, title="Load v6 visual examples",
+            filetypes=[("ShadowPlayer learning ZIP", "*.zip")],
+        )
+        if not path:
+            status.set(
+                "Visual bundle load cancelled; existing projects were kept. "
+                "Teaching consent was revoked and preview remains paused."
+            )
+            return False
+        try:
+            candidate = loaded_candidate or load_local_learning_package(path)
+            rows = tuple(getattr(candidate, "visual_examples", ()))
+            if not rows:
+                raise ValueError("This ZIP contains no v6 visual examples")
+            prepared = _prepare_visual_import(rows)
+            labels = sorted({row.confirmed_label for row in rows})
+            preview_text = (
+                f"Import {len(rows)} validated visual example(s) into {len(prepared)} review project(s)?\n"
+                f"Labels: {', '.join(labels[:12])}{' …' if len(labels) > 12 else ''}\n"
+                "The visual rows are review data only. No PlayStyle or temporal model is activated by this action. "
+                "No capture, input or AI permission is restored."
+            )
+        except (OSError, ValueError, TypeError, RuntimeError, MemoryError) as error:
+            status.set(
+                "Visual examples were rejected; existing projects were kept. "
+                "Teaching consent was revoked and preview remains paused. " + str(error)
+            )
+            return False
+        if not confirmed and not messagebox.askokcancel(
+                "Review v6 visual examples", preview_text, parent=root,
+        ):
+            status.set("Visual example import cancelled; existing projects and permissions were unchanged.")
+            return False
+        clear("Visual data import confirmed. Select and authorize a region before any new capture.")
+        names = _install_visual_import(prepared)
+        status.set(
+            f"Imported {len(rows)} reviewed visual example(s) into {len(names)} project(s). "
+            "No capture, input, or AI permission was restored."
+        )
+        return True
+
+    def _release_visual_inputs():
+        nonlocal visual_controller_after, visual_controller_session, visual_keyboard_focus
+        if visual_controller_after is not None:
+            try:
+                root.after_cancel(visual_controller_after)
+            except tk.TclError:
+                pass
+            visual_controller_after = None
+        if visual_controller_session is not None:
+            visual_controller_session.stop()
+            visual_controller_session = None
+        visual_pressed_keys.clear()
+        visual_action_states.clear()
+        visual_keyboard_focus = False
+
+    def stop_visual_teaching(message=None, *, clear_all_projects=False):
+        nonlocal visual_region_frame_id, visual_region_generation, visual_region_mode, start
+        projects = tuple(visual_projects.values()) if clear_all_projects else (visual_project,)
+        for project in projects:
+            project.clear_region_selection()
+        _release_visual_inputs()
+        visual_region_mode = False
+        start = None
+        canvas.delete("outline")
+        visual_teach_consent.set(False)
+        visual_region_frame_id = None
+        visual_region_generation = None
+        visual_prediction_text.set("No visual prediction. Select and authorize a region again.")
+        visual_region_status.set("No visual region selected.")
+        render_visual_examples()
+        if message:
+            visual_project_status.set(message)
+        elif visual_project.examples:
+            visual_project_status.set(
+                f"{len(visual_project.examples)} reviewed example(s) retained; teaching is stopped and permission was cleared."
+            )
+
+    def pause_visual_teaching():
+        if visual_project.recorder.state != "recording":
+            status.set("Visual teaching is not recording.")
+            return
+        if not _visual_scope_is_current():
+            stop_visual_teaching(
+                "Visual scope became unavailable; teaching stopped and region permission was cleared."
+            )
+            status.set("Visual scope is no longer current. Select and authorize the region again.")
+            return
+        try:
+            visual_project.pause(
+                source_generation=visual_scope_generation,
+                scope_current=True,
+                focused=True,
+            )
+        except (OSError, ValueError, RuntimeError, PermissionError) as error:
+            stop_visual_teaching("Visual teaching stopped because its scope could not be verified.")
+            status.set("Visual teaching stopped; select and authorize the region again. " + str(error))
+            return
+        _release_visual_inputs()
+        visual_prediction_text.set("Visual teaching is paused. No input is pending.")
+        visual_project_status.set(
+            f"Paused · {len(visual_project.examples)} reviewed example(s) retained; resume starts a new time segment."
+        )
+        status.set("Visual teaching paused. Active inputs were released; no source image was added.")
+
+    def stop_visual_teaching_from_button():
+        stop_visual_teaching("Visual teaching stopped. Select and authorize a region to start again.")
+        status.set("Visual teaching stopped. Pending inputs and suggestions were cleared.")
 
     def monitor_frames(authorized_target, authorized_rect, authorized_masks, token, stop_event):
         while not stop_event.is_set():
@@ -2190,9 +3273,11 @@ def main(argv=None):
             if stop_event.wait(0.25):
                 return
 
-    def poll_preview():
-        nonlocal frame, photo, frame_timestamp, preview_poll_after
-        preview_poll_after = None
+    def poll_preview(expected_generation):
+        nonlocal frame, photo, frame_timestamp
+        nonlocal visual_frame_id, visual_frame_timestamp_ms
+        if expected_generation != preview_generation:
+            return
         if preview_running and not foreground_scope_is_current(api, target):
             clear("Foreground or selected-window authorization changed; preview and scope were cleared.")
             return
@@ -2213,19 +3298,31 @@ def main(argv=None):
             if error:
                 clear("Monitoring stopped; selected window is no longer available: " + error)
                 break
-            invalidate_analysis()
             previous = frame
-            if previous is not None and previous.size != image.size:
-                vision_masks.clear()
-                clear_reading_baseline()
+            if discard_dimension_mismatch(
+                    previous, image,
+                    lambda: clear(
+                    "Preview dimensions changed. The previous scope and masks were cleared; "
+                    "select and authorize the source again."
+                    ),
+            ):
+                return
+            invalidate_analysis()
             frame = image
             frame_timestamp = captured_at
+            visual_frame_id += 1
+            now_ms = int(monotonic() * 1000)
+            visual_frame_timestamp_ms = max(
+                now_ms,
+                (visual_frame_timestamp_ms + 1) if visual_frame_timestamp_ms is not None else 0,
+            )
+            visual_prediction_text.set("New authorized frame available. Preview a label or record one example.")
             if previous is not None:
                 previous.close()
             show()
         update_monitor_buttons()
-        if preview_running:
-            preview_poll_after = root.after(50, poll_preview)
+        if preview_running and expected_generation == preview_generation:
+            preview_poll_loop.schedule(lambda: poll_preview(expected_generation))
 
     def start_monitoring():
         nonlocal preview_stop_event, preview_generation, preview_running
@@ -2257,12 +3354,15 @@ def main(argv=None):
             return
         status.set("Selected-window preview is live at up to four snapshots per second.")
         update_monitor_buttons()
-        preview_poll_after = root.after(50, poll_preview)
+        preview_poll_loop.schedule(lambda: poll_preview(token))
 
     def pause_monitoring():
         if not preview_running:
             status.set("Preview is already paused or stopped.")
             return
+        if (visual_scope_mode == "selected_window"
+                and visual_project.recorder.state == "recording"):
+            pause_visual_teaching()
         stop_monitoring(paused=True)
         status.set("Preview paused. The selected-window authorization remains active until Stop or focus loss.")
 
@@ -2274,6 +3374,9 @@ def main(argv=None):
 
     def clear(message="Preview cleared"):
         nonlocal target, frame, photo, start, source_label, source_rect, source_size, crop_mode, mask_mode, frame_timestamp
+        nonlocal visual_scope_generation, visual_scope_mode, visual_region_mode
+        nonlocal visual_frame_timestamp_ms, visual_keyboard_focus
+        stop_visual_teaching(clear_all_projects=True)
         stop_monitoring()
         canvas.delete("all")
         if frame is not None:
@@ -2285,6 +3388,11 @@ def main(argv=None):
         frame_timestamp = None
         crop_mode = False
         mask_mode = False
+        visual_scope_generation += 1
+        visual_scope_mode = None
+        visual_region_mode = False
+        visual_frame_timestamp_ms = None
+        visual_keyboard_focus = False
         invalidate_analysis()
         status.set(message)
         update_monitor_buttons()
@@ -2391,6 +3499,9 @@ def main(argv=None):
                 if imitate_controller is not None:
                     imitate_controller.stop("Imitate page left; the in-app round and short-term memory were cleared.")
             elif action == "pause_scope":
+                stop_visual_teaching(
+                    "Game Monitor was left; visual teaching stopped and its region permission was cleared."
+                )
                 if preview_running:
                     pause_monitoring()
                 else:
@@ -2635,7 +3746,15 @@ def main(argv=None):
         nonlocal temporal_policy, temporal_runtime_policy
         resolved_source = str(Path(path).resolve())
 
-        if hasattr(candidate, "model") and hasattr(candidate, "temporal_model"):
+        if (hasattr(candidate, "play_style")
+                and hasattr(candidate, "temporal_policy")
+                and hasattr(candidate, "visual_examples")):
+            replacement_model = candidate.play_style
+            if replacement_model is None:
+                raise ValueError("A visual-only v6 bundle cannot replace the active PlayStyle model")
+            replacement_temporal = candidate.temporal_policy
+            replacement_category = candidate.provenance.source_category
+        elif hasattr(candidate, "model") and hasattr(candidate, "temporal_model"):
             replacement_model = candidate.model
             replacement_temporal = candidate.temporal_model
             replacement_category = candidate.source_category
@@ -2670,25 +3789,89 @@ def main(argv=None):
         refresh_learning_summary()
         update_ai_buttons()
 
+    def apply_learning_candidate(candidate, path):
+        """Confirm and route a validated v1-v6 load without treating a bundle as a model."""
+        is_v6_bundle = (
+            hasattr(candidate, "play_style")
+            and hasattr(candidate, "temporal_policy")
+            and hasattr(candidate, "visual_examples")
+            and hasattr(candidate, "provenance")
+        )
+        prepared_visual = ()
+        if is_v6_bundle:
+            visual_rows = tuple(candidate.visual_examples)
+            prepared_visual = _prepare_visual_import(visual_rows) if visual_rows else ()
+            has_play_style = candidate.play_style is not None
+            if not has_play_style and not prepared_visual:
+                status.set("The v6 bundle contains no importable PlayStyle or visual rows; current data was kept.")
+                return False
+            preview = format_learning_candidate_preview(
+                candidate, path, imitation_strategy.get(),
+            )
+            if not messagebox.askokcancel(
+                    "Review validated v6 learning bundle", preview, parent=root,
+            ):
+                status.set(
+                    "Learning bundle import cancelled; models and examples were unchanged. "
+                    "Teaching consent was revoked before file access and preview remains paused."
+                )
+                return False
+            if has_play_style:
+                replace_learning_model(candidate, path)
+            else:
+                clear("Visual-only bundle confirmed. The current PlayStyle and selected strategy were preserved; scope was revoked.")
+            imported_names = _install_visual_import(prepared_visual) if prepared_visual else ()
+            row_count = candidate.sample_count
+            record_recent_project(path, row_count)
+            status.set(
+                f"Loaded v6 bundle: {row_count} PlayStyle row(s), "
+                f"{len(candidate.temporal_indices)} temporal row(s), "
+                f"{len(visual_rows)} visual example(s) across {len(imported_names)} region project(s). "
+                "The selected imitation strategy was not changed; no permissions were restored."
+            )
+            return True
+
+        preview = format_learning_candidate_preview(
+            candidate, path, imitation_strategy.get(),
+        )
+        confirmed = messagebox.askokcancel(
+            "Replace local learning data", preview, parent=root,
+        )
+        selected = confirmed_learning_candidate(model, candidate, confirmed)
+        if selected is model:
+            status.set(
+                "Learning ZIP load cancelled; current models and examples were kept. "
+                "Teaching consent was revoked before file access and preview remains paused."
+            )
+            return False
+        replace_learning_model(selected, path)
+        record_recent_project(model_source, model.sample_count)
+        status.set(
+            f"Loaded local PlayStyle package ({model.sample_count} samples). "
+            "The selected imitation strategy was not changed."
+        )
+        return True
+
     def load_recent_project(entry):
+        if not prepare_learning_file_dialog():
+            home_feedback.set("The learning project was not opened because capture could not be safely paused.")
+            return
         try:
             loaded = load_local_learning_package(entry["path"])
-        except (OSError, ValueError, MemoryError, RuntimeError):
-            home_feedback.set("The selected recent ZIP could not be loaded; no learning package was activated.")
+            applied = apply_learning_candidate(loaded, entry["path"])
+        except (OSError, ValueError, TypeError, MemoryError, RuntimeError):
+            home_feedback.set(
+                "The selected recent learning ZIP could not be loaded; no package was activated. "
+                "Any running preview remains paused; visual teaching must be selected and authorized again."
+            )
             return
-        confirmed = not model.sample_count or messagebox.askokcancel(
-            "Replace local Signal Catch data",
-            f"Load {loaded.sample_count} samples from {Path(entry['path']).name} and replace the current {model.sample_count} in-memory samples?",
-            parent=root,
-        )
-        candidate = confirmed_learning_candidate(model, loaded, confirmed)
-        if candidate is model:
-            home_feedback.set("Learning ZIP load cancelled. The current model and samples were kept.")
-            return
-        replace_learning_model(candidate, entry["path"])
-        status.set(f"Loaded local PlayStyle package ({model.sample_count} samples).")
-        home_feedback.set(f"Loaded {Path(model_source).name} from Recent learning projects.")
-        record_recent_project(model_source, model.sample_count)
+        if applied:
+            home_feedback.set(f"Loaded {Path(entry['path']).name} from Recent learning projects.")
+        else:
+            home_feedback.set(
+                "Learning ZIP load cancelled or contained no importable data; existing models were kept. "
+                "Preview remains paused and visual teaching consent must be granted again."
+            )
 
     def clear_reading_baseline():
         nonlocal reading_baseline, reading_baseline_scope
@@ -2721,6 +3904,13 @@ def main(argv=None):
                 left * scale_x, top * scale_y, right * scale_x, bottom * scale_y,
                 fill="#000000", outline="#FF756C", width=2,
             )
+        selected_region = visual_project.region_selection
+        if selected_region is not None:
+            left, top, right, bottom = selected_region.bounds
+            canvas.create_rectangle(
+                left * scale_x, top * scale_y, right * scale_x, bottom * scale_y,
+                outline="#87F4EF", width=2, dash=(5, 3), tags="visual-region",
+            )
         max_x = max(0, frame.width - ANALYSIS_SIZE[0])
         max_y = max(0, frame.height - ANALYSIS_SIZE[1])
         enabled = frame.width >= ANALYSIS_SIZE[0] and frame.height >= ANALYSIS_SIZE[1]
@@ -2738,6 +3928,8 @@ def main(argv=None):
 
     def allow():
         nonlocal frame, target, source_label, source_rect, source_size, frame_timestamp
+        nonlocal visual_scope_generation, visual_scope_mode, visual_frame_id
+        nonlocal visual_frame_timestamp_ms
         clear()
         index = picker.current()
         if not 0 <= index < len(items):
@@ -2750,6 +3942,10 @@ def main(argv=None):
             source_label = f"Window {target.title!r}, PID {target.pid}, client area"
             source_rect = (0, 0, target.size[0], target.size[1])
             source_size = target.size
+            visual_scope_generation += 1
+            visual_scope_mode = "selected_window"
+            visual_frame_id += 1
+            visual_frame_timestamp_ms = int(monotonic() * 1000)
             show()
             status.set("Window authorized. Start preview for continuous observation, or select a crop for analysis.")
             update_monitor_buttons()
@@ -2757,7 +3953,8 @@ def main(argv=None):
             clear(str(error))
 
     def select_crop_at(origin):
-        nonlocal frame, source_rect, crop_mode, mask_mode
+        nonlocal frame, source_rect, crop_mode, mask_mode, visual_scope_generation
+        nonlocal visual_scope_mode, visual_frame_id, visual_frame_timestamp_ms
         if preview_running:
             pause_monitoring()
         if frame is None or source_rect is None:
@@ -2776,6 +3973,7 @@ def main(argv=None):
                 clear("Window changed. Select it again.")
                 return
             invalidate_analysis()
+            stop_visual_teaching(clear_all_projects=True)
             vision_masks.clear()
             mask_mode = False
             clear_reading_baseline()
@@ -2786,6 +3984,11 @@ def main(argv=None):
             previous = frame
             frame = cropped
             previous.close()
+            if target is not None:
+                visual_scope_generation += 1
+            visual_frame_id += 1
+            visual_frame_timestamp_ms = int(monotonic() * 1000)
+            visual_scope_mode = "selected_window" if target is not None else "one_shot_region"
             crop_mode = False
             show()
             status.set("Exact 480x300 crop selected and shown. Press Analyze Signal Catch to inspect it.")
@@ -2795,6 +3998,12 @@ def main(argv=None):
     def begin(event):
         nonlocal start, crop_mode
         if frame is None or photo is None or not (0 <= event.x < photo.width() and 0 <= event.y < photo.height()):
+            return
+        if visual_region_mode:
+            if not _visual_scope_or_clear(require_region=False):
+                return
+            canvas.focus_set()
+            start = event.x, event.y
             return
         if crop_mode:
             try:
@@ -2832,11 +4041,36 @@ def main(argv=None):
 
     def finish(event):
         nonlocal frame, start, source_rect, mask_mode
+        nonlocal visual_region_mode, visual_region_frame_id, visual_region_generation
+        nonlocal visual_scope_generation, visual_frame_id, visual_frame_timestamp_ms
+        nonlocal visual_scope_mode
         if not start:
             return
+        selecting_visual_region = visual_region_mode
         first, start = start, None
         canvas.delete("outline")
         try:
+            if visual_region_mode:
+                visual_region_mode = False
+                if not _visual_scope_or_clear(require_region=False):
+                    return
+                area = selection_outward(
+                    first, (event.x, event.y),
+                    (photo.width(), photo.height()), frame.size,
+                )
+                visual_selection = visual_project.select_region(
+                    frame.size, area, tuple(vision_masks),
+                )
+                visual_region_frame_id = visual_frame_id
+                visual_region_generation = visual_scope_generation
+                visual_region_status.set(
+                    f"Visible region {visual_selection.bounds} · normalized {visual_selection.normalized_region} · "
+                    f"{'one-shot image' if visual_scope_mode == 'one_shot_region' else 'selected-window frames'}."
+                )
+                visual_prediction_text.set("Unknown — preview a label or add confirmed examples for this region.")
+                show()
+                status.set("Visual region selected from the already retained, masked image. Grant teaching consent separately.")
+                return
             if target is not None and api.identify(target.handle) != target:
                 clear("Window changed. Select it again.")
                 return
@@ -2845,11 +4079,16 @@ def main(argv=None):
             if mask_mode:
                 if len(vision_masks) >= 64:
                     raise ValueError("No more than 64 exclusion masks can be applied to one selected image")
+                stop_visual_teaching("An exclusion mask changed the visible pixels. Select the visual region and consent again.")
                 masked = apply_exclusion_masks(frame, (area,))
                 previous = frame
                 frame = masked
                 previous.close()
                 vision_masks.append(area)
+                if target is not None:
+                    visual_scope_generation += 1
+                visual_frame_id += 1
+                visual_frame_timestamp_ms = int(monotonic() * 1000)
                 mask_mode = False
                 vision_scope_reviewed.set(False)
                 clear_reading_baseline()
@@ -2862,6 +4101,7 @@ def main(argv=None):
             if vision_masks:
                 status.set("A masked image cannot be cropped again. Stop and re-select the source before creating a new crop.")
                 return
+            stop_visual_teaching("The retained crop changed. Select the visual region and consent again.")
             cropped = frame.crop(area)
             if target is not None and api.identify(target.handle) != target:
                 cropped.close()
@@ -2876,13 +4116,27 @@ def main(argv=None):
             frame.close()
             frame = cropped
             source_rect = new_rect
+            if target is not None:
+                visual_scope_generation += 1
+            visual_frame_id += 1
+            visual_frame_timestamp_ms = int(monotonic() * 1000)
+            visual_scope_mode = "selected_window" if target is not None else "one_shot_region"
             show()
             status.set(f"Kept source pixels {source_rect}. Select an exact 480x300 crop before analysis.")
-        except (ValueError, MemoryError) as error:
-            status.set(str(error))
+        except (OSError, ValueError, RuntimeError, MemoryError) as error:
+            if selecting_visual_region:
+                stop_visual_teaching(
+                    "Region selection failed; the previous selection and consent were revoked."
+                )
+                status.set(
+                    "No visual region is selected. Review the image and choose a smaller unmasked region. "
+                    + str(error)
+                )
+            else:
+                status.set(str(error))
 
     def select_fixed_crop():
-        nonlocal crop_mode, start
+        nonlocal crop_mode, start, visual_region_mode
         if preview_running:
             pause_monitoring()
         if frame is None or photo is None:
@@ -2891,6 +4145,8 @@ def main(argv=None):
         if frame.width < ANALYSIS_SIZE[0] or frame.height < ANALYSIS_SIZE[1]:
             status.set("The retained preview is smaller than 480x300 pixels.")
             return
+        stop_visual_teaching("The crop selection changed. Select the visual region and consent again.")
+        visual_region_mode = False
         invalidate_analysis()
         start = None
         crop_mode = True
@@ -2906,12 +4162,14 @@ def main(argv=None):
             status.set(str(error))
 
     def begin_mask_selection():
-        nonlocal mask_mode, crop_mode, start
+        nonlocal mask_mode, crop_mode, start, visual_region_mode
         if preview_running:
             pause_monitoring()
         if frame is None or photo is None:
             status.set("Retain and select a local image region before adding an exclusion mask.")
             return
+        stop_visual_teaching("Mask selection started. Select the visual region and consent again after applying it.")
+        visual_region_mode = False
         invalidate_analysis()
         crop_mode = False
         mask_mode = True
@@ -2958,32 +4216,28 @@ def main(argv=None):
                 status.set(str(error))
 
     def load_model(selected_path=None):
-        from pathlib import Path
-
-        if preview_running:
-            pause_monitoring()
+        if not prepare_learning_file_dialog():
+            return
         path = selected_path or filedialog.askopenfilename(
-            parent=root, title="Load local Signal Catch ZIP",
-            filetypes=[("Signal Catch ZIP", "*.zip")],
+            parent=root, title="Load local learning ZIP",
+            filetypes=[("ShadowPlayer learning ZIP", "*.zip")],
         )
         if not path:
+            status.set(
+                "Learning ZIP load cancelled; current models and examples were kept. "
+                "The source frame remains, but visual region selection and teaching consent were cleared. "
+                "Preview remains paused; select and authorize the region again to teach."
+            )
             return
         try:
             candidate = load_local_learning_package(path)
-            confirmed = not model.sample_count or messagebox.askokcancel(
-                "Replace local Signal Catch data",
-                f"Load {candidate.sample_count} samples from {Path(path).name} and replace the current {model.sample_count} in-memory samples?",
-                parent=root,
+            apply_learning_candidate(candidate, path)
+        except (OSError, ValueError, TypeError, MemoryError, RuntimeError):
+            status.set(
+                "Local learning ZIP was rejected; current models and examples remain unchanged. "
+                "The source frame remains, but visual region selection and teaching consent were cleared. "
+                "Preview remains paused and is not resumed automatically."
             )
-            candidate = confirmed_learning_candidate(model, candidate, confirmed)
-            if candidate is model:
-                status.set("Learning ZIP load cancelled. The current model and samples were kept.")
-                return
-            replace_learning_model(candidate, path)
-            status.set(f"Loaded local PlayStyle package ({model.sample_count} samples).")
-            record_recent_project(model_source, model.sample_count)
-        except (OSError, ValueError, MemoryError, RuntimeError):
-            status.set("Local ZIP was rejected; the current learning package remains unchanged.")
         update_ai_buttons()
 
     def configure_ai():
@@ -3523,6 +4777,8 @@ def main(argv=None):
             status.set("There is no monitor or AI review activity to export.")
             return
 
+        if not prepare_learning_file_dialog():
+            return
         package_path = None
         log_path = None
         if wants_package:
@@ -3661,6 +4917,8 @@ def main(argv=None):
 
         def receive(image, area):
             nonlocal frame, target, source_label, source_rect, source_size, crop_mode, frame_timestamp
+            nonlocal visual_scope_generation, visual_scope_mode, visual_frame_id, visual_frame_timestamp_ms
+            nonlocal visual_region_frame_id, visual_region_generation, visual_region_mode
             frame = image
             frame_timestamp = datetime.now().astimezone().isoformat(timespec="seconds")
             target = None
@@ -3668,8 +4926,18 @@ def main(argv=None):
             source_rect = area
             source_size = (root.winfo_screenwidth(), root.winfo_screenheight())
             crop_mode = False
+            visual_scope_generation += 1
+            visual_scope_mode = "one_shot_region"
+            visual_frame_id += 1
+            visual_frame_timestamp_ms = int(monotonic() * 1000)
+            visual_region_frame_id = None
+            visual_region_generation = None
+            visual_region_mode = False
             show()
-            status.set(f"Primary display {area}. Select a 480x300 crop, then analyze the retained image.")
+            status.set(
+                f"Primary display {area} is authorized as one retained image. "
+                "Select one visible teaching region for at most one example, or choose a 480x300 crop for analysis."
+            )
             update_monitor_buttons()
 
         clear()
@@ -3706,6 +4974,12 @@ def main(argv=None):
     canvas.bind("<B1-Motion>", drag)
     canvas.bind("<ButtonRelease-1>", finish)
     canvas.bind("<Motion>", drag)
+    canvas.bind("<FocusIn>", visual_canvas_focus_in)
+    canvas.bind("<FocusOut>", visual_canvas_focus_out)
+    canvas.bind("<KeyPress>", visual_key_press)
+    canvas.bind("<KeyRelease>", visual_key_release)
+    visual_project_combo.bind("<<ComboboxSelected>>", visual_project_changed)
+    visual_action_source_combo.bind("<<ComboboxSelected>>", visual_action_source_changed)
     def handle_escape(_event=None):
         if active_page == "teach" and teach_controller is not None:
             teach_controller.stop("Teach stopped with Esc; in-app observation memory was cleared.")

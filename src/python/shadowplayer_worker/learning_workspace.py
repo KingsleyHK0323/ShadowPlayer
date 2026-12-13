@@ -22,7 +22,7 @@ MAX_FOLDER_BYTES = 64 * 1024 * 1024
 MAX_SCAN_ENTRIES = 20_000
 MAX_STATS_FILES = 500
 MAX_STATS_BYTES = 16 * 1024 * 1024
-MAX_PACKAGE_BYTES = 256 * 1024
+MAX_PACKAGE_BYTES = 2 * 1024 * 1024
 INTERNAL_DIRECTORIES = {".shadowplayer-backups", ".shadowplayer-trash"}
 EDITABLE_SUFFIXES = {".json", ".jsonl"}
 TRANSFER_SUFFIXES = EDITABLE_SUFFIXES | {".zip"}
@@ -226,14 +226,18 @@ def _reject_sensitive_relative(path: Path) -> None:
         _reject_sensitive_name(part)
 
 
-def _load_learning_package(path: Path):
-    if path.stat().st_size > MAX_PACKAGE_BYTES:
-        raise WorkspaceError("Learning ZIP files larger than 256 KiB are not supported")
+def _load_learning_package(path: Path, data: bytes | None = None):
+    """Validate one stable archive payload through the versioned package router."""
     if __package__:
-        from .learning_package import load_package
+        from .learning_package import load_learning_project_bytes
     else:
-        from learning_package import load_package
-    return load_package(path)
+        from learning_package import load_learning_project_bytes
+    if data is None:
+        with path.open("rb") as stream:
+            data = stream.read(MAX_PACKAGE_BYTES + 1)
+    if type(data) is not bytes or len(data) > MAX_PACKAGE_BYTES:
+        raise WorkspaceError("Learning ZIP files larger than 2 MiB are not supported")
+    return load_learning_project_bytes(data)
 
 
 def _validate_transfer_file(path: Path, data: bytes | None = None) -> tuple[bytes, DocumentSnapshot]:
@@ -245,7 +249,7 @@ def _validate_transfer_file(path: Path, data: bytes | None = None) -> tuple[byte
     if data is not None and payload != data:
         raise WorkspaceConflict("The source file changed while the transfer was being prepared")
     if path.suffix.casefold() == ".zip":
-        _load_learning_package(path)
+        _load_learning_package(path, payload)
         _current, after = _read_stable(path)
         if after != snapshot:
             raise WorkspaceConflict("The learning ZIP changed while it was being checked")
@@ -1483,6 +1487,39 @@ def model_algorithm(model, samples=None, temporal_model=_TEMPORAL_UNSET):
     return algorithm
 
 
+def _visual_example_summary(examples):
+    """Summarize data-only visual rows without fitting or activating a model."""
+    rows = tuple(examples)
+    if not rows:
+        return {
+            "example_count": 0,
+            "project_count": 0,
+            "label_count": 0,
+            "action_counts": {"unlabeled": 0, "left": 0, "neutral": 0, "right": 0},
+        }
+    if __package__:
+        from .visual_teaching_session import group_visual_examples
+    else:
+        from visual_teaching_session import group_visual_examples
+    action_counts = {"unlabeled": 0, "left": 0, "neutral": 0, "right": 0}
+    for row in rows:
+        action = row.action
+        if action is None:
+            action_counts["unlabeled"] += 1
+        elif action < 0:
+            action_counts["left"] += 1
+        elif action > 0:
+            action_counts["right"] += 1
+        else:
+            action_counts["neutral"] += 1
+    return {
+        "example_count": len(rows),
+        "project_count": len(group_visual_examples(rows)),
+        "label_count": len({row.label_id for row in rows}),
+        "action_counts": action_counts,
+    }
+
+
 def check_file_integrity(
     root: str | os.PathLike[str], path: str | os.PathLike[str],
 ) -> dict:
@@ -1524,37 +1561,74 @@ def check_file_integrity(
         return result
 
     try:
-        model = _load_learning_package(target)
+        model = _load_learning_package(target, payload)
         current, current_snapshot = _read_stable(target)
         if current != payload or current_snapshot != snapshot:
             raise WorkspaceConflict("The learning ZIP changed while it was being checked")
     except (OSError, ValueError, WorkspaceError) as error:
         result["issues"] = (str(error),)
         return result
-    samples = model.trained_samples()
+    package_version = getattr(
+        model, "package_version",
+        getattr(getattr(model, "provenance", None), "package_version", None),
+    )
+    if package_version == 6:
+        policy = model.play_style
+        visual_examples = tuple(model.visual_examples)
+        temporal_model = model.temporal_policy
+        provenance = model.provenance
+        source_category = provenance.source_category
+        consent_scope = provenance.consent_scope
+        sample_sources = model.sample_sources
+        algorithm_names = provenance.algorithms
+        algorithm = "+".join(algorithm_names) if algorithm_names else "no fitted model"
+        teach_quality = getattr(policy, "teach_quality", None) if policy is not None else None
+    else:
+        policy = model.model if hasattr(model, "model") else model
+        visual_examples = ()
+        temporal_model = getattr(model, "temporal_model", None)
+        source_category = getattr(model, "source_category", "unknown")
+        consent_scope = getattr(model, "consent_scope", "unknown")
+        sample_sources = getattr(model, "sample_sources", None)
+        algorithm_names = ()
+        algorithm = None
+        teach_quality = getattr(policy, "teach_quality", None)
+    samples = policy.trained_samples() if policy is not None and policy.ready else ()
     action_summary = summarize_model_actions(samples)
-    temporal_model = getattr(model, "temporal_model", None)
-    package_version = getattr(model, "package_version", None)
-    sample_sources = getattr(model, "sample_sources", None)
     source_counts = None
     if isinstance(sample_sources, tuple):
         source_counts = {category: sample_sources.count(category) for category in sorted(set(sample_sources))}
+    visual_summary = _visual_example_summary(visual_examples)
+    if package_version != 6:
+        algorithm = model_algorithm(policy, samples, temporal_model)
     result["valid"] = True
     result["record_count"] = len(samples)
     result["model"] = {
-        "algorithm": model_algorithm(model, samples, temporal_model),
+        "algorithm": algorithm,
         "package_version": package_version,
-        "time_basis": "elapsed_seconds_relative_to_first_row",
-        "ready": model.ready,
-        "sample_count": model.sample_count,
+        "time_basis": {
+            "signal_catch": "elapsed_seconds_relative_to_first_row",
+            "visual": "relative_milliseconds_within_segment",
+        } if package_version == 6 else "elapsed_seconds_relative_to_first_row",
+        "ready": bool(policy is not None and policy.ready),
+        "sample_count": policy.sample_count if policy is not None else 0,
         **action_summary,
-        "teach_quality": getattr(model, "teach_quality", None),
-        "source_category": getattr(model, "source_category", "unknown"),
-        "consent_scope": getattr(model, "consent_scope", "unknown"),
+        "teach_quality": teach_quality,
+        "source_category": source_category,
+        "consent_scope": consent_scope,
         "sample_source_counts": source_counts,
+        "algorithms": tuple(algorithm_names),
+        "visual_example_count": visual_summary["example_count"],
+        "visual_project_count": visual_summary["project_count"],
+        "visual_label_count": visual_summary["label_count"],
+        "visual_action_counts": visual_summary["action_counts"],
+        "visual_model_status": (
+            "data_only_not_activated" if visual_examples else "not_included"
+        ),
         "temporal_status": (
             "included" if temporal_model is not None else
             "not_included" if package_version == 5 else
+            "not_included" if package_version == 6 else
             "not_available_in_legacy_format"
         ),
         "temporal_sample_count": len(getattr(model, "temporal_indices", ())),
@@ -1592,6 +1666,8 @@ def summarize_workspace(
         "model_action_counts": {-1: 0, 0: 0, 1: 0},
         "model_continuous_action_min": None,
         "model_continuous_action_max": None,
+        "visual_examples": 0,
+        "visual_projects": 0,
         "bytes_scanned": 0,
         "skipped_files": 0,
         "truncated": listing.truncated,
@@ -1626,6 +1702,8 @@ def summarize_workspace(
         elif report["valid"]:
             result["valid_models"] += 1
             result["model_samples"] += report["record_count"]
+            result["visual_examples"] += report["model"]["visual_example_count"]
+            result["visual_projects"] += report["model"]["visual_project_count"]
             for action, count in report["model"]["action_counts"].items():
                 result["model_action_counts"][action] += count
             minimum = report["model"]["continuous_action_min"]
