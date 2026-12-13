@@ -1,5 +1,14 @@
 # Change Log
 
+## 2026-12-13 — Shared six-page Windows navigation
+
+- Use one persistent left sidebar for ShadowPlayer branding, profile link, Home, Game Monitor, Teach, Imitate, AI assist, Learning data, and bottom Settings. Remove duplicated Home/Monitor/feature-page navigation while preserving each page's existing controls and Home sections.
+- Standardize route labels and retain Home's Overview, Learning and AI, and Safety and scope sections. Keep Game Monitor's target controls, preview, and inspector inside its page workspace.
+- Add the hidden `--ui-test-screen2` startup option with a unique title and `1600x900+2000+50` geometry. Test mode skips saved user preferences and external-window/display enumeration so six-page navigation can be inspected without accessing user data or other app windows.
+- Review Home, Game Monitor, Teach, Imitate, AI assist, Learning data, all Home sections, and the shared Settings dialog in the test window. It appeared at `(2007, 50)` with an outer size of `1602x932`, inside the confirmed Screen 2 bounds; the test-mode monitor exposed no external target or display-capture option. Settings closed without saving.
+- Add a headless AST regression check that verifies the shared route loop and Home section loop use their handlers, while Settings closes without navigating away from the active page. The focused `test_scope_preview` suite passes 23/23; the AST check does not instantiate Tk. <!-- OpenAI-Codex -->
+- Run `python -B -m unittest tests.python.test_scope_preview tests.python.test_visual_play tests.python.test_learning_workspace tests.python.test_learning_package`: 59 tests, 58 passed and one skipped because Windows symlink creation lacked permission. `git diff --check` passed. No runner or workflow was used. <!-- OpenAI-Codex -->
+
 ## 2026-12-13 — Phase 32 Teach short-press alignment
 
 - Label a complete single-direction press/release pulse that falls between two captures on the next observation exactly once. Keep an unobserved pulse neutral when both directions occur in the interval and no key remains held.

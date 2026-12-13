@@ -1,6 +1,9 @@
 """Scope isolation and monitor-selection tests. OpenAI-Codex."""
 
+from contextlib import redirect_stderr
+import ast
 from dataclasses import replace
+from io import StringIO
 import json
 from pathlib import Path
 import sys
@@ -11,9 +14,11 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src" / "python"))
 from shadowplayer_worker.ai_assist import ReviewRecord
 from shadowplayer_worker.scope_preview import (
-    APP_PAGE_IDS, APP_PREFERENCE_SCHEMA, Target, app_preferences_path, focus_was_lost,
-    load_app_preferences, monitor_snapshot, save_app_preferences, save_monitor_log,
-    page_transition_actions, selection, snapshot,
+    APP_PAGE_IDS, APP_PAGE_LABELS, APP_PREFERENCE_SCHEMA, HOME_SECTION_LABELS, Target,
+    UI_TEST_SCREEN2_ARGUMENT, UI_TEST_SCREEN2_GEOMETRY, UI_TEST_SCREEN2_TITLE,
+    app_preferences_path, focus_was_lost, load_app_preferences, monitor_snapshot,
+    page_transition_actions, parse_startup_options, save_app_preferences,
+    save_monitor_log, selection, snapshot, window_presentation,
 )
 
 
@@ -184,6 +189,93 @@ class ScopeTests(unittest.TestCase):
     def test_six_page_routes_reject_unknown_destinations(self):
         with self.assertRaisesRegex(ValueError, "Unknown ShadowPlayer page"):
             page_transition_actions("home", "unsupported")
+
+    def test_shared_navigation_labels_match_the_six_page_routes(self):
+        self.assertEqual(tuple(APP_PAGE_LABELS), APP_PAGE_IDS)
+        self.assertEqual(APP_PAGE_LABELS, {
+            "home": "Home",
+            "monitor": "Game Monitor",
+            "teach": "Teach",
+            "imitate": "Imitate",
+            "ai_assist": "AI assist",
+            "learning_data": "Learning data",
+        })
+        self.assertEqual(HOME_SECTION_LABELS, (
+            ("overview", "Overview"),
+            ("learning", "Learning and AI"),
+            ("scope", "Safety and scope"),
+        ))
+
+    def test_non_gui_shell_wires_routes_home_sections_and_settings_return(self):
+        source_path = (
+            Path(__file__).resolve().parents[2]
+            / "src" / "python" / "shadowplayer_worker" / "scope_preview.py"
+        )
+        module = ast.parse(source_path.read_text(encoding="utf-8"))
+        main = next(
+            node for node in module.body
+            if isinstance(node, ast.FunctionDef) and node.name == "main"
+        )
+
+        def calls_in(node):
+            names = set()
+            for child in ast.walk(node):
+                if not isinstance(child, ast.Call):
+                    continue
+                if isinstance(child.func, ast.Name):
+                    names.add(child.func.id)
+                elif isinstance(child.func, ast.Attribute):
+                    names.add(child.func.attr)
+            return names
+
+        route_loop = next(
+            node for node in ast.walk(main)
+            if isinstance(node, ast.For)
+            and isinstance(node.iter, ast.Call)
+            and isinstance(node.iter.func, ast.Attribute)
+            and node.iter.func.attr == "items"
+            and isinstance(node.iter.func.value, ast.Name)
+            and node.iter.func.value.id == "APP_PAGE_LABELS"
+        )
+        section_loop = next(
+            node for node in ast.walk(main)
+            if isinstance(node, ast.For)
+            and isinstance(node.iter, ast.Name)
+            and node.iter.id == "HOME_SECTION_LABELS"
+        )
+        self.assertIn("show_page", calls_in(route_loop))
+        self.assertIn("show_home_section", calls_in(section_loop))
+
+        nested_functions = {
+            node.name: node for node in ast.walk(main)
+            if isinstance(node, ast.FunctionDef)
+        }
+        self.assertIn("open_settings", calls_in(main))
+        settings_calls = calls_in(nested_functions["open_settings"])
+        self.assertIn("show_home_panel", settings_calls)
+        self.assertIn("destroy", settings_calls)
+        self.assertNotIn("show_page", settings_calls)
+        self.assertNotIn(
+            "active_page",
+            {
+                child.id for child in ast.walk(nested_functions["open_settings"])
+                if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Store)
+            },
+        )
+
+    def test_screen2_ui_test_launch_is_explicit_and_preserves_normal_defaults(self):
+        self.assertFalse(parse_startup_options([]).ui_test_screen2)
+        options = parse_startup_options([UI_TEST_SCREEN2_ARGUMENT])
+        self.assertTrue(options.ui_test_screen2)
+        self.assertEqual(window_presentation(False), ("ShadowPlayer", "1600x900"))
+        self.assertEqual(
+            window_presentation(options.ui_test_screen2),
+            (UI_TEST_SCREEN2_TITLE, UI_TEST_SCREEN2_GEOMETRY),
+        )
+
+    def test_screen2_ui_test_launch_rejects_unrecognized_arguments(self):
+        with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+            parse_startup_options(["--not-a-shadowplayer-option"])
 
 
 if __name__ == "__main__":

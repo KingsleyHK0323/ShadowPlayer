@@ -6,6 +6,7 @@ OpenAI-Codex
 
 from __future__ import annotations
 
+import argparse
 import ctypes as ct
 from ctypes import wintypes as wt
 from dataclasses import dataclass
@@ -23,6 +24,36 @@ ANALYSIS_SIZE = (480, 300)
 APP_PREFERENCE_SCHEMA = "shadowplayer-app-preferences/1"
 HOME_PANEL_MODES = {"quick_links", "recent_projects"}
 APP_PAGE_IDS = ("home", "monitor", "teach", "imitate", "ai_assist", "learning_data")
+APP_PAGE_LABELS = {
+    "home": "Home",
+    "monitor": "Game Monitor",
+    "teach": "Teach",
+    "imitate": "Imitate",
+    "ai_assist": "AI assist",
+    "learning_data": "Learning data",
+}
+HOME_SECTION_LABELS = (
+    ("overview", "Overview"),
+    ("learning", "Learning and AI"),
+    ("scope", "Safety and scope"),
+)
+UI_TEST_SCREEN2_ARGUMENT = "--ui-test-screen2"
+UI_TEST_SCREEN2_TITLE = "ShadowPlayer UI Test — Screen 2"
+UI_TEST_SCREEN2_GEOMETRY = "1600x900+2000+50"
+
+
+def parse_startup_options(argv=None):
+    """Parse the hidden, isolated UI placement option without changing normal launch behavior."""
+    parser = argparse.ArgumentParser(prog="shadowplayer-scope-preview")
+    parser.add_argument(UI_TEST_SCREEN2_ARGUMENT, action="store_true", help=argparse.SUPPRESS)
+    return parser.parse_args(argv)
+
+
+def window_presentation(ui_test_screen2=False):
+    """Return the window title and geometry for a normal or Screen 2 test launch."""
+    if ui_test_screen2:
+        return UI_TEST_SCREEN2_TITLE, UI_TEST_SCREEN2_GEOMETRY
+    return "ShadowPlayer", "1600x900"
 
 
 def page_transition_actions(previous, target):
@@ -508,7 +539,9 @@ def save_app_preferences(path, sidebar_mode, storage_consent, recent_projects=()
     return True
 
 
-def main():
+def main(argv=None):
+    startup_options = parse_startup_options(argv)
+    ui_test_screen2 = startup_options.ui_test_screen2
     if sys.platform != "win32":
         raise SystemExit("Scope preview requires Windows")
     import tkinter as tk
@@ -538,8 +571,11 @@ def main():
     region_enabled = bool(dpi and dpi(ct.c_void_p(-4)))
     api = Windows()
     root = tk.Tk()
-    root.title("ShadowPlayer")
-    root.geometry("1600x900")
+    if ui_test_screen2:
+        root.withdraw()
+    window_title, window_geometry = window_presentation(ui_test_screen2)
+    root.title(window_title)
+    root.geometry(window_geometry)
     root.minsize(1180, 760)
     root.configure(background="#000000")
     style = ttk.Style(root)
@@ -579,7 +615,7 @@ def main():
     except (OSError, ValueError):
         pass
 
-    preferences_file = app_preferences_path()
+    preferences_file = None if ui_test_screen2 else app_preferences_path()
     saved_preferences = load_app_preferences(preferences_file)
     home_panel_mode = tk.StringVar(value=saved_preferences["sidebar_mode"])
     home_storage_consent = tk.BooleanVar(value=saved_preferences["storage_consent"])
@@ -588,8 +624,40 @@ def main():
     ]
     active_page = None
 
-    page_host = ttk.Frame(root, style="Shell.TFrame")
-    page_host.pack(fill="both", expand=True)
+    app_shell = ttk.Frame(root, style="Shell.TFrame")
+    app_shell.pack(fill="both", expand=True)
+    app_shell.columnconfigure(0, weight=0, minsize=220)
+    app_shell.columnconfigure(1, weight=1)
+    app_shell.rowconfigure(0, weight=1)
+    app_sidebar = ttk.Frame(app_shell, style="Panel.TFrame", padding=12)
+    app_sidebar.grid(row=0, column=0, sticky="nsew", padx=(10, 6), pady=10)
+
+    app_brand = ttk.Frame(app_sidebar, style="Panel.TFrame")
+    app_brand.pack(fill="x", pady=(0, 6))
+    if home_icon_photo is not None:
+        ttk.Label(app_brand, image=home_icon_photo).pack(side="left", padx=(0, 8))
+    ttk.Label(app_brand, text="SHADOWPLAYER", style="Section.TLabel").pack(side="left", anchor="center")
+    profile_button = ttk.Button(
+        app_sidebar, text="KingsleyHK0323  ↗",
+        command=lambda: open_external("https://github.com/KingsleyHK0323"),
+    )
+    profile_button.pack(fill="x", pady=(0, 20))
+    ttk.Label(app_sidebar, text="PAGES", style="Muted.TLabel").pack(anchor="w", pady=(0, 5))
+    app_nav_buttons = {}
+    for page, label in APP_PAGE_LABELS.items():
+        button = ttk.Button(
+            app_sidebar, text=label, style="TButton",
+            command=lambda selected=page: show_page(selected),
+        )
+        button.pack(fill="x", pady=2)
+        app_nav_buttons[page] = button
+    app_settings_button = ttk.Button(
+        app_sidebar, text="Settings", command=lambda: open_settings(),
+    )
+    app_settings_button.pack(side="bottom", fill="x", pady=(8, 0))
+
+    page_host = ttk.Frame(app_shell, style="Shell.TFrame")
+    page_host.grid(row=0, column=1, sticky="nsew", padx=(0, 10), pady=10)
     page_host.rowconfigure(0, weight=1)
     page_host.columnconfigure(0, weight=1)
     home_page = ttk.Frame(page_host, style="Shell.TFrame")
@@ -605,17 +673,12 @@ def main():
     for page_frame in page_frames.values():
         page_frame.grid(row=0, column=0, sticky="nsew")
 
-    page_labels = {
-        "home": "Home", "monitor": "Game monitor", "teach": "Teach",
-        "imitate": "Imitate", "ai_assist": "AI assist", "learning_data": "Learning data",
-    }
     feature_page_content = {}
-    feature_nav_buttons = {}
     for page, title, subtitle in (
-        ("teach", "TEACH · SIGNAL CATCH", "Learn only from actions delivered to the in-app practice canvas."),
-        ("imitate", "IMITATE · SIGNAL CATCH", "Use the local demonstration model in the in-app practice canvas."),
-        ("ai_assist", "AI ASSIST", "Review one explicitly authorized scope; suggestions never control a game."),
-        ("learning_data", "LEARNING DATA", "Manage the local Signal Catch demonstration and combined model ZIP."),
+        ("teach", "Teach · Signal Catch", "Learn only from actions delivered to the in-app practice canvas."),
+        ("imitate", "Imitate · Signal Catch", "Use the local demonstration model in the in-app practice canvas."),
+        ("ai_assist", "AI assist", "Review one explicitly authorized scope; suggestions never control a game."),
+        ("learning_data", "Learning data", "Manage the local Signal Catch demonstration and combined model ZIP."),
     ):
         shell = ttk.Frame(page_frames[page], style="Shell.TFrame", padding=18)
         shell.pack(fill="both", expand=True)
@@ -623,73 +686,35 @@ def main():
         header.pack(fill="x", pady=(0, 8))
         ttk.Label(header, text=title, style="Title.TLabel").pack(anchor="w")
         ttk.Label(header, text=subtitle, style="Muted.TLabel").pack(anchor="w", pady=(3, 0))
-        nav = ttk.Frame(shell, style="Panel.TFrame", padding=(8, 6))
-        nav.pack(fill="x", pady=(0, 8))
-        feature_nav_buttons[page] = {}
-        for nav_page, label in page_labels.items():
-            button = ttk.Button(
-                nav, text=label, style="Accent.TButton" if nav_page == page else "TButton",
-                command=lambda selected=nav_page: show_page(selected),
-            )
-            button.pack(side="left", padx=2)
-            feature_nav_buttons[page][nav_page] = button
         content = ttk.Frame(shell, style="Panel.TFrame", padding=14)
         content.pack(fill="both", expand=True)
         feature_page_content[page] = content
 
     home_shell = ttk.Frame(home_page, style="Shell.TFrame")
     home_shell.pack(fill="both", expand=True, padx=10, pady=10)
-    home_shell.columnconfigure(0, weight=15, minsize=220)
-    home_shell.columnconfigure(1, weight=62, minsize=660)
-    home_shell.columnconfigure(2, weight=23, minsize=290)
+    home_shell.columnconfigure(0, weight=72, minsize=660)
+    home_shell.columnconfigure(1, weight=28, minsize=290)
     home_shell.rowconfigure(0, weight=1)
-    home_nav = ttk.Frame(home_shell, style="Panel.TFrame", padding=12)
     home_center = ttk.Frame(home_shell, style="Panel.TFrame", padding=12)
     home_right = ttk.Frame(home_shell, style="Panel.TFrame", padding=12)
-    home_nav.grid(row=0, column=0, sticky="nsew", padx=(0, 6), pady=(0, 8))
-    home_center.grid(row=0, column=1, sticky="nsew", padx=6, pady=(0, 8))
-    home_right.grid(row=0, column=2, sticky="nsew", padx=(6, 0), pady=(0, 8))
-
-    home_brand = ttk.Frame(home_nav, style="Panel.TFrame")
-    home_brand.pack(fill="x", pady=(0, 6))
-    if home_icon_photo is not None:
-        ttk.Label(home_brand, image=home_icon_photo).pack(side="left", padx=(0, 8))
-    ttk.Label(home_brand, text="SHADOWPLAYER", style="Section.TLabel").pack(side="left", anchor="center")
-    profile_button = ttk.Button(
-        home_nav, text="KingsleyHK0323  ↗",
-        command=lambda: open_external("https://github.com/KingsleyHK0323"),
-    )
-    profile_button.pack(fill="x", pady=(0, 20))
-    ttk.Label(home_nav, text="PAGES", style="Muted.TLabel").pack(anchor="w", pady=(0, 5))
-    home_nav_buttons = {}
-    for page, label in page_labels.items():
-        button = ttk.Button(
-            home_nav, text=label, style="Accent.TButton" if page == "home" else "TButton",
-            command=lambda selected=page: show_page(selected),
-        )
-        button.pack(fill="x", pady=2)
-        home_nav_buttons[page] = button
-    home_settings_button = ttk.Button(
-        home_nav, text="Settings", command=lambda: open_settings(),
-    )
-    home_settings_button.pack(side="bottom", fill="x", pady=(8, 0))
+    home_center.grid(row=0, column=0, sticky="nsew", padx=(0, 6), pady=(0, 8))
+    home_right.grid(row=0, column=1, sticky="nsew", padx=(6, 0), pady=(0, 8))
 
     home_center.columnconfigure(0, weight=0, minsize=160)
     home_center.columnconfigure(1, weight=1)
     home_center.rowconfigure(1, weight=1)
     home_header = ttk.Frame(home_center, style="Panel.TFrame")
     home_header.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 10))
-    ttk.Label(home_header, text="HOME", style="Title.TLabel").pack(side="left", anchor="w")
+    ttk.Label(home_header, text="Home", style="Title.TLabel").pack(side="left", anchor="w")
     ttk.Label(home_header, text="Project overview and local previews",
               style="Muted.TLabel").pack(side="left", padx=(12, 0), anchor="center")
     home_subnav = ttk.Frame(home_center, style="Raised.TFrame", padding=8)
     home_subnav.grid(row=1, column=0, sticky="nsew", padx=(0, 8))
-    ttk.Label(home_subnav, text="HOME", style="Section.TLabel").pack(anchor="w", pady=(0, 6))
+    ttk.Label(home_subnav, text="Home", style="Section.TLabel").pack(anchor="w", pady=(0, 6))
     home_section_heading = tk.StringVar(value="Welcome to ShadowPlayer")
     home_section_copy = tk.StringVar(value="")
     home_section_buttons = {}
-    for section, label in (("overview", "Overview"), ("learning", "Learning and AI"),
-                           ("scope", "Safety and scope")):
+    for section, label in HOME_SECTION_LABELS:
         button = ttk.Button(
             home_subnav, text=label,
             command=lambda selected=section: show_home_section(selected),
@@ -754,7 +779,7 @@ def main():
     home_panel_mode.trace_add("write", lambda *_args: show_home_panel())
 
     home_footer = ttk.Frame(home_shell, style="Panel.TFrame", padding=(12, 8))
-    home_footer.grid(row=1, column=0, columnspan=3, sticky="ew")
+    home_footer.grid(row=1, column=0, columnspan=2, sticky="ew")
     ttk.Label(home_footer, text="Terms and policies", style="Section.TLabel").pack(side="left", padx=(0, 10))
     for label, anchor in (("Terms of use", "terms"), ("Privacy", "privacy"),
                           ("Cookies", "cookies"), ("Disclaimer", "disclaimer"),
@@ -780,22 +805,6 @@ def main():
     center.grid(row=0, column=1, sticky="nsew", padx=6, pady=(0, 8))
     right.grid(row=0, column=2, sticky="nsew", padx=(6, 0), pady=(0, 8))
 
-    monitor_brand = ttk.Frame(left, style="Panel.TFrame")
-    monitor_brand.pack(fill="x")
-    if home_icon_photo is not None:
-        ttk.Label(monitor_brand, image=home_icon_photo).pack(side="left", padx=(0, 8))
-    ttk.Label(monitor_brand, text="SHADOWPLAYER", style="Section.TLabel").pack(side="left", anchor="center")
-    ttk.Label(left, text="Local Windows preview", style="Muted.TLabel").pack(anchor="w", pady=(2, 16))
-    ttk.Label(left, text="PAGES", style="Muted.TLabel").pack(anchor="w", pady=(0, 5))
-    monitor_nav_buttons = {}
-    for page, label in page_labels.items():
-        button = ttk.Button(
-            left, text=label, style="Accent.TButton" if page == "monitor" else "TButton",
-            command=lambda selected=page: show_page(selected),
-        )
-        button.pack(fill="x", pady=2)
-        monitor_nav_buttons[page] = button
-    ttk.Separator(left).pack(fill="x", pady=12)
     target_panel = ttk.Frame(left, style="Panel.TFrame")
     target_panel.pack(fill="x")
     ttk.Label(target_panel, text="AUTHORIZED WINDOW", style="Section.TLabel").pack(anchor="w", pady=(0, 5))
@@ -804,8 +813,11 @@ def main():
     target_buttons = ttk.Frame(target_panel, style="Panel.TFrame")
     target_buttons.pack(fill="x")
     ttk.Button(target_buttons, text="Refresh list", command=lambda: refresh()).pack(fill="x", pady=2)
-    ttk.Button(target_buttons, text="Allow selected window", style="Accent.TButton",
-               command=lambda: allow()).pack(fill="x", pady=2)
+    allow_target_button = ttk.Button(
+        target_buttons, text="Allow selected window", style="Accent.TButton",
+        command=lambda: allow(), state="disabled" if ui_test_screen2 else "normal",
+    )
+    allow_target_button.pack(fill="x", pady=2)
     ttk.Label(target_panel, text="Capture is limited to this window's client area. Select and allow it before monitoring.",
               wraplength=190, justify="left").pack(anchor="w", pady=(7, 0))
 
@@ -830,7 +842,7 @@ def main():
 
     center_header = ttk.Frame(center, style="Panel.TFrame")
     center_header.pack(fill="x")
-    ttk.Label(center_header, text="GAME MONITOR", style="Title.TLabel").pack(side="left", anchor="w")
+    ttk.Label(center_header, text="Game Monitor", style="Title.TLabel").pack(side="left", anchor="w")
     live_badge = tk.StringVar(value="●  PREVIEW STOPPED")
     ttk.Label(center_header, textvariable=live_badge, foreground="#E7BD70").pack(side="right", anchor="e")
     ttk.Label(center, text="Selected-window observation · local scope · no external input control",
@@ -910,7 +922,7 @@ def main():
     ai_reject_button.pack(side="left", expand=True, fill="x", padx=(2, 0), pady=2)
 
     ai_content = feature_page_content["ai_assist"]
-    ai_scope_summary = tk.StringVar(value="No selected scope. Return to Game monitor and explicitly allow one window first.")
+    ai_scope_summary = tk.StringVar(value="No selected scope. Return to Game Monitor and explicitly allow one window first.")
     ttk.Label(ai_content, textvariable=ai_config_label, style="Section.TLabel").pack(anchor="w")
     ttk.Label(ai_content, textvariable=ai_scope_summary, wraplength=1180,
               justify="left").pack(anchor="w", pady=(8, 10))
@@ -1091,12 +1103,12 @@ def main():
 
     def update_ai_scope_summary():
         if frame is None or source_rect is None or source_label is None:
-            ai_scope_summary.set("No selected scope. Return to Game monitor and explicitly allow one window or choose one display region.")
+            ai_scope_summary.set("No selected scope. Return to Game Monitor and explicitly allow one window or choose one display region.")
             return
         preview_state = "paused" if not preview_running else "live"
         ai_scope_summary.set(
             f"Selected scope: {source_label} · rectangle {source_rect} · frame {frame_timestamp or 'timestamp unavailable'} · preview {preview_state}. "
-            "Only one 480×300 crop or bounded numeric offsets are sent after per-request confirmation. Leaving AI Assist for another page clears this scope."
+            "Only one 480×300 crop or bounded numeric offsets are sent after per-request confirmation. Leaving AI assist for another page clears this scope."
         )
 
     def update_ai_buttons():
@@ -1287,11 +1299,17 @@ def main():
         clear("Choose a window to begin.")
         picker.set("")
         items.clear()
+        if ui_test_screen2:
+            picker.configure(values=())
+            allow_target_button.configure(state="disabled")
+            status.set("Screen 2 UI test mode: external windows and display capture are disabled.")
+            return
         try:
             items.extend(api.targets())
         except OSError as error:
             status.set(str(error))
         picker["values"] = [f"{t.title}  •  PID {t.pid}  •  {t.handle:#x}" for t in items]
+        allow_target_button.configure(state="normal" if items else "disabled")
 
     def open_external(url):
         try:
@@ -1382,19 +1400,18 @@ def main():
                 if preview_running:
                     pause_monitoring()
                 else:
-                    status.set("AI Assist opened with a paused, user-authorized scope. No new frame was captured.")
+                    status.set("AI assist opened with a paused, user-authorized scope. No new frame was captured.")
             elif action == "clear_scope":
                 clear("Page changed; the selected external scope and retained frame were cleared.")
         active_page = page
         page_frames[page].tkraise()
-        for nav_buttons in (home_nav_buttons, monitor_nav_buttons, *feature_nav_buttons.values()):
-            for nav_page, button in nav_buttons.items():
-                button.configure(style="Accent.TButton" if nav_page == page else "TButton")
+        for nav_page, button in app_nav_buttons.items():
+            button.configure(style="Accent.TButton" if nav_page == page else "TButton")
         if page == "home":
             show_home_panel()
         elif page == "monitor":
             if previous_page == "ai_assist" and frame is not None:
-                status.set("AI Assist closed. The selected frame is retained but preview remains stopped; choose Start preview to resume.")
+                status.set("AI assist closed. The selected frame is retained but preview remains stopped; choose Start preview to resume.")
                 update_monitor_buttons()
             else:
                 refresh()
@@ -1402,7 +1419,7 @@ def main():
         elif page == "ai_assist":
             update_ai_scope_summary()
             if frame is None:
-                status.set("No AI scope is active. Return to Game monitor and explicitly allow a window or display region.")
+                status.set("No AI scope is active. Return to Game Monitor and explicitly allow a window or display region.")
             check()
         elif page == "learning_data":
             refresh_learning_summary()
@@ -2189,7 +2206,7 @@ def main():
         picker.set("")
         select_region(root, api, receive, status)
 
-    if region_enabled:
+    if region_enabled and not ui_test_screen2:
         ttk.Button(toolbar_top, text="Allow one screen region…", command=region).pack(side="left", padx=4)
         ttk.Label(toolbar_top, text="A selected region can contain overlapping windows.").pack(side="left", padx=4)
     for label, command in (("Select 480x300 crop", select_fixed_crop),
@@ -2240,6 +2257,9 @@ def main():
     show_home_section("overview")
     show_home_panel()
     show_page("home")
+    if ui_test_screen2:
+        root.update_idletasks()
+        root.deiconify()
     root.mainloop()
 
 
