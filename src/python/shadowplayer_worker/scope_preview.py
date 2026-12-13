@@ -16,11 +16,19 @@ from math import isfinite
 import os
 from pathlib import Path
 from queue import Empty, Queue
+import stat
 import sys
-from tempfile import NamedTemporaryFile
 from threading import Event, Lock, Thread
 from time import monotonic
+import uuid
 import webbrowser
+
+if __package__:
+    from .secret_redaction import redact_configured_secrets
+    from .verified_storage import write_verified_exclusive
+else:
+    from secret_redaction import redact_configured_secrets
+    from verified_storage import write_verified_exclusive
 
 ANALYSIS_SIZE = (480, 300)
 APP_PREFERENCE_SCHEMA = "shadowplayer-app-preferences/1"
@@ -1180,7 +1188,55 @@ def replace_text_contents(widget, text):
     widget.configure(state="disabled")
 
 
-def save_monitor_log(path, entries, reviews):
+def _contains_configured_secret(values, configured_secrets) -> bool:
+    if not configured_secrets:
+        return False
+    try:
+        return redact_configured_secrets(values, configured_secrets) != values
+    except (TypeError, ValueError):
+        return True
+
+
+def _safe_configured_text(value, configured_secrets) -> str:
+    if not isinstance(value, str):
+        return "Sensitive content was omitted."
+    try:
+        return redact_configured_secrets(value, configured_secrets)
+    except (TypeError, ValueError):
+        return "Sensitive content was omitted."
+
+
+def _replace_verified_bytes(target: Path, data: bytes, prefix: str) -> None:
+    stage = target.parent / f"{prefix}{uuid.uuid4().hex}.tmp"
+    stage_identity = None
+    try:
+        write_verified_exclusive(stage, data)
+        stage_stat = stage.lstat()
+        if not stat.S_ISREG(stage_stat.st_mode):
+            raise OSError("Verified staging path is not a regular file")
+        stage_identity = (stage_stat.st_dev, stage_stat.st_ino)
+        if stage.read_bytes() != data:
+            raise OSError("Verified staging bytes changed before replacement")
+        latest = stage.lstat()
+        if (not stat.S_ISREG(latest.st_mode)
+                or (latest.st_dev, latest.st_ino) != stage_identity):
+            raise OSError("Verified staging file changed before replacement")
+        os.replace(stage, target)
+        stage_identity = None
+    finally:
+        if stage_identity is not None:
+            try:
+                current = stage.lstat()
+                if (stat.S_ISREG(current.st_mode)
+                        and (current.st_dev, current.st_ino) == stage_identity):
+                    stage.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError:
+                pass
+
+
+def save_monitor_log(path, entries, reviews, *, configured_secrets=()):
     """Save bounded status events and reviewed AI decisions to a new local JSON file."""
     if (not isinstance(entries, (tuple, list)) or len(entries) > 200
             or any(not isinstance(item, str) or len(item) > 2000 for item in entries)):
@@ -1200,28 +1256,20 @@ def save_monitor_log(path, entries, reviews):
             "provider": row.provider,
             "model": row.model,
         })
+    text_values = list(entries)
+    text_values.extend(
+        value for row in decisions
+        for value in (row["reason"], row["suggestion_reason"], row["model"])
+    )
+    if _contains_configured_secret(text_values, configured_secrets):
+        raise ValueError("The monitor log contains configured sensitive data and was not saved")
     payload = json.dumps({
         "schema": "shadowplayer-monitor-log/1",
         "signature": "OpenAI-Codex",
         "events": list(entries),
         "ai_reviews": decisions,
     }, ensure_ascii=False, allow_nan=False, indent=2).encode("utf-8")
-    target = Path(path)
-    temporary = NamedTemporaryFile(dir=target.parent, delete=False)
-    stage = Path(temporary.name)
-    try:
-        with temporary as stream:
-            stream.write(payload)
-            stream.flush()
-            os.fsync(stream.fileno())
-        if os.name == "nt":
-            os.rename(stage, target)
-        else:
-            os.link(stage, target)
-        stage = None
-    finally:
-        if stage is not None:
-            stage.unlink(missing_ok=True)
+    write_verified_exclusive(Path(path), payload)
 
 
 def app_preferences_path(local_app_data=None):
@@ -1295,18 +1343,7 @@ def save_app_preferences(path, sidebar_mode, storage_consent, recent_projects=()
     encoded = json.dumps(document, ensure_ascii=False, allow_nan=False, indent=2).encode("utf-8")
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    temporary = NamedTemporaryFile(dir=target.parent, delete=False)
-    stage = Path(temporary.name)
-    try:
-        with temporary as stream:
-            stream.write(encoded)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(stage, target)
-        stage = None
-    finally:
-        if stage is not None:
-            stage.unlink(missing_ok=True)
+    _replace_verified_bytes(target, encoded, ".shadowplayer-preferences-")
     return True
 
 
@@ -2303,6 +2340,12 @@ def main(argv=None):
     ai_worker_after = None
     ai_worker_scope = None
     log_lines = []
+    status_redaction_in_progress = False
+
+    def current_configured_secrets():
+        if ai_config is not None and ai_config.api_key:
+            return (ai_config.api_key,)
+        return ()
 
     def toggle_sources():
         nonlocal source_controls_open
@@ -2315,6 +2358,7 @@ def main(argv=None):
             source_toggle.configure(text="Input sources  ▸")
 
     def append_log_event(message):
+        message = _safe_configured_text(message, current_configured_secrets())
         timestamp = datetime.now().astimezone().isoformat(timespec="seconds")
         append_bounded_log(log_lines, f"{timestamp}  {message}")
         log_text_widget.configure(state="normal")
@@ -2325,7 +2369,18 @@ def main(argv=None):
             log_text_widget.see("end")
 
     def record_status(*_args):
+        nonlocal status_redaction_in_progress
+        if status_redaction_in_progress:
+            return
         message = status.get().strip()
+        safe_message = _safe_configured_text(message, current_configured_secrets())
+        if safe_message != message:
+            status_redaction_in_progress = True
+            try:
+                status.set(safe_message)
+            finally:
+                status_redaction_in_progress = False
+            message = safe_message
         if not message or log_lines and log_lines[-1].endswith("  " + message):
             return
         append_log_event(message)
@@ -4754,9 +4809,30 @@ def main(argv=None):
             clear("AI result discarded because foreground, source, or request scope changed.")
             return
         if error_text:
-            ai_text.set("AI request failed closed: " + error_text)
+            safe_error = _safe_configured_text(error_text, (request_config.api_key,)
+                                               if request_config.api_key else ())
+            ai_text.set("AI request failed closed: " + safe_error)
             status.set("No suggestion was applied. Check configuration and the selected image.")
             return
+        if result is not None:
+            result_text = []
+            for row in getattr(result, "text", ()):
+                result_text.extend((getattr(row, "text", ""), getattr(row, "language", "")))
+                value = getattr(row, "value", None)
+                if isinstance(value, str):
+                    result_text.append(value)
+            for row in getattr(result, "events", ()):
+                result_text.extend((getattr(row, "name", ""), getattr(row, "meaning", "")))
+            suggestion = getattr(result, "suggestion", None)
+            if suggestion is not None:
+                result_text.append(getattr(suggestion, "reason", ""))
+            configured_secrets = (request_config.api_key,) if request_config.api_key else ()
+            if _contains_configured_secret(result_text, configured_secrets):
+                ai_inspection = ai_observation = None
+                ai_reviewed = False
+                ai_text.set("AI response contained configured sensitive data; no result was shown or applied.")
+                status.set("The response was rejected before it could be displayed or reviewed.")
+                return
         ai_inspection, ai_observation = result, observation
         ai_reviewed = False
         render_ai_result(result)
@@ -4945,7 +5021,11 @@ def main(argv=None):
                 entry = (token, result, request_observation, None)
             except Exception as error:
                 detail = str(error) if isinstance(error, (ProviderError, PermissionError)) else "provider request did not complete"
-                entry = (token, None, None, f"{type(error).__name__}: {detail}")
+                safe_detail = _safe_configured_text(
+                    f"{type(error).__name__}: {detail}",
+                    (request_config.api_key,) if request_config.api_key else (),
+                )
+                entry = (token, None, None, safe_detail)
             try:
                 ai_results.put_nowait(entry)
             except Exception:
@@ -5026,6 +5106,15 @@ def main(argv=None):
         if accepted and not reason:
             status.set("Enter a reason before accepting the suggestion.")
             return
+        configured_secrets = (
+            (review_config.api_key,) if review_config is not None and review_config.api_key else ()
+        )
+        sensitive_values = [reason, review_suggestion.reason]
+        if review_config is not None:
+            sensitive_values.extend((review_config.model, review_config.endpoint))
+        if _contains_configured_secret(sensitive_values, configured_secrets):
+            status.set("The response or review reason contains configured sensitive data. Nothing was recorded or trained; enter a different reason.")
+            return
         if target is not None and api.identify(target.handle) != target:
             invalidate_analysis()
             status.set("The target window changed while the review dialog was open. No decision was applied.")
@@ -5089,11 +5178,14 @@ def main(argv=None):
                 ai_config.model if ai_config else "unknown",
                 ai_config.provider if ai_config else "custom",
                 training_label_added=training_label_added,
+                configured_secrets=configured_secrets,
             )
             ai_reviewed = True
             update_ai_buttons()
         except (OSError, ValueError, RuntimeError) as error:
-            status.set("Review could not be applied: " + str(error))
+            status.set("Review could not be applied: " + _safe_configured_text(
+                str(error), configured_secrets,
+            ))
 
     def export_selected():
         nonlocal model_source
@@ -5201,7 +5293,10 @@ def main(argv=None):
                 record_recent_project(model_source, model.sample_count)
                 saved.append("learning ZIP")
             if log_path is not None:
-                save_monitor_log(log_path, log_lines, ai_reviews.records)
+                save_monitor_log(
+                    log_path, log_lines, ai_reviews.records,
+                    configured_secrets=current_configured_secrets(),
+                )
                 saved.append("operation log")
             status.set("Saved new " + " and ".join(saved) + "; no screenshots or credentials were included.")
         except FileExistsError:

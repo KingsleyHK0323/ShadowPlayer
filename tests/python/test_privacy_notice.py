@@ -1,6 +1,7 @@
-"""Offline consent, disclosure, and keyboard-dialog tests. OpenAI-Codex."""
+"""Offline consent, disclosure, and keyboard-dialog tests. OpenAI-Codex_beta_protocol."""
 
 import ast
+import importlib
 import io
 import json
 from pathlib import Path
@@ -240,6 +241,20 @@ class FakeFont:
 
 
 class NoticeStorageTests(unittest.TestCase):
+    def test_verified_writer_import_supports_package_and_direct_module_modes(self):
+        self.assertTrue(callable(notice.write_verified_exclusive))
+        module_directory = Path(notice.__file__).resolve().parent
+        module_path = str(module_directory)
+        sys.path.insert(0, module_path)
+        try:
+            direct_notice = importlib.import_module("privacy_notice")
+            self.assertTrue(callable(direct_notice.write_verified_exclusive))
+        finally:
+            sys.modules.pop("privacy_notice", None)
+            sys.modules.pop("verified_storage", None)
+            if module_path in sys.path:
+                sys.path.remove(module_path)
+
     def test_acceptance_path_is_independent_and_does_not_create_files(self):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)
@@ -314,14 +329,126 @@ class NoticeStorageTests(unittest.TestCase):
                 with tempfile.TemporaryDirectory() as directory:
                     target = Path(directory) / "ShadowPlayer" / "notice-acceptance.json"
                     info = memory_path_info(target, **info_options)
-                    temporary_writer = Mock()
+                    verified_writer = Mock()
                     with patch.object(
                         notice, "_safe_notice_target",
                         side_effect=lambda candidate, path_info=info: safe_guard(candidate, path_info),
-                    ), patch.object(notice, "NamedTemporaryFile", temporary_writer):
+                    ), patch.object(notice, "write_verified_exclusive", verified_writer):
                         self.assertFalse(notice._atomic_write_notice_payload(target, b'{"version":"2026-12-13-r1"}'))
                     self.assertFalse(target.parent.exists())
-                    temporary_writer.assert_not_called()
+                    verified_writer.assert_not_called()
+
+    def test_atomic_writer_rejects_none_and_preserves_existing_record(self):
+        original = b'{"version":"2026-12-12"}'
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "ShadowPlayer" / "notice-acceptance.json"
+            target.parent.mkdir()
+            target.write_bytes(original)
+            verified_writer = Mock()
+
+            with patch.object(notice, "write_verified_exclusive", verified_writer):
+                self.assertFalse(notice._atomic_write_notice_payload(target, None))
+
+            self.assertEqual(target.read_bytes(), original)
+            self.assertEqual({entry.name for entry in target.parent.iterdir()}, {target.name})
+            verified_writer.assert_not_called()
+
+    def test_atomic_writer_rejects_short_false_success_corrupt_extra_and_disk_failures(self):
+        payload = b'{"version":"2026-12-13-r1"}'
+        original = b'{"version":"2026-12-12"}'
+        modes = ("short", "missing", "reported", "corrupt", "extra", "disk")
+        for mode in modes:
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                target = Path(directory) / "ShadowPlayer" / "notice-acceptance.json"
+                target.parent.mkdir()
+                target.write_bytes(original)
+
+                def stage_writer(stage, data):
+                    staged_path = Path(stage)
+                    if mode == "short":
+                        staged_path.write_bytes(data[:-1])
+                    elif mode == "reported":
+                        return True
+                    elif mode == "corrupt":
+                        staged_path.write_bytes(bytes((data[0] ^ 1,)) + data[1:])
+                    elif mode == "extra":
+                        staged_path.write_bytes(data + b"unexpected trailing bytes")
+                    elif mode == "disk":
+                        raise OSError("simulated disk failure")
+                    return None
+
+                with patch.object(notice, "write_verified_exclusive", side_effect=stage_writer):
+                    self.assertFalse(notice._atomic_write_notice_payload(target, payload))
+
+                self.assertEqual(target.read_bytes(), original)
+                self.assertEqual({entry.name for entry in target.parent.iterdir()}, {target.name})
+
+    def test_atomic_writer_preserves_temporary_path_collision(self):
+        original = b'{"version":"2026-12-12"}'
+        collision_bytes = b"created by another writer"
+        payload = b'{"version":"2026-12-13-r1"}'
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "ShadowPlayer" / "notice-acceptance.json"
+            target.parent.mkdir()
+            target.write_bytes(original)
+            collision = target.parent / ".notice-acceptance-fixed.tmp"
+            collision.write_bytes(collision_bytes)
+            verified_writer = Mock()
+
+            with patch.object(notice.uuid, "uuid4", return_value=SimpleNamespace(hex="fixed")), \
+                    patch.object(notice, "write_verified_exclusive", verified_writer):
+                self.assertFalse(notice._atomic_write_notice_payload(target, payload))
+
+            self.assertEqual(target.read_bytes(), original)
+            self.assertEqual(collision.read_bytes(), collision_bytes)
+            verified_writer.assert_not_called()
+
+    def test_atomic_writer_does_not_remove_a_temporary_collision_created_during_write(self):
+        original = b'{"version":"2026-12-12"}'
+        collision_bytes = b"created by a competing writer"
+        payload = b'{"version":"2026-12-13-r1"}'
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "ShadowPlayer" / "notice-acceptance.json"
+            target.parent.mkdir()
+            target.write_bytes(original)
+            collision = target.parent / ".notice-acceptance-racing.tmp"
+
+            def racing_writer(stage, _data):
+                Path(stage).write_bytes(collision_bytes)
+                raise FileExistsError("simulated exclusive-name collision")
+
+            with patch.object(notice.uuid, "uuid4", return_value=SimpleNamespace(hex="racing")), \
+                    patch.object(notice, "write_verified_exclusive", side_effect=racing_writer):
+                self.assertFalse(notice._atomic_write_notice_payload(target, payload))
+
+            self.assertEqual(target.read_bytes(), original)
+            self.assertEqual(collision.read_bytes(), collision_bytes)
+
+    def test_atomic_writer_verifies_bytes_before_replacing_original(self):
+        payload = b'{"version":"2026-12-13-r1"}'
+        original = b'{"version":"2026-12-12"}'
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "ShadowPlayer" / "notice-acceptance.json"
+            target.parent.mkdir()
+            target.write_bytes(original)
+
+            self.assertTrue(notice._atomic_write_notice_payload(target, payload))
+
+            self.assertEqual(target.read_bytes(), payload)
+            self.assertEqual({entry.name for entry in target.parent.iterdir()}, {target.name})
+
+    def test_atomic_writer_preserves_existing_file_on_fsync_failure(self):
+        original = b'{"version":"2026-12-12"}'
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "ShadowPlayer" / "notice-acceptance.json"
+            target.parent.mkdir()
+            target.write_bytes(original)
+
+            with patch.object(notice.os, "fsync", side_effect=OSError("simulated disk failure")):
+                self.assertFalse(notice._atomic_write_notice_payload(target, b'{"version":"2026-12-13-r1"}'))
+
+            self.assertEqual(target.read_bytes(), original)
+            self.assertEqual({entry.name for entry in target.parent.iterdir()}, {target.name})
 
     def test_access_failure_fails_closed(self):
         path = Path("C:/local/ShadowPlayer/notice-acceptance.json")

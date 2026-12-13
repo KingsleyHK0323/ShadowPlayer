@@ -12,6 +12,7 @@ Only synthetic grid observations and actions from mock_app.py are supported.
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
 import math
@@ -22,15 +23,28 @@ import uuid
 from pathlib import Path
 from typing import Callable
 
-from mock_app import (
-    GRID_ACTION_DELTAS,
-    GRID_DEMONSTRATION_SCHEMA_VERSION,
-    GRID_SCENARIOS,
-    ALL_OBSTACLE_SCENARIOS,
-    OBSTACLE_DEMONSTRATION_SCHEMA_VERSION,
-    _obstacle_scene,
-    verify_demonstration,
-)
+if __package__:
+    from .mock_app import (
+        GRID_ACTION_DELTAS,
+        GRID_DEMONSTRATION_SCHEMA_VERSION,
+        GRID_SCENARIOS,
+        ALL_OBSTACLE_SCENARIOS,
+        OBSTACLE_DEMONSTRATION_SCHEMA_VERSION,
+        _obstacle_scene,
+        verify_demonstration,
+    )
+    from .verified_storage import write_verified_exclusive
+else:
+    from mock_app import (
+        GRID_ACTION_DELTAS,
+        GRID_DEMONSTRATION_SCHEMA_VERSION,
+        GRID_SCENARIOS,
+        ALL_OBSTACLE_SCENARIOS,
+        OBSTACLE_DEMONSTRATION_SCHEMA_VERSION,
+        _obstacle_scene,
+        verify_demonstration,
+    )
+    from verified_storage import write_verified_exclusive
 
 ACTION_LABELS = ("up", "down", "left", "right")
 MODEL_VERSION = "1.0.0"
@@ -67,6 +81,26 @@ OBSTACLE_FEATURE_SPEC = (
     "visible_wall_density",
 ) + tuple(f"local_wall_dx_{dx}_dy_{dy}" for dx, dy in OBSTACLE_LOCAL_OFFSETS)
 MAX_ABS_MODEL_WEIGHT = 1_000_000.0
+
+
+def _json_text_file_bytes(document: dict) -> bytes:
+    """Match json.dump text bytes while preparing an atomic exclusive write."""
+    text = json.dumps(document, separators=(",", ":")) + "\n"
+    return text.replace("\n", os.linesep).encode("utf-8")
+
+
+def _write_json_text_file(output_path: Path, document: dict) -> None:
+    """Write one compact JSON document using the original text-mode newline policy."""
+    try:
+        write_verified_exclusive(output_path, _json_text_file_bytes(document))
+    except FileExistsError:
+        raise FileExistsError(errno.EEXIST, "File exists", str(output_path)) from None
+
+
+def _file_identity(path: Path) -> tuple[int, int]:
+    """Return the stable device/inode pair used to guard temporary cleanup."""
+    details = path.lstat()
+    return details.st_dev, details.st_ino
 
 
 def _features(record: dict) -> list[float]:
@@ -386,10 +420,7 @@ def _write_training_checkpoint(
     checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
 
     if previous_sha256 is None:
-        with checkpoint_path.open("xb") as output_file:
-            output_file.write(encoded)
-            output_file.flush()
-            os.fsync(output_file.fileno())
+        write_verified_exclusive(checkpoint_path, encoded)
         return digest
 
     current_digest = hashlib.sha256(checkpoint_path.read_bytes()).hexdigest()
@@ -399,15 +430,34 @@ def _write_training_checkpoint(
     temporary_path = checkpoint_path.with_name(
         f".{checkpoint_path.name}.{uuid.uuid4().hex}.tmp"
     )
+    temporary_created = False
+    temporary_identity = None
     try:
-        with temporary_path.open("xb") as output_file:
-            output_file.write(encoded)
-            output_file.flush()
-            os.fsync(output_file.fileno())
+        write_verified_exclusive(temporary_path, encoded)
+        temporary_created = True
+        temporary_identity = _file_identity(temporary_path)
+
+        if _file_identity(temporary_path) != temporary_identity:
+            raise ValueError("Temporary checkpoint was replaced during training; refusing to replace it.")
+        temporary_digest = hashlib.sha256(temporary_path.read_bytes()).hexdigest()
+        if temporary_digest != digest:
+            raise ValueError("Temporary checkpoint changed during training; refusing to replace it.")
+        if _file_identity(temporary_path) != temporary_identity:
+            raise ValueError("Temporary checkpoint was replaced during training; refusing to replace it.")
+
+        current_digest = hashlib.sha256(checkpoint_path.read_bytes()).hexdigest()
+        if current_digest != previous_sha256:
+            raise ValueError("Checkpoint output changed during training; refusing to replace it.")
         os.replace(temporary_path, checkpoint_path)
+        temporary_created = False
     finally:
-        if temporary_path.exists():
-            temporary_path.unlink()
+        if temporary_created and temporary_path.exists():
+            try:
+                still_ours = _file_identity(temporary_path) == temporary_identity
+            except OSError:
+                still_ours = False
+            if still_ours:
+                temporary_path.unlink()
     return digest
 
 
@@ -1077,9 +1127,7 @@ def compare_obstacle_models(
         "scenarios": scenario_reports,
     }
     report_output_path.parent.mkdir(parents=True, exist_ok=True)
-    with report_output_path.open("x", encoding="utf-8") as report_file:
-        json.dump(report, report_file, separators=(",", ":"))
-        report_file.write("\n")
+    _write_json_text_file(report_output_path, report)
     return {"saved": True, "report_output": str(report_output_path), "report": report}
 
 
@@ -1235,9 +1283,7 @@ def train_and_evaluate(
         },
     }
     model_output_path.parent.mkdir(parents=True, exist_ok=True)
-    with model_output_path.open("x", encoding="utf-8") as output_file:
-        json.dump(report, output_file, separators=(",", ":"))
-        output_file.write("\n")
+    _write_json_text_file(model_output_path, report)
 
     result = {
         "saved": True,
@@ -1416,9 +1462,7 @@ def _train_obstacle_model(
             "selection": evaluation_metadata["history_action_selection"],
         }
     model_output_path.parent.mkdir(parents=True, exist_ok=True)
-    with model_output_path.open("x", encoding="utf-8") as output_file:
-        json.dump(report, output_file, separators=(",", ":"))
-        output_file.write("\n")
+    _write_json_text_file(model_output_path, report)
     result = {
         "saved": True,
         "status": "completed",
@@ -1553,3 +1597,4 @@ if __name__ == "__main__":
     sys.exit(main())
 
 # Signature: OpenAI-Codex
+# Signature: OpenAI-Codex_beta_package

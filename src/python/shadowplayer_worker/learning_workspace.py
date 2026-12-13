@@ -12,9 +12,13 @@ from pathlib import Path, PurePosixPath
 import re
 import shutil
 import stat
-import tempfile
 import time
 import uuid
+
+if __package__:
+    from .verified_storage import write_verified_exclusive
+else:
+    from verified_storage import write_verified_exclusive
 
 
 MAX_DATA_BYTES = 4 * 1024 * 1024
@@ -321,18 +325,30 @@ def _encode_document(text: str, newline: str, bom: bool) -> bytes:
 
 
 def _write_exclusive(path: Path, data: bytes) -> None:
-    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    write_verified_exclusive(path, data)
+
+
+def _staged_file_identity(path: Path) -> tuple[int, int]:
+    if _is_reparse_point(path):
+        raise WorkspaceError("The staged file is not a regular app file")
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode):
+        raise WorkspaceError("The staged file is not a regular app file")
+    return info.st_dev, info.st_ino
+
+
+def _remove_owned_stage(path: Path, identity: tuple[int, int] | None) -> None:
+    if identity is None:
+        return
     try:
-        with os.fdopen(descriptor, "wb") as stream:
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
-    except BaseException:
-        try:
-            path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
+        current = path.lstat()
+        if (not _is_reparse_point(path) and stat.S_ISREG(current.st_mode)
+                and (current.st_dev, current.st_ino) == identity):
+            path.unlink()
+    except FileNotFoundError:
+        pass
+    except OSError:
+        pass
 
 
 def _internal_directory(root: Path, name: str) -> Path:
@@ -366,19 +382,23 @@ def save_document(
     backup_path = backup_dir / f"{time.time_ns()}-{uuid.uuid4().hex}-{target.name}.bak"
     _write_exclusive(backup_path, current)
 
-    descriptor, temporary_name = tempfile.mkstemp(prefix=".shadowplayer-save-", dir=target.parent)
-    temporary = Path(temporary_name)
+    temporary = target.parent / f".shadowplayer-save-{uuid.uuid4().hex}.tmp"
+    temporary_identity = None
     try:
-        with os.fdopen(descriptor, "wb") as stream:
-            stream.write(replacement)
-            stream.flush()
-            os.fsync(stream.fileno())
+        _write_exclusive(temporary, replacement)
+        temporary_identity = _staged_file_identity(temporary)
+        if temporary.read_bytes() != replacement:
+            raise WorkspaceConflict("The staged document changed before save; the original was not replaced")
+        latest_identity = _staged_file_identity(temporary)
+        if latest_identity != temporary_identity:
+            raise WorkspaceConflict("The staged document changed before save; the original was not replaced")
         latest, latest_snapshot = _read_stable(target)
         if latest_snapshot != snapshot or latest != current:
             raise WorkspaceConflict("The file changed during save; the original was not replaced")
         os.replace(temporary, target)
+        temporary_identity = None
     finally:
-        temporary.unlink(missing_ok=True)
+        _remove_owned_stage(temporary, temporary_identity)
 
     saved = open_document(canonical_root, target)
     return WorkspaceDocument(
@@ -1156,16 +1176,19 @@ def list_recoverable_deletions(root: str | os.PathLike[str]) -> tuple[dict, ...]
 
 def _replace_recovery_manifest(path: Path, record: dict, *, expected_bytes: bytes | None = None) -> None:
     temporary = path.parent / f".restore-{uuid.uuid4().hex}.tmp"
+    temporary_identity = None
     try:
         _write_exclusive(temporary, json.dumps(record, ensure_ascii=False).encode("utf-8"))
+        temporary_identity = _staged_file_identity(temporary)
         if expected_bytes is not None:
             if _is_reparse_point(path):
                 raise WorkspaceError("The recovery record is not a regular app file")
             if path.read_bytes() != expected_bytes:
                 raise WorkspaceConflict("Recovery metadata changed during restore; the item remains recoverable")
         os.replace(temporary, path)
+        temporary_identity = None
     finally:
-        temporary.unlink(missing_ok=True)
+        _remove_owned_stage(temporary, temporary_identity)
 
 
 def restore_recoverable_item(

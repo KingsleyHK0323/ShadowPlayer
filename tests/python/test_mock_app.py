@@ -7,13 +7,18 @@ Run with: python -m unittest tests.python.test_mock_app
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-MOCK_APP_PATH = Path(__file__).resolve().parents[2] / "src" / "python" / "shadowplayer_worker" / "mock_app.py"
+SRC_PYTHON = Path(__file__).resolve().parents[2] / "src" / "python"
+MOCK_APP_PATH = SRC_PYTHON / "shadowplayer_worker" / "mock_app.py"
+sys.path.insert(0, str(SRC_PYTHON))
+from shadowplayer_worker import mock_app
+from shadowplayer_worker.verified_storage import write_verified_exclusive
 
 
 class TestMockApp(unittest.TestCase):
@@ -634,6 +639,51 @@ class TestMockApp(unittest.TestCase):
             self.assertEqual(conflict.returncode, 2)
             self.assertIn("Select only one demonstration", conflict.stderr)
 
+    def test_synthetic_demonstration_writers_publish_exact_text_mode_bytes(self):
+        """All synthetic JSONL writers use verified bytes and preserve newline policy."""
+        writers = (
+            ("paired.jsonl", mock_app.record_demonstration, ()),
+            ("grid.jsonl", mock_app.record_grid_demonstration, (31,)),
+            ("obstacle.jsonl", mock_app.record_obstacle_demonstration, (1601,)),
+            ("diverse.jsonl", mock_app.record_diverse_obstacle_demonstration, (1801,)),
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            folder = Path(tmpdir)
+            writes = {}
+
+            def verified_spy(path, data):
+                writes[Path(path)] = data
+                return write_verified_exclusive(path, data)
+
+            summaries = {}
+            from unittest.mock import patch
+
+            with patch.object(mock_app, "write_verified_exclusive", side_effect=verified_spy):
+                for filename, writer, args in writers:
+                    output = folder / filename
+                    summaries[output] = writer(output, *args)
+
+            newline = os.linesep.encode("ascii")
+            for output, summary in summaries.items():
+                raw = output.read_bytes()
+                self.assertEqual(raw, writes[output])
+                self.assertTrue(raw.endswith(newline))
+                self.assertEqual(raw.count(newline), summary["sample_count"])
+                if os.linesep == "\r\n":
+                    self.assertNotIn(b"\n", raw.replace(b"\r\n", b""))
+                else:
+                    self.assertNotIn(b"\r", raw)
+                lines = raw.decode("utf-8").splitlines()
+                self.assertEqual(len(lines), summary["sample_count"])
+                self.assertTrue(all(isinstance(json.loads(line), dict) for line in lines))
+
+            protected = folder / "protected.jsonl"
+            original = b"preserve this synthetic file\r\n"
+            protected.write_bytes(original)
+            with self.assertRaises(FileExistsError):
+                mock_app.record_grid_demonstration(protected, 31)
+            self.assertEqual(protected.read_bytes(), original)
+
 
 if __name__ == "__main__":
     unittest.main()
@@ -641,3 +691,4 @@ if __name__ == "__main__":
 # Signature: OpenCode
 
 # Signature: OpenAI-Codex
+# Signature: OpenAI-Codex_beta_package

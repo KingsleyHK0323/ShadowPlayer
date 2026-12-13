@@ -1,8 +1,9 @@
-"""Offline contract tests for local/cloud multimodal assistance. OpenAI-Codex_beta_protocol."""
+"""Offline contract tests for local/cloud multimodal assistance. OpenAI-Codex integration."""
 
 import json
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 from unittest.mock import Mock
 
@@ -20,6 +21,7 @@ from shadowplayer_worker.ai_assist import (
 )
 from shadowplayer_worker.play_style import PlayStyle
 from shadowplayer_worker.scope_preview import AnalysisSession, OneShotSendGate
+from shadowplayer_worker import verified_storage
 
 try:
     from PIL import Image
@@ -699,6 +701,85 @@ class ProviderTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Invalid review"):
             ledger.record(suggestion, True, "   ")
 
+    def test_configured_secrets_in_model_or_endpoint_are_rejected(self):
+        marker = "q7"
+        cases = (
+            ProviderConfig(
+                "local", "http://127.0.0.1:11434/v1/chat/completions",
+                "vision-q7-model", marker, provider="custom", modality="vision",
+            ),
+            ProviderConfig(
+                "cloud", "https://q7.example.invalid/v1/chat/completions",
+                "vision-model", marker, provider="custom", modality="vision",
+            ),
+            ProviderConfig(
+                "local", "http://127.0.0.1:11434/v1/chat/completions",
+                "model with whitespace marker", "whitespace marker",
+                provider="custom", modality="vision",
+            ),
+        )
+        for config in cases:
+            with self.subTest(endpoint=config.endpoint), self.assertRaisesRegex(
+                    ProviderError, "must not appear") as caught:
+                config.validate()
+            self.assertNotIn(config.api_key, str(caught.exception))
+
+        local = ProviderConfig(
+            "local", "http://127.0.0.1:11434/api/chat", "llama3",
+            provider="ollama_local", modality="text",
+        )
+        local.validate()
+        self.assertEqual(local.api_key, "")
+
+    def test_decoded_user_text_fields_with_short_configured_secret_are_rejected(self):
+        marker = "q7"
+        bounds = [0.1, 0.1, 0.2, 0.2]
+        valid_text = {"text": "Visible score", "language": "en", "confidence": 0.9,
+                      "bounds": bounds, "value": None}
+        valid_event = {"name": "tracking", "meaning": "Visible status changed",
+                       "confidence": 0.9, "bounds": bounds, "order": 0}
+        valid_suggestion = {"action": "right", "reason": "A visible target is right.",
+                            "confidence": 0.9}
+        cases = (
+            {"text": [{**valid_text, "text": f"Visible {marker}"}], "events": []},
+            {"text": [{**valid_text, "language": marker}], "events": []},
+            {"text": [{**valid_text, "value": f"score {marker}"}], "events": []},
+            {"text": [], "events": [{**valid_event, "name": f"{marker}-alert"}]},
+            {"text": [], "events": [{**valid_event, "meaning": f"Alert {marker}"}]},
+            {"text": [], "events": [],
+             "suggestion": {**valid_suggestion, "reason": f"Suggestion {marker}"}},
+        )
+        config = ProviderConfig(
+            "local", "http://127.0.0.1:11434/v1/chat/completions", "offline-model",
+            marker, provider="custom", modality="vision",
+        )
+        for body in cases:
+            transport = Mock(return_value=FakeResponse(envelope(body)))
+            with self.subTest(body=body), self.assertRaisesRegex(
+                    ProviderError, "sensitive data") as caught:
+                MultimodalClient(config, transport).inspect(png(), {}, confirmed=True)
+            self.assertNotIn(marker, str(caught.exception))
+
+    def test_review_reason_and_suggestion_are_checked_before_ledger_mutation(self):
+        marker = "short7"
+        ledger = ReviewLedger()
+        safe = ActionSuggestion("right", "The target is right.", 0.9)
+        with self.assertRaisesRegex(ValueError, "sensitive data"):
+            ledger.record(safe, True, f"Contains {marker}.", configured_secrets=(marker,))
+        with self.assertRaisesRegex(ValueError, "sensitive data"):
+            ledger.record(
+                ActionSuggestion("right", f"Contains {marker}.", 0.9), True,
+                "A normal reason.", configured_secrets=(marker,),
+            )
+        self.assertEqual(ledger.records, ())
+        legacy_ledger = ReviewLedger()
+        legacy_ledger.record(safe, True, f"Contains {marker}.")
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "reviews.json"
+            with self.assertRaisesRegex(ValueError, "sensitive data"):
+                legacy_ledger.save(target, configured_secrets=(marker,))
+            self.assertFalse(target.exists())
+
     def test_review_export_is_atomic_new_and_contains_no_secret_or_image(self):
         import tempfile
         from pathlib import Path
@@ -723,14 +804,37 @@ class ProviderTests(unittest.TestCase):
         import tempfile
         from pathlib import Path
         from unittest.mock import patch
-        from shadowplayer_worker import ai_assist
 
         ledger = ReviewLedger()
         ledger.record(ActionSuggestion("left", "Visible object is left.", .9), True,
                       "I checked the object.")
         with tempfile.TemporaryDirectory() as folder:
             target = Path(folder) / "reviews.json"
-            with patch.object(ai_assist.os, "fsync", side_effect=OSError("simulated")):
+            real_factory = verified_storage.tempfile.NamedTemporaryFile
+
+            class FalseFullWriter:
+                def __init__(self, wrapped):
+                    self._wrapped = wrapped
+                    self.name = wrapped.name
+
+                def __getattr__(self, name):
+                    return getattr(self._wrapped, name)
+
+                def write(self, data):
+                    self._wrapped.write(data[:max(1, len(data) // 2)])
+                    return len(data)
+
+            with patch.object(
+                    verified_storage.tempfile, "NamedTemporaryFile",
+                    side_effect=lambda *args, **kwargs: FalseFullWriter(
+                        real_factory(*args, **kwargs),
+                    )):
+                with self.assertRaises(OSError):
+                    ledger.save(target)
+            self.assertFalse(target.exists())
+            self.assertEqual(list(Path(folder).iterdir()), [])
+
+            with patch.object(verified_storage.os, "fsync", side_effect=OSError("simulated")):
                 with self.assertRaises(OSError):
                     ledger.save(target)
             self.assertFalse(target.exists())

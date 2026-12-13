@@ -9,11 +9,12 @@ import tempfile
 import unittest
 from dataclasses import replace
 from unittest.mock import patch
-from zipfile import ZipFile
+from zipfile import ZipFile, ZipInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src" / "python"))
 from shadowplayer_worker import learning_package as package
 from shadowplayer_worker.temporal_imitation import TemporalImitation
+from shadowplayer_worker import verified_storage
 
 
 class PackageTests(unittest.TestCase):
@@ -158,6 +159,107 @@ class PackageTests(unittest.TestCase):
                 package.save_package(self.policy, self.path.with_suffix(".new"))
         self.assertEqual(hashlib.sha256(self.path.read_bytes()).hexdigest(), source_hash)
         self.assertEqual(list(self.path.parent.iterdir()), [self.path])
+
+    def test_package_exports_use_verified_storage_before_publication(self):
+        preview = package.prepare_package_preview(
+            self.policy, source_category="unknown", consent_scope="this_local_export_only",
+        )
+        folder = self.path.parent / "write-failures"
+        folder.mkdir()
+        real_factory = verified_storage.tempfile.NamedTemporaryFile
+
+        class FalseFullWriter:
+            def __init__(self, wrapped):
+                self._wrapped = wrapped
+                self.name = wrapped.name
+
+            def __getattr__(self, name):
+                return getattr(self._wrapped, name)
+
+            def write(self, data):
+                self._wrapped.write(data[:max(1, len(data) // 2)])
+                return len(data)
+
+        with patch.object(
+                verified_storage.tempfile, "NamedTemporaryFile",
+                side_effect=lambda *args, **kwargs: FalseFullWriter(
+                    real_factory(*args, **kwargs),
+                )):
+            for name, write in (
+                ("legacy.zip", lambda path: package.save_package(self.policy, path)),
+                ("preview.zip", lambda path: package.save_package_preview(preview, path)),
+            ):
+                path = folder / name
+                with self.subTest(name=name), self.assertRaises(OSError):
+                    write(path)
+                self.assertFalse(path.exists())
+                self.assertEqual(tuple(folder.iterdir()), ())
+
+    def test_legacy_v1_v2_v3_exports_keep_the_original_archive_bytes(self):
+        quality = {
+            "schema": "shadowplayer-teach-quality/1",
+            "observations": 20,
+            "direction_labels": 20,
+            "merged_short_press_intervals": 0,
+            "merged_short_press_extra_taps": 0,
+            "ambiguous_skipped_intervals": 0,
+        }
+        cases = (
+            (self.policy, None, 1),
+            (self.policy, quality, 2),
+            (self._continuous_policy(), None, 3),
+        )
+        for index, (policy, package_quality, version) in enumerate(cases):
+            with self.subTest(version=version):
+                rows = list(policy.trained_samples())
+                encoded = package._encode(rows)
+                expected = io.BytesIO()
+                with ZipFile(expected, "w") as archive:
+                    archive.writestr(
+                        ZipInfo(package.FILES[0]),
+                        package._manifest(encoded, len(rows), package_quality, version),
+                    )
+                    archive.writestr(ZipInfo(package.FILES[1]), encoded)
+                path = self.path.with_name(f"legacy-v{version}-{index}.zip")
+                package.save_package(policy, path, package_quality)
+                self.assertEqual(path.read_bytes(), expected.getvalue())
+
+    def test_v4_v5_v6_preview_sizes_reject_float_integer_equivalents(self):
+        v4 = package.prepare_package_preview(
+            self.policy, source_category="unknown", consent_scope="unknown",
+        )
+        rows, segments = self._temporal_demonstrations()
+        temporal_policy = package.PlayStyle()
+        for row in rows:
+            temporal_policy.record(*row)
+        self.assertTrue(temporal_policy.train())
+        v5 = package.prepare_package_preview(
+            temporal_policy, source_category="manual_keyboard",
+            consent_scope="unknown",
+            temporal_policy=TemporalImitation.fit(rows, segments),
+            sample_sources=("manual_keyboard",) * len(rows),
+            temporal_indices=tuple(range(len(rows))),
+        )
+        v6 = package.prepare_learning_bundle_preview(
+            None, source_category="unknown", consent_scope="unknown",
+            sample_sources=(), visual_examples=self._visual_examples(1),
+        )
+
+        for version, preview in ((4, v4), (5, v5), (6, v6)):
+            with self.subTest(version=version, field="archive"):
+                modified = replace(preview, size_bytes=float(preview.size_bytes))
+                with self.assertRaisesRegex(ValueError, "validated package preview"):
+                    package.save_package_preview(modified, self.path)
+                self.assertFalse(self.path.exists())
+            with self.subTest(version=version, field="entry"):
+                entry = preview.entries[0]
+                modified = replace(
+                    preview,
+                    entries=(replace(entry, size_bytes=float(entry.size_bytes)), *preview.entries[1:]),
+                )
+                with self.assertRaisesRegex(ValueError, "validated package preview"):
+                    package.save_package_preview(modified, self.path)
+                self.assertFalse(self.path.exists())
 
     def test_reject_untrained(self):
         self.policy.clear()

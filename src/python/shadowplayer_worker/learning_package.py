@@ -10,7 +10,6 @@ from pathlib import Path
 import re
 import sys
 import struct
-import tempfile
 import zlib
 from dataclasses import dataclass
 from zipfile import BadZipFile, ZipFile, ZipInfo, ZIP_STORED
@@ -22,6 +21,7 @@ if __package__:
     )
     from .play_style import PlayStyle
     from .temporal_imitation import ALGORITHM as TEMPORAL_ALGORITHM, TemporalImitation
+    from .verified_storage import write_verified_exclusive
 else:
     from human_input import (
         TEACH_QUALITY_CAPACITY, TEACH_QUALITY_MAX_EXTRA_TAPS_PER_INTERVAL,
@@ -29,6 +29,7 @@ else:
     )
     from play_style import PlayStyle
     from temporal_imitation import ALGORITHM as TEMPORAL_ALGORITHM, TemporalImitation
+    from verified_storage import write_verified_exclusive
 
 
 LIMIT = 256 * 1024
@@ -1041,7 +1042,10 @@ def _preview_from_package_bytes(data, *, validate=True):
 
 def save_package_preview(preview: PackagePreview, path: str | Path) -> None:
     """Validate an immutable v4-v6 preview again and publish its exact bytes exclusively."""
-    if type(preview) is not PackagePreview or type(preview.data) is not bytes:
+    if (type(preview) is not PackagePreview or type(preview.data) is not bytes
+            or type(preview.size_bytes) is not int or type(preview.entries) is not tuple
+            or any(type(entry) is not PackageEntryPreview
+                   or type(entry.size_bytes) is not int for entry in preview.entries)):
         raise ValueError("Expected a validated package preview")
     _load_learning_project_bytes(preview.data)
     verified = _preview_from_package_bytes(preview.data, validate=False)
@@ -1051,22 +1055,7 @@ def save_package_preview(preview: PackagePreview, path: str | Path) -> None:
             or preview._manifest_json != verified._manifest_json):
         raise ValueError("Package preview was modified or is inconsistent")
 
-    target = Path(path)
-    temporary = tempfile.NamedTemporaryFile(dir=target.parent, delete=False)
-    stage = Path(temporary.name)
-    try:
-        with temporary as stream:
-            stream.write(verified.data)
-            stream.flush()
-            os.fsync(stream.fileno())
-        if os.name == "nt":
-            os.rename(stage, target)
-            stage = None
-        else:
-            os.link(stage, target)
-    finally:
-        if stage is not None:
-            stage.unlink(missing_ok=True)
+    write_verified_exclusive(Path(path), verified.data)
 
 
 def _restore(rows):
@@ -1095,27 +1084,14 @@ def save_package(policy: PlayStyle, path: str | Path, quality=None) -> None:
     samples = _encode(rows)
     has_continuous_control = any(type(row[3]) is float for row in rows)
     version = 3 if has_continuous_control else 2 if quality is not None else 1
-    target = Path(path)
-    temporary = tempfile.NamedTemporaryFile(dir=target.parent, delete=False)
-    stage = Path(temporary.name)
-    try:
-        with temporary as stream:
-            with ZipFile(stream, "w") as archive:
-                archive.writestr(ZipInfo(FILES[0]), _manifest(samples, len(rows), quality, version))
-                archive.writestr(ZipInfo(FILES[1]), samples)
-            if stream.tell() > LIMIT:
-                raise ValueError("Package too large")
-            stream.flush()
-            os.fsync(stream.fileno())
-        # Windows rename and POSIX hard-link creation both reject existing targets.
-        if os.name == "nt":
-            os.rename(stage, target)
-            stage = None
-        else:
-            os.link(stage, target)
-    finally:
-        if stage is not None:
-            stage.unlink(missing_ok=True)
+    archive_buffer = io.BytesIO()
+    with ZipFile(archive_buffer, "w") as archive:
+        archive.writestr(ZipInfo(FILES[0]), _manifest(samples, len(rows), quality, version))
+        archive.writestr(ZipInfo(FILES[1]), samples)
+    data = archive_buffer.getvalue()
+    if len(data) > LIMIT:
+        raise ValueError("Package too large")
+    write_verified_exclusive(Path(path), data)
 
 
 def load_package(path: str | Path) -> PlayStyle:

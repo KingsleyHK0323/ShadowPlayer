@@ -8,12 +8,17 @@ from ipaddress import ip_address
 from io import BytesIO
 import json
 import math
-import os
 from pathlib import Path
-import tempfile
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+
+if __package__:
+    from .secret_redaction import redact_configured_secrets
+    from .verified_storage import write_verified_exclusive
+else:
+    from secret_redaction import redact_configured_secrets
+    from verified_storage import write_verified_exclusive
 
 
 MAX_IMAGE_BYTES = 2 * 1024 * 1024
@@ -62,6 +67,20 @@ class ProviderError(ValueError):
     """A configuration, transport, or response error safe to show in the UI."""
 
 
+def _contains_configured_secret(values, configured_secrets) -> bool:
+    if not configured_secrets:
+        return False
+    try:
+        return redact_configured_secrets(values, configured_secrets) != values
+    except (TypeError, ValueError):
+        return True
+
+
+def _reject_configured_secret(values, configured_secrets, message: str) -> None:
+    if _contains_configured_secret(values, configured_secrets):
+        raise ProviderError(message)
+
+
 def _has_cloud_model_marker(model: str) -> bool:
     lowered = model.strip().casefold()
     return lowered.endswith(":cloud") or lowered.endswith("-cloud")
@@ -105,6 +124,11 @@ class ProviderConfig:
                 or self.endpoint != self.endpoint.strip()
                 or any(character.isspace() for character in self.endpoint)):
             raise ProviderError("Enter a valid model endpoint")
+        if (isinstance(self.api_key, str) and self.api_key
+                and _contains_configured_secret(
+                    [self.model, self.endpoint], (self.api_key,),
+                )):
+            raise ProviderError("The API key must not appear in the model name or endpoint")
         try:
             parsed = urlsplit(self.endpoint.strip())
             host = parsed.hostname
@@ -201,7 +225,8 @@ class ReviewLedger:
 
     def record(self, suggestion: ActionSuggestion, accepted: bool, reason: str,
                mode: str = "local", model: str = "unknown", provider: str = "custom",
-               training_label_added: bool | None = None) -> None:
+               training_label_added: bool | None = None, *,
+               configured_secrets=()) -> None:
         try:
             confidence = _confidence(suggestion.confidence)
         except (AttributeError, ProviderError) as error:
@@ -221,16 +246,18 @@ class ReviewLedger:
                 or not isinstance(provider, str) or provider not in PROVIDER_DEFAULTS
                 or accepted and not reason.strip()):
             raise ValueError("Invalid review decision")
+        if _contains_configured_secret(
+                [reason, suggestion.reason, model], configured_secrets):
+            raise ValueError("Review text contains configured sensitive data; re-enter the decision")
         self._records.append(ReviewRecord(
             suggestion.action, accepted, reason.strip(), confidence,
             suggestion.reason, mode, provider, model, training_label_added,
         ))
         del self._records[:-self.CAPACITY]
 
-    def save(self, path: str | Path) -> None:
+    def save(self, path: str | Path, *, configured_secrets=()) -> None:
         """Save a user-selected review log as a new file, excluding images and keys."""
-        target = Path(path)
-        payload = json.dumps({
+        document = {
             "schema": "shadowplayer-ai-review/1",
             "signature": "OpenAI-Codex",
             "decisions": [
@@ -247,22 +274,13 @@ class ReviewLedger:
                 }
                 for row in self._records
             ],
-        }, ensure_ascii=False, allow_nan=False, indent=2).encode("utf-8")
-        temporary = tempfile.NamedTemporaryFile(dir=target.parent, delete=False)
-        stage = Path(temporary.name)
-        try:
-            with temporary as stream:
-                stream.write(payload)
-                stream.flush()
-                os.fsync(stream.fileno())
-            if os.name == "nt":
-                os.rename(stage, target)
-                stage = None
-            else:
-                os.link(stage, target)
-        finally:
-            if stage is not None:
-                stage.unlink(missing_ok=True)
+        }
+        values = [value for row in document["decisions"]
+                  for value in (row["reason"], row["suggestion_reason"], row["model"])]
+        if _contains_configured_secret(values, configured_secrets):
+            raise ValueError("Review log contains configured sensitive data and was not saved")
+        payload = json.dumps(document, ensure_ascii=False, allow_nan=False, indent=2).encode("utf-8")
+        write_verified_exclusive(Path(path), payload)
 
 
 class _RejectRedirects(HTTPRedirectHandler):
@@ -306,7 +324,8 @@ def _bounds(value) -> tuple[float, float, float, float]:
     return x, y, width, height
 
 
-def _parse_content(value, modality: str = "vision", *, allow_suggestion: bool = True) -> InspectionResult:
+def _parse_content(value, modality: str = "vision", *, allow_suggestion: bool = True,
+                   configured_secrets=()) -> InspectionResult:
     # OpenAI-Codex_beta_protocol
     if not isinstance(value, str):
         raise ProviderError("The model response is empty or too large")
@@ -402,6 +421,19 @@ def _parse_content(value, modality: str = "vision", *, allow_suggestion: bool = 
         if confidence < 0.75 or action == "unknown":
             action = None
         suggestion = ActionSuggestion(action, suggestion_row["reason"], confidence)
+    user_text_values = []
+    for row in text_rows:
+        user_text_values.extend((row["text"], row["language"]))
+        if isinstance(row.get("value"), str):
+            user_text_values.append(row["value"])
+    for row in event_rows:
+        user_text_values.extend((row["name"], row["meaning"]))
+    if suggestion_row is not None:
+        user_text_values.append(suggestion_row["reason"])
+    _reject_configured_secret(
+        user_text_values, configured_secrets,
+        "The model response included configured sensitive data; no result was shown or applied",
+    )
     return InspectionResult(tuple(text), tuple(events), suggestion, modality)
 
 
@@ -688,6 +720,7 @@ class MultimodalClient:
             self._response_content(protocol, envelope),
             "scope_reading" if purpose == "scope_reading" else self.config.modality,
             allow_suggestion=purpose != "scope_reading",
+            configured_secrets=(self.config.api_key,) if self.config.api_key else (),
         )
 
 

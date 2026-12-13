@@ -1,5 +1,13 @@
 # Change Log
 
+## 2026-12-14 — v1.0.0 Public Beta verified storage and secret boundaries (batch 6; development code only)
+
+- Verify learning ZIP previews, legacy ZIP exports, AI review logs, monitor logs, application preferences and learning-workspace replacements before publishing new bytes. Preserve existing package formats and require exact integer size metadata.
+- Reject configured API keys in model names, endpoints, decoded provider content and user review text before display, training or saving. Sanitize error and status text at their display boundary. Do not retain historical credentials.
+- Remembering or forgetting the first-use notice, saving synthetic demonstrations, and writing models, comparison reports and training checkpoints now verify staged data. Checkpoint replacement rechecks the previous file digest. Notice text and consent choices are unchanged.
+- Validate 27 expected storage paths and 217 injected write failures. Synthetic checks also cover unchanged legacy ZIP bytes, provider responses and checkpoint continuation. No live credentials or provider requests are used.
+- A bounded run across 25 Python modules passed 440 tests, with one symlink case skipped. A separate 44-case CLI run passed across the mock app, worker health, data export and imitation-learning checks. The six focused B5 modules grew from 185 to 187 cases after two storage-race tests were added. These results are separate and are not added together. No GUI, network request, screen capture, game, full discovery, runner or workflow was used. <!-- OpenAI-Codex -->
+
 ## 2026-12-14 — v1.0.0 Public Beta offline AI-assisted learning comparison (batch 5; development code only)
 
 - Add a user-directed comparison of a completed, manually labeled holdout against a baseline and separate groups of accepted local, cloud, or unknown-mode AI annotations. Each model is rebuilt on an independent copy. The comparison does not change the active model or call an AI provider. Historical AI rows remain unknown, and unverified rows are not treated as human answers.

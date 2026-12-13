@@ -19,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src" / "python"))
 from shadowplayer_worker.ai_assist import (
     ActionSuggestion, InspectionResult, ReviewRecord, TextObservation, UIEvent,
 )
+from shadowplayer_worker import scope_preview as scope_module, verified_storage
 from shadowplayer_worker.scope_preview import (
     APP_PAGE_IDS, APP_PAGE_LABELS, APP_PREFERENCE_SCHEMA, HOME_SECTION_LABELS, Target,
     UI_TEST_SCREEN2_ARGUMENT, UI_TEST_SCREEN2_GEOMETRY, UI_TEST_SCREEN2_TITLE,
@@ -484,6 +485,65 @@ class ScopeTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "entries"):
                 save_monitor_log(Path(directory) / "invalid.json", ["x"] * 201, ())
 
+    def test_monitor_log_verified_write_failure_leaves_no_partial_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "monitor.json"
+            factory = verified_storage.tempfile.NamedTemporaryFile
+
+            class FalseFullWriter:
+                def __init__(self, wrapped):
+                    self._wrapped = wrapped
+                    self.name = wrapped.name
+
+                def __getattr__(self, name):
+                    return getattr(self._wrapped, name)
+
+                def write(self, data):
+                    self._wrapped.write(data[:max(1, len(data) // 2)])
+                    return len(data)
+
+            with patch.object(
+                    verified_storage.tempfile, "NamedTemporaryFile",
+                    side_effect=lambda *args, **kwargs: FalseFullWriter(
+                        factory(*args, **kwargs),
+                    )):
+                with self.assertRaises(OSError):
+                    save_monitor_log(path, ["preview started"], ())
+            self.assertFalse(path.exists())
+            self.assertEqual(tuple(Path(directory).iterdir()), ())
+
+    def test_monitor_log_rejects_current_configured_secret_before_write(self):
+        marker = "fake_key_7x"
+        review_cases = (
+            ReviewRecord("left", True, f"Reason {marker}", 0.9, "safe", "cloud",
+                         "openai", "offline-model", True),
+            ReviewRecord("left", True, "safe", 0.9, f"Advice {marker}", "cloud",
+                         "openai", "offline-model", True),
+            ReviewRecord("left", True, "safe", 0.9, "safe", "cloud",
+                         "openai", f"model-{marker}", True),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            for index, review in enumerate(review_cases):
+                path = Path(directory) / f"review-{index}.json"
+                with self.subTest(index=index), self.assertRaisesRegex(ValueError, "sensitive data"):
+                    save_monitor_log(path, [], (review,), configured_secrets=(marker,))
+                self.assertFalse(path.exists())
+            path = Path(directory) / "event.json"
+            with self.assertRaisesRegex(ValueError, "sensitive data"):
+                save_monitor_log(
+                    path, [f"provider returned {marker}"], (),
+                    configured_secrets=(marker,),
+                )
+            self.assertFalse(path.exists())
+
+    def test_error_text_is_redacted_before_ui_or_log_use(self):
+        marker = "fake_key_with_space"
+        message = scope_module._safe_configured_text(
+            f"Provider error: {marker}", (marker,),
+        )
+        self.assertNotIn(marker, message)
+        self.assertIn("[REDACTED]", message)
+
     def test_app_preferences_require_consent_and_persist_no_recent_metadata_without_it(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "app-preferences.json"
@@ -520,6 +580,43 @@ class ScopeTests(unittest.TestCase):
                     "updated_at": "2026-12-12T12:00:00+08:00",
                 }],
             })
+
+    def test_app_preferences_replace_uses_verified_stage_and_preserves_original_on_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "app-preferences.json"
+            self.assertTrue(save_app_preferences(path, "quick_links", False))
+            original = path.read_bytes()
+            real_factory = verified_storage.tempfile.NamedTemporaryFile
+
+            class FalseFullWriter:
+                def __init__(self, wrapped):
+                    self._wrapped = wrapped
+                    self.name = wrapped.name
+
+                def __getattr__(self, name):
+                    return getattr(self._wrapped, name)
+
+                def write(self, data):
+                    self._wrapped.write(data[:max(1, len(data) // 2)])
+                    return len(data)
+
+            with patch.object(
+                    verified_storage.tempfile, "NamedTemporaryFile",
+                    side_effect=lambda *args, **kwargs: FalseFullWriter(
+                        real_factory(*args, **kwargs),
+                    )):
+                with self.assertRaises(OSError):
+                    save_app_preferences(path, "recent_projects", True)
+            self.assertEqual(path.read_bytes(), original)
+            self.assertEqual(tuple(item.name for item in Path(directory).iterdir()),
+                             (path.name,))
+
+            with patch.object(scope_module.os, "replace", side_effect=OSError("synthetic replace failure")):
+                with self.assertRaises(OSError):
+                    save_app_preferences(path, "recent_projects", True)
+            self.assertEqual(path.read_bytes(), original)
+            self.assertEqual(tuple(item.name for item in Path(directory).iterdir()),
+                             (path.name,))
 
     def test_app_preferences_reject_invalid_and_oversized_documents(self):
         with tempfile.TemporaryDirectory() as directory:

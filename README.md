@@ -302,6 +302,8 @@ The export command creates or replaces the ZIP at the specified output path. The
 
 ## Validation
 
+For the 2026-12-14 B5 file-integrity and secret-boundary update, six targeted Python modules initially ran 185 tests, with 184 passing and one file-symlink case skipped because symlink creation was unavailable. Two later storage-race tests bring that six-module set to 187 cases. A subsequent bounded run across 25 Python modules passed 440 tests, with one symlink case skipped. A separate 44-case CLI run passed across the mock app, worker health, data export and imitation-learning checks. Synthetic fault checks covered 27 normal write paths and 217 injected failures. These are separate results and are not added together. Learning ZIP exports, AI review logs, monitor logs, app preferences, first-use notice choices, synthetic demonstrations, models, comparison reports and training checkpoints verify staged bytes before publication. Checkpoint replacement rechecks the previous file digest. Notice text and consent choices are unchanged. Learning ZIP versions 1–6 remain supported, and the v1–v3 writer output was compared byte-for-byte with the prior format. Preview size metadata requires exact integer values. AI responses and review text containing a currently configured API key are rejected before display, training, or persistence. No live provider, credential, network request, GUI, screen capture, physical input device, game, full discovery, runner, or workflow was used. <!-- OpenAI-Codex -->
+
 Run the Python test suite from the `Source_Code` directory. The full suite includes Host–Worker integration tests and requires the .NET 10 SDK as well as Python 3.10 or newer:
 
 ```powershell

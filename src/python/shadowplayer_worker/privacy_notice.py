@@ -12,7 +12,12 @@ import os
 from pathlib import Path
 import re
 import stat
-from tempfile import NamedTemporaryFile
+import uuid
+
+if __package__:
+    from .verified_storage import write_verified_exclusive
+else:
+    from verified_storage import write_verified_exclusive
 
 
 NOTICE_VERSION = "2026-12-13-r1"
@@ -155,28 +160,83 @@ def notice_is_current(path: str | os.PathLike[str] | None,
 
 
 def _atomic_write_notice_payload(target: Path, payload: bytes) -> bool:
+    # OpenAI-Codex_beta_protocol
     stage = None
+    stage_identity = None
     try:
+        if type(payload) is not bytes:
+            return False
         if not _safe_notice_target(target):
             return False
         target.parent.mkdir(parents=True, exist_ok=True)
         if not _safe_notice_target(target):
             return False
-        with NamedTemporaryFile(prefix=".notice-acceptance-", dir=target.parent,
-                                delete=False) as stream:
-            stage = Path(stream.name)
-            stream.write(payload)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(stage, target)
+        stage = target.with_name(f".notice-acceptance-{uuid.uuid4().hex}.tmp")
+        try:
+            os.lstat(stage)
+            return False
+        except FileNotFoundError:
+            pass
+
+        def file_identity(path):
+            try:
+                info = os.lstat(path)
+            except FileNotFoundError:
+                return None
+            if (_has_reparse_point(path, lambda _path: info)
+                    or not stat.S_ISREG(info.st_mode)):
+                return False
+            return (
+                info.st_dev, info.st_ino, info.st_size,
+                info.st_mtime_ns, info.st_ctime_ns, info.st_mode,
+            )
+
+        target_identity = file_identity(target)
+        if target_identity is False:
+            return False
+        if not _safe_notice_target(stage) or not _safe_notice_target(target):
+            return False
+        write_result = write_verified_exclusive(stage, payload)
+        if write_result is not None:
+            return False
+        staged_identity = file_identity(stage)
+        if isinstance(staged_identity, tuple):
+            stage_identity = staged_identity
+        if stage_identity is None:
+            return False
+        if stage_identity[2] != len(payload):
+            return False
+        if not _safe_notice_target(stage) or not _safe_notice_target(target):
+            return False
+        if file_identity(stage) != stage_identity:
+            return False
+        with stage.open("rb") as stream:
+            staged_bytes = stream.read(len(payload) + 1)
+        if staged_bytes != payload or file_identity(stage) != stage_identity:
+            return False
+        if not _safe_notice_target(target) or file_identity(target) != target_identity:
+            return False
+        if not _safe_notice_target(stage) or file_identity(stage) != stage_identity:
+            return False
+
+        if target_identity is None:
+            if os.name == "nt":
+                os.rename(stage, target)
+            else:
+                os.link(stage, target)
+                stage.unlink()
+        else:
+            os.replace(stage, target)
         stage = None
+        stage_identity = None
         return True
-    except OSError:
+    except (OSError, TypeError, ValueError):
         return False
     finally:
-        if stage is not None:
+        if stage is not None and isinstance(stage_identity, tuple):
             try:
-                stage.unlink(missing_ok=True)
+                if file_identity(stage) == stage_identity:
+                    stage.unlink(missing_ok=True)
             except OSError:
                 pass
 

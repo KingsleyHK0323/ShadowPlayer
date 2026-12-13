@@ -24,10 +24,16 @@ import argparse
 from collections import deque
 import json
 import math
+import os
 import random
 import sys
 import time
 from pathlib import Path
+
+if __package__:
+    from .verified_storage import write_verified_exclusive
+else:
+    from verified_storage import write_verified_exclusive
 
 PROTOCOL_VERSION = "1.0.0"
 APP_IDENTITY = "shadowplayer-mock-app"
@@ -186,6 +192,14 @@ def save_progress(progress_file: Path, progress_data: str) -> dict:
     }
 
 
+def _write_synthetic_jsonl(output_path: Path, records: list[dict]) -> None:
+    """Write generated JSONL with the same newline bytes as UTF-8 text mode."""
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    text = "".join(json.dumps(record, separators=(",", ":")) + "\n" for record in records)
+    encoded = text.replace("\n", os.linesep).encode("utf-8")
+    write_verified_exclusive(output_path, encoded)
+
+
 def record_demonstration(output_path: Path) -> dict:
     """Write paired simulated observations and input events as JSONL."""
     actions = ("move_right", "jump")
@@ -208,12 +222,7 @@ def record_demonstration(output_path: Path) -> dict:
             }
         )
 
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    serialized_records = "".join(
-        json.dumps(record, separators=(",", ":")) + "\n" for record in records
-    )
-    with output_path.open("x", encoding="utf-8") as output_file:
-        output_file.write(serialized_records)
+    _write_synthetic_jsonl(output_path, records)
 
     return {
         "saved": True,
@@ -272,12 +281,7 @@ def record_grid_demonstration(output_path: Path, seed: int = 2026) -> dict:
                     y += dy
                     step_index += 1
 
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    serialized_records = "".join(
-        json.dumps(record, separators=(",", ":")) + "\n" for record in records
-    )
-    with output_path.open("x", encoding="utf-8") as output_file:
-        output_file.write(serialized_records)
+    _write_synthetic_jsonl(output_path, records)
 
     return {
         "saved": True,
@@ -413,12 +417,7 @@ def _record_obstacle_scenarios(
                         }
                     )
 
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    serialized_records = "".join(
-        json.dumps(record, separators=(",", ":")) + "\n" for record in records
-    )
-    with output_path.open("x", encoding="utf-8") as output_file:
-        output_file.write(serialized_records)
+    _write_synthetic_jsonl(output_path, records)
 
     return {
         "saved": True,
@@ -972,3 +971,4 @@ if __name__ == "__main__":
 # Signature: OpenCode
 
 # Signature: OpenAI-Codex
+# Signature: OpenAI-Codex_beta_package

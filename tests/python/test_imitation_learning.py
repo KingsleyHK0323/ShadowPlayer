@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import errno
+import os
 import subprocess
 import sys
 import tempfile
@@ -11,12 +13,17 @@ from pathlib import Path
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
+SRC_PYTHON = ROOT / "src" / "python"
 MOCK_APP_PATH = ROOT / "src" / "python" / "shadowplayer_worker" / "mock_app.py"
 TRAINER_PATH = ROOT / "src" / "python" / "shadowplayer_worker" / "imitation_learning.py"
 WORKER_DIR = ROOT / "src" / "python" / "shadowplayer_worker"
 HOLDOUT_SCENARIO = "holdout-northwest-6x6"
 
+sys.path.insert(0, str(SRC_PYTHON))
 sys.path.insert(0, str(WORKER_DIR))
+import imitation_learning
+from shadowplayer_worker import imitation_learning as package_imitation_learning
+from shadowplayer_worker import verified_storage
 from imitation_learning import (
     ACTION_LABELS,
     OBSTACLE_FEATURE_SPEC,
@@ -908,6 +915,248 @@ class TestImitationLearning(unittest.TestCase):
             self.assertEqual(current_output.read_bytes(), current_bytes)
             self.assertEqual(list(folder.glob(f".{current_output.name}.*.tmp")), [])
 
+    def test_verified_checkpoint_and_json_text_bytes_are_exact(self):
+        """Checkpoint LF and JSON text-mode newline bytes stay stable through helpers."""
+        self.assertTrue(callable(package_imitation_learning._write_training_checkpoint))
+        with tempfile.TemporaryDirectory() as tmpdir:
+            folder = Path(tmpdir)
+            checkpoint = folder / "training-checkpoint.json"
+            configuration = {"seed": 17, "epochs": 3}
+            first_state = {"completed_epochs": 1, "weights": [[0.25]]}
+            expected_first = (
+                json.dumps(
+                    {
+                        "schema_version": imitation_learning.TRAINING_CHECKPOINT_SCHEMA_VERSION,
+                        "training_configuration": configuration,
+                        "state": first_state,
+                    },
+                    separators=(",", ":"),
+                    sort_keys=True,
+                )
+                + "\n"
+            ).encode("utf-8")
+            digest = _write_training_checkpoint(checkpoint, configuration, first_state, None)
+            self.assertEqual(checkpoint.read_bytes(), expected_first)
+            self.assertNotIn(b"\r", checkpoint.read_bytes())
+
+            next_state = {"completed_epochs": 2, "weights": [[0.5]]}
+            expected_next = (
+                json.dumps(
+                    {
+                        "schema_version": imitation_learning.TRAINING_CHECKPOINT_SCHEMA_VERSION,
+                        "training_configuration": configuration,
+                        "state": next_state,
+                    },
+                    separators=(",", ":"),
+                    sort_keys=True,
+                )
+                + "\n"
+            ).encode("utf-8")
+            _write_training_checkpoint(checkpoint, configuration, next_state, digest)
+            self.assertEqual(checkpoint.read_bytes(), expected_next)
+            self.assertNotIn(b"\r", checkpoint.read_bytes())
+
+            document = {"message": "synthetic\nvalue", "count": 3}
+            output = folder / "model-or-report.json"
+            imitation_learning._write_json_text_file(output, document)
+            expected_text = (json.dumps(document, separators=(",", ":")) + "\n")
+            expected_bytes = expected_text.replace("\n", os.linesep).encode("utf-8")
+            self.assertEqual(output.read_bytes(), expected_bytes)
+            before = output.read_bytes()
+            with self.assertRaises(FileExistsError) as raised:
+                imitation_learning._write_json_text_file(output, {"count": 4})
+            self.assertEqual(raised.exception.errno, errno.EEXIST)
+            self.assertIn("File exists", str(raised.exception))
+            self.assertEqual(raised.exception.filename, str(output))
+            self.assertEqual(output.read_bytes(), before)
+
+    def test_checkpoint_initial_fsync_competitor_is_preserved(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            folder = Path(tmpdir)
+            checkpoint = folder / "initial.json"
+            competing = b"competitor-created-during-fsync"
+            real_fsync = os.fsync
+
+            def create_competitor_after_fsync(descriptor):
+                result = real_fsync(descriptor)
+                checkpoint.write_bytes(competing)
+                return result
+
+            with patch.object(
+                imitation_learning.os, "fsync", side_effect=create_competitor_after_fsync
+            ):
+                with self.assertRaises(FileExistsError):
+                    _write_training_checkpoint(
+                        checkpoint,
+                        {"seed": 29},
+                        {"completed_epochs": 1, "weights": [[1.0]]},
+                        None,
+                    )
+
+            self.assertEqual(checkpoint.read_bytes(), competing)
+            self.assertEqual({path.name for path in folder.iterdir()}, {checkpoint.name})
+
+    def test_checkpoint_update_fsync_and_final_digest_races_preserve_competitor(self):
+        for race_point in ("fsync", "final-digest"):
+            with self.subTest(race_point=race_point), tempfile.TemporaryDirectory() as tmpdir:
+                folder = Path(tmpdir)
+                checkpoint = folder / "current.json"
+                configuration = {"seed": 37, "epochs": 4}
+                source_state = {"completed_epochs": 1, "weights": [[0.25]]}
+                previous_digest = _write_training_checkpoint(
+                    checkpoint, configuration, source_state, None
+                )
+                competing = b"concurrent checkpoint update"
+
+                if race_point == "fsync":
+                    real_fsync = os.fsync
+
+                    def update_after_fsync(descriptor):
+                        result = real_fsync(descriptor)
+                        checkpoint.write_bytes(competing)
+                        return result
+
+                    context = patch.object(
+                        imitation_learning.os, "fsync", side_effect=update_after_fsync
+                    )
+                else:
+                    original_read_bytes = Path.read_bytes
+                    checkpoint_reads = 0
+
+                    def update_before_final_digest(path):
+                        nonlocal checkpoint_reads
+                        if path == checkpoint:
+                            checkpoint_reads += 1
+                            if checkpoint_reads == 2:
+                                checkpoint.write_bytes(competing)
+                        return original_read_bytes(path)
+
+                    context = patch.object(
+                        Path, "read_bytes", autospec=True,
+                        side_effect=lambda path: update_before_final_digest(path),
+                    )
+
+                with context:
+                    with self.assertRaisesRegex(ValueError, "changed during training"):
+                        _write_training_checkpoint(
+                            checkpoint,
+                            configuration,
+                            {"completed_epochs": 2, "weights": [[0.75]]},
+                            previous_digest,
+                        )
+
+                self.assertEqual(checkpoint.read_bytes(), competing)
+                self.assertEqual(list(folder.glob(f".{checkpoint.name}.*.tmp")), [])
+
+    def test_checkpoint_update_preserves_replaced_temporary_file(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            folder = Path(tmpdir)
+            checkpoint = folder / "current.json"
+            configuration = {"seed": 39}
+            previous_digest = _write_training_checkpoint(
+                checkpoint,
+                configuration,
+                {"completed_epochs": 1, "weights": [[0.25]]},
+                None,
+            )
+            original_checkpoint = checkpoint.read_bytes()
+            competitor = b"replacement temporary bytes"
+            original_read_bytes = Path.read_bytes
+            replacement_paths = []
+
+            def replace_before_temporary_read(path):
+                if path.parent == folder and path.name.endswith(".tmp"):
+                    replacement = path.with_name(path.name + ".replacement")
+                    replacement.write_bytes(competitor)
+                    os.replace(replacement, path)
+                    replacement_paths.append(path)
+                return original_read_bytes(path)
+
+            with patch.object(
+                Path,
+                "read_bytes",
+                autospec=True,
+                side_effect=lambda path: replace_before_temporary_read(path),
+            ):
+                with self.assertRaisesRegex(ValueError, "Temporary checkpoint changed"):
+                    _write_training_checkpoint(
+                        checkpoint,
+                        configuration,
+                        {"completed_epochs": 2, "weights": [[0.75]]},
+                        previous_digest,
+                    )
+
+            self.assertEqual(checkpoint.read_bytes(), original_checkpoint)
+            self.assertEqual(len(replacement_paths), 1)
+            self.assertEqual(replacement_paths[0].read_bytes(), competitor)
+            self.assertEqual(
+                {path.name for path in folder.iterdir()},
+                {checkpoint.name, replacement_paths[0].name},
+            )
+
+    def test_checkpoint_disk_full_and_temporary_name_collision_preserve_files(self):
+        original_factory = verified_storage.tempfile.NamedTemporaryFile
+
+        class DiskFullWriter:
+            def __init__(self, wrapped):
+                self._wrapped = wrapped
+
+            def __getattr__(self, name):
+                return getattr(self._wrapped, name)
+
+            def write(self, data):
+                self._wrapped.write(data[: max(1, len(data) // 2)])
+                raise OSError(28, "simulated disk full")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            folder = Path(tmpdir)
+            checkpoint = folder / "disk-full.json"
+            with patch.object(
+                verified_storage.tempfile,
+                "NamedTemporaryFile",
+                side_effect=lambda *args, **kwargs: DiskFullWriter(
+                    original_factory(*args, **kwargs)
+                ),
+            ):
+                with self.assertRaisesRegex(OSError, "disk full"):
+                    _write_training_checkpoint(
+                        checkpoint,
+                        {"seed": 41},
+                        {"completed_epochs": 1, "weights": [[0.5]]},
+                        None,
+                    )
+            self.assertFalse(checkpoint.exists())
+            self.assertEqual(list(folder.iterdir()), [])
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            folder = Path(tmpdir)
+            checkpoint = folder / "collision.json"
+            configuration = {"seed": 43}
+            original = b"preserve this checkpoint"
+            checkpoint.write_bytes(original)
+            previous_digest = __import__("hashlib").sha256(original).hexdigest()
+            competing_stage = folder / f".{checkpoint.name}.collision.tmp"
+            competing_stage.write_bytes(b"keep this collided path")
+
+            class CollisionId:
+                hex = "collision"
+
+            with patch.object(imitation_learning.uuid, "uuid4", return_value=CollisionId()):
+                with self.assertRaises(FileExistsError):
+                    _write_training_checkpoint(
+                        checkpoint,
+                        configuration,
+                        {"completed_epochs": 2, "weights": [[0.75]]},
+                        previous_digest,
+                    )
+
+            self.assertEqual(checkpoint.read_bytes(), original)
+            self.assertEqual(competing_stage.read_bytes(), b"keep this collided path")
+            self.assertEqual(
+                {path.name for path in folder.iterdir()},
+                {checkpoint.name, competing_stage.name},
+            )
+
     def test_checkpoint_options_require_safe_output_paths(self):
         """Pause and resume flags must reject missing checkpoint destinations."""
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -1018,6 +1267,7 @@ class TestImitationLearning(unittest.TestCase):
 
 
 # Signature: OpenAI-Codex
+# Signature: OpenAI-Codex_beta_package
 
 
 if __name__ == "__main__":

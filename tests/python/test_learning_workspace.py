@@ -49,6 +49,7 @@ from shadowplayer_worker.learning_workspace import (
 from shadowplayer_worker import learning_package as package
 from shadowplayer_worker import learning_workspace as workspace_api
 from shadowplayer_worker import learning_workspace_drop as drop_api
+from shadowplayer_worker import verified_storage
 from shadowplayer_worker.learning_workspace_ui import LearningWorkspacePanel
 from shadowplayer_worker.scope_preview import append_bounded_log
 
@@ -155,6 +156,66 @@ class LearningWorkspaceTests(unittest.TestCase):
         self.assertEqual(saved.backup_path.read_bytes(), original)
         self.assertEqual(hashlib.sha256(saved.backup_path.read_bytes()).hexdigest(),
                          hashlib.sha256(original).hexdigest())
+
+    def test_exclusive_workspace_write_never_replaces_or_deletes_a_collision(self):
+        target = self.root / "existing.json"
+        original = b'{"kept":true}'
+        target.write_bytes(original)
+        with self.assertRaises(FileExistsError):
+            workspace_api._write_exclusive(target, b'{"replacement":true}')
+        self.assertEqual(target.read_bytes(), original)
+        self.assertEqual(tuple(path.name for path in self.root.iterdir()), (target.name,))
+
+    def test_save_document_verified_write_failure_keeps_original_and_cleans_staging(self):
+        target = self.root / "events.jsonl"
+        original = b'{"action":"left"}\r\n'
+        target.write_bytes(original)
+        document = open_document(self.root, target)
+        factory = verified_storage.tempfile.NamedTemporaryFile
+        calls = [0]
+
+        class FalseFullWriter:
+            def __init__(self, wrapped):
+                self._wrapped = wrapped
+                self.name = wrapped.name
+
+            def __getattr__(self, name):
+                return getattr(self._wrapped, name)
+
+            def write(self, data):
+                self._wrapped.write(data[:max(1, len(data) // 2)])
+                return len(data)
+
+        def fail_second_write(*args, **kwargs):
+            calls[0] += 1
+            wrapped = factory(*args, **kwargs)
+            return FalseFullWriter(wrapped) if calls[0] == 2 else wrapped
+
+        with patch.object(
+                verified_storage.tempfile, "NamedTemporaryFile", side_effect=fail_second_write):
+            with self.assertRaises(OSError):
+                save_document(self.root, document, '{"action":"right"}\n')
+        self.assertEqual(target.read_bytes(), original)
+        self.assertFalse(any(path.name.startswith(".shadowplayer-save-") for path in self.root.iterdir()))
+        backups = self.root / ".shadowplayer-backups"
+        self.assertEqual(len(tuple(backups.iterdir())), 1)
+        self.assertEqual(next(backups.iterdir()).read_bytes(), original)
+
+    def test_save_document_does_not_delete_a_preexisting_temporary_name(self):
+        target = self.root / "events.jsonl"
+        original = b'{"action":"left"}\n'
+        target.write_bytes(original)
+        document = open_document(self.root, target)
+        collision = self.root / ".shadowplayer-save-collision.tmp"
+        collision_bytes = b"owned by another writer"
+        collision.write_bytes(collision_bytes)
+        with patch.object(
+                workspace_api.uuid, "uuid4",
+                side_effect=(SimpleNamespace(hex="backup"), SimpleNamespace(hex="collision"))):
+            with self.assertRaises(FileExistsError):
+                save_document(self.root, document, '{"action":"right"}\n')
+        self.assertEqual(target.read_bytes(), original)
+        self.assertEqual(collision.read_bytes(), collision_bytes)
 
     def test_external_change_blocks_save_without_changing_external_bytes(self):
         path = self.root / "events.jsonl"
@@ -803,6 +864,21 @@ class LearningWorkspaceTests(unittest.TestCase):
 
         self.assertEqual(manifest.read_bytes(), changed)
         self.assertEqual(tuple(path.name for path in bucket.iterdir()), ("restore.json",))
+
+    def test_recovery_manifest_preserves_preexisting_staging_collision(self):
+        bucket = self.root / ".shadowplayer-trash" / "collision-bucket"
+        bucket.mkdir(parents=True)
+        manifest = bucket / "restore.json"
+        original = b'{"version":1}'
+        manifest.write_bytes(original)
+        collision = bucket / ".restore-collision.tmp"
+        collision_bytes = b"foreign staging file"
+        collision.write_bytes(collision_bytes)
+        with patch.object(workspace_api.uuid, "uuid4", return_value=SimpleNamespace(hex="collision")):
+            with self.assertRaises(FileExistsError):
+                workspace_api._replace_recovery_manifest(manifest, {"version": 2})
+        self.assertEqual(manifest.read_bytes(), original)
+        self.assertEqual(collision.read_bytes(), collision_bytes)
 
     def test_batch_export_is_copy_only_refuses_overwrite_and_rolls_back(self):
         first = self.root / "first.json"
