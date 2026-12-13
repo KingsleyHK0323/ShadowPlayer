@@ -62,14 +62,17 @@ def _quality(value):
     return result
 
 
-def _manifest(payload, count, quality=None):
+def _manifest(payload, count, quality=None, version=None):
+    if version is None:
+        version = 1 if quality is None else 2
     document = {
-        "version": 1 if quality is None else 2,
-        "algorithm": "signal-catch-knn-v1",
+        "version": version,
+        "algorithm": ("signal-catch-knn-v2-continuous" if version == 3
+                      else "signal-catch-knn-v1"),
         "columns": ["elapsed_seconds", "dx", "dy", "action"],
         "count": count, "sha256": hashlib.sha256(payload).hexdigest(),
     }
-    if quality is not None:
+    if quality is not None and version in (2, 3):
         document["teach_quality"] = _quality(quality)
     return _encode(document)
 
@@ -98,13 +101,15 @@ def save_package(policy: PlayStyle, path: str | Path, quality=None) -> None:
         quality = getattr(policy, "teach_quality", None)
     quality = _quality(quality) if quality is not None else None
     samples = _encode(rows)
+    has_continuous_control = any(type(row[3]) is float for row in rows)
+    version = 3 if has_continuous_control else 2 if quality is not None else 1
     target = Path(path)
     temporary = tempfile.NamedTemporaryFile(dir=target.parent, delete=False)
     stage = Path(temporary.name)
     try:
         with temporary as stream:
             with ZipFile(stream, "w") as archive:
-                archive.writestr(ZipInfo(FILES[0]), _manifest(samples, len(rows), quality))
+                archive.writestr(ZipInfo(FILES[0]), _manifest(samples, len(rows), quality, version))
                 archive.writestr(ZipInfo(FILES[1]), samples)
             if stream.tell() > LIMIT:
                 raise ValueError("Package too large")
@@ -147,10 +152,18 @@ def load_package(path: str | Path) -> PlayStyle:
             quality = None
         elif version == 2:
             quality = _quality(manifest_document.get("teach_quality"))
+        elif version == 3:
+            quality = (_quality(manifest_document["teach_quality"])
+                       if "teach_quality" in manifest_document else None)
         else:
             raise ValueError("Unsupported package version")
-        if manifest != _manifest(payload, len(rows), quality):
+        if manifest != _manifest(payload, len(rows), quality, version):
             raise ValueError("Manifest or sample checksum mismatch")
+        if version in (1, 2):
+            if any(type(row[3]) is not int or row[3] not in (-1, 0, 1) for row in rows):
+                raise ValueError("Legacy packages require discrete integer actions")
+        elif not any(type(row[3]) is float for row in rows):
+            raise ValueError("Version 3 requires at least one continuous action value")
         policy.teach_quality = quality
         return policy
     except (BadZipFile, RecursionError, NotImplementedError, UnicodeError, OverflowError) as exc:

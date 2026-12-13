@@ -1,0 +1,932 @@
+"""Canvas-scoped Windows input adapters for Signal Catch. OpenAI-Codex."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from collections import deque
+from math import isfinite
+import sys
+import time
+
+
+SOURCE_KEYBOARD = "Keyboard"
+SOURCE_SHARED_POINTER = "Mouse / touchpad pointer"
+SOURCE_TOUCHSCREEN = "Touchscreen"
+SOURCE_STYLUS = "Stylus / pen"
+
+JOYSTICK_SOURCES = (
+    "Game controller",
+    "Steering wheel",
+    "Accelerator pedal",
+    "Brake pedal",
+    "Clutch pedal",
+    "Gear shifter",
+    "Flight stick",
+    "Throttle lever",
+    "Rudder pedals",
+    "Arcade stick",
+)
+
+SUPPORTED_SOURCES = (
+    SOURCE_KEYBOARD,
+    SOURCE_SHARED_POINTER,
+    SOURCE_TOUCHSCREEN,
+    SOURCE_STYLUS,
+    *JOYSTICK_SOURCES,
+)
+
+JOYSTICK_AXES = ("X", "Y", "Z", "R", "U", "V")
+MAX_WINMM_SLOTS = 16
+POV_CENTERED = 0xFFFF
+
+WM_POINTERUPDATE = 0x0245
+WM_POINTERDOWN = 0x0246
+WM_POINTERUP = 0x0247
+WM_POINTERLEAVE = 0x024A
+WM_POINTERCAPTURECHANGED = 0x024C
+
+WIN32_POINTER_TYPES = {2: "touch", 3: "pen", 4: "mouse", 5: "touchpad"}
+
+_POINTER_SOURCE_NAMES = {
+    "touch": SOURCE_TOUCHSCREEN,
+    "pen": SOURCE_STYLUS,
+    "touchpad": SOURCE_SHARED_POINTER,
+    "mouse": SOURCE_SHARED_POINTER,
+}
+
+
+def _finite_number(value: object, label: str) -> float:
+    if type(value) not in (int, float):
+        raise ValueError(f"{label} must be numeric")
+    try:
+        result = float(value)
+    except OverflowError as error:
+        raise ValueError(f"{label} is outside numeric range") from error
+    if not isfinite(result):
+        raise ValueError(f"{label} must be finite")
+    return result
+
+
+def validate_sources(sources) -> frozenset[str]:
+    """Return only explicitly selected supported sources."""
+    try:
+        selected = frozenset(sources)
+    except TypeError as error:
+        raise ValueError("Input sources must be iterable") from error
+    if any(type(source) is not str or source not in SUPPORTED_SOURCES
+           for source in selected):
+        raise ValueError("Unsupported input source")
+    return selected
+
+
+def combine_controls(values) -> float:
+    """Combine concurrent sources; equal opposing inputs safely cancel."""
+    checked = []
+    for value in values:
+        control = _finite_number(value, "Control value")
+        if not -1 <= control <= 1:
+            raise ValueError("Control value must be between -1 and 1")
+        checked.append(control)
+    if not checked:
+        return 0.0
+    positive = max((value for value in checked if value > 0), default=0.0)
+    negative = max((-value for value in checked if value < 0), default=0.0)
+    if positive == negative:
+        return 0.0
+    return positive if positive > negative else -negative
+
+
+class TimedControlHistory:
+    """Bounded control states for aligning sampled images to earlier input times."""
+
+    CAPACITY = 4096
+
+    def __init__(self):
+        self._states = deque(maxlen=self.CAPACITY)
+
+    def clear(self):
+        self._states.clear()
+
+    def record(self, timestamp: float, control: int | float) -> bool:
+        timestamp = _finite_number(timestamp, "Control timestamp")
+        value = _finite_number(control, "Control value")
+        if not -1 <= value <= 1:
+            raise ValueError("Control value must be between -1 and 1")
+        if self._states:
+            last_timestamp, last_control = self._states[-1]
+            if timestamp < last_timestamp:
+                raise ValueError("Control timestamps must be nondecreasing")
+            if value == last_control:
+                return False
+        self._states.append((timestamp, value))
+        return True
+
+    def at(self, timestamp: float) -> float | None:
+        timestamp = _finite_number(timestamp, "Observation timestamp")
+        for state_timestamp, control in reversed(self._states):
+            if state_timestamp <= timestamp:
+                return control
+        return None
+
+    @property
+    def count(self):
+        return len(self._states)
+
+
+@dataclass(frozen=True)
+class AxisCalibration:
+    minimum: int = 0
+    center: int = 32767
+    maximum: int = 65535
+    deadzone: float = 0.08
+    inverted: bool = False
+    unipolar: bool = False
+    zero_at_max: bool = False
+
+    def __post_init__(self):
+        if any(type(value) is not int for value in
+               (self.minimum, self.center, self.maximum)):
+            raise ValueError("Axis calibration values must be integers")
+        if not 0 <= self.minimum < self.maximum <= 65535:
+            raise ValueError("Axis calibration requires min < max")
+        if self.unipolar:
+            if not self.minimum <= self.center <= self.maximum:
+                raise ValueError("Unipolar zero position must stay within min/max")
+        elif not self.minimum < self.center < self.maximum:
+            raise ValueError("Bipolar axis calibration requires min < center < max")
+        deadzone = _finite_number(self.deadzone, "Dead zone")
+        if not 0 <= deadzone < 1:
+            raise ValueError("Dead zone must be in [0, 1)")
+        if type(self.inverted) is not bool:
+            raise ValueError("Axis inversion must be boolean")
+        if type(self.unipolar) is not bool or type(self.zero_at_max) is not bool:
+            raise ValueError("Axis polarity settings must be boolean")
+        if self.zero_at_max and not self.unipolar:
+            raise ValueError("Zero-at-maximum applies only to unipolar axes")
+
+    def apply(self, raw_value: int) -> float:
+        if type(raw_value) is not int or not 0 <= raw_value <= 65535:
+            raise ValueError("WinMM axis value must be an unsigned 16-bit integer")
+        if self.unipolar:
+            if self.zero_at_max:
+                value = (self.maximum - raw_value) / (self.maximum - self.minimum)
+            else:
+                value = (raw_value - self.minimum) / (self.maximum - self.minimum)
+        else:
+            if raw_value < self.center:
+                value = (raw_value - self.center) / (self.center - self.minimum)
+            else:
+                value = (raw_value - self.center) / (self.maximum - self.center)
+        value = max(-1.0, min(1.0, value))
+        magnitude = abs(value)
+        if magnitude <= self.deadzone:
+            value = 0.0
+        else:
+            magnitude = (magnitude - self.deadzone) / (1 - self.deadzone)
+            value = (1 if value > 0 else -1) * magnitude
+        return -value if self.inverted else value
+
+
+@dataclass(frozen=True)
+class JoystickBinding:
+    source: str
+    slot: int = 0
+    axis: str | None = "X"
+    calibration: AxisCalibration | None = None
+    left_button: int | None = 0
+    right_button: int | None = 1
+    use_pov: bool = True
+
+    def __post_init__(self):
+        if self.source not in JOYSTICK_SOURCES:
+            raise ValueError("Binding must use a supported WinMM input source")
+        if self.calibration is None:
+            pedals = {"Accelerator pedal", "Brake pedal", "Clutch pedal",
+                      "Throttle lever"}
+            object.__setattr__(
+                self, "calibration", AxisCalibration(unipolar=self.source in pedals),
+            )
+        elif not isinstance(self.calibration, AxisCalibration):
+            raise ValueError("Axis calibration is invalid")
+        if type(self.slot) is not int or not 0 <= self.slot < MAX_WINMM_SLOTS:
+            raise ValueError("WinMM slot must be between 0 and 15")
+        if self.axis is not None and self.axis not in JOYSTICK_AXES:
+            raise ValueError("Unknown WinMM axis")
+        for button in (self.left_button, self.right_button):
+            if button is not None and (type(button) is not int or not 0 <= button < 32):
+                raise ValueError("Button mapping must be between 0 and 31 or disabled")
+        if type(self.use_pov) is not bool:
+            raise ValueError("POV mapping must be boolean")
+
+
+@dataclass(frozen=True)
+class JoystickReading:
+    axes: tuple[int, int, int, int, int, int]
+    buttons: int
+    pov: int = POV_CENTERED
+
+    def __post_init__(self):
+        if (not isinstance(self.axes, tuple) or len(self.axes) != 6
+                or any(type(value) is not int or not 0 <= value <= 65535
+                       for value in self.axes)):
+            raise ValueError("WinMM reading must contain six unsigned 16-bit axes")
+        if type(self.buttons) is not int or not 0 <= self.buttons <= 0xFFFFFFFF:
+            raise ValueError("WinMM button mask is invalid")
+        if type(self.pov) is not int or not (0 <= self.pov < 36000 or self.pov == POV_CENTERED):
+            raise ValueError("WinMM POV value is invalid")
+
+
+def _pov_control(pov: int) -> float:
+    if pov == POV_CENTERED:
+        return 0.0
+    angle = pov % 36000
+    if 22500 <= angle < 31500:
+        return -1.0
+    if 4500 <= angle < 13500:
+        return 1.0
+    return 0.0
+
+
+def map_joystick_reading(binding: JoystickBinding, reading: JoystickReading) -> float:
+    """Map calibrated continuous axes, discrete buttons and an optional hat."""
+    values = []
+    if binding.axis is not None:
+        values.append(binding.calibration.apply(reading.axes[JOYSTICK_AXES.index(binding.axis)]))
+    if binding.left_button is not None and reading.buttons & (1 << binding.left_button):
+        values.append(-1.0)
+    if binding.right_button is not None and reading.buttons & (1 << binding.right_button):
+        values.append(1.0)
+    if binding.use_pov:
+        values.append(_pov_control(reading.pov))
+    return combine_controls(values)
+
+
+class WinMMJoystickApi:
+    """Lazy standard-library WinMM access. No names or hardware IDs are queried."""
+
+    def __init__(self):
+        if sys.platform != "win32":
+            raise RuntimeError("WinMM joystick input is available only on Windows")
+        import ctypes
+
+        class JoyInfoEx(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", ctypes.c_uint32), ("dwFlags", ctypes.c_uint32),
+                ("dwXpos", ctypes.c_uint32), ("dwYpos", ctypes.c_uint32),
+                ("dwZpos", ctypes.c_uint32), ("dwRpos", ctypes.c_uint32),
+                ("dwUpos", ctypes.c_uint32), ("dwVpos", ctypes.c_uint32),
+                ("dwButtons", ctypes.c_uint32), ("dwButtonNumber", ctypes.c_uint32),
+                ("dwPOV", ctypes.c_uint32), ("dwReserved1", ctypes.c_uint32),
+                ("dwReserved2", ctypes.c_uint32),
+            ]
+
+        self._ctypes = ctypes
+        self._info_type = JoyInfoEx
+        self._library = ctypes.WinDLL("winmm", use_last_error=True)
+        self._library.joyGetNumDevs.restype = ctypes.c_uint
+        self._library.joyGetNumDevs.argtypes = []
+        self._library.joyGetPosEx.restype = ctypes.c_uint
+        self._library.joyGetPosEx.argtypes = [ctypes.c_uint, ctypes.POINTER(JoyInfoEx)]
+
+    def joy_get_num_devs(self) -> int:
+        return int(self._library.joyGetNumDevs())
+
+    def joy_get_pos_ex(self, slot: int) -> JoystickReading | None:
+        info = self._info_type()
+        info.dwSize = self._ctypes.sizeof(self._info_type)
+        info.dwFlags = 0x000000FF  # JOY_RETURNALL
+        result = self._library.joyGetPosEx(slot, self._ctypes.byref(info))
+        if result != 0:  # JOYERR_NOERROR
+            return None
+        pov = int(info.dwPOV)
+        if pov > 0xFFFF:
+            pov = POV_CENTERED
+        return JoystickReading(
+            (int(info.dwXpos), int(info.dwYpos), int(info.dwZpos),
+             int(info.dwRpos), int(info.dwUpos), int(info.dwVpos)),
+            int(info.dwButtons), pov,
+        )
+
+
+class WinMMJoystickBackend:
+    """Poll only selected slots after explicit enablement and canvas focus."""
+
+    def __init__(self, api=None):
+        self._api = api
+
+    def _get_api(self):
+        if self._api is None:
+            self._api = WinMMJoystickApi()
+        return self._api
+
+    def poll(self, slots, *, enabled: bool, focused: bool):
+        if not enabled or not focused:
+            return {}, {}
+        selected_slots = tuple(sorted(set(slots)))
+        if any(type(slot) is not int or not 0 <= slot < MAX_WINMM_SLOTS
+               for slot in selected_slots):
+            raise ValueError("Invalid WinMM slot selection")
+        if not selected_slots:
+            return {}, {}
+        try:
+            api = self._get_api()
+            count = api.joy_get_num_devs()
+            if type(count) is not int or not 0 <= count <= 0xFFFFFFFF:
+                raise ValueError("Invalid WinMM device count")
+            readings = {}
+            statuses = {}
+            for slot in selected_slots:
+                reading = api.joy_get_pos_ex(slot) if slot < count else None
+                if reading is not None and not isinstance(reading, JoystickReading):
+                    raise ValueError("Invalid WinMM joystick response")
+                readings[slot] = reading
+                statuses[slot] = "connected" if reading is not None else "disconnected"
+            return readings, statuses
+        except (OSError, RuntimeError) as error:
+            return ({slot: None for slot in selected_slots},
+                    {slot: f"unavailable ({type(error).__name__})" for slot in selected_slots})
+
+
+@dataclass(frozen=True)
+class PointerInput:
+    source: str
+    pointer_id: int
+    x: float
+    y: float
+    contact: bool
+    pressure: float | None = None
+    phase: str = "update"
+
+    def __post_init__(self):
+        if self.source not in _POINTER_SOURCE_NAMES:
+            raise ValueError("Unsupported pointer source")
+        if type(self.pointer_id) is not int or self.pointer_id < 0:
+            raise ValueError("Pointer ID is invalid")
+        for label, value in (("Pointer x", self.x), ("Pointer y", self.y)):
+            _finite_number(value, label)
+        if type(self.contact) is not bool:
+            raise ValueError("Pointer contact state must be boolean")
+        if self.pressure is not None:
+            pressure = _finite_number(self.pressure, "Pen pressure")
+            if not 0 <= pressure <= 1:
+                raise ValueError("Pen pressure must be between 0 and 1")
+        if self.phase not in ("down", "update", "up", "leave", "cancel"):
+            raise ValueError("Unknown pointer phase")
+
+
+class PointerAccumulator:
+    """Keep only active, canvas-local pointer positions in short-term memory."""
+
+    def __init__(self):
+        self._pointers: dict[tuple[str, int], PointerInput] = {}
+
+    @property
+    def active_count(self):
+        return len(self._pointers)
+
+    def update(self, event: PointerInput):
+        key = (event.source, event.pointer_id)
+        if event.phase in ("up", "leave", "cancel") or not event.contact:
+            self._pointers.pop(key, None)
+        else:
+            self._pointers[key] = event
+
+    def clear(self):
+        self._pointers.clear()
+
+    def clear_source(self, source: str):
+        for key in tuple(self._pointers):
+            if key[0] == source:
+                self._pointers.pop(key, None)
+
+    def control(self, paddle_x: float, canvas_width: float) -> float:
+        paddle_x = _finite_number(paddle_x, "Paddle position")
+        canvas_width = _finite_number(canvas_width, "Canvas width")
+        if canvas_width <= 0:
+            raise ValueError("Canvas width must be positive")
+        values = []
+        for pointer in self._pointers.values():
+            pressure = pointer.pressure if pointer.pressure is not None else 1.0
+            target_delta = (float(pointer.x) - paddle_x) / max(1.0, canvas_width / 2)
+            values.append(max(-1.0, min(1.0, target_delta)) * pressure)
+        return combine_controls(values)
+
+
+@dataclass(frozen=True)
+class NativePointerEvent:
+    source: str
+    pointer_id: int
+    x: float
+    y: float
+    contact: bool
+    pressure: float | None = None
+
+
+class PointerMessageRouter:
+    """Translate injected WM_POINTER messages without requiring a real window."""
+
+    def __init__(self, api, on_event):
+        self.api = api
+        self.on_event = on_event
+        self._active: dict[int, str] = {}
+
+    def clear(self):
+        for pointer_id, source in tuple(self._active.items()):
+            self.on_event(PointerInput(source, pointer_id, 0.0, 0.0, False, phase="cancel"))
+        self._active.clear()
+
+    def process(self, message, wparam, *, focused: bool, enabled_sources):
+        selected = validate_sources(enabled_sources)
+        pointer_sources = selected.intersection(
+            (SOURCE_SHARED_POINTER, SOURCE_TOUCHSCREEN, SOURCE_STYLUS))
+        if not focused or not pointer_sources:
+            self.clear()
+            return False
+        if message == WM_POINTERCAPTURECHANGED:
+            self.clear()
+            return True
+        if message not in (WM_POINTERDOWN, WM_POINTERUPDATE, WM_POINTERUP, WM_POINTERLEAVE):
+            return False
+        pointer_id = int(wparam) & 0xFFFF
+        prior_source = self._active.get(pointer_id)
+        if message in (WM_POINTERUP, WM_POINTERLEAVE):
+            if prior_source is None:
+                return False
+            self._active.pop(pointer_id, None)
+            self.on_event(PointerInput(prior_source, pointer_id, 0.0, 0.0,
+                                       False, phase="up" if message == WM_POINTERUP else "leave"))
+            return True
+        event = self.api.read_pointer(pointer_id)
+        if event is None or not isinstance(event, NativePointerEvent):
+            return False
+        source_option = _POINTER_SOURCE_NAMES.get(event.source)
+        if source_option not in pointer_sources:
+            if prior_source is not None:
+                self._active.pop(pointer_id, None)
+                self.on_event(PointerInput(prior_source, pointer_id, 0.0, 0.0,
+                                           False, phase="cancel"))
+            return False
+        if not event.contact:
+            if prior_source is not None:
+                self._active.pop(pointer_id, None)
+                self.on_event(PointerInput(prior_source, pointer_id, 0.0, 0.0,
+                                           False, phase="up"))
+            return False
+        self._active[pointer_id] = event.source
+        self.on_event(PointerInput(event.source, pointer_id, event.x, event.y,
+                                   event.contact, event.pressure,
+                                   phase="down" if message == WM_POINTERDOWN else "update"))
+        return True
+
+
+def _win32_pointer_structures(ctypes):
+    """Build Win32 ABI structures without loading any native library."""
+    class Point(ctypes.Structure):
+        _fields_ = [("x", ctypes.c_int32), ("y", ctypes.c_int32)]
+
+    class Rect(ctypes.Structure):
+        _fields_ = [("left", ctypes.c_int32), ("top", ctypes.c_int32),
+                    ("right", ctypes.c_int32), ("bottom", ctypes.c_int32)]
+
+    class PointerInfo(ctypes.Structure):
+        _fields_ = [
+            ("pointerType", ctypes.c_uint32), ("pointerId", ctypes.c_uint32),
+            ("frameId", ctypes.c_uint32), ("pointerFlags", ctypes.c_uint32),
+            ("sourceDevice", ctypes.c_void_p), ("hwndTarget", ctypes.c_void_p),
+            ("ptPixelLocation", Point), ("ptHimetricLocation", Point),
+            ("ptPixelLocationRaw", Point), ("ptHimetricLocationRaw", Point),
+            ("dwTime", ctypes.c_uint32), ("historyCount", ctypes.c_uint32),
+            ("InputData", ctypes.c_int32), ("dwKeyStates", ctypes.c_uint32),
+            ("PerformanceCount", ctypes.c_uint64), ("ButtonChangeType", ctypes.c_int32),
+        ]
+
+    class PointerPenInfo(ctypes.Structure):
+        _fields_ = [("pointerInfo", PointerInfo), ("penFlags", ctypes.c_uint32),
+                    ("penMask", ctypes.c_uint32), ("pressure", ctypes.c_uint32),
+                    ("rotation", ctypes.c_uint32), ("tiltX", ctypes.c_int32),
+                    ("tiltY", ctypes.c_int32)]
+
+    class PointerTouchInfo(ctypes.Structure):
+        _fields_ = [("pointerInfo", PointerInfo), ("touchFlags", ctypes.c_uint32),
+                    ("touchMask", ctypes.c_uint32), ("rcContact", Rect),
+                    ("rcContactRaw", Rect), ("orientation", ctypes.c_uint32),
+                    ("pressure", ctypes.c_uint32)]
+
+    return Point, Rect, PointerInfo, PointerPenInfo, PointerTouchInfo
+
+
+class _NativeWin32PointerApiBase:
+    """Minimal Win32 pointer access. Construct only after explicit Teach opt-in."""
+
+    def __init__(self, *, user32=None, ctypes_module=None):
+        if user32 is None and sys.platform != "win32":
+            raise RuntimeError("WM_POINTER input is available only on Windows")
+        if ctypes_module is None:
+            import ctypes as ctypes_module
+        ctypes = ctypes_module
+        Point, Rect, PointerInfo, PointerPenInfo, PointerTouchInfo = _win32_pointer_structures(ctypes)
+        self._ctypes = ctypes
+        self._point_type = Point
+        self._pointer_info_type = PointerInfo
+        self._pen_info_type = PointerPenInfo
+        self._touch_info_type = PointerTouchInfo
+        self._user32 = user32 if user32 is not None else ctypes.WinDLL("user32", use_last_error=True)
+        self._user32.GetPointerType.argtypes = [ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32)]
+        self._user32.GetPointerType.restype = ctypes.c_int
+        self._user32.GetPointerInfo.argtypes = [ctypes.c_uint32, ctypes.POINTER(PointerInfo)]
+        self._user32.GetPointerInfo.restype = ctypes.c_int
+        self._user32.GetPointerPenInfo.argtypes = [ctypes.c_uint32, ctypes.POINTER(PointerPenInfo)]
+        self._user32.GetPointerPenInfo.restype = ctypes.c_int
+        self._user32.GetPointerTouchInfo.argtypes = [ctypes.c_uint32, ctypes.POINTER(PointerTouchInfo)]
+        self._user32.GetPointerTouchInfo.restype = ctypes.c_int
+        self._user32.ScreenToClient.argtypes = [ctypes.c_void_p, ctypes.POINTER(Point)]
+        self._user32.ScreenToClient.restype = ctypes.c_int
+
+    def read_pointer(self, pointer_id: int, hwnd=None) -> NativePointerEvent | None:
+        ctypes = self._ctypes
+        pointer_type = ctypes.c_uint32()
+        info = self._pointer_info_type()
+        if (not self._user32.GetPointerType(pointer_id, ctypes.byref(pointer_type))
+                or not self._user32.GetPointerInfo(pointer_id, ctypes.byref(info))):
+            return None
+        kind = WIN32_POINTER_TYPES.get(pointer_type.value)
+        if kind is None:
+            return None
+        point = self._point_type(info.ptPixelLocation.x, info.ptPixelLocation.y)
+        target = hwnd if hwnd is not None else info.hwndTarget
+        if not target or not self._user32.ScreenToClient(target, ctypes.byref(point)):
+            return None
+        contact = bool(info.pointerFlags & 0x00000004)  # POINTER_FLAG_INCONTACT
+        pressure = None
+        if kind == "pen":
+            pen = self._pen_info_type()
+            if self._user32.GetPointerPenInfo(pointer_id, ctypes.byref(pen)) and pen.penMask & 0x00000001:
+                if 0 <= pen.pressure <= 1024:
+                    pressure = pen.pressure / 1024.0
+        elif kind == "touch":
+            touch = self._touch_info_type()
+            if self._user32.GetPointerTouchInfo(pointer_id, ctypes.byref(touch)) and touch.touchMask & 0x00000004:
+                if 0 <= touch.pressure <= 1024:
+                    pressure = touch.pressure / 1024.0
+        return NativePointerEvent(kind, int(pointer_id), float(point.x), float(point.y), contact, pressure)
+
+    def register_touchpad_window(self, hwnd, enabled: bool) -> bool:
+        register = getattr(self._user32, "RegisterTouchpadCapableWindow", None)
+        if register is None:
+            return False
+        register.argtypes = [self._ctypes.c_void_p, self._ctypes.c_int]
+        register.restype = self._ctypes.c_int
+        return bool(register(hwnd, int(bool(enabled))))
+
+
+class Win32CanvasPointerBridge:
+    """Subclass exactly the selected Tk canvas while a focused Teach round runs."""
+
+    def __init__(self, on_event, get_focus, get_enabled_sources, api=None):
+        self.on_event = on_event
+        self.get_focus = get_focus
+        self.get_enabled_sources = get_enabled_sources
+        self._api = api
+        self._router = None
+        self._hwnd = None
+        self._old_proc = None
+        self._callback = None
+        self.touchpad_registered = False
+        self._subclass_installed = False
+        self._enabled = False
+
+    @property
+    def attached(self):
+        return self._subclass_installed or self.touchpad_registered
+
+    def install(self, hwnd: int, enabled_sources=None):
+        if self.attached:
+            self.uninstall()
+            if self.attached:
+                raise RuntimeError("Previous canvas pointer handler is still attached")
+        selected = validate_sources(enabled_sources or ())
+        api = self._api if self._api is not None else NativeWin32PointerApi()
+        self._api = api
+        self._router = PointerMessageRouter(
+            type("CanvasPointerReader", (), {
+                "read_pointer": lambda _self, pointer_id: api.read_pointer(pointer_id, hwnd),
+            })(), self.on_event,
+        )
+        if not hasattr(api, "install_canvas_subclass"):
+            raise RuntimeError("Win32 pointer subclass API is unavailable")
+        try:
+            if SOURCE_SHARED_POINTER in selected:
+                self.touchpad_registered = bool(api.register_touchpad_window(hwnd, True))
+                if self.touchpad_registered:
+                    self._hwnd = hwnd
+            self._old_proc, self._callback = api.install_canvas_subclass(hwnd, self._wndproc)
+            self._subclass_installed = True
+            self._hwnd = hwnd
+            self._enabled = True
+        except Exception:
+            self._enabled = False
+            if SOURCE_SHARED_POINTER in selected:
+                try:
+                    if api.register_touchpad_window(hwnd, False):
+                        self.touchpad_registered = False
+                except Exception:
+                    pass
+            if self.touchpad_registered or self._subclass_installed:
+                self._hwnd = hwnd
+            if not self.attached:
+                self._hwnd = None
+                self._router = None
+                self._old_proc = None
+                self._callback = None
+            raise
+        return ("Canvas pointer input enabled; PT_TOUCHPAD gesture registration available."
+                if self.touchpad_registered else
+                "Canvas touch/pen enabled; touchpad uses the shared Windows pointer path.")
+
+    def _wndproc(self, hwnd, message, wparam, lparam):
+        if not self._enabled or int(message) not in (
+                WM_POINTERDOWN, WM_POINTERUPDATE, WM_POINTERUP,
+                WM_POINTERLEAVE, WM_POINTERCAPTURECHANGED):
+            return self._api.call_previous(self._old_proc, hwnd, message, wparam, lparam)
+        router = self._router
+        if router is not None:
+            try:
+                handled = router.process(
+                    int(message), int(wparam), focused=bool(self.get_focus()),
+                    enabled_sources=self.get_enabled_sources(),
+                )
+                if handled:
+                    return 0
+            except Exception:
+                router.clear()
+        return self._api.call_previous(self._old_proc, hwnd, message, wparam, lparam)
+
+    def uninstall(self):
+        self._enabled = False
+        if self._router is not None:
+            self._router.clear()
+        if self._hwnd is None:
+            return True
+        if self._subclass_installed:
+            try:
+                restored = self._api.restore_canvas_subclass(
+                    self._hwnd, self._old_proc, self._callback,
+                )
+            except Exception:
+                restored = False
+            if restored:
+                self._subclass_installed = False
+                self._old_proc = None
+                self._callback = None
+                self._router = None
+        touchpad_disabled = True
+        if self.touchpad_registered:
+            try:
+                touchpad_disabled = bool(self._api.register_touchpad_window(self._hwnd, False))
+            except Exception:
+                touchpad_disabled = False
+            if touchpad_disabled:
+                self.touchpad_registered = False
+        if not self.attached:
+            self._hwnd = None
+            self._old_proc = None
+            self._callback = None
+            self._router = None
+        return not self.attached and touchpad_disabled
+
+
+class NativeWin32PointerApi(_NativeWin32PointerApiBase):
+    """Win32 window procedures are installed only for the focused Teach canvas."""
+
+    def install_canvas_subclass(self, hwnd: int, callback):
+        ctypes = self._ctypes
+        winfunctype = getattr(ctypes, "WINFUNCTYPE", None)
+        if winfunctype is None:
+            raise RuntimeError("Win32 window procedures are unavailable")
+        wndproc_type = winfunctype(
+            ctypes.c_ssize_t, ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t,
+        )
+        callback_ref = wndproc_type(callback)
+        user32 = self._user32
+        set_window_long = getattr(user32, "SetWindowLongPtrW", None)
+        if set_window_long is None:
+            set_window_long = user32.SetWindowLongW
+        set_window_long.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+        set_window_long.restype = ctypes.c_void_p
+        get_window_long = getattr(user32, "GetWindowLongPtrW", None)
+        if get_window_long is None:
+            get_window_long = user32.GetWindowLongW
+        get_window_long.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        get_window_long.restype = ctypes.c_void_p
+        set_last_error = getattr(ctypes, "set_last_error", None)
+        if set_last_error is not None:
+            set_last_error(0)
+        expected_previous = get_window_long(hwnd, -4)
+        callback_address = ctypes.cast(callback_ref, ctypes.c_void_p).value
+        try:
+            result = set_window_long(hwnd, -4, ctypes.cast(callback_ref, ctypes.c_void_p))
+        except Exception:
+            # If the OS call failed after changing the procedure, preserve a safe
+            # forwarding callback and its best available predecessor for cleanup.
+            self._wndproc_type = wndproc_type
+            self._callback_ref = callback_ref
+            self._subclass_previous = expected_previous
+            try:
+                current = get_window_long(hwnd, -4)
+            except Exception:
+                current = callback_address
+            if current == callback_address:
+                return expected_previous, callback_ref
+            self._callback_ref = None
+            self._subclass_previous = None
+            raise
+        get_last_error = getattr(ctypes, "get_last_error", None)
+        error = get_last_error() if get_last_error is not None else 0
+        if not result:
+            current = get_window_long(hwnd, -4)
+            if current == callback_address:
+                # A zero previous procedure cannot be chained. Restore the observed one
+                # only while our callback is still at the top of the window chain.
+                restored = set_window_long(hwnd, -4, expected_previous)
+                after = get_window_long(hwnd, -4)
+                expected_address = (expected_previous.value
+                                    if isinstance(expected_previous, ctypes.c_void_p)
+                                    else expected_previous)
+                if after != expected_address:
+                    self._wndproc_type = wndproc_type
+                    self._callback_ref = callback_ref
+                    self._subclass_previous = expected_previous
+                    return expected_previous, callback_ref
+            if error:
+                raise OSError(error, "Could not attach the Teach canvas pointer handler")
+            raise OSError("SetWindowLongPtrW returned no previous procedure")
+        self._wndproc_type = wndproc_type
+        self._callback_ref = callback_ref
+        self._subclass_previous = result
+        # SetWindowLongPtrW's return is the procedure actually replaced. Use it
+        # as the chain target even if another subclass changed between query and set.
+        return result, callback_ref
+
+    def restore_canvas_subclass(self, hwnd: int, previous, callback_ref):
+        ctypes = self._ctypes
+        set_window_long = getattr(self._user32, "SetWindowLongPtrW", None)
+        if set_window_long is None:
+            set_window_long = self._user32.SetWindowLongW
+        get_window_long = getattr(self._user32, "GetWindowLongPtrW", None)
+        if get_window_long is None:
+            get_window_long = self._user32.GetWindowLongW
+        callback_address = ctypes.cast(callback_ref, ctypes.c_void_p).value
+        current = get_window_long(hwnd, -4)
+        if current != callback_address:
+            return False
+        set_last_error = getattr(ctypes, "set_last_error", None)
+        if set_last_error is not None:
+            set_last_error(0)
+        result = set_window_long(hwnd, -4, previous)
+        get_last_error = getattr(ctypes, "get_last_error", None)
+        error = get_last_error() if get_last_error is not None else 0
+        if not result and error:
+            return False
+        restored = get_window_long(hwnd, -4)
+        previous_address = previous.value if isinstance(previous, ctypes.c_void_p) else previous
+        if restored != previous_address:
+            return False
+        self._callback_ref = None
+        self._subclass_previous = None
+        return True
+
+    def call_previous(self, previous, hwnd, message, wparam, lparam):
+        ctypes = self._ctypes
+        call = self._user32.CallWindowProcW
+        call.restype = ctypes.c_ssize_t
+        call.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint,
+                         ctypes.c_size_t, ctypes.c_ssize_t]
+        return call(previous, hwnd, message, wparam, lparam)
+
+
+class InputDeviceSession:
+    """Ephemeral selected inputs; no device identities or preferences are persisted."""
+
+    def __init__(self, *, joystick_backend=None, pointer_bridge=None):
+        self.enabled_sources = frozenset((SOURCE_KEYBOARD,))
+        self.bindings = {source: JoystickBinding(source) for source in JOYSTICK_SOURCES}
+        self.joystick_backend = joystick_backend or WinMMJoystickBackend()
+        self.pointer_bridge = pointer_bridge
+        self.pointers = PointerAccumulator()
+        self.active = False
+        self.status: dict[str, str] = {}
+        self._last_native_pointer_at = 0.0
+
+    @property
+    def keyboard_enabled(self):
+        return SOURCE_KEYBOARD in self.enabled_sources
+
+    def configure(self, enabled_sources, bindings=None):
+        self.stop()
+        self.enabled_sources = validate_sources(enabled_sources)
+        if bindings is not None:
+            if not isinstance(bindings, dict):
+                raise ValueError("Joystick bindings must be a mapping")
+            updated = dict(self.bindings)
+            for source, binding in bindings.items():
+                if source not in JOYSTICK_SOURCES or not isinstance(binding, JoystickBinding):
+                    raise ValueError("Invalid joystick binding")
+                if binding.source != source:
+                    raise ValueError("Binding source does not match its selection")
+                updated[source] = binding
+            self.bindings = updated
+        self.status = {}
+
+    def receive_pointer(self, event: PointerInput):
+        if _POINTER_SOURCE_NAMES[event.source] not in self.enabled_sources or not self.active:
+            return
+        if event.source != "mouse":
+            # Do not count a legacy mouse event promoted from the same native pointer twice.
+            self.pointers.clear_source("mouse")
+        self.pointers.update(event)
+        self._last_native_pointer_at = time.monotonic()
+
+    def record_shared_pointer(self, x: float, y: float):
+        if not self.active or SOURCE_SHARED_POINTER not in self.enabled_sources:
+            return
+        # WM_POINTER may be promoted to legacy mouse motion; prefer its typed event.
+        if time.monotonic() - self._last_native_pointer_at < 0.35:
+            return
+        self.pointers.update(PointerInput("mouse", 0, float(x), float(y), True))
+
+    def clear_pointer(self):
+        self.pointers.clear()
+
+    def poll(self, *, focused: bool, canvas_handle: int | None = None,
+             paddle_x: float = 0.0, canvas_width: float = 1.0):
+        if not focused:
+            self.stop()
+            return None
+        if not self.active:
+            self.active = True
+            self.status = {}
+            selected_pointer = self.enabled_sources.intersection(
+                (SOURCE_SHARED_POINTER, SOURCE_TOUCHSCREEN, SOURCE_STYLUS))
+            if selected_pointer and self.pointer_bridge is not None and canvas_handle is not None:
+                try:
+                    self.status["pointer"] = self.pointer_bridge.install(
+                        canvas_handle, self.enabled_sources,
+                    )
+                except (OSError, RuntimeError, AttributeError) as error:
+                    self.status["pointer"] = f"unavailable ({type(error).__name__}); no pointer input is active"
+        joystick_sources = self.enabled_sources.intersection(JOYSTICK_SOURCES)
+        controls = []
+        if joystick_sources:
+            selected = {source: self.bindings[source] for source in joystick_sources}
+            readings, slot_status = self.joystick_backend.poll(
+                (binding.slot for binding in selected.values()), enabled=True, focused=True,
+            )
+            slot_labels = {}
+            for source, binding in selected.items():
+                slot_state = slot_status.get(binding.slot, "disconnected")
+                self.status[source] = f"{slot_state} · WinMM slot {binding.slot}"
+                slot_labels[binding.slot] = slot_state
+                reading = readings.get(binding.slot)
+                if reading is not None:
+                    controls.append(map_joystick_reading(binding, reading))
+            for slot, state in slot_labels.items():
+                if state != "connected":
+                    for source, binding in selected.items():
+                        if binding.slot == slot:
+                            self.status[source] = f"{state} · WinMM slot {slot}"
+        if SOURCE_SHARED_POINTER in self.enabled_sources:
+            self.status.setdefault("pointer", "Mouse/touchpad pointer shares the Windows cursor path.")
+        if SOURCE_TOUCHSCREEN in self.enabled_sources:
+            self.status.setdefault("touchscreen", "Touchscreen is canvas-scoped; no contact is active.")
+        if SOURCE_STYLUS in self.enabled_sources:
+            self.status.setdefault("stylus", "Stylus is canvas-scoped; no contact is active.")
+        pointer_value = self.pointers.control(paddle_x, canvas_width)
+        if self.pointers.active_count:
+            controls.append(pointer_value)
+        if not joystick_sources and not self.enabled_sources.intersection(
+                (SOURCE_SHARED_POINTER, SOURCE_TOUCHSCREEN, SOURCE_STYLUS)):
+            return None
+        return combine_controls(controls)
+
+    def stop(self):
+        cleanup_pending = False
+        bridge_attached = bool(getattr(self.pointer_bridge, "attached", False))
+        if self.pointer_bridge is not None and (self.active or bridge_attached):
+            try:
+                cleanup_pending = self.pointer_bridge.uninstall() is False
+            except (OSError, RuntimeError, AttributeError):
+                cleanup_pending = True
+        self.pointers.clear()
+        self.active = False
+        self._last_native_pointer_at = 0.0
+        for source in JOYSTICK_SOURCES:
+            if source in self.enabled_sources:
+                self.status[source] = "stopped"
+        for key in ("pointer", "touchscreen", "stylus"):
+            if key in self.status:
+                self.status[key] = "stopped"
+        if cleanup_pending:
+            self.status["pointer"] = "native window cleanup pending; input is disabled and the original procedure is retained"
+
+
+# Signature: OpenAI-Codex

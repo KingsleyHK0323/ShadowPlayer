@@ -1,0 +1,624 @@
+"""Offline input adapter checks with injected Windows API responses. OpenAI-Codex."""
+
+import ast
+import ctypes
+import hashlib
+import io
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from zipfile import ZipFile, ZipInfo
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src" / "python"))
+from shadowplayer_worker import input_devices as devices
+from shadowplayer_worker.human_input import HumanInputTimeline
+from shadowplayer_worker.learning_package import load_package, save_package
+from shadowplayer_worker.play_style import PlayStyle
+from shadowplayer_worker.visual_play import Round
+
+
+class FakeWinMM:
+    def __init__(self, readings=None, count=16):
+        self.readings = dict(readings or {})
+        self.count = count
+        self.calls = []
+
+    def joy_get_num_devs(self):
+        self.calls.append(("count",))
+        return self.count
+
+    def joy_get_pos_ex(self, slot):
+        self.calls.append(("read", slot))
+        return self.readings.get(slot)
+
+
+class FakePointerApi:
+    def __init__(self, events=None):
+        self.events = dict(events or {})
+
+    def read_pointer(self, pointer_id, _hwnd=None):
+        return self.events.get(pointer_id)
+
+
+class FakeBridge:
+    def __init__(self):
+        self.installs = []
+        self.uninstalls = 0
+
+    def install(self, hwnd, enabled_sources):
+        self.installs.append((hwnd, enabled_sources))
+        return "synthetic canvas pointer bridge"
+
+    def uninstall(self):
+        self.uninstalls += 1
+
+
+class FakeCtypes:
+    def __init__(self):
+        self._last_error = 0
+        self.WINFUNCTYPE = ctypes.CFUNCTYPE
+
+    def __getattr__(self, name):
+        return getattr(ctypes, name)
+
+    def set_last_error(self, error):
+        self._last_error = error
+
+    def get_last_error(self):
+        return self._last_error
+
+
+class FakeFunction:
+    def __init__(self, callback):
+        self.callback = callback
+        self.argtypes = None
+        self.restype = None
+
+    def __call__(self, *args):
+        return self.callback(*args)
+
+
+class FakeUser32:
+    def __init__(self, ctypes_module):
+        self.ctypes = ctypes_module
+        self.procedure = 0x1000
+        self.previous_at_set = None
+        self.fail_set = False
+        self.raise_after_set = False
+        self.events = []
+        self.pointer_type = 3
+        self.screen_point = (130, 90)
+        self.pressure = 512
+        self.register_calls = []
+        self.GetPointerType = FakeFunction(self.get_pointer_type)
+        self.GetPointerInfo = FakeFunction(self.get_pointer_info)
+        self.GetPointerPenInfo = FakeFunction(self.get_pen_info)
+        self.GetPointerTouchInfo = FakeFunction(lambda _pointer_id, _output: 0)
+        self.ScreenToClient = FakeFunction(self.screen_to_client)
+        self.RegisterTouchpadCapableWindow = FakeFunction(self.register_touchpad)
+        self.GetWindowLongPtrW = FakeFunction(self.get_window_long)
+        self.SetWindowLongPtrW = FakeFunction(self.set_window_long)
+        self.CallWindowProcW = FakeFunction(self.call_window_proc)
+
+    def get_pointer_type(self, _pointer_id, output):
+        ctypes.cast(output, ctypes.POINTER(ctypes.c_uint32)).contents.value = self.pointer_type
+        return 1
+
+    def get_pointer_info(self, pointer_id, output):
+        point_type, _, info_type, _, _ = devices._win32_pointer_structures(ctypes)
+        info = ctypes.cast(output, ctypes.POINTER(info_type)).contents
+        info.pointerType = self.pointer_type
+        info.pointerId = pointer_id
+        info.pointerFlags = 0x00000004
+        info.hwndTarget = 99
+        info.ptPixelLocation = point_type(*self.screen_point)
+        return 1
+
+    def get_pen_info(self, _pointer_id, output):
+        _, _, info_type, pen_type, _ = devices._win32_pointer_structures(ctypes)
+        pen = ctypes.cast(output, ctypes.POINTER(pen_type)).contents
+        pen.pointerInfo = info_type()
+        pen.penMask = 0x00000001
+        pen.pressure = self.pressure
+        return 1
+
+    def screen_to_client(self, hwnd, point):
+        value = ctypes.cast(point, ctypes.POINTER(devices._win32_pointer_structures(ctypes)[0])).contents
+        value.x -= 40
+        value.y -= 10
+        self.events.append(("screen-to-client", hwnd))
+        return 1
+
+    def register_touchpad(self, hwnd, enabled):
+        self.register_calls.append((hwnd, enabled))
+        return 1
+
+    def get_window_long(self, _hwnd, _index):
+        return self.procedure
+
+    def set_window_long(self, _hwnd, _index, new_value):
+        current = self.previous_at_set if self.previous_at_set is not None else self.procedure
+        if self.fail_set:
+            self.ctypes.set_last_error(5)
+            return 0
+        installed = new_value.value if isinstance(new_value, ctypes.c_void_p) else new_value
+        self.events.append(("set", current, installed))
+        self.procedure = installed
+        self.ctypes.set_last_error(0)
+        if self.raise_after_set:
+            raise OSError("synthetic post-install interruption")
+        return current
+
+    def call_window_proc(self, previous, _hwnd, message, _wparam, _lparam):
+        self.events.append(("previous", previous, message))
+        return 71
+
+
+class FakeCanvasApi:
+    def __init__(self):
+        self.register_calls = []
+        self.restore_ok = False
+        self.install_error = False
+        self.previous = 0x2468
+        self.events = {}
+        self.previous_calls = []
+
+    def register_touchpad_window(self, hwnd, enabled):
+        self.register_calls.append((hwnd, enabled))
+        return True
+
+    def install_canvas_subclass(self, _hwnd, callback):
+        if self.install_error:
+            raise OSError("synthetic install failure")
+        self.callback = callback
+        return self.previous, object()
+
+    def restore_canvas_subclass(self, hwnd, previous, callback):
+        self.restore_args = (hwnd, previous, callback)
+        return self.restore_ok
+
+    def call_previous(self, previous, hwnd, message, wparam, lparam):
+        self.previous_calls.append((previous, hwnd, message, wparam, lparam))
+        return 99
+
+    def read_pointer(self, pointer_id, _hwnd=None):
+        return self.events.get(pointer_id)
+
+
+class InputDeviceTests(unittest.TestCase):
+    def test_supported_sources_and_explicit_exclusions(self):
+        self.assertEqual(set(devices.SUPPORTED_SOURCES), {
+            "Keyboard", "Mouse / touchpad pointer", "Touchscreen", "Stylus / pen",
+            "Game controller", "Steering wheel", "Accelerator pedal", "Brake pedal",
+            "Clutch pedal", "Gear shifter", "Flight stick", "Throttle lever",
+            "Rudder pedals", "Arcade stick",
+        })
+        for excluded in ("Gyroscope", "Head tracking", "Eye tracking", "Voice commands",
+                         "Accessibility switch"):
+            with self.subTest(excluded=excluded), self.assertRaises(ValueError):
+                devices.validate_sources({excluded})
+        self.assertEqual(devices.WIN32_POINTER_TYPES, {
+            2: "touch", 3: "pen", 4: "mouse", 5: "touchpad",
+        })
+
+    def test_axis_calibration_keeps_continuous_values_and_validates_ranges(self):
+        calibration = devices.AxisCalibration(100, 1100, 3100, 0.10, False)
+        self.assertEqual(calibration.apply(100), -1.0)
+        self.assertEqual(calibration.apply(1100), 0.0)
+        self.assertEqual(calibration.apply(3100), 1.0)
+        self.assertAlmostEqual(calibration.apply(2100), 0.4444444444444445)
+        inverted = devices.AxisCalibration(0, 32767, 65535, 0, True)
+        self.assertAlmostEqual(inverted.apply(49151), -0.5)
+        for args in ((5, 5, 9, 0.1, False), (0, 1, 65536, 0, False),
+                     (0, 10, 20, float("nan"), False), (0, 10, 20, 1, False)):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                devices.AxisCalibration(*args)
+        with self.assertRaises(ValueError):
+            calibration.apply(70000)
+
+    def test_unipolar_pedals_can_calibrate_rest_at_minimum_or_maximum(self):
+        self.assertTrue(devices.JoystickBinding("Accelerator pedal").calibration.unipolar)
+        self.assertTrue(devices.JoystickBinding("Brake pedal").calibration.unipolar)
+        self.assertTrue(devices.JoystickBinding("Clutch pedal").calibration.unipolar)
+        self.assertFalse(devices.JoystickBinding("Rudder pedals").calibration.unipolar)
+        minimum_rest = devices.AxisCalibration(0, 32767, 65535, 0.05, False, True, False)
+        maximum_rest = devices.AxisCalibration(0, 32767, 65535, 0.05, False, True, True)
+        self.assertEqual(minimum_rest.apply(0), 0.0)
+        self.assertEqual(minimum_rest.apply(3276), 0.0)
+        self.assertEqual(minimum_rest.apply(65535), 1.0)
+        self.assertEqual(maximum_rest.apply(65535), 0.0)
+        self.assertEqual(maximum_rest.apply(0), 1.0)
+        with self.assertRaises(ValueError):
+            devices.AxisCalibration(0, 32767, 65535, 0.05, False, False, True)
+
+    def test_buttons_hat_and_axis_feed_the_horizontal_practice_control(self):
+        binding = devices.JoystickBinding(
+            "Steering wheel", axis="X",
+            calibration=devices.AxisCalibration(0, 32767, 65535, 0.0),
+            left_button=0, right_button=1, use_pov=True,
+        )
+        reading = devices.JoystickReading((49151, 32767, 32767, 32767, 32767, 32767), 0)
+        self.assertAlmostEqual(devices.map_joystick_reading(binding, reading), 0.5)
+        left_button = devices.JoystickReading((32767,) * 6, 1)
+        self.assertEqual(devices.map_joystick_reading(binding, left_button), -1.0)
+        conflict = devices.JoystickReading((32767,) * 6, 3)
+        self.assertEqual(devices.map_joystick_reading(binding, conflict), 0.0)
+        right_hat = devices.JoystickReading((32767,) * 6, 0, 9000)
+        left_hat = devices.JoystickReading((32767,) * 6, 0, 27000)
+        self.assertEqual(devices.map_joystick_reading(binding, right_hat), 1.0)
+        self.assertEqual(devices.map_joystick_reading(binding, left_hat), -1.0)
+        centered = devices.JoystickReading((32767,) * 6, 0, devices.POV_CENTERED)
+        self.assertEqual(devices.map_joystick_reading(binding, centered), 0.0)
+
+    def test_backend_never_queries_when_not_explicitly_enabled_and_focused(self):
+        api = FakeWinMM({0: devices.JoystickReading((32767,) * 6, 0)}, count=1)
+        backend = devices.WinMMJoystickBackend(api)
+        self.assertEqual(backend.poll((0,), enabled=False, focused=True), ({}, {}))
+        self.assertEqual(backend.poll((0,), enabled=True, focused=False), ({}, {}))
+        self.assertEqual(api.calls, [])
+        readings, status = backend.poll((0,), enabled=True, focused=True)
+        self.assertEqual(status, {0: "connected"})
+        self.assertEqual(readings[0].axes[0], 32767)
+        self.assertEqual(api.calls, [("count",), ("read", 0)])
+
+    def test_session_combines_selected_slots_and_clears_disconnected_or_stopped_input(self):
+        left = devices.JoystickReading((24575, 32767, 32767, 32767, 32767, 32767), 0)
+        right = devices.JoystickReading((57343, 32767, 32767, 32767, 32767, 32767), 0)
+        api = FakeWinMM({0: left, 1: right}, count=2)
+        bridge = FakeBridge()
+        session = devices.InputDeviceSession(
+            joystick_backend=devices.WinMMJoystickBackend(api), pointer_bridge=bridge,
+        )
+        bindings = {
+            "Game controller": devices.JoystickBinding(
+                "Game controller", slot=0, axis="X", left_button=None, right_button=None,
+                use_pov=False, calibration=devices.AxisCalibration(0, 32767, 65535, 0),
+            ),
+            "Steering wheel": devices.JoystickBinding(
+                "Steering wheel", slot=1, axis="X", left_button=None, right_button=None,
+                use_pov=False, calibration=devices.AxisCalibration(0, 32767, 65535, 0),
+            ),
+        }
+        session.configure({"Keyboard", "Game controller", "Steering wheel"}, bindings)
+        self.assertIsNone(session.poll(focused=False, canvas_handle=77))
+        self.assertEqual(api.calls, [])
+        combined = session.poll(focused=True, canvas_handle=77)
+        self.assertGreater(combined, 0)
+        self.assertEqual([call for call in api.calls if call[0] == "read"],
+                         [("read", 0), ("read", 1)])
+        api.readings[1] = None
+        disconnected = session.poll(focused=True, canvas_handle=77)
+        self.assertLess(disconnected, 0)
+        self.assertIn("disconnected", session.status["Steering wheel"])
+        api.readings[0] = None
+        self.assertEqual(session.poll(focused=True, canvas_handle=77), 0.0)
+        session.stop()
+        self.assertFalse(session.active)
+        self.assertIsNone(session.poll(focused=False, canvas_handle=77))
+
+    def test_source_and_control_validation_rejects_corrupt_native_values(self):
+        with self.assertRaises(ValueError):
+            devices.validate_sources(["Keyboard", "Gyroscope"])
+        with self.assertRaises(ValueError):
+            devices.combine_controls((float("nan"),))
+        with self.assertRaises(ValueError):
+            devices.combine_controls((1.01,))
+        with self.assertRaises(ValueError):
+            devices.JoystickBinding("Game controller", slot=16)
+        with self.assertRaises(ValueError):
+            devices.JoystickReading((0, 0, 0, 0, 0, 65536), 0)
+        with self.assertRaises(ValueError):
+            devices.PointerInput("pen", 1, 4, 2, True, pressure=1.01)
+        with self.assertRaises(ValueError):
+            devices.PointerInput("touch", 1, float("inf"), 2, True)
+
+    def test_timed_control_history_aligns_old_frames_before_later_release(self):
+        history = devices.TimedControlHistory()
+        self.assertTrue(history.record(1.0, -0.75))
+        self.assertFalse(history.record(1.01, -0.75))
+        self.assertTrue(history.record(1.08, 0.0))
+        self.assertEqual(history.at(1.04), -0.75)
+        self.assertEqual(history.at(1.08), 0.0)
+        self.assertEqual(history.at(1.09), 0.0)
+        with self.assertRaises(ValueError):
+            history.record(1.07, 0.25)
+
+    def test_pointer_router_is_canvas_selected_contact_only_and_releases_on_capture_loss(self):
+        received = []
+        api = FakePointerApi({
+            7: devices.NativePointerEvent("pen", 7, 181.25, 90.5, True, 0.3333),
+            8: devices.NativePointerEvent("touch", 8, 300.75, 100.25, True, None),
+        })
+        router = devices.PointerMessageRouter(api, received.append)
+        self.assertFalse(router.process(devices.WM_POINTERDOWN, 7, focused=False,
+                                        enabled_sources={"Stylus / pen"}))
+        self.assertEqual(received, [])
+        self.assertFalse(router.process(devices.WM_POINTERDOWN, 7, focused=True,
+                                        enabled_sources={"Touchscreen"}))
+        self.assertTrue(router.process(devices.WM_POINTERDOWN, 7, focused=True,
+                                       enabled_sources={"Stylus / pen"}))
+        self.assertAlmostEqual(received[-1].x, 181.25)
+        self.assertAlmostEqual(received[-1].pressure, 0.3333)
+        accumulator = devices.PointerAccumulator()
+        accumulator.update(received[-1])
+        self.assertAlmostEqual(accumulator.control(240, 480), -0.0815890625)
+        self.assertTrue(router.process(devices.WM_POINTERDOWN, 8, focused=True,
+                                       enabled_sources={"Stylus / pen", "Touchscreen"}))
+        self.assertEqual(accumulator.active_count, 1)
+        for event in received[-1:]:
+            accumulator.update(event)
+        self.assertFalse(router.process(devices.WM_POINTERUPDATE, 8, focused=False,
+                                         enabled_sources={"Stylus / pen", "Touchscreen"}))
+        self.assertEqual(received[-1].phase, "cancel")
+        self.assertEqual(router._active, {})
+        router.process(devices.WM_POINTERCAPTURECHANGED, 0, focused=True,
+                       enabled_sources={"Stylus / pen", "Touchscreen"})
+        self.assertEqual(router._active, {})
+        accumulator.clear()
+        self.assertEqual(accumulator.active_count, 0)
+
+    def test_pointer_info_abi_has_four_point_fields_before_time_and_pressure(self):
+        point, rect, info, pen, touch = devices._win32_pointer_structures(ctypes)
+        pointer_size = ctypes.sizeof(ctypes.c_void_p)
+        point_base = 16 + 2 * pointer_size
+        self.assertEqual(ctypes.sizeof(point), 8)
+        self.assertEqual(info.ptPixelLocation.offset, point_base)
+        self.assertEqual(info.ptHimetricLocation.offset, point_base + 8)
+        self.assertEqual(info.ptPixelLocationRaw.offset, point_base + 16)
+        self.assertEqual(info.ptHimetricLocationRaw.offset, point_base + 24)
+        self.assertEqual(info.dwTime.offset, point_base + 32)
+        self.assertGreater(info.dwKeyStates.offset, info.dwTime.offset)
+        self.assertGreater(info.PerformanceCount.offset, info.dwKeyStates.offset)
+        self.assertGreater(info.ButtonChangeType.offset, info.PerformanceCount.offset)
+        self.assertEqual(pen.pointerInfo.offset, 0)
+        self.assertEqual(pen.pressure.offset, ctypes.sizeof(info) + 8)
+        self.assertEqual(touch.pointerInfo.offset, 0)
+        self.assertEqual(touch.rcContactRaw.offset, ctypes.sizeof(info) + 8 + ctypes.sizeof(rect))
+        if pointer_size == 8:
+            self.assertEqual(ctypes.sizeof(info), 96)
+
+    def test_native_pointer_api_uses_fake_dll_and_touchpad_enable_disable_signature(self):
+        ctypes_module = FakeCtypes()
+        user32 = FakeUser32(ctypes_module)
+        api = devices.NativeWin32PointerApi(user32=user32, ctypes_module=ctypes_module)
+        self.assertTrue(api.register_touchpad_window(123, True))
+        self.assertTrue(api.register_touchpad_window(123, False))
+        self.assertEqual(user32.register_calls, [(123, 1), (123, 0)])
+        self.assertEqual(len(user32.RegisterTouchpadCapableWindow.argtypes), 2)
+        event = api.read_pointer(5, hwnd=123)
+        self.assertEqual((event.source, event.pointer_id, event.contact), ("pen", 5, True))
+        self.assertEqual((event.x, event.y), (90.0, 80.0))
+        self.assertEqual(event.pressure, 0.5)
+        self.assertIn(("screen-to-client", 123), user32.events)
+
+    def test_subclass_chains_actual_replaced_proc_and_preserves_later_subclass(self):
+        ctypes_module = FakeCtypes()
+        user32 = FakeUser32(ctypes_module)
+        user32.previous_at_set = 0x2000
+        api = devices.NativeWin32PointerApi(user32=user32, ctypes_module=ctypes_module)
+        previous, callback = api.install_canvas_subclass(123, lambda *_args: 0)
+        self.assertEqual(previous, 0x2000)
+        callback_address = ctypes.cast(callback, ctypes.c_void_p).value
+        self.assertEqual(user32.procedure, callback_address)
+        self.assertTrue(api.restore_canvas_subclass(123, previous, callback))
+        self.assertEqual(user32.procedure, previous)
+
+        previous, callback = api.install_canvas_subclass(123, lambda *_args: 0)
+        callback_address = ctypes.cast(callback, ctypes.c_void_p).value
+        user32.procedure = 0x3000  # A later subclass now sits above this one.
+        set_calls_before = len([event for event in user32.events if event[0] == "set"])
+        self.assertFalse(api.restore_canvas_subclass(123, previous, callback))
+        self.assertEqual(user32.procedure, 0x3000)
+        set_calls_after = len([event for event in user32.events if event[0] == "set"])
+        self.assertEqual(set_calls_after, set_calls_before)
+        self.assertNotEqual(callback_address, user32.procedure)
+
+    def test_native_subclass_install_failure_raises_without_losing_original_proc(self):
+        ctypes_module = FakeCtypes()
+        user32 = FakeUser32(ctypes_module)
+        user32.fail_set = True
+        api = devices.NativeWin32PointerApi(user32=user32, ctypes_module=ctypes_module)
+        with self.assertRaises(OSError):
+            api.install_canvas_subclass(123, lambda *_args: 0)
+        self.assertEqual(user32.procedure, 0x1000)
+        self.assertIsNone(getattr(api, "_callback_ref", None))
+
+    def test_post_install_exception_retains_callback_and_chain_target_for_cleanup(self):
+        ctypes_module = FakeCtypes()
+        user32 = FakeUser32(ctypes_module)
+        user32.raise_after_set = True
+        api = devices.NativeWin32PointerApi(user32=user32, ctypes_module=ctypes_module)
+        previous, callback = api.install_canvas_subclass(123, lambda *_args: 0)
+        self.assertEqual(previous, 0x1000)
+        self.assertEqual(user32.procedure, ctypes.cast(callback, ctypes.c_void_p).value)
+        self.assertIs(api._callback_ref, callback)
+        user32.raise_after_set = False
+        self.assertTrue(api.restore_canvas_subclass(123, previous, callback))
+        self.assertEqual(user32.procedure, 0x1000)
+
+    def test_pointer_bridge_disables_callbacks_and_retries_failed_restore(self):
+        api = FakeCanvasApi()
+        focus_reads = []
+        selected = {"Mouse / touchpad pointer", "Stylus / pen"}
+        received = []
+        bridge = devices.Win32CanvasPointerBridge(
+            received.append, lambda: focus_reads.append(True) or True,
+            lambda: selected, api=api,
+        )
+        bridge.install(700, selected)
+        self.assertEqual(api.register_calls, [(700, True)])
+        self.assertEqual(bridge._wndproc(700, 0x000F, 0, 0), 99)
+        self.assertEqual(focus_reads, [])
+        api.events[4] = devices.NativePointerEvent("pen", 4, 100.0, 80.0, True, 0.5)
+        self.assertEqual(bridge._wndproc(700, devices.WM_POINTERDOWN, 4, 0), 0)
+        self.assertEqual(len(focus_reads), 1)
+        self.assertEqual(received[-1].pressure, 0.5)
+        self.assertFalse(bridge.uninstall())
+        self.assertTrue(bridge.attached)
+        self.assertIsNotNone(bridge._callback)
+        self.assertFalse(bridge._enabled)
+        calls_before = len(focus_reads)
+        self.assertEqual(bridge._wndproc(700, 0x000F, 0, 0), 99)
+        self.assertEqual(len(focus_reads), calls_before)
+        api.restore_ok = True
+        self.assertTrue(bridge.uninstall())
+        self.assertFalse(bridge.attached)
+        self.assertEqual(api.register_calls, [(700, True), (700, False)])
+
+    def test_pointer_bridge_interrupted_install_disables_same_canvas(self):
+        api = FakeCanvasApi()
+        api.install_error = True
+        bridge = devices.Win32CanvasPointerBridge(lambda _event: None, lambda: True,
+                                                 lambda: {"Mouse / touchpad pointer"}, api=api)
+        with self.assertRaises(OSError):
+            bridge.install(701, {"Mouse / touchpad pointer"})
+        self.assertEqual(api.register_calls, [(701, True), (701, False)])
+        self.assertFalse(bridge.attached)
+        self.assertIsNone(bridge._callback)
+
+    def test_session_pointer_settings_are_volatile_and_stop_releases_pointer_state(self):
+        bridge = FakeBridge()
+        session = devices.InputDeviceSession(pointer_bridge=bridge)
+        session.configure({"Keyboard", "Mouse / touchpad pointer", "Touchscreen"})
+        session.poll(focused=True, canvas_handle=123, paddle_x=240, canvas_width=480)
+        self.assertEqual(len(bridge.installs), 1)
+        session.record_shared_pointer(380.0, 80.0)
+        self.assertEqual(session.pointers.active_count, 1)
+        session.receive_pointer(devices.PointerInput("touch", 4, 400.0, 80.0, True, phase="down"))
+        self.assertEqual(session.pointers.active_count, 1)
+        session.record_shared_pointer(50.0, 80.0)
+        self.assertEqual(session.pointers.active_count, 1)
+        self.assertGreater(session.poll(focused=True, paddle_x=240, canvas_width=480), 0)
+        session.stop()
+        self.assertEqual(session.pointers.active_count, 0)
+        self.assertEqual(bridge.uninstalls, 1)
+        self.assertFalse(session.active)
+
+    def test_continuous_control_is_recorded_trained_and_round_trips_as_package_v3(self):
+        timeline = HumanInputTimeline()
+        timeline.activate()
+        api = FakeWinMM()
+        session = devices.InputDeviceSession(joystick_backend=devices.WinMMJoystickBackend(api))
+        binding = devices.JoystickBinding(
+            "Game controller", axis="X", left_button=None, right_button=None,
+            use_pov=False, calibration=devices.AxisCalibration(0, 32767, 65535, 0.05),
+        )
+        session.configure({"Game controller"}, {"Game controller": binding})
+        policy = PlayStyle()
+        for index in range(24):
+            group = index // 12
+            dx = -36 + index % 3 if group == 0 else 36 + index % 3
+            raw_axis = 18000 + index % 3 * 200 if group == 0 else 48000 + index % 3 * 200
+            api.readings[0] = devices.JoystickReading(
+                (raw_axis, 32767, 32767, 32767, 32767, 32767), 0,
+            )
+            control = session.poll(focused=True, canvas_handle=505,
+                                   paddle_x=240, canvas_width=480)
+            aligned = timeline.sample(1.0 + index * 0.025, dx, 120.125, control=control)
+            self.assertEqual(aligned.action, 0)
+            self.assertAlmostEqual(aligned.control, control)
+            policy.record(aligned.timestamp, aligned.dx, aligned.dy,
+                          aligned.control if aligned.control is not None else aligned.action)
+        pointer_session = devices.InputDeviceSession(pointer_bridge=FakeBridge())
+        pointer_session.configure({"Stylus / pen"})
+        pointer_session.poll(focused=True, canvas_handle=505, paddle_x=240, canvas_width=480)
+        pointer_session.receive_pointer(
+            devices.PointerInput("pen", 8, 300.5, 82.25, True, 0.72, phase="down")
+        )
+        pointer_control = pointer_session.poll(focused=True, paddle_x=240, canvas_width=480)
+        pointer_sample = timeline.sample(1.7, 42.125, 140.5, control=pointer_control)
+        policy.record(pointer_sample.timestamp, pointer_sample.dx, pointer_sample.dy,
+                      pointer_sample.control)
+        self.assertEqual(timeline.quality_summary["direction_labels"], 25)
+        self.assertTrue(policy.train())
+        probes = (-35, 37)
+        prediction = tuple(policy.predict(dx, 120.125) for dx in probes)
+        self.assertTrue(all(type(value) is float for value in prediction))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "synthetic-continuous.zip"
+            save_package(policy, path, quality=timeline.quality_summary)
+            import zipfile
+            with zipfile.ZipFile(path) as archive:
+                manifest = json.loads(archive.read("manifest.json"))
+                samples = json.loads(archive.read("samples.json"))
+            self.assertEqual(manifest["version"], 3)
+            self.assertTrue(any(type(row[3]) is float for row in samples))
+            restored = load_package(path)
+            self.assertEqual(restored.trained_samples(), policy.trained_samples())
+            self.assertEqual(restored.teach_quality, timeline.quality_summary)
+            self.assertEqual(tuple(restored.predict(dx, 120.125) for dx in probes), prediction)
+        session.stop()
+        pointer_session.stop()
+
+    def test_continuous_game_control_scales_speed_and_rejects_invalid_values(self):
+        round_ = Round("Teach")
+        round_.advance(0.5, 0.1)
+        self.assertEqual(round_.x, 258.0)
+        with self.assertRaises(ValueError):
+            round_.advance(float("nan"), 0.1)
+        with self.assertRaises(ValueError):
+            round_.advance(True, 0.1)
+        with self.assertRaises(ValueError):
+            PlayStyle().record(0, 0, 0, 10 ** 400)
+
+    def test_legacy_v1_and_v2_manifests_reject_forged_float_actions(self):
+        quality = {
+            "schema": "shadowplayer-teach-quality/1",
+            "observations": 16,
+            "direction_labels": 16,
+            "merged_short_press_intervals": 0,
+            "merged_short_press_extra_taps": 0,
+            "ambiguous_skipped_intervals": 0,
+        }
+        for version, invalid_actions in (
+                (1, (0.0, -0.45, 0.45)),
+                (2, (0.0, -0.45, 0.45))):
+            with self.subTest(version=version), tempfile.TemporaryDirectory() as directory:
+                actions = [invalid_actions[index % len(invalid_actions)] for index in range(16)]
+                rows = [[index * 0.02, -30.0 if index % 2 else 30.0,
+                         120.0, actions[index]] for index in range(16)]
+                payload = json.dumps(rows, allow_nan=False, separators=(",", ":")).encode("ascii")
+                manifest = {
+                    "version": version,
+                    "algorithm": "signal-catch-knn-v1",
+                    "columns": ["elapsed_seconds", "dx", "dy", "action"],
+                    "count": len(rows),
+                    "sha256": hashlib.sha256(payload).hexdigest(),
+                }
+                if version == 2:
+                    manifest["teach_quality"] = quality
+                package_data = io.BytesIO()
+                with ZipFile(package_data, "w") as archive:
+                    archive.writestr(ZipInfo("manifest.json"), json.dumps(
+                        manifest, allow_nan=False, separators=(",", ":")).encode("ascii"))
+                    archive.writestr(ZipInfo("samples.json"), payload)
+                path = Path(directory) / f"forged-v{version}.zip"
+                path.write_bytes(package_data.getvalue())
+                with self.assertRaisesRegex(ValueError, "Legacy packages require discrete"):
+                    load_package(path)
+
+    def test_teach_ui_polls_only_inside_focused_embedded_teach(self):
+        path = Path(__import__("shadowplayer_worker.visual_play", fromlist=["__file__"]).__file__)
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        main = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "main")
+        nested = {node.name: node for node in ast.walk(main) if isinstance(node, ast.FunctionDef)}
+        tick = nested["tick"]
+        text = ast.unparse(tick)
+        self.assertIn("embedded_mode == 'Teach' and game.mode == 'Teach'", text)
+        self.assertIn("input_session.poll", text)
+        self.assertIn("root.focus_get() is not canvas", text)
+        self.assertIn("timed_controls.at(observation.captured_at)", text)
+        self.assertIn("input_session.stop()", ast.unparse(nested["stop"]))
+        self.assertIn("open_input_settings", ast.unparse(main))
+        self.assertIn("record_shared_pointer", ast.unparse(main))
+        forbidden = {"joyGetPosEx", "SetCursorPos", "SendInput", "keybd_event"}
+        calls = {node.func.id if isinstance(node.func, ast.Name) else
+                 node.func.attr if isinstance(node.func, ast.Attribute) else ""
+                 for node in ast.walk(main) if isinstance(node, ast.Call)}
+        self.assertFalse(calls.intersection(forbidden))
+
+
+if __name__ == "__main__":
+    unittest.main()

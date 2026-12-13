@@ -1,5 +1,13 @@
 # Change Log
 
+## 2026-12-13 — Canvas-scoped Windows input devices
+
+- Add opt-in, session-only input settings to the embedded Teach page for keyboard, the shared mouse/touchpad pointer path, touchscreen, pen, game controllers, wheel and pedal controls, shifters, flight controls, rudder pedals, and arcade sticks. New sources default off; no device names or identifiers are stored.
+- Read selected generic WinMM slots only during a focused Teach round. Map up to six axes per slot with min/center/max calibration, dead zone and inversion, plus buttons and POV. Give accelerator/brake/clutch/throttle unipolar zero-at-min defaults with selectable zero-at-max; rudder pedals default to a bipolar center.
+- Keep touch and pen WM_POINTER handling on the in-app canvas; use `RegisterTouchpadCapableWindow(HWND, TRUE/FALSE)` only when the shared pointer path is selected and the API exists. Correct the `POINTER_INFO` ABI with all four points, use the actual `SetWindowLongPtrW` return value as the chain target, skip focus reads for non-pointer messages, and retain callbacks/procedures when a newer subclass prevents restoration.
+- Align continuous control values to each captured frame with a bounded timestamp history. Route them through Signal Catch and PlayStyle while retaining discrete keyboard labels; write continuous numeric actions with learning ZIP version 3, reject float actions disguised as integer data in versions 1 and 2, and keep legacy discrete packages loadable. Stop, page exit, focus loss, pointer loss, and device disconnect clear held state.
+- Use fake WinMM responses and DLL calls, WM_POINTER messages, ABI size/offset checks, subclass lifecycle/failure/retry tests, timed input traces, package round trips, and AST checks. The final targeted offline run and counts are recorded in the App input-device audit; no GUI, real hardware, external game, runner, or workflow was used. Physical device and Windows UI acceptance remain pending. <!-- OpenAI-Codex -->
+
 ## 2026-12-13 — Phase 33 Teach quality summary
 
 - Count directional-label rows, same-direction multi-tap capture intervals with no direction held at observation, extra taps folded into one label, and ambiguous opposite-direction intervals skipped as neutral. The summary uses retained observation rows and capture intervals as its units; it does not alter action labels or model training.

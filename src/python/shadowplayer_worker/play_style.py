@@ -12,7 +12,7 @@ class _Sample(NamedTuple):
     timestamp: float
     dx: float
     dy: float
-    action: int
+    action: int | float
 
 
 def _number(value: float) -> float:
@@ -35,7 +35,7 @@ def _position(dx: float, dy: float) -> tuple[float, float]:
 
 
 class PlayStyle:
-    """Fit a bounded nearest-neighbor policy from observed manual ticks."""
+    """Fit a bounded nearest-neighbor policy from discrete or continuous controls."""
 
     MIN_SAMPLES = 12
     CAPACITY = 2048
@@ -65,14 +65,22 @@ class PlayStyle:
         self._model = ()
         self.teach_quality = None
 
-    def record(self, timestamp: float, dx: float, dy: float, action: int) -> None:
+    def record(self, timestamp: float, dx: float, dy: float, action: int | float) -> None:
         """Record one manual tick, including idle. Use monotonic seconds."""
         timestamp = _number(timestamp)
         dx, dy = _position(dx, dy)
         if self._ticks and timestamp < self._ticks[-1].timestamp:
             raise ValueError("Timestamps must be nondecreasing")
-        if type(action) is not int or action not in (-1, 0, 1):
-            raise ValueError("Action must be -1, 0, or 1")
+        if type(action) not in (int, float):
+            raise ValueError("Action must be a finite control value")
+        try:
+            numeric_action = float(action)
+        except OverflowError as exc:
+            raise ValueError("Action is outside numeric range") from exc
+        if not isfinite(numeric_action) or not -1 <= numeric_action <= 1:
+            raise ValueError("Action must be finite and between -1 and 1")
+        if type(action) is float:
+            action = numeric_action
         self._ticks.append(_Sample(timestamp, dx, dy, action))
 
     def train(self) -> bool:
@@ -83,7 +91,7 @@ class PlayStyle:
         return self.ready
 
     def predict(self, dx: float, dy: float) -> int | None:
-        """Return the local majority action, or None for insufficient evidence."""
+        """Return an int majority or float weighted estimate, or None without support."""
         dx, dy = _position(dx, dy)
         if not self.ready:
             return None
@@ -104,6 +112,16 @@ class PlayStyle:
         # Include all ties at the boundary so repeated poses do not favor
         # the first demonstration when later attempts contradict it.
         cutoff = nsmallest(7, (distance for distance, _ in nearby))[-1]
+        if any(type(tick.action) is float for tick in self._model):
+            weighted = [
+                (1 / (0.04 + distance), action)
+                for distance, action in nearby if distance <= cutoff
+            ]
+            denominator = sum(weight for weight, _ in weighted)
+            if denominator <= 0:
+                return None
+            return max(-1.0, min(1.0,
+                                 sum(weight * action for weight, action in weighted) / denominator))
         votes = {-1: 0.0, 0: 0.0, 1: 0.0}
         for distance, action in nearby:
             if distance <= cutoff:

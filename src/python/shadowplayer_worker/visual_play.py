@@ -368,15 +368,17 @@ class Round:
     last_direction: int = 0
 
     def advance(self, action, dt):
-        if self.drops == len(COURSE) or action not in (-1, 0, 1) or not 0 < dt <= 0.1:
+        if (self.drops == len(COURSE) or type(action) not in (int, float)
+                or not isfinite(action) or not -1 <= action <= 1 or not 0 < dt <= 0.1):
             raise ValueError("Invalid step")
         self.seconds += dt
         old = self.x
         self.x = min(WIDTH - HALF, max(HALF, old + action * 360 * dt))
         self.travel_px += abs(self.x - old)
         if self.x != old:
-            self.reversals += int(self.last_direction == -action)
-            self.last_direction = action
+            direction = 1 if action > 0 else -1
+            self.reversals += int(self.last_direction == -direction)
+            self.last_direction = direction
         self.y += (156 + self.drops * 9) * dt
         if self.y + RADIUS >= PAD_Y:
             self.catches += int(abs(COURSE[self.drops] - self.x) <= HALF)
@@ -386,13 +388,25 @@ class Round:
 
 def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None, quality_changed=None):
     import tkinter as tk
-    from tkinter import messagebox
+    from tkinter import messagebox, ttk
     if __package__:
         from .play_style import PlayStyle
         from .human_input import HumanInputTimeline, format_quality_summary
+        from .input_devices import (
+            AxisCalibration, InputDeviceSession, JOYSTICK_AXES, JOYSTICK_SOURCES,
+            JoystickBinding, SOURCE_KEYBOARD, SOURCE_SHARED_POINTER,
+            SOURCE_STYLUS, SOURCE_TOUCHSCREEN, SUPPORTED_SOURCES,
+            TimedControlHistory, Win32CanvasPointerBridge, combine_controls,
+        )
     else:
         from play_style import PlayStyle
         from human_input import HumanInputTimeline, format_quality_summary
+        from input_devices import (
+            AxisCalibration, InputDeviceSession, JOYSTICK_AXES, JOYSTICK_SOURCES,
+            JoystickBinding, SOURCE_KEYBOARD, SOURCE_SHARED_POINTER,
+            SOURCE_STYLUS, SOURCE_TOUCHSCREEN, SUPPORTED_SOURCES,
+            TimedControlHistory, Win32CanvasPointerBridge, combine_controls,
+        )
 
     if parent is None and embedded_mode is not None:
         raise ValueError("An embedded mode requires its parent frame")
@@ -438,6 +452,7 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None, q
     previous = 0.0
     session = None
     input_timeline = HumanInputTimeline()
+    input_session = InputDeviceSession()
     capture_worker = CanvasCaptureWorker()
     capture_requested_at = None
     keys = set()
@@ -446,6 +461,174 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None, q
     quality_status = tk.StringVar(value=format_quality_summary(getattr(policy, "teach_quality", None)))
     controller = None
     embedded_start_button = None
+    input_status = tk.StringVar(
+        value="Keyboard arrows are available. Additional device inputs are off."
+    )
+    recorded_direction_states = set()
+    latest_device_control = None
+    last_device_poll_at = 0.0
+    timed_controls = TimedControlHistory()
+
+    def canvas_has_focus():
+        try:
+            return root.focus_get() is canvas
+        except tk.TclError:
+            return False
+
+    if embedded_mode == "Teach":
+        input_session.pointer_bridge = Win32CanvasPointerBridge(
+            input_session.receive_pointer, canvas_has_focus,
+            lambda: input_session.enabled_sources,
+        )
+
+    def current_teach_control():
+        keyboard = (int("Right" in keys) - int("Left" in keys)
+                    if input_session.keyboard_enabled else 0)
+        if latest_device_control is None:
+            return keyboard
+        return combine_controls((keyboard, latest_device_control))
+
+    def sync_teach_input(control, timestamp):
+        nonlocal recorded_direction_states
+        desired = set()
+        if control < -0.01:
+            desired.add("Left")
+        elif control > 0.01:
+            desired.add("Right")
+        for key in sorted(recorded_direction_states - desired):
+            input_timeline.record_key(key, False, timestamp)
+        for key in sorted(desired - recorded_direction_states):
+            input_timeline.record_key(key, True, timestamp)
+        recorded_direction_states = desired
+        timed_controls.record(timestamp, control)
+
+    def open_input_settings():
+        if embedded_mode != "Teach":
+            return
+        stop("Teach paused while input settings are open.")
+        dialog = tk.Toplevel(root)
+        dialog.title("Teach input devices · this session only")
+        dialog.geometry("1280x730")
+        dialog.minsize(960, 620)
+        dialog.transient(root)
+        dialog.grab_set()
+        content = ttk.Frame(dialog, padding=14)
+        content.pack(fill="both", expand=True)
+        ttk.Label(content, text="Explicitly selected inputs are read only while Teach is running and its Signal Catch canvas has focus.",
+                  wraplength=1100, justify="left").pack(anchor="w", pady=(0, 8))
+        ttk.Label(content, text="Settings stay in memory for this app session. Device names and identifiers are not stored.",
+                  wraplength=1100, justify="left").pack(anchor="w", pady=(0, 10))
+
+        source_frame = ttk.LabelFrame(content, text="Input sources", padding=8)
+        source_frame.pack(fill="x", pady=(0, 10))
+        source_vars = {}
+        for index, source in enumerate(SUPPORTED_SOURCES):
+            variable = tk.BooleanVar(master=dialog, value=source in input_session.enabled_sources)
+            source_vars[source] = variable
+            ttk.Checkbutton(source_frame, text=source, variable=variable).grid(
+                row=index // 4, column=index % 4, sticky="w", padx=6, pady=2,
+            )
+        ttk.Label(source_frame, text="Touchpad cursor movement may be indistinguishable from a mouse. Windows 11 PT_TOUCHPAD support is used only if available.",
+                  wraplength=1080, justify="left").grid(
+            row=(len(SUPPORTED_SOURCES) + 3) // 4, column=0, columnspan=4,
+            sticky="w", padx=6, pady=(7, 0),
+        )
+
+        mapping_frame = ttk.LabelFrame(content, text="WinMM slot and control mapping", padding=8)
+        mapping_frame.pack(fill="both", expand=True)
+        ttk.Label(mapping_frame, text="Each row maps one selected joystick slot to horizontal practice control. Calibrate min/center/max, dead zone, inversion, buttons and POV. For accelerator, brake, clutch or other one-way pedals, select Unipolar and choose whether rest is at min or max.",
+                  wraplength=1080, justify="left").pack(anchor="w", pady=(0, 8))
+        table = ttk.Frame(mapping_frame)
+        table.pack(fill="both", expand=True)
+        headings = ("Source", "Slot", "Axis", "Min", "Center", "Max", "Dead zone", "Invert", "Left button", "Right button", "Unipolar", "Zero at max", "POV")
+        widths = (20, 6, 7, 8, 8, 8, 9, 7, 11, 12, 8, 11, 6)
+        for column, (heading, width) in enumerate(zip(headings, widths)):
+            ttk.Label(table, text=heading, width=width, anchor="w").grid(
+                row=0, column=column, sticky="w", padx=2, pady=(0, 4),
+            )
+        binding_vars = {}
+
+        def entry(parent, variable, width=7):
+            return ttk.Entry(parent, textvariable=variable, width=width)
+
+        for row, source in enumerate(JOYSTICK_SOURCES, 1):
+            binding = input_session.bindings[source]
+            values = {
+                "slot": tk.StringVar(master=dialog, value=str(binding.slot)),
+                "axis": tk.StringVar(master=dialog, value=binding.axis or "None"),
+                "minimum": tk.StringVar(master=dialog, value=str(binding.calibration.minimum)),
+                "center": tk.StringVar(master=dialog, value=str(binding.calibration.center)),
+                "maximum": tk.StringVar(master=dialog, value=str(binding.calibration.maximum)),
+                "deadzone": tk.StringVar(master=dialog, value=f"{binding.calibration.deadzone:.2f}"),
+                "inverted": tk.BooleanVar(master=dialog, value=binding.calibration.inverted),
+                "unipolar": tk.BooleanVar(master=dialog, value=binding.calibration.unipolar),
+                "zero_at_max": tk.BooleanVar(master=dialog, value=binding.calibration.zero_at_max),
+                "left": tk.StringVar(master=dialog, value="off" if binding.left_button is None else str(binding.left_button)),
+                "right": tk.StringVar(master=dialog, value="off" if binding.right_button is None else str(binding.right_button)),
+                "pov": tk.BooleanVar(master=dialog, value=binding.use_pov),
+            }
+            binding_vars[source] = values
+            ttk.Label(table, text=source, width=widths[0]).grid(row=row, column=0, sticky="w", padx=2, pady=2)
+            ttk.Spinbox(table, from_=0, to=15, textvariable=values["slot"], width=widths[1]).grid(row=row, column=1, padx=2)
+            ttk.Combobox(table, values=("None", *JOYSTICK_AXES), state="readonly",
+                         textvariable=values["axis"], width=widths[2] - 1).grid(row=row, column=2, padx=2)
+            for column, name in enumerate(("minimum", "center", "maximum"), 3):
+                entry(table, values[name], widths[column] - 1).grid(row=row, column=column, padx=2)
+            entry(table, values["deadzone"], widths[6] - 1).grid(row=row, column=6, padx=2)
+            ttk.Checkbutton(table, variable=values["inverted"]).grid(row=row, column=7, padx=2)
+            entry(table, values["left"], widths[8] - 1).grid(row=row, column=8, padx=2)
+            entry(table, values["right"], widths[9] - 1).grid(row=row, column=9, padx=2)
+            ttk.Checkbutton(table, variable=values["unipolar"]).grid(row=row, column=10, padx=2)
+            ttk.Checkbutton(table, variable=values["zero_at_max"]).grid(row=row, column=11, padx=2)
+            ttk.Checkbutton(table, variable=values["pov"]).grid(row=row, column=12, padx=2)
+
+        footer = ttk.Frame(content)
+        footer.pack(fill="x", pady=(10, 0))
+        ttk.Label(footer, textvariable=input_status, wraplength=850, justify="left").pack(side="left", fill="x", expand=True)
+
+        def parse_button(value):
+            value = value.get().strip().lower()
+            if value in ("", "off", "none"):
+                return None
+            result = int(value)
+            if not 0 <= result < 32:
+                raise ValueError("Button mappings must be off or 0–31")
+            return result
+
+        def apply_settings():
+            try:
+                selected = {source for source, variable in source_vars.items() if variable.get()}
+                bindings = {}
+                for source, values in binding_vars.items():
+                    calibration = AxisCalibration(
+                        int(values["minimum"].get()), int(values["center"].get()),
+                        int(values["maximum"].get()), float(values["deadzone"].get()),
+                        bool(values["inverted"].get()), bool(values["unipolar"].get()),
+                        bool(values["zero_at_max"].get()),
+                    )
+                    axis = values["axis"].get()
+                    if axis == "None":
+                        axis = None
+                    bindings[source] = JoystickBinding(
+                        source=source, slot=int(values["slot"].get()), axis=axis,
+                        calibration=calibration,
+                        left_button=parse_button(values["left"]),
+                        right_button=parse_button(values["right"]),
+                        use_pov=bool(values["pov"].get()),
+                    )
+                input_session.configure(selected, bindings)
+                input_status.set(
+                    "Saved in memory only. Start Teach to enable selected sources; reads stop when its canvas loses focus."
+                    if selected - {SOURCE_KEYBOARD} else
+                    "Keyboard only. Additional device inputs are off."
+                )
+                dialog.destroy()
+            except (ValueError, TypeError, tk.TclError) as error:
+                messagebox.showerror("Invalid input mapping", str(error), parent=dialog)
+
+        ttk.Button(footer, text="Apply", command=apply_settings).pack(side="right", padx=(8, 0))
+        ttk.Button(footer, text="Cancel", command=dialog.destroy).pack(side="right")
+        dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
 
     def publish_quality(summary):
         policy.teach_quality = summary
@@ -454,7 +637,7 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None, q
             quality_changed(summary)
 
     def stop(reason):
-        nonlocal game, pending, session, capture_requested_at
+        nonlocal game, pending, session, capture_requested_at, latest_device_control, last_device_poll_at
         if pending is not None:
             try:
                 root.after_cancel(pending)
@@ -464,10 +647,17 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None, q
         capture_worker.invalidate()
         capture_requested_at = None
         keys.clear()
+        recorded_direction_states.clear()
+        latest_device_control = None
+        last_device_poll_at = 0.0
+        input_session.stop()
         if session is not None:
             session.clear()
             session = None
         input_timeline.clear()
+        timed_controls.clear()
+        if embedded_mode == "Teach":
+            input_status.set("Inputs released. Selected sources are idle until a focused Teach round starts.")
         if game is not None:
             status.set(reason)
             game = None
@@ -490,12 +680,32 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None, q
         )
 
     def tick():
-        nonlocal pending, previous, capture_requested_at
+        nonlocal pending, previous, capture_requested_at, latest_device_control, last_device_poll_at
         pending = None
         if game is None or root.focus_get() is not canvas:
             stop("Paused on focus loss. Start a new round.")
             return
         action = int("Right" in keys) - int("Left" in keys)
+        teach_control = None
+        if embedded_mode == "Teach" and game.mode == "Teach":
+            try:
+                poll_at = time.monotonic()
+                if not input_session.active or poll_at - last_device_poll_at >= 0.02:
+                    latest_device_control = input_session.poll(
+                        focused=True, canvas_handle=canvas.winfo_id(),
+                        paddle_x=game.x, canvas_width=WIDTH,
+                    )
+                    last_device_poll_at = poll_at
+                teach_control = current_teach_control()
+                sync_teach_input(teach_control, time.monotonic())
+                if latest_device_control is not None and input_session.status:
+                    input_status.set("Input status · " + " · ".join(
+                        f"{name}: {value}" for name, value in sorted(input_session.status.items())
+                    ))
+            except Exception as error:
+                stop("Teach stopped after invalid input-device data.")
+                print(f"Signal Catch device input stopped: {error}", file=sys.stderr)
+                return
         if game.mode != "Human":
             try:
                 if session is None or not session.active:
@@ -537,9 +747,17 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None, q
                 elif game.mode == "Imitation":
                     action = policy.predict(observation.dx, observation.dy) or 0
                 else:
-                    action = input_timeline.sample(
+                    continuous_control = (
+                        timed_controls.at(observation.captured_at)
+                        if embedded_mode == "Teach"
+                        and bool(input_session.enabled_sources - {SOURCE_KEYBOARD})
+                        else None
+                    )
+                    aligned = input_timeline.sample(
                         observation.captured_at, observation.dx, observation.dy,
-                    ).action
+                        control=continuous_control,
+                    )
+                    action = aligned.control if aligned.control is not None else aligned.action
                     policy.record(
                         observation.captured_at,
                         observation.dx,
@@ -578,7 +796,7 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None, q
         pending = root.after(25, tick)
 
     def start(mode):
-        nonlocal game, previous, pending, session
+        nonlocal game, previous, pending, session, latest_device_control, last_device_poll_at
         stop("Stopped")
         # Import capture dependencies before starting the frame deadline.
         if mode != "Human":
@@ -608,6 +826,11 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None, q
             session = SignalCatchSession()
             session.activate()
         if mode == "Teach":
+            latest_device_control = None
+            last_device_poll_at = 0.0
+            recorded_direction_states.clear()
+            timed_controls.clear()
+            timed_controls.record(time.monotonic(), 0.0)
             input_timeline.activate()
             publish_quality(input_timeline.quality_summary)
         draw()
@@ -697,8 +920,11 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None, q
         embedded_start_button.pack(side="left", padx=4)
         tk.Button(controls, text="Stop and clear session", command=lambda: controller.stop(),
                   padx=10, pady=6).pack(side="left", padx=4)
+        if embedded_mode == "Teach":
+            tk.Button(controls, text="Input device settings…", command=open_input_settings,
+                      padx=10, pady=6).pack(side="left", padx=4)
         explainer = (
-            "Teach records arrow-key actions delivered to this in-app canvas. The image observer reads this canvas only."
+            "Teach records actions delivered to this in-app canvas. Selected local inputs are released on stop or focus loss; the image observer reads this canvas only."
             if embedded_mode == "Teach" else
             "Imitate predicts from the local PlayStyle model. It does not send input to an external window."
         )
@@ -706,6 +932,8 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None, q
                  wraplength=950, justify="left").pack(anchor="w", pady=(0, 4))
         tk.Label(surface, textvariable=results, height=4, bg="#101c28", fg=PAD, pady=8).pack(anchor="w")
         if embedded_mode == "Teach":
+            tk.Label(surface, textvariable=input_status, bg="#101c28", fg="#87f4ef",
+                     wraplength=950, justify="left").pack(anchor="w", pady=(0, 4))
             tk.Label(surface, textvariable=quality_status, bg="#101c28", fg="#87f4ef",
                      wraplength=950, justify="left").pack(anchor="w", pady=(0, 4))
 
@@ -725,7 +953,10 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None, q
         keys.add(event.keysym)
         if game is not None and game.mode == "Teach":
             try:
-                input_timeline.record_key(event.keysym, True, time.monotonic())
+                if embedded_mode == "Teach":
+                    sync_teach_input(current_teach_control(), time.monotonic())
+                else:
+                    input_timeline.record_key(event.keysym, True, time.monotonic())
             except ValueError as error:
                 stop("Teaching stopped after an invalid input event.")
                 print(f"Signal Catch input recording stopped: {error}", file=sys.stderr)
@@ -736,13 +967,18 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None, q
         keys.discard(event.keysym)
         if game is not None and game.mode == "Teach":
             try:
-                input_timeline.record_key(event.keysym, False, time.monotonic())
+                if embedded_mode == "Teach":
+                    sync_teach_input(current_teach_control(), time.monotonic())
+                else:
+                    input_timeline.record_key(event.keysym, False, time.monotonic())
             except ValueError as error:
                 stop("Teaching stopped after an invalid input event.")
                 print(f"Signal Catch input recording stopped: {error}", file=sys.stderr)
 
     canvas.bind("<KeyPress>", key_down)
     canvas.bind("<KeyRelease>", key_up)
+    if embedded_mode == "Teach":
+        canvas.bind("<Motion>", lambda event: input_session.record_shared_pointer(event.x, event.y))
     canvas.bind("<FocusOut>", lambda _: stop("Focus lost. Start a new round."))
     if standalone:
         root.bind("<Escape>", lambda _: stop("Stopped"))

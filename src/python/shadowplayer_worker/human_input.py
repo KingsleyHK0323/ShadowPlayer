@@ -27,6 +27,7 @@ class AlignedSample:
     events: tuple[InputEvent, ...]
     merged_short_press_extra_taps: int = 0
     ambiguous_short_press_interval_skipped: bool = False
+    control: float | None = None
 
 
 def format_quality_summary(summary):
@@ -92,7 +93,11 @@ class HumanInputTimeline:
         return {
             "schema": TEACH_QUALITY_SCHEMA,
             "observations": len(samples),
-            "direction_labels": sum(sample.action in (-1, 1) for sample in samples),
+            "direction_labels": sum(
+                sample.action in (-1, 1)
+                or (sample.control is not None and sample.control != 0)
+                for sample in samples
+            ),
             "merged_short_press_intervals": sum(
                 sample.merged_short_press_extra_taps > 0 for sample in samples
             ),
@@ -153,7 +158,7 @@ class HumanInputTimeline:
             self._physical.remove(key)
         return True
 
-    def sample(self, timestamp: float, dx: float, dy: float) -> AlignedSample:
+    def sample(self, timestamp: float, dx: float, dy: float, control=None) -> AlignedSample:
         if not self._active:
             raise RuntimeError("Start Teach before sampling observations")
         timestamp = self._time(timestamp)
@@ -168,6 +173,15 @@ class HumanInputTimeline:
                 raise ValueError("Observation coordinates must be finite")
         if self._last_sample_at is not None and timestamp <= self._last_sample_at:
             raise ValueError("Observation timestamps must increase")
+        if control is not None:
+            if type(control) not in (int, float):
+                raise ValueError("Continuous control must be numeric")
+            try:
+                control = float(control)
+            except OverflowError as error:
+                raise ValueError("Continuous control is outside numeric range") from error
+            if not isfinite(control) or not -1 <= control <= 1:
+                raise ValueError("Continuous control must be finite and between -1 and 1")
         included = []
         press_since_neutral = set()
         completed_taps = {}
@@ -194,9 +208,11 @@ class HumanInputTimeline:
         elif (("Left" in self._observed and "Right" in self._observed)
               or (not self._observed and len(completed_taps) > 1)):
             ambiguous_interval_skipped = True
+        if control == 0 and action != 0:
+            control = float(action)
         sample = AlignedSample(
             timestamp, float(dx), float(dy), action, tuple(included),
-            merged_extra_taps, ambiguous_interval_skipped,
+            merged_extra_taps, ambiguous_interval_skipped, control,
         )
         self._samples.append(sample)
         self._last_sample_at = timestamp
