@@ -1,5 +1,14 @@
 # Change Log
 
+## 2026-12-14 — v1.0.0 Public Beta A5 scope-safety follow-up (development code only)
+
+- Recheck the foreground process and selected window before/after each continuous capture, before queue publication, and before UI delivery. A stale worker can no longer clear or replace a newer preview generation; workers do not call Tk or revoke newer AI gates.
+- Recheck one-shot AI source, retained frame, crop, masks, model configuration and foreground authorization before and after confirmation, at the one-shot send gate, after the response, and before display/review. Preserve the separately authorized one-time display-region path without allowing it to start continuous capture. Drop late results after scope loss; an already-sent request cannot be recalled.
+- On confirmed ZIP replacement, stop Teach and Imitate, stop monitoring, clear the previous window/display authorization, frame, masks, baseline and AI result, then require source selection again. Cancellation and corrupt packages keep the active model and scope unchanged.
+- Render general vision text, language, confidence, numeric values, bounds and UI events in a bounded scrollable result panel; keep text-only mode explicit about the absence of image/OCR data and clear previous results before a new request.
+- Reject mixed refusal/tool-use blocks, non-assistant roles, empty action reasons and invalid Unicode while preserving compatible successful responses that omit optional completion markers. Provider tests use offline fixtures only; there is no automatic retry or model switching.
+- Validate with `python -B -m unittest discover -s tests/python`: 277 tests, 276 passed, one file-symlink test skipped because the environment could not create symlinks. The focused `test_scope_preview.py` and `test_ai_assist.py` runs pass 45/45 and 32/32. No GUI, live provider, real game, runner, or workflow was used. <!-- OpenAI-Codex -->
+
 ## 2026-12-13 — v1.0.0 beta code-path hardening (not a release)
 
 - Add a read-only selected-region vision path for the already authorized image. Require a fresh explicit vision review and per-request confirmation; bound the prepared PNG to 8,192 pixels per side, 16 million pixels, and 2 MiB. Return text/events without action advice, and keep local masked-frame changes in an in-memory, scope-bound baseline.

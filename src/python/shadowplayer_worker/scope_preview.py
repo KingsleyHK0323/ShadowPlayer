@@ -367,9 +367,10 @@ class OneShotSendGate:
         with self._lock:
             self._generation = generation
 
-    def revoke(self):
+    def revoke(self, generation=None):
         with self._lock:
-            self._generation = None
+            if generation is None or self._generation == generation:
+                self._generation = None
 
     def authorize(self, generation):
         if type(generation) is not int or generation < 0:
@@ -654,6 +655,237 @@ def capture_masked_monitor_snapshot(api, target, source_rect, masks):
 def focus_was_lost(application_pid, foreground_pid):
     """Fail closed when another process owns the foreground window."""
     return foreground_pid != application_pid
+
+
+def foreground_application_is_current(api, application_pid=None):
+    """Return whether the running application still owns the foreground window."""
+    if application_pid is None:
+        application_pid = os.getpid()
+    if type(application_pid) is not int or application_pid <= 0:
+        return False
+    try:
+        foreground_pid = api.foreground_pid()
+        if type(foreground_pid) is not int or foreground_pid <= 0:
+            return False
+        return foreground_pid == application_pid
+    except Exception:
+        return False
+
+
+def foreground_scope_is_current(api, target, application_pid=None):
+    """Return whether the app is foreground and its selected window is unchanged."""
+    return (
+        target is not None
+        and foreground_application_is_current(api, application_pid)
+        and api_target_is_current(api, target)
+    )
+
+
+def api_target_is_current(api, target):
+    """Check one selected window identity without trusting cached handles."""
+    try:
+        return target is not None and api.identify(target.handle) == target
+    except Exception:
+        return False
+
+
+def authorized_source_is_current(api, target, source_label, application_pid=None):
+    """Allow either one selected window or the explicitly selected single display crop."""
+    if target is not None:
+        return foreground_scope_is_current(api, target, application_pid)
+    return (
+        source_label == "Primary display selection"
+        and foreground_application_is_current(api, application_pid)
+    )
+
+
+def authorized_monitor_snapshot(api, target, source_rect, masks, application_pid=None):
+    """Capture only while foreground and target identity checks succeed before and after."""
+    if target is None or not foreground_scope_is_current(api, target, application_pid):
+        raise PermissionError("Foreground or selected-window authorization could not be verified")
+    image = capture_masked_monitor_snapshot(api, target, source_rect, masks)
+    try:
+        if not foreground_scope_is_current(api, target, application_pid):
+            raise PermissionError("Foreground or selected-window authorization changed during capture")
+    except Exception:
+        image.close()
+        raise
+    return image
+
+
+def preview_delivery_is_current(api, target, token, current_generation, running,
+                                application_pid=None):
+    """Reject stale preview entries and require foreground ownership at UI delivery."""
+    return (
+        type(token) is int and token == current_generation and running is True
+        and target is not None
+        and foreground_scope_is_current(api, target, application_pid)
+    )
+
+
+def authorize_ai_transport(gate, token, api, target, source_label=None, application_pid=None):
+    """Consume one request token only while the selected app scope remains authorized."""
+    if not authorized_source_is_current(api, target, source_label, application_pid):
+        gate.revoke(token)
+        return False
+    if not gate.authorize(token):
+        return False
+    if not authorized_source_is_current(api, target, source_label, application_pid):
+        gate.revoke(token)
+        return False
+    return True
+
+
+def ai_result_scope_is_current(session, token, api, request_target, current_target,
+                               request_source, current_source, current_frame, request_frame,
+                               current_rect, request_rect, current_source_size,
+                               request_source_size, current_masks, request_masks,
+                               current_config, request_config, application_pid=None):
+    """Require the same explicitly authorized source, frame, and configuration."""
+    return (
+        session.accepts_result(token)
+        and current_target == request_target
+        and request_source == current_source
+        and (request_target is not None or request_source == "Primary display selection")
+        and current_frame is request_frame
+        and current_rect == request_rect
+        and current_source_size == request_source_size
+        and tuple(current_masks) == tuple(request_masks)
+        and current_config is request_config
+        and authorized_source_is_current(api, request_target, request_source, application_pid)
+    )
+
+
+def confirmed_package_replacement(current, candidate, confirmed, clear_scope):
+    """Clear the old authorized scope only when a replacement package is confirmed."""
+    replacement = confirmed_learning_candidate(current, candidate, confirmed)
+    if replacement is current:
+        return current
+    clear_scope()
+    return replacement
+
+
+def publish_preview_entry(results, lock, entry, stop_event, generation_getter):
+    """Publish one preview only if its worker still owns the active generation."""
+    with lock:
+        try:
+            current_generation = generation_getter()
+        except Exception:
+            current_generation = None
+        if stop_event.is_set() or entry[0] != current_generation:
+            if entry[1] is not None:
+                entry[1].close()
+            return False
+        while True:
+            try:
+                _old_token, image, _timestamp, _error = results.get_nowait()
+            except Empty:
+                break
+            if image is not None:
+                image.close()
+        try:
+            results.put_nowait(entry)
+        except Exception:
+            if entry[1] is not None:
+                entry[1].close()
+            return False
+        return True
+
+
+def publish_preview_failure(results, lock, token, stop_event, reason, generation_getter):
+    """Publish only the current worker's failure; stale workers cannot revoke newer state."""
+    with lock:
+        try:
+            current_generation = generation_getter()
+        except Exception:
+            current_generation = None
+        if stop_event.is_set() or token != current_generation:
+            return False
+        stop_event.set()
+        while True:
+            try:
+                _old_token, image, _timestamp, _error = results.get_nowait()
+            except Empty:
+                break
+            if image is not None:
+                image.close()
+        try:
+            results.put_nowait((token, None, None, reason))
+        except Exception:
+            return False
+        return True
+
+
+def format_ai_result(result, frame_timestamp=None):
+    """Format all returned visual text and events without implying image data in text-only mode."""
+    lines = [f"Source frame captured around {frame_timestamp or 'unknown local time'}."]
+    modality = getattr(result, "modality", "vision")
+    visual = modality in ("vision", "scope_reading")
+    if modality == "scope_reading":
+        lines.append(
+            "Read-only general image interpretation. It may miss, misread, or omit visible information; "
+            "no action suggestion was requested or applied."
+        )
+    elif modality == "text":
+        lines.append(
+            "Text-only numeric review: no image was sent. OCR, visible text, and UI-event "
+            "recognition were not requested or performed."
+        )
+    elif not visual:
+        lines.append("Unknown response mode. No image interpretation is available.")
+
+    if visual:
+        rows = tuple(getattr(result, "text", ()) or ())
+        if rows:
+            lines.append("OCR / visible text:")
+            for row in rows:
+                value = f" = {row.value}" if row.value is not None else ""
+                bounds = f" @ {row.bounds}" if row.bounds is not None else ""
+                lines.append(f"• {row.text} [{row.language}, {row.confidence:.2f}]{value}{bounds}")
+        else:
+            lines.append("OCR / visible text: no text returned.")
+        events = tuple(getattr(result, "events", ()) or ())
+        if events:
+            for event in events:
+                lines.append(
+                    f"UI event #{event.order + 1}: {event.name} — {event.meaning} "
+                    f"({event.confidence:.2f}, {event.bounds})"
+                )
+        else:
+            lines.append("UI events: none returned.")
+
+    suggestion = getattr(result, "suggestion", None) if modality != "scope_reading" else None
+    if modality == "text":
+        if suggestion is None:
+            lines.append("Numeric action suggestion: none.")
+        elif suggestion.action is None:
+            lines.append(f"Numeric action suggestion: unknown ({suggestion.confidence:.2f}).")
+        else:
+            lines.append(
+                f"Numeric action suggestion: {suggestion.action.title()} "
+                f"({suggestion.confidence:.2f}) — {suggestion.reason}"
+            )
+    elif visual and modality != "scope_reading":
+        if suggestion is None:
+            lines.append("Action suggestion: none.")
+        elif suggestion.action is None:
+            lines.append(f"Action suggestion: unknown ({suggestion.confidence:.2f}).")
+        else:
+            lines.append(
+                f"Action suggestion: {suggestion.action.title()} "
+                f"({suggestion.confidence:.2f}) — {suggestion.reason}"
+            )
+        lines.append("No suggested action was executed. Review or reject it below.")
+    return "\n".join(lines)
+
+
+def replace_text_contents(widget, text):
+    """Replace a read-only text widget's complete content and leave it non-editable."""
+    widget.configure(state="normal")
+    widget.delete("1.0", "end")
+    if text:
+        widget.insert("1.0", text)
+    widget.configure(state="disabled")
 
 
 def save_monitor_log(path, entries, reviews):
@@ -1186,8 +1418,6 @@ def main(argv=None):
     ttk.Label(right, text="LOCAL ANALYSIS", style="Section.TLabel").pack(anchor="w")
     ttk.Label(right, textvariable=analysis_text, justify="left", wraplength=270).pack(anchor="w", pady=(4, 8))
     ai_text = tk.StringVar(value="")
-    ttk.Label(right, text="AI REVIEW", style="Section.TLabel").pack(anchor="w", pady=(3, 0))
-    ttk.Label(right, textvariable=ai_text, justify="left", wraplength=270).pack(anchor="w", pady=(4, 6))
     ai_config_label = tk.StringVar(value="AI model: not configured (offline by default)")
     ttk.Label(right, textvariable=ai_config_label, wraplength=270).pack(anchor="w", pady=(2, 4))
     ai_toolbar = ttk.Frame(right, style="Panel.TFrame")
@@ -1263,14 +1493,25 @@ def main(argv=None):
     ai_detail_text.pack(side="left", fill="both", expand=True)
     ai_detail_scroll.configure(command=ai_detail_text.yview)
     ai_detail_scroll.pack(side="right", fill="y")
+    ttk.Label(right, text="AI REVIEW", style="Section.TLabel").pack(anchor="w", pady=(3, 0))
+    ai_result_frame = ttk.Frame(right, style="Panel.TFrame")
+    ai_result_frame.pack(fill="x", expand=False, pady=(4, 6))
+    ai_result_scroll = ttk.Scrollbar(ai_result_frame, orient="vertical")
+    ai_result_text = tk.Text(
+        ai_result_frame, width=34, height=9, wrap="word", state="disabled",
+        bg="#111516", fg="#C6D3DF", insertbackground="#FFFFFF",
+        relief="flat", padx=8, pady=7, yscrollcommand=ai_result_scroll.set,
+    )
+    ai_result_text.pack(side="left", fill="both", expand=True)
+    ai_result_scroll.configure(command=ai_result_text.yview)
+    ai_result_scroll.pack(side="right", fill="y")
     ttk.Label(ai_content, textvariable=status, wraplength=1180,
               justify="left").pack(anchor="w", pady=(8, 0))
 
     def sync_ai_detail(*_args):
-        ai_detail_text.configure(state="normal")
-        ai_detail_text.delete("1.0", "end")
-        ai_detail_text.insert("end", ai_text.get() or "No AI result. Configure a provider and explicitly confirm each request.")
-        ai_detail_text.configure(state="disabled")
+        text = ai_text.get() or "No AI result. Configure a provider and explicitly confirm each request."
+        replace_text_contents(ai_detail_text, text)
+        replace_text_contents(ai_result_text, text)
 
     ai_text.trace_add("write", sync_ai_detail)
     sync_ai_detail()
@@ -1358,6 +1599,7 @@ def main(argv=None):
     ai_worker_busy = False
     ai_worker_token = None
     ai_worker_after = None
+    ai_worker_scope = None
     log_lines = []
 
     def toggle_sources():
@@ -1456,15 +1698,16 @@ def main(argv=None):
         update_export_button()
 
     def invalidate_analysis():
-        nonlocal ai_inspection, ai_observation, ai_reviewed
+        nonlocal ai_inspection, ai_observation, ai_reviewed, ai_worker_scope
         ai_send_gate.revoke()
         session.invalidate()
+        ai_worker_scope = None
         vision_scope_reviewed.set(False)
         analysis_text.set("")
         ai_inspection = ai_observation = None
         ai_reviewed = False
         if ai_worker_busy:
-            ai_text.set("Scope or model configuration changed. A request already authorized at the send gate may finish; its response will be discarded.")
+            ai_text.set("Scope or model configuration changed. A request already sent cannot be recalled; its response will be discarded.")
         else:
             ai_text.set("")
         update_ai_buttons()
@@ -1481,11 +1724,12 @@ def main(argv=None):
 
     def stop_monitoring(paused=False):
         nonlocal preview_stop_event, preview_poll_after, preview_generation, preview_running
-        if preview_stop_event is not None:
-            preview_stop_event.set()
-        preview_stop_event = None
-        preview_running = False
-        preview_generation += 1
+        with preview_lock:
+            if preview_stop_event is not None:
+                preview_stop_event.set()
+            preview_stop_event = None
+            preview_running = False
+            preview_generation += 1
         if preview_poll_after is not None:
             try:
                 root.after_cancel(preview_poll_after)
@@ -1500,38 +1744,41 @@ def main(argv=None):
         update_monitor_buttons()
 
     def publish_preview(entry, stop_event):
-        with preview_lock:
-            if stop_event.is_set():
-                if entry[1] is not None:
-                    entry[1].close()
-                return
-            while True:
-                try:
-                    _token, image, _timestamp, _error = preview_results.get_nowait()
-                except Empty:
-                    break
-                if image is not None:
-                    image.close()
-            try:
-                preview_results.put_nowait(entry)
-            except Exception:
-                if entry[1] is not None:
-                    entry[1].close()
+        return publish_preview_entry(
+            preview_results, preview_lock, entry, stop_event, lambda: preview_generation,
+        )
+
+    def stop_worker_for_scope_error(token, stop_event, reason):
+        return publish_preview_failure(
+            preview_results, preview_lock, token, stop_event, reason,
+            lambda: preview_generation,
+        )
 
     def monitor_frames(authorized_target, authorized_rect, authorized_masks, token, stop_event):
         while not stop_event.is_set():
             try:
-                image = capture_masked_monitor_snapshot(
+                if not foreground_scope_is_current(api, authorized_target):
+                    raise PermissionError("Foreground or selected-window authorization changed")
+                image = authorized_monitor_snapshot(
                     api, authorized_target, authorized_rect, authorized_masks,
                 )
                 if stop_event.is_set():
                     image.close()
                     return
+                if not foreground_scope_is_current(api, authorized_target):
+                    image.close()
+                    raise PermissionError("Foreground or selected-window authorization changed")
                 captured_at = datetime.now().astimezone().isoformat(timespec="seconds")
                 publish_preview((token, image, captured_at, None), stop_event)
+            except PermissionError:
+                stop_worker_for_scope_error(
+                    token, stop_event,
+                    "Foreground or selected-window authorization changed; preview was cleared.",
+                )
+                return
             except Exception as error:
                 detail = str(error) if isinstance(error, (OSError, ValueError, MemoryError)) else type(error).__name__
-                publish_preview((token, None, None, detail), stop_event)
+                stop_worker_for_scope_error(token, stop_event, detail)
                 return
             if stop_event.wait(0.25):
                 return
@@ -1539,6 +1786,9 @@ def main(argv=None):
     def poll_preview():
         nonlocal frame, photo, frame_timestamp, preview_poll_after
         preview_poll_after = None
+        if preview_running and not foreground_scope_is_current(api, target):
+            clear("Foreground or selected-window authorization changed; preview and scope were cleared.")
+            return
         while True:
             try:
                 token, image, captured_at, error = preview_results.get_nowait()
@@ -1548,6 +1798,11 @@ def main(argv=None):
                 if image is not None:
                     image.close()
                 continue
+            if not preview_delivery_is_current(api, target, token, preview_generation, preview_running):
+                if image is not None:
+                    image.close()
+                clear("Foreground or selected-window authorization changed; preview and scope were cleared.")
+                return
             if error:
                 clear("Monitoring stopped; selected window is no longer available: " + error)
                 break
@@ -1572,22 +1827,16 @@ def main(argv=None):
             return
         if preview_running:
             return
-        try:
-            if api.identify(target.handle) != target:
-                clear("Window changed. Select it again.")
-                return
-            if focus_was_lost(os.getpid(), api.foreground_pid()):
-                status.set("Bring ShadowPlayer to the foreground before starting preview.")
-                return
-        except OSError as error:
-            status.set("Foreground check failed; preview did not start: " + str(error))
+        if not foreground_scope_is_current(api, target):
+            clear("Foreground or selected-window authorization could not be verified; scope was cleared and preview did not start.")
             return
         authorized_target, authorized_rect = target, source_rect
         authorized_masks = tuple(vision_masks)
-        preview_generation += 1
-        token = preview_generation
-        preview_stop_event = Event()
-        preview_running = True
+        with preview_lock:
+            preview_generation += 1
+            token = preview_generation
+            preview_stop_event = Event()
+            preview_running = True
         try:
             Thread(target=monitor_frames,
                    args=(authorized_target, authorized_rect, authorized_masks,
@@ -1613,13 +1862,8 @@ def main(argv=None):
     def handle_focus_loss(_event=None):
         if active_page not in ("monitor", "ai_assist") or (not preview_running and frame is None):
             return
-
-        def stop_if_unfocused():
-            if (active_page in ("monitor", "ai_assist") and (preview_running or frame is not None)
-                    and focus_was_lost(os.getpid(), api.foreground_pid())):
-                clear("ShadowPlayer lost foreground focus; preview stopped and the selected scope was cleared.")
-
-        root.after(100, stop_if_unfocused)
+        if not authorized_source_is_current(api, target, source_label):
+            clear("ShadowPlayer lost foreground focus or the selected window changed; scope was cleared.")
 
     def clear(message="Preview cleared"):
         nonlocal target, frame, photo, start, source_label, source_rect, source_size, crop_mode, mask_mode, frame_timestamp
@@ -1981,9 +2225,19 @@ def main(argv=None):
 
     def replace_learning_model(candidate, path):
         nonlocal model, model_source
-        invalidate_analysis()
-        model = candidate
-        model_source = str(Path(path).resolve())
+        resolved_source = str(Path(path).resolve())
+
+        def stop_and_clear_old_scope():
+            if teach_controller is not None:
+                teach_controller.stop("Learning package replaced; the in-app Teach round was stopped.")
+            if imitate_controller is not None:
+                imitate_controller.stop("Learning package replaced; the in-app Imitate round was stopped.")
+            clear("Learning package loaded. Select and allow a window again; preview and analysis stopped.")
+
+        model = confirmed_package_replacement(
+            model, candidate, True, stop_and_clear_old_scope,
+        )
+        model_source = resolved_source
         if teach_controller is not None:
             teach_controller.set_policy(model)
         if imitate_controller is not None:
@@ -2451,47 +2705,12 @@ def main(argv=None):
         dialog.bind("<Escape>", lambda _event: dialog.destroy())
 
     def render_ai_result(result):
-        lines = []
-        lines.append(f"Source frame captured around {frame_timestamp or 'unknown local time'}.")
-        if result.modality == "scope_reading":
-            lines.append(
-                "Read-only general image interpretation. It may miss, misread, or omit visible information; "
-                "no action suggestion was requested or applied."
-            )
-        elif result.modality == "text":
-            lines.append(
-                "Text-only numeric review: no image was sent. OCR, visible text, and UI-event "
-                "recognition were not requested or performed."
-            )
-        elif result.text:
-            lines.append("OCR / visible text:")
-            for row in result.text:
-                value = f" = {row.value}" if row.value is not None else ""
-                bounds = f" @ {row.bounds}" if row.bounds is not None else ""
-                lines.append(f"• {row.text} [{row.language}, {row.confidence:.2f}]{value}{bounds}")
-        else:
-            lines.append("OCR / visible text: no text returned.")
-        for event in result.events:
-            lines.append(
-                f"UI event #{event.order + 1}: {event.name} — {event.meaning} "
-                f"({event.confidence:.2f}, {event.bounds})"
-            )
-        if result.suggestion is None:
-            lines.append("Action suggestion: none.")
-        elif result.suggestion.action is None:
-            lines.append(f"Action suggestion: unknown ({result.suggestion.confidence:.2f}).")
-        else:
-            lines.append(
-                f"Action suggestion: {result.suggestion.action.title()} "
-                f"({result.suggestion.confidence:.2f}) — {result.suggestion.reason}"
-            )
-        if result.modality != "scope_reading":
-            lines.append("No suggested action was executed. Review or reject it below.")
-        ai_text.set("\n".join(lines))
+        ai_text.set(format_ai_result(result, frame_timestamp))
         update_ai_buttons()
 
     def poll_ai():
         nonlocal ai_worker_busy, ai_worker_after, ai_inspection, ai_observation, ai_reviewed
+        nonlocal ai_worker_scope
         ai_worker_after = None
         try:
             token, result, observation, error_text = ai_results.get_nowait()
@@ -2502,6 +2721,18 @@ def main(argv=None):
         ai_worker_busy = False
         update_ai_buttons()
         if not session.accepts_result(token):
+            return
+        if ai_worker_scope is None:
+            clear("AI result discarded because its authorized source snapshot expired.")
+            return
+        request_target, request_source, request_frame, request_rect, request_source_size, request_masks, request_config = ai_worker_scope
+        if not ai_result_scope_is_current(
+                session, token, api, request_target, target,
+                request_source, source_label, frame, request_frame,
+                tuple(source_rect) if source_rect is not None else None, request_rect,
+                tuple(source_size) if source_size is not None else None, request_source_size,
+                tuple(vision_masks), request_masks, ai_config, request_config):
+            clear("AI result discarded because foreground, source, or request scope changed.")
             return
         if error_text:
             ai_text.set("AI request failed closed: " + error_text)
@@ -2517,7 +2748,11 @@ def main(argv=None):
 
     def inspect_with_ai(purpose="signal_review"):
         nonlocal ai_worker_busy, ai_worker_token, ai_worker_after, ai_inspection, ai_observation, ai_reviewed
+        nonlocal ai_worker_scope
         nonlocal reading_baseline, reading_baseline_scope
+        if not authorized_source_is_current(api, target, source_label):
+            clear("Foreground or selected source authorization could not be verified; scope was cleared.")
+            return
         if ai_config is None:
             status.set("Configure a local or cloud model first. No request was sent.")
             return
@@ -2533,23 +2768,39 @@ def main(argv=None):
         if ai_worker_busy:
             status.set("Wait for the current one-shot AI request to finish.")
             return
+        ai_inspection = ai_observation = None
+        ai_reviewed = False
+        ai_text.set("")
+        update_ai_buttons()
         if preview_running:
             pause_monitoring()
         token = session.generation
         request_config = ai_config
         request_frame = frame
         request_target = target
+        request_source = source_label
         request_rect = tuple(source_rect)
+        request_source_size = tuple(source_size)
         request_masks = tuple(vision_masks)
         scope_key = current_reading_scope_key()
         image_png = None
         context = {}
         observation = None
         preview = None
+
+        def request_scope_is_current():
+            return ai_result_scope_is_current(
+                session, token, api, request_target, target,
+                request_source, source_label, frame, request_frame,
+                tuple(source_rect) if source_rect is not None else None, request_rect,
+                tuple(source_size) if source_size is not None else None, request_source_size,
+                tuple(vision_masks), request_masks, ai_config, request_config,
+            )
+
         try:
             request_config.validate()
-            if request_target is not None and api.identify(request_target.handle) != request_target:
-                raise ValueError("Window changed. Select it again.")
+            if not request_scope_is_current():
+                raise ValueError("Foreground or selected source authorization changed")
             with apply_exclusion_masks(request_frame, request_masks) as masked_frame:
                 if purpose == "scope_reading":
                     if reading_baseline_scope != scope_key:
@@ -2576,7 +2827,14 @@ def main(argv=None):
                         image_png, context, request_config.modality,
                     )
         except (OSError, ValueError, MemoryError) as error:
+            if not request_scope_is_current():
+                clear("Foreground or selected source authorization changed; scope was cleared.")
+                return
             status.set(str(error))
+            return
+
+        if not request_scope_is_current():
+            clear("Foreground or selected source authorization changed; scope was cleared.")
             return
 
         provider_label = PROVIDER_LABELS[request_config.provider]
@@ -2618,19 +2876,19 @@ def main(argv=None):
             )
         if request_config.mode == "cloud":
             details += "\n\nThis cloud request may incur provider charges; verify the provider's current pricing before sending."
-        if not messagebox.askokcancel("Confirm one AI request", details, parent=root):
+        confirmed = messagebox.askokcancel("Confirm one AI request", details, parent=root)
+        if not request_scope_is_current():
+            clear("Foreground, source, or request scope changed during confirmation; scope was cleared.")
+            return
+        if not confirmed:
             status.set("AI request cancelled. No model request was sent.")
             return
 
-        if (token != session.generation or frame is not request_frame
-                or target != request_target or source_rect != request_rect
-                or tuple(vision_masks) != request_masks or ai_config is not request_config
-                or request_config.modality == "vision" and not vision_scope_reviewed.get()):
-            status.set("The selected scope changed during confirmation. No image was sent.")
+        if not request_scope_is_current():
+            clear("Foreground, source, or request scope changed before sending; scope was cleared.")
             return
-        if request_target is not None and api.identify(request_target.handle) != request_target:
-            invalidate_analysis()
-            status.set("Window changed during confirmation. No image was sent.")
+        if request_config.modality == "vision" and not vision_scope_reviewed.get():
+            status.set("The selected scope changed during confirmation. No image was sent.")
             return
 
         configuration = request_config
@@ -2639,16 +2897,29 @@ def main(argv=None):
         ai_text.set("One explicitly confirmed model request is in progress…")
         ai_worker_busy = True
         ai_worker_token = token
+        ai_worker_scope = (
+            request_target, request_source, request_frame, request_rect,
+            request_source_size, request_masks, request_config,
+        )
         ai_send_gate.arm(token)
         update_ai_buttons()
 
         def request_once():
             try:
+                if not authorized_source_is_current(api, request_target, request_source):
+                    raise PermissionError("Foreground or selected source authorization changed before sending")
                 result = MultimodalClient(configuration).inspect(
                     image_png, context, confirmed=True,
                     purpose=purpose,
-                    authorize_send=lambda: ai_send_gate.authorize(token),
+                    authorize_send=lambda: authorize_ai_transport(
+                        ai_send_gate, token, api, request_target, request_source,
+                    ),
                 )
+                if (not session.accepts_result(token)
+                        or not authorized_source_is_current(api, request_target, request_source)):
+                    entry = (token, None, None, "Foreground or selected source changed; response discarded")
+                    ai_results.put_nowait(entry)
+                    return
                 request_observation = (
                     (observation.dx, observation.dy) if observation is not None else None
                 )
@@ -2680,6 +2951,9 @@ def main(argv=None):
 
     def review_ai(accepted):
         nonlocal model, model_source, ai_reviewed
+        if not authorized_source_is_current(api, target, source_label):
+            clear("Foreground or selected source authorization changed; scope was cleared.")
+            return
         if ai_reviewed:
             status.set("This suggestion was already reviewed.")
             return
@@ -2692,11 +2966,32 @@ def main(argv=None):
         review_observation = ai_observation
         review_frame = frame
         review_target = target
+        review_source = source_label
+        review_rect = tuple(source_rect) if source_rect is not None else None
+        review_source_size = tuple(source_size) if source_size is not None else None
+        review_masks = tuple(vision_masks)
+        review_config = ai_config
+        if not ai_result_scope_is_current(
+                session, review_generation, api, review_target, target,
+                review_source, source_label, frame, review_frame,
+                tuple(source_rect) if source_rect is not None else None, review_rect,
+                tuple(source_size) if source_size is not None else None, review_source_size,
+                tuple(vision_masks), review_masks, ai_config, review_config):
+            clear("Foreground, source, or request scope is no longer current; scope was cleared.")
+            return
         reason = simpledialog.askstring(
             "Review AI suggestion",
             "State why you accept (required) or reject (optional); up to 500 characters.",
             parent=root,
         )
+        if not ai_result_scope_is_current(
+                session, review_generation, api, review_target, target,
+                review_source, source_label, frame, review_frame,
+                tuple(source_rect) if source_rect is not None else None, review_rect,
+                tuple(source_size) if source_size is not None else None, review_source_size,
+                tuple(vision_masks), review_masks, ai_config, review_config):
+            clear("Foreground, source, or request scope changed during review; scope was cleared.")
+            return
         if not review_context_is_current(
                 session, review_generation, review_inspection, review_suggestion,
                 review_observation, review_frame, review_target,
@@ -2854,8 +3149,9 @@ def main(argv=None):
     def check():
         if active_page not in ("monitor", "ai_assist"):
             return
-        if target is not None and api.identify(target.handle) != target:
-            clear("Window changed. Select it again.")
+        if target is not None or frame is not None:
+            if not authorized_source_is_current(api, target, source_label):
+                clear("ShadowPlayer lost foreground focus or the selected source changed; scope was cleared.")
 
     scope_check_loop = ScopeCheckLoop(
         root.after, root.after_cancel,

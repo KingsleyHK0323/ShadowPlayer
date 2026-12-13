@@ -307,7 +307,14 @@ def _bounds(value) -> tuple[float, float, float, float]:
 
 
 def _parse_content(value, modality: str = "vision", *, allow_suggestion: bool = True) -> InspectionResult:
-    if not isinstance(value, str) or len(value.encode("utf-8")) > MAX_RESPONSE_BYTES:
+    # OpenAI-Codex_beta_protocol
+    if not isinstance(value, str):
+        raise ProviderError("The model response is empty or too large")
+    try:
+        response_size = len(value.encode("utf-8"))
+    except UnicodeEncodeError as error:
+        raise ProviderError("The model response contains invalid Unicode") from error
+    if response_size > MAX_RESPONSE_BYTES:
         raise ProviderError("The model response is empty or too large")
     try:
         payload = json.loads(value, object_pairs_hook=_unique_object)
@@ -318,6 +325,12 @@ def _parse_content(value, modality: str = "vision", *, allow_suggestion: bool = 
         allowed_keys = {"text", "events"}
     if not isinstance(payload, dict) or set(payload) - allowed_keys:
         raise ProviderError("The model response has an unsupported schema")
+
+    def require_unicode(text_value, message):
+        try:
+            text_value.encode("utf-8")
+        except UnicodeEncodeError as error:
+            raise ProviderError(message) from error
 
     text_rows = payload.get("text", [])
     event_rows = payload.get("events", [])
@@ -336,6 +349,8 @@ def _parse_content(value, modality: str = "vision", *, allow_suggestion: bool = 
         if (not isinstance(recognized, str) or not recognized or len(recognized) > 500
                 or not isinstance(language, str) or not 2 <= len(language) <= 24):
             raise ProviderError("The model returned invalid recognized text")
+        require_unicode(recognized, "The model returned invalid recognized text")
+        require_unicode(language, "The model returned invalid recognized text")
         bounds = _bounds(row.get("bounds"))
         numeric_value = row.get("value")
         if (numeric_value is not None
@@ -344,6 +359,8 @@ def _parse_content(value, modality: str = "vision", *, allow_suggestion: bool = 
                      or type(numeric_value) is int and numeric_value.bit_length() > 333
                      or type(numeric_value) is float and not math.isfinite(numeric_value))):
             raise ProviderError("The model returned an invalid numeric value")
+        if isinstance(numeric_value, str):
+            require_unicode(numeric_value, "The model returned an invalid numeric value")
         text.append(TextObservation(
             recognized, language, _confidence(row.get("confidence")), bounds, numeric_value,
         ))
@@ -356,6 +373,8 @@ def _parse_content(value, modality: str = "vision", *, allow_suggestion: bool = 
                 or not isinstance(row["meaning"], str) or not 1 <= len(row["meaning"]) <= 500
                 or type(row["order"]) is not int or row["order"] < 0):
             raise ProviderError("The model returned an invalid UI event")
+        require_unicode(row["name"], "The model returned an invalid UI event")
+        require_unicode(row["meaning"], "The model returned an invalid UI event")
         events.append(UIEvent(
             row["name"], row["meaning"], _confidence(row["confidence"]),
             _bounds(row["bounds"]), row["order"],
@@ -370,8 +389,13 @@ def _parse_content(value, modality: str = "vision", *, allow_suggestion: bool = 
                 or set(suggestion_row) != {"action", "reason", "confidence"}
                 or suggestion_row["action"] not in (*ALLOWED_ACTIONS, "unknown")
                 or not isinstance(suggestion_row["reason"], str)
+                or not suggestion_row["reason"].strip()
                 or len(suggestion_row["reason"]) > 1000):
             raise ProviderError("The model returned an invalid action suggestion")
+        try:
+            suggestion_row["reason"].encode("utf-8")
+        except UnicodeEncodeError as error:
+            raise ProviderError("The model returned an invalid action suggestion") from error
         confidence = _confidence(suggestion_row["confidence"])
         action = suggestion_row["action"]
         # Low-confidence advice is displayed as unknown and cannot be accepted.
@@ -486,26 +510,46 @@ class MultimodalClient:
 
     @staticmethod
     def _response_content(protocol: str, envelope) -> str:
+        # OpenAI-Codex_beta_protocol
         try:
             if not isinstance(envelope, dict) or "error" in envelope:
                 raise ProviderError("The provider reported an error; no advice was applied")
             if protocol == "anthropic-messages":
+                if "role" in envelope and envelope["role"] != "assistant":
+                    raise ProviderError("The provider response was incomplete or refused; no advice was applied")
                 stop_reason = envelope.get("stop_reason")
                 if stop_reason not in (None, "end_turn", "stop_sequence"):
                     raise ProviderError("The provider response was incomplete or refused; no advice was applied")
                 blocks = envelope["content"]
                 if not isinstance(blocks, list):
                     raise TypeError
-                content = "".join(
-                    block["text"] for block in blocks
-                    if isinstance(block, dict) and block.get("type") == "text"
-                )
+                text_parts = []
+                for block in blocks:
+                    if not isinstance(block, dict):
+                        raise TypeError
+                    block_type = block.get("type")
+                    if block_type == "text":
+                        if not isinstance(block.get("text"), str):
+                            raise TypeError
+                        text_parts.append(block["text"])
+                    elif block_type not in ("thinking", "redacted_thinking"):
+                        raise ProviderError(
+                            "The provider response was incomplete or refused; no advice was applied"
+                        )
+                content = "".join(text_parts)
             elif protocol == "ollama-chat":
                 if ("done" in envelope and type(envelope["done"]) is not bool
                         or envelope.get("done") is False
                         or envelope.get("done_reason") not in (None, "stop")):
                     raise ProviderError("The provider response was incomplete or refused; no advice was applied")
-                content = envelope["message"]["content"]
+                message = envelope["message"]
+                if not isinstance(message, dict):
+                    raise TypeError
+                if ("role" in message and message["role"] != "assistant"
+                        or message.get("refusal") not in (None, "")
+                        or message.get("tool_calls") not in (None, [])):
+                    raise ProviderError("The provider response was incomplete or refused; no advice was applied")
+                content = message["content"]
             else:
                 choice = envelope["choices"][0]
                 if not isinstance(choice, dict):
@@ -514,17 +558,24 @@ class MultimodalClient:
                 if finish_reason not in (None, "stop"):
                     raise ProviderError("The provider response was incomplete or refused; no advice was applied")
                 message = choice["message"]
-                if (not isinstance(message, dict)
+                if not isinstance(message, dict):
+                    raise TypeError
+                if ("role" in message and message["role"] != "assistant"
                         or message.get("refusal") not in (None, "")
                         or message.get("tool_calls") not in (None, [])
                         or message.get("function_call") not in (None, {})):
                     raise ProviderError("The provider response was incomplete or refused; no advice was applied")
                 content = message["content"]
                 if isinstance(content, list):
-                    content = "".join(
-                        block["text"] for block in content
-                        if isinstance(block, dict) and isinstance(block.get("text"), str)
-                    )
+                    text_parts = []
+                    for block in content:
+                        if (not isinstance(block, dict) or block.get("type") != "text"
+                                or not isinstance(block.get("text"), str)):
+                            raise ProviderError(
+                                "The provider response was incomplete or refused; no advice was applied"
+                            )
+                        text_parts.append(block["text"])
+                    content = "".join(text_parts)
             if not isinstance(content, str):
                 raise TypeError
             return content

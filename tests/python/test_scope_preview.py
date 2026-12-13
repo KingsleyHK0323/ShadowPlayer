@@ -7,18 +7,26 @@ import hashlib
 from io import StringIO
 import json
 from pathlib import Path
+from queue import Queue
 import sys
 import tempfile
+from threading import Event, Lock, Thread
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src" / "python"))
-from shadowplayer_worker.ai_assist import ReviewRecord
+from shadowplayer_worker.ai_assist import (
+    ActionSuggestion, InspectionResult, ReviewRecord, TextObservation, UIEvent,
+)
 from shadowplayer_worker.scope_preview import (
     APP_PAGE_IDS, APP_PAGE_LABELS, APP_PREFERENCE_SCHEMA, HOME_SECTION_LABELS, Target,
     UI_TEST_SCREEN2_ARGUMENT, UI_TEST_SCREEN2_GEOMETRY, UI_TEST_SCREEN2_TITLE,
-    app_preferences_path, confirmed_learning_candidate, focus_was_lost,
+    app_preferences_path, confirmed_learning_candidate, confirmed_package_replacement,
+    focus_was_lost, foreground_application_is_current, foreground_scope_is_current,
+    authorized_source_is_current, authorized_monitor_snapshot, preview_delivery_is_current,
+    authorize_ai_transport, ai_result_scope_is_current, format_ai_result,
+    publish_preview_entry, publish_preview_failure, replace_text_contents,
     load_app_preferences, monitor_snapshot,
     page_transition_actions, parse_startup_options, save_app_preferences,
     save_monitor_log, selection, snapshot, window_presentation, accepted_label_not_added,
@@ -26,7 +34,7 @@ from shadowplayer_worker.scope_preview import (
     selection_outward, format_package_preview,
 )
 from shadowplayer_worker.learning_package import (
-    load_package, save_package, prepare_package_preview,
+    load_package, save_package, prepare_package_preview, save_package_preview,
 )
 from shadowplayer_worker.play_style import PlayStyle
 
@@ -120,6 +128,184 @@ class ScopeTests(unittest.TestCase):
         self.assertTrue(focus_was_lost(12, 13))
         self.assertTrue(focus_was_lost(12, 0))
 
+    def test_foreground_and_source_authorization_fail_closed_but_allow_one_display_crop(self):
+        self.api.foreground_pid.return_value = 41
+        self.assertTrue(foreground_application_is_current(self.api, 41))
+        self.assertTrue(foreground_scope_is_current(self.api, self.target, 41))
+        self.assertFalse(foreground_scope_is_current(self.api, None, 41))
+        self.assertTrue(authorized_source_is_current(
+            self.api, None, "Primary display selection", 41,
+        ))
+        self.assertFalse(authorized_source_is_current(self.api, None, "", 41))
+
+        for pid in (0, True, None, "41"):
+            self.api.foreground_pid.return_value = pid
+            self.assertFalse(foreground_application_is_current(self.api, 41))
+            self.assertFalse(authorized_source_is_current(
+                self.api, None, "Primary display selection", 41,
+            ))
+        self.api.foreground_pid.side_effect = OSError("unavailable")
+        self.assertFalse(foreground_scope_is_current(self.api, self.target, 41))
+        self.assertFalse(authorized_source_is_current(
+            self.api, None, "Primary display selection", 41,
+        ))
+
+        self.api.foreground_pid.side_effect = None
+        self.api.foreground_pid.return_value = 41
+        self.api.identify.return_value = replace(self.target, pid=999)
+        self.assertFalse(foreground_scope_is_current(self.api, self.target, 41))
+
+    def test_monitor_capture_checks_before_and_after_and_closes_on_focus_loss(self):
+        self.api.foreground_pid.return_value = 0
+        with self.assertRaises(PermissionError):
+            authorized_monitor_snapshot(self.api, self.target, (0, 0, 10, 10), (), 41)
+        self.api.render.assert_not_called()
+
+        self.api.foreground_pid.side_effect = [41, 42]
+        self.api.identify.return_value = self.target
+        cropped = self.api.render.return_value.crop.return_value
+        with self.assertRaises(PermissionError):
+            authorized_monitor_snapshot(self.api, self.target, (0, 0, 10, 10), (), 41)
+        cropped.close.assert_called_once()
+
+    def test_preview_delivery_checks_identity_and_authorization_for_each_entry(self):
+        self.api.foreground_pid.return_value = 41
+        self.assertTrue(preview_delivery_is_current(self.api, self.target, 7, 7, True, 41))
+        self.assertFalse(preview_delivery_is_current(self.api, self.target, 6, 7, True, 41))
+        self.assertFalse(preview_delivery_is_current(self.api, self.target, 7, 7, False, 41))
+        self.assertFalse(preview_delivery_is_current(self.api, None, 7, 7, True, 41))
+        self.api.foreground_pid.return_value = 0
+        self.assertFalse(preview_delivery_is_current(self.api, self.target, 7, 7, True, 41))
+
+    def test_ai_scope_and_transport_gate_support_only_current_window_or_display_crop(self):
+        session = AnalysisSession()
+        self.api.foreground_pid.return_value = 41
+        frame, config = object(), object()
+        rect, size, masks = (1, 2, 300, 400), (800, 600), ((5, 6, 9, 10),)
+
+        def current(target, source, current_frame=frame, current_rect=rect,
+                    current_size=size, current_masks=masks, current_config=config):
+            return ai_result_scope_is_current(
+                session, 0, self.api, target, target, source, source,
+                current_frame, frame, current_rect, rect, current_size, size,
+                current_masks, masks, current_config, config, 41,
+            )
+
+        self.assertTrue(current(self.target, "Window fixture"))
+        self.assertTrue(current(None, "Primary display selection"))
+        self.assertFalse(current(None, "No source"))
+        self.assertFalse(current(self.target, "Window fixture", object()))
+        self.assertFalse(current(self.target, "Window fixture", current_rect=(0, 0, 1, 1)))
+        self.assertFalse(current(self.target, "Window fixture", current_size=(1, 1)))
+        self.assertFalse(current(self.target, "Window fixture", current_masks=()))
+        self.assertFalse(current(self.target, "Window fixture", current_config=object()))
+        self.api.foreground_pid.return_value = 0
+        self.assertFalse(current(None, "Primary display selection"))
+
+        self.api.foreground_pid.return_value = 41
+        gate = OneShotSendGate()
+        gate.arm(3)
+        self.assertTrue(authorize_ai_transport(
+            gate, 3, self.api, None, "Primary display selection", 41,
+        ))
+        self.assertFalse(gate.authorize(3))
+        gate.arm(4)
+        self.api.foreground_pid.return_value = 0
+        self.assertFalse(authorize_ai_transport(gate, 4, self.api, self.target, None, 41))
+        self.assertFalse(gate.authorize(4))
+
+    def test_preview_old_generation_cannot_replace_new_queue_or_revoke_new_ai_gate(self):
+        results = Queue(maxsize=1)
+        lock = Lock()
+        generation = {"value": 7}
+        old_stop = Event()
+        new_image = Mock()
+        gate = OneShotSendGate()
+        gate.arm(123)
+        results.put_nowait((12, new_image, "new", None))
+
+        lock.acquire()
+        outcome = []
+        worker = Thread(target=lambda: outcome.append(publish_preview_failure(
+            results, lock, 7, old_stop, "late old error", lambda: generation["value"],
+        )))
+        worker.start()
+        old_stop.set()
+        generation["value"] = 12
+        lock.release()
+        worker.join(2)
+
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(outcome, [False])
+        self.assertEqual(results.get_nowait(), (12, new_image, "new", None))
+        new_image.close.assert_not_called()
+        self.assertTrue(gate.authorize(123))
+
+        stale_image = Mock()
+        old_stop.set()
+        self.assertFalse(publish_preview_entry(
+            results, lock, (7, stale_image, "old", None), old_stop,
+            lambda: generation["value"],
+        ))
+        stale_image.close.assert_called_once()
+
+    def test_current_preview_error_closes_old_frame_and_queues_one_error(self):
+        results = Queue(maxsize=1)
+        lock = Lock()
+        stop = Event()
+        previous = Mock()
+        results.put_nowait((5, previous, "old", None))
+        self.assertTrue(publish_preview_failure(
+            results, lock, 5, stop, "capture failed", lambda: 5,
+        ))
+        self.assertTrue(stop.is_set())
+        previous.close.assert_called_once()
+        self.assertEqual(results.get_nowait(), (5, None, None, "capture failed"))
+
+    def test_scope_reading_result_text_values_bounds_and_events_are_visible(self):
+        result = InspectionResult(
+            (TextObservation("分數 Score-TEST", "zh-Hant", 0.99,
+                             (0.1, 0.2, 0.3, 0.4), 82736),),
+            (UIEvent("button", "Start control", 0.91,
+                     (0.2, 0.3, 0.2, 0.1), 0),),
+            ActionSuggestion("right", "must not be surfaced", 0.99),
+            "scope_reading",
+        )
+        text = format_ai_result(result, "2026-12-14 12:00")
+        for expected in ("分數 Score-TEST", "zh-Hant", "0.99", "82736",
+                         "(0.1, 0.2, 0.3, 0.4)", "button", "Start control"):
+            self.assertIn(expected, text)
+        self.assertNotIn("must not be surfaced", text)
+        self.assertNotIn("Action suggestion:", text)
+
+        empty = format_ai_result(InspectionResult((), (), None, "scope_reading"))
+        self.assertIn("no text returned", empty)
+        self.assertIn("UI events: none returned", empty)
+        text_only = format_ai_result(InspectionResult((), (), None, "text"))
+        self.assertIn("no image was sent", text_only)
+        self.assertIn("OCR", text_only)
+
+    def test_read_only_text_widget_replaces_and_retains_long_content(self):
+        class FakeText:
+            def __init__(self):
+                self.value = "old result"
+                self.state = "disabled"
+
+            def configure(self, **options):
+                self.state = options["state"]
+
+            def delete(self, start, end):
+                self.value = ""
+
+            def insert(self, index, value):
+                self.value = value
+
+        widget = FakeText()
+        content = "Visible numeric scope result\n" * 100
+        replace_text_contents(widget, content)
+        self.assertEqual(widget.value, content)
+        self.assertEqual(widget.state, "disabled")
+
     def test_ai_label_outcome_uses_training_result_not_sample_count(self):
         self.assertTrue(accepted_label_not_added(True, False))
         self.assertFalse(accepted_label_not_added(True, True))
@@ -172,14 +358,19 @@ class ScopeTests(unittest.TestCase):
                                  and isinstance(child.func, ast.Attribute)
                                  and child.func.attr == "askstring"
                                  for child in ast.walk(node.value)))
-        guard = review.body[ask_index + 1]
-        self.assertIsInstance(guard, ast.If)
-        self.assertIsInstance(guard.test, ast.UnaryOp)
-        self.assertIsInstance(guard.test.op, ast.Not)
-        self.assertIsInstance(guard.test.operand, ast.Call)
-        self.assertIsInstance(guard.test.operand.func, ast.Name)
-        self.assertEqual(guard.test.operand.func.id, "review_context_is_current")
-        self.assertTrue(any(isinstance(child, ast.Return) for child in guard.body))
+        scope_guard, context_guard = review.body[ask_index + 1:ask_index + 3]
+        self.assertIsInstance(scope_guard, ast.If)
+        self.assertIsInstance(scope_guard.test, ast.UnaryOp)
+        self.assertIsInstance(scope_guard.test.op, ast.Not)
+        self.assertIsInstance(scope_guard.test.operand, ast.Call)
+        self.assertIsInstance(scope_guard.test.operand.func, ast.Name)
+        self.assertEqual(scope_guard.test.operand.func.id, "ai_result_scope_is_current")
+        self.assertTrue(any(isinstance(child, ast.Return) for child in scope_guard.body))
+        self.assertIsInstance(context_guard, ast.If)
+        self.assertIsInstance(context_guard.test, ast.UnaryOp)
+        self.assertIsInstance(context_guard.test.operand, ast.Call)
+        self.assertEqual(context_guard.test.operand.func.id, "review_context_is_current")
+        self.assertTrue(any(isinstance(child, ast.Return) for child in context_guard.body))
 
         session = AnalysisSession()
         inspection = SimpleNamespace(suggestion=object())
@@ -354,6 +545,59 @@ class ScopeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "explicit"):
             confirmed_learning_candidate(current, candidate, 1)
 
+    def test_confirmed_package_replacement_clears_scope_only_after_valid_package_load(self):
+        current = PlayStyle()
+        candidate_source = PlayStyle()
+        for index in range(24):
+            current_action = -1 if index < 12 else 1
+            candidate_action = -1 if index % 2 else 1
+            current.record(index / 32, current_action * 60, 5, current_action)
+            candidate_source.record(index / 32, candidate_action * 45, 5, candidate_action)
+        self.assertTrue(current.train())
+        self.assertTrue(candidate_source.train())
+        original_rows = current.trained_samples()
+        original_predictions = tuple(current.predict(x, 5) for x in (-70, 70))
+        clear_calls = []
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "candidate.zip"
+            plan = prepare_package_preview(
+                candidate_source, source_category="unknown",
+                consent_scope="this_local_export_only",
+            )
+            save_package_preview(plan, path)
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            self.assertEqual(plan.manifest["version"], 4)
+            loaded = load_package(path)
+            self.assertIsNot(loaded, current)
+
+            self.assertIs(
+                confirmed_package_replacement(
+                    current, loaded, False, lambda: clear_calls.append("clear"),
+                ),
+                current,
+            )
+            self.assertEqual(clear_calls, [])
+            self.assertEqual(current.trained_samples(), original_rows)
+            self.assertEqual(tuple(current.predict(x, 5) for x in (-70, 70)), original_predictions)
+            self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), digest)
+
+            replacement = confirmed_package_replacement(
+                current, loaded, True, lambda: clear_calls.append("clear"),
+            )
+            self.assertIs(replacement, loaded)
+            self.assertEqual(clear_calls, ["clear"])
+            self.assertEqual(replacement.trained_samples(), candidate_source.trained_samples())
+
+            corrupt = Path(directory) / "corrupt.zip"
+            corrupt.write_bytes(b"not a ZIP")
+            corrupt_hash = hashlib.sha256(corrupt.read_bytes()).hexdigest()
+            with self.assertRaises((OSError, ValueError, RuntimeError)):
+                load_package(corrupt)
+            self.assertEqual(hashlib.sha256(corrupt.read_bytes()).hexdigest(), corrupt_hash)
+            self.assertEqual(clear_calls, ["clear"])
+            self.assertEqual(current.trained_samples(), original_rows)
+
     def test_zip_replacement_ui_paths_keep_confirmation_before_mutation(self):
         source_path = (
             Path(__file__).resolve().parents[2]
@@ -393,6 +637,72 @@ class ScopeTests(unittest.TestCase):
                 and node.func.id == "replace_learning_model"
             )
             self.assertLess(candidate_line, replace_line)
+
+        replacement_function = nested["replace_learning_model"]
+        replacement_call = next(
+            node for node in ast.walk(replacement_function)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "confirmed_package_replacement"
+        )
+        self.assertEqual(len(replacement_call.args), 4)
+        self.assertIsInstance(replacement_call.args[3], ast.Name)
+        self.assertEqual(replacement_call.args[3].id, "stop_and_clear_old_scope")
+        cleanup = nested["stop_and_clear_old_scope"]
+        cleanup_calls = [node for node in ast.walk(cleanup) if isinstance(node, ast.Call)]
+        stop_lines = [node.lineno for node in cleanup_calls
+                      if isinstance(node.func, ast.Attribute) and node.func.attr == "stop"]
+        clear_lines = [node.lineno for node in cleanup_calls
+                       if isinstance(node.func, ast.Name) and node.func.id == "clear"]
+        self.assertEqual(len(stop_lines), 2)
+        self.assertEqual(len(clear_lines), 1)
+        self.assertLess(max(stop_lines), clear_lines[0])
+        ordered_actions = [
+            node.func.attr if isinstance(node.func, ast.Attribute) else node.func.id
+            for node in sorted(cleanup_calls, key=lambda item: item.lineno)
+            if isinstance(node.func, ast.Name) and node.func.id == "clear"
+            or isinstance(node.func, ast.Attribute) and node.func.attr == "stop"
+        ]
+        self.assertEqual(ordered_actions, ["stop", "stop", "clear"])
+
+    def test_scope_reading_output_panel_is_scrollable_and_has_no_duplicate_label(self):
+        source_path = (
+            Path(__file__).resolve().parents[2]
+            / "src" / "python" / "shadowplayer_worker" / "scope_preview.py"
+        )
+        module = ast.parse(source_path.read_text(encoding="utf-8"))
+        main = next(node for node in module.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        calls = [node for node in ast.walk(main) if isinstance(node, ast.Call)]
+        labels = [node for node in calls
+                  if isinstance(node.func, ast.Attribute)
+                  and node.func.attr == "Label"
+                  and any(keyword.arg == "textvariable"
+                          and isinstance(keyword.value, ast.Name)
+                          and keyword.value.id == "ai_text" for keyword in node.keywords)]
+        self.assertEqual(labels, [])
+        result_text = next(
+            node for node in ast.walk(main)
+            if isinstance(node, ast.Assign)
+            and any(isinstance(target, ast.Name) and target.id == "ai_result_text"
+                    for target in node.targets)
+        )
+        self.assertTrue(any(
+            isinstance(node, ast.Attribute) and node.attr == "Text"
+            for node in ast.walk(result_text.value)
+        ))
+        self.assertTrue(any(
+            keyword.arg == "yscrollcommand"
+            for node in calls
+            if isinstance(node.func, ast.Attribute) and node.func.attr == "Text"
+            for keyword in node.keywords
+        ))
+        render = next(node for node in ast.walk(main)
+                      if isinstance(node, ast.FunctionDef) and node.name == "render_ai_result")
+        self.assertTrue(any(
+            isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+            and node.func.id == "format_ai_result" for node in ast.walk(render)
+        ))
 
     def test_learning_page_and_teach_embed_show_quality_summary(self):
         source_path = (

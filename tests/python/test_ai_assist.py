@@ -1,4 +1,4 @@
-"""Offline contract tests for local/cloud multimodal assistance. OpenAI-Codex."""
+"""Offline contract tests for local/cloud multimodal assistance. OpenAI-Codex_beta_protocol."""
 
 import json
 from pathlib import Path
@@ -216,6 +216,241 @@ class ProviderTests(unittest.TestCase):
                     self.assertNotIn("secret", str(caught.exception))
                     self.assertNotIn("must not be adopted", str(caught.exception))
                     transport.assert_called_once()
+
+    def test_provider_protocols_reject_non_assistant_roles(self):
+        providers = (
+            "deepseek", "anthropic", "openai", "openrouter", "moonshot",
+            "ollama_cloud", "ollama_local",
+        )
+        content = json.dumps({
+            "suggestion": {"action": "left", "reason": "Visible marker is left.", "confidence": .95},
+        })
+        for provider in providers:
+            mode = "local" if provider == "ollama_local" else "cloud"
+            _default, endpoint = provider_defaults(provider)
+            config = ProviderConfig(
+                mode, endpoint, "offline-model", "offline-test-key" if mode == "cloud" else "",
+                provider=provider, modality="text",
+            )
+            if provider == "anthropic":
+                response = {"content": [{"type": "text", "text": content}], "role": "user"}
+            elif provider in ("ollama_cloud", "ollama_local"):
+                response = {"message": {"role": "user", "content": content}}
+            else:
+                response = {"choices": [{"message": {"role": "user", "content": content}}]}
+            transport = Mock(return_value=FakeResponse(json.dumps(response).encode("utf-8")))
+            with self.subTest(provider=provider), self.assertRaisesRegex(
+                    ProviderError, "incomplete or refused"):
+                MultimodalClient(config, transport).inspect(
+                    None, {"dx": 0, "dy": 1}, confirmed=True,
+                )
+            transport.assert_called_once()
+
+    def test_provider_protocols_accept_omitted_role_and_status_fields(self):
+        providers = (
+            "deepseek", "anthropic", "openai", "openrouter", "moonshot",
+            "ollama_cloud", "ollama_local",
+        )
+        content = json.dumps({
+            "suggestion": {"action": "right", "reason": "Visible marker is right.", "confidence": .95},
+        })
+        for provider in providers:
+            mode = "local" if provider == "ollama_local" else "cloud"
+            _default, endpoint = provider_defaults(provider)
+            config = ProviderConfig(
+                mode, endpoint, "offline-model", "offline-test-key" if mode == "cloud" else "",
+                provider=provider, modality="text",
+            )
+            if provider == "anthropic":
+                response = {"content": [{"type": "text", "text": content}]}
+            elif provider in ("ollama_cloud", "ollama_local"):
+                response = {"message": {"content": content}}
+            else:
+                response = {"choices": [{"message": {"content": content}}]}
+            transport = Mock(return_value=FakeResponse(json.dumps(response).encode("utf-8")))
+            with self.subTest(provider=provider):
+                result = MultimodalClient(config, transport).inspect(
+                    None, {"dx": 0, "dy": 1}, confirmed=True,
+                )
+                self.assertEqual(result.suggestion.action, "right")
+            transport.assert_called_once()
+
+    def test_mixed_refusal_and_tool_use_content_is_rejected(self):
+        providers = ("deepseek", "openai", "openrouter", "moonshot")
+        content = json.dumps({
+            "suggestion": {"action": "left", "reason": "Visible marker is left.", "confidence": .95},
+        })
+        for provider in providers:
+            mode, endpoint = provider_defaults(provider)
+            config = ProviderConfig(
+                mode, endpoint, "offline-model", "offline-test-key", provider=provider, modality="text",
+            )
+            response = {"choices": [{"message": {"content": [
+                {"type": "text", "text": content},
+                {"type": "refusal", "refusal": "private refusal detail"},
+            ]}}]}
+            transport = Mock(return_value=FakeResponse(json.dumps(response).encode("utf-8")))
+            with self.subTest(provider=provider):
+                with self.assertRaisesRegex(ProviderError, "incomplete or refused") as caught:
+                    MultimodalClient(config, transport).inspect(
+                        None, {"dx": 0, "dy": 1}, confirmed=True,
+                    )
+                self.assertNotIn("private refusal detail", str(caught.exception))
+            transport.assert_called_once()
+
+        anthropic = ProviderConfig(
+            "cloud", provider_defaults("anthropic")[1], "offline-model", "offline-test-key",
+            provider="anthropic", modality="text",
+        )
+        for block in (
+            {"type": "tool_use", "id": "toolu_private", "name": "hidden", "input": {}},
+            {"type": "refusal", "refusal": "private refusal detail"},
+        ):
+            response = {
+                "stop_reason": "end_turn",
+                "content": [{"type": "text", "text": content}, block],
+            }
+            transport = Mock(return_value=FakeResponse(json.dumps(response).encode("utf-8")))
+            with self.subTest(provider="anthropic", block_type=block["type"]):
+                with self.assertRaisesRegex(ProviderError, "incomplete or refused") as caught:
+                    MultimodalClient(anthropic, transport).inspect(
+                        None, {"dx": 0, "dy": 1}, confirmed=True,
+                    )
+                self.assertNotIn("private refusal detail", str(caught.exception))
+                self.assertNotIn("toolu_private", str(caught.exception))
+            transport.assert_called_once()
+
+        for provider in ("ollama_cloud", "ollama_local"):
+            mode, endpoint = provider_defaults(provider)
+            config = ProviderConfig(
+                mode, endpoint, "offline-model", "offline-test-key" if mode == "cloud" else "",
+                provider=provider, modality="text",
+            )
+            for marker in ("tool_calls", "refusal"):
+                message = {"role": "assistant", "content": content}
+                if marker == "tool_calls":
+                    message[marker] = [{"function": {"name": "private_tool", "arguments": "{}"}}]
+                else:
+                    message[marker] = "private refusal detail"
+                response = {"message": message, "done": True, "done_reason": "stop"}
+                transport = Mock(return_value=FakeResponse(json.dumps(response).encode("utf-8")))
+                with self.subTest(provider=provider, marker=marker):
+                    with self.assertRaisesRegex(ProviderError, "incomplete or refused") as caught:
+                        MultimodalClient(config, transport).inspect(
+                            None, {"dx": 0, "dy": 1}, confirmed=True,
+                        )
+                    self.assertNotIn("private refusal detail", str(caught.exception))
+                    self.assertNotIn("private_tool", str(caught.exception))
+                transport.assert_called_once()
+
+    def test_anthropic_thinking_blocks_are_ignored_when_text_is_valid(self):
+        provider = "anthropic"
+        mode, endpoint = provider_defaults(provider)
+        config = ProviderConfig(
+            mode, endpoint, "offline-model", "offline-test-key", provider=provider, modality="text",
+        )
+        content = json.dumps({
+            "suggestion": {"action": "stay", "reason": "The bounded signal is centered.", "confidence": .9},
+        })
+        response = {
+            "stop_reason": "end_turn",
+            "content": [
+                {"type": "thinking", "thinking": "private hidden reasoning"},
+                {"type": "text", "text": content},
+            ],
+        }
+        transport = Mock(return_value=FakeResponse(json.dumps(response).encode("utf-8")))
+        result = MultimodalClient(config, transport).inspect(
+            None, {"dx": 0, "dy": 1}, confirmed=True,
+        )
+        self.assertEqual(result.suggestion.action, "stay")
+        self.assertNotIn("private hidden reasoning", result.suggestion.reason)
+        transport.assert_called_once()
+
+    def test_blank_and_malformed_unicode_suggestion_reasons_fail_closed(self):
+        providers = (
+            "deepseek", "anthropic", "openai", "openrouter", "moonshot",
+            "ollama_cloud", "ollama_local",
+        )
+        blank_content = json.dumps({
+            "suggestion": {"action": "left", "reason": " \n\t ", "confidence": .95},
+        })
+        for provider in providers:
+            mode = "local" if provider == "ollama_local" else "cloud"
+            _default, endpoint = provider_defaults(provider)
+            config = ProviderConfig(
+                mode, endpoint, "offline-model", "offline-test-key" if mode == "cloud" else "",
+                provider=provider, modality="text",
+            )
+            if provider == "anthropic":
+                response = {"content": [{"type": "text", "text": blank_content}]}
+            elif provider in ("ollama_cloud", "ollama_local"):
+                response = {"message": {"content": blank_content}}
+            else:
+                response = {"choices": [{"message": {"content": blank_content}}]}
+            transport = Mock(return_value=FakeResponse(json.dumps(response).encode("utf-8")))
+            with self.subTest(provider=provider), self.assertRaisesRegex(
+                    ProviderError, "invalid action suggestion"):
+                MultimodalClient(config, transport).inspect(
+                    None, {"dx": 0, "dy": 1}, confirmed=True,
+                )
+            transport.assert_called_once()
+
+        from shadowplayer_worker.ai_assist import _parse_content
+
+        malformed_values = (
+            json.dumps({"suggestion": {
+                "action": "left", "reason": "Invalid " + chr(0xD800), "confidence": .95,
+            }}),
+            '{"suggestion":{"action":"left","reason":"Invalid ' + chr(0xD800) + '","confidence":0.95}}',
+        )
+        for index, malformed in enumerate(malformed_values):
+            with self.subTest(case=index), self.assertRaises(ProviderError):
+                _parse_content(malformed, "text")
+
+        invalid_unicode = chr(0xD800)
+        bad_fields = (
+            ("recognized text", {"text": [{
+                "text": invalid_unicode, "language": "en", "confidence": .9,
+                "bounds": [0.1, 0.1, 0.2, 0.2],
+            }], "events": []}),
+            ("language", {"text": [{
+                "text": "Visible marker", "language": invalid_unicode, "confidence": .9,
+                "bounds": [0.1, 0.1, 0.2, 0.2],
+            }], "events": []}),
+            ("numeric value", {"text": [{
+                "text": "3/5", "language": "en", "confidence": .9,
+                "bounds": [0.1, 0.1, 0.2, 0.2], "value": invalid_unicode,
+            }], "events": []}),
+            ("event name", {"text": [], "events": [{
+                "name": invalid_unicode, "meaning": "A visible alert.", "confidence": .9,
+                "bounds": [0.1, 0.1, 0.2, 0.2], "order": 0,
+            }]}),
+            ("event meaning", {"text": [], "events": [{
+                "name": "alert", "meaning": invalid_unicode, "confidence": .9,
+                "bounds": [0.1, 0.1, 0.2, 0.2], "order": 0,
+            }]}),
+        )
+        for field, payload in bad_fields:
+            with self.subTest(field=field), self.assertRaises(ProviderError):
+                _parse_content(json.dumps(payload), "vision")
+
+        valid = _parse_content(json.dumps({
+            "text": [{
+                "text": "生命 🎮", "language": "zh-Hant", "confidence": .95,
+                "bounds": [0.1, 0.1, 0.2, 0.2], "value": "3/5",
+            }],
+            "events": [{
+                "name": "提示 🟢", "meaning": "顯示倒數 3 秒。", "confidence": .9,
+                "bounds": [0.2, 0.2, 0.3, 0.2], "order": 0,
+            }],
+            "suggestion": {"action": "unknown", "reason": "位置不明 🤔", "confidence": .95},
+        }, ensure_ascii=False), "vision")
+        self.assertEqual(valid.text[0].text, "生命 🎮")
+        self.assertEqual(valid.text[0].value, "3/5")
+        self.assertEqual(valid.events[0].name, "提示 🟢")
+        self.assertEqual(valid.suggestion.reason, "位置不明 🤔")
+        self.assertIsNone(valid.suggestion.action)
 
     def test_text_mode_omits_image_and_rejects_visual_claims(self):
         transport = Mock(return_value=FakeResponse(envelope({
