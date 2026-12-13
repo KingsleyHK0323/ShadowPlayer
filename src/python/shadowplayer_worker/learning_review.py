@@ -28,6 +28,7 @@ class ReviewedExample:
     temporal_order: int | None = None
     temporal_segment: int | None = None
     round_completed: bool | None = None
+    ai_mode: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,20 +84,26 @@ def examples_from_rows(rows, source_category, temporal_indices=(), temporal_segm
             # Each row keeps its own source; old packages therefore remain unknown.
             temporal_order.get(index), temporal_segment.get(index),
             round_completed,
+            "unknown" if source_categories[index] == "reviewed_ai_annotation" else None,
         ))
     return tuple(result)
 
 
-def append_reviewed_ai_example(examples, row):
+def append_reviewed_ai_example(examples, row, *, ai_mode=None):
     examples = tuple(examples)
     if len(row) != 4:
         raise ValueError("An AI annotation must contain one numeric action row")
+    if ai_mode is None:
+        ai_mode = "unknown"
+    if type(ai_mode) is not str or ai_mode not in ("local", "cloud", "unknown"):
+        raise ValueError("An AI annotation mode must be local, cloud or unknown")
     next_id = 1
     used = {item.example_id for item in examples}
     while f"sample-{next_id:04d}" in used:
         next_id += 1
     return examples + (ReviewedExample(
         f"sample-{next_id:04d}", tuple(row), "reviewed_ai_annotation", None, None,
+        None, ai_mode,
     ),)
 
 
@@ -135,6 +142,7 @@ def rebuild_after_removal(examples, selected_ids, *, current_play_style,
         item.temporal_order,
         item.temporal_segment,
         item.round_completed,
+        item.ai_mode,
     ) for item in remaining)
     rows = [item.row for item in remaining]
     play_style = PlayStyle()

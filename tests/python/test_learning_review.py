@@ -51,6 +51,27 @@ class LearningReviewTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             aggregate_source_categories(["unrecognized"])
 
+    def test_ai_mode_is_recorded_only_for_added_rows_and_old_rows_stay_unknown(self):
+        imported = examples_from_rows(
+            ((0.0, 10.0, 30.0, -1), (0.1, 12.0, 30.0, 1)),
+            ("manual_keyboard", "reviewed_ai_annotation"),
+        )
+        self.assertIsNone(imported[0].ai_mode)
+        self.assertEqual(imported[1].ai_mode, "unknown")
+
+        local = append_reviewed_ai_example(
+            imported, (0.2, 15.0, 30.0, 1), ai_mode="local",
+        )[-1]
+        cloud = append_reviewed_ai_example(
+            imported, (0.2, 15.0, 30.0, 1), ai_mode="cloud",
+        )[-1]
+        unknown = append_reviewed_ai_example(imported, (0.2, 15.0, 30.0, 1))[-1]
+        self.assertEqual(local.ai_mode, "local")
+        self.assertEqual(cloud.ai_mode, "cloud")
+        self.assertEqual(unknown.ai_mode, "unknown")
+        with self.assertRaises(ValueError):
+            append_reviewed_ai_example(imported, (0.2, 15.0, 30.0, 1), ai_mode="provider-name")
+
     def test_ai_label_can_be_retracted_and_temporal_sequence_is_not_fabricated(self):
         policy, temporal, examples, rows, segments = self._models_and_examples()
         ai = append_reviewed_ai_example(examples, (rows[-1][0], 20, 50, 1))
@@ -105,6 +126,10 @@ class LearningReviewTests(unittest.TestCase):
         timestamps = [row[0] for row in second.play_style.recorded_samples()]
         self.assertEqual(timestamps, sorted(timestamps))
         self.assertEqual(sum(item.source_category == "reviewed_ai_annotation" for item in second.examples), 1)
+        self.assertEqual(
+            [item.ai_mode for item in second.examples if item.source_category == "reviewed_ai_annotation"],
+            ["unknown"],
+        )
         self.assertIsNotNone(second.temporal)
 
     def test_ai_only_retraction_can_return_a_previously_frozen_policy_to_untrained(self):

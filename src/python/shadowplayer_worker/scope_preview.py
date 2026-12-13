@@ -1334,6 +1334,15 @@ def main(argv=None):
             aggregate_source_categories, append_reviewed_ai_example,
             can_append_reviewed_ai_example, examples_from_rows, rebuild_after_removal,
         )
+        from .learning_comparison import compare_learning_data
+        from .learning_comparison_package import (
+            load_comparison, prepare_comparison_preview, save_comparison_preview,
+        )
+        from .learning_comparison_ui import (
+            build_comparison_dataset, comparison_holdout_error,
+            format_comparison_package_preview, format_comparison_report,
+            summarize_comparison_dataset,
+        )
         from .temporal_imitation import TemporalImitation
         from .scope_reading import prepare_masked_png, summarize_frame_changes
         from .human_input import format_quality_summary
@@ -1369,6 +1378,15 @@ def main(argv=None):
         from learning_review import (
             aggregate_source_categories, append_reviewed_ai_example,
             can_append_reviewed_ai_example, examples_from_rows, rebuild_after_removal,
+        )
+        from learning_comparison import compare_learning_data
+        from learning_comparison_package import (
+            load_comparison, prepare_comparison_preview, save_comparison_preview,
+        )
+        from learning_comparison_ui import (
+            build_comparison_dataset, comparison_holdout_error,
+            format_comparison_package_preview, format_comparison_report,
+            summarize_comparison_dataset,
         )
         from temporal_imitation import TemporalImitation
         from scope_reading import prepare_masked_png, summarize_frame_changes
@@ -2009,6 +2027,11 @@ def main(argv=None):
     temporal_policy = None
     temporal_runtime_policy = None
     review_examples = ()
+    comparison_window = None
+    comparison_results = Queue(maxsize=1)
+    comparison_generation = 0
+    comparison_busy = False
+    comparison_poll_after = None
     imitation_strategy = tk.StringVar(master=root, value="PlayStyle")
     workspace_panel = None
     teach_controller = None
@@ -2064,30 +2087,75 @@ def main(argv=None):
     review_table = ttk.Frame(review_panel)
     review_table.pack(fill="x", expand=True)
     review_table.columnconfigure(0, weight=1)
+    review_table.rowconfigure(0, weight=1)
     review_tree = ttk.Treeview(
-        review_table, columns=("source", "strategy", "time", "dx", "dy", "action"),
+        review_table,
+        columns=("sample", "source", "ai_mode", "strategy", "time", "dx", "dy", "action"),
         show="headings", height=6, selectmode="extended",
     )
     for name, title, width in (
-            ("source", "Source", 175), ("strategy", "Included in", 235),
-            ("time", "Elapsed seconds", 150), ("dx", "dx", 100),
+            ("sample", "Sample ID", 110), ("source", "Source", 175),
+            ("ai_mode", "AI mode", 95), ("strategy", "Included in", 220),
+            ("time", "Elapsed seconds", 145), ("dx", "dx", 90),
             ("dy", "dy", 100), ("action", "Action", 100)):
         review_tree.heading(name, text=title)
         review_tree.column(name, width=width, anchor="w", stretch=name in ("source", "strategy"))
     review_scroll = ttk.Scrollbar(review_table, orient="vertical", command=review_tree.yview)
-    review_tree.configure(yscrollcommand=review_scroll.set)
-    review_tree.grid(row=0, column=0, sticky="ew")
+    review_horizontal_scroll = ttk.Scrollbar(
+        review_table, orient="horizontal", command=review_tree.xview,
+    )
+    review_tree.configure(
+        yscrollcommand=review_scroll.set,
+        xscrollcommand=review_horizontal_scroll.set,
+    )
+    review_tree.grid(row=0, column=0, sticky="nsew")
     review_scroll.grid(row=0, column=1, sticky="ns")
+    review_horizontal_scroll.grid(row=1, column=0, sticky="ew")
     remove_examples_button = ttk.Button(
         review_panel, text="Remove selected and retrain…", state="disabled",
         command=lambda: remove_reviewed_examples(),
     )
     remove_examples_button.pack(anchor="w", pady=(5, 0))
+    ttk.Label(
+        review_panel,
+        text=("Compare selected completed human examples as a retrospective holdout. "
+              "This is not a pre-hidden independent test set. Each run rebuilds separate models "
+              "and does not change the active strategy. AI labels are never holdout answers."),
+        wraplength=1120, justify="left",
+    ).pack(anchor="w", pady=(10, 4))
+    comparison_selection_hint = tk.StringVar(
+        master=root,
+        value="Select completed manual keyboard, pointer, or controller rows to use as human holdout.",
+    )
+    ttk.Label(
+        review_panel, textvariable=comparison_selection_hint,
+        wraplength=1120, justify="left",
+    ).pack(anchor="w", pady=(0, 4))
+    comparison_status_hint = tk.StringVar(master=root, value="")
+    ttk.Label(
+        review_panel, textvariable=comparison_status_hint,
+        wraplength=1120, justify="left",
+    ).pack(anchor="w", pady=(0, 4))
+    comparison_actions = ttk.Frame(review_panel, style="Panel.TFrame")
+    comparison_actions.pack(fill="x", pady=(2, 0))
+    compare_examples_button = ttk.Button(
+        comparison_actions, text="Compare selected human holdout…", state="disabled",
+        command=lambda: compare_selected_examples(),
+    )
+    compare_examples_button.pack(side="left", padx=(0, 6))
+    export_comparison_button = ttk.Button(
+        comparison_actions, text="Preview and export comparison set…", state="disabled",
+        command=lambda: export_comparison_set(),
+    )
+    export_comparison_button.pack(side="left", padx=6)
+    load_comparison_button = ttk.Button(
+        comparison_actions, text="Load and compare saved set…",
+        command=lambda: load_comparison_set(),
+    )
+    load_comparison_button.pack(side="left", padx=6)
     review_tree.bind(
         "<<TreeviewSelect>>",
-        lambda _event: remove_examples_button.configure(
-            state="normal" if review_tree.selection() else "disabled"
-        ),
+        lambda _event: update_review_selection_controls(),
     )
     workspace_panel = LearningWorkspacePanel(
         learning_content, tk, ttk, messagebox, filedialog, simpledialog,
@@ -2301,18 +2369,276 @@ def main(argv=None):
         if workspace_panel is not None:
             workspace_panel.update_active_model()
 
+    def close_comparison_window():
+        nonlocal comparison_window
+        if comparison_window is not None:
+            try:
+                comparison_window.destroy()
+            except tk.TclError:
+                pass
+            comparison_window = None
+
+    def invalidate_comparison_view():
+        nonlocal comparison_generation
+        comparison_generation += 1
+        close_comparison_window()
+        comparison_status_hint.set("")
+
+    def show_learning_comparison(title, text):
+        nonlocal comparison_window
+        close_comparison_window()
+        dialog = tk.Toplevel(root)
+        comparison_window = dialog
+        dialog.title(title)
+        dialog.geometry("760x560")
+        dialog.minsize(520, 360)
+        dialog.transient(root)
+        dialog.columnconfigure(0, weight=1)
+        dialog.rowconfigure(1, weight=1)
+        ttk.Label(
+            dialog,
+            text=("Offline comparison only. Calculations do not replace the active model or strategy. "
+                  "Any required teaching stop or preview pause remains in effect."),
+            wraplength=720, justify="left",
+        ).grid(row=0, column=0, columnspan=2, sticky="ew", padx=10, pady=(10, 6))
+        body = tk.Text(dialog, wrap="word", width=88, height=25)
+        scrollbar = ttk.Scrollbar(dialog, orient="vertical", command=body.yview)
+        body.configure(yscrollcommand=scrollbar.set)
+        body.grid(row=1, column=0, sticky="nsew", padx=(10, 0), pady=4)
+        scrollbar.grid(row=1, column=1, sticky="ns", padx=(0, 10), pady=4)
+        body.insert("1.0", text)
+        body.configure(state="disabled")
+        actions = ttk.Frame(dialog)
+        actions.grid(row=2, column=0, columnspan=2, sticky="e", padx=10, pady=(4, 10))
+        ttk.Button(actions, text="Close", command=close_comparison_window).pack(side="right")
+        dialog.protocol("WM_DELETE_WINDOW", close_comparison_window)
+        dialog.bind("<Escape>", lambda _event: close_comparison_window())
+        dialog.lift()
+
+    def update_review_selection_controls(*, invalidate=True):
+        if invalidate:
+            invalidate_comparison_view()
+        selected_ids = tuple(review_tree.selection())
+        remove_examples_button.configure(
+            state="normal" if selected_ids else "disabled",
+        )
+        reason = comparison_holdout_error(review_examples, selected_ids)
+        enabled = reason is None and not comparison_busy
+        state = "normal" if enabled else "disabled"
+        compare_examples_button.configure(state=state)
+        export_comparison_button.configure(state=state)
+        load_comparison_button.configure(state="disabled" if comparison_busy else "normal")
+        if reason:
+            comparison_selection_hint.set(reason)
+        else:
+            comparison_selection_hint.set(
+                "Selected rows will be withheld from all training groups and used only as human holdout answers."
+            )
+
+    def poll_comparison_result(token, examples_snapshot, selected_snapshot,
+                               summary, dataset_label):
+        nonlocal comparison_busy, comparison_poll_after
+        comparison_poll_after = None
+        try:
+            result_token, report_text, error = comparison_results.get_nowait()
+        except Empty:
+            if comparison_busy:
+                comparison_poll_after = root.after(
+                    50,
+                    lambda: poll_comparison_result(
+                        token, examples_snapshot, selected_snapshot, summary, dataset_label,
+                    ),
+                )
+            return
+        comparison_busy = False
+        update_review_selection_controls(invalidate=False)
+        current = (
+            result_token == token
+            and token == comparison_generation
+            and tuple(review_examples) == examples_snapshot
+            and active_page == "learning_data"
+            and learning_tabs.select() == str(learning_content)
+            and (selected_snapshot is None or tuple(review_tree.selection()) == selected_snapshot)
+        )
+        if not current:
+            return
+        if error:
+            comparison_status_hint.set(
+                "The offline comparison could not be completed. No active model or strategy was changed. "
+                + error
+            )
+            return
+        comparison_status_hint.set("Comparison completed for the current data selection.")
+        show_learning_comparison("Offline learning comparison", report_text)
+
+    def start_comparison_worker(dataset, summary, dataset_label, *, selected_snapshot=None):
+        nonlocal comparison_generation, comparison_busy, comparison_poll_after
+        if comparison_busy:
+            comparison_status_hint.set("A comparison is already running. No second calculation was started.")
+            return False
+        invalidate_comparison_view()
+        token = comparison_generation
+        examples_snapshot = tuple(review_examples)
+        selected_snapshot = (
+            tuple(selected_snapshot) if selected_snapshot is not None else None
+        )
+        comparison_busy = True
+        update_review_selection_controls(invalidate=False)
+
+        def calculate():
+            try:
+                report = compare_learning_data(dataset)
+                report_text = format_comparison_report(
+                    report, summary, dataset_label=dataset_label,
+                )
+                result = (token, report_text, None)
+            except Exception as error:
+                result = (token, "", f"{type(error).__name__}: {error}")
+            try:
+                comparison_results.put_nowait(result)
+            except Exception:
+                pass
+
+        try:
+            Thread(target=calculate, daemon=True).start()
+        except RuntimeError:
+            comparison_busy = False
+            update_review_selection_controls(invalidate=False)
+            comparison_status_hint.set("The offline comparison could not be started. The active model and strategy were unchanged.")
+            return False
+        comparison_status_hint.set(
+            "Comparison is running locally on an independent data snapshot. The active model is unchanged."
+        )
+        comparison_poll_after = root.after(
+            50,
+            lambda: poll_comparison_result(
+                token, examples_snapshot, selected_snapshot, summary, dataset_label,
+            ),
+        )
+        return True
+
+    def compare_selected_examples():
+        if comparison_busy:
+            comparison_status_hint.set("A comparison is already running. No second calculation was started.")
+            return
+        if active_page != "learning_data" or learning_tabs.select() != str(learning_content):
+            comparison_status_hint.set("Open the Learning data workspace before starting a comparison.")
+            return
+        if not prepare_learning_file_dialog():
+            return
+        selected_ids = tuple(review_tree.selection())
+        try:
+            dataset, summary = build_comparison_dataset(review_examples, selected_ids)
+        except (ValueError, TypeError, RuntimeError) as error:
+            comparison_selection_hint.set(str(error))
+            comparison_status_hint.set("Comparison was not run. " + str(error))
+            return
+        start_comparison_worker(
+            dataset, summary, "current reviewed examples",
+            selected_snapshot=selected_ids,
+        )
+
+    def export_comparison_set():
+        if comparison_busy:
+            comparison_status_hint.set("Wait for the current comparison to finish before exporting.")
+            return
+        if active_page != "learning_data" or learning_tabs.select() != str(learning_content):
+            comparison_status_hint.set("Open the Learning data workspace before exporting a comparison set.")
+            return
+        if not prepare_learning_file_dialog():
+            return
+        try:
+            dataset, summary = build_comparison_dataset(
+                review_examples, tuple(review_tree.selection()),
+            )
+            plan = prepare_comparison_preview(dataset)
+            preview_text = format_comparison_package_preview(plan, summary)
+        except (OSError, ValueError, TypeError, RuntimeError, MemoryError) as error:
+            comparison_status_hint.set("Comparison data preview failed; no file was written. " + str(error))
+            return
+        path = filedialog.asksaveasfilename(
+            parent=root, title="Export offline comparison data",
+            defaultextension=".spcompare.json", confirmoverwrite=False,
+            filetypes=[("ShadowPlayer comparison data", "*.spcompare.json")],
+        )
+        if not path:
+            comparison_status_hint.set("Comparison data export cancelled; no file was written.")
+            return
+        if Path(path).exists():
+            comparison_status_hint.set("That comparison file already exists. Choose a new name; existing files were preserved.")
+            return
+        if not messagebox.askokcancel(
+                "Review comparison data export",
+                f"Destination: {Path(path).name}\n\n{preview_text}", parent=root,
+        ):
+            comparison_status_hint.set("Comparison data export declined; no file was written.")
+            return
+        try:
+            save_comparison_preview(plan, path)
+        except FileExistsError:
+            comparison_status_hint.set("Export refused because the destination already exists; no file was overwritten.")
+            return
+        except (OSError, ValueError, TypeError, RuntimeError, MemoryError) as error:
+            comparison_status_hint.set("Comparison data export failed; in-memory examples were preserved. " + str(error))
+            return
+        comparison_status_hint.set(
+            f"Saved a new local comparison set ({plan.size_bytes:,} bytes). Existing files were not overwritten."
+        )
+
+    def load_comparison_set():
+        if comparison_busy:
+            comparison_status_hint.set("Wait for the current comparison to finish before loading a saved set.")
+            return
+        if active_page != "learning_data" or learning_tabs.select() != str(learning_content):
+            comparison_status_hint.set("Open the Learning data workspace before loading a comparison set.")
+            return
+        if not prepare_learning_file_dialog():
+            return
+        path = filedialog.askopenfilename(
+            parent=root, title="Load an offline comparison set",
+            filetypes=[("ShadowPlayer comparison data", "*.spcompare.json")],
+        )
+        if not path:
+            comparison_status_hint.set("Comparison data load cancelled; active models and examples were unchanged.")
+            return
+        try:
+            dataset = load_comparison(path)
+            plan = prepare_comparison_preview(dataset)
+            summary = summarize_comparison_dataset(dataset)
+            preview_text = format_comparison_package_preview(plan, summary)
+        except (OSError, ValueError, TypeError, RuntimeError, MemoryError) as error:
+            comparison_status_hint.set("Comparison data was rejected; active models and examples were unchanged. " + str(error))
+            return
+        if not messagebox.askokcancel(
+                "Review saved comparison data",
+                f"File: {Path(path).name}\n\n{preview_text}\n\n"
+                "Confirm to recalculate this saved dataset only. No model, sample, or strategy will be replaced. "
+                "Teaching and preview remain stopped or paused under the file-operation safety rules.",
+                parent=root,
+        ):
+            comparison_status_hint.set("Saved comparison data was not evaluated; active models and examples were unchanged.")
+            return
+        start_comparison_worker(dataset, summary, "saved comparison data")
+
     def render_review_examples():
+        invalidate_comparison_view()
         for iid in review_tree.get_children(""):
             review_tree.delete(iid)
         for item in review_examples:
             temporal = item.temporal_order is not None
             timestamp, dx, dy, action = item.row
+            if item.source_category == "reviewed_ai_annotation":
+                ai_mode = (
+                    item.ai_mode if item.ai_mode in ("local", "cloud", "unknown")
+                    else "unknown" if item.ai_mode is None else "invalid"
+                )
+            else:
+                ai_mode = "—"
             included_in = (
                 "Incomplete Teach · " if item.round_completed is False else ""
             ) + ("PlayStyle + Temporal" if temporal else "PlayStyle")
             review_tree.insert("", "end", iid=item.example_id, values=(
-                item.source_category,
-                included_in,
+                item.example_id, item.source_category, ai_mode, included_in,
                 f"{timestamp:.6f}", f"{dx:.3f}", f"{dy:.3f}", str(action),
             ))
         incomplete_count = sum(item.round_completed is False for item in review_examples)
@@ -2327,6 +2653,7 @@ def main(argv=None):
             if review_examples else "No reviewable examples."
         )
         remove_examples_button.configure(state="disabled")
+        update_review_selection_controls(invalidate=False)
 
     def selected_imitation_policy():
         if imitation_strategy.get() == "Temporal":
@@ -3070,6 +3397,12 @@ def main(argv=None):
 
     def prepare_learning_file_dialog():
         """Stop action teaching and pause capture before any local file chooser."""
+        if comparison_busy:
+            comparison_status_hint.set(
+                "Wait for the local comparison to finish before opening another learning file."
+            )
+            return False
+        invalidate_comparison_view()
         try:
             actions = learning_io_preflight_actions(
                 visual_project.recorder.state,
@@ -3492,6 +3825,8 @@ def main(argv=None):
         if active_page == "learning_data" and not workspace_panel.confirm_pending_changes():
             return
         previous_page = active_page
+        if previous_page == "learning_data":
+            invalidate_comparison_view()
         for action in page_transition_actions(previous_page, page):
             if action == "stop_play":
                 if teach_controller is not None:
@@ -4731,6 +5066,7 @@ def main(argv=None):
                     else:
                         review_examples = append_reviewed_ai_example(
                             review_examples, model.recorded_samples()[-1],
+                            ai_mode=review_config.mode if review_config is not None else "unknown",
                         )
                         model_source_category = aggregate_source_categories(
                             item.source_category for item in review_examples
@@ -4990,8 +5326,13 @@ def main(argv=None):
         return "break"
 
     def close_app(skip_unsaved=False):
+        nonlocal comparison_poll_after
         if not skip_unsaved and not workspace_panel.confirm_pending_changes():
             return
+        invalidate_comparison_view()
+        if comparison_poll_after is not None:
+            cancel_preview_poll(comparison_poll_after)
+            comparison_poll_after = None
         scope_check_loop.stop()
         if teach_controller is not None:
             teach_controller.stop("Application closed; Teach session stopped.")
@@ -5002,6 +5343,13 @@ def main(argv=None):
 
     root.bind("<Escape>", handle_escape)
     root.bind("<FocusOut>", handle_focus_loss)
+    learning_tabs.bind(
+        "<<NotebookTabChanged>>",
+        lambda _event: (
+            invalidate_comparison_view()
+            if learning_tabs.select() != str(learning_content) else None
+        ),
+    )
     root.protocol("WM_DELETE_WINDOW", close_app)
     show_home_section("overview")
     show_home_panel()

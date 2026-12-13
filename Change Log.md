@@ -1,5 +1,12 @@
 # Change Log
 
+## 2026-12-14 — v1.0.0 Public Beta offline AI-assisted learning comparison (batch 5; development code only)
+
+- Add a user-directed comparison of a completed, manually labeled holdout against a baseline and separate groups of accepted local, cloud, or unknown-mode AI annotations. Each model is rebuilt on an independent copy. The comparison does not change the active model or call an AI provider. Historical AI rows remain unknown, and unverified rows are not treated as human answers.
+- Report the shared holdout denominator, supported coverage, direction accuracy among supported rows, and continuous-action error when both values are available. Show sample IDs, human directions, and predictions for affected rows. Limit details to 200 rows while keeping full-set totals and exact omitted counts. Do not substitute baseline scores for an AI group with no data.
+- Add a separately previewed `.spcompare.json` dataset with exact size and SHA-256. Loading recomputes the comparison without changing the model or strategy. Preview and teaching remain paused or stopped. Existing learning ZIP versions 1–6 are unchanged.
+- Run five bounded offline Python modules with Python 3.14 isolated mode. All 98 tests passed. No GUI, external provider, live capture, game, full discovery, or runner/workflow was used. <!-- OpenAI-Codex -->
+
 ## 2026-12-14 — v1.0.0 Public Beta visual teaching integration (batch 4; development code only)
 
 - Add local, user-directed teaching for one explicitly authorized, masked visible region. Keep one-shot display selections to one example per source generation; selected-window preview continues only after the user starts teaching. Require a separate session consent and explicit in-app input source, and keep unknown, conflict, no action, and neutral action distinct.

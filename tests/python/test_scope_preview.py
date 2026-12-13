@@ -1230,6 +1230,32 @@ class ScopeTests(unittest.TestCase):
                 and node.func.id == "load_local_learning_package"),
         )
 
+    def test_added_ai_training_row_uses_the_reviewed_request_mode(self):
+        source = Path(__file__).resolve().parents[2] / "src" / "python" / "shadowplayer_worker" / "scope_preview.py"
+        module = ast.parse(source.read_text(encoding="utf-8"))
+        main = next(node for node in module.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        review_ai = next(node for node in ast.walk(main)
+                         if isinstance(node, ast.FunctionDef) and node.name == "review_ai")
+        additions = [node for node in ast.walk(review_ai)
+                     if isinstance(node, ast.Call)
+                     and isinstance(node.func, ast.Name)
+                     and node.func.id == "append_reviewed_ai_example"]
+        self.assertEqual(len(additions), 1)
+        mode = next(keyword.value for keyword in additions[0].keywords
+                    if keyword.arg == "ai_mode")
+        self.assertIsInstance(mode, ast.IfExp)
+        self.assertIsInstance(mode.test, ast.Compare)
+        self.assertIsInstance(mode.test.left, ast.Name)
+        self.assertEqual(mode.test.left.id, "review_config")
+        self.assertIsInstance(mode.body, ast.Attribute)
+        self.assertEqual(mode.body.attr, "mode")
+        self.assertIsInstance(mode.body.value, ast.Name)
+        self.assertEqual(mode.body.value.id, "review_config")
+        self.assertEqual(mode.orelse.value, "unknown")
+        self.assertNotIn("provider", ast.unparse(mode).casefold())
+        self.assertNotIn("model", ast.unparse(mode).casefold())
+
     def test_visual_bundle_preview_uses_validated_rows_and_shared_region_grouping(self):
         feature = VisualFeature(
             luma_grid=(100,) * 384,
@@ -1334,6 +1360,116 @@ class ScopeTests(unittest.TestCase):
             and [arg.value for arg in node.args if isinstance(arg, ast.Constant)] == [1180, 760]
             for node in calls
         ))
+
+    def test_comparison_callbacks_are_preflighted_isolated_and_background_only(self):
+        source = Path(__file__).resolve().parents[2] / "src" / "python" / "shadowplayer_worker" / "scope_preview.py"
+        module = ast.parse(source.read_text(encoding="utf-8"))
+        main = next(node for node in module.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        nested = {node.name: node for node in ast.walk(main)
+                  if isinstance(node, ast.FunctionDef)}
+        for name in (
+                "compare_selected_examples", "export_comparison_set", "load_comparison_set",
+                "start_comparison_worker", "calculate", "poll_comparison_result",
+                "render_review_examples", "show_page", "prepare_learning_file_dialog"):
+            self.assertIn(name, nested)
+
+        def call_line(function, *, attribute=None, identifier=None):
+            candidates = [
+                node for node in ast.walk(function)
+                if isinstance(node, ast.Call)
+                and ((attribute is not None and isinstance(node.func, ast.Attribute)
+                      and node.func.attr == attribute)
+                     or (identifier is not None and isinstance(node.func, ast.Name)
+                         and node.func.id == identifier))
+            ]
+            self.assertTrue(candidates, f"missing {attribute or identifier} in {function.name}")
+            return min(node.lineno for node in candidates)
+
+        compare = nested["compare_selected_examples"]
+        self.assertLess(
+            call_line(compare, identifier="prepare_learning_file_dialog"),
+            call_line(compare, identifier="build_comparison_dataset"),
+        )
+        self.assertLess(
+            call_line(compare, identifier="build_comparison_dataset"),
+            call_line(compare, identifier="start_comparison_worker"),
+        )
+        export = nested["export_comparison_set"]
+        self.assertLess(
+            call_line(export, identifier="prepare_learning_file_dialog"),
+            call_line(export, attribute="asksaveasfilename"),
+        )
+        self.assertLess(
+            call_line(export, attribute="askokcancel"),
+            call_line(export, identifier="save_comparison_preview"),
+        )
+        load = nested["load_comparison_set"]
+        self.assertLess(
+            call_line(load, identifier="prepare_learning_file_dialog"),
+            call_line(load, attribute="askopenfilename"),
+        )
+        self.assertLess(
+            call_line(load, identifier="load_comparison"),
+            call_line(load, attribute="askokcancel"),
+        )
+        self.assertLess(
+            call_line(load, attribute="askokcancel"),
+            call_line(load, identifier="start_comparison_worker"),
+        )
+
+        worker = nested["calculate"]
+        worker_calls = [node for node in ast.walk(worker) if isinstance(node, ast.Call)]
+        worker_names = {
+            node.func.id for node in worker_calls if isinstance(node.func, ast.Name)
+        }
+        worker_attrs = {
+            node.func.attr for node in worker_calls if isinstance(node.func, ast.Attribute)
+        }
+        self.assertTrue({"compare_learning_data", "format_comparison_report"}.issubset(worker_names))
+        self.assertTrue(any(
+            isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name) and node.func.value.id == "comparison_results"
+            and node.func.attr == "put_nowait"
+            for node in worker_calls
+        ))
+        self.assertFalse({"after", "set", "configure", "insert", "destroy"} & worker_attrs)
+        self.assertFalse({"messagebox", "status", "root", "tk"} & worker_names)
+
+        for function_name in ("compare_selected_examples", "export_comparison_set", "load_comparison_set"):
+            forbidden_targets = {
+                "model", "temporal_policy", "temporal_runtime_policy", "review_examples",
+                "imitation_strategy", "ai_config", "frame", "source_rect", "vision_masks",
+            }
+            for node in ast.walk(nested[function_name]):
+                if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+                    targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                    names = set()
+                    for target in targets:
+                        names.update(
+                            child.id for child in ast.walk(target) if isinstance(child, ast.Name)
+                        )
+                    self.assertFalse(forbidden_targets & names, function_name)
+
+        poll = nested["poll_comparison_result"]
+        poll_source = ast.unparse(poll)
+        for guard in ("comparison_generation", "review_examples", "active_page",
+                      "learning_tabs.select", "review_tree.selection"):
+            self.assertIn(guard, poll_source)
+        self.assertTrue(any(
+            isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+            and node.func.id == "invalidate_comparison_view"
+            for node in ast.walk(nested["render_review_examples"])
+        ))
+        self.assertTrue(any(
+            isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+            and node.func.id == "invalidate_comparison_view"
+            for node in ast.walk(nested["show_page"])
+        ))
+        review_render = ast.unparse(nested["render_review_examples"])
+        self.assertIn("item.example_id", review_render)
+        self.assertIn("item.ai_mode", review_render)
+        self.assertIn("reviewed_ai_annotation", review_render)
 
 
 if __name__ == "__main__":
