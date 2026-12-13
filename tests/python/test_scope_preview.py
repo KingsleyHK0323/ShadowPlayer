@@ -3,6 +3,7 @@
 from contextlib import redirect_stderr
 import ast
 from dataclasses import replace
+import hashlib
 from io import StringIO
 import json
 from pathlib import Path
@@ -16,10 +17,13 @@ from shadowplayer_worker.ai_assist import ReviewRecord
 from shadowplayer_worker.scope_preview import (
     APP_PAGE_IDS, APP_PAGE_LABELS, APP_PREFERENCE_SCHEMA, HOME_SECTION_LABELS, Target,
     UI_TEST_SCREEN2_ARGUMENT, UI_TEST_SCREEN2_GEOMETRY, UI_TEST_SCREEN2_TITLE,
-    app_preferences_path, focus_was_lost, load_app_preferences, monitor_snapshot,
+    app_preferences_path, confirmed_learning_candidate, focus_was_lost,
+    load_app_preferences, monitor_snapshot,
     page_transition_actions, parse_startup_options, save_app_preferences,
     save_monitor_log, selection, snapshot, window_presentation,
 )
+from shadowplayer_worker.learning_package import load_package, save_package
+from shadowplayer_worker.play_style import PlayStyle
 
 
 class ScopeTests(unittest.TestCase):
@@ -204,6 +208,115 @@ class ScopeTests(unittest.TestCase):
             ("overview", "Overview"),
             ("learning", "Learning and AI"),
             ("scope", "Safety and scope"),
+        ))
+
+    def test_cancelled_package_replacement_preserves_model_and_package_hash(self):
+        current = PlayStyle()
+        for index in range(20):
+            action = -1 if index < 10 else 1
+            current.record(index / 32, 80 * action, 5, action)
+        self.assertTrue(current.train())
+        current.teach_quality = {
+            "schema": "shadowplayer-teach-quality/1",
+            "observations": 20,
+            "direction_labels": 20,
+            "merged_short_press_intervals": 0,
+            "merged_short_press_extra_taps": 0,
+            "ambiguous_skipped_intervals": 0,
+        }
+        probes = ((-80, 5), (80, 5))
+        rows_before = current.trained_samples()
+        predictions_before = tuple(current.predict(*probe) for probe in probes)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "candidate.zip"
+            save_package(current, path)
+            source_hash = hashlib.sha256(path.read_bytes()).hexdigest()
+            candidate = load_package(path)
+            self.assertIsNot(candidate, current)
+            self.assertIs(confirmed_learning_candidate(current, candidate, False), current)
+            self.assertEqual(current.trained_samples(), rows_before)
+            self.assertEqual(tuple(current.predict(*probe) for probe in probes), predictions_before)
+            self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), source_hash)
+            self.assertIs(confirmed_learning_candidate(current, candidate, True), candidate)
+        with self.assertRaisesRegex(ValueError, "explicit"):
+            confirmed_learning_candidate(current, candidate, 1)
+
+    def test_zip_replacement_ui_paths_keep_confirmation_before_mutation(self):
+        source_path = (
+            Path(__file__).resolve().parents[2]
+            / "src" / "python" / "shadowplayer_worker" / "scope_preview.py"
+        )
+        module = ast.parse(source_path.read_text(encoding="utf-8"))
+        main = next(node for node in module.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        nested = {node.name: node for node in ast.walk(main)
+                  if isinstance(node, ast.FunctionDef)}
+
+        def call_names(node):
+            names = []
+            for child in ast.walk(node):
+                if isinstance(child, ast.Call):
+                    if isinstance(child.func, ast.Name):
+                        names.append(child.func.id)
+                    elif isinstance(child.func, ast.Attribute):
+                        names.append(child.func.attr)
+            return names
+
+        for name in ("load_model", "load_recent_project"):
+            calls = call_names(nested[name])
+            self.assertIn("askokcancel", calls)
+            self.assertIn("confirmed_learning_candidate", calls)
+            self.assertIn("replace_learning_model", calls)
+            candidate_line = min(
+                node.lineno for node in ast.walk(nested[name])
+                if isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "confirmed_learning_candidate"
+            )
+            replace_line = min(
+                node.lineno for node in ast.walk(nested[name])
+                if isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "replace_learning_model"
+            )
+            self.assertLess(candidate_line, replace_line)
+
+    def test_learning_page_and_teach_embed_show_quality_summary(self):
+        source_path = (
+            Path(__file__).resolve().parents[2]
+            / "src" / "python" / "shadowplayer_worker" / "scope_preview.py"
+        )
+        module = ast.parse(source_path.read_text(encoding="utf-8"))
+        main = next(node for node in module.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        nested = {node.name: node for node in ast.walk(main)
+                  if isinstance(node, ast.FunctionDef)}
+        refresh = nested["refresh_learning_summary"]
+        refresh_names = {
+            node.func.id if isinstance(node.func, ast.Name)
+            else node.func.attr if isinstance(node.func, ast.Attribute) else ""
+            for node in ast.walk(refresh) if isinstance(node, ast.Call)
+        }
+        self.assertIn("format_quality_summary", refresh_names)
+        quality_callback = nested["game_quality_changed"]
+        self.assertTrue(any(
+            isinstance(node, ast.Attribute) and node.attr == "teach_quality"
+            for node in ast.walk(quality_callback)
+        ))
+        teach_embed = next(
+            node for node in ast.walk(main)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "create_embedded_play"
+            and any(keyword.arg == "embedded_mode"
+                    and isinstance(keyword.value, ast.Constant)
+                    and keyword.value.value == "Teach" for keyword in node.keywords)
+        )
+        self.assertTrue(any(
+            keyword.arg == "quality_changed"
+            and isinstance(keyword.value, ast.Name)
+            and keyword.value.id == "game_quality_changed"
+            for keyword in teach_embed.keywords
         ))
 
     def test_non_gui_shell_wires_routes_home_sections_and_settings_return(self):

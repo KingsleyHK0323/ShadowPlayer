@@ -1,5 +1,6 @@
 """Headless visual play checks. OpenAI-Codex_vision; embedded integration OpenAI-Codex."""
 
+import ast
 import sys
 import time
 import unittest
@@ -46,6 +47,62 @@ class EmbeddedControllerTests(unittest.TestCase):
             with self.subTest(mode=mode), self.assertRaises(ValueError):
                 play.EmbeddedPlayController(object(), mode, PlayStyle(), lambda _: None,
                                             lambda _reason: None, lambda _policy: None)
+
+    def test_teach_quality_is_published_on_capture_and_reset_without_gui(self):
+        source_path = Path(play.__file__).resolve()
+        module = ast.parse(source_path.read_text(encoding="utf-8"))
+        main = next(node for node in module.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        nested = {node.name: node for node in ast.walk(main)
+                  if isinstance(node, ast.FunctionDef)}
+
+        def call_names(node):
+            return {
+                child.func.id if isinstance(child.func, ast.Name)
+                else child.func.attr if isinstance(child.func, ast.Attribute) else ""
+                for child in ast.walk(node) if isinstance(child, ast.Call)
+            }
+
+        self.assertIn("quality_changed", {arg.arg for arg in main.args.kwonlyargs})
+        self.assertIn("publish_quality", call_names(nested["tick"]))
+        self.assertIn("quality_summary", {
+            node.attr for node in ast.walk(nested["tick"]) if isinstance(node, ast.Attribute)
+        })
+        self.assertIn("publish_quality", call_names(nested["start"]))
+        self.assertIn("activate", call_names(nested["start"]))
+        self.assertIn("clear", call_names(nested["stop"]))
+        self.assertNotIn("publish_quality", call_names(nested["stop"]))
+        self.assertIn("format_quality_summary", call_names(nested["publish_quality"]))
+        start_calls = call_names(nested["start"])
+        self.assertIn("askokcancel", start_calls)
+        start_prompt = min(node.lineno for node in ast.walk(nested["start"])
+                           if isinstance(node, ast.Call)
+                           and isinstance(node.func, ast.Attribute)
+                           and node.func.attr == "askokcancel")
+        start_clear = min(node.lineno for node in ast.walk(nested["start"])
+                          if isinstance(node, ast.Call)
+                          and isinstance(node.func, ast.Attribute)
+                          and node.func.attr == "clear")
+        self.assertLess(start_prompt, start_clear)
+
+        transfer = nested["transfer"]
+        transfer_load = min(node.lineno for node in ast.walk(transfer)
+                            if isinstance(node, ast.Call)
+                            and isinstance(node.func, ast.Name)
+                            and node.func.id == "load_package")
+        transfer_prompt = min(node.lineno for node in ast.walk(transfer)
+                              if isinstance(node, ast.Call)
+                              and isinstance(node.func, ast.Attribute)
+                              and node.func.attr == "askokcancel"
+                              and node.lineno > transfer_load)
+        transfer_replace = min(node.lineno for node in ast.walk(transfer)
+                               if isinstance(node, ast.Assign)
+                               and any(isinstance(target, ast.Name) and target.id == "policy"
+                                       for target in node.targets)
+                               and isinstance(node.value, ast.Name)
+                               and node.value.id == "candidate")
+        self.assertLess(transfer_load, transfer_prompt)
+        self.assertLess(transfer_prompt, transfer_replace)
 
 
 

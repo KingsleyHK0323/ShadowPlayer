@@ -384,15 +384,15 @@ class Round:
             self.y = 18
 
 
-def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None):
+def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None, quality_changed=None):
     import tkinter as tk
     from tkinter import messagebox
     if __package__:
         from .play_style import PlayStyle
-        from .human_input import HumanInputTimeline
+        from .human_input import HumanInputTimeline, format_quality_summary
     else:
         from play_style import PlayStyle
-        from human_input import HumanInputTimeline
+        from human_input import HumanInputTimeline, format_quality_summary
 
     if parent is None and embedded_mode is not None:
         raise ValueError("An embedded mode requires its parent frame")
@@ -443,8 +443,15 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None):
     keys = set()
     scores = {}
     results = tk.StringVar()
+    quality_status = tk.StringVar(value=format_quality_summary(getattr(policy, "teach_quality", None)))
     controller = None
     embedded_start_button = None
+
+    def publish_quality(summary):
+        policy.teach_quality = summary
+        quality_status.set(format_quality_summary(summary))
+        if quality_changed is not None:
+            quality_changed(summary)
 
     def stop(reason):
         nonlocal game, pending, session, capture_requested_at
@@ -539,6 +546,7 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None):
                         observation.dy,
                         action,
                     )
+                    publish_quality(input_timeline.quality_summary)
             except Exception as error:
                 stop("Observation stopped. Start a new round.")
                 print(f"Visual session stopped: {error}", file=sys.stderr)
@@ -601,6 +609,7 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None):
             session.activate()
         if mode == "Teach":
             input_timeline.activate()
+            publish_quality(input_timeline.quality_summary)
         draw()
         previous = time.monotonic()
         pending = root.after(35, tick)
@@ -639,7 +648,7 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None):
                     title="Export to a new ZIP file",
                 )
                 if path:
-                    save_package(policy, Path(path))
+                    save_package(policy, Path(path), quality=getattr(policy, "teach_quality", None))
                     status.set("Demonstration exported.")
             else:
                 path = filedialog.askopenfilename(**options)
@@ -654,6 +663,7 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None):
                 ):
                     return
                 policy = candidate
+                publish_quality(getattr(policy, "teach_quality", None))
                 scores.clear()
                 results.set("")
                 status.set("Loaded. Choose Imitate to start a new round.")
@@ -676,6 +686,8 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None):
         tk.Label(surface, text="← / → move   •   Esc stops   •   Only Manual skips canvas capture\nTeach replaces the in-memory demo. Finish a round, then choose Imitate.",
                  bg="#101c28", fg="#b7cbd8").pack(anchor="w", pady=5)
         tk.Label(surface, textvariable=results, height=4, bg="#101c28", fg=PAD, pady=8).pack(anchor="w")
+        tk.Label(surface, textvariable=quality_status, bg="#101c28", fg="#87f4ef",
+                 wraplength=950, justify="left").pack(anchor="w", pady=(0, 4))
     else:
         selected_label = "Teach" if embedded_mode == "Teach" else "Imitate"
         embedded_start_button = tk.Button(
@@ -693,11 +705,15 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None):
         tk.Label(surface, text=explainer, bg="#101c28", fg="#b7cbd8",
                  wraplength=950, justify="left").pack(anchor="w", pady=(0, 4))
         tk.Label(surface, textvariable=results, height=4, bg="#101c28", fg=PAD, pady=8).pack(anchor="w")
+        if embedded_mode == "Teach":
+            tk.Label(surface, textvariable=quality_status, bg="#101c28", fg="#87f4ef",
+                     wraplength=950, justify="left").pack(anchor="w", pady=(0, 4))
 
     def replace_policy(candidate):
         nonlocal policy
         stop("Loaded learning data; no round is running.")
         policy = candidate
+        publish_quality(getattr(policy, "teach_quality", None))
         scores.clear()
         results.set("")
         if embedded_start_button is not None:

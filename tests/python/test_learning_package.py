@@ -40,6 +40,7 @@ class PackageTests(unittest.TestCase):
         package.save_package(self.policy, self.path)
         with ZipFile(self.path) as archive:
             self.assertEqual(archive.namelist(), ["manifest.json", "samples.json"])
+            self.assertEqual(json.loads(archive.read("manifest.json"))["version"], 1)
             self.assertEqual(json.loads(archive.read("samples.json"))[0], [0, -80, 5, -1])
         before = self.path.read_bytes()
         source_hash = hashlib.sha256(before).hexdigest()
@@ -48,6 +49,101 @@ class PackageTests(unittest.TestCase):
         self.assertEqual(restored.trained_samples(), self.policy.trained_samples())
         self.assertEqual([restored.predict(dx, dy) for dx, dy in probes], expected)
         self.assertEqual(hashlib.sha256(self.path.read_bytes()).hexdigest(), source_hash)
+        self.assertIsNone(restored.teach_quality)
+
+    def test_teach_quality_round_trip_is_numeric_and_does_not_change_training(self):
+        quality = {
+            "schema": "shadowplayer-teach-quality/1",
+            "observations": 25,
+            "direction_labels": 21,
+            "merged_short_press_intervals": 2,
+            "merged_short_press_extra_taps": 4,
+            "ambiguous_skipped_intervals": 1,
+        }
+        self.policy.teach_quality = quality
+        probes = ((-80, 5), (80, 5), (0, 5))
+        expected = tuple(self.policy.predict(dx, dy) for dx, dy in probes)
+        trained_rows = self.policy.trained_samples()
+        package.save_package(self.policy, self.path)
+        source_hash = hashlib.sha256(self.path.read_bytes()).hexdigest()
+
+        with ZipFile(self.path) as archive:
+            manifest = json.loads(archive.read("manifest.json"))
+            self.assertEqual(archive.namelist(), ["manifest.json", "samples.json"])
+            self.assertEqual(manifest["version"], 2)
+            self.assertEqual(manifest["teach_quality"], quality)
+            sample_bytes = archive.read("samples.json")
+            self.assertNotIn(b"Left", sample_bytes)
+            self.assertNotIn(b"Right", sample_bytes)
+
+        restored = package.load_package(self.path)
+        self.assertEqual(restored.teach_quality, quality)
+        self.assertEqual(restored.trained_samples(), trained_rows)
+        self.assertEqual(tuple(restored.predict(dx, dy) for dx, dy in probes), expected)
+        self.assertEqual(hashlib.sha256(self.path.read_bytes()).hexdigest(), source_hash)
+
+    def test_reject_inconsistent_quality_metadata(self):
+        rows = self.policy.trained_samples()
+        payload = package._encode(rows)
+        invalid = {
+            "schema": "shadowplayer-teach-quality/1",
+            "observations": 2,
+            "direction_labels": 3,
+            "merged_short_press_intervals": 1,
+            "merged_short_press_extra_taps": 0,
+            "ambiguous_skipped_intervals": 0,
+        }
+        document = {
+            "version": 2,
+            "algorithm": "signal-catch-knn-v1",
+            "columns": ["elapsed_seconds", "dx", "dy", "action"],
+            "count": len(rows),
+            "sha256": hashlib.sha256(payload).hexdigest(),
+            "teach_quality": invalid,
+        }
+        with ZipFile(self.path, "w") as archive:
+            archive.writestr("manifest.json", json.dumps(document, separators=(",", ":")))
+            archive.writestr("samples.json", payload)
+        with self.assertRaisesRegex(ValueError, "quality"):
+            package.load_package(self.path)
+
+    def test_quality_extra_tap_budget_is_per_merged_interval(self):
+        rows = self.policy.trained_samples()
+        payload = package._encode(rows)
+
+        def write_quality(merged, extras):
+            quality = {
+                "schema": "shadowplayer-teach-quality/1",
+                "observations": 20,
+                "direction_labels": 3,
+                "merged_short_press_intervals": merged,
+                "merged_short_press_extra_taps": extras,
+                "ambiguous_skipped_intervals": 1,
+            }
+            document = {
+                "version": 2,
+                "algorithm": "signal-catch-knn-v1",
+                "columns": ["elapsed_seconds", "dx", "dy", "action"],
+                "count": len(rows),
+                "sha256": hashlib.sha256(payload).hexdigest(),
+                "teach_quality": quality,
+            }
+            with ZipFile(self.path, "w") as archive:
+                archive.writestr("manifest.json", json.dumps(document, separators=(",", ":")))
+                archive.writestr("samples.json", payload)
+            return quality
+
+        for merged, extras in ((0, 1), (1, 256), (2, 511)):
+            with self.subTest(merged=merged, extras=extras):
+                write_quality(merged, extras)
+                with self.assertRaisesRegex(ValueError, "quality"):
+                    package.load_package(self.path)
+
+        for merged, extras in ((0, 0), (1, 255), (2, 510)):
+            with self.subTest(merged=merged, extras=extras):
+                expected = write_quality(merged, extras)
+                loaded = package.load_package(self.path)
+                self.assertEqual(loaded.teach_quality, expected)
 
     def test_no_overwrite_or_partial_output(self):
         self.path.write_bytes(b"original")

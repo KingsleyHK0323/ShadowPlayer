@@ -9,20 +9,27 @@ from collections import deque
 
 if __package__:
     from . import learning_workspace as workspace
+    from .learning_workspace_drop import NativeFileDropTarget
 else:
     import learning_workspace as workspace
+    from learning_workspace_drop import NativeFileDropTarget
 
 
 class LearningWorkspacePanel:
     """Manage explicitly selected roots and keep each open text buffer independent."""
 
-    def __init__(self, parent, tk, ttk, messagebox, filedialog, simpledialog, on_load_package):
+    def __init__(
+        self, parent, tk, ttk, messagebox, filedialog, simpledialog, on_load_package,
+        *, get_model=None, get_model_source=None,
+    ):
         self.tk = tk
         self.ttk = ttk
         self.messagebox = messagebox
         self.filedialog = filedialog
         self.simpledialog = simpledialog
         self.on_load_package = on_load_package
+        self.get_model = get_model
+        self.get_model_source = get_model_source
         self.roots = []
         self.active_root = None
         self.documents = {}
@@ -31,14 +38,26 @@ class LearningWorkspacePanel:
         self.kind_by_iid = {}
         self.root_iid_by_path = {}
         self.root_node_paths = {}
+        self.checked_paths = set()
+        self._last_editor_tab = None
+        self._tab_switching = False
         self.status_var = tk.StringVar(value="No workspace selected. Add one or more local game-data folders.")
         self.path_var = tk.StringVar(value="No workspace selected")
+        self.active_model_var = tk.StringVar(value="No active Signal Catch model is loaded.")
+        self.details_var = tk.StringVar(
+            value="Select Analyze data to summarize this root, or Inspect / verify to check a selected file or model ZIP."
+        )
         self.query_var = tk.StringVar(value="")
         self.filter_var = tk.StringVar(value="All files")
         self.sort_var = tk.StringVar(value="Name")
         self.scope_var = tk.StringVar(value="Current root")
+        self.selection_mode_var = tk.BooleanVar(value=False)
         self.action_hint_var = tk.StringVar(value="Add a root or select a file or folder to enable workspace actions.")
         self._build(parent)
+        self.file_drop_target = NativeFileDropTarget(
+            self.tree, self.handle_drop, on_error=self._set_status,
+        )
+        self.update_active_model()
         self._update_controls()
 
     def _build(self, parent):
@@ -86,6 +105,14 @@ class LearningWorkspacePanel:
         )
         self.sort_box.pack(side="left", padx=(0, 6))
         ttk.Button(search, text="Apply", command=self.refresh_tree).pack(side="left", padx=4)
+        ttk.Checkbutton(
+            search, text="Select items", variable=self.selection_mode_var,
+            command=self._toggle_selection_mode,
+        ).pack(side="left", padx=(8, 3))
+        self.toggle_row_button = ttk.Button(
+            search, text="Toggle selected row", command=self.toggle_selected_for_batch,
+        )
+        self.toggle_row_button.pack(side="left", padx=3)
         ttk.Label(search, text="Names and paths only; no file contents are searched.",
                   style="Muted.TLabel").pack(side="left", padx=(10, 0))
 
@@ -101,6 +128,8 @@ class LearningWorkspacePanel:
             ("Reload", self.reload_current, lambda root, doc, selected: doc),
             ("Validate", self.validate_current, lambda root, doc, selected: doc),
             ("Format", self.format_current, lambda root, doc, selected: doc),
+            ("Undo edit", self.undo_current, lambda root, doc, selected: doc),
+            ("Redo edit", self.redo_current, lambda root, doc, selected: doc),
             ("Close tab", self.close_current_tab, lambda root, doc, selected: doc),
         ):
             button = ttk.Button(toolbar_one, text=text, command=command)
@@ -114,6 +143,7 @@ class LearningWorkspacePanel:
             ("Move…", self.move_selected, lambda root, doc, selected: bool(selected and selected[1] != root)),
             ("Import file…", self.import_file_dialog, lambda root, doc, selected: root is not None),
             ("Import folder…", self.import_folder_dialog, lambda root, doc, selected: root is not None),
+            ("Compare draft", self.compare_current, lambda root, doc, selected: doc),
         ):
             button = ttk.Button(toolbar_two, text=text, command=command)
             button.pack(side="left", padx=(0, 4), pady=2)
@@ -126,11 +156,23 @@ class LearningWorkspacePanel:
             ("Export folder…", self.export_folder_dialog, lambda root, doc, selected: bool(selected and selected[2] and selected[1] != root)),
             ("Delete to recovery…", self.delete_selected, lambda root, doc, selected: bool(selected and selected[1] != root)),
             ("Undo delete", self.undo_delete, lambda root, doc, selected: self._has_undo(root)),
+            ("Recycle bin…", self.open_recycle_bin, lambda root, doc, selected: root is not None),
+            ("Analyze data", self.analyze_workspace, lambda root, doc, selected: root is not None),
+            ("Inspect / verify", self.inspect_selected, lambda root, doc, selected: bool(selected and not selected[2])),
         ):
             button = ttk.Button(toolbar_three, text=text, command=command)
             button.pack(side="left", padx=(0, 4), pady=2)
             self.buttons[button] = ready
             self.action_buttons[text] = button
+        self.batch_menu = tk.Menu(toolbar_three, tearoff=0)
+        for label, command in (
+            ("Move selected…", self.move_selected),
+            ("Export selected…", self.export_selected),
+            ("Delete selected to recovery…", self.delete_selected),
+        ):
+            self.batch_menu.add_command(label=label, command=command, state="disabled")
+        self.batch_button = ttk.Menubutton(toolbar_three, text="Batch actions ▾", menu=self.batch_menu)
+        self.batch_button.pack(side="left", padx=(0, 4), pady=2)
         ttk.Label(toolbar_three, textvariable=self.action_hint_var, style="Muted.TLabel").pack(side="right", padx=(8, 0))
 
         self.panes = ttk.Panedwindow(shell, orient="horizontal")
@@ -143,13 +185,15 @@ class LearningWorkspacePanel:
         editor_frame.rowconfigure(1, weight=1)
         editor_frame.columnconfigure(0, weight=1)
         self.tree = ttk.Treeview(
-            tree_frame, columns=("kind", "size", "modified"),
-            show=("tree", "headings"), selectmode="browse",
+            tree_frame, columns=("select", "kind", "size", "modified"),
+            show=("tree", "headings"), selectmode="extended",
         )
+        self.tree.heading("select", text="Select")
         self.tree.heading("#0", text="Game / folder / file")
         self.tree.heading("kind", text="Type")
         self.tree.heading("size", text="Size")
         self.tree.heading("modified", text="Modified")
+        self.tree.column("select", width=54, minwidth=48, stretch=False, anchor="center")
         self.tree.column("#0", width=250, minwidth=140, stretch=True)
         self.tree.column("kind", width=100, minwidth=75, stretch=False)
         self.tree.column("size", width=90, minwidth=65, stretch=False, anchor="e")
@@ -161,6 +205,23 @@ class LearningWorkspacePanel:
         self.tree.bind("<<TreeviewSelect>>", self._tree_selection_changed)
         self.tree.bind("<Double-1>", lambda _event: self.open_selected())
         self.tree.bind("<Button-3>", self._show_context_menu)
+        self.tree.bind("<Button-1>", self._toggle_tree_checkbox, add="+")
+        ttk.Label(tree_frame, text="ACTIVE MODEL", style="Section.TLabel").grid(
+            row=1, column=0, columnspan=2, sticky="w", pady=(7, 1),
+        )
+        ttk.Label(tree_frame, textvariable=self.active_model_var, wraplength=320,
+                  justify="left", style="Muted.TLabel").grid(
+            row=2, column=0, columnspan=2, sticky="ew", pady=(0, 5),
+        )
+        ttk.Label(tree_frame, textvariable=self.details_var, wraplength=320,
+                  justify="left").grid(
+            row=3, column=0, columnspan=2, sticky="ew", pady=(0, 3),
+        )
+        ttk.Label(
+            tree_frame,
+            text="Drop local JSON, JSONL, validated learning ZIP files, or folders here to copy. Import file/folder remains available as a manual alternative.",
+            wraplength=320, justify="left", style="Muted.TLabel",
+        ).grid(row=4, column=0, columnspan=2, sticky="ew", pady=(2, 2))
         self.panes.add(tree_frame, weight=1)
         self.panes.add(editor_frame, weight=4)
 
@@ -199,10 +260,93 @@ class LearningWorkspacePanel:
         return os.path.normcase(str(path))
 
     def _selected_view(self):
+        selected = self._selected_views()
+        return selected[0] if selected else None
+
+    def _selected_views(self):
+        if self.selection_mode_var.get():
+            # Selection mode uses checkboxes as the sole batch-target source.
+            # Tree focus is independent and must never silently add an item.
+            return tuple(
+                view for view in self.path_by_iid.values()
+                if view[1] != view[0]
+                and (os.path.normcase(str(view[0])), os.path.normcase(str(view[1])))
+                in self.checked_paths
+            )
+        iids = self.tree.selection()
+        return tuple(self.path_by_iid[iid] for iid in iids if iid in self.path_by_iid)
+
+    def _toggle_selection_mode(self):
+        if self.selection_mode_var.get():
+            self._set_status("Select items mode is on. Use row checkboxes or Toggle selected row; batch actions stay within one root.")
+        else:
+            self.checked_paths.clear()
+            self.refresh_tree()
+            self._set_status("Select items mode is off; checked items were cleared from selection only.")
+        self._update_controls()
+
+    def _toggle_tree_checkbox(self, event):
+        if not self.selection_mode_var.get():
+            return None
+        iid = self.tree.identify_row(event.y)
+        if not iid or self.tree.identify_column(event.x) != "#1":
+            return None
+        view = self.path_by_iid.get(iid)
+        if view is None or view[1] == view[0]:
+            return "break"
+        self.tree.selection_set(iid)
+        self.tree.focus(iid)
+        key = (os.path.normcase(str(view[0])), os.path.normcase(str(view[1])))
+        if key in self.checked_paths:
+            self.checked_paths.remove(key)
+        else:
+            self.checked_paths.add(key)
+        self._render_checkbox(iid, view)
+        self._update_controls()
+        return "break"
+
+    def toggle_selected_for_batch(self):
+        if not self.selection_mode_var.get():
+            self._set_status("Turn on Select items before toggling a checkbox.")
+            return
         selection = self.tree.selection()
         if not selection:
-            return None
-        return self.path_by_iid.get(selection[0])
+            self._set_status("Select a file or folder row, then use Toggle selected row.")
+            return
+        iid = selection[0]
+        view = self.path_by_iid.get(iid)
+        if view is None or view[1] == view[0]:
+            self._set_status("Workspace roots cannot be included in batch selection.")
+            return
+        key = (os.path.normcase(str(view[0])), os.path.normcase(str(view[1])))
+        if key in self.checked_paths:
+            self.checked_paths.remove(key)
+        else:
+            self.checked_paths.add(key)
+        self._render_checkbox(iid, view)
+        self._update_controls()
+
+    def _render_checkbox(self, iid, view):
+        values = list(self.tree.item(iid, "values"))
+        key = (os.path.normcase(str(view[0])), os.path.normcase(str(view[1])))
+        values[0] = "[x]" if key in self.checked_paths else "[ ]"
+        self.tree.item(iid, values=tuple(values))
+
+    def _batch_selection(self):
+        selected = self._selected_views()
+        if len(selected) < 2:
+            raise workspace.WorkspaceError("Select at least two files or folders for a batch action")
+        roots = {item[0] for item in selected}
+        if len(roots) != 1:
+            raise workspace.WorkspaceError("Batch actions require items from one selected root")
+        root = selected[0][0]
+        paths = tuple(item[1] for item in selected)
+        if any(path == root for path in paths):
+            raise workspace.WorkspaceError("A workspace root cannot be included in a batch action")
+        for path in paths:
+            if any(parent in paths for parent in path.parents if parent != root):
+                raise workspace.WorkspaceError("Select a folder or its children, not both")
+        return root, paths
 
     def _target_folder(self):
         selected = self._selected_view()
@@ -225,8 +369,10 @@ class LearningWorkspacePanel:
         self._update_controls()
 
     def _tree_selection_changed(self, _event=None):
-        selected = self._selected_view()
+        views = self._selected_views()
+        selected = views[0] if views else None
         if selected is None:
+            self.details_var.set("Select Analyze data to summarize this root, or Inspect / verify to check a selected file or model ZIP.")
             self._update_controls()
             return
         selected_root = selected[0]
@@ -234,8 +380,23 @@ class LearningWorkspacePanel:
         self._set_active_root(selected_root)
         if root_changed and self.scope_var.get() == "Current root":
             self.refresh_tree(select_root=selected_root)
+        if len(views) > 1:
+            self.details_var.set(f"{len(views)} items selected. Batch actions require one root and do not allow selecting a folder together with its children.")
+        elif selected[1] == selected_root:
+            self.details_var.set("Workspace root selected. Choose Analyze data for bounded read-only statistics.")
+        elif selected[2]:
+            self.details_var.set(f"Folder selected: {selected[1].name}. Folder transfers validate every nested path and refuse links, secrets, unsupported files, and overwrites.")
+        elif selected[1].suffix.casefold() == ".zip":
+            self.details_var.set("Learning ZIP selected. Choose Inspect / verify to validate its contents and view the model metadata without loading it.")
+        else:
+            self.details_var.set(f"{selected[1].suffix.lstrip('.').upper()} selected. Choose Inspect / verify to check its current bytes and syntax.")
 
     def _show_context_menu(self, event):
+        if self.selection_mode_var.get():
+            self._set_status(
+                "Select items mode uses checked rows with the visible batch buttons; context actions are paused to avoid acting on a different focused row."
+            )
+            return "break"
         iid = self.tree.identify_row(event.y)
         if not iid:
             selected = self.tree.selection()
@@ -274,6 +435,25 @@ class LearningWorkspacePanel:
         return "break"
 
     def _editor_tab_changed(self, _event=None):
+        if self._tab_switching:
+            return
+        selected_tab = self.editor_tabs.select()
+        previous_tab = self._last_editor_tab
+        previous_state = self.states_by_tab.get(previous_tab)
+        if (selected_tab != previous_tab and previous_state is not None
+                and self._is_dirty(previous_state)):
+            answer = self.messagebox.askyesnocancel(
+                "Unsaved learning data",
+                "Switch editor tabs? Yes saves this file; No keeps its unsaved draft in the current tab; Cancel stays here.",
+                parent=self._parent(),
+            )
+            if answer is None:
+                self._restore_editor_tab(previous_tab)
+                return
+            if answer and not self._save_state(previous_state):
+                self._restore_editor_tab(previous_tab)
+                return
+        self._last_editor_tab = selected_tab
         state = self._current_state()
         if state:
             self.editor_path_var.set(str(state["document"].path))
@@ -290,6 +470,16 @@ class LearningWorkspacePanel:
             self.editor_path_var.set("Open a JSON or JSONL file from a selected root.")
         self._update_controls()
 
+    def _restore_editor_tab(self, tab):
+        self._tab_switching = True
+        try:
+            if tab in self.editor_tabs.tabs():
+                self.editor_tabs.select(tab)
+        finally:
+            self._tab_switching = False
+        self._last_editor_tab = tab
+        self._editor_tab_changed()
+
     def _current_state(self):
         selected = self.editor_tabs.select()
         return self.states_by_tab.get(selected)
@@ -300,13 +490,33 @@ class LearningWorkspacePanel:
         has_doc = state is not None
         enabled = "normal"
         disabled = "disabled"
-        selected = self._selected_view()
+        selected_views = self._selected_views()
+        selected = selected_views[0] if selected_views else None
         for button, ready in getattr(self, "buttons", {}).items():
             button.configure(state=enabled if ready(root_path, has_doc, selected) else disabled)
+        if len(selected_views) > 1:
+            for label in ("Open selected", "Rename…", "Export file…", "Export folder…"):
+                button = getattr(self, "action_buttons", {}).get(label)
+                if button is not None:
+                    button.configure(state=disabled)
+        batch_enabled = self._batch_selection_ready(selected_views)
+        if hasattr(self, "batch_button"):
+            self.batch_button.configure(state=enabled if batch_enabled else disabled)
+        if hasattr(self, "batch_menu"):
+            for index in range(3):
+                self.batch_menu.entryconfigure(index, state=enabled if batch_enabled else disabled)
+        if hasattr(self, "toggle_row_button"):
+            self.toggle_row_button.configure(
+                state=enabled if self.selection_mode_var.get() and bool(self.tree.selection()) else disabled,
+            )
         if has_doc:
             self.editor_path_var.set(str(state["document"].path))
         if root_path is None:
             self.action_hint_var.set("Add or select an explicitly chosen workspace root.")
+        elif len(selected_views) > 1:
+            self.action_hint_var.set(
+                f"{len(selected_views)} selected · batch move, export, and recoverable delete require one root and non-overlapping paths."
+            )
         elif selected is None:
             self.action_hint_var.set(
                 "New/Import apply to this root; select a JSON/JSONL/ZIP or folder for other file actions."
@@ -317,6 +527,20 @@ class LearningWorkspacePanel:
             )
         else:
             self.action_hint_var.set("File changes are backed up; external edits and name conflicts are never overwritten.")
+
+    def _batch_selection_ready(self, selected):
+        if len(selected) < 2 or len({item[0] for item in selected}) != 1:
+            return False
+        root = selected[0][0]
+        paths = tuple(item[1] for item in selected)
+        if any(path == root for path in paths):
+            return False
+        return not any(
+            parent in paths
+            for path in paths
+            for parent in path.parents
+            if parent != root
+        )
 
     def _has_undo(self, root):
         if root is None:
@@ -351,6 +575,8 @@ class LearningWorkspacePanel:
         for state in tuple(states):
             self._close_state_now(state)
         self.roots.remove(root)
+        root_key = os.path.normcase(str(root))
+        self.checked_paths = {key for key in self.checked_paths if key[0] != root_key}
         self._set_active_root(self.roots[-1] if self.roots else None)
         self.refresh_tree(select_root=self.active_root)
         self._set_status("The root was closed for this session; no files were removed.")
@@ -374,6 +600,7 @@ class LearningWorkspacePanel:
         if self.scope_var.get() == "Current root" and self.active_root in self.roots:
             roots_to_scan = [self.active_root]
         skipped = 0
+        skipped_sensitive = 0
         truncated_roots = []
         selected_iid = None
         for index, root in enumerate(self.roots):
@@ -383,7 +610,7 @@ class LearningWorkspacePanel:
             self.kind_by_iid[root_iid] = "root"
             root_label = root.name or "Workspace"
             self.tree.insert("", "end", iid=root_iid, text=f"{root_label} — {root}",
-                             values=("Selected root", "", ""), open=True)
+                             values=("", "Selected root", "", ""), open=True)
             if root not in roots_to_scan:
                 continue
             try:
@@ -394,6 +621,7 @@ class LearningWorkspacePanel:
                 skipped += 1
                 continue
             skipped += listing.skipped_links
+            skipped_sensitive += listing.skipped_sensitive
             if listing.truncated:
                 truncated_roots.append(root.name)
             grouped = {}
@@ -417,8 +645,10 @@ class LearningWorkspacePanel:
                         modified = datetime.fromtimestamp(entry.modified_ns / 1_000_000_000).astimezone().strftime("%Y-%m-%d %H:%M")
                     except (OSError, OverflowError, ValueError):
                         modified = "Unavailable"
+                    checked_key = (os.path.normcase(str(root)), os.path.normcase(str(entry.path)))
+                    checked = "[x]" if checked_key in self.checked_paths else "[ ]"
                     self.tree.insert(parent_iid, "end", iid=iid, text=entry.path.name,
-                                     values=(kind, size, modified))
+                                     values=(checked, kind, size, modified))
                     self.path_by_iid[iid] = (root, entry.path, entry.is_directory)
                     self.kind_by_iid[iid] = kind
                     if entry.is_directory:
@@ -435,13 +665,18 @@ class LearningWorkspacePanel:
             self.tree.see(selected_iid)
         elif self.active_root in self.roots:
             self.tree.selection_set(self.root_iid_by_path[self._key(self.active_root)])
-        if truncated_roots or skipped:
+        if truncated_roots or skipped or skipped_sensitive:
             details = []
             if skipped:
                 details.append(f"Skipped {skipped} inaccessible or linked entries")
+            if skipped_sensitive:
+                details.append(f"Skipped {skipped_sensitive} protected secret or credential paths")
             if truncated_roots:
                 details.append("Scan limit reached for " + ", ".join(truncated_roots))
             self._set_status("; ".join(details) + ".")
+        if hasattr(self, "toggle_row_button"):
+            state = "normal" if self.selection_mode_var.get() and self.tree.selection() else "disabled"
+            self.toggle_row_button.configure(state=state)
         self._update_controls()
 
     def _selected_path(self):
@@ -570,6 +805,24 @@ class LearningWorkspacePanel:
         if state:
             self._save_state(state)
 
+    def undo_current(self):
+        self._apply_editor_history("edit_undo", "Undo")
+
+    def redo_current(self):
+        self._apply_editor_history("edit_redo", "Redo")
+
+    def _apply_editor_history(self, method, label):
+        state = self._current_state()
+        if state is None:
+            return
+        try:
+            getattr(state["editor"], method)()
+        except (AttributeError, getattr(self.tk, "TclError", Exception)):
+            self._set_status(f"No {label.lower()} edit is available in this tab.")
+            return
+        self._sync_dirty(state)
+        self._set_status(f"{label} applied to the current editor buffer; use Save to write it.")
+
     def _resolve_unsaved(self, states, message):
         dirty = [state for state in states if self._is_dirty(state)]
         if not dirty:
@@ -625,6 +878,7 @@ class LearningWorkspacePanel:
         if not self._resolve_unsaved((state,), "Close this editor tab?"):
             return
         self._close_state_now(state)
+        self._last_editor_tab = self.editor_tabs.select()
         self._set_status("Editor tab closed.")
 
     def reload_current(self):
@@ -688,6 +942,126 @@ class LearningWorkspacePanel:
             f"Formatted valid rows; kept {len(issues)} malformed line(s) unchanged."
             if issues else "Formatted in the editor buffer; Save to write the file."
         )
+
+    def compare_current(self):
+        state = self._current_state()
+        if state is None:
+            return
+        document = state["document"]
+        try:
+            saved = workspace.open_document(document.root, document.path)
+        except (OSError, ValueError) as error:
+            self._set_status(f"Could not compare the draft with the current file; editor text is unchanged. {error}")
+            return
+        diff = workspace.diff_text(
+            saved.text, self._editor_text(state),
+            before_label=f"disk/{document.path.name}", after_label=f"draft/{document.path.name}",
+        )
+        if not diff:
+            self.messagebox.showinfo("Compare draft", "The current editor buffer matches its saved version.", parent=self._parent())
+            return
+        dialog = self.tk.Toplevel(self._parent())
+        dialog.title("Draft differences — current file to editor")
+        dialog.transient(self._parent())
+        dialog.geometry("900x600")
+        view = self.tk.Text(dialog, wrap="none", font=("Consolas", 10), undo=False)
+        scroll_y = self.ttk.Scrollbar(dialog, orient="vertical", command=view.yview)
+        scroll_x = self.ttk.Scrollbar(dialog, orient="horizontal", command=view.xview)
+        view.configure(yscrollcommand=scroll_y.set, xscrollcommand=scroll_x.set)
+        view.grid(row=0, column=0, sticky="nsew")
+        scroll_y.grid(row=0, column=1, sticky="ns")
+        scroll_x.grid(row=1, column=0, sticky="ew")
+        dialog.rowconfigure(0, weight=1)
+        dialog.columnconfigure(0, weight=1)
+        view.insert("1.0", diff)
+        view.configure(state="disabled")
+        ttk = self.ttk
+        ttk.Button(dialog, text="Close", command=dialog.destroy).grid(row=2, column=1, sticky="e", padx=6, pady=6)
+
+    def inspect_selected(self):
+        selected = self._selected_view()
+        if selected is None or selected[2]:
+            self._set_status("Select a JSON, JSONL, or learning ZIP file to inspect.")
+            return
+        root, path, _is_directory = selected
+        try:
+            report = workspace.check_file_integrity(root, path)
+        except (OSError, ValueError, UnicodeError) as error:
+            self._set_status(f"Integrity inspection failed without changing the file. {error}")
+            return
+        state = self.documents.get(self._key(path))
+        external_change = bool(
+            state and state["document"].snapshot.sha256 != report["sha256"]
+        )
+        lines = [
+            f"{report['format']} · {report['size_bytes']:,} bytes",
+            f"SHA-256: {report['sha256']}",
+            "Format/schema check: " + ("valid" if report["valid"] else "invalid"),
+        ]
+        if report["format"] == "JSONL":
+            lines.append(f"Nonblank rows: {report['record_count']:,}")
+        elif report["format"] == "JSON":
+            lines.append(f"JSON values/array records: {report['record_count']:,}")
+        if report["model"]:
+            model = report["model"]
+            actions = model["action_counts"]
+            lines.extend((
+                f"Model: {model['algorithm']} · {model['sample_count']:,} samples · "
+                f"actions left/neutral/right: {actions[-1]}/{actions[0]}/{actions[1]}",
+                "Teach quality: " + workspace.format_quality_summary(model.get("teach_quality")),
+                "The ZIP was inspected without replacing the active in-memory model.",
+            ))
+        if external_change:
+            lines.append("Disk SHA-256 differs from the open editor snapshot; reload or compare before saving.")
+        if report["issues"]:
+            lines.append("Issues: " + "; ".join(report["issues"][:8]))
+        else:
+            lines.append("Content hash and supported data format checks completed; SHA-256 does not prove authorship.")
+        self.details_var.set("\n".join(lines))
+        self._set_status(f"Inspected {path.name} without changing it.")
+
+    def analyze_workspace(self):
+        if self.active_root is None:
+            self._set_status("Select a workspace root first.")
+            return
+        try:
+            summary = workspace.summarize_workspace(self.active_root)
+        except (OSError, ValueError) as error:
+            self._set_status(f"Workspace analysis stopped without writing files. {error}")
+            return
+        counts = summary["model_action_counts"]
+        lines = [
+            f"Learning data: {summary['files_scanned']} files · {summary['bytes_scanned']:,} bytes scanned",
+            f"JSON: {summary['valid_json_files']} valid / {summary['invalid_json_files']} invalid",
+            f"JSONL: {summary['jsonl_records']} nonblank rows / {summary['jsonl_invalid_lines']} invalid rows",
+            f"Learning ZIPs: {summary['valid_models']} valid / {summary['invalid_models']} invalid · {summary['model_samples']} model samples",
+            f"ZIP action rows left/neutral/right: {counts[-1]}/{counts[0]}/{counts[1]}",
+            f"Skipped: {summary['skipped_files']} by analysis bounds · {summary['skipped_sensitive']} sensitive paths · {summary['skipped_links']} links",
+        ]
+        if summary["truncated"]:
+            lines.append("Statistics reached a file, byte, or tree-scan limit; displayed totals are partial.")
+        lines.append(self._active_model_description())
+        self.details_var.set("\n".join(lines))
+        self._set_status("Read-only workspace statistics calculated; files and model state were not changed.")
+
+    def _active_model_description(self):
+        model = self.get_model() if self.get_model is not None else None
+        if model is None or not getattr(model, "sample_count", 0):
+            return "Active model: none · Train a varied in-app Teach sample set or load a validated learning ZIP."
+        readiness = "ready" if getattr(model, "ready", False) else "not trained / insufficient action diversity"
+        source = self.get_model_source() if self.get_model_source is not None else None
+        source_label = Path(source).name if source else "in-memory Teach session"
+        actions = {-1: 0, 0: 0, 1: 0}
+        if getattr(model, "ready", False):
+            for sample in model.trained_samples():
+                actions[sample[3]] += 1
+        return (
+            f"Active model: {model.sample_count} samples · {readiness} · source {source_label} · "
+            f"left/neutral/right {actions[-1]}/{actions[0]}/{actions[1]} · no timestamp is recorded."
+        )
+
+    def update_active_model(self):
+        self.active_model_var.set(self._active_model_description())
 
     def create_file(self):
         folder = self._target_folder()
@@ -804,9 +1178,13 @@ class LearningWorkspacePanel:
 
     def move_selected(self):
         try:
-            root, source, is_directory = self._selected_path()
-            if source == root:
-                raise workspace.WorkspaceError("A selected root cannot be moved here")
+            views = self._selected_views()
+            if not views:
+                raise workspace.WorkspaceError("Select one or more files or folders to move")
+            root = views[0][0]
+            paths = tuple(view[1] for view in views)
+            if any(view[0] != root for view in views) or any(path == root for path in paths):
+                raise workspace.WorkspaceError("Move selected items from one workspace root; roots cannot be moved")
             destination = self.filedialog.askdirectory(
                 parent=self._parent(), title="Choose a destination inside the selected root",
                 initialdir=str(root), mustexist=True,
@@ -814,33 +1192,50 @@ class LearningWorkspacePanel:
             if not destination:
                 return
             destination = workspace.resolve_in_root(root, destination)
-            target_preview = destination / source.name
-            states = self._affected_states(root, source)
+            plan = workspace.plan_move_entries(root, paths, destination)
+            states_by_source = [(source, self._affected_states(root, source)) for source in paths]
+            states = list({id(state): state for _source, affected in states_by_source for state in affected}.values())
             if not self._check_relocation_states(states):
                 return
+            targets = "\n".join(f"{source}  →  {target}" for source, target in plan[:8])
+            if len(plan) > 8:
+                targets += f"\n…and {len(plan) - 8} more item(s)"
             if not self.messagebox.askyesno(
-                "Confirm move", f"Move:\n{source}\n\nInto:\n{destination}\n\nExisting items are never overwritten.",
+                "Confirm move", f"Move {len(paths)} item(s) within the selected root?\n\n{targets}\n\nExisting items are never overwritten. A failed batch is rolled back.",
                 parent=self._parent(),
             ):
                 return
-            target = workspace.move_entry(root, source, destination)
-            self._rebase_states(source, target, states)
-            self.refresh_tree()
-            self._set_status(f"Moved to {target}.")
+            moved = workspace.move_entries(root, paths, destination)
+            for source, target, affected in zip(paths, moved, (item[1] for item in states_by_source)):
+                self._rebase_states(source, target, affected)
+            self.checked_paths.clear()
+            self.refresh_tree(select_root=root)
+            self._set_status(f"Moved {len(moved)} item(s). Existing paths were not overwritten.")
         except (OSError, ValueError) as error:
             self._set_status(str(error))
 
     def delete_selected(self):
         try:
-            root, path, is_directory = self._selected_path()
-            if path == root:
-                raise workspace.WorkspaceError("A selected root cannot be deleted")
-            states = self._affected_states(root, path)
+            views = self._selected_views()
+            if not views:
+                raise workspace.WorkspaceError("Select one or more files or folders to move to recovery")
+            root = views[0][0]
+            paths = workspace.plan_trash_entries(root, tuple(view[1] for view in views))
+            if any(view[0] != root or view[1] == root for view in views):
+                raise workspace.WorkspaceError("Delete selected items from one workspace root; roots cannot be deleted")
+            states = list({
+                id(state): state
+                for path in paths
+                for state in self._affected_states(root, path)
+            }.values())
             if not all(self._current_path_for_state(state) for state in states):
                 return
+            preview = "\n".join(str(path) for path in paths[:8])
+            if len(paths) > 8:
+                preview += f"\n…and {len(paths) - 8} more item(s)"
             if not self.messagebox.askyesno(
                 "Move to recoverable workspace trash?",
-                f"Move this item to a recovery folder? It will not be permanently deleted.\n\n{path}\n\nUse Undo delete in this root to restore it.",
+                f"Move {len(paths)} item(s) to the recovery folder? Nothing is permanently deleted.\n\n{preview}\n\nA failed batch is rolled back. Use Recycle bin to restore individual items or Undo delete for the latest batch.",
                 parent=self._parent(),
             ):
                 return
@@ -851,11 +1246,12 @@ class LearningWorkspacePanel:
                 return
             if not all(self._current_path_for_state(state) for state in states):
                 return
-            trashed = workspace.trash_entry(root, path)
+            trashed = workspace.trash_entries(root, paths)
+            self.checked_paths.clear()
             for state in tuple(states):
                 self._close_state_now(state)
-            self.refresh_tree()
-            self._set_status(f"Moved {trashed} to recoverable workspace trash. Use Undo delete to restore it.")
+            self.refresh_tree(select_root=root)
+            self._set_status(f"Moved {len(trashed)} item(s) to recoverable workspace trash; no data was permanently deleted.")
         except (OSError, ValueError) as error:
             self._set_status(str(error))
 
@@ -866,6 +1262,107 @@ class LearningWorkspacePanel:
             restored = workspace.undo_last_delete(self.active_root)
             self.refresh_tree(select_root=self.active_root)
             self._set_status(f"Restored {restored}; no existing path was overwritten.")
+        except (OSError, ValueError) as error:
+            self._set_status(str(error))
+
+    def open_recycle_bin(self):
+        if self.active_root is None:
+            self._set_status("Select a workspace root first.")
+            return
+        root = self.active_root
+        dialog = self.tk.Toplevel(self._parent())
+        dialog.title(f"Recycle bin — {root.name}")
+        dialog.transient(self._parent())
+        dialog.geometry("760x420")
+        dialog.columnconfigure(0, weight=1)
+        dialog.rowconfigure(0, weight=1)
+        columns = ("kind", "deleted")
+        tree = self.ttk.Treeview(dialog, columns=columns, show=("tree", "headings"), selectmode="browse")
+        tree.heading("#0", text="Original path")
+        tree.heading("kind", text="Item")
+        tree.heading("deleted", text="Moved to recovery")
+        tree.column("#0", width=390, stretch=True)
+        tree.column("kind", width=100, stretch=False)
+        tree.column("deleted", width=190, stretch=False)
+        tree.grid(row=0, column=0, sticky="nsew", padx=8, pady=8)
+        scroll = self.ttk.Scrollbar(dialog, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=scroll.set)
+        scroll.grid(row=0, column=1, sticky="ns", pady=8)
+        feedback = self.tk.StringVar(value="Items are recoverable. This view has no permanent-delete action.")
+        self.ttk.Label(dialog, textvariable=feedback, wraplength=700, justify="left").grid(
+            row=1, column=0, columnspan=2, sticky="ew", padx=8,
+        )
+        items_by_id = {}
+
+        def refresh_items():
+            tree.delete(*tree.get_children(""))
+            items_by_id.clear()
+            try:
+                items = workspace.list_recoverable_deletions(root)
+            except (OSError, ValueError) as error:
+                feedback.set(f"Could not read recovery metadata. {error}")
+                return
+            for index, item in enumerate(items):
+                iid = f"recovery-{index}"
+                try:
+                    moved_at = datetime.fromtimestamp(item["deleted_ns"] / 1_000_000_000).astimezone().strftime("%Y-%m-%d %H:%M:%S")
+                except (OSError, OverflowError, ValueError):
+                    moved_at = "Unavailable"
+                tree.insert("", "end", iid=iid, text=item["relative_path"],
+                            values=("Folder" if item["is_directory"] else "File", moved_at))
+                items_by_id[iid] = item
+            feedback.set(f"{len(items)} recoverable item(s). Restore is explicit; files are never overwritten.")
+
+        def restore_selected():
+            selected = tree.selection()
+            if not selected or selected[0] not in items_by_id:
+                feedback.set("Select a recovery item to restore.")
+                return
+            item = items_by_id[selected[0]]
+            try:
+                restored = workspace.restore_recoverable_item(
+                    root, item["bucket_id"], item["relative_path"],
+                )
+            except (OSError, ValueError) as error:
+                feedback.set(f"Restore stopped; the recovery item remains available. {error}")
+                return
+            refresh_items()
+            self.refresh_tree(select_root=root)
+            feedback.set(f"Restored {restored}; no existing path was overwritten.")
+
+        actions = self.ttk.Frame(dialog, style="Panel.TFrame")
+        actions.grid(row=2, column=0, columnspan=2, sticky="ew", padx=8, pady=8)
+        self.ttk.Button(actions, text="Restore selected", command=restore_selected).pack(side="left")
+        self.ttk.Button(actions, text="Close", command=dialog.destroy).pack(side="right")
+        refresh_items()
+
+    def export_selected(self):
+        try:
+            views = self._selected_views()
+            if not views:
+                raise workspace.WorkspaceError("Select one or more files or folders to export")
+            root = views[0][0]
+            if any(view[0] != root or view[1] == root for view in views):
+                raise workspace.WorkspaceError("Export selected items from one workspace root")
+            paths = tuple(view[1] for view in views)
+            destination = self.filedialog.askdirectory(
+                parent=self._parent(), title="Choose an empty local folder for exported copies",
+                mustexist=True,
+            )
+            if not destination:
+                return
+            plan = workspace.plan_export_entries(root, paths, destination)
+            preview = "\n".join(str(plan.destination / item.name) for item in plan.items[:8])
+            if len(plan.items) > 8:
+                preview += f"\n…and {len(plan.items) - 8} more item(s)"
+            if not self.messagebox.askyesno(
+                "Confirm batch export",
+                f"Copy {len(plan.items)} item(s) to this local folder?\n\n{preview}\n\nExisting items are never overwritten; a failed batch is rolled back.",
+                parent=self._parent(),
+            ):
+                return
+            exported = workspace.execute_export_plan(plan)
+            self._set_status(f"Exported {len(exported)} item(s) as copies. Workspace originals were unchanged.")
         except (OSError, ValueError) as error:
             self._set_status(str(error))
 
@@ -880,13 +1377,15 @@ class LearningWorkspacePanel:
             )
             if not source:
                 return
-            target_preview = folder / Path(source).name
+            plan = workspace.plan_import_entries(root, (source,), folder)
+            target_preview = plan.destination / plan.items[0].name
             if not self.messagebox.askyesno(
                 "Confirm import", f"Copy from:\n{source}\n\nInto:\n{target_preview}\n\nExisting files are never overwritten.",
                 parent=self._parent(),
             ):
+                self._set_status("Import cancelled; the source and workspace were unchanged.")
                 return
-            target = workspace.import_file(root, source, folder)
+            target = workspace.execute_import_plan(plan)[0]
             self.refresh_tree()
             self._set_status(f"Imported a copy to {target}.")
         except (OSError, ValueError) as error:
@@ -900,17 +1399,46 @@ class LearningWorkspacePanel:
             source = self.filedialog.askdirectory(parent=self._parent(), title="Choose a folder to copy", mustexist=True)
             if not source:
                 return
-            target_preview = folder / Path(source).name
+            plan = workspace.plan_import_entries(root, (source,), folder)
+            target_preview = plan.destination / plan.items[0].name
             if not self.messagebox.askyesno(
                 "Confirm folder import", f"Copy folder from:\n{source}\n\nInto:\n{folder}\n\nDestination:\n{target_preview}\n\nExisting items are never overwritten.",
                 parent=self._parent(),
             ):
+                self._set_status("Folder import cancelled; the source and workspace were unchanged.")
                 return
-            target = workspace.import_folder(root, source, folder)
+            target = workspace.execute_import_plan(plan)[0]
             self.refresh_tree()
             self._set_status(f"Imported folder copy to {target}.")
         except (OSError, ValueError) as error:
             self._set_status(str(error))
+
+    def handle_drop(self, paths):
+        """Preview and copy native Explorer drops into the selected workspace folder."""
+        try:
+            root = self.active_root
+            folder = self._target_folder()
+            if root is None or folder is None:
+                raise workspace.WorkspaceError("Select an explicitly chosen workspace root before dropping files")
+            plan = workspace.plan_import_entries(root, paths, folder)
+            targets = "\n".join(str(plan.destination / item.name) for item in plan.items[:8])
+            if len(plan.items) > 8:
+                targets += f"\n…and {len(plan.items) - 8} more item(s)"
+            approved = self.messagebox.askyesno(
+                "Copy local files into workspace?",
+                f"Copy {len(plan.items)} local item(s) into:\n{plan.destination}\n\n{targets}\n\nOnly UTF-8 JSON/JSONL and validated Signal Catch ZIPs are accepted. Folder imports reject secrets, links, unsupported files, and conflicts. Sources are never moved. A failed batch is rolled back.",
+                parent=self._parent(),
+            )
+            if not approved:
+                self._set_status("Drop cancelled; sources and workspace files were unchanged.")
+                return False
+            imported = workspace.execute_import_plan(plan)
+            self.refresh_tree(select_root=root)
+            self._set_status(f"Copied {len(imported)} dropped item(s) into {plan.destination}; source files remain in place.")
+            return True
+        except (OSError, ValueError, TypeError) as error:
+            self._set_status(f"Drop rejected; no workspace files were changed. {error}")
+            return False
 
     def export_file_dialog(self):
         try:

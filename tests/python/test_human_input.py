@@ -5,7 +5,9 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src" / "python"))
-from shadowplayer_worker.human_input import HumanInputTimeline
+from shadowplayer_worker.human_input import (
+    HumanInputTimeline, format_quality_summary,
+)
 
 
 class HumanInputTests(unittest.TestCase):
@@ -57,6 +59,14 @@ class HumanInputTests(unittest.TestCase):
         following_frame = timeline.sample(3.06, -74, 120)
         self.assertEqual((following_frame.action, following_frame.events), (0, ()))
         self.assertEqual((timeline.event_count, timeline.sample_count), (2, 3))
+        self.assertEqual(timeline.quality_summary, {
+            "schema": "shadowplayer-teach-quality/1",
+            "observations": 3,
+            "direction_labels": 1,
+            "merged_short_press_intervals": 0,
+            "merged_short_press_extra_taps": 0,
+            "ambiguous_skipped_intervals": 0,
+        })
 
     def test_opposite_unobserved_taps_in_one_interval_remain_ambiguous(self):
         timeline = HumanInputTimeline()
@@ -69,6 +79,41 @@ class HumanInputTests(unittest.TestCase):
         self.assertEqual(sample.action, 0)
         self.assertEqual(len(sample.events), 4)
         self.assertEqual(timeline.sample_count, 2)
+        self.assertEqual(timeline.quality_summary["direction_labels"], 0)
+        self.assertEqual(timeline.quality_summary["ambiguous_skipped_intervals"], 1)
+
+    def test_quality_counts_merges_extra_same_direction_taps_and_skips_ambiguity(self):
+        timeline = HumanInputTimeline()
+        timeline.activate()
+        timeline.sample(5.00, 0, 100)
+        for down, up in ((5.01, 5.02), (5.03, 5.04), (5.05, 5.06)):
+            timeline.record_key("Right", True, down)
+            timeline.record_key("Right", False, up)
+        merged = timeline.sample(5.07, 2, 100)
+        self.assertEqual(merged.action, 1)
+        self.assertEqual(merged.merged_short_press_extra_taps, 2)
+        self.assertFalse(merged.ambiguous_short_press_interval_skipped)
+
+        for offset, key in ((0.01, "Left"), (0.03, "Right")):
+            timeline.record_key(key, True, 5.08 + offset)
+            timeline.record_key(key, False, 5.09 + offset)
+        ambiguous = timeline.sample(5.12, 0, 100)
+        self.assertEqual(ambiguous.action, 0)
+        self.assertTrue(ambiguous.ambiguous_short_press_interval_skipped)
+
+        summary = timeline.quality_summary
+        self.assertEqual(summary, {
+            "schema": "shadowplayer-teach-quality/1",
+            "observations": 3,
+            "direction_labels": 1,
+            "merged_short_press_intervals": 1,
+            "merged_short_press_extra_taps": 2,
+            "ambiguous_skipped_intervals": 1,
+        })
+        text = format_quality_summary(summary)
+        self.assertIn("3 observation rows", text)
+        self.assertIn("2 extra taps folded into one label", text)
+        self.assertIn("1 ambiguous opposite-direction capture interval skipped as neutral", text)
 
     def test_new_short_tap_after_a_held_key_was_observed_is_preserved(self):
         timeline = HumanInputTimeline()
@@ -99,6 +144,8 @@ class HumanInputTests(unittest.TestCase):
         timeline.activate()
         fresh = timeline.sample(5.00, 20, 100)
         self.assertEqual((fresh.action, fresh.events), (0, ()))
+        self.assertEqual(timeline.quality_summary["observations"], 1)
+        self.assertEqual(timeline.quality_summary["direction_labels"], 0)
 
     def test_simultaneous_opposite_keys_and_repeat_events(self):
         timeline = HumanInputTimeline()
@@ -109,6 +156,7 @@ class HumanInputTests(unittest.TestCase):
         sample = timeline.sample(2.01, 0, 100)
         self.assertEqual(sample.action, 0)
         self.assertEqual(len(sample.events), 2)
+        self.assertEqual(timeline.quality_summary["ambiguous_skipped_intervals"], 1)
 
     def test_invalid_or_out_of_order_events_are_rejected(self):
         timeline = HumanInputTimeline()
@@ -129,6 +177,8 @@ class HumanInputTests(unittest.TestCase):
         for index in range(timeline.SAMPLE_CAPACITY + 10):
             timeline.sample(index + 1.0, 0, 100)
         self.assertEqual(timeline.sample_count, timeline.SAMPLE_CAPACITY)
+        self.assertEqual(timeline.quality_summary["observations"], timeline.SAMPLE_CAPACITY)
+        self.assertEqual(timeline.quality_summary["direction_labels"], 0)
 
 
 if __name__ == "__main__":

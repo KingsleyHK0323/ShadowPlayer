@@ -1,6 +1,7 @@
 """Offline tests for bounded local learning-workspace operations. OpenAI-Codex."""
 
 import hashlib
+import ast
 import json
 import os
 from pathlib import Path
@@ -14,26 +15,40 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src" / "python"))
 from shadowplayer_worker.learning_workspace import (
     WorkspaceConflict,
     WorkspaceError,
+    check_file_integrity,
     create_file,
     create_folder,
+    diff_text,
+    export_entries,
     export_folder,
     export_file,
+    execute_import_plan,
     format_document_text,
     has_recoverable_deletions,
     import_folder,
+    import_entries,
     import_file,
+    list_recoverable_deletions,
+    move_entries,
     move_entry,
     normalize_root,
     open_document,
+    plan_import_entries,
     rename_entry,
+    restore_recoverable_item,
     resolve_in_root,
     save_document,
     scan_workspace,
     sort_entries,
+    summarize_workspace,
+    trash_entries,
     trash_entry,
     undo_last_delete,
     validate_document_text,
 )
+from shadowplayer_worker import learning_package as package
+from shadowplayer_worker import learning_workspace as workspace_api
+from shadowplayer_worker import learning_workspace_drop as drop_api
 from shadowplayer_worker.learning_workspace_ui import LearningWorkspacePanel
 
 
@@ -358,6 +373,7 @@ class LearningWorkspaceTests(unittest.TestCase):
                    for label in action_labels}
         panel = object.__new__(LearningWorkspacePanel)
         panel.tree = tree
+        panel.selection_mode_var = SimpleNamespace(get=lambda: False)
         panel.action_buttons = buttons
         panel.context_menu = None
         panel.tk = SimpleNamespace(Menu=lambda parent, tearoff: menu_instances.append(FakeMenu(parent, tearoff)) or menu_instances[-1])
@@ -401,6 +417,7 @@ class LearningWorkspaceTests(unittest.TestCase):
         menu_instances = []
         panel = object.__new__(LearningWorkspacePanel)
         panel.tree = tree
+        panel.selection_mode_var = SimpleNamespace(get=lambda: False)
         panel.action_buttons = {}
         panel.tk = SimpleNamespace(Menu=lambda *args, **kwargs: menu_instances.append((args, kwargs)))
         selected_at_update = []
@@ -413,6 +430,479 @@ class LearningWorkspaceTests(unittest.TestCase):
         self.assertEqual(tree.selection(), ())
         self.assertEqual(selected_at_update, [()])
         self.assertEqual(menu_instances, [])
+
+    def test_selection_mode_uses_only_visible_checked_rows(self):
+        visible_a = self.root / "a.json"
+        visible_b = self.root / "b.json"
+        focused_unchecked = self.root / "focus.json"
+        hidden_checked = self.root / "filtered.json"
+        views = {
+            "root": (self.root, self.root, True),
+            "a": (self.root, visible_a, False),
+            "b": (self.root, visible_b, False),
+            "focus": (self.root, focused_unchecked, False),
+        }
+        selection = ["focus"]
+        mode = [True]
+        panel = object.__new__(LearningWorkspacePanel)
+        panel.tree = SimpleNamespace(selection=lambda: tuple(selection))
+        panel.selection_mode_var = SimpleNamespace(get=lambda: mode[0])
+        panel.path_by_iid = views
+        panel.checked_paths = {
+            (os.path.normcase(str(self.root)), os.path.normcase(str(visible_a))),
+            (os.path.normcase(str(self.root)), os.path.normcase(str(visible_b))),
+            (os.path.normcase(str(self.root)), os.path.normcase(str(hidden_checked))),
+        }
+
+        checked = panel._selected_views()
+        self.assertEqual(tuple(item[1] for item in checked), (visible_a, visible_b))
+        self.assertNotIn(focused_unchecked, tuple(item[1] for item in checked))
+
+        panel.checked_paths.clear()
+        self.assertEqual(panel._selected_views(), ())
+
+        mode[0] = False
+        selection[:] = ["a", "focus"]
+        self.assertEqual(
+            tuple(item[1] for item in panel._selected_views()),
+            (visible_a, focused_unchecked),
+        )
+
+        mode[0] = True
+        panel.checked_paths = {
+            (os.path.normcase(str(self.root)), os.path.normcase(str(visible_a))),
+            (os.path.normcase(str(self.root)), os.path.normcase(str(visible_b))),
+        }
+        selection[:] = ["focus"]
+        self.assertEqual(tuple(item[1] for item in panel._selected_views()), (visible_a, visible_b))
+
+    def test_unified_diff_marks_missing_final_newline(self):
+        result = diff_text('{"before":1}', '{"after":2}\n')
+        self.assertIn('-{"before":1}\n\\ No newline at end of file\n', result)
+        self.assertIn('+{"after":2}\n', result)
+        self.assertLess(result.index('\\ No newline at end of file'), result.index('+{"after":2}'))
+
+        both_missing = diff_text("before", "after")
+        self.assertEqual(both_missing.count("\\ No newline at end of file"), 2)
+        self.assertIn("-before\n\\ No newline at end of file\n+after\n\\ No newline at end of file\n", both_missing)
+
+    def test_compare_action_reads_the_current_saved_file(self):
+        source = Path(__file__).resolve().parents[2] / "src" / "python" / "shadowplayer_worker" / "learning_workspace_ui.py"
+        tree = ast.parse(source.read_text(encoding="utf-8"))
+        panel = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "LearningWorkspacePanel")
+        compare = next(node for node in panel.body if isinstance(node, ast.FunctionDef) and node.name == "compare_current")
+        calls = {
+            node.func.attr for node in ast.walk(compare)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+        }
+        self.assertIn("open_document", calls)
+        self.assertIn("diff_text", calls)
+
+    def test_unsaved_tab_cancel_keeps_draft_and_restores_previous_tab(self):
+        class FakeEditor:
+            def __init__(self, text):
+                self.text = text
+
+            def get(self, _start, _end):
+                return self.text
+
+        class FakeTabs:
+            def __init__(self):
+                self.current = "new-tab"
+
+            def select(self):
+                return self.current
+
+        panel = object.__new__(LearningWorkspacePanel)
+        first_editor = FakeEditor("unsaved draft")
+        document = SimpleNamespace(text="saved text")
+        panel.states_by_tab = {"old-tab": {"editor": first_editor, "document": document}}
+        panel.editor_tabs = FakeTabs()
+        panel._last_editor_tab = "old-tab"
+        panel._tab_switching = False
+        panel.messagebox = SimpleNamespace(askyesnocancel=lambda *args, **kwargs: None)
+        panel._parent = lambda: None
+        restored = []
+        panel._restore_editor_tab = restored.append
+
+        panel._editor_tab_changed()
+
+        self.assertEqual(first_editor.text, "unsaved draft")
+        self.assertEqual(restored, ["old-tab"])
+        self.assertEqual(panel._last_editor_tab, "old-tab")
+
+    def test_close_or_page_leave_cancel_preserves_multiple_drafts(self):
+        class FakeEditor:
+            def __init__(self, text):
+                self.text = text
+
+            def get(self, _start, _end):
+                return self.text
+
+        first = {"editor": FakeEditor("draft one"), "document": SimpleNamespace(text="saved one")}
+        second = {"editor": FakeEditor("draft two"), "document": SimpleNamespace(text="saved two")}
+        panel = object.__new__(LearningWorkspacePanel)
+        panel.documents = {"one": first, "two": second}
+        panel.messagebox = SimpleNamespace(askyesnocancel=lambda *args, **kwargs: None)
+        panel._parent = lambda: None
+
+        self.assertFalse(panel.confirm_pending_changes())
+        self.assertEqual(first["editor"].text, "draft one")
+        self.assertEqual(second["editor"].text, "draft two")
+
+    def test_visible_undo_and_redo_call_the_current_editor_history(self):
+        class FakeEditor:
+            def __init__(self):
+                self.calls = []
+
+            def edit_undo(self):
+                self.calls.append("undo")
+
+            def edit_redo(self):
+                self.calls.append("redo")
+
+        editor = FakeEditor()
+        panel = object.__new__(LearningWorkspacePanel)
+        state = {"editor": editor}
+        panel._current_state = lambda: state
+        panel._sync_dirty = lambda current: self.assertIs(current, state)
+        panel._set_status = lambda _message: None
+        panel.tk = SimpleNamespace(TclError=RuntimeError)
+
+        panel.undo_current()
+        panel.redo_current()
+
+        self.assertEqual(editor.calls, ["undo", "redo"])
+
+    def test_context_menu_is_paused_during_checkbox_batch_selection(self):
+        class FakeTree:
+            def identify_row(self, _y):
+                raise AssertionError("Context menu must not retarget checkbox batches")
+
+        messages = []
+        panel = object.__new__(LearningWorkspacePanel)
+        panel.selection_mode_var = SimpleNamespace(get=lambda: True)
+        panel.tree = FakeTree()
+        panel._set_status = messages.append
+
+        result = panel._show_context_menu(SimpleNamespace(y=12, x_root=0, y_root=0))
+
+        self.assertEqual(result, "break")
+        self.assertEqual(len(messages), 1)
+        self.assertIn("checked rows", messages[0])
+
+    def test_manual_import_cancel_preserves_source_and_destination_hashes(self):
+        source = self.base / "manual.json"
+        source.write_bytes(b'{"manual":true}')
+        source_hash = hashlib.sha256(source.read_bytes()).hexdigest()
+        messages = []
+        panel = object.__new__(LearningWorkspacePanel)
+        panel.active_root = self.root
+        panel._target_folder = lambda: self.root
+        panel.filedialog = SimpleNamespace(askopenfilename=lambda **kwargs: str(source))
+        panel.messagebox = SimpleNamespace(askyesno=lambda *args, **kwargs: False)
+        panel._parent = lambda: None
+        panel._set_status = messages.append
+
+        panel.import_file_dialog()
+
+        self.assertEqual(hashlib.sha256(source.read_bytes()).hexdigest(), source_hash)
+        self.assertEqual(tuple(self.root.iterdir()), ())
+        self.assertIn("cancelled", messages[-1].casefold())
+
+    def test_drop_cancel_preserves_all_source_hashes_and_workspace(self):
+        sources = []
+        source_hashes = {}
+        for name, payload in (("one.json", b'{"one":1}'), ("two.jsonl", b'{"two":2}\n')):
+            source = self.base / name
+            source.write_bytes(payload)
+            sources.append(source)
+            source_hashes[source] = hashlib.sha256(payload).hexdigest()
+
+        messages = []
+        panel = object.__new__(LearningWorkspacePanel)
+        panel.active_root = self.root
+        panel._target_folder = lambda: self.root
+        panel.messagebox = SimpleNamespace(askyesno=lambda *args, **kwargs: False)
+        panel._parent = lambda: None
+        panel._set_status = messages.append
+
+        self.assertFalse(panel.handle_drop(tuple(sources)))
+        self.assertEqual(
+            {path: hashlib.sha256(path.read_bytes()).hexdigest() for path in sources},
+            source_hashes,
+        )
+        self.assertEqual(tuple(self.root.iterdir()), ())
+        self.assertIn("cancelled", messages[-1].casefold())
+
+    def test_import_source_change_after_preflight_leaves_no_partial_batch(self):
+        first = self.base / "first.json"
+        second = self.base / "second.json"
+        first.write_bytes(b'{"version":1}')
+        second.write_bytes(b'{"version":1}')
+        plan = plan_import_entries(self.root, (first, second), self.root)
+        original_hashes = {
+            path: hashlib.sha256(path.read_bytes()).hexdigest() for path in (first, second)
+        }
+        second.write_bytes(b'{"version":2}')
+        changed_hash = hashlib.sha256(second.read_bytes()).hexdigest()
+
+        with self.assertRaises(WorkspaceConflict):
+            execute_import_plan(plan)
+
+        self.assertEqual(tuple(self.root.iterdir()), ())
+        self.assertFalse(any(path.name.startswith(".shadowplayer-transfer-") for path in self.root.iterdir()))
+        self.assertEqual(hashlib.sha256(first.read_bytes()).hexdigest(), original_hashes[first])
+        self.assertEqual(hashlib.sha256(second.read_bytes()).hexdigest(), changed_hash)
+
+    def test_batch_import_commit_failure_rolls_back_without_overwrite(self):
+        sources = []
+        source_hashes = {}
+        for name in ("one.json", "two.json"):
+            source = self.base / name
+            source.write_text(json.dumps({"source": name}), encoding="utf-8")
+            sources.append(source)
+            source_hashes[source] = hashlib.sha256(source.read_bytes()).hexdigest()
+        plan = plan_import_entries(self.root, sources, self.root)
+        original_rename = os.rename
+
+        def fail_second_commit(source, destination):
+            if Path(destination).name == "two.json":
+                raise OSError("synthetic second commit failure")
+            return original_rename(source, destination)
+
+        with patch.object(workspace_api.os, "rename", side_effect=fail_second_commit):
+            with self.assertRaisesRegex(OSError, "synthetic second commit failure"):
+                execute_import_plan(plan)
+
+        self.assertEqual(tuple(self.root.iterdir()), ())
+        self.assertEqual(
+            {path: hashlib.sha256(path.read_bytes()).hexdigest() for path in sources},
+            source_hashes,
+        )
+
+    def test_batch_move_failure_rolls_back_original_bytes(self):
+        source_a = self.root / "a.json"
+        source_b = self.root / "b.json"
+        source_a.write_bytes(b'{"a":1}')
+        source_b.write_bytes(b'{"b":2}')
+        destination = self.root / "destination"
+        destination.mkdir()
+        hashes = {path: hashlib.sha256(path.read_bytes()).hexdigest() for path in (source_a, source_b)}
+        original_rename = os.rename
+
+        def fail_second_stage(source, target):
+            if Path(source) == source_b and Path(target).name.startswith("item-"):
+                raise OSError("synthetic second move failure")
+            return original_rename(source, target)
+
+        with patch.object(workspace_api.os, "rename", side_effect=fail_second_stage):
+            with self.assertRaisesRegex(OSError, "synthetic second move failure"):
+                move_entries(self.root, (source_a, source_b), destination)
+
+        self.assertEqual({path: hashlib.sha256(path.read_bytes()).hexdigest() for path in hashes}, hashes)
+        self.assertEqual(tuple(destination.iterdir()), ())
+        self.assertFalse(any(path.name.startswith(".shadowplayer-batch-") for path in self.root.iterdir()))
+
+    def test_batch_recovery_rolls_back_and_restores_only_selected_item(self):
+        first = self.root / "first.json"
+        second = self.root / "second.json"
+        first.write_bytes(b'{"first":1}')
+        second.write_bytes(b'{"second":2}')
+        original_hashes = {path: hashlib.sha256(path.read_bytes()).hexdigest() for path in (first, second)}
+        original_rename = os.rename
+
+        def fail_second_trash(source, target):
+            if Path(source) == second:
+                raise OSError("synthetic second recovery failure")
+            return original_rename(source, target)
+
+        with patch.object(workspace_api.os, "rename", side_effect=fail_second_trash):
+            with self.assertRaisesRegex(OSError, "synthetic second recovery failure"):
+                trash_entries(self.root, (first, second))
+
+        self.assertEqual({path: hashlib.sha256(path.read_bytes()).hexdigest() for path in (first, second)}, original_hashes)
+        self.assertFalse(has_recoverable_deletions(self.root))
+
+        trash_entries(self.root, (first, second))
+        items = list_recoverable_deletions(self.root)
+        self.assertEqual({item["relative_path"] for item in items}, {"first.json", "second.json"})
+        first_item = next(item for item in items if item["relative_path"] == "first.json")
+        restored = restore_recoverable_item(self.root, first_item["bucket_id"], "first.json")
+        self.assertEqual(restored.read_bytes(), b'{"first":1}')
+        remaining = list_recoverable_deletions(self.root)
+        self.assertEqual([item["relative_path"] for item in remaining], ["second.json"])
+
+        second.write_bytes(b'{"external":true}')
+        external_hash = hashlib.sha256(second.read_bytes()).hexdigest()
+        second_item = remaining[0]
+        with self.assertRaises(FileExistsError):
+            restore_recoverable_item(self.root, second_item["bucket_id"], "second.json")
+        self.assertEqual(hashlib.sha256(second.read_bytes()).hexdigest(), external_hash)
+        self.assertEqual([item["relative_path"] for item in list_recoverable_deletions(self.root)], ["second.json"])
+
+    def test_recovery_manifest_external_change_is_never_replaced(self):
+        bucket = self.root / ".shadowplayer-trash" / "synthetic-bucket"
+        bucket.mkdir(parents=True)
+        manifest = bucket / "restore.json"
+        manifest.write_bytes(b'{"version":1}')
+        expected = manifest.read_bytes()
+        changed = b'{"version":2}'
+        manifest.write_bytes(changed)
+
+        with self.assertRaises(WorkspaceConflict):
+            workspace_api._replace_recovery_manifest(
+                manifest, {"version": 3}, expected_bytes=expected,
+            )
+
+        self.assertEqual(manifest.read_bytes(), changed)
+        self.assertEqual(tuple(path.name for path in bucket.iterdir()), ("restore.json",))
+
+    def test_batch_export_is_copy_only_refuses_overwrite_and_rolls_back(self):
+        first = self.root / "first.json"
+        second = self.root / "second.jsonl"
+        first.write_bytes(b'{"first":1}')
+        second.write_bytes(b'{"second":2}\n')
+        source_hashes = {path: hashlib.sha256(path.read_bytes()).hexdigest() for path in (first, second)}
+        destination = self.base / "exports"
+        destination.mkdir()
+        exported = export_entries(self.root, (first, second), destination)
+        self.assertEqual(tuple(path.name for path in exported), ("first.json", "second.jsonl"))
+        self.assertEqual({path: hashlib.sha256(path.read_bytes()).hexdigest() for path in (first, second)}, source_hashes)
+        exported_hashes = {path: hashlib.sha256(path.read_bytes()).hexdigest() for path in exported}
+        with self.assertRaises(FileExistsError):
+            export_entries(self.root, (first, second), destination)
+        self.assertEqual({path: hashlib.sha256(path.read_bytes()).hexdigest() for path in exported}, exported_hashes)
+
+        failing_destination = self.base / "failed-exports"
+        failing_destination.mkdir()
+        original_rename = os.rename
+
+        def fail_second_export(source, target):
+            if Path(target).name == "second.jsonl":
+                raise OSError("synthetic second export failure")
+            return original_rename(source, target)
+
+        with patch.object(workspace_api.os, "rename", side_effect=fail_second_export):
+            with self.assertRaisesRegex(OSError, "synthetic second export failure"):
+                export_entries(self.root, (first, second), failing_destination)
+        self.assertEqual(tuple(failing_destination.iterdir()), ())
+        self.assertEqual({path: hashlib.sha256(path.read_bytes()).hexdigest() for path in (first, second)}, source_hashes)
+
+    def test_sensitive_data_is_blocked_and_workspace_statistics_are_bounded(self):
+        secret = self.root / "api_token.json"
+        secret.write_text('{"token":"synthetic"}', encoding="utf-8")
+        with self.assertRaises(WorkspaceError):
+            open_document(self.root, secret)
+
+        external_folder = self.base / "import-with-secret"
+        external_folder.mkdir()
+        (external_folder / "safe.json").write_text("{}", encoding="utf-8")
+        sensitive = external_folder / "refresh_token.json"
+        sensitive.write_text('{"token":"synthetic"}', encoding="utf-8")
+        with self.assertRaises(WorkspaceError):
+            import_folder(self.root, external_folder, self.root)
+        self.assertFalse((self.root / external_folder.name).exists())
+
+        valid_json = self.root / "valid.json"
+        valid_json.write_text('{"sample":true}', encoding="utf-8")
+        invalid_jsonl = self.root / "events.jsonl"
+        invalid_jsonl.write_text('{"event":1}\nnot-json\n', encoding="utf-8")
+        policy = package.PlayStyle()
+        for index in range(20):
+            action = -1 if index < 10 else 1
+            policy.record(index, 80 * action, 5, action)
+        self.assertTrue(policy.train())
+        model = self.root / "model.zip"
+        package.save_package(policy, model)
+        model_hash = hashlib.sha256(model.read_bytes()).hexdigest()
+        invalid_zip = self.root / "broken.zip"
+        invalid_zip.write_bytes(b"not a zip")
+        invalid_zip_hash = hashlib.sha256(invalid_zip.read_bytes()).hexdigest()
+
+        json_report = check_file_integrity(self.root, valid_json)
+        jsonl_report = check_file_integrity(self.root, invalid_jsonl)
+        model_report = check_file_integrity(self.root, model)
+        broken_report = check_file_integrity(self.root, invalid_zip)
+        self.assertTrue(json_report["valid"])
+        self.assertEqual(json_report["record_count"], 1)
+        self.assertFalse(jsonl_report["valid"])
+        self.assertEqual(jsonl_report["record_count"], 2)
+        self.assertTrue(model_report["valid"])
+        self.assertEqual(model_report["model"]["sample_count"], 20)
+        self.assertEqual(sum(model_report["model"]["action_counts"].values()), 20)
+        self.assertEqual(model_report["sha256"], model_hash)
+        self.assertEqual(hashlib.sha256(model.read_bytes()).hexdigest(), model_hash)
+        self.assertFalse(broken_report["valid"])
+        self.assertEqual(hashlib.sha256(invalid_zip.read_bytes()).hexdigest(), invalid_zip_hash)
+
+        summary = summarize_workspace(self.root, max_files=2, max_bytes=1024 * 1024)
+        self.assertEqual(summary["files_scanned"], 2)
+        self.assertGreater(summary["skipped_sensitive"], 0)
+        self.assertTrue(summary["truncated"])
+
+    def test_drop_rejects_unc_and_mapped_drives_before_path_queries_and_reports_error(self):
+        class PathSpy:
+            def __new__(cls, *_args, **_kwargs):
+                raise AssertionError("Path must not be constructed for a rejected remote path")
+
+        remote_checks = []
+        with patch.object(drop_api, "Path", PathSpy):
+            for remote in (r"\\server\share\synthetic.json", r"\\?\C:\synthetic.json", r"\Device\HarddiskVolume1\synthetic.json"):
+                with self.subTest(remote=remote), self.assertRaisesRegex(ValueError, "UNC and device"):
+                    drop_api.ensure_local_drop_path(
+                        remote, platform="win32",
+                        remote_drive_check=lambda raw, platform: remote_checks.append((raw, platform)) or False,
+                    )
+            self.assertEqual(remote_checks, [])
+            with self.assertRaisesRegex(ValueError, "Mapped network drives"):
+                drop_api.ensure_local_drop_path(
+                    r"Z:\synthetic.json", platform="win32",
+                    remote_drive_check=lambda raw, platform: remote_checks.append((raw, platform)) or True,
+                )
+        self.assertEqual(remote_checks, [(r"Z:\synthetic.json", "win32")])
+
+        with patch.object(workspace_api, "Path", PathSpy):
+            with self.assertRaises(WorkspaceError):
+                workspace_api._external_source(r"\\server\share\synthetic.json")
+            with patch.object(drop_api, "_is_remote_drive", return_value=True):
+                with self.assertRaisesRegex(WorkspaceError, "Mapped network drives"):
+                    workspace_api._external_source(r"Z:\synthetic.json")
+
+        good = self.base / "local.json"
+        good.write_text("{}", encoding="utf-8")
+        self.assertEqual(
+            drop_api.normalize_drop_paths((good,), platform="win32", remote_drive_check=lambda *_: False),
+            (good,),
+        )
+
+        errors = []
+        dispatched = []
+        target = object.__new__(drop_api.NativeFileDropTarget)
+        target.platform = "win32"
+        target.on_paths = dispatched.append
+        target.on_error = errors.append
+        target.dispatch((r"\\server\share\synthetic.json",))
+        self.assertEqual(dispatched, [])
+        self.assertEqual(len(errors), 1)
+        self.assertIn("Drop rejected", errors[0])
+
+    def test_visible_learning_data_controls_are_wired_without_tk_startup(self):
+        source = (Path(__file__).resolve().parents[2] / "src" / "python" / "shadowplayer_worker" / "learning_workspace_ui.py").read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        panel = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "LearningWorkspacePanel")
+        methods = {node.name: node for node in panel.body if isinstance(node, ast.FunctionDef)}
+        for label in (
+            "Select items", "Toggle selected row", "Compare draft", "Undo edit", "Redo edit",
+            "Analyze data", "Inspect / verify", "Import file…", "Import folder…",
+            "Move selected…", "Export selected…", "Delete selected to recovery…", "Recycle bin…",
+        ):
+            self.assertIn(label, source)
+        self.assertIn("Restore selected", source)
+        self.assertIn("list_recoverable_deletions", source)
+        self.assertIn("restore_recoverable_item", source)
+        self.assertIn("checked_paths", source)
+        self.assertTrue(methods)
 
 
 if __name__ == "__main__":

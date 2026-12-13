@@ -1,5 +1,19 @@
 # Change Log
 
+## 2026-12-13 — Phase 33 Teach quality summary
+
+- Count directional-label rows, same-direction multi-tap capture intervals with no direction held at observation, extra taps folded into one label, and ambiguous opposite-direction intervals skipped as neutral. The summary uses retained observation rows and capture intervals as its units; it does not alter action labels or model training.
+- Show the numeric summary in Teach and Learning data. Add only numeric counters to version 2 learning ZIP manifests, keep version 1 ZIPs loadable, and exclude raw key events and timestamps.
+- Verify synthetic recording, training, export/reload prediction parity, legacy ZIP loading, corrupt metadata rejection, cancelled replacement, no-overwrite behavior, and package SHA-256 preservation. Run 74 offline tests; no GUI was started. <!-- OpenAI-Codex -->
+
+## 2026-12-13 — Learning data workspace safety and recovery follow-up
+
+- Add a standard-library Windows Explorer drop bridge with a visible rejection path, local-only path checks before filesystem queries, and the existing manual import alternatives. Stage batch import, move, and export; preflight recoverable batch deletion; roll back failures and preserve recovery metadata against detected external changes.
+- Make checked rows the sole batch-target source in Select items mode. Exclude filtered rows and unchecked focus, pause the right-click menu in that mode, and keep the ordinary tree selection behavior when checkbox mode is off.
+- Add bounded JSON/JSONL and learning-model statistics, SHA-256 and format inspection, current-disk-to-draft comparison, visible editor undo/redo, and a recycle-bin list with selected-item restore. Preserve malformed text editing, model package loading, no-overwrite behavior, and unsaved drafts on cancellation.
+- Correct Phase 33 ZIP validation so merged extra taps are bounded per merged interval. Reject extras `(0,1)`, `(1,256)`, and `(2,511)` while accepting the legal boundaries `(0,0)`, `(1,255)`, and `(2,510)`.
+- Run eight offline Python suites (109 tests: 108 passed, one symlink-creation test skipped for missing Windows privilege) and `git diff --check`. Tests use synthetic files and in-memory failure injection; no Tk window, native Explorer drop, game, runner, or workflow was used. <!-- OpenAI-Codex -->
+
 ## 2026-12-13 — 0.0.1 Public Beta per-user installer
 
 - Add a portable Windows Installer database builder, a per-user MSI, and a self-contained Setup EXE that embeds the exact signed MSI. The package contains the signed application working copy and `Source_Code/LICENSE`, creates a Start Menu shortcut, and registers for standard per-user uninstall.

@@ -144,6 +144,13 @@ def load_local_learning_package(path):
     return load_package(candidate)
 
 
+def confirmed_learning_candidate(current, candidate, confirmed):
+    """Keep the current model object unless replacement was explicitly confirmed."""
+    if type(confirmed) is not bool:
+        raise ValueError("Replacement confirmation must be explicit")
+    return candidate if confirmed else current
+
+
 def analyze_retained_scope(frame, api, target, source, source_rect, source_size,
                            model=None, model_source=None):
     """Analyze only a retained 480x300 crop, checking its source window twice."""
@@ -554,6 +561,7 @@ def main(argv=None):
         )
         from .play_style import PlayStyle
         from .learning_package import save_package
+        from .human_input import format_quality_summary
         from .learning_workspace_ui import LearningWorkspacePanel
         from .visual_play import main as create_embedded_play
     else:
@@ -563,6 +571,7 @@ def main(argv=None):
         )
         from play_style import PlayStyle
         from learning_package import save_package
+        from human_input import format_quality_summary
         from learning_workspace_ui import LearningWorkspacePanel
         from visual_play import main as create_embedded_play
 
@@ -993,6 +1002,7 @@ def main(argv=None):
     crop_mode = False
     model = PlayStyle()
     model_source = None
+    workspace_panel = None
     teach_controller = None
     imitate_controller = None
     learning_content = feature_page_content["learning_data"]
@@ -1000,6 +1010,9 @@ def main(argv=None):
     ttk.Label(learning_content, text="CURRENT LOCAL DEMONSTRATION", style="Section.TLabel").pack(anchor="w")
     ttk.Label(learning_content, textvariable=learning_summary, wraplength=1160,
               justify="left").pack(anchor="w", pady=(5, 10))
+    learning_quality_summary = tk.StringVar(value=format_quality_summary(None))
+    ttk.Label(learning_content, textvariable=learning_quality_summary, wraplength=1160,
+              justify="left").pack(anchor="w", pady=(0, 10))
     ttk.Label(
         learning_content,
         text="Teach samples and the nearest-neighbor model share one local ZIP. Loading replaces the in-memory model only after confirmation. Exports create a new file and preserve existing files.",
@@ -1022,6 +1035,8 @@ def main(argv=None):
     workspace_panel = LearningWorkspacePanel(
         learning_content, tk, ttk, messagebox, filedialog, simpledialog,
         lambda selected_path: load_model(selected_path),
+        get_model=lambda: model,
+        get_model_source=lambda: model_source,
     )
     ttk.Label(learning_content, textvariable=status, wraplength=1160,
               justify="left").pack(anchor="w", pady=(8, 0))
@@ -1095,11 +1110,16 @@ def main(argv=None):
         sample_count = model.sample_count if model is not None else 0
         ready = model is not None and model.ready
         source = Path(model_source).name if model_source and Path(model_source).name else "in-memory session"
+        learning_quality_summary.set(
+            format_quality_summary(getattr(model, "teach_quality", None))
+        )
         if sample_count == 0:
             learning_summary.set("No samples are stored. Start Teach to record a new in-app Signal Catch demonstration.")
         else:
             readiness = "ready to imitate" if ready else "not ready to imitate (needs at least 12 samples and two actions)"
             learning_summary.set(f"{sample_count} samples · {readiness} · Source: {source}. Screenshots are not stored.")
+        if workspace_panel is not None:
+            workspace_panel.update_active_model()
 
     def update_ai_scope_summary():
         if frame is None or source_rect is None or source_label is None:
@@ -1520,14 +1540,16 @@ def main(argv=None):
         except (OSError, ValueError, MemoryError, RuntimeError):
             home_feedback.set("The selected recent ZIP could not be loaded; no learning package was activated.")
             return
-        if model.sample_count and not messagebox.askokcancel(
+        confirmed = not model.sample_count or messagebox.askokcancel(
             "Replace local Signal Catch data",
             f"Load {loaded.sample_count} samples from {Path(entry['path']).name} and replace the current {model.sample_count} in-memory samples?",
             parent=root,
-        ):
+        )
+        candidate = confirmed_learning_candidate(model, loaded, confirmed)
+        if candidate is model:
             home_feedback.set("Learning ZIP load cancelled. The current model and samples were kept.")
             return
-        replace_learning_model(loaded, entry["path"])
+        replace_learning_model(candidate, entry["path"])
         status.set(f"Loaded local PlayStyle package ({model.sample_count} samples).")
         home_feedback.set(f"Loaded {Path(model_source).name} from Recent learning projects.")
         record_recent_project(model_source, model.sample_count)
@@ -1729,11 +1751,13 @@ def main(argv=None):
             return
         try:
             candidate = load_local_learning_package(path)
-            if model.sample_count and not messagebox.askokcancel(
+            confirmed = not model.sample_count or messagebox.askokcancel(
                 "Replace local Signal Catch data",
                 f"Load {candidate.sample_count} samples from {Path(path).name} and replace the current {model.sample_count} in-memory samples?",
                 parent=root,
-            ):
+            )
+            candidate = confirmed_learning_candidate(model, candidate, confirmed)
+            if candidate is model:
                 status.set("Learning ZIP load cancelled. The current model and samples were kept.")
                 return
             replace_learning_model(candidate, path)
@@ -2147,7 +2171,10 @@ def main(argv=None):
         saved = []
         try:
             if package_path is not None:
-                save_package(model, package_path)
+                save_package(
+                    model, package_path,
+                    quality=getattr(model, "teach_quality", None),
+                )
                 model_source = str(package_path.resolve())
                 record_recent_project(model_source, model.sample_count)
                 saved.append("learning ZIP")
@@ -2182,6 +2209,10 @@ def main(argv=None):
             imitate_controller.set_policy(updated)
         refresh_learning_summary()
         update_ai_buttons()
+
+    def game_quality_changed(summary):
+        model.teach_quality = summary
+        refresh_learning_summary()
 
     def region():
         if __package__:
@@ -2218,6 +2249,7 @@ def main(argv=None):
     teach_controller = create_embedded_play(
         feature_page_content["teach"], model, embedded_mode="Teach",
         policy_changed=game_policy_changed,
+        quality_changed=game_quality_changed,
     )
     imitate_controller = create_embedded_play(
         feature_page_content["imitate"], model, embedded_mode="Imitation",

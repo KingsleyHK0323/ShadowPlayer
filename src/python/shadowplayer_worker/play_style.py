@@ -43,6 +43,7 @@ class PlayStyle:
     def __init__(self) -> None:
         self._ticks: deque[_Sample] = deque(maxlen=self.CAPACITY)
         self._model: tuple[_Sample, ...] = ()
+        self.teach_quality = None
 
     @property
     def sample_count(self) -> int:
@@ -62,6 +63,7 @@ class PlayStyle:
     def clear(self) -> None:
         self._ticks.clear()
         self._model = ()
+        self.teach_quality = None
 
     def record(self, timestamp: float, dx: float, dy: float, action: int) -> None:
         """Record one manual tick, including idle. Use monotonic seconds."""

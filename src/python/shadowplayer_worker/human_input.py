@@ -6,6 +6,10 @@ from collections import deque
 from dataclasses import dataclass
 from math import isfinite
 
+TEACH_QUALITY_SCHEMA = "shadowplayer-teach-quality/1"
+TEACH_QUALITY_CAPACITY = 2048
+TEACH_QUALITY_MAX_EXTRA_TAPS_PER_INTERVAL = 255
+
 
 @dataclass(frozen=True)
 class InputEvent:
@@ -21,6 +25,26 @@ class AlignedSample:
     dy: float
     action: int
     events: tuple[InputEvent, ...]
+    merged_short_press_extra_taps: int = 0
+    ambiguous_short_press_interval_skipped: bool = False
+
+
+def format_quality_summary(summary):
+    """Format numeric Teach counters without exposing individual input events."""
+    if not isinstance(summary, dict) or summary.get("schema") != TEACH_QUALITY_SCHEMA:
+        return "Teach quality summary unavailable (legacy ZIP or no Teach session)."
+    merged = summary["merged_short_press_intervals"]
+    ambiguous = summary["ambiguous_skipped_intervals"]
+    merged_unit = "interval" if merged == 1 else "intervals"
+    ambiguous_unit = "interval" if ambiguous == 1 else "intervals"
+    return (
+        "Teach quality (retained observation rows / capture intervals): "
+        f"{summary['observations']} observation rows; "
+        f"{summary['direction_labels']} directional-label rows; "
+        f"{merged} {merged_unit} merged repeated same-direction short presses "
+        f"({summary['merged_short_press_extra_taps']} extra taps folded into one label); "
+        f"{ambiguous} ambiguous opposite-direction capture {ambiguous_unit} skipped as neutral."
+    )
 
 
 class HumanInputTimeline:
@@ -28,7 +52,7 @@ class HumanInputTimeline:
 
     EVENT_CAPACITY = 4096
     PENDING_CAPACITY = 512
-    SAMPLE_CAPACITY = 2048
+    SAMPLE_CAPACITY = TEACH_QUALITY_CAPACITY
 
     def __init__(self):
         self._active = False
@@ -59,6 +83,24 @@ class HumanInputTimeline:
     @property
     def samples(self):
         return tuple(self._samples)
+
+    @property
+    def quality_summary(self):
+        """Return bounded numeric counts over retained observation rows only."""
+        samples = tuple(self._samples)
+        extras = sum(sample.merged_short_press_extra_taps for sample in samples)
+        return {
+            "schema": TEACH_QUALITY_SCHEMA,
+            "observations": len(samples),
+            "direction_labels": sum(sample.action in (-1, 1) for sample in samples),
+            "merged_short_press_intervals": sum(
+                sample.merged_short_press_extra_taps > 0 for sample in samples
+            ),
+            "merged_short_press_extra_taps": extras,
+            "ambiguous_skipped_intervals": sum(
+                sample.ambiguous_short_press_interval_skipped for sample in samples
+            ),
+        }
 
     def activate(self):
         self.clear()
@@ -128,7 +170,7 @@ class HumanInputTimeline:
             raise ValueError("Observation timestamps must increase")
         included = []
         press_since_neutral = set()
-        completed_taps = set()
+        completed_taps = {}
         while self._pending and self._pending[0].timestamp <= timestamp:
             event = self._pending.popleft()
             included.append(event)
@@ -139,14 +181,23 @@ class HumanInputTimeline:
             else:
                 if event.key in self._observed:
                     if event.key in press_since_neutral:
-                        completed_taps.add(event.key)
+                        completed_taps[event.key] = completed_taps.get(event.key, 0) + 1
                         press_since_neutral.discard(event.key)
                 self._observed.discard(event.key)
         action = int("Right" in self._observed) - int("Left" in self._observed)
+        merged_extra_taps = 0
+        ambiguous_interval_skipped = False
         if not self._observed and len(completed_taps) == 1:
-            key = next(iter(completed_taps))
+            key, tap_count = next(iter(completed_taps.items()))
             action = 1 if key == "Right" else -1
-        sample = AlignedSample(timestamp, float(dx), float(dy), action, tuple(included))
+            merged_extra_taps = max(0, tap_count - 1)
+        elif (("Left" in self._observed and "Right" in self._observed)
+              or (not self._observed and len(completed_taps) > 1)):
+            ambiguous_interval_skipped = True
+        sample = AlignedSample(
+            timestamp, float(dx), float(dy), action, tuple(included),
+            merged_extra_taps, ambiguous_interval_skipped,
+        )
         self._samples.append(sample)
         self._last_sample_at = timestamp
         return sample
