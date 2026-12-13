@@ -59,7 +59,7 @@ for (const file of appScreens) {
   if (["app-ui/teach.html", "app-ui/imitate.html", "app-ui/ai-assist.html"].includes(file)) {
     assert.match(html, /feature-pages\.js\?v=20261213-task7-8-fixes-1/, `${file} must load the current feature-page behavior.`);
   }
-  assert.match(html, /mobile-nav\.css\?v=20261213-task7-8-fixes-1/, `${file} must load the responsive menu layout.`);
+  assert.match(html, /mobile-nav\.css\?v=20261213-touch-targets-1/, `${file} must load the current responsive menu layout.`);
   assert.match(html, /class="mobile-nav-toggle"[^>]*data-mobile-nav-toggle[^>]*aria-controls="([^"]+)"[^>]*aria-expanded="false"[^>]*aria-label="Menu"/,
     `${file} must provide an accessible collapsed navigation control.`);
   assertNamedLinks(html, file);
@@ -82,6 +82,11 @@ for (const file of appScreens) {
     assert.ok(name, `${file} contains a feature link without an accessible name.`);
   }
 }
+
+const learningDataScreen = read("app-ui/learning-data.html");
+assert.match(learningDataScreen, /learning-data\.css\?v=20261213-touch-targets-1/, "Learning data must load its current touch-target rules.");
+assert.match(learningDataScreen, /class="ld-tree-quick-entry" href="#ld-tree-heading" data-i18n="Folder tree"/, "Learning data must expose its translated quick link to the tree.");
+assert.match(learningDataScreen, /id="ld-tree-heading" tabindex="-1"/, "The tree quick link target must accept focus.");
 
 const guideSlugs = guidePages.map((file) => path.basename(file, ".html"));
 assert.deepEqual([...incomingGuides].sort(), [...guideSlugs].sort(), "Each of the 17 guides needs an app-screen entry link.");

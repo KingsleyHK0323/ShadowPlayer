@@ -130,6 +130,7 @@ function check(condition, message) {
     const file = "assets/locales/" + locale + ".json";
     const messages = JSON.parse(read(file)).messages;
     assert.deepEqual(Object.keys(messages).sort(), Object.keys(source).sort(), locale + " key parity");
+    assert.ok(messages["Folder tree"], locale + " has a translated tree quick-link label");
     for (const key of Object.keys(source)) assert.equal(tokenList(messages[key]), tokenList(source[key]), locale + " placeholder parity: " + key);
   }
   check(source["This action includes the selected folder and these contained sample items:"].endsWith(":"), "third requested source key retains its colon");
@@ -237,9 +238,16 @@ function check(condition, message) {
   check(clickHandler.includes("item?.kind === \"folder\"") && !clickHandler.includes("preventDefault()"), "folder clicks allow native disclosure toggling");
   const landscape = read("app-ui/mobile-nav.css");
   check(landscape.includes(".workspace > .inspector { grid-template-columns: minmax(0, 1fr);"), "short landscape avoids nested inspector columns");
+  check(landscape.includes(".app-window .session-actions .sample-view-field { grid-column: 1 / -1; min-inline-size: 0; display: grid;"), "sample-view field spans the full action row at every breakpoint");
+  check(landscape.includes(".app-window .session-actions .sample-view-field select { box-sizing: border-box; inline-size: 100%; max-inline-size: 100%; min-inline-size: 0; min-block-size: 44px; }"), "sample-view select remains contained and touch-sized at every breakpoint");
+  check(landscape.includes(".app-window [data-scope-toggle] { min-inline-size: 44px; min-block-size: 44px; }"), "coarse-pointer scope control has a 44px target");
+  check(landscape.includes(".app-window :is(select, input[type=\"search\"]) { box-sizing: border-box; min-inline-size: 0; max-inline-size: 100%; min-block-size: 44px; }"), "narrow app selectors and search fields have contained 44px targets");
   const dataCss = read("app-ui/learning-data.css");
   check(dataCss.includes(".ld-root-button, body[data-learning-data] .ld-tree-item { width: 100%; min-width: 0; min-height: 44px"), "learning-data tree rows retain the 44px rule");
+  check(dataCss.includes(".ld-recycle > summary { min-height: 44px;"), "recycle-bin disclosure reaches 44px");
+  check(dataCss.includes(".ld-format-note > summary { min-height: 44px;"), "learning ZIP disclosure reaches 44px");
   check(/\.ld-search-disclosure \{ order: 2; \}[\s\S]*?\.ld-split-workspace \{ order: 4; \}[\s\S]*?\.ld-toolbar \{ order: 6; \}/.test(dataCss), "mobile layout brings search and the tree/editor ahead of the action toolbar");
+  check(landscape.includes("body[data-learning-data] .feature-locale-row { flex-direction: row; flex-wrap: wrap; align-items: center; }"), "tree quick link shares the existing mobile locale row");
   check(dataCss.includes(".ld-dialog-impact:not([hidden])"), "folder deletion lists its contained items");
 }
 

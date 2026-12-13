@@ -9,7 +9,7 @@ body[data-learning-data] .ld-settings summary { min-height: 44px; padding: 9px 7
 body[data-learning-data] .ld-settings p { margin: 0; padding: 0 7px 9px; color: var(--muted); font-size: 10px; line-height: 1.5; overflow-wrap: anywhere; }
 body[data-learning-data] .ld-workspace { min-width: 0; padding: clamp(10px, 1.5vw, 18px); display: grid; gap: 12px; border: 1px solid #263638; border-radius: 10px; background: radial-gradient(ellipse at 68% 4%, rgb(49 87 120 / .15), transparent 42%), linear-gradient(135deg, #101719, #090c0d 78%); }
 body[data-learning-data] .ld-format-note { min-width: 0; margin: 0; padding: 0; border: 1px solid #293a3d; border-radius: 5px; color: #bac5c7; font-size: 11px; line-height: 1.5; overflow-wrap: anywhere; }
-body[data-learning-data] .ld-format-note > summary { min-height: 40px; padding: 8px 10px; color: #c4d0d2; cursor: pointer; }
+body[data-learning-data] .ld-format-note > summary { min-height: 44px; padding: 8px 10px; color: #c4d0d2; cursor: pointer; }
 body[data-learning-data] .ld-format-note p { margin: 0; padding: 0 10px 10px; }
 body[data-learning-data] .ld-workspace-top, body[data-learning-data] .ld-path-block, body[data-learning-data] .ld-pane-heading { min-width: 0; }
 body[data-learning-data] .ld-workspace-top { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
@@ -81,7 +81,7 @@ body[data-learning-data] .ld-folder-node > summary:hover { background: #11191a; 
 body[data-learning-data] .ld-folder-node > summary[aria-current="true"] { background: #102023; color: var(--cyan); }
 body[data-learning-data] .ld-tree-empty { margin: 8px; color: #9aabad; font-size: 10px; line-height: 1.5; overflow-wrap: anywhere; }
 body[data-learning-data] .ld-recycle { border-top: 1px solid #283538; }
-body[data-learning-data] .ld-recycle > summary { min-height: 42px; padding: 8px 5px 2px; color: #bac8ca; font-size: 10px; cursor: pointer; }
+body[data-learning-data] .ld-recycle > summary { min-height: 44px; padding: 8px 5px 2px; color: #bac8ca; font-size: 10px; cursor: pointer; }
 body[data-learning-data] .ld-recycle > summary span { padding-inline-start: 5px; color: #9aabad; }
 body[data-learning-data] .ld-recycle-list { max-height: 130px; overflow: auto; }
 body[data-learning-data] .ld-recycle-list .ld-tree-item { color: #d3c4aa; }
@@ -182,7 +182,6 @@ body[data-learning-data] [hidden] { display: none !important; }
   body[data-learning-data] .ld-editor-text { padding: 8px; font-size: 10px; }
   body[data-learning-data] .ld-workspace { gap: 7px; padding: 9px; }
   body[data-learning-data] .ld-workspace-top { gap: 6px; }
-  body[data-learning-data] .ld-format-note > summary { min-height: 44px; }
   body[data-learning-data] .ld-toolbar { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 5px; }
   body[data-learning-data] .ld-toolbar .button, body[data-learning-data] .ld-actions-menu > summary { min-height: 44px; font-size: 12px; }
   body[data-learning-data] .ld-batch-bar { grid-template-columns: repeat(2, minmax(0, 1fr)); }

@@ -10,8 +10,8 @@
   <title>ShadowPlayer Learning Data Preview: Sample Workspace</title>
   <link rel="stylesheet" href="app.css?v=20261213-task7-8-fixes-1">
   <link rel="stylesheet" href="feature-pages.css?v=20261213-app-ui-windows-alignment-1">
-  <link rel="stylesheet" href="learning-data.css?v=20261213-task7-8-fixes-1">
-  <link rel="stylesheet" href="mobile-nav.css?v=20261213-task7-8-fixes-1">
+  <link rel="stylesheet" href="learning-data.css?v=20261213-touch-targets-1">
+  <link rel="stylesheet" href="mobile-nav.css?v=20261213-touch-targets-1">
   <script type="module" src="mobile-nav.mjs?v=20261213-task7-8-fixes-1"></script>
   <script type="module" src="learning-data.mjs?v=20261213-task7-8-fixes-1"></script>
   <script type="module" src="../assets/i18n-boot.js?v=20261213-seo-1"></script>
@@ -85,7 +85,7 @@
         </details>
       </aside>
       <main class="feature-main ld-main" id="screen-main" tabindex="-1">
-        <div class="feature-locale-row"><p>Preview links open feature guides; they do not operate the Windows application.</p><div class="locale-host" data-locale-host></div></div>
+        <div class="feature-locale-row"><p>Preview links open feature guides; they do not operate the Windows application.</p><a class="ld-tree-quick-entry" href="#ld-tree-heading" data-i18n="Folder tree">Folder tree</a><div class="locale-host" data-locale-host></div></div>
         <header class="feature-screen-heading ld-heading">
           <div><p class="eyebrow">Learning data</p><h1>Learning data</h1><p data-seo-summary>Learning workspace</p></div>
           <span class="feature-demo-boundary">Simulation only · no game input or model request</span>
@@ -135,7 +135,7 @@
           <label class="ld-pane-size" for="ld-tree-width"><span>Folder tree width</span><input id="ld-tree-width" type="range" min="25" max="55" step="1" value="36" data-tree-width aria-describedby="ld-tree-width-value"><output id="ld-tree-width-value" data-tree-width-value for="ld-tree-width" aria-live="polite">36%</output></label>
           <div class="ld-split-workspace" data-active-pane="tree">
             <section class="ld-tree-pane" id="ld-tree-panel" data-tree-pane aria-labelledby="ld-tree-heading">
-              <div class="ld-pane-heading"><h2 id="ld-tree-heading">Files and folders</h2><span data-item-count aria-hidden="true"></span></div>
+              <div class="ld-pane-heading"><h2 id="ld-tree-heading" tabindex="-1">Files and folders</h2><span data-item-count aria-hidden="true"></span></div>
               <p class="ld-drag-help"><span data-i18n="Drop a sample row onto a folder to move it; use Move selected with keyboard or touch.">Drop a sample row onto a folder to move it; use Move selected with keyboard or touch.</span> <span data-i18n="Files dropped from outside this page are ignored.">Files dropped from outside this page are ignored.</span></p>
               <div class="ld-batch-bar" data-batch-bar hidden>
                 <p data-batch-count role="status" aria-live="polite">Selected items: {count}</p>
