@@ -5,32 +5,60 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="site-kind" content="software">
   <meta name="page-type" content="software">
-  <meta name="description" content="ShadowPlayer architecture documentation for its prototype worker, host, data flow, and security boundaries.">
+  <meta name="description" content="Review ShadowPlayer’s Python worker and .NET console host, health-check protocol, process boundaries, data flow and current security limitations.">
   <meta name="color-scheme" content="light dark">
-  <title>ShadowPlayer architecture</title>
-  <meta property="og:type" content="website">
-  <meta property="og:title" content="ShadowPlayer architecture">
-  <meta property="og:description" content="ShadowPlayer architecture documentation for its prototype worker, host, data flow, and security boundaries.">
-  <meta property="og:image" content="https://kingsleyhk0323.github.io/ShadowPlayer/assets/brand/shadowplayer-social-preview.png">
-  <meta property="og:image:type" content="image/png">
-  <meta property="og:image:width" content="1734">
-  <meta property="og:image:height" content="907">
-  <meta property="og:image:alt" content="The ShadowPlayer logo and wordmark beside a cyan jump path between two platforms.">
-  <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:image" content="https://kingsleyhk0323.github.io/ShadowPlayer/assets/brand/shadowplayer-social-preview.png">
-  <meta name="twitter:image:alt" content="The ShadowPlayer logo and wordmark beside a cyan jump path between two platforms.">
+  <title>ShadowPlayer Architecture: Python Worker and .NET Host</title>
   <meta name="theme-color" content="#000000">
   <link rel="icon" href="assets/brand/shadowplayer-app-icon.ico" type="image/x-icon">
   <link rel="icon" href="assets/brand/shadowplayer-app-icon-96.png" type="image/png" sizes="96x96">
   <link rel="apple-touch-icon" href="assets/brand/shadowplayer-app-icon.png">
   <link rel="stylesheet" href="assets/site.css?v=20261212-locale-announcement-1">
-  <script type="module" src="assets/i18n-boot.js?v=20261213-mobile-nav-locale-1"></script>
+  <script type="module" src="assets/i18n-boot.js?v=20261213-seo-1"></script>
   <!-- OpenAI-Codex_links -->
   <link rel="stylesheet" href="assets/legal-links.css">
   <link rel="stylesheet" href="assets/privacy.css">
   <script defer src="assets/privacy.js"></script>
+
+<link rel="canonical" href="https://kingsleyhk0323.github.io/ShadowPlayer/architecture.html">
+<link rel="alternate" hreflang="en" href="https://kingsleyhk0323.github.io/ShadowPlayer/architecture.html">
+<link rel="alternate" hreflang="zh-Hant" href="https://kingsleyhk0323.github.io/ShadowPlayer/architecture.html?lang=zh-Hant">
+<link rel="alternate" hreflang="zh-Hans" href="https://kingsleyhk0323.github.io/ShadowPlayer/architecture.html?lang=zh-Hans">
+<link rel="alternate" hreflang="ja" href="https://kingsleyhk0323.github.io/ShadowPlayer/architecture.html?lang=ja">
+<link rel="alternate" hreflang="ko" href="https://kingsleyhk0323.github.io/ShadowPlayer/architecture.html?lang=ko">
+<link rel="alternate" hreflang="fr" href="https://kingsleyhk0323.github.io/ShadowPlayer/architecture.html?lang=fr">
+<link rel="alternate" hreflang="de" href="https://kingsleyhk0323.github.io/ShadowPlayer/architecture.html?lang=de">
+<link rel="alternate" hreflang="es" href="https://kingsleyhk0323.github.io/ShadowPlayer/architecture.html?lang=es">
+<link rel="alternate" hreflang="pt-BR" href="https://kingsleyhk0323.github.io/ShadowPlayer/architecture.html?lang=pt-BR">
+<link rel="alternate" hreflang="it" href="https://kingsleyhk0323.github.io/ShadowPlayer/architecture.html?lang=it">
+<link rel="alternate" hreflang="ru" href="https://kingsleyhk0323.github.io/ShadowPlayer/architecture.html?lang=ru">
+<link rel="alternate" hreflang="pl" href="https://kingsleyhk0323.github.io/ShadowPlayer/architecture.html?lang=pl">
+<link rel="alternate" hreflang="tr" href="https://kingsleyhk0323.github.io/ShadowPlayer/architecture.html?lang=tr">
+<link rel="alternate" hreflang="ar" href="https://kingsleyhk0323.github.io/ShadowPlayer/architecture.html?lang=ar">
+<link rel="alternate" hreflang="hi" href="https://kingsleyhk0323.github.io/ShadowPlayer/architecture.html?lang=hi">
+<link rel="alternate" hreflang="id" href="https://kingsleyhk0323.github.io/ShadowPlayer/architecture.html?lang=id">
+<link rel="alternate" hreflang="th" href="https://kingsleyhk0323.github.io/ShadowPlayer/architecture.html?lang=th">
+<link rel="alternate" hreflang="vi" href="https://kingsleyhk0323.github.io/ShadowPlayer/architecture.html?lang=vi">
+<link rel="alternate" hreflang="x-default" href="https://kingsleyhk0323.github.io/ShadowPlayer/architecture.html">
+<meta property="og:site_name" content="ShadowPlayer">
+<meta property="og:type" content="website">
+<meta property="og:title" content="ShadowPlayer Architecture: Python Worker and .NET Host">
+<meta property="og:description" content="Review ShadowPlayer’s Python worker and .NET console host, health-check protocol, process boundaries, data flow and current security limitations.">
+<meta property="og:url" content="https://kingsleyhk0323.github.io/ShadowPlayer/architecture.html">
+<meta property="og:image" content="https://kingsleyhk0323.github.io/ShadowPlayer/assets/brand/shadowplayer-social-preview.png">
+<meta property="og:image:type" content="image/png">
+<meta property="og:image:width" content="1734">
+<meta property="og:image:height" content="907">
+<meta property="og:image:alt" content="ShadowPlayer social preview image">
+<meta property="og:locale" content="en_US">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="ShadowPlayer Architecture: Python Worker and .NET Host">
+<meta name="twitter:description" content="Review ShadowPlayer’s Python worker and .NET console host, health-check protocol, process boundaries, data flow and current security limitations.">
+<meta name="twitter:image" content="https://kingsleyhk0323.github.io/ShadowPlayer/assets/brand/shadowplayer-social-preview.png">
+<meta name="twitter:image:alt" content="ShadowPlayer social preview image">
+<script type="application/ld+json" id="shadowplayer-seo">{"@context":"https://schema.org","@graph":[{"@type":"WebSite","@id":"https://kingsleyhk0323.github.io/ShadowPlayer/#website","name":"ShadowPlayer","url":"https://kingsleyhk0323.github.io/ShadowPlayer/","inLanguage":"en"},{"@type":"WebPage","@id":"https://kingsleyhk0323.github.io/ShadowPlayer/architecture.html","url":"https://kingsleyhk0323.github.io/ShadowPlayer/architecture.html","name":"ShadowPlayer Architecture: Python Worker and .NET Host","description":"Review ShadowPlayer’s Python worker and .NET console host, health-check protocol, process boundaries, data flow and current security limitations.","inLanguage":"en","isPartOf":{"@id":"https://kingsleyhk0323.github.io/ShadowPlayer/#website"}}]}</script>
+<!-- Modified by: OpenAI-Codex -->
 </head>
-<body>
+<body data-locale-flow>
   <!-- Page plan: software documentation; candy-on-black palette with cyan signals and Chivo type shared with the home page. -->
   <!-- Modified by: OpenAI-Codex, OpenAI-Codex_footer -->
   <a class="skip-link" href="#main">Skip to content</a>
@@ -41,7 +69,7 @@
     <div class="theme-picker" hidden><label for="theme-select">Appearance</label><select id="theme-select" aria-label="Appearance"><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select></div>
   </div></header>
   <main id="main" class="guide-main wrap" tabindex="-1">
-    <div class="guide-heading"><a class="back-link" href="./">← Back to the project</a><p class="eyebrow">Architecture</p><h1>ShadowPlayer architecture.</h1><p>A high-level view of the technical design, component boundaries, and data flow in the source code.</p></div>
+    <div class="guide-heading"><a class="back-link" href="./">← Back to the project</a><p class="eyebrow">Architecture</p><h1>ShadowPlayer architecture.</h1><p data-seo-summary>A high-level view of the technical design, component boundaries, and data flow in the source code.</p></div>
     <div class="guide-layout">
       <aside class="guide-aside" aria-label="Guide navigation"><p>On this page</p><button class="doc-search-trigger" type="button" data-doc-search-open aria-haspopup="dialog" aria-controls="doc-search-dialog" aria-expanded="false" aria-keyshortcuts="Control+K Meta+K" hidden><span aria-hidden="true">⌕</span><span>Search docs</span><kbd>Ctrl / ⌘ K</kbd></button><nav><a href="#overview">Overview</a><a href="#tech-stack">Technology stack</a><a href="#process-architecture">Process architecture</a><a href="#error-codes">Error codes</a><a href="#game-adapter-framework">Game adapter framework</a><a href="#data-flow">Data flow</a><a href="#security">Security considerations</a></nav></aside>
       <div class="guide-content">

@@ -14,6 +14,7 @@ function setViewportMode(isMobile) {
   for (const { toggle, panel } of navigationPairs) {
     toggle.hidden = !isMobile;
     if (isMobile) {
+      if (panel.contains(document.activeElement)) toggle.focus({ preventScroll: true });
       setExpanded(toggle, panel, false);
     } else {
       toggle.setAttribute("aria-expanded", "false");
@@ -24,7 +25,9 @@ function setViewportMode(isMobile) {
 
 for (const { toggle, panel } of navigationPairs) {
   toggle.addEventListener("click", () => {
-    setExpanded(toggle, panel, toggle.getAttribute("aria-expanded") !== "true");
+    const expanded = toggle.getAttribute("aria-expanded") !== "true";
+    setExpanded(toggle, panel, expanded);
+    if (expanded) panel.querySelector("a[href]")?.focus({ preventScroll: true });
   });
 }
 

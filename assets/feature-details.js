@@ -44,8 +44,15 @@
     "load-learning-package": ["ZIP CONTAINER SELECTED IN THE DEMO", "SAMPLE STRUCTURE VALIDATED", "STOPPED BEFORE FILE REPLACEMENT"]
   };
 
-  function t(key, params) {
-    return window.shadowPlayerI18n?.t(key, params) ?? key;
+  function formatFallbackMessage(template, params = {}) {
+    return String(template).replace(/\{([^{}]+)\}/g, (placeholder, name) =>
+      Object.prototype.hasOwnProperty.call(params, name) ? String(params[name]) : placeholder);
+  }
+
+  function t(key, params = {}) {
+    const translated = window.shadowPlayerI18n?.t(key, params);
+    if (typeof translated === "string" && translated !== key) return translated;
+    return formatFallbackMessage(key, params);
   }
 
   function createState(kind, count = 3) {
@@ -259,5 +266,5 @@
     return state;
   }
 
-  return { profiles, createState, init };
+  return { profiles, createState, formatFallbackMessage, init };
 });

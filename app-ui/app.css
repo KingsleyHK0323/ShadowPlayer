@@ -131,6 +131,8 @@ html[dir="rtl"] .locale-picker { direction: rtl; }
 .toolbar-context strong { font-size: 13px; font-weight: 620; }
 .toolbar-separator { color: #48585b; }
 .status-pill, .prototype-tag {
+  min-width: 0;
+  max-width: 100%;
   display: inline-flex;
   align-items: center;
   gap: 7px;
@@ -140,9 +142,10 @@ html[dir="rtl"] .locale-picker { direction: rtl; }
   border-radius: 999px;
   color: #c8d2d3;
   font-size: 11px;
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
-.status-pill > span, .state-dot, .status-dot {
+.status-pill > span[aria-hidden="true"], .state-dot[aria-hidden="true"], .status-dot[aria-hidden="true"] {
   width: 7px;
   height: 7px;
   display: inline-block;
@@ -150,6 +153,7 @@ html[dir="rtl"] .locale-picker { direction: rtl; }
   border-radius: 50%;
   background: var(--muted-dim);
 }
+.status-pill > span:not([aria-hidden="true"]) { min-width: 0; overflow-wrap: anywhere; }
 .prototype-tag { color: var(--cyan); border-color: #285159; background: #0c2427; text-transform: uppercase; letter-spacing: .08em; font-size: 10px; font-weight: 760; }
 .toolbar-help {
   min-height: 34px;

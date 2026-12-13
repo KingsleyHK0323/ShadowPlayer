@@ -69,8 +69,27 @@ const sortSelect = document.querySelector("[data-sort]");
 const splitWorkspace = document.querySelector(".ld-split-workspace");
 const treeWidthControl = document.querySelector("[data-tree-width]");
 const treeWidthOutput = document.querySelector("[data-tree-width-value]");
+const searchDisclosure = document.querySelector("[data-mobile-search]");
+const searchDisclosureContent = searchDisclosure?.querySelector(".ld-search-disclosure__content");
+const searchDisclosureMedia = window.matchMedia?.("(max-width: 760px)");
 const focusSelector = (key) => Array.from(document.querySelectorAll("[data-focus-key]"))
   .find((element) => element.dataset.focusKey === key);
+
+function syncSearchDisclosure(isMobile) {
+  if (!searchDisclosure) return;
+  const summary = searchDisclosure.querySelector(":scope > summary");
+  if (isMobile && searchDisclosure.open && searchDisclosureContent?.contains(document.activeElement)) {
+    summary?.focus({ preventScroll: true });
+  }
+  searchDisclosure.open = !isMobile;
+  if (!isMobile && document.activeElement === summary) searchInput?.focus({ preventScroll: true });
+}
+
+if (searchDisclosureMedia) {
+  syncSearchDisclosure(searchDisclosureMedia.matches);
+  if (searchDisclosureMedia.addEventListener) searchDisclosureMedia.addEventListener("change", (event) => syncSearchDisclosure(event.matches));
+  else searchDisclosureMedia.addListener((event) => syncSearchDisclosure(event.matches));
+}
 
 function t(key, params = {}) {
   return window.shadowPlayerI18n?.t(key, params) ?? key;

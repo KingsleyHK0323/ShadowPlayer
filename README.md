@@ -112,6 +112,12 @@ The [legal and privacy page](legal.html) covers terms, privacy, browser storage,
 
 The [Website Pages workflow](.github/workflows/website-pages.yml) runs checks on pull requests and pushes to `Website`. On a push, it packages and deploys the repository root to GitHub Pages when the root `index.html` exists and the tree contains no symbolic links. A pull request runs validation without deploying.
 
+## Search metadata and offline checks
+
+The 29 tracked public HTML pages include unique English titles and descriptions, absolute HTTPS canonicals, 18 `hreflang` alternates, Open Graph and Twitter previews, and static `WebSite`/`WebPage` JSON-LD. The shared locale flow updates the visible language's title, description, social tags, and canonical only when the URL carries that locale; returning to English restores the authored English metadata. `sitemap.xml` lists the 29 public pages with their update date, `robots.txt` points to it without blocking site assets, and `404.html` is marked `noindex`. Ownership-verification files are excluded from the sitemap. The static checks are `node tests/ui-navigation-regressions.mjs` and `node tests/website-seo-regressions.mjs`; they do not start a server or browser.
+
+The planned `[browser-check]` job is intended to run after an eligible public Website push has been deployed. It will use GitHub-hosted Playwright to check the public site in Chromium, Firefox, and WebKit at desktop and narrow-screen sizes. No browser pass is claimed until that job succeeds against a deployed revision.
+
 Original v4 branding assets are kept in `assets/brand/`: the PNG/ICO app icon, homepage banner, and shared Open Graph/Twitter preview. The site uses a 96 × 96 transparent PNG for in-page icons and favicons and a 1600 × 533 JPEG for the homepage banner; the original PNG artwork remains unchanged, and the full-size PNG remains available for the Apple touch icon. The repository-root Pages artifact includes this directory.
 
 ## Licenses

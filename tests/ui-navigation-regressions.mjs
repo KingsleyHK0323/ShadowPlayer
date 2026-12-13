@@ -51,7 +51,7 @@ for (const file of appScreens) {
   const html = read(file);
   assert.match(html, /<body\b[^>]*\bdata-locale-flow\b/i, `${file} must preserve locale flow.`);
   assert.match(html, /i18n-boot\.js/i, `${file} must load the language picker.`);
-  assert.match(html, /mobile-nav\.mjs\?v=20261213-mobile-nav-locale-1/, `${file} must load the responsive menu behavior.`);
+  assert.match(html, /mobile-nav\.mjs\?v=20261213-menu-focus-2/, `${file} must load the responsive menu behavior.`);
   assert.match(html, /mobile-nav\.css\?v=20261213-mobile-nav-locale-1/, `${file} must load the responsive menu layout.`);
   assert.match(html, /class="mobile-nav-toggle"[^>]*data-mobile-nav-toggle[^>]*aria-controls="([^"]+)"[^>]*aria-expanded="false"[^>]*aria-label="Menu"/,
     `${file} must provide an accessible collapsed navigation control.`);
@@ -182,7 +182,7 @@ for (const file of publicPages) {
   assert.match(html, /<h1\b/i, `${file} must have a page heading.`);
 }
 for (const file of pages.filter((page) => page !== "legal.html")) {
-  assert.match(read(file), /i18n-boot\.js\?v=20261213-mobile-nav-locale-1/, `${file} must load the fresh shared locale flow.`);
+  assert.match(read(file), /i18n-boot\.js\?v=20261213-seo-1/, `${file} must load the fresh shared locale flow.`);
 }
 
 const mediaChangeHandlers = [];
@@ -193,6 +193,7 @@ const mobileMedia = {
 const buttonHandlers = new Map();
 const buttonAttributes = new Map([["aria-controls", "mock-menu"], ["aria-expanded", "false"]]);
 let restoredFocus = 0;
+let firstLinkFocus = 0;
 const mockToggle = {
   hidden: false,
   addEventListener(type, handler) { buttonHandlers.set(type, handler); },
@@ -200,7 +201,12 @@ const mockToggle = {
   setAttribute(name, value) { buttonAttributes.set(name, value); },
   focus() { restoredFocus++; },
 };
-const mockPanel = { hidden: false };
+const firstMenuLink = { focus() { firstLinkFocus++; } };
+const mockPanel = {
+  hidden: false,
+  contains() { return false; },
+  querySelector(selector) { assert.equal(selector, "a[href]"); return firstMenuLink; },
+};
 let documentKeydown;
 const mockDocument = {
   querySelectorAll(selector) { assert.equal(selector, "[data-mobile-nav-toggle]"); return [mockToggle]; },
@@ -217,6 +223,7 @@ assert.equal(buttonAttributes.get("aria-expanded"), "false");
 buttonHandlers.get("click")();
 assert.equal(mockPanel.hidden, false, "Activating Menu opens its controlled panel.");
 assert.equal(buttonAttributes.get("aria-expanded"), "true");
+assert.equal(firstLinkFocus, 1, "Opening Menu moves focus into the first screen destination, ahead of profile links outside the panel.");
 let escapePrevented = false;
 documentKeydown({ key: "Escape", preventDefault() { escapePrevented = true; } });
 assert.equal(escapePrevented, true);

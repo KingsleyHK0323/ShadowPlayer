@@ -1,5 +1,6 @@
 // Modified by: OpenAI-Codex
 import { localizedInternalHref } from "./locale-navigation.mjs?v=20261213-mobile-nav-locale-1";
+import { syncLocalizedSeo } from "./seo-meta.mjs?v=20261213-seo-1";
 
 const localeCatalog = [
   { code: "en", label: "English", dir: "ltr" },
@@ -283,6 +284,7 @@ async function selectLocale(requested, persist) {
   translateDocument(resolved);
   syncLocaleFlow(currentRequestedLocale);
   if (loadPolicy) (isAvailable ? policy : englishPolicy)();
+  syncLocalizedSeo(resolved);
   if (pickerLabel) pickerLabel.firstChild.nodeValue = message("Language");
   if (picker) picker.setAttribute("aria-label", message("Choose language"));
   if (picker) picker.value = currentRequestedLocale;

@@ -185,6 +185,8 @@
       currentObjectUrl = candidateUrl;
       pendingObjectUrl = "";
       preview.src = currentObjectUrl;
+      preview.width = width;
+      preview.height = height;
       currentImageAltKey = "Local image preview: {file}";
       currentImageAltParams = { file: file.name };
       preview.alt = t(currentImageAltKey, currentImageAltParams);
@@ -223,6 +225,8 @@
     currentDescriptionParams = {};
     currentDescription = t(currentDescriptionKey);
     preview.src = builtInSource;
+    preview.width = 760;
+    preview.height = 400;
     currentImageAltKey = "Moonrail cavern concept illustration";
     currentImageAltParams = {};
     preview.alt = t(currentImageAltKey);

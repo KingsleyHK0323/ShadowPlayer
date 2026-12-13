@@ -6,16 +6,55 @@
   <link rel="icon" href="../assets/brand/shadowplayer-app-icon-96.png" type="image/png">
   <meta name="theme-color" content="#000000">
   <meta name="author" content="OpenAI-Codex">
-  <meta name="description" content="Explore the ShadowPlayer interface and 17 feature walkthroughs. Every interaction is illustrative.">
-  <title>ShadowPlayer — Desktop UI Prototype</title>
-  <link rel="stylesheet" href="app.css?v=20261213-monitor-navigation-1">
+  <meta name="description" content="Preview the Game Monitor interface, synthetic scene, session controls and export options. This screen connects to no game, input device or AI model.">
+  <title>ShadowPlayer Game Monitor Preview: Controls and Status</title>
+  <link rel="stylesheet" href="app.css?v=20261213-status-contrast-2">
   <link rel="stylesheet" href="feature-pages.css?v=20261213-app-ui-windows-alignment-1">
   <link rel="stylesheet" href="mobile-nav.css?v=20261213-mobile-nav-locale-1">
-  <script type="module" src="mobile-nav.mjs?v=20261213-mobile-nav-locale-1"></script>
+  <script type="module" src="mobile-nav.mjs?v=20261213-menu-focus-2"></script>
   <script src="prototype.js" defer></script>
-  <script type="module" src="../assets/i18n-boot.js?v=20261213-mobile-nav-locale-1"></script>
+  <script type="module" src="../assets/i18n-boot.js?v=20261213-seo-1"></script>
   <script type="module" src="help-mode.mjs?v=20261213-help-mode-1"></script>
   <!-- OpenAI-Codex -->
+
+<link rel="canonical" href="https://kingsleyhk0323.github.io/ShadowPlayer/app-ui/monitor.html">
+<link rel="alternate" hreflang="en" href="https://kingsleyhk0323.github.io/ShadowPlayer/app-ui/monitor.html">
+<link rel="alternate" hreflang="zh-Hant" href="https://kingsleyhk0323.github.io/ShadowPlayer/app-ui/monitor.html?lang=zh-Hant">
+<link rel="alternate" hreflang="zh-Hans" href="https://kingsleyhk0323.github.io/ShadowPlayer/app-ui/monitor.html?lang=zh-Hans">
+<link rel="alternate" hreflang="ja" href="https://kingsleyhk0323.github.io/ShadowPlayer/app-ui/monitor.html?lang=ja">
+<link rel="alternate" hreflang="ko" href="https://kingsleyhk0323.github.io/ShadowPlayer/app-ui/monitor.html?lang=ko">
+<link rel="alternate" hreflang="fr" href="https://kingsleyhk0323.github.io/ShadowPlayer/app-ui/monitor.html?lang=fr">
+<link rel="alternate" hreflang="de" href="https://kingsleyhk0323.github.io/ShadowPlayer/app-ui/monitor.html?lang=de">
+<link rel="alternate" hreflang="es" href="https://kingsleyhk0323.github.io/ShadowPlayer/app-ui/monitor.html?lang=es">
+<link rel="alternate" hreflang="pt-BR" href="https://kingsleyhk0323.github.io/ShadowPlayer/app-ui/monitor.html?lang=pt-BR">
+<link rel="alternate" hreflang="it" href="https://kingsleyhk0323.github.io/ShadowPlayer/app-ui/monitor.html?lang=it">
+<link rel="alternate" hreflang="ru" href="https://kingsleyhk0323.github.io/ShadowPlayer/app-ui/monitor.html?lang=ru">
+<link rel="alternate" hreflang="pl" href="https://kingsleyhk0323.github.io/ShadowPlayer/app-ui/monitor.html?lang=pl">
+<link rel="alternate" hreflang="tr" href="https://kingsleyhk0323.github.io/ShadowPlayer/app-ui/monitor.html?lang=tr">
+<link rel="alternate" hreflang="ar" href="https://kingsleyhk0323.github.io/ShadowPlayer/app-ui/monitor.html?lang=ar">
+<link rel="alternate" hreflang="hi" href="https://kingsleyhk0323.github.io/ShadowPlayer/app-ui/monitor.html?lang=hi">
+<link rel="alternate" hreflang="id" href="https://kingsleyhk0323.github.io/ShadowPlayer/app-ui/monitor.html?lang=id">
+<link rel="alternate" hreflang="th" href="https://kingsleyhk0323.github.io/ShadowPlayer/app-ui/monitor.html?lang=th">
+<link rel="alternate" hreflang="vi" href="https://kingsleyhk0323.github.io/ShadowPlayer/app-ui/monitor.html?lang=vi">
+<link rel="alternate" hreflang="x-default" href="https://kingsleyhk0323.github.io/ShadowPlayer/app-ui/monitor.html">
+<meta property="og:site_name" content="ShadowPlayer">
+<meta property="og:type" content="website">
+<meta property="og:title" content="ShadowPlayer Game Monitor Preview: Controls and Status">
+<meta property="og:description" content="Preview the Game Monitor interface, synthetic scene, session controls and export options. This screen connects to no game, input device or AI model.">
+<meta property="og:url" content="https://kingsleyhk0323.github.io/ShadowPlayer/app-ui/monitor.html">
+<meta property="og:image" content="https://kingsleyhk0323.github.io/ShadowPlayer/assets/brand/shadowplayer-social-preview.png">
+<meta property="og:image:type" content="image/png">
+<meta property="og:image:width" content="1734">
+<meta property="og:image:height" content="907">
+<meta property="og:image:alt" content="ShadowPlayer social preview image">
+<meta property="og:locale" content="en_US">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="ShadowPlayer Game Monitor Preview: Controls and Status">
+<meta name="twitter:description" content="Preview the Game Monitor interface, synthetic scene, session controls and export options. This screen connects to no game, input device or AI model.">
+<meta name="twitter:image" content="https://kingsleyhk0323.github.io/ShadowPlayer/assets/brand/shadowplayer-social-preview.png">
+<meta name="twitter:image:alt" content="ShadowPlayer social preview image">
+<script type="application/ld+json" id="shadowplayer-seo">{"@context":"https://schema.org","@graph":[{"@type":"WebSite","@id":"https://kingsleyhk0323.github.io/ShadowPlayer/#website","name":"ShadowPlayer","url":"https://kingsleyhk0323.github.io/ShadowPlayer/","inLanguage":"en"},{"@type":"WebPage","@id":"https://kingsleyhk0323.github.io/ShadowPlayer/app-ui/monitor.html","url":"https://kingsleyhk0323.github.io/ShadowPlayer/app-ui/monitor.html","name":"ShadowPlayer Game Monitor Preview: Controls and Status","description":"Preview the Game Monitor interface, synthetic scene, session controls and export options. This screen connects to no game, input device or AI model.","inLanguage":"en","isPartOf":{"@id":"https://kingsleyhk0323.github.io/ShadowPlayer/#website"}}]}</script>
+<!-- Modified by: OpenAI-Codex -->
 </head>
 <body data-locale-flow>
   <div class="app-window" data-app-shell>
@@ -141,7 +180,7 @@
             <div>
               <p class="eyebrow">Player demonstration <span aria-hidden="true">/</span> MACHINE LEARNING</p>
               <h1 id="page-title">Learn from player input.</h1>
-              <p class="page-subtitle">Machine learning leads the play loop. AI assistance stays optional.</p>
+              <p data-seo-summary class="page-subtitle">Machine learning leads the play loop. AI assistance stays optional.</p>
             </div>
           </section>
 
@@ -185,7 +224,7 @@
                 <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#assist"></use></svg><span>AI takeover</span>
               </button>
             </div>
-            <p class="feature-boundary-note">AI takeover is not enabled in the current Windows prototype. This control is a visual demonstration only.</p>
+            <p class="feature-boundary-note" data-seo-detail>AI takeover is not enabled in the current Windows prototype. This control is a visual demonstration only.</p>
           </section>
 
           <section class="surface-card observation-card" id="observation" aria-labelledby="observation-title">
@@ -204,7 +243,7 @@
             </div>
 
             <div class="scene-frame" data-scene-frame data-monitor-preview tabindex="0" role="group" aria-label="Game window preview" aria-describedby="preview-instructions" data-help-guide="mode-manual">
-              <img class="scene-art" src="assets/signal-catch-scene.svg" alt="Illustrative Signal Catch playfield: a gold signal falls toward a cyan paddle inside a dark game scene.">
+              <img class="scene-art" src="assets/signal-catch-scene.svg" alt="Illustrative Signal Catch playfield: a gold signal falls toward a cyan paddle inside a dark game scene." width="960" height="540">
               <svg class="scene-trails" viewBox="0 0 960 540" aria-hidden="true">
                 <path class="trail-path trail-path--imitation" d="M315 425 C365 392 408 361 445 323 C489 279 519 245 551 203"></path>
                 <path class="trail-path trail-path--rule" d="M318 425 C360 398 394 372 419 344 C454 304 480 277 503 247"></path>

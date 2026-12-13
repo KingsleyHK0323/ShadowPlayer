@@ -99,3 +99,33 @@ jobs:
       - name: Deploy website
         id: deployment
         uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4
+
+  # Authored by: OpenAI-Codex
+  browser-check:
+    name: Browser-check deployed Pages
+    needs: deploy
+    if: >-
+      ${{ github.event_name == 'push' &&
+      github.ref == 'refs/heads/Website' &&
+      github.event.repository.visibility == 'public' &&
+      contains(github.event.head_commit.message, '[browser-check]') &&
+      needs.deploy.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Check out Website source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Install pinned Playwright package
+        run: npm install --prefix .github/playwright --no-save --no-package-lock --ignore-scripts
+
+      - name: Install browser binaries and system dependencies on the hosted VM
+        run: node .github/playwright/node_modules/playwright/cli.js install --with-deps chromium firefox webkit
+
+      - name: Check the deployed public site
+        run: node .github/playwright/check-site.mjs

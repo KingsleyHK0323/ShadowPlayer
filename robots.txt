@@ -1,0 +1,11 @@
+# Modified by: OpenAI-Codex
+User-agent: Googlebot
+Allow: /
+
+User-agent: Bingbot
+Allow: /
+
+User-agent: *
+Allow: /
+
+Sitemap: https://kingsleyhk0323.github.io/ShadowPlayer/sitemap.xml

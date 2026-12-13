@@ -1,0 +1,9 @@
+{
+  "name": "shadowplayer-pages-browser-check",
+  "private": true,
+  "type": "module",
+  "author": "OpenAI-Codex",
+  "devDependencies": {
+    "playwright": "1.66.0"
+  }
+}
