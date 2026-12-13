@@ -1347,7 +1347,15 @@
     "When a link would leave with dirty tabs, Save applies drafts to sample memory, Discard leaves without them, and Keep editing cancels navigation.": "Si vous suivez un lien avec des modifications non enregistrées dans les onglets, « Enregistrer » applique les brouillons aux exemples en mémoire, « Abandonner » quitte sans les conserver et « Continuer à modifier » annule la navigation.",
     "Select at least two items for batch actions.": "Sélectionnez au moins deux éléments pour une action groupée.",
     "Choose a folder or one of its contents, not both.": "Sélectionnez le dossier ou l’un de ses éléments, mais pas les deux.",
-    "This action includes the selected folder and these contained sample items:": "Cette action concerne le dossier sélectionné et les éléments d’exemple suivants qu’il contient :"
+    "This action includes the selected folder and these contained sample items:": "Cette action concerne le dossier sélectionné et les éléments d’exemple suivants qu’il contient :",
+    "Windows app information": "Informations sur l’application Windows",
+    "Windows app policies": "Politiques de l’application Windows",
+    "Windows app terms": "Conditions d’utilisation de l’application Windows",
+    "Windows app privacy": "Confidentialité de l’application Windows",
+    "Windows app copyright and intellectual property": "Droit d’auteur et propriété intellectuelle de l’application Windows",
+    "Windows app accessibility": "Accessibilité de l’application Windows",
+    "This website preview is informational only. It does not show or accept the Windows app consent notice, change Windows settings, capture a game, read device files, or send an AI request.": "Cet aperçu du site est purement informatif. Il n’affiche pas la notice de consentement de l’application Windows et ne permet pas de l’accepter. Il ne modifie aucun paramètre Windows, ne capture aucun jeu, ne lit aucun fichier de l’appareil et n’envoie aucune requête d’IA.",
+    "Website cookie policy": "Politique du site relative aux cookies"
   },
   "signature": "OpenAI-Codex",
   "modifiedBy": "OpenAI-Codex"

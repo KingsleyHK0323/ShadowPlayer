@@ -48,7 +48,6 @@ async function loadPolicy(code) {
       document.title = title + " | ShadowPlayer";
       document.querySelector('meta[name="description"]').content = document.querySelector('[data-policy="p2"]').textContent;
       document.querySelector(".policy-top span").textContent = title;
-      document.querySelector(".policy-footer nav").setAttribute("aria-label", title);
       for (const link of document.querySelectorAll(".policy-index a, .policy-footer nav a")) {
         link.textContent = document.getElementById(link.hash.slice(1)).querySelector("h2").textContent;
       }

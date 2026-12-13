@@ -52,7 +52,7 @@ for (const file of appScreens) {
   assert.match(html, /<body\b[^>]*\bdata-locale-flow\b/i, `${file} must preserve locale flow.`);
   assert.match(html, /i18n-boot\.js/i, `${file} must load the language picker.`);
   assert.match(html, /mobile-nav\.mjs\?v=20261213-task7-8-fixes-1/, `${file} must load the responsive menu behavior.`);
-  assert.match(html, /app\.css\?v=20261213-task7-8-fixes-1/, `${file} must load the current app-shell styles.`);
+  assert.match(html, /app\.css\?v=20261213-app-policies-1/, `${file} must load the current app-shell styles.`);
   if (file === "app-ui/monitor.html") {
     assert.match(html, /prototype\.js\?v=20261213-task7-8-fixes-1/, `${file} must load the current monitor behavior.`);
   }
@@ -137,7 +137,7 @@ for (const catalog of catalogs) {
 }
 assert.equal(catalogs[0].messages["AI gameplay assistant for gamers"], "AI gameplay assistant for gamers");
 assert.notEqual(catalogs.find((catalog) => catalog.locale === "zh-Hant").messages["AI gameplay assistant for gamers"], catalogs[0].messages["AI gameplay assistant for gamers"]);
-assert.equal(sourceKeys.length, 1342, "The locale source dictionary count must match the documented total.");
+assert.equal(sourceKeys.length, 1350, "The locale source dictionary count must match the documented total.");
 for (const catalog of catalogs) {
   for (const key of ["Menu", "Open navigation", "Close navigation"]) {
     assert.ok(catalog.messages[key], `${catalog.locale} is missing ${key}.`);

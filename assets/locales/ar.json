@@ -1349,6 +1349,14 @@
     "When a link would leave with dirty tabs, Save applies drafts to sample memory, Discard leaves without them, and Keep editing cancels navigation.": "عند اتباع رابط مع وجود تعديلات غير محفوظة في علامات التبويب، يطبّق «حفظ» المسودات على العينات في الذاكرة، ويتيح «تجاهل» المغادرة من دونها، ويلغي «متابعة التحرير» الانتقال.",
     "Select at least two items for batch actions.": "حدّد عنصرين على الأقل لتنفيذ إجراءات جماعية.",
     "Choose a folder or one of its contents, not both.": "اختر المجلد أو أحد العناصر التي يحتوي عليها، ولا تختر الاثنين معًا.",
-    "This action includes the selected folder and these contained sample items:": "يشمل هذا الإجراء المجلد المحدد والعناصر التجريبية التالية الموجودة فيه:"
+    "This action includes the selected folder and these contained sample items:": "يشمل هذا الإجراء المجلد المحدد والعناصر التجريبية التالية الموجودة فيه:",
+    "Windows app information": "معلومات تطبيق Windows",
+    "Windows app policies": "سياسات تطبيق Windows",
+    "Windows app terms": "شروط استخدام تطبيق Windows",
+    "Windows app privacy": "خصوصية تطبيق Windows",
+    "Windows app copyright and intellectual property": "حقوق النشر والملكية الفكرية لتطبيق Windows",
+    "Windows app accessibility": "إمكانية الوصول في تطبيق Windows",
+    "This website preview is informational only. It does not show or accept the Windows app consent notice, change Windows settings, capture a game, read device files, or send an AI request.": "معاينة الموقع هذه للمعلومات فقط. لا تعرض إشعار الموافقة الخاص بتطبيق Windows ولا تقبل الموافقة عليه، ولا تغيّر إعدادات Windows أو تلتقط صورة للعبة أو تقرأ ملفات الجهاز أو ترسل طلبًا إلى الذكاء الاصطناعي.",
+    "Website cookie policy": "سياسة ملفات تعريف الارتباط في الموقع"
   }
 }

@@ -1349,6 +1349,14 @@
     "When a link would leave with dirty tabs, Save applies drafts to sample memory, Discard leaves without them, and Keep editing cancels navigation.": "Khi bạn theo liên kết để rời trang trong lúc các thẻ còn thay đổi chưa lưu, “Lưu” áp dụng bản nháp vào mẫu trong bộ nhớ, “Bỏ” cho phép rời đi mà không giữ bản nháp và “Tiếp tục chỉnh sửa” hủy việc chuyển trang.",
     "Select at least two items for batch actions.": "Chọn ít nhất hai mục để thao tác hàng loạt.",
     "Choose a folder or one of its contents, not both.": "Chọn thư mục hoặc một mục bên trong thư mục đó, không chọn cả hai.",
-    "This action includes the selected folder and these contained sample items:": "Thao tác này bao gồm thư mục đã chọn và các mục mẫu sau đây bên trong thư mục đó:"
+    "This action includes the selected folder and these contained sample items:": "Thao tác này bao gồm thư mục đã chọn và các mục mẫu sau đây bên trong thư mục đó:",
+    "Windows app information": "Thông tin ứng dụng Windows",
+    "Windows app policies": "Chính sách ứng dụng Windows",
+    "Windows app terms": "Điều khoản sử dụng ứng dụng Windows",
+    "Windows app privacy": "Quyền riêng tư của ứng dụng Windows",
+    "Windows app copyright and intellectual property": "Bản quyền và sở hữu trí tuệ của ứng dụng Windows",
+    "Windows app accessibility": "Khả năng tiếp cận của ứng dụng Windows",
+    "This website preview is informational only. It does not show or accept the Windows app consent notice, change Windows settings, capture a game, read device files, or send an AI request.": "Bản xem trước trên trang web chỉ cung cấp thông tin. Bản này không hiển thị hoặc chấp nhận thông báo đồng ý của ứng dụng Windows, không thay đổi cài đặt Windows, chụp hình trò chơi, đọc tệp trên thiết bị hay gửi yêu cầu AI.",
+    "Website cookie policy": "Chính sách cookie của trang web"
   }
 }

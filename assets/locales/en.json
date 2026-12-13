@@ -1347,7 +1347,15 @@
     "When a link would leave with dirty tabs, Save applies drafts to sample memory, Discard leaves without them, and Keep editing cancels navigation.": "When a link would leave with dirty tabs, Save applies drafts to sample memory, Discard leaves without them, and Keep editing cancels navigation.",
     "Select at least two items for batch actions.": "Select at least two items for batch actions.",
     "Choose a folder or one of its contents, not both.": "Choose a folder or one of its contents, not both.",
-    "This action includes the selected folder and these contained sample items:": "This action includes the selected folder and these contained sample items:"
+    "This action includes the selected folder and these contained sample items:": "This action includes the selected folder and these contained sample items:",
+    "Windows app information": "Windows app information",
+    "Windows app policies": "Windows app policies",
+    "Windows app terms": "Windows app terms",
+    "Windows app privacy": "Windows app privacy",
+    "Windows app copyright and intellectual property": "Windows app copyright and intellectual property",
+    "Windows app accessibility": "Windows app accessibility",
+    "This website preview is informational only. It does not show or accept the Windows app consent notice, change Windows settings, capture a game, read device files, or send an AI request.": "This website preview is informational only. It does not show or accept the Windows app consent notice, change Windows settings, capture a game, read device files, or send an AI request.",
+    "Website cookie policy": "Website cookie policy"
   },
   "modifiedBy": "OpenAI-Codex"
 }

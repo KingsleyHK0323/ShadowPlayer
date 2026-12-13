@@ -1348,7 +1348,15 @@
     "When a link would leave with dirty tabs, Save applies drafts to sample memory, Discard leaves without them, and Keep editing cancels navigation.": "未保存のタブがある状態でリンク先へ移動するとき、「保存」で下書きをメモリ内のサンプルに反映し、「破棄」で下書きを残さず移動します。「編集を続ける」で移動を取り消せます。",
     "Select at least two items for batch actions.": "一括操作するには、項目を 2 つ以上選択してください。",
     "Choose a folder or one of its contents, not both.": "フォルダーとその中の項目は同時に選択できません。どちらか一方を選んでください。",
-    "This action includes the selected folder and these contained sample items:": "この操作の対象は、選択したフォルダーとその中の次のサンプル項目です："
+    "This action includes the selected folder and these contained sample items:": "この操作の対象は、選択したフォルダーとその中の次のサンプル項目です：",
+    "Windows app information": "Windows アプリの情報",
+    "Windows app policies": "Windows アプリのポリシー",
+    "Windows app terms": "Windows アプリの利用規約",
+    "Windows app privacy": "Windows アプリのプライバシー",
+    "Windows app copyright and intellectual property": "Windows アプリの著作権と知的財産",
+    "Windows app accessibility": "Windows アプリのアクセシビリティ",
+    "This website preview is informational only. It does not show or accept the Windows app consent notice, change Windows settings, capture a game, read device files, or send an AI request.": "このウェブサイトのプレビューは情報提供のみを目的としています。Windows アプリの同意通知を表示したり同意を受け付けたりすることはなく、Windows の設定変更、ゲームのキャプチャ、端末内のファイルの読み取り、AI リクエストの送信も行いません。",
+    "Website cookie policy": "ウェブサイトの Cookie ポリシー"
   },
   "signature": "OpenAI-Codex"
 }

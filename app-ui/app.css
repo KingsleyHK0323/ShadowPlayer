@@ -219,6 +219,10 @@ html[dir="rtl"] .locale-picker { direction: rtl; }
 .app-settings > summary > span:first-child { color: var(--cyan); font-size: 16px; }
 .app-settings > p, .app-settings > a { display: block; margin: 7px 4px 0; color: #84979a; font-size: 10px; line-height: 1.45; overflow-wrap: anywhere; }
 .app-settings > a { min-height: 44px; padding: 8px 4px; color: var(--cyan); }
+.app-settings > .settings-policy-heading { margin-top: 10px; color: #c5d3d5; font-size: 12px; font-weight: 650; }
+.app-settings > .settings-policy-note { color: #a6b9bb; font-size: 12px; }
+.app-settings > .settings-policy-links { display: grid; gap: 2px; min-width: 0; margin: 4px 4px 0; }
+.app-settings > .settings-policy-links a { display: flex; align-items: center; min-width: 0; min-height: 44px; padding: 8px 4px; color: var(--cyan); font-size: 12px; line-height: 1.4; overflow-wrap: anywhere; }
 .help-mode-label { min-width: 0; min-height: 44px; margin-top: 7px; padding: 5px 7px; display: flex; align-items: center; gap: 8px; border-radius: 4px; color: #c5d3d5; font-size: 11px; line-height: 1.4; overflow-wrap: anywhere; cursor: pointer; }
 .help-mode-label input { width: 18px; height: 18px; flex: 0 0 18px; accent-color: var(--cyan); }
 .app-settings .help-mode-status { margin: 0; padding: 2px 7px 7px; color: #a6b9bb; font-size: 10px; line-height: 1.45; overflow-wrap: anywhere; }

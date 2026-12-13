@@ -1347,7 +1347,15 @@
     "When a link would leave with dirty tabs, Save applies drafts to sample memory, Discard leaves without them, and Keep editing cancels navigation.": "Wenn du einem Link folgst und Tabs ungespeicherte Änderungen enthalten, übernimmt „Speichern“ die Entwürfe in die Beispiele im Speicher. „Verwerfen“ verlässt die Seite ohne die Entwürfe. „Weiter bearbeiten“ bricht den Seitenwechsel ab.",
     "Select at least two items for batch actions.": "Wähle für eine Sammelaktion mindestens zwei Elemente aus.",
     "Choose a folder or one of its contents, not both.": "Wähle entweder den Ordner oder eines der darin enthaltenen Elemente aus, nicht beides.",
-    "This action includes the selected folder and these contained sample items:": "Diese Aktion betrifft den ausgewählten Ordner und folgende Beispielelemente darin:"
+    "This action includes the selected folder and these contained sample items:": "Diese Aktion betrifft den ausgewählten Ordner und folgende Beispielelemente darin:",
+    "Windows app information": "Informationen zur Windows-App",
+    "Windows app policies": "Richtlinien für die Windows-App",
+    "Windows app terms": "Nutzungsbedingungen der Windows-App",
+    "Windows app privacy": "Datenschutz der Windows-App",
+    "Windows app copyright and intellectual property": "Urheberrecht und geistiges Eigentum der Windows-App",
+    "Windows app accessibility": "Barrierefreiheit der Windows-App",
+    "This website preview is informational only. It does not show or accept the Windows app consent notice, change Windows settings, capture a game, read device files, or send an AI request.": "Diese Website-Vorschau dient nur der Information. Sie zeigt den Zustimmungshinweis der Windows-App nicht an und nimmt keine Zustimmung entgegen. Sie ändert keine Windows-Einstellungen, erfasst kein Spiel, liest keine Gerätedateien und sendet keine KI-Anfrage.",
+    "Website cookie policy": "Cookie-Richtlinie der Website"
   },
   "signature": "OpenAI-Codex",
   "modifiedBy": "OpenAI-Codex"

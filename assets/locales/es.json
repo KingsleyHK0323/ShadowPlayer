@@ -1347,7 +1347,15 @@
     "When a link would leave with dirty tabs, Save applies drafts to sample memory, Discard leaves without them, and Keep editing cancels navigation.": "Si sigues un enlace con cambios sin guardar en las pestañas, «Guardar» aplica los borradores a los ejemplos en memoria, «Descartar» permite salir sin conservarlos y «Seguir editando» cancela la navegación.",
     "Select at least two items for batch actions.": "Selecciona al menos dos elementos para realizar acciones en lote.",
     "Choose a folder or one of its contents, not both.": "Elige la carpeta o uno de los elementos que contiene, pero no ambos.",
-    "This action includes the selected folder and these contained sample items:": "Esta acción incluye la carpeta seleccionada y los siguientes elementos de ejemplo que contiene:"
+    "This action includes the selected folder and these contained sample items:": "Esta acción incluye la carpeta seleccionada y los siguientes elementos de ejemplo que contiene:",
+    "Windows app information": "Información de la aplicación para Windows",
+    "Windows app policies": "Políticas de la aplicación para Windows",
+    "Windows app terms": "Condiciones de la aplicación para Windows",
+    "Windows app privacy": "Privacidad de la aplicación para Windows",
+    "Windows app copyright and intellectual property": "Derechos de autor y propiedad intelectual de la aplicación para Windows",
+    "Windows app accessibility": "Accesibilidad de la aplicación para Windows",
+    "This website preview is informational only. It does not show or accept the Windows app consent notice, change Windows settings, capture a game, read device files, or send an AI request.": "Esta vista previa del sitio solo es informativa. No muestra el aviso de consentimiento de la aplicación para Windows ni permite aceptarlo. Tampoco cambia la configuración de Windows, captura juegos, lee archivos del dispositivo ni envía solicitudes de IA.",
+    "Website cookie policy": "Política de cookies del sitio web"
   },
   "signature": "OpenAI-Codex",
   "modifiedBy": "OpenAI-Codex"

@@ -1349,6 +1349,14 @@
     "When a link would leave with dirty tabs, Save applies drafts to sample memory, Discard leaves without them, and Keep editing cancels navigation.": "เมื่อกดลิงก์เพื่อออกจากหน้าขณะที่มีแท็บที่ยังไม่บันทึก “บันทึก” จะนำฉบับร่างไปใช้กับตัวอย่างในหน่วยความจำ “ละทิ้ง” จะออกโดยไม่เก็บฉบับร่าง และ “แก้ไขต่อไป” จะยกเลิกการเปลี่ยนหน้า",
     "Select at least two items for batch actions.": "เลือกอย่างน้อยสองรายการเพื่อจัดการหลายรายการพร้อมกัน",
     "Choose a folder or one of its contents, not both.": "เลือกโฟลเดอร์หรือรายการใดรายการหนึ่งในโฟลเดอร์นั้น เลือกทั้งสองอย่างพร้อมกันไม่ได้",
-    "This action includes the selected folder and these contained sample items:": "การดำเนินการนี้ครอบคลุมโฟลเดอร์ที่เลือกและรายการตัวอย่างต่อไปนี้ในโฟลเดอร์นั้น:"
+    "This action includes the selected folder and these contained sample items:": "การดำเนินการนี้ครอบคลุมโฟลเดอร์ที่เลือกและรายการตัวอย่างต่อไปนี้ในโฟลเดอร์นั้น:",
+    "Windows app information": "ข้อมูลแอป Windows",
+    "Windows app policies": "นโยบายแอป Windows",
+    "Windows app terms": "ข้อกำหนดการใช้งานแอป Windows",
+    "Windows app privacy": "ความเป็นส่วนตัวของแอป Windows",
+    "Windows app copyright and intellectual property": "ลิขสิทธิ์และทรัพย์สินทางปัญญาของแอป Windows",
+    "Windows app accessibility": "การเข้าถึงแอป Windows สำหรับทุกคน",
+    "This website preview is informational only. It does not show or accept the Windows app consent notice, change Windows settings, capture a game, read device files, or send an AI request.": "ตัวอย่างในเว็บไซต์นี้ใช้ให้ข้อมูลเท่านั้น ไม่แสดงหรือรับความยินยอมตามประกาศของแอป Windows ไม่เปลี่ยนการตั้งค่า Windows ไม่จับภาพเกม ไม่อ่านไฟล์ในอุปกรณ์ และไม่ส่งคำขอ AI",
+    "Website cookie policy": "นโยบายคุกกี้ของเว็บไซต์"
   }
 }

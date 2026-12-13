@@ -1348,7 +1348,15 @@
     "When a link would leave with dirty tabs, Save applies drafts to sample memory, Discard leaves without them, and Keep editing cancels navigation.": "通过链接离开时，如果标签页有未保存的更改，“保存”会将草稿写入示例内存，“放弃”会直接离开且不保留草稿，“继续编辑”会取消跳转。",
     "Select at least two items for batch actions.": "请至少选择两项以进行批量操作。",
     "Choose a folder or one of its contents, not both.": "请选择文件夹或其中一项，不能同时选择两者。",
-    "This action includes the selected folder and these contained sample items:": "此操作将包括所选文件夹及其中的以下示例项目："
+    "This action includes the selected folder and these contained sample items:": "此操作将包括所选文件夹及其中的以下示例项目：",
+    "Windows app information": "Windows 应用信息",
+    "Windows app policies": "Windows 应用政策",
+    "Windows app terms": "Windows 应用使用条款",
+    "Windows app privacy": "Windows 应用隐私政策",
+    "Windows app copyright and intellectual property": "Windows 应用版权与知识产权",
+    "Windows app accessibility": "Windows 应用无障碍说明",
+    "This website preview is informational only. It does not show or accept the Windows app consent notice, change Windows settings, capture a game, read device files, or send an AI request.": "本网站预览仅供参考，不会展示 Windows 应用的同意告知书或代为接受，不会更改 Windows 设置、捕获游戏画面、读取设备文件或发送 AI 请求。",
+    "Website cookie policy": "网站 Cookie 政策"
   },
   "signature": "OpenAI-Codex"
 }

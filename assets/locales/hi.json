@@ -1349,6 +1349,14 @@
     "When a link would leave with dirty tabs, Save applies drafts to sample memory, Discard leaves without them, and Keep editing cancels navigation.": "बिना सहेजे बदलाव वाले टैब खुले होने पर किसी लिंक से बाहर जाते समय “सहेजें” ड्राफ़्ट को मेमोरी में रखे नमूनों पर लागू करता है, “छोड़ें” उन्हें सहेजे बिना आगे बढ़ता है और “संपादन जारी रखें” पेज छोड़ना रद्द करता है।",
     "Select at least two items for batch actions.": "सामूहिक कार्रवाइयों के लिए कम से कम दो आइटम चुनें।",
     "Choose a folder or one of its contents, not both.": "फ़ोल्डर या उसके अंदर का कोई एक आइटम चुनें, दोनों एक साथ नहीं।",
-    "This action includes the selected folder and these contained sample items:": "इस कार्रवाई में चुना गया फ़ोल्डर और उसके अंदर के ये नमूना आइटम शामिल हैं:"
+    "This action includes the selected folder and these contained sample items:": "इस कार्रवाई में चुना गया फ़ोल्डर और उसके अंदर के ये नमूना आइटम शामिल हैं:",
+    "Windows app information": "Windows ऐप की जानकारी",
+    "Windows app policies": "Windows ऐप की नीतियाँ",
+    "Windows app terms": "Windows ऐप के उपयोग की शर्तें",
+    "Windows app privacy": "Windows ऐप की निजता",
+    "Windows app copyright and intellectual property": "Windows ऐप का कॉपीराइट और बौद्धिक संपदा",
+    "Windows app accessibility": "Windows ऐप की सुगम्यता",
+    "This website preview is informational only. It does not show or accept the Windows app consent notice, change Windows settings, capture a game, read device files, or send an AI request.": "वेबसाइट का यह पूर्वावलोकन केवल जानकारी के लिए है। यह Windows ऐप की सहमति सूचना न दिखाता है, न उसे स्वीकार करता है। यह Windows सेटिंग नहीं बदलता, गेम कैप्चर नहीं करता, डिवाइस की फ़ाइलें नहीं पढ़ता और AI अनुरोध नहीं भेजता।",
+    "Website cookie policy": "वेबसाइट की कुकी नीति"
   }
 }

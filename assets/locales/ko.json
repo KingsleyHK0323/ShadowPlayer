@@ -1348,7 +1348,15 @@
     "When a link would leave with dirty tabs, Save applies drafts to sample memory, Discard leaves without them, and Keep editing cancels navigation.": "저장하지 않은 탭을 두고 링크로 이동할 때 저장을 누르면 초안이 메모리의 샘플에 반영되고, 버리기를 누르면 초안을 남기지 않고 이동합니다. ‘계속 편집’을 누르면 이동이 취소됩니다.",
     "Select at least two items for batch actions.": "일괄 작업을 하려면 항목을 두 개 이상 선택하세요.",
     "Choose a folder or one of its contents, not both.": "폴더와 그 안의 항목을 동시에 선택할 수 없습니다. 둘 중 하나만 선택하세요.",
-    "This action includes the selected folder and these contained sample items:": "이 작업에는 선택한 폴더와 그 안의 다음 샘플 항목이 포함됩니다:"
+    "This action includes the selected folder and these contained sample items:": "이 작업에는 선택한 폴더와 그 안의 다음 샘플 항목이 포함됩니다:",
+    "Windows app information": "Windows 앱 정보",
+    "Windows app policies": "Windows 앱 정책",
+    "Windows app terms": "Windows 앱 이용약관",
+    "Windows app privacy": "Windows 앱 개인정보 처리방침",
+    "Windows app copyright and intellectual property": "Windows 앱 저작권 및 지식재산권",
+    "Windows app accessibility": "Windows 앱 접근성",
+    "This website preview is informational only. It does not show or accept the Windows app consent notice, change Windows settings, capture a game, read device files, or send an AI request.": "이 웹사이트의 미리보기는 정보 제공용입니다. Windows 앱의 동의 고지문을 표시하거나 동의를 받지 않으며 Windows 설정 변경, 게임 캡처, 기기 파일 읽기 또는 AI 요청 전송을 수행하지 않습니다.",
+    "Website cookie policy": "웹사이트 쿠키 정책"
   },
   "signature": "OpenAI-Codex"
 }

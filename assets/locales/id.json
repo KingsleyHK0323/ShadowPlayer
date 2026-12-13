@@ -1348,7 +1348,15 @@
     "When a link would leave with dirty tabs, Save applies drafts to sample memory, Discard leaves without them, and Keep editing cancels navigation.": "Saat Anda membuka tautan dengan perubahan yang belum disimpan di tab, “Simpan” menerapkan draf ke contoh di memori, “Buang” keluar tanpa menyimpan draf, dan “Lanjutkan mengedit” membatalkan perpindahan halaman.",
     "Select at least two items for batch actions.": "Pilih setidaknya dua item untuk melakukan tindakan massal.",
     "Choose a folder or one of its contents, not both.": "Pilih folder atau salah satu item di dalamnya, jangan keduanya.",
-    "This action includes the selected folder and these contained sample items:": "Tindakan ini mencakup folder yang dipilih dan item contoh berikut di dalamnya:"
+    "This action includes the selected folder and these contained sample items:": "Tindakan ini mencakup folder yang dipilih dan item contoh berikut di dalamnya:",
+    "Windows app information": "Informasi aplikasi Windows",
+    "Windows app policies": "Kebijakan aplikasi Windows",
+    "Windows app terms": "Ketentuan penggunaan aplikasi Windows",
+    "Windows app privacy": "Privasi aplikasi Windows",
+    "Windows app copyright and intellectual property": "Hak cipta dan kekayaan intelektual aplikasi Windows",
+    "Windows app accessibility": "Aksesibilitas aplikasi Windows",
+    "This website preview is informational only. It does not show or accept the Windows app consent notice, change Windows settings, capture a game, read device files, or send an AI request.": "Pratinjau situs ini hanya untuk informasi. Pratinjau tidak menampilkan atau menerima pemberitahuan persetujuan aplikasi Windows, mengubah pengaturan Windows, merekam permainan, membaca file perangkat, atau mengirim permintaan AI.",
+    "Website cookie policy": "Kebijakan kuki situs web"
   },
   "signature": "OpenAI-Codex"
 }

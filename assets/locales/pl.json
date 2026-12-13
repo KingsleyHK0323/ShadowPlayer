@@ -1349,6 +1349,14 @@
     "When a link would leave with dirty tabs, Save applies drafts to sample memory, Discard leaves without them, and Keep editing cancels navigation.": "Gdy otwierasz link, a na kartach są niezapisane zmiany, „Zapisz” wprowadza wersje robocze do przykładów w pamięci, „Odrzuć” pozwala wyjść bez ich zachowania, a „Kontynuuj edycję” anuluje przejście.",
     "Select at least two items for batch actions.": "Aby wykonać działanie zbiorcze, zaznacz co najmniej dwa elementy.",
     "Choose a folder or one of its contents, not both.": "Wybierz folder albo jeden z jego elementów. Nie można zaznaczyć obu naraz.",
-    "This action includes the selected folder and these contained sample items:": "To działanie obejmuje wybrany folder i następujące przykładowe elementy w nim zawarte:"
+    "This action includes the selected folder and these contained sample items:": "To działanie obejmuje wybrany folder i następujące przykładowe elementy w nim zawarte:",
+    "Windows app information": "Informacje o aplikacji dla Windows",
+    "Windows app policies": "Zasady aplikacji dla Windows",
+    "Windows app terms": "Warunki korzystania z aplikacji dla Windows",
+    "Windows app privacy": "Prywatność w aplikacji dla Windows",
+    "Windows app copyright and intellectual property": "Prawa autorskie i własność intelektualna aplikacji dla Windows",
+    "Windows app accessibility": "Dostępność aplikacji dla Windows",
+    "This website preview is informational only. It does not show or accept the Windows app consent notice, change Windows settings, capture a game, read device files, or send an AI request.": "Podgląd w serwisie służy tylko do celów informacyjnych. Nie wyświetla informacji o zgodzie dla aplikacji Windows ani nie pozwala jej zaakceptować. Nie zmienia ustawień Windows, nie przechwytuje gry, nie czyta plików urządzenia ani nie wysyła żądań AI.",
+    "Website cookie policy": "Polityka plików cookie serwisu"
   }
 }

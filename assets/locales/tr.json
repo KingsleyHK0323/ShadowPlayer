@@ -1349,6 +1349,14 @@
     "When a link would leave with dirty tabs, Save applies drafts to sample memory, Discard leaves without them, and Keep editing cancels navigation.": "Sekmelerde kaydedilmemiş değişiklikler varken bir bağlantıya tıklarsanız “Kaydet” taslakları bellekteki örneklere uygular, “Vazgeç” taslakları saklamadan sayfadan ayrılır, “Düzenlemeye devam et” ise geçişi iptal eder.",
     "Select at least two items for batch actions.": "Toplu işlem için en az iki öğe seçin.",
     "Choose a folder or one of its contents, not both.": "Klasörü veya içindeki öğelerden birini seçin. İkisini birden seçemezsiniz.",
-    "This action includes the selected folder and these contained sample items:": "Bu işlem seçilen klasörü ve içindeki şu örnek öğeleri kapsar:"
+    "This action includes the selected folder and these contained sample items:": "Bu işlem seçilen klasörü ve içindeki şu örnek öğeleri kapsar:",
+    "Windows app information": "Windows uygulaması hakkında",
+    "Windows app policies": "Windows uygulaması politikaları",
+    "Windows app terms": "Windows uygulamasının kullanım koşulları",
+    "Windows app privacy": "Windows uygulamasında gizlilik",
+    "Windows app copyright and intellectual property": "Windows uygulamasında telif hakkı ve fikrî mülkiyet",
+    "Windows app accessibility": "Windows uygulamasında erişilebilirlik",
+    "This website preview is informational only. It does not show or accept the Windows app consent notice, change Windows settings, capture a game, read device files, or send an AI request.": "Bu web sitesi önizlemesi yalnızca bilgi verir. Windows uygulamasının onay bildirimini göstermez veya kabul etmez. Windows ayarlarını değiştirmez, oyun görüntüsü yakalamaz, cihaz dosyalarını okumaz veya yapay zekâ isteği göndermez.",
+    "Website cookie policy": "Web sitesi çerez politikası"
   }
 }
