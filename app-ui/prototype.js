@@ -167,7 +167,7 @@
   });
   dialog?.addEventListener("close", () => { activeDialogKey = ""; });
 
-  document.querySelectorAll("[data-feature='scope-select']").forEach((button) => {
+  document.querySelectorAll("[data-scope-toggle]").forEach((button) => {
     button.addEventListener("click", () => {
       const overlay = document.querySelector(".scope-overlay");
       if (overlay) overlay.classList.toggle("is-visible");
@@ -201,6 +201,9 @@
   const sessionPause = document.querySelector("[data-session-pause]");
   const sessionStop = document.querySelector("[data-session-stop]");
   const sessionTakeover = document.querySelector("[data-session-takeover]");
+  const sampleView = document.querySelector("[data-sample-view]");
+  const sampleViewRefresh = document.querySelector("[data-view-refresh]");
+  const sampleViewAllow = document.querySelector("[data-view-allow]");
   const monitorPreview = document.querySelector("[data-monitor-preview]");
   const previewCursor = document.querySelector("[data-preview-cursor]");
   const takeoverBadge = document.querySelector("[data-ai-preview-badge]");
@@ -209,7 +212,8 @@
   const activityList = document.querySelector("[data-activity-list]");
   const exportSelection = document.querySelector("[data-export-selection]");
   const exportPreview = document.querySelector("[data-export-preview]");
-  let sessionState = "idle";
+  let sessionState = "stopped";
+  let sampleViewAllowed = false;
   let takeoverActive = false;
   let followMode = "auto";
   let activityEntries = [];
@@ -217,10 +221,10 @@
   let previewPosition = { x: 50, y: 54 };
   const inputLabels = { keyboard: "Keyboard", mouse: "Mouse / touch", controller: "Controller" };
   const sessionStateLabels = {
-    idle: "No session running",
-    learning: "Learning",
-    paused: "Paused",
-    stopped: "Stopped",
+    idle: "Preview stopped",
+    learning: "Preview running",
+    paused: "Preview paused",
+    stopped: "Preview stopped",
   };
 
   function selectedInput(source) {
@@ -228,27 +232,32 @@
   }
 
   function renderSessionState() {
-    const stateLabel = takeoverActive ? "AI takeover" : (sessionStateLabels[sessionState] || sessionStateLabels.idle);
+    const stateLabel = sessionStateLabels[sessionState] || sessionStateLabels.idle;
     if (sessionStatus) sessionStatus.textContent = t(stateLabel);
     body.dataset.sessionState = sessionState;
-    body.dataset.aiTakeover = String(takeoverActive);
-    if (sessionStart) sessionStart.disabled = sessionState === "learning" || sessionState === "paused";
+    body.dataset.aiTakeover = "false";
+    const isActive = sessionState === "learning" || sessionState === "paused";
+    if (sampleView) sampleView.disabled = isActive;
+    if (sampleViewRefresh) sampleViewRefresh.disabled = isActive;
+    if (sampleViewAllow) {
+      sampleViewAllow.disabled = isActive || !sampleView?.value || sampleViewAllowed;
+      sampleViewAllow.setAttribute("aria-pressed", String(sampleViewAllowed));
+      sampleViewAllow.classList.toggle("is-selected", sampleViewAllowed);
+    }
+    if (sessionStart) sessionStart.disabled = !sampleView?.value || !sampleViewAllowed || isActive;
     if (sessionPause) {
-      sessionPause.disabled = sessionState !== "learning" && sessionState !== "paused";
-      sessionPause.textContent = t(sessionState === "paused" ? "Resume" : "Pause");
+      sessionPause.disabled = !isActive;
+      sessionPause.textContent = t(sessionState === "paused" ? "Resume preview" : "Pause preview");
       sessionPause.setAttribute("aria-pressed", String(sessionState === "paused"));
     }
-    if (sessionStop) sessionStop.disabled = sessionState === "idle" || sessionState === "stopped";
-    if (sessionTakeover) {
-      sessionTakeover.setAttribute("aria-pressed", String(takeoverActive));
-      sessionTakeover.classList.toggle("is-selected", takeoverActive);
-    }
+    if (sessionStop) sessionStop.disabled = !isActive;
+    if (sessionTakeover) sessionTakeover.setAttribute("aria-pressed", "false");
     if (monitorPreview) {
       monitorPreview.classList.toggle("is-learning-preview", sessionState === "learning");
       monitorPreview.classList.toggle("is-paused-preview", sessionState === "paused");
-      monitorPreview.classList.toggle("is-ai-preview", takeoverActive);
+      monitorPreview.classList.remove("is-ai-preview");
     }
-    if (takeoverBadge) takeoverBadge.hidden = !takeoverActive;
+    if (takeoverBadge) takeoverBadge.hidden = true;
   }
 
   function renderActivityLog() {
@@ -310,17 +319,25 @@
 
   if (sessionStart) {
     sessionStart.addEventListener("click", () => {
+      if (!sampleView?.value) {
+        announce("Select a sample view first.");
+        return;
+      }
+      if (!sampleViewAllowed) {
+        announce("Choose a built-in view, then allow it before starting.");
+        return;
+      }
       sessionState = "learning";
       renderSessionState();
-      recordActivity("Start learning");
-      announce("Start learning");
+      recordActivity("Preview started. Built-in artwork only; no desktop view was read.");
+      announce("Preview started. Built-in artwork only; no desktop view was read.");
     });
   }
   if (sessionPause) {
     sessionPause.addEventListener("click", () => {
       sessionState = sessionState === "paused" ? "learning" : "paused";
       renderSessionState();
-      const action = sessionState === "paused" ? "Pause" : "Resume";
+      const action = sessionState === "paused" ? "Preview paused." : "Preview resumed.";
       recordActivity(action);
       announce(action);
     });
@@ -328,21 +345,37 @@
   if (sessionStop) {
     sessionStop.addEventListener("click", () => {
       sessionState = "stopped";
-      takeoverActive = false;
+      sampleViewAllowed = false;
+      if (sampleView) sampleView.value = "";
       renderSessionState();
-      recordActivity("Stop learning");
-      announce("Stop learning");
+      recordActivity("Preview stopped and sample view access was revoked.");
+      announce("Preview stopped and sample view access was revoked.");
     });
   }
-  if (sessionTakeover) {
-    sessionTakeover.addEventListener("click", () => {
-      takeoverActive = !takeoverActive;
-      renderSessionState();
-      const action = "AI takeover";
-      recordActivity(action);
-      announce(action);
-    });
-  }
+  sampleView?.addEventListener("change", () => {
+    sampleViewAllowed = false;
+    sessionState = "stopped";
+    renderSessionState();
+    announce(sampleView.value ? "Preview stopped" : "Select a sample view first.");
+  });
+  sampleViewRefresh?.addEventListener("click", () => {
+    sampleViewAllowed = false;
+    if (sampleView) sampleView.value = "";
+    sessionState = "stopped";
+    renderSessionState();
+    recordActivity("Refresh sample views");
+    announce("Refresh sample views");
+    sampleView?.focus({ preventScroll: true });
+  });
+  sampleViewAllow?.addEventListener("click", () => {
+    if (!sampleView?.value) {
+      announce("Select a sample view first.");
+      return;
+    }
+    sampleViewAllowed = true;
+    renderSessionState();
+    announce("Allow selected view");
+  });
 
   document.querySelectorAll("[data-input-source]").forEach((input) => {
     input.addEventListener("change", () => {

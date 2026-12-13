@@ -8,8 +8,8 @@
   <meta name="description" content="Review learning-package contents: examples and the KNN model travel in one ZIP, while the operation log is separate JSON. No file is created.">
   <title>Learning Data Navigation — ShadowPlayer Feature Guide</title>
   <link rel="icon" href="../assets/brand/shadowplayer-app-icon-96.png" type="image/png">
-  <link rel="stylesheet" href="../assets/feature-details.css?v=20261212-locale-announcement-1">
-  <script src="../assets/feature-details.js?v=20261213-early-english-fallback-1" defer></script>
+  <link rel="stylesheet" href="../assets/feature-details.css?v=20261213-task7-8-fixes-1">
+  <script src="../assets/feature-details.js?v=20261213-task7-8-fixes-1" defer></script>
   <script type="module" src="../assets/i18n-boot.js?v=20261213-seo-1"></script>
   <!-- OpenAI-Codex -->
 
@@ -56,12 +56,12 @@
   <a class="skip-link" href="#feature-detail">Skip to feature detail</a>
   <header class="detail-header">
     <div class="detail-header__inner">
-      <a class="detail-brand" href="../app-ui/learning-data.html" aria-label="Back to ShadowPlayer UI preview">
+      <a class="detail-brand" href="../app-ui/learning-data.html" aria-label="Back to ShadowPlayer UI preview" data-app-return>
         <img src="../assets/brand/shadowplayer-app-icon-96.png" alt="" width="30" height="30">
         <span>ShadowPlayer</span>
       </a>
       <nav class="detail-nav" aria-label="Feature navigation">
-        <a href="../app-ui/learning-data.html">Back to interface preview</a>
+        <a href="../app-ui/learning-data.html" data-app-return>Back to interface preview</a>
         <a href="../index.html">Project website</a>
         <div class="locale-host" data-locale-host></div>
       </nav>
@@ -70,7 +70,7 @@
   <main class="detail-main" id="feature-detail" data-feature-page="nav-data" tabindex="-1">
     <nav class="breadcrumbs" aria-label="Breadcrumb">
       <a href="../index.html">Home</a><span aria-hidden="true">/</span>
-      <a href="../app-ui/learning-data.html">Interactive app UI preview</a><span aria-hidden="true">/</span>
+      <a href="../app-ui/learning-data.html" data-app-return>Interactive app UI preview</a><span aria-hidden="true">/</span>
       <span aria-current="page">Learning data: inspect the package contents</span>
     </nav>
     <section class="feature-heading" aria-labelledby="feature-title">
@@ -90,6 +90,46 @@
         <p>The website only reveals a visual file list. It does not create a ZIP, inspect a local file, or transmit package contents.</p>
         <h3>What the walkthrough shows</h3>
         <p>Reveal the manifest, sample data, and screenshot exclusion as separate stages.</p>
+        <section class="guide-control-details" data-guide-control-details aria-labelledby="control-details">
+          <h3 id="control-details" tabindex="-1" data-i18n="Guide control details and keyboard access">Guide control details and keyboard access</h3>
+          <p data-i18n="Choose a built-in sample root, search names and paths, filter by root or file type, and sort. Tree edits and tabs are fictional objects held in this page's memory.">Choose a built-in sample root, search names and paths, filter by root or file type, and sort. Tree edits and tabs are fictional objects held in this page's memory.</p>
+          <section class="guide-data-detail" id="data-drag-drop" aria-labelledby="data-drag-drop-heading">
+            <h4 id="data-drag-drop-heading" data-i18n="Move">Move</h4>
+            <p data-i18n="Drag a fictional tree row onto a folder in the same sample root to move it. The visible Move dialog is the keyboard/touch alternative; external files are ignored.">Drag a fictional tree row onto a folder in the same sample root to move it. The visible Move dialog is the keyboard/touch alternative; external files are ignored.</p>
+          </section>
+          <section class="guide-data-detail" id="data-batch" aria-labelledby="data-batch-heading">
+            <h4 id="data-batch-heading" data-i18n="Batch actions">Batch actions</h4>
+            <p data-i18n="Select rows with checkboxes, then choose Move or Delete. Only checked rows are included, and batch actions stay within one sample game root.">Select rows with checkboxes, then choose Move or Delete. Only checked rows are included, and batch actions stay within one sample game root.</p>
+          </section>
+          <section class="guide-data-detail" id="data-statistics" aria-labelledby="data-statistics-heading">
+            <h4 id="data-statistics-heading" data-i18n="Workspace statistics">Workspace statistics</h4>
+            <p data-i18n="The counts describe built-in sample text only. Model status stays Not trained; the page calculates no quality score or inference result.">The counts describe built-in sample text only. Model status stays Not trained; the page calculates no quality score or inference result.</p>
+          </section>
+          <section class="guide-data-detail" id="data-integrity" aria-labelledby="data-integrity-heading">
+            <h4 id="data-integrity-heading" data-i18n="Verify sample data">Verify sample data</h4>
+            <p data-i18n="The integrity preview checks built-in JSON/JSONL parsing and manifest shape. It does not calculate a file checksum or inspect a visitor's computer.">The integrity preview checks built-in JSON/JSONL parsing and manifest shape. It does not calculate a file checksum or inspect a visitor's computer.</p>
+          </section>
+          <section class="guide-data-detail" id="data-diff" aria-labelledby="data-diff-heading">
+            <h4 id="data-diff-heading" data-i18n="Compare with saved sample">Compare with saved sample</h4>
+            <p data-i18n="Compare shows line changes between the open draft and saved in-memory text. It does not compare a disk version.">Compare shows line changes between the open draft and saved in-memory text. It does not compare a disk version.</p>
+          </section>
+          <section class="guide-data-detail" id="data-history" aria-labelledby="data-history-heading">
+            <h4 id="data-history-heading" data-i18n="Undo">Undo</h4>
+            <p data-i18n="Undo and Redo replay text edits and completed workspace actions held in this page's memory. Reloading or leaving clears the history.">Undo and Redo replay text edits and completed workspace actions held in this page's memory. Reloading or leaving clears the history.</p>
+          </section>
+          <section class="guide-data-detail" id="data-recycle" aria-labelledby="data-recycle-heading">
+            <h4 id="data-recycle-heading" data-i18n="Recycle bin">Recycle bin</h4>
+            <p data-i18n="Recycle bin lists soft-deleted examples. Use the Restore button on a specific row; no real file is deleted or recovered.">Recycle bin lists soft-deleted examples. Use the Restore button on a specific row; no real file is deleted or recovered.</p>
+          </section>
+          <section class="guide-data-detail" id="data-unsaved" aria-labelledby="data-unsaved-heading">
+            <h4 id="data-unsaved-heading" data-i18n="Leave this preview?">Leave this preview?</h4>
+            <p data-i18n="When a link would leave with dirty tabs, Save applies drafts to sample memory, Discard leaves without them, and Keep editing cancels navigation.">When a link would leave with dirty tabs, Save applies drafts to sample memory, Discard leaves without them, and Keep editing cancels navigation.</p>
+          </section>
+          <section class="guide-data-detail" id="data-organize" aria-labelledby="data-organize-heading">
+            <h4 id="data-organize-heading" data-i18n="Organize">Organize</h4>
+            <p><span data-i18n="Sort alphabetically">Sort alphabetically</span> · <span data-i18n="Recently changed">Recently changed</span></p>
+          </section>
+        </section>
       </article>
       <section class="simulation-card" data-feature-sim data-sim-kind="nav-data" tabindex="0" aria-labelledby="simulation-title" aria-describedby="simulation-help">
         <div class="simulation-heading">
@@ -141,7 +181,7 @@
       </section>
     </div>
   </main>
-  <footer class="detail-footer"><p>ShadowPlayer is an early-stage source-available project. This walkthrough documents a concept, not verified application behavior.</p><a href="../app-ui/learning-data.html">Return to the interface preview</a></footer>
+  <footer class="detail-footer"><p>ShadowPlayer is an early-stage source-available project. This walkthrough documents a concept, not verified application behavior.</p><a href="../app-ui/learning-data.html" data-app-return>Return to the interface preview</a></footer>
   <!-- Modified by: OpenAI-Codex -->
 </body>
 </html>

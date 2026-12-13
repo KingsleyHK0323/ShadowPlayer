@@ -8,13 +8,13 @@
   <meta name="author" content="OpenAI-Codex">
   <meta name="description" content="Step through and compare illustrative routes with playback controls. The website preview does not run an imitation model or control a game.">
   <title>ShadowPlayer Imitate Preview: Example Route Playback</title>
-  <link rel="stylesheet" href="app.css?v=20261213-status-contrast-2">
+  <link rel="stylesheet" href="app.css?v=20261213-task7-8-fixes-1">
   <link rel="stylesheet" href="feature-pages.css?v=20261213-app-ui-windows-alignment-1">
-  <link rel="stylesheet" href="mobile-nav.css?v=20261213-mobile-nav-locale-1">
-  <script type="module" src="mobile-nav.mjs?v=20261213-menu-focus-2"></script>
-  <script src="feature-pages.js" defer></script>
+  <link rel="stylesheet" href="mobile-nav.css?v=20261213-task7-8-fixes-1">
+  <script type="module" src="mobile-nav.mjs?v=20261213-task7-8-fixes-1"></script>
+  <script src="feature-pages.js?v=20261213-task7-8-fixes-1" defer></script>
   <script type="module" src="../assets/i18n-boot.js?v=20261213-seo-1"></script>
-  <script type="module" src="help-mode.mjs?v=20261213-help-mode-1"></script>
+  <script type="module" src="help-mode.mjs?v=20261213-task7-8-fixes-1"></script>
   <!-- OpenAI-Codex -->
 
 <link rel="canonical" href="https://kingsleyhk0323.github.io/ShadowPlayer/app-ui/imitate.html">
@@ -69,7 +69,7 @@
           </button>
         </div>
         <nav class="feature-app-menu mobile-nav-panel" id="feature-app-menu" aria-label="Home navigation">
-          <a href="index.html">Home</a><a href="monitor.html" data-help-guide="nav-observe">Game Monitor</a><a href="teach.html" data-help-guide="nav-teach">Teach</a><a href="imitate.html" aria-current="page" data-help-guide="nav-imitate">Imitate</a><a href="ai-assist.html" aria-label="AI assist, optional" data-help-guide="nav-ai">AI assist</a><a href="learning-data.html" data-help-guide="nav-data">Learning data</a>
+          <a href="index.html">Home</a><a href="monitor.html">Game Monitor</a><a href="teach.html">Teach</a><a href="imitate.html" aria-current="page">Imitate</a><a href="ai-assist.html" aria-label="AI assist, optional">AI assist</a><a href="learning-data.html">Learning data</a>
         </nav>
         <details class="app-settings feature-settings">
           <summary><span aria-hidden="true">⚙</span><span>Settings</span></summary>
@@ -84,7 +84,7 @@
         <header class="feature-screen-heading"><div><p class="eyebrow">Imitate</p><h1>Replay a sample route</h1><p data-seo-summary>Step through an illustrative player path and compare it with a separate example route.</p></div><span class="feature-demo-boundary">Demo only · no game input or model request</span></header>
         <section class="feature-workspace imitate-workspace" aria-labelledby="imitate-title">
           <div class="feature-workspace-heading"><h2 id="imitate-title">Player example and imitation path</h2><p class="feature-state" data-imitate-status role="status" aria-live="polite">Step {current} of {total}</p></div>
-          <div class="imitate-stage" data-imitate-stage data-step="0" data-compare="true" role="img" aria-label="Player example and imitation path" data-help-guide="imitation-preview">
+          <div class="imitate-stage" data-imitate-stage data-step="0" data-compare="true" role="img" aria-label="Player example and imitation path">
             <svg viewBox="0 0 720 360" aria-hidden="true" focusable="false"><defs><pattern id="imitate-grid" width="36" height="36" patternUnits="userSpaceOnUse"><path d="M36 0H0V36" fill="none" stroke="#213033" stroke-width="1"/></pattern></defs><rect width="720" height="360" rx="12" fill="#080d0e"/><rect width="720" height="360" rx="12" fill="url(#imitate-grid)"/><path class="imitate-route imitate-route--player" d="M72 278 C150 240 155 182 242 202 S340 280 416 190 S520 144 646 76"/><path class="imitate-route imitate-route--model" d="M72 278 C132 221 182 194 250 210 S334 248 414 185 S540 165 646 76"/><circle class="imitate-goal" cx="646" cy="76" r="13"/><circle class="imitate-marker" data-imitate-marker cx="72" cy="278" r="10"/></svg>
             <div class="imitate-legend"><span><i class="imitate-dot imitate-dot--player"></i>Player example</span><span><i class="imitate-dot imitate-dot--model"></i>Illustrative imitation</span></div>
           </div>
@@ -97,7 +97,7 @@
               <button class="button button--quiet" type="button" data-imitate-next data-help-guide="imitation-preview">Next step</button>
             </div>
             <label class="imitate-range-label" for="imitate-range">Replay step</label>
-            <input id="imitate-range" type="range" min="0" max="5" value="0" data-imitate-range data-help-guide="imitation-preview" aria-valuetext="Step {current} of {total}">
+            <input id="imitate-range" type="range" min="0" max="5" value="0" data-imitate-range aria-valuetext="Step {current} of {total}">
             <button class="button button--quiet compare-toggle" type="button" data-imitate-compare data-help-guide="imitation-preview" aria-pressed="true">Compare example and imitation paths</button>
           </div>
           <p class="feature-boundary-note" data-seo-detail>This is a visual website prototype. It does not operate the Windows application.</p>

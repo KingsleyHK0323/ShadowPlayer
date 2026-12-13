@@ -253,6 +253,7 @@ const panel = { hidden: false, contains() { return false; }, querySelector(selec
 let documentKeydown;
 const documentMock = {
   activeElement: null,
+  querySelector() { return null; },
   querySelectorAll(selector) { assert.equal(selector, "[data-mobile-nav-toggle]"); return [toggle]; },
   getElementById(id) { assert.equal(id, "app-menu"); return panel; },
   addEventListener(type, handler) { if (type === "keydown") documentKeydown = handler; },

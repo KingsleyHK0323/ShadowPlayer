@@ -8,13 +8,13 @@
   <meta name="author" content="OpenAI-Codex">
   <meta name="description" content="Preview the Game Monitor interface, synthetic scene, session controls and export options. This screen connects to no game, input device or AI model.">
   <title>ShadowPlayer Game Monitor Preview: Controls and Status</title>
-  <link rel="stylesheet" href="app.css?v=20261213-status-contrast-2">
+  <link rel="stylesheet" href="app.css?v=20261213-task7-8-fixes-1">
   <link rel="stylesheet" href="feature-pages.css?v=20261213-app-ui-windows-alignment-1">
-  <link rel="stylesheet" href="mobile-nav.css?v=20261213-mobile-nav-locale-1">
-  <script type="module" src="mobile-nav.mjs?v=20261213-menu-focus-2"></script>
-  <script src="prototype.js" defer></script>
+  <link rel="stylesheet" href="mobile-nav.css?v=20261213-task7-8-fixes-1">
+  <script type="module" src="mobile-nav.mjs?v=20261213-task7-8-fixes-1"></script>
+  <script src="prototype.js?v=20261213-task7-8-fixes-1" defer></script>
   <script type="module" src="../assets/i18n-boot.js?v=20261213-seo-1"></script>
-  <script type="module" src="help-mode.mjs?v=20261213-help-mode-1"></script>
+  <script type="module" src="help-mode.mjs?v=20261213-task7-8-fixes-1"></script>
   <!-- OpenAI-Codex -->
 
 <link rel="canonical" href="https://kingsleyhk0323.github.io/ShadowPlayer/app-ui/monitor.html">
@@ -56,7 +56,7 @@
 <script type="application/ld+json" id="shadowplayer-seo">{"@context":"https://schema.org","@graph":[{"@type":"WebSite","@id":"https://kingsleyhk0323.github.io/ShadowPlayer/#website","name":"ShadowPlayer","url":"https://kingsleyhk0323.github.io/ShadowPlayer/","inLanguage":"en"},{"@type":"WebPage","@id":"https://kingsleyhk0323.github.io/ShadowPlayer/app-ui/monitor.html","url":"https://kingsleyhk0323.github.io/ShadowPlayer/app-ui/monitor.html","name":"ShadowPlayer Game Monitor Preview: Controls and Status","description":"Preview the Game Monitor interface, synthetic scene, session controls and export options. This screen connects to no game, input device or AI model.","inLanguage":"en","isPartOf":{"@id":"https://kingsleyhk0323.github.io/ShadowPlayer/#website"}}]}</script>
 <!-- Modified by: OpenAI-Codex -->
 </head>
-<body data-locale-flow>
+<body data-locale-flow data-feature-screen="monitor">
   <div class="app-window" data-app-shell>
     <header class="window-bar">
       <div class="window-brand">
@@ -78,7 +78,7 @@
         <span class="toolbar-kicker">LOCAL VISUAL PREVIEW</span>
         <span class="toolbar-separator" aria-hidden="true">/</span>
         <strong>Signal Catch</strong>
-        <span class="status-pill status-pill--idle"><span aria-hidden="true"></span><span data-session-status>Session idle</span></span>
+        <span class="status-pill status-pill--idle"><span aria-hidden="true"></span><span data-session-status role="status" aria-live="polite">Preview stopped</span></span>
       </div>
       <div class="toolbar-actions">
         <span class="prototype-tag">UI prototype</span>
@@ -110,32 +110,32 @@
             <span class="home-mark" aria-hidden="true">⌂</span>
             <span>Home</span>
           </a>
-          <a class="nav-item is-active" href="monitor.html" aria-current="page" aria-label="Game Monitor" data-help-guide="nav-observe">
+          <a class="nav-item is-active" href="monitor.html" aria-current="page" aria-label="Game Monitor">
             <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#observe"></use></svg>
             <span>Game Monitor</span>
           </a>
-          <a class="nav-item" aria-label="Teach" href="teach.html" data-help-guide="nav-teach">
+          <a class="nav-item" aria-label="Teach" href="teach.html">
             <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#teach"></use></svg>
             <span>Teach</span>
           </a>
-          <a class="nav-item" aria-label="Imitate" href="imitate.html" data-help-guide="nav-imitate">
+          <a class="nav-item" aria-label="Imitate" href="imitate.html">
             <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#imitate"></use></svg>
             <span>Imitate</span>
           </a>
-          <a class="nav-item" aria-label="AI assist, optional" href="ai-assist.html" data-help-guide="nav-ai">
+          <a class="nav-item" aria-label="AI assist, optional" href="ai-assist.html">
             <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#assist"></use></svg>
             <span>AI assist</span>
             <span class="nav-optional">OPTIONAL</span>
           </a>
-          <a class="nav-item" aria-label="Learning data" href="learning-data.html" data-help-guide="nav-data">
+          <a class="nav-item" aria-label="Learning data" href="learning-data.html">
             <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#package"></use></svg>
             <span>Learning data</span>
           </a>
         </div>
 
         <details class="sidebar-feature-guides">
-          <summary>Feature guides</summary>
-          <nav aria-label="Feature guides">
+          <summary>Open feature guide</summary>
+          <nav aria-label="Open feature guide">
             <a data-feature="nav-observe" href="../features/nav-observe.html">Game Monitor</a>
             <a data-feature="nav-teach" href="../features/nav-teach.html">Teach</a>
             <a data-feature="nav-imitate" href="../features/nav-imitate.html">Imitate</a>
@@ -146,16 +146,16 @@
 
         <div class="sidebar-foot">
           <details class="input-selector">
-            <summary aria-label="Choose simulated inputs" data-help-guide="keyboard-safety">
+            <summary aria-label="Choose simulated inputs">
               <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#keyboard"></use></svg>
               <span>Input devices</span>
               <span class="input-chevron" aria-hidden="true">⌄</span>
             </summary>
             <fieldset>
               <legend>Choose simulated inputs</legend>
-              <label data-help-guide="keyboard-safety"><input type="checkbox" data-input-source="keyboard" checked><span>Keyboard</span></label>
-              <label data-help-guide="keyboard-safety"><input type="checkbox" data-input-source="mouse" checked><span>Mouse / touch</span></label>
-              <label data-help-guide="keyboard-safety"><input type="checkbox" data-input-source="controller" checked><span>Controller</span></label>
+              <label><input type="checkbox" data-input-source="keyboard" checked><span>Keyboard</span></label>
+              <label><input type="checkbox" data-input-source="mouse" checked><span>Mouse / touch</span></label>
+              <label><input type="checkbox" data-input-source="controller" checked><span>Controller</span></label>
             </fieldset>
             <p>Input choices affect this preview only; no device input is read.</p>
           </details>
@@ -206,7 +206,7 @@
             <span class="mode-context">Signal Catch <span aria-hidden="true">·</span> local preview</span>
           </section>
 
-          <section class="session-commandbar" aria-labelledby="session-controls-title">
+          <section class="session-commandbar" id="session-controls" aria-labelledby="session-controls-title">
             <div class="session-commandbar__heading">
               <div>
                 <p class="eyebrow">Session controls</p>
@@ -215,16 +215,25 @@
               <span class="session-demo-tag">Demo only · no game input or model request</span>
             </div>
             <div class="session-actions" role="group" aria-label="Session controls">
-              <button class="button button--primary session-action" type="button" data-session-start data-help-guide="mode-manual">
-                <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#play"></use></svg><span>Start learning</span>
+              <label class="sample-view-field"><span>Choose a view</span>
+                <select data-sample-view aria-describedby="sample-view-help">
+                  <option value="">Choose a view</option>
+                  <option value="signal-catch">Signal Catch</option>
+                </select>
+              </label>
+              <button class="button button--secondary session-action" type="button" data-view-refresh data-help-guide="scope-select" data-help-anchor="control-details">Refresh sample views</button>
+              <button class="button button--secondary session-action" type="button" data-view-allow data-help-guide="scope-select" data-help-anchor="control-details" disabled>Allow selected view</button>
+              <button class="button button--primary session-action" type="button" data-session-start data-help-guide="mode-manual" data-help-anchor="control-details" disabled>
+                <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#play"></use></svg><span>Start preview</span>
               </button>
-              <button class="button button--secondary session-action" type="button" data-session-pause data-help-guide="mode-manual" disabled>Pause</button>
-              <button class="button button--quiet session-action" type="button" data-session-stop data-help-guide="mode-manual" disabled>Stop learning</button>
-              <button class="button button--quiet session-action" type="button" data-session-takeover data-help-guide="keyboard-safety" aria-pressed="false">
+              <button class="button button--secondary session-action" type="button" data-session-pause data-help-guide="mode-manual" data-help-anchor="control-details" disabled>Pause preview</button>
+              <button class="button button--quiet session-action" type="button" data-session-stop data-help-guide="scope-select" data-help-anchor="control-details" disabled>Stop and revoke</button>
+              <button class="button button--quiet session-action" type="button" data-session-takeover aria-disabled="true" disabled>
                 <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#assist"></use></svg><span>AI takeover</span>
               </button>
             </div>
-            <p class="feature-boundary-note" data-seo-detail>AI takeover is not enabled in the current Windows prototype. This control is a visual demonstration only.</p>
+            <p class="feature-boundary-note" id="sample-view-help" data-seo-detail>Choose a built-in view, then allow it before starting.</p>
+            <p class="feature-boundary-note" data-seo-detail><span>External game learning is disabled in this prototype.</span> <span>AI takeover is unavailable; this badge is illustrative only.</span> <a class="text-link" data-feature="mode-manual" href="../features/mode-manual.html#control-details">Open feature guide</a></p>
           </section>
 
           <section class="surface-card observation-card" id="observation" aria-labelledby="observation-title">
@@ -236,13 +245,14 @@
                   <p>Illustrative Signal Catch scene <span aria-hidden="true">·</span> no external game connected</p>
                 </div>
               </div>
-              <a class="button button--quiet button--compact" data-feature="scope-select" href="../features/scope-select.html">
+              <button class="button button--quiet button--compact" type="button" data-scope-toggle aria-pressed="false" data-help-guide="scope-select" data-help-anchor="control-details">
                 <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#select"></use></svg>
                 <span>Select window or area</span>
-              </a>
+              </button>
+              <a class="text-link" data-feature="scope-select" href="../features/scope-select.html#control-details">Open feature guide</a>
             </div>
 
-            <div class="scene-frame" data-scene-frame data-monitor-preview tabindex="0" role="group" aria-label="Game window preview" aria-describedby="preview-instructions" data-help-guide="mode-manual">
+            <div class="scene-frame" data-scene-frame data-monitor-preview tabindex="0" role="group" aria-label="Game window preview" aria-describedby="preview-instructions">
               <img class="scene-art" src="assets/signal-catch-scene.svg" alt="Illustrative Signal Catch playfield: a gold signal falls toward a cyan paddle inside a dark game scene." width="960" height="540">
               <svg class="scene-trails" viewBox="0 0 960 540" aria-hidden="true">
                 <path class="trail-path trail-path--imitation" d="M315 425 C365 392 408 361 445 323 C489 279 519 245 551 203"></path>
@@ -314,8 +324,8 @@
               <h2 id="activity-title">Learning log</h2>
             </div>
             <div class="log-follow-controls" role="group" aria-labelledby="activity-title">
-              <button type="button" class="log-follow-button is-selected" data-follow-mode="auto" data-help-guide="nav-observe" aria-pressed="true">Auto-follow</button>
-              <button type="button" class="log-follow-button" data-follow-mode="manual" data-help-guide="nav-observe" aria-pressed="false">Follow manually</button>
+              <button type="button" class="log-follow-button is-selected" data-follow-mode="auto" data-help-guide="nav-observe" data-help-return="activity-title" aria-pressed="true">Auto-follow</button>
+              <button type="button" class="log-follow-button" data-follow-mode="manual" data-help-guide="nav-observe" data-help-return="activity-title" aria-pressed="false">Follow manually</button>
             </div>
             <div class="activity-log" data-activity-log role="log" aria-labelledby="activity-title" aria-live="off" tabindex="0">
               <p class="activity-empty" data-activity-empty>No session running</p>
@@ -397,9 +407,8 @@
           </div>
           <fieldset class="export-options">
             <legend>Choose items to export</legend>
-            <label data-help-guide="export-learning-package"><input type="checkbox" data-export-item value="learning" checked><span>Learning data</span></label>
-            <label data-help-guide="export-learning-package"><input type="checkbox" data-export-item value="model"><span>Model snapshot</span></label>
-            <label data-help-guide="export-learning-package"><input type="checkbox" data-export-item value="log" checked><span>Operation log</span></label>
+            <label><input type="checkbox" data-export-item value="learning-zip" checked><span>Learning ZIP (samples + KNN model)</span></label>
+            <label><input type="checkbox" data-export-item value="operation-log" checked><span>Operation log JSON (separate)</span></label>
           </fieldset>
           <div class="export-dock__actions">
             <p class="export-selection" data-export-selection aria-live="polite">Selected items: {count}</p>
@@ -423,7 +432,7 @@
 
   <dialog class="feature-dialog" id="feature-dialog" aria-labelledby="dialog-title">
     <form method="dialog" class="dialog-card">
-      <button class="dialog-close" type="button" data-dialog-close data-help-guide="keyboard-safety" aria-label="Close dialog">×</button>
+      <button class="dialog-close" type="button" data-dialog-close aria-label="Close dialog">×</button>
       <p class="eyebrow" data-dialog-kicker>PROTOTYPE DETAIL</p>
       <h2 id="dialog-title" data-dialog-title>Feature detail</h2>
       <p class="dialog-copy" data-dialog-copy></p>
@@ -432,7 +441,7 @@
         <p data-dialog-note></p>
       </div>
       <div class="dialog-actions">
-        <button class="button button--primary" type="button" data-dialog-close data-help-guide="keyboard-safety">Close preview</button>
+        <button class="button button--primary" type="button" data-dialog-close>Close preview</button>
       </div>
     </form>
   </dialog>

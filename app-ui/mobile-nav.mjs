@@ -32,13 +32,24 @@ for (const { toggle, panel } of navigationPairs) {
 }
 
 document.addEventListener("keydown", (event) => {
-  if (event.key !== "Escape") return;
+  if (event.key !== "Escape" || dialogIsOpen()) return;
+  const openSettings = document.querySelector(".app-settings[open], .home-settings[open], .feature-settings[open]");
+  if (openSettings) {
+    event.preventDefault();
+    openSettings.open = false;
+    openSettings.querySelector(":scope > summary")?.focus({ preventScroll: true });
+    return;
+  }
   const openNavigation = navigationPairs.find(({ toggle }) => toggle.getAttribute("aria-expanded") === "true");
   if (!openNavigation) return;
   event.preventDefault();
   setExpanded(openNavigation.toggle, openNavigation.panel, false);
   openNavigation.toggle.focus();
 });
+
+function dialogIsOpen() {
+  return Boolean(document.querySelector("dialog[open]"));
+}
 
 setViewportMode(mobileViewport.matches);
 mobileViewport.addEventListener?.("change", (event) => setViewportMode(event.matches));

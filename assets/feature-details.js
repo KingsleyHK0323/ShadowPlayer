@@ -43,6 +43,119 @@
     "export-learning-package": ["SOURCE FILES LISTED", "ZIP CONTAINER ILLUSTRATED", "NO DOWNLOAD OR FILE CREATED"],
     "load-learning-package": ["ZIP CONTAINER SELECTED IN THE DEMO", "SAMPLE STRUCTURE VALIDATED", "STOPPED BEFORE FILE REPLACEMENT"]
   };
+  const operationNotes = {
+    "nav-observe": "Select a built-in sample view and allow it before starting the preview. Pause/Resume changes only this page's preview state; Stop and revoke clears the selection. This is not a desktop picker or an external game-learning session.",
+    "nav-teach": "Open the Teach screen. Start enables the fixed sample-action buttons; each action adds a prewritten step, Stop ends the preview, and Clear empties it. No physical keys, game input, training sample, or model is captured.",
+    "nav-imitate": "Open the Imitate screen. Play, Pause, Reset, Previous, Next, the range, and Compare control six fixed SVG frames; Previous and Next disable at the ends. No live model is queried.",
+    "nav-ai": "AI assist is optional. Choose a provider label and Text/Vision sample mode, review the synthetic suggestion, then accept or reject a label. No credential, screenshot, prompt, request, or provider response is sent.",
+    "nav-data": "Choose a built-in sample root, search names and paths, filter by root or file type, and sort. Tree edits and tabs are fictional objects held in this page's memory.",
+    "keyboard-safety": "Input-source checkboxes only change the local illustration. Use the visible preview Pause or Stop control; Escape closes the open dialog or Settings disclosure. No device or other-app input is captured.",
+    "mode-manual": "Monitor mode cards are guide links, not state switches. Start preview requires a selected and allowed built-in view; Pause/Resume changes preview state and Stop revokes the view. External game learning is disabled.",
+    "mode-teach": "The Monitor Teach card opens this walkthrough only. The Teach screen's separate Start/Stop/Clear sequence is a fixed browser illustration, not input recording.",
+    "mode-imitate": "The Monitor Imitate card is a guide link. The Imitate screen separately moves a marker through a fixed route; it does not run an imitation model.",
+    "mode-visual-rule": "This walkthrough shows the separate visual-rule baseline. It is not a trained model or a Monitor mode switch.",
+    "scope-select": "Choose a built-in sample view and change the drawn scope outline. The website cannot open a desktop picker, read a window, or capture a game.",
+    "scope-boundaries": "The overlap and crop diagram explains an illustrative boundary only. No screen or game view is read, analyzed, or retained.",
+    "record-demonstration": "Start enables fixed sample-action buttons; each adds a prewritten action. Stop ends the sequence and Clear empties it. Initially disabled Stop/actions become available only after Start. No input is captured or saved.",
+    "imitation-preview": "Play advances six fixed marker positions; Pause stops playback; Reset returns to frame one; Previous/Next disable at the route ends; the range selects a frame; Compare toggles the second route.",
+    "configure-ai": "Provider and Text/Vision controls select sample labels. Preview displays a synthetic suggestion; Accept/Reject changes only an in-memory example label. No provider, endpoint, API key, or player data is used.",
+    "export-learning-package": "Export preview lists one Learning ZIP containing samples and the KNN model, plus the operation log as a separate JSON file. It creates no archive or download.",
+    "load-learning-package": "Load uses a built-in sample ZIP fixture, validates it, and replaces only the current sample root after confirmation. Save/Discard/Cancel protects dirty tabs; no visitor file is opened."
+  };
+  const dataOperationNotes = [
+    ["data-drag-drop", "Move", "Drag a fictional tree row onto a folder in the same sample root to move it. The visible Move dialog is the keyboard/touch alternative; external files are ignored."],
+    ["data-batch", "Batch actions", "Select rows with checkboxes, then choose Move or Delete. Only checked rows are included, and batch actions stay within one sample game root."],
+    ["data-statistics", "Workspace statistics", "The counts describe built-in sample text only. Model status stays Not trained; the page calculates no quality score or inference result."],
+    ["data-integrity", "Verify sample data", "The integrity preview checks built-in JSON/JSONL parsing and manifest shape. It does not calculate a file checksum or inspect a visitor's computer."],
+    ["data-diff", "Compare with saved sample", "Compare shows line changes between the open draft and saved in-memory text. It does not compare a disk version."],
+    ["data-history", "Undo", "Undo and Redo replay text edits and completed workspace actions held in this page's memory. Reloading or leaving clears the history."],
+    ["data-recycle", "Recycle bin", "Recycle bin lists soft-deleted examples. Use the Restore button on a specific row; no real file is deleted or recovered."],
+    ["data-unsaved", "Leave this preview?", "When a link would leave with dirty tabs, Save applies drafts to sample memory, Discard leaves without them, and Keep editing cancels navigation."]
+  ];
+
+  const appReturnRoutes = ["index.html", "monitor.html", "teach.html", "imitate.html", "ai-assist.html", "learning-data.html"];
+  const supportedLocales = new Set(["en", "zh-Hant", "zh-Hans", "ja", "ko", "fr", "de", "es", "pt-BR", "it", "ru", "pl", "tr", "ar", "hi", "id", "th", "vi"]);
+
+  function safeReturnRoute(requested) {
+    const match = String(requested || "").match(/^(index|monitor|teach|imitate|ai-assist|learning-data)\.html(?:#([a-z0-9][a-z0-9-]*))?$/i);
+    if (!match) return null;
+    return { file: `${match[1].toLowerCase()}.html`, hash: match[2] || "" };
+  }
+
+  function buildReturnHref(href, { baseURI, currentHref, from = "", locale = "en" } = {}) {
+    let current;
+    let existing;
+    let appPrefix;
+    try {
+      current = new URL(currentHref);
+      existing = new URL(href, baseURI);
+      appPrefix = new URL("../app-ui/", baseURI);
+    } catch {
+      return null;
+    }
+    if (existing.origin !== current.origin) return null;
+    const appRoot = appPrefix.pathname.replace(/\/$/, "");
+    const allowedPaths = new Set(appReturnRoutes.map((file) => new URL(file, appPrefix).pathname));
+    const isAppRoot = existing.pathname === appPrefix.pathname || existing.pathname === appRoot;
+    if (!isAppRoot && !allowedPaths.has(existing.pathname)) return null;
+
+    const route = safeReturnRoute(from);
+    if (route) {
+      existing.pathname = new URL(route.file, appPrefix).pathname;
+      existing.hash = route.hash ? `#${route.hash}` : "";
+    } else if (isAppRoot) {
+      existing.pathname = new URL("index.html", appPrefix).pathname;
+    }
+
+    existing.searchParams.delete("lang");
+    if (locale !== "en" && supportedLocales.has(locale)) existing.searchParams.set("lang", locale);
+    return existing.href;
+  }
+
+  function localeCode() {
+    const fromUrl = new URL(window.location.href).searchParams.get("lang");
+    return window.shadowPlayerI18n?.requestedLocale || fromUrl || "en";
+  }
+
+  function updateReturnLinks(document) {
+    const from = new URL(window.location.href).searchParams.get("from") || "";
+    const locale = localeCode();
+    document.querySelectorAll("a[data-app-return]").forEach((link) => {
+      const href = buildReturnHref(link.getAttribute("href"), {
+        baseURI: document.baseURI,
+        currentHref: window.location.href,
+        from,
+        locale,
+      });
+      if (href) link.href = href;
+    });
+  }
+
+  function renderControlDetails(document) {
+    const main = document.querySelector("[data-feature-page]");
+    const article = main?.querySelector(".explanation-card");
+    const simulation = main?.querySelector("[data-feature-sim]");
+    const kind = simulation?.dataset.simKind || main?.dataset.featurePage;
+    if (!article || !kind || !operationNotes[kind]) return;
+    const panel = article.querySelector("[data-guide-control-details]");
+    const heading = panel?.querySelector("#control-details");
+    if (!panel || !heading) return;
+    panel.setAttribute("aria-labelledby", heading.id);
+    heading.tabIndex = -1;
+  }
+
+  function focusRequestedAnchor(document) {
+    let requested = window.location.hash.slice(1);
+    try { requested = decodeURIComponent(requested); } catch { requested = ""; }
+    if (!requested) return;
+    const target = document.getElementById(requested);
+    if (!target) return;
+    target.tabIndex = -1;
+    window.requestAnimationFrame(() => {
+      target.scrollIntoView({ block: "start", behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
+      target.focus({ preventScroll: true });
+    });
+  }
 
   function formatFallbackMessage(template, params = {}) {
     return String(template).replace(/\{([^{}]+)\}/g, (placeholder, name) =>
@@ -72,6 +185,8 @@
   function init(document) {
     const simulation = document.querySelector("[data-feature-sim]");
     if (!simulation) return null;
+    updateReturnLinks(document);
+    renderControlDetails(document);
     const kind = simulation.dataset.simKind;
     if (!Object.prototype.hasOwnProperty.call(profiles, kind)) return null;
     const stageItems = Array.from(simulation.querySelectorAll("[data-sim-step]"));
@@ -208,6 +323,8 @@
     }
 
     function render() {
+      renderControlDetails(document);
+      updateReturnLinks(document);
       const index = state.index;
       simulation.dataset.step = String(index);
       scene.dataset.step = String(index);
@@ -263,8 +380,9 @@
     });
     window.addEventListener("shadowplayer:localechange", render);
     render();
+    focusRequestedAnchor(document);
     return state;
   }
 
-  return { profiles, createState, formatFallbackMessage, init };
+  return { profiles, operationNotes, dataOperationNotes, appReturnRoutes, supportedLocales, buildReturnHref, createState, formatFallbackMessage, init };
 });

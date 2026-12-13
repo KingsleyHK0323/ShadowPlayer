@@ -51,8 +51,15 @@ for (const file of appScreens) {
   const html = read(file);
   assert.match(html, /<body\b[^>]*\bdata-locale-flow\b/i, `${file} must preserve locale flow.`);
   assert.match(html, /i18n-boot\.js/i, `${file} must load the language picker.`);
-  assert.match(html, /mobile-nav\.mjs\?v=20261213-menu-focus-2/, `${file} must load the responsive menu behavior.`);
-  assert.match(html, /mobile-nav\.css\?v=20261213-mobile-nav-locale-1/, `${file} must load the responsive menu layout.`);
+  assert.match(html, /mobile-nav\.mjs\?v=20261213-task7-8-fixes-1/, `${file} must load the responsive menu behavior.`);
+  assert.match(html, /app\.css\?v=20261213-task7-8-fixes-1/, `${file} must load the current app-shell styles.`);
+  if (file === "app-ui/monitor.html") {
+    assert.match(html, /prototype\.js\?v=20261213-task7-8-fixes-1/, `${file} must load the current monitor behavior.`);
+  }
+  if (["app-ui/teach.html", "app-ui/imitate.html", "app-ui/ai-assist.html"].includes(file)) {
+    assert.match(html, /feature-pages\.js\?v=20261213-task7-8-fixes-1/, `${file} must load the current feature-page behavior.`);
+  }
+  assert.match(html, /mobile-nav\.css\?v=20261213-task7-8-fixes-1/, `${file} must load the responsive menu layout.`);
   assert.match(html, /class="mobile-nav-toggle"[^>]*data-mobile-nav-toggle[^>]*aria-controls="([^"]+)"[^>]*aria-expanded="false"[^>]*aria-label="Menu"/,
     `${file} must provide an accessible collapsed navigation control.`);
   assertNamedLinks(html, file);
@@ -125,7 +132,7 @@ for (const catalog of catalogs) {
 }
 assert.equal(catalogs[0].messages["AI gameplay assistant for gamers"], "AI gameplay assistant for gamers");
 assert.notEqual(catalogs.find((catalog) => catalog.locale === "zh-Hant").messages["AI gameplay assistant for gamers"], catalogs[0].messages["AI gameplay assistant for gamers"]);
-assert.equal(sourceKeys.length, 1255, "The locale source dictionary count must match the documented total.");
+assert.equal(sourceKeys.length, 1342, "The locale source dictionary count must match the documented total.");
 for (const catalog of catalogs) {
   for (const key of ["Menu", "Open navigation", "Close navigation"]) {
     assert.ok(catalog.messages[key], `${catalog.locale} is missing ${key}.`);
@@ -209,6 +216,7 @@ const mockPanel = {
 };
 let documentKeydown;
 const mockDocument = {
+  querySelector() { return null; },
   querySelectorAll(selector) { assert.equal(selector, "[data-mobile-nav-toggle]"); return [mockToggle]; },
   getElementById(id) { assert.equal(id, "mock-menu"); return mockPanel; },
   addEventListener(type, handler) { if (type === "keydown") documentKeydown = handler; },

@@ -8,8 +8,8 @@
   <meta name="description" content="Explore a bounded game-view preview and its session controls. This browser illustration does not capture the desktop or connect to a game.">
   <title>Game Monitor Navigation — ShadowPlayer Feature Guide</title>
   <link rel="icon" href="../assets/brand/shadowplayer-app-icon-96.png" type="image/png">
-  <link rel="stylesheet" href="../assets/feature-details.css?v=20261212-locale-announcement-1">
-  <script src="../assets/feature-details.js?v=20261213-early-english-fallback-1" defer></script>
+  <link rel="stylesheet" href="../assets/feature-details.css?v=20261213-task7-8-fixes-1">
+  <script src="../assets/feature-details.js?v=20261213-task7-8-fixes-1" defer></script>
   <script type="module" src="../assets/i18n-boot.js?v=20261213-seo-1"></script>
   <!-- OpenAI-Codex -->
 
@@ -56,12 +56,12 @@
   <a class="skip-link" href="#feature-detail">Skip to feature detail</a>
   <header class="detail-header">
     <div class="detail-header__inner">
-      <a class="detail-brand" href="../app-ui/index.html" aria-label="Back to ShadowPlayer UI preview">
+      <a class="detail-brand" href="../app-ui/index.html" aria-label="Back to ShadowPlayer UI preview" data-app-return>
         <img src="../assets/brand/shadowplayer-app-icon-96.png" alt="" width="30" height="30">
         <span>ShadowPlayer</span>
       </a>
       <nav class="detail-nav" aria-label="Feature navigation">
-        <a href="../app-ui/index.html">Back to interface preview</a>
+        <a href="../app-ui/index.html" data-app-return>Back to interface preview</a>
         <a href="../index.html">Project website</a>
         <div class="locale-host" data-locale-host></div>
       </nav>
@@ -70,7 +70,7 @@
   <main class="detail-main" id="feature-detail" data-feature-page="nav-observe" tabindex="-1">
     <nav class="breadcrumbs" aria-label="Breadcrumb">
       <a href="../index.html">Home</a><span aria-hidden="true">/</span>
-      <a href="../app-ui/index.html">Interactive app UI preview</a><span aria-hidden="true">/</span>
+      <a href="../app-ui/index.html" data-app-return>Interactive app UI preview</a><span aria-hidden="true">/</span>
       <span aria-current="page">Observe: inspect one selected view</span>
     </nav>
     <section class="feature-heading" aria-labelledby="feature-title">
@@ -88,6 +88,10 @@
         <p>This website simulation draws a boundary on an illustration only. It does not read the desktop, capture a frame, or establish compatibility with games. A selected region may include overlapping windows.</p>
         <h3>What the walkthrough shows</h3>
         <p>Advance the three stages to choose a view, outline its bounds, and show a single illustrative preview.</p>
+        <section class="guide-control-details" data-guide-control-details aria-labelledby="control-details">
+          <h3 id="control-details" tabindex="-1" data-i18n="Guide control details and keyboard access">Guide control details and keyboard access</h3>
+          <p data-i18n="Select a built-in sample view and allow it before starting the preview. Pause/Resume changes only this page's preview state; Stop and revoke clears the selection. This is not a desktop picker or an external game-learning session.">Select a built-in sample view and allow it before starting the preview. Pause/Resume changes only this page's preview state; Stop and revoke clears the selection. This is not a desktop picker or an external game-learning session.</p>
+        </section>
       </article>
       <section class="simulation-card" data-feature-sim data-sim-kind="nav-observe" tabindex="0" aria-labelledby="simulation-title" aria-describedby="simulation-help">
         <div class="simulation-heading">
@@ -141,7 +145,7 @@
       </section>
     </div>
   </main>
-  <footer class="detail-footer"><p>ShadowPlayer is an early-stage source-available project. This walkthrough documents a concept, not verified application behavior.</p><a href="../app-ui/index.html">Return to the interface preview</a></footer>
+  <footer class="detail-footer"><p>ShadowPlayer is an early-stage source-available project. This walkthrough documents a concept, not verified application behavior.</p><a href="../app-ui/index.html" data-app-return>Return to the interface preview</a></footer>
   <!-- Modified by: OpenAI-Codex -->
 </body>
 </html>

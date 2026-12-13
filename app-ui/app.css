@@ -755,3 +755,17 @@ body[data-ai-takeover="true"] .status-pill { border-color: #34566e; color: #c8e5
   .sidebar-foot .app-settings > summary { min-height: 44px; }
 }
 /* Modified by: OpenAI-Codex */
+
+/* Narrow viewport controls stay readable and wrap within the available width. */
+@media (max-width: 900px) and (max-height: 480px) and (orientation: landscape) {
+  .log-follow-controls { display: flex; flex-wrap: wrap; align-items: stretch; }
+  .log-follow-button { min-width: 44px; min-height: 44px; flex: 1 1 10rem; white-space: normal; overflow-wrap: anywhere; }
+  .scope-panel .button--full, .learning-panel .button--full, .ai-panel .button--full { min-width: 0; min-height: 44px; white-space: normal; overflow-wrap: anywhere; }
+  .session-commandbar__heading { align-items: flex-start; flex-wrap: wrap; }
+}
+
+@media (max-width: 720px) {
+  .app-window :is(.button, .mode-button, .nav-item, .feature-app-menu a, .home-profile-link, .home-quick-link, .home-policy-bar a, .sidebar-feature-guides > summary, .sidebar-feature-guides nav a, .app-settings > summary, .home-settings > summary, .feature-settings > summary, .log-follow-button, .export-options label, .ld-root-button, .ld-tree-item, .ld-restore-row, .ld-tab-close) { min-height: 44px; }
+  .app-window :is(.button, .mode-button, .nav-item, .feature-app-menu a, .home-profile-link, .home-quick-link, .home-policy-bar a, .session-demo-tag, .feature-demo-boundary, .feature-boundary-note, .inspector-copy, .preview-instruction, .activity-empty, .activity-list li, .log-follow-button, .export-options label, .help-mode-status, .ld-format-note, .ld-workspace-status, .ld-field, .ld-mobile-switch button, .ld-root-button, .ld-tree-item, .ld-folder-node > summary, .ld-restore-row, .ld-validation, .ld-editor-status, .ld-dialog p, .ld-dialog-actions button) { font-size: max(12px, 1em); line-height: 1.4; }
+  .app-window :is(button, a, summary, input, select, textarea):focus-visible { outline: 2px solid var(--cyan); outline-offset: 3px; }
+}

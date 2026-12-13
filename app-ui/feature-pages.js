@@ -197,17 +197,24 @@
   if (screen === "ai-assist") {
     const provider = document.querySelector("[data-ai-provider]");
     const preview = document.querySelector("[data-ai-preview]");
+    const accept = document.querySelector("[data-ai-accept]");
+    const reject = document.querySelector("[data-ai-reject]");
     const status = document.querySelector("[data-ai-status]");
     const output = document.querySelector("[data-ai-output]");
     let resultKey = "";
     let selectedProvider = "";
+    let decisionKey = "";
 
     function renderAI() {
       const mode = document.querySelector('input[name="ai-mode"]:checked')?.value || "text";
-      if (!resultKey) return;
-      const result = t(resultKey);
-      const message = t("Sample result from {provider}: {result}. No request was sent.", { provider: selectedProvider, result });
-      if (output) output.textContent = result;
+      if (accept) accept.disabled = !resultKey;
+      if (reject) reject.disabled = !resultKey;
+      if (!resultKey) { bodyDataset(mode); return; }
+      const result = t(resultKey).replace(/[.。]\s*$/, "");
+      const message = decisionKey
+        ? t(decisionKey)
+        : t("Sample result from {provider}: {result}. No request was sent.", { provider: selectedProvider, result });
+      if (output) output.textContent = `${result}.`;
       if (status) status.textContent = message;
       bodyDataset(mode);
     }
@@ -219,9 +226,20 @@
     document.querySelectorAll('input[name="ai-mode"]').forEach((input) => input.addEventListener("change", () => bodyDataset(input.value)));
     preview?.addEventListener("click", () => {
       selectedProvider = provider?.value || "DeepSeek";
+      decisionKey = "";
       resultKey = document.querySelector('input[name="ai-mode"]:checked')?.value === "vision"
         ? "Vision sample: a gold signal appears near the top edge."
         : "Text sample: a bright signal is approaching the play area.";
+      renderAI();
+    });
+    accept?.addEventListener("click", () => {
+      if (!resultKey) return;
+      decisionKey = "Suggestion accepted as a synthetic training label.";
+      renderAI();
+    });
+    reject?.addEventListener("click", () => {
+      if (!resultKey) return;
+      decisionKey = "Suggestion rejected; no label was kept.";
       renderAI();
     });
     window.addEventListener("shadowplayer:localechange", renderAI);

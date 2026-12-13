@@ -8,8 +8,8 @@
   <meta name="description" content="See the Manual mode state with learned overlays hidden. The website changes its illustration only and sends no device input to a game.">
   <title>Manual Mode — ShadowPlayer Feature Guide</title>
   <link rel="icon" href="../assets/brand/shadowplayer-app-icon-96.png" type="image/png">
-  <link rel="stylesheet" href="../assets/feature-details.css?v=20261212-locale-announcement-1">
-  <script src="../assets/feature-details.js?v=20261213-early-english-fallback-1" defer></script>
+  <link rel="stylesheet" href="../assets/feature-details.css?v=20261213-task7-8-fixes-1">
+  <script src="../assets/feature-details.js?v=20261213-task7-8-fixes-1" defer></script>
   <script type="module" src="../assets/i18n-boot.js?v=20261213-seo-1"></script>
   <!-- OpenAI-Codex -->
 
@@ -56,12 +56,12 @@
   <a class="skip-link" href="#feature-detail">Skip to feature detail</a>
   <header class="detail-header">
     <div class="detail-header__inner">
-      <a class="detail-brand" href="../app-ui/index.html" aria-label="Back to ShadowPlayer UI preview">
+      <a class="detail-brand" href="../app-ui/index.html" aria-label="Back to ShadowPlayer UI preview" data-app-return>
         <img src="../assets/brand/shadowplayer-app-icon-96.png" alt="" width="30" height="30">
         <span>ShadowPlayer</span>
       </a>
       <nav class="detail-nav" aria-label="Feature navigation">
-        <a href="../app-ui/index.html">Back to interface preview</a>
+        <a href="../app-ui/index.html" data-app-return>Back to interface preview</a>
         <a href="../index.html">Project website</a>
         <div class="locale-host" data-locale-host></div>
       </nav>
@@ -70,7 +70,7 @@
   <main class="detail-main" id="feature-detail" data-feature-page="mode-manual" tabindex="-1">
     <nav class="breadcrumbs" aria-label="Breadcrumb">
       <a href="../index.html">Home</a><span aria-hidden="true">/</span>
-      <a href="../app-ui/index.html">Interactive app UI preview</a><span aria-hidden="true">/</span>
+      <a href="../app-ui/index.html" data-app-return>Interactive app UI preview</a><span aria-hidden="true">/</span>
       <span aria-current="page">Manual mode</span>
     </nav>
     <section class="feature-heading" aria-labelledby="feature-title">
@@ -88,6 +88,10 @@
         <p>The website cannot operate a game or send device input. The mode change below updates only this page&#39;s illustration.</p>
         <h3>What the walkthrough shows</h3>
         <p>Switch the selected mode indicator and reveal that learned overlays stay hidden.</p>
+        <section class="guide-control-details" data-guide-control-details aria-labelledby="control-details">
+          <h3 id="control-details" tabindex="-1" data-i18n="Guide control details and keyboard access">Guide control details and keyboard access</h3>
+          <p data-i18n="Monitor mode cards are guide links, not state switches. Start preview requires a selected and allowed built-in view; Pause/Resume changes preview state and Stop revokes the view. External game learning is disabled.">Monitor mode cards are guide links, not state switches. Start preview requires a selected and allowed built-in view; Pause/Resume changes preview state and Stop revokes the view. External game learning is disabled.</p>
+        </section>
       </article>
       <section class="simulation-card" data-feature-sim data-sim-kind="mode-manual" tabindex="0" aria-labelledby="simulation-title" aria-describedby="simulation-help">
         <div class="simulation-heading">
@@ -133,7 +137,7 @@
       </section>
     </div>
   </main>
-  <footer class="detail-footer"><p>ShadowPlayer is an early-stage source-available project. This walkthrough documents a concept, not verified application behavior.</p><a href="../app-ui/index.html">Return to the interface preview</a></footer>
+  <footer class="detail-footer"><p>ShadowPlayer is an early-stage source-available project. This walkthrough documents a concept, not verified application behavior.</p><a href="../app-ui/index.html" data-app-return>Return to the interface preview</a></footer>
   <!-- Modified by: OpenAI-Codex -->
 </body>
 </html>

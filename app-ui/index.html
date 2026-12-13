@@ -8,13 +8,13 @@
   <meta name="author" content="OpenAI-Codex">
   <meta name="description" content="Explore the ShadowPlayer app home preview, project status, quick links, screen navigation and consent-aware settings in a browser-only demonstration.">
   <title>ShadowPlayer App Preview: Home and Learning Overview</title>
-  <link rel="stylesheet" href="app.css?v=20261213-status-contrast-2">
+  <link rel="stylesheet" href="app.css?v=20261213-task7-8-fixes-1">
   <link rel="stylesheet" href="home.css?v=20261213-app-ui-windows-alignment-1">
-  <link rel="stylesheet" href="mobile-nav.css?v=20261213-mobile-nav-locale-1">
-  <script type="module" src="mobile-nav.mjs?v=20261213-menu-focus-2"></script>
+  <link rel="stylesheet" href="mobile-nav.css?v=20261213-task7-8-fixes-1">
+  <script type="module" src="mobile-nav.mjs?v=20261213-task7-8-fixes-1"></script>
   <script src="home.js" defer></script>
   <script type="module" src="../assets/i18n-boot.js?v=20261213-seo-1"></script>
-  <script type="module" src="help-mode.mjs?v=20261213-help-mode-1"></script>
+  <script type="module" src="help-mode.mjs?v=20261213-task7-8-fixes-1"></script>
   <!-- OpenAI-Codex -->
 
 <link rel="canonical" href="https://kingsleyhk0323.github.io/ShadowPlayer/app-ui/">
@@ -56,7 +56,7 @@
 <script type="application/ld+json" id="shadowplayer-seo">{"@context":"https://schema.org","@graph":[{"@type":"WebSite","@id":"https://kingsleyhk0323.github.io/ShadowPlayer/#website","name":"ShadowPlayer","url":"https://kingsleyhk0323.github.io/ShadowPlayer/","inLanguage":"en"},{"@type":"WebPage","@id":"https://kingsleyhk0323.github.io/ShadowPlayer/app-ui/","url":"https://kingsleyhk0323.github.io/ShadowPlayer/app-ui/","name":"ShadowPlayer App Preview: Home and Learning Overview","description":"Explore the ShadowPlayer app home preview, project status, quick links, screen navigation and consent-aware settings in a browser-only demonstration.","inLanguage":"en","isPartOf":{"@id":"https://kingsleyhk0323.github.io/ShadowPlayer/#website"}}]}</script>
 <!-- Modified by: OpenAI-Codex -->
 </head>
-<body data-locale-flow>
+<body data-locale-flow data-feature-screen="home">
   <div class="app-window home-window">
     <header class="window-bar">
       <div class="window-brand">
@@ -94,19 +94,19 @@
           <a class="nav-item is-active" href="index.html" aria-current="page">
             <span class="home-mark" aria-hidden="true">⌂</span><span>Home</span>
           </a>
-          <a class="nav-item" href="monitor.html" data-help-guide="nav-observe">
+          <a class="nav-item" href="monitor.html">
             <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#observe"></use></svg><span>Game Monitor</span>
           </a>
-          <a class="nav-item" href="teach.html" data-help-guide="nav-teach">
+          <a class="nav-item" href="teach.html">
             <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#teach"></use></svg><span>Teach</span>
           </a>
-          <a class="nav-item" href="imitate.html" data-help-guide="nav-imitate">
+          <a class="nav-item" href="imitate.html">
             <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#imitate"></use></svg><span>Imitate</span>
           </a>
-          <a class="nav-item" href="ai-assist.html" aria-label="AI assist, optional" data-help-guide="nav-ai">
+          <a class="nav-item" href="ai-assist.html" aria-label="AI assist, optional">
             <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#assist"></use></svg><span>AI assist</span><span class="nav-optional">OPTIONAL</span>
           </a>
-          <a class="nav-item" href="learning-data.html" data-help-guide="nav-data">
+          <a class="nav-item" href="learning-data.html">
             <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#package"></use></svg><span>Learning data</span>
           </a>
         </nav>
@@ -138,16 +138,16 @@
               <h1 id="home-title">Learn from player input.</h1>
               <p data-seo-summary>Machine learning leads the play loop. AI assistance stays optional.</p>
             </div>
-            <a class="button button--primary home-open-monitor" href="monitor.html" data-help-guide="nav-observe">
+            <a class="button button--primary home-open-monitor" href="monitor.html">
               <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#observe"></use></svg>
               <span>Open monitor preview</span>
             </a>
           </div>
 
           <div class="home-tabs" role="tablist" aria-label="Home">
-            <button id="home-tab-overview" type="button" role="tab" aria-selected="true" aria-controls="home-panel-overview" tabindex="0" data-home-tab="overview" data-help-guide="mode-manual">Overview</button>
-            <button id="home-tab-workflow" type="button" role="tab" aria-selected="false" aria-controls="home-panel-workflow" tabindex="-1" data-home-tab="workflow" data-help-guide="mode-teach">Learning and AI</button>
-            <button id="home-tab-status" type="button" role="tab" aria-selected="false" aria-controls="home-panel-status" tabindex="-1" data-home-tab="status" data-help-guide="scope-boundaries">Safety and scope</button>
+            <button id="home-tab-overview" type="button" role="tab" aria-selected="true" aria-controls="home-panel-overview" tabindex="0" data-home-tab="overview">Overview</button>
+            <button id="home-tab-workflow" type="button" role="tab" aria-selected="false" aria-controls="home-panel-workflow" tabindex="-1" data-home-tab="workflow">Learning and AI</button>
+            <button id="home-tab-status" type="button" role="tab" aria-selected="false" aria-controls="home-panel-status" tabindex="-1" data-home-tab="status">Safety and scope</button>
           </div>
 
           <section class="home-tab-panel" id="home-panel-overview" role="tabpanel" aria-labelledby="home-tab-overview" tabindex="0" data-home-panel-content="overview">
@@ -156,6 +156,7 @@
               <h2>Player demonstrations</h2>
               <p>Show player examples and explore the learning workflow.</p>
               <p class="home-boundary-note" data-seo-detail>This is a visual website prototype. It does not operate the Windows application.</p>
+              <a class="text-link" href="../features/nav-observe.html#control-details">Open feature guide</a>
             </div>
             <figure class="home-scene-card">
               <img src="assets/signal-catch-scene.svg" alt="Illustrative Signal Catch scene. No game is connected." width="960" height="540">
@@ -176,7 +177,12 @@
               <span class="home-step-index">03</span><h2>Review the preview</h2>
               <p>Explore the route and session controls without connecting to a game.</p>
             </div>
-            <a class="button button--secondary home-workflow-link" href="monitor.html" data-help-guide="nav-observe">Open monitor preview</a>
+            <div class="home-guide-links">
+              <a class="text-link" href="../features/record-demonstration.html#control-details">Open feature guide</a>
+              <a class="text-link" href="../features/imitation-preview.html#control-details">Open feature guide</a>
+              <a class="text-link" href="../features/configure-ai.html#control-details">Open feature guide</a>
+              <a class="button button--secondary home-workflow-link" href="monitor.html">Open monitor preview</a>
+            </div>
           </section>
 
           <section class="home-tab-panel home-status-panel" id="home-panel-status" role="tabpanel" aria-labelledby="home-tab-status" tabindex="0" data-home-panel-content="status" hidden>
@@ -185,6 +191,8 @@
             <p>Windows 10 and Windows 11 are initial targets; compatibility is unverified.</p>
             <p>Linux is planned for future evaluation.</p>
             <p>AI model providers are illustrative here; this website sends no model requests.</p>
+            <a class="text-link" href="../features/scope-boundaries.html#control-details">Open feature guide</a>
+            <a class="text-link" href="../features/keyboard-safety.html#control-details">Open feature guide</a>
             <a class="text-link" href="../guide.html#compatibility">Project guide</a>
           </section>
           <p class="home-tab-status" role="status" aria-live="polite" data-home-tab-status></p>

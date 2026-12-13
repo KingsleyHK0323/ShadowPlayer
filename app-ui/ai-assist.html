@@ -8,13 +8,13 @@
   <meta name="author" content="OpenAI-Codex">
   <meta name="description" content="Explore optional AI-assistance settings and a synthetic analysis example. No credentials are collected and no model request leaves this browser.">
   <title>ShadowPlayer AI Assist Preview: Optional Model Review</title>
-  <link rel="stylesheet" href="app.css?v=20261213-status-contrast-2">
+  <link rel="stylesheet" href="app.css?v=20261213-task7-8-fixes-1">
   <link rel="stylesheet" href="feature-pages.css?v=20261213-app-ui-windows-alignment-1">
-  <link rel="stylesheet" href="mobile-nav.css?v=20261213-mobile-nav-locale-1">
-  <script type="module" src="mobile-nav.mjs?v=20261213-menu-focus-2"></script>
-  <script src="feature-pages.js" defer></script>
+  <link rel="stylesheet" href="mobile-nav.css?v=20261213-task7-8-fixes-1">
+  <script type="module" src="mobile-nav.mjs?v=20261213-task7-8-fixes-1"></script>
+  <script src="feature-pages.js?v=20261213-task7-8-fixes-1" defer></script>
   <script type="module" src="../assets/i18n-boot.js?v=20261213-seo-1"></script>
-  <script type="module" src="help-mode.mjs?v=20261213-help-mode-1"></script>
+  <script type="module" src="help-mode.mjs?v=20261213-task7-8-fixes-1"></script>
   <!-- OpenAI-Codex -->
 
 <link rel="canonical" href="https://kingsleyhk0323.github.io/ShadowPlayer/app-ui/ai-assist.html">
@@ -69,7 +69,7 @@
           </button>
         </div>
         <nav class="feature-app-menu mobile-nav-panel" id="feature-app-menu" aria-label="Home navigation">
-          <a href="index.html">Home</a><a href="monitor.html" data-help-guide="nav-observe">Game Monitor</a><a href="teach.html" data-help-guide="nav-teach">Teach</a><a href="imitate.html" data-help-guide="nav-imitate">Imitate</a><a href="ai-assist.html" aria-current="page" aria-label="AI assist, optional" data-help-guide="nav-ai">AI assist</a><a href="learning-data.html" data-help-guide="nav-data">Learning data</a>
+          <a href="index.html">Home</a><a href="monitor.html">Game Monitor</a><a href="teach.html">Teach</a><a href="imitate.html">Imitate</a><a href="ai-assist.html" aria-current="page" aria-label="AI assist, optional">AI assist</a><a href="learning-data.html">Learning data</a>
         </nav>
         <details class="app-settings feature-settings">
           <summary><span aria-hidden="true">⚙</span><span>Settings</span></summary>
@@ -87,10 +87,10 @@
           <div class="ai-config-grid">
             <div class="ai-config-controls">
               <label class="feature-field-label" for="ai-provider">Provider example</label>
-              <select id="ai-provider" data-ai-provider data-help-guide="configure-ai">
+              <select id="ai-provider" data-ai-provider>
                 <option>DeepSeek</option><option>Anthropic</option><option>OpenAI</option><option>OpenRouter</option><option>Kimi (Moonshot)</option><option>Ollama Cloud</option><option>Local Ollama</option>
               </select>
-              <fieldset class="ai-mode-options" data-help-guide="configure-ai"><legend>Request mode</legend>
+              <fieldset class="ai-mode-options"><legend>Request mode</legend>
                 <label><input type="radio" name="ai-mode" value="text" checked><span>Text (default)</span></label>
                 <label><input type="radio" name="ai-mode" value="vision"><span>Vision (opt-in)</span></label>
               </fieldset>
@@ -99,6 +99,10 @@
             <section class="ai-sample-output" aria-labelledby="ai-output-title">
               <h3 id="ai-output-title">Preview sample analysis</h3>
               <p data-ai-output>Choose a provider and mode, then preview a synthetic sample analysis.</p>
+              <div class="ai-review-actions" role="group" aria-label="Review sample suggestion">
+                <button class="button button--secondary" type="button" data-ai-accept data-help-guide="configure-ai" data-help-anchor="control-details" disabled>Accept as training label</button>
+                <button class="button button--quiet" type="button" data-ai-reject data-help-guide="configure-ai" data-help-anchor="control-details" disabled>Reject suggestion</button>
+              </div>
             </section>
           </div>
           <p class="feature-boundary-note" data-seo-detail>No API keys or real game data are entered or sent. This is a visual website prototype.</p>
