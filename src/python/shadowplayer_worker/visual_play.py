@@ -116,6 +116,21 @@ def choose_action(distance):
     return 1 if distance > 9 else -1 if distance < -9 else 0
 
 
+class UnsupportedImitationAction(RuntimeError):
+    """Raised when a model has no evidence-backed action for the observed state."""
+
+
+def resolve_imitation_action(policy, dx, dy):
+    """Require evidence for an imitation move; preserve an explicit neutral action."""
+    action = policy.predict(dx, dy)
+    if action is None:
+        raise UnsupportedImitationAction(
+            "Imitate stopped: the model has no supported action at this position. "
+            "Add examples for similar positions or restart in Manual mode."
+        )
+    return action
+
+
 @dataclass(frozen=True)
 class SignalObservation:
     """One pixel-derived state and its bounded temporal motion estimate."""
@@ -745,7 +760,7 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None, q
                 if game.mode == "Visual":
                     action = choose_action(session.control_error(observation))
                 elif game.mode == "Imitation":
-                    action = policy.predict(observation.dx, observation.dy) or 0
+                    action = resolve_imitation_action(policy, observation.dx, observation.dy)
                 else:
                     continuous_control = (
                         timed_controls.at(observation.captured_at)
@@ -765,6 +780,9 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None, q
                         action,
                     )
                     publish_quality(input_timeline.quality_summary)
+            except UnsupportedImitationAction as error:
+                stop(str(error))
+                return
             except Exception as error:
                 stop("Observation stopped. Start a new round.")
                 print(f"Visual session stopped: {error}", file=sys.stderr)
@@ -849,9 +867,15 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None, q
         from zipfile import BadZipFile
 
         if __package__:
-            from .learning_package import load_package, save_package
+            from .learning_package import (
+                load_package, prepare_package_preview, save_package_preview,
+            )
+            from .scope_preview import format_package_preview
         else:
-            from learning_package import load_package, save_package
+            from learning_package import (
+                load_package, prepare_package_preview, save_package_preview,
+            )
+            from scope_preview import format_package_preview
         stop("Stopped for data transfer")
         options = dict(parent=root, filetypes=[("Signal Catch ZIP", "*.zip")])
         try:
@@ -859,19 +883,22 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None, q
                 if not policy.ready:
                     status.set("Train or load a demonstration before exporting.")
                     return
-                if not messagebox.askokcancel(
-                    "Export demonstration",
-                    f"Save {policy.sample_count} samples of movement, timing and relative positions? "
-                    "No screenshots or credentials are included. The ZIP is not encrypted.",
-                    parent=root,
-                ):
-                    return
                 path = filedialog.asksaveasfilename(
                     **options, defaultextension=".zip", confirmoverwrite=False,
                     title="Export to a new ZIP file",
                 )
                 if path:
-                    save_package(policy, Path(path), quality=getattr(policy, "teach_quality", None))
+                    plan = prepare_package_preview(
+                        policy, source_category="unknown",
+                        consent_scope="this_local_export_only",
+                    )
+                    if not messagebox.askokcancel(
+                        "Review learning ZIP export",
+                        format_package_preview(plan), parent=root,
+                    ):
+                        status.set("Export cancelled. No file was saved.")
+                        return
+                    save_package_preview(plan, Path(path))
                     status.set("Demonstration exported.")
             else:
                 path = filedialog.askopenfilename(**options)

@@ -41,6 +41,7 @@ class PlayStyleTests(unittest.TestCase):
             self.policy.record(i, 65, 10 if i < 6 else 200, -1 if i < 6 else 1)
         self.policy.train()
         self.assertEqual(self.policy.predict(65, 10), -1)
+        self.assertIs(type(self.policy.predict(65, 10)), int)
         self.assertEqual(self.policy.predict(65, 200), 1)
 
     def test_split_votes_abstain(self):
@@ -69,10 +70,30 @@ class PlayStyleTests(unittest.TestCase):
         self.policy.record(2, 0, 0, 0)
         for tick in [(1, 0, 0, 0), (3, 0, -1, 1), (3, 0, 1, True),
                      (3, float("inf"), 0, 1), (float("nan"), 0, 0, 1),
-                     (3, 0, 0, 2), (3, 0, 0, 0.0)]:
+                     (3, 0, 0, 2), (3, 0, 0, 1.01), (3, 0, 0, -1.01)]:
             with self.assertRaises(ValueError):
                 self.policy.record(*tick)
         self.assertEqual(self.policy.sample_count, 1)
+
+    def test_continuous_zero_and_fractional_actions_round_trip_in_package_v3(self):
+        import tempfile
+        from pathlib import Path
+        from shadowplayer_worker.learning_package import load_package, save_package
+
+        for index in range(12):
+            action = 0.0 if index < 6 else 0.45
+            self.policy.record(index / 30, -40 if action == 0.0 else 40, 10, action)
+        self.assertTrue(self.policy.train())
+        expected = tuple(self.policy.predict(dx, 10) for dx in (-40, 40))
+        self.assertTrue(all(type(action) is float for action in expected))
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "continuous.zip"
+            save_package(self.policy, path)
+            restored = load_package(path)
+            self.assertEqual(tuple(restored.predict(dx, 10) for dx in (-40, 40)), expected)
+            self.assertEqual([row[3] for row in restored.trained_samples()[:6]], [0.0] * 6)
+            self.assertEqual([row[3] for row in restored.trained_samples()[6:]], [0.45] * 6)
 
 
 if __name__ == "__main__":

@@ -9,6 +9,7 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
@@ -20,9 +21,13 @@ from shadowplayer_worker.scope_preview import (
     app_preferences_path, confirmed_learning_candidate, focus_was_lost,
     load_app_preferences, monitor_snapshot,
     page_transition_actions, parse_startup_options, save_app_preferences,
-    save_monitor_log, selection, snapshot, window_presentation,
+    save_monitor_log, selection, snapshot, window_presentation, accepted_label_not_added,
+    review_context_is_current, AnalysisSession, OneShotSendGate, ScopeCheckLoop,
+    selection_outward, format_package_preview,
 )
-from shadowplayer_worker.learning_package import load_package, save_package
+from shadowplayer_worker.learning_package import (
+    load_package, save_package, prepare_package_preview,
+)
 from shadowplayer_worker.play_style import PlayStyle
 
 
@@ -35,6 +40,23 @@ class ScopeTests(unittest.TestCase):
 
     def test_reverse_drag_rounds_inward(self):
         self.assertEqual(selection((99, 99), (1, 1), (100, 100), (250, 150)), (3, 2, 247, 148))
+
+    def test_privacy_mask_drag_rounds_outward_in_both_directions(self):
+        expected = (19, 21, 212, 176)
+        self.assertEqual(
+            selection_outward((10, 11), (110, 91), (333, 187), (640, 360)),
+            expected,
+        )
+        self.assertEqual(
+            selection_outward((110, 91), (10, 11), (333, 187), (640, 360)),
+            expected,
+        )
+        self.assertEqual(
+            selection_outward((-10, -5), (400, 220), (333, 187), (640, 360)),
+            (0, 0, 640, 360),
+        )
+        with self.assertRaisesRegex(ValueError, "non-empty"):
+            selection_outward((10, 10), (10, 91), (333, 187), (640, 360))
 
     def test_drag_clamped_to_source(self):
         self.assertEqual(selection((-1, -2), (300, 300), (200, 100), (400, 200)), (0, 0, 400, 200))
@@ -98,8 +120,98 @@ class ScopeTests(unittest.TestCase):
         self.assertTrue(focus_was_lost(12, 13))
         self.assertTrue(focus_was_lost(12, 0))
 
+    def test_ai_label_outcome_uses_training_result_not_sample_count(self):
+        self.assertTrue(accepted_label_not_added(True, False))
+        self.assertFalse(accepted_label_not_added(True, True))
+        self.assertFalse(accepted_label_not_added(False, False))
+        with self.assertRaises(ValueError):
+            accepted_label_not_added(1, False)
+
+    def test_review_modal_rechecks_scope_and_suggestion_before_recording(self):
+        session = AnalysisSession()
+        suggestion, frame, target, observation = object(), object(), object(), (12, 30)
+        inspection = SimpleNamespace(suggestion=suggestion)
+        token = session.generation
+        self.assertTrue(review_context_is_current(
+            session, token, inspection, suggestion, observation, frame, target,
+            inspection, observation, frame, target,
+        ))
+        self.assertFalse(review_context_is_current(
+            session, token, inspection, suggestion, observation, frame, target,
+            SimpleNamespace(suggestion=suggestion), observation, frame, target,
+        ))
+        inspection.suggestion = object()
+        self.assertFalse(review_context_is_current(
+            session, token, inspection, suggestion, observation, frame, target,
+            inspection, observation, frame, target,
+        ))
+        inspection.suggestion = suggestion
+        self.assertFalse(review_context_is_current(
+            session, token, inspection, suggestion, observation, frame, target,
+            inspection, tuple([12, 30]), frame, target,
+        ))
+        session.invalidate()
+        self.assertFalse(review_context_is_current(
+            session, token, inspection, suggestion, observation, frame, target,
+            inspection, observation, frame, target,
+        ))
+
+    def test_review_modal_returns_before_using_cleared_result_when_scope_expires(self):
+        source_path = (
+            Path(__file__).resolve().parents[2]
+            / "src" / "python" / "shadowplayer_worker" / "scope_preview.py"
+        )
+        module = ast.parse(source_path.read_text(encoding="utf-8"))
+        main = next(node for node in module.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        review = next(node for node in ast.walk(main)
+                      if isinstance(node, ast.FunctionDef) and node.name == "review_ai")
+        ask_index = next(index for index, node in enumerate(review.body)
+                         if isinstance(node, ast.Assign)
+                         and any(isinstance(child, ast.Call)
+                                 and isinstance(child.func, ast.Attribute)
+                                 and child.func.attr == "askstring"
+                                 for child in ast.walk(node.value)))
+        guard = review.body[ask_index + 1]
+        self.assertIsInstance(guard, ast.If)
+        self.assertIsInstance(guard.test, ast.UnaryOp)
+        self.assertIsInstance(guard.test.op, ast.Not)
+        self.assertIsInstance(guard.test.operand, ast.Call)
+        self.assertIsInstance(guard.test.operand.func, ast.Name)
+        self.assertEqual(guard.test.operand.func.id, "review_context_is_current")
+        self.assertTrue(any(isinstance(child, ast.Return) for child in guard.body))
+
+        session = AnalysisSession()
+        inspection = SimpleNamespace(suggestion=object())
+        observation = (3.0, 7.0)
+        frame, target = object(), object()
+        token = session.generation
+        state = {"inspection": inspection, "observation": observation}
+
+        def askstring_during_scope_invalidation():
+            session.invalidate()
+            state["inspection"] = None
+            state["observation"] = None
+            return "accepted because this looks correct"
+
+        reason = askstring_during_scope_invalidation()
+        self.assertEqual(reason, "accepted because this looks correct")
+        self.assertFalse(review_context_is_current(
+            session, token, inspection, inspection.suggestion, observation,
+            frame, target, state["inspection"], state["observation"], frame, target,
+        ))
+
+    def test_ai_send_gate_rejects_unarmed_invalid_and_reused_tokens(self):
+        gate = OneShotSendGate()
+        self.assertFalse(gate.authorize(None))
+        self.assertFalse(gate.authorize(-1))
+        gate.arm(1)
+        self.assertFalse(gate.authorize(True))
+        self.assertTrue(gate.authorize(1))
+        self.assertFalse(gate.authorize(1))
+
     def test_monitor_log_is_bounded_attribution_only_and_no_overwrite(self):
-        review = ReviewRecord("left", True, "accepted", 0.9, "align", "local", "ollama_local", "fixture")
+        review = ReviewRecord("left", True, "accepted", 0.9, "align", "local", "ollama_local", "fixture", False)
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "monitor.json"
             save_monitor_log(path, ["preview started"], (review,))
@@ -108,6 +220,7 @@ class ScopeTests(unittest.TestCase):
             self.assertEqual(payload["signature"], "OpenAI-Codex")
             self.assertEqual(payload["events"], ["preview started"])
             self.assertEqual(payload["ai_reviews"][0]["provider"], "ollama_local")
+            self.assertFalse(payload["ai_reviews"][0]["training_label_added"])
             self.assertNotIn("api_key", path.read_text(encoding="utf-8"))
             self.assertNotIn("screenshot", path.read_text(encoding="utf-8"))
             before = path.read_bytes()
@@ -375,6 +488,137 @@ class ScopeTests(unittest.TestCase):
                 if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Store)
             },
         )
+
+    def test_scope_check_loop_has_one_timer_and_cancels_when_page_is_left(self):
+        class FakeScheduler:
+            def __init__(self):
+                self.next_id = 0
+                self.pending = {}
+
+            def after(self, delay, callback):
+                self.next_id += 1
+                self.pending[self.next_id] = (delay, callback)
+                return self.next_id
+
+            def after_cancel(self, timer_id):
+                self.pending.pop(timer_id, None)
+
+            def tick(self):
+                timer_id = next(iter(self.pending))
+                _delay, callback = self.pending.pop(timer_id)
+                callback()
+
+        scheduler = FakeScheduler()
+        active = {"page": "home"}
+        checks = []
+        loop = ScopeCheckLoop(
+            scheduler.after, scheduler.after_cancel,
+            lambda: active["page"] in ("monitor", "ai_assist"),
+            lambda: checks.append(active["page"]),
+        )
+        active["page"] = "monitor"
+        loop.start()
+        for _ in range(20):
+            active["page"] = "ai_assist" if active["page"] == "monitor" else "monitor"
+            loop.start()
+        self.assertEqual(len(scheduler.pending), 1)
+        scheduler.tick()
+        self.assertEqual(checks, ["monitor"])
+        self.assertEqual(len(scheduler.pending), 1)
+        loop.start()
+        self.assertEqual(len(scheduler.pending), 1)
+        active["page"] = "home"
+        loop.stop()
+        self.assertEqual(len(scheduler.pending), 0)
+        self.assertFalse(loop.pending)
+
+    def test_scope_check_loop_is_wired_to_page_lifecycle_and_close(self):
+        source_path = (
+            Path(__file__).resolve().parents[2]
+            / "src" / "python" / "shadowplayer_worker" / "scope_preview.py"
+        )
+        module = ast.parse(source_path.read_text(encoding="utf-8"))
+        main = next(node for node in module.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        nested = {node.name: node for node in ast.walk(main)
+                  if isinstance(node, ast.FunctionDef)}
+
+        def calls(node):
+            return [child for child in ast.walk(node) if isinstance(child, ast.Call)]
+
+        page_calls = [
+            child.func.attr for child in calls(nested["show_page"])
+            if isinstance(child.func, ast.Attribute)
+            and isinstance(child.func.value, ast.Name)
+            and child.func.value.id == "scope_check_loop"
+        ]
+        self.assertIn("start", page_calls)
+        self.assertIn("stop", page_calls)
+        self.assertTrue(any(
+            isinstance(child.func, ast.Attribute)
+            and isinstance(child.func.value, ast.Name)
+            and child.func.value.id == "scope_check_loop"
+            and child.func.attr == "stop"
+            for child in calls(nested["close_app"])
+        ))
+        self.assertFalse(any(
+            isinstance(child.func, ast.Attribute)
+            and isinstance(child.func.value, ast.Name)
+            and child.func.value.id == "root"
+            and child.func.attr == "after"
+            for child in calls(nested["check"])
+        ))
+
+    def test_package_export_preview_shows_exact_snapshot_and_bounded_sensitive_fields(self):
+        model = PlayStyle()
+        for index in range(20):
+            action = -1 if index < 10 else 1
+            model.record(index / 30, action * 50, 5, action)
+        self.assertTrue(model.train())
+        plan = prepare_package_preview(
+            model, source_category="unknown",
+            consent_scope="this_local_export_only",
+        )
+        text = format_package_preview(plan)
+        self.assertIn(f"Archive: {plan.size_bytes:,} bytes", text)
+        self.assertIn(plan.sha256, text)
+        self.assertIn("manifest.json:", text)
+        self.assertIn("samples.json:", text)
+        self.assertIn("source category: unknown", text)
+        self.assertIn("this_local_export_only", text)
+        self.assertIn("elapsed_seconds, dx, dy, action", text)
+        self.assertIn("sample preview (first 3 row(s) only)", text.lower())
+        self.assertIn("not encrypted", text)
+
+    def test_learning_zip_export_requires_preview_confirmation_before_exact_plan_save(self):
+        source_path = (
+            Path(__file__).resolve().parents[2]
+            / "src" / "python" / "shadowplayer_worker" / "scope_preview.py"
+        )
+        module = ast.parse(source_path.read_text(encoding="utf-8"))
+        main = next(node for node in module.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        export = next(node for node in ast.walk(main)
+                     if isinstance(node, ast.FunctionDef) and node.name == "export_selected")
+        calls = sorted(
+            (node for node in ast.walk(export) if isinstance(node, ast.Call)),
+            key=lambda node: node.lineno,
+        )
+
+        def line_for(name):
+            return min(node.lineno for node in calls
+                       if (isinstance(node.func, ast.Name) and node.func.id == name)
+                       or (isinstance(node.func, ast.Attribute) and node.func.attr == name))
+
+        self.assertLess(line_for("prepare_package_preview"), line_for("format_package_preview"))
+        self.assertLess(line_for("format_package_preview"), line_for("askokcancel"))
+        self.assertLess(line_for("askokcancel"), line_for("save_package_preview"))
+        preview_call = next(node for node in calls
+                            if isinstance(node.func, ast.Name)
+                            and node.func.id == "prepare_package_preview")
+        keywords = {item.arg: item.value for item in preview_call.keywords}
+        self.assertEqual(ast.literal_eval(keywords["source_category"]), "unknown")
+        self.assertEqual(ast.literal_eval(keywords["consent_scope"]), "this_local_export_only")
 
     def test_screen2_ui_test_launch_is_explicit_and_preserves_normal_defaults(self):
         self.assertFalse(parse_startup_options([]).ui_test_screen2)

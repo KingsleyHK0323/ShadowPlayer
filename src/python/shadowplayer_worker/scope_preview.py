@@ -102,6 +102,110 @@ def fixed_crop(frame, origin):
     return frame.crop((x, y, x + crop_width, y + crop_height))
 
 
+def apply_exclusion_masks(frame, masks):
+    """Return a copied frame with every selected exclusion rectangle blacked out."""
+    from PIL import Image, ImageDraw
+
+    if not isinstance(frame, Image.Image):
+        raise ValueError("A retained local image is required")
+    width, height = frame.size
+    if (width <= 0 or height <= 0 or width > 8192 or height > 8192
+            or width * height > 16_000_000):
+        raise ValueError("The selected image exceeds safe dimensions")
+    if not isinstance(masks, (tuple, list)) or len(masks) > 64:
+        raise ValueError("The exclusion mask list is invalid")
+    validated = []
+    for rect in masks:
+        if (not isinstance(rect, (tuple, list)) or len(rect) != 4
+                or any(type(value) is not int for value in rect)):
+            raise ValueError("An exclusion mask has invalid bounds")
+        left, top, right, bottom = rect
+        if not (0 <= left < right <= width and 0 <= top < bottom <= height):
+            raise ValueError("An exclusion mask is outside the selected image")
+        validated.append((left, top, right, bottom))
+    masked = frame.convert("RGBA" if "A" in frame.getbands() else "RGB")
+    draw = ImageDraw.Draw(masked)
+    for left, top, right, bottom in validated:
+        fill = (0, 0, 0, 255) if masked.mode == "RGBA" else (0, 0, 0)
+        draw.rectangle((left, top, right - 1, bottom - 1), fill=fill)
+    return masked
+
+
+def format_frame_change_summary(summary):
+    """Format bounded local image-change statistics without storing image content."""
+    if not getattr(summary, "baseline_available", False):
+        return (
+            f"Local baseline: none for this {summary.width}×{summary.height} selected image. "
+            "The first reviewed frame becomes the in-memory comparison baseline."
+        )
+    lines = [
+        f"Local masked-frame change: {summary.changed_ratio:.1%} of pixels changed; "
+        f"mean channel difference {summary.mean_intensity:.3f} (0–1).",
+    ]
+    for region in sorted(summary.regions, key=lambda item: (-item.changed_ratio, item.row, item.column))[:8]:
+        lines.append(
+            f"Region row {region.row + 1}, column {region.column + 1} "
+            f"({region.x0},{region.y0})–({region.x1},{region.y1}): "
+            f"{region.changed_ratio:.1%} changed; mean {region.mean_intensity:.3f}."
+        )
+    if len(summary.regions) > 8:
+        lines.append(f"{len(summary.regions) - 8} additional changed region(s) omitted from this summary.")
+    return "\n".join(lines)
+
+
+def format_package_preview(plan, *, maximum_rows=3):
+    """Build a bounded, human-readable preview from the exact v4 package plan."""
+    if type(maximum_rows) is not int or not 1 <= maximum_rows <= 5:
+        raise ValueError("The preview row limit must be from one through five")
+    try:
+        manifest = plan.manifest
+        entries = {entry.name: entry for entry in plan.entries}
+        sample_entry = entries["samples.json"]
+        rows = json.loads(sample_entry.content_preview)
+        provenance = manifest["provenance"]
+        evaluation = manifest["evaluation"]
+    except (AttributeError, KeyError, TypeError, ValueError, json.JSONDecodeError) as error:
+        raise ValueError("The package preview is incomplete") from error
+    if (type(plan.size_bytes) is not int or type(plan.sha256) is not str
+            or not isinstance(rows, list) or type(manifest.get("count")) is not int):
+        raise ValueError("The package preview is invalid")
+    lines = [
+        "Review the exact local ZIP snapshot below. Nothing is saved until you confirm.",
+        f"Archive: {plan.size_bytes:,} bytes · SHA-256 {plan.sha256}",
+    ]
+    for name in ("manifest.json", "samples.json"):
+        entry = entries.get(name)
+        if entry is None:
+            raise ValueError("The package preview is missing a required entry")
+        lines.append(f"{name}: {entry.size_bytes:,} bytes · SHA-256 {entry.sha256}")
+    lines.extend((
+        f"Format: v{manifest.get('version')} · algorithm {manifest.get('algorithm')} · "
+        f"{manifest['count']} demonstration row(s)",
+        "Fields: elapsed_seconds, dx, dy, action. The package includes demonstration values and "
+        "the nearest-neighbor model; it contains no screenshots, API keys, device identifiers, or operation log.",
+        f"Recorded source category: {provenance.get('source_category', 'unknown')}; "
+        f"export consent scope: {provenance.get('consent_scope', 'unknown')}.",
+    ))
+    if evaluation.get("status") == "available":
+        lines.append(
+            "Internal chronological holdout: "
+            f"{evaluation.get('train_count')} train / {evaluation.get('test_count')} test, "
+            f"{evaluation.get('unknown_count')} unknown; MAE "
+            f"{evaluation.get('mae_x10000', 'unreported')}/10000."
+        )
+    else:
+        lines.append(
+            "Internal chronological holdout unavailable: "
+            f"{evaluation.get('reason', 'reason not recorded')}."
+        )
+    lines.append(f"Sample preview (first {min(maximum_rows, len(rows))} row(s) only):")
+    lines.extend(json.dumps(row, ensure_ascii=True, separators=(",", ":")) for row in rows[:maximum_rows])
+    if len(rows) > maximum_rows:
+        lines.append(f"{len(rows) - maximum_rows} remaining row(s) are not shown here.")
+    lines.append("Inspect the selected values before sharing; ZIP exports are not encrypted.")
+    return "\n".join(lines)
+
+
 def preview_point(point, displayed_size, source_size):
     """Map a displayed preview click to its exact source pixel, rounding inward."""
     if (not isinstance(point, (tuple, list)) or len(point) != 2
@@ -149,6 +253,29 @@ def confirmed_learning_candidate(current, candidate, confirmed):
     if type(confirmed) is not bool:
         raise ValueError("Replacement confirmation must be explicit")
     return candidate if confirmed else current
+
+
+def accepted_label_not_added(had_frozen_model, trained):
+    """Identify a failed update that preserved an existing frozen strategy."""
+    if type(had_frozen_model) is not bool or type(trained) is not bool:
+        raise ValueError("AI label outcome flags must be boolean")
+    return had_frozen_model and not trained
+
+
+def review_context_is_current(session, generation, original_inspection,
+                              original_suggestion, original_observation,
+                              original_frame, original_target,
+                              current_inspection, current_observation,
+                              current_frame, current_target):
+    """Reject a review dialog result if scope or suggestion changed while it was open."""
+    return (
+        session.accepts_result(generation)
+        and current_inspection is original_inspection
+        and getattr(current_inspection, "suggestion", None) is original_suggestion
+        and current_observation is original_observation
+        and current_frame is original_frame
+        and current_target == original_target
+    )
 
 
 def analyze_retained_scope(frame, api, target, source, source_rect, source_size,
@@ -209,6 +336,10 @@ class AnalysisSession:
     def generation(self):
         return self._generation
 
+    def accepts_result(self, generation):
+        """Return whether a result still belongs to the active scope generation."""
+        return type(generation) is int and generation == self._generation
+
     def invalidate(self):
         self._generation += 1
         self.result = None
@@ -221,6 +352,33 @@ class AnalysisSession:
             raise ValueError("The retained scope changed during analysis")
         self.result = result
         return result
+
+
+class OneShotSendGate:
+    """Authorize one pending transport call; revocation never waits for network I/O."""
+
+    def __init__(self):
+        self._lock = Lock()
+        self._generation = None
+
+    def arm(self, generation):
+        if type(generation) is not int or generation < 0:
+            raise ValueError("Invalid AI request generation")
+        with self._lock:
+            self._generation = generation
+
+    def revoke(self):
+        with self._lock:
+            self._generation = None
+
+    def authorize(self, generation):
+        if type(generation) is not int or generation < 0:
+            return False
+        with self._lock:
+            if self._generation != generation:
+                return False
+            self._generation = None
+            return True
 
 
 def action_name(action):
@@ -272,6 +430,76 @@ def selection(start, end, preview, source):
         result.append((first, last))
     (x, right), (y, bottom) = result
     return x, y, right, bottom
+
+
+def selection_outward(start, end, preview, source):
+    """Map a drag to every source pixel it touches, for privacy redaction only."""
+    if (len(start) != 2 or len(end) != 2 or len(preview) != 2 or len(source) != 2
+            or any(type(value) is not int for value in (*start, *end, *preview, *source))):
+        raise ValueError("Mask selection coordinates must be integers")
+    result = []
+    for a, b, shown, actual in zip(start, end, preview, source, strict=True):
+        if shown <= 0 or actual <= 0:
+            raise ValueError("Invalid mask dimensions")
+        low = max(0, min(shown, min(a, b)))
+        high = max(0, min(shown, max(a, b)))
+        if low >= high:
+            raise ValueError("Drag a non-empty rectangle to mask")
+        first = low * actual // shown
+        last = (high * actual + shown - 1) // shown
+        first = max(0, min(actual, first))
+        last = max(0, min(actual, last))
+        if first >= last:
+            raise ValueError("Drag a non-empty rectangle to mask")
+        result.append((first, last))
+    (x, right), (y, bottom) = result
+    return x, y, right, bottom
+
+
+class ScopeCheckLoop:
+    """Keep one cancellable foreground-scope check scheduled at a time."""
+
+    def __init__(self, after, after_cancel, is_active, callback, interval_ms=250):
+        if type(interval_ms) is not int or interval_ms <= 0:
+            raise ValueError("The scope check interval must be a positive integer")
+        self._after = after
+        self._after_cancel = after_cancel
+        self._is_active = is_active
+        self._callback = callback
+        self._interval_ms = interval_ms
+        self._timer = None
+        self._enabled = False
+
+    @property
+    def pending(self):
+        return self._timer is not None
+
+    def start(self):
+        self._enabled = True
+        self._schedule()
+
+    def stop(self):
+        self._enabled = False
+        timer = self._timer
+        self._timer = None
+        if timer is not None:
+            try:
+                self._after_cancel(timer)
+            except Exception:
+                pass
+
+    def _schedule(self):
+        if self._enabled and self._timer is None and self._is_active():
+            self._timer = self._after(self._interval_ms, self._run)
+
+    def _run(self):
+        self._timer = None
+        if not self._enabled or not self._is_active():
+            return
+        try:
+            self._callback()
+        finally:
+            self._schedule()
 
 
 class Windows:
@@ -412,6 +640,17 @@ def monitor_snapshot(api, target, source_rect=None):
     return cropped
 
 
+def capture_masked_monitor_snapshot(api, target, source_rect, masks):
+    """Capture one authorized region and apply the bound masks before queueing it."""
+    captured = monitor_snapshot(api, target, source_rect)
+    if not masks:
+        return captured
+    try:
+        return apply_exclusion_masks(captured, masks)
+    finally:
+        captured.close()
+
+
 def focus_was_lost(application_pid, foreground_pid):
     """Fail closed when another process owns the foreground window."""
     return foreground_pid != application_pid
@@ -429,6 +668,7 @@ def save_monitor_log(path, entries, reviews):
         decisions.append({
             "action": row.action,
             "accepted": row.accepted,
+            "training_label_added": row.training_label_added,
             "reason": row.reason,
             "suggestion_reason": row.suggestion_reason,
             "confidence": row.confidence,
@@ -561,7 +801,8 @@ def main(argv=None):
             PROVIDER_LABELS, add_accepted_action_label, payload_preview, provider_defaults,
         )
         from .play_style import PlayStyle
-        from .learning_package import save_package
+        from .learning_package import prepare_package_preview, save_package_preview
+        from .scope_reading import prepare_masked_png, summarize_frame_changes
         from .human_input import format_quality_summary
         from .learning_workspace_ui import LearningWorkspacePanel
         from .visual_play import main as create_embedded_play
@@ -579,7 +820,8 @@ def main(argv=None):
             PROVIDER_LABELS, add_accepted_action_label, payload_preview, provider_defaults,
         )
         from play_style import PlayStyle
-        from learning_package import save_package
+        from learning_package import prepare_package_preview, save_package_preview
+        from scope_reading import prepare_masked_png, summarize_frame_changes
         from human_input import format_quality_summary
         from learning_workspace_ui import LearningWorkspacePanel
         from visual_play import main as create_embedded_play
@@ -903,6 +1145,13 @@ def main(argv=None):
     toolbar_top.pack(fill="x", pady=(0, 4))
     toolbar_bottom = ttk.Frame(center, style="Panel.TFrame")
     toolbar_bottom.pack(fill="x", pady=(0, 4))
+    vision_scope_reviewed = tk.BooleanVar(value=False)
+    vision_scope_review_check = ttk.Checkbutton(
+        toolbar_bottom,
+        text="I reviewed this selected image and its blacked-out exclusions; allow one vision request",
+        variable=vision_scope_reviewed,
+    )
+    vision_scope_review_check.pack(side="left", anchor="w")
     canvas = tk.Canvas(center, width=720, height=420, bg="#111516", highlightthickness=1,
                        highlightbackground="#315778")
     canvas.pack(fill="both", expand=True, pady=6)
@@ -951,6 +1200,11 @@ def main(argv=None):
     ai_inspect_button = ttk.Button(ai_toolbar_top, text="AI review selected scope…",
                                    command=lambda: inspect_with_ai())
     ai_inspect_button.pack(fill="x", pady=2)
+    ai_read_button = ttk.Button(
+        ai_toolbar_top, text="Read selected region (vision)…",
+        command=lambda: inspect_with_ai("scope_reading"), state="disabled",
+    )
+    ai_read_button.pack(fill="x", pady=2)
     ai_accept_button = ttk.Button(ai_toolbar_bottom, text="Accept training label…",
                                   command=lambda: review_ai(True), state="disabled")
     ai_accept_button.pack(side="left", expand=True, fill="x", padx=(0, 2), pady=2)
@@ -974,6 +1228,17 @@ def main(argv=None):
         state="disabled",
     )
     ai_page_inspect_button.pack(side="left", padx=5)
+    ai_page_read_button = ttk.Button(
+        ai_page_toolbar, text="Read selected region (vision)…",
+        command=lambda: inspect_with_ai("scope_reading"), state="disabled",
+    )
+    ai_page_read_button.pack(side="left", padx=5)
+    ai_page_vision_check = ttk.Checkbutton(
+        ai_page_toolbar,
+        text="Reviewed selected image and blacked-out exclusions; allow one vision request",
+        variable=vision_scope_reviewed,
+    )
+    ai_page_vision_check.pack(side="left", padx=5)
     ai_page_accept_button = ttk.Button(
         ai_page_toolbar, text="Accept training label…", command=lambda: review_ai(True),
         state="disabled",
@@ -1030,6 +1295,10 @@ def main(argv=None):
     source_label = source_rect = source_size = None
     frame_timestamp = None
     crop_mode = False
+    mask_mode = False
+    vision_masks = []
+    reading_baseline = None
+    reading_baseline_scope = None
     model = PlayStyle()
     model_source = None
     workspace_panel = None
@@ -1073,6 +1342,7 @@ def main(argv=None):
     ttk.Label(learning_content, textvariable=status, wraplength=1160,
               justify="left").pack(anchor="w", pady=(8, 0))
     session = AnalysisSession()
+    ai_send_gate = OneShotSendGate()
     ai_config = None
     ai_inspection = ai_observation = None
     ai_reviewed = False
@@ -1160,13 +1430,22 @@ def main(argv=None):
         preview_state = "paused" if not preview_running else "live"
         ai_scope_summary.set(
             f"Selected scope: {source_label} · rectangle {source_rect} · frame {frame_timestamp or 'timestamp unavailable'} · preview {preview_state}. "
-            "Only one 480×300 crop or bounded numeric offsets are sent after per-request confirmation. Leaving AI assist for another page clears this scope."
+            f"The current image is {frame.width}×{frame.height}; {len(vision_masks)} black exclusion mask(s) are applied before vision. "
+            "Signal Catch review uses one 480×300 crop; read-only vision can read this bounded selected region (up to 8192 px per side, 16 million pixels, 2 MiB PNG). Each request requires a fresh review and confirmation."
         )
 
     def update_ai_buttons():
         inspect_state = "normal" if frame is not None and not ai_worker_busy else "disabled"
         ai_inspect_button.configure(state=inspect_state)
         ai_page_inspect_button.configure(state=inspect_state)
+        read_state = (
+            "normal" if frame is not None and not ai_worker_busy
+            and ai_config is not None and ai_config.modality == "vision" else "disabled"
+        )
+        ai_read_button.configure(state=read_state)
+        ai_page_read_button.configure(state=read_state)
+        vision_scope_review_check.configure(state="disabled" if ai_worker_busy else "normal")
+        ai_page_vision_check.configure(state="disabled" if ai_worker_busy else "normal")
         suggestion = getattr(ai_inspection, "suggestion", None)
         actionable = suggestion is not None and suggestion.action is not None and not ai_reviewed
         for button in (ai_accept_button, ai_reject_button):
@@ -1178,12 +1457,14 @@ def main(argv=None):
 
     def invalidate_analysis():
         nonlocal ai_inspection, ai_observation, ai_reviewed
+        ai_send_gate.revoke()
         session.invalidate()
+        vision_scope_reviewed.set(False)
         analysis_text.set("")
         ai_inspection = ai_observation = None
         ai_reviewed = False
         if ai_worker_busy:
-            ai_text.set("Scope or model configuration changed. Any already confirmed request may finish, but its response will be discarded.")
+            ai_text.set("Scope or model configuration changed. A request already authorized at the send gate may finish; its response will be discarded.")
         else:
             ai_text.set("")
         update_ai_buttons()
@@ -1237,10 +1518,12 @@ def main(argv=None):
                 if entry[1] is not None:
                     entry[1].close()
 
-    def monitor_frames(authorized_target, authorized_rect, token, stop_event):
+    def monitor_frames(authorized_target, authorized_rect, authorized_masks, token, stop_event):
         while not stop_event.is_set():
             try:
-                image = monitor_snapshot(api, authorized_target, authorized_rect)
+                image = capture_masked_monitor_snapshot(
+                    api, authorized_target, authorized_rect, authorized_masks,
+                )
                 if stop_event.is_set():
                     image.close()
                     return
@@ -1270,6 +1553,9 @@ def main(argv=None):
                 break
             invalidate_analysis()
             previous = frame
+            if previous is not None and previous.size != image.size:
+                vision_masks.clear()
+                clear_reading_baseline()
             frame = image
             frame_timestamp = captured_at
             if previous is not None:
@@ -1297,13 +1583,15 @@ def main(argv=None):
             status.set("Foreground check failed; preview did not start: " + str(error))
             return
         authorized_target, authorized_rect = target, source_rect
+        authorized_masks = tuple(vision_masks)
         preview_generation += 1
         token = preview_generation
         preview_stop_event = Event()
         preview_running = True
         try:
             Thread(target=monitor_frames,
-                   args=(authorized_target, authorized_rect, token, preview_stop_event),
+                   args=(authorized_target, authorized_rect, authorized_masks,
+                         token, preview_stop_event),
                    daemon=True).start()
         except RuntimeError:
             preview_running = False
@@ -1334,15 +1622,18 @@ def main(argv=None):
         root.after(100, stop_if_unfocused)
 
     def clear(message="Preview cleared"):
-        nonlocal target, frame, photo, start, source_label, source_rect, source_size, crop_mode, frame_timestamp
+        nonlocal target, frame, photo, start, source_label, source_rect, source_size, crop_mode, mask_mode, frame_timestamp
         stop_monitoring()
         canvas.delete("all")
         if frame is not None:
             frame.close()
+        clear_reading_baseline()
+        vision_masks.clear()
         target = frame = photo = start = None
         source_label = source_rect = source_size = None
         frame_timestamp = None
         crop_mode = False
+        mask_mode = False
         invalidate_analysis()
         status.set(message)
         update_monitor_buttons()
@@ -1456,6 +1747,10 @@ def main(argv=None):
             elif action == "clear_scope":
                 clear("Page changed; the selected external scope and retained frame were cleared.")
         active_page = page
+        if page in ("monitor", "ai_assist"):
+            scope_check_loop.start()
+        else:
+            scope_check_loop.stop()
         page_frames[page].tkraise()
         for nav_page, button in app_nav_buttons.items():
             button.configure(style="Accent.TButton" if nav_page == page else "TButton")
@@ -1467,12 +1762,10 @@ def main(argv=None):
                 update_monitor_buttons()
             else:
                 refresh()
-            check()
         elif page == "ai_assist":
             update_ai_scope_summary()
             if frame is None:
                 status.set("No AI scope is active. Return to Game Monitor and explicitly allow a window or display region.")
-            check()
         elif page == "learning_data":
             refresh_learning_summary()
 
@@ -1718,6 +2011,21 @@ def main(argv=None):
         home_feedback.set(f"Loaded {Path(model_source).name} from Recent learning projects.")
         record_recent_project(model_source, model.sample_count)
 
+    def clear_reading_baseline():
+        nonlocal reading_baseline, reading_baseline_scope
+        if reading_baseline is not None:
+            reading_baseline.close()
+        reading_baseline = None
+        reading_baseline_scope = None
+
+    def current_reading_scope_key():
+        return (
+            target.handle if target is not None else None,
+            tuple(source_rect) if source_rect is not None else None,
+            tuple(source_size) if source_size is not None else None,
+            tuple(frame.size) if frame is not None else None,
+        )
+
     def show():
         nonlocal photo
         canvas.update_idletasks()
@@ -1727,6 +2035,13 @@ def main(argv=None):
             small.thumbnail(display_size, Image.Resampling.LANCZOS)
             photo = ImageTk.PhotoImage(small)
         canvas.create_image(0, 0, anchor="nw", image=photo)
+        scale_x = photo.width() / frame.width
+        scale_y = photo.height() / frame.height
+        for left, top, right, bottom in vision_masks:
+            canvas.create_rectangle(
+                left * scale_x, top * scale_y, right * scale_x, bottom * scale_y,
+                fill="#000000", outline="#FF756C", width=2,
+            )
         max_x = max(0, frame.width - ANALYSIS_SIZE[0])
         max_y = max(0, frame.height - ANALYSIS_SIZE[1])
         enabled = frame.width >= ANALYSIS_SIZE[0] and frame.height >= ANALYSIS_SIZE[1]
@@ -1763,11 +2078,14 @@ def main(argv=None):
             clear(str(error))
 
     def select_crop_at(origin):
-        nonlocal frame, source_rect, crop_mode
+        nonlocal frame, source_rect, crop_mode, mask_mode
         if preview_running:
             pause_monitoring()
         if frame is None or source_rect is None:
             status.set("Retain a preview before selecting a crop.")
+            return
+        if vision_masks:
+            status.set("A masked image cannot be cropped again. Stop and re-select the source before creating a new crop.")
             return
         try:
             if target is not None and api.identify(target.handle) != target:
@@ -1779,6 +2097,9 @@ def main(argv=None):
                 clear("Window changed. Select it again.")
                 return
             invalidate_analysis()
+            vision_masks.clear()
+            mask_mode = False
+            clear_reading_baseline()
             left, top, _, _ = source_rect
             source_rect = (left + origin[0], top + origin[1],
                            left + origin[0] + ANALYSIS_SIZE[0],
@@ -1827,10 +2148,11 @@ def main(argv=None):
             return
         if start:
             canvas.delete("outline")
-            canvas.create_rectangle(*start, event.x, event.y, outline="#87f4ef", width=2, tags="outline")
+            outline = "#FF756C" if mask_mode else "#87f4ef"
+            canvas.create_rectangle(*start, event.x, event.y, outline=outline, width=2, tags="outline")
 
     def finish(event):
-        nonlocal frame, start, source_rect
+        nonlocal frame, start, source_rect, mask_mode
         if not start:
             return
         first, start = start, None
@@ -1839,7 +2161,28 @@ def main(argv=None):
             if target is not None and api.identify(target.handle) != target:
                 clear("Window changed. Select it again.")
                 return
-            area = selection(first, (event.x, event.y), (photo.width(), photo.height()), frame.size)
+            mapper = selection_outward if mask_mode else selection
+            area = mapper(first, (event.x, event.y), (photo.width(), photo.height()), frame.size)
+            if mask_mode:
+                if len(vision_masks) >= 64:
+                    raise ValueError("No more than 64 exclusion masks can be applied to one selected image")
+                masked = apply_exclusion_masks(frame, (area,))
+                previous = frame
+                frame = masked
+                previous.close()
+                vision_masks.append(area)
+                mask_mode = False
+                vision_scope_reviewed.set(False)
+                clear_reading_baseline()
+                show()
+                status.set(
+                    f"Black exclusion mask {len(vision_masks)} applied to this selected image. "
+                    "Review the black overlay, then separately confirm each vision request."
+                )
+                return
+            if vision_masks:
+                status.set("A masked image cannot be cropped again. Stop and re-select the source before creating a new crop.")
+                return
             cropped = frame.crop(area)
             if target is not None and api.identify(target.handle) != target:
                 cropped.close()
@@ -1847,6 +2190,10 @@ def main(argv=None):
                 return
             left, top, _, _ = source_rect
             new_rect = (left + area[0], top + area[1], left + area[2], top + area[3])
+            vision_masks.clear()
+            mask_mode = False
+            vision_scope_reviewed.set(False)
+            clear_reading_baseline()
             frame.close()
             frame = cropped
             source_rect = new_rect
@@ -1879,6 +2226,26 @@ def main(argv=None):
         except ValueError as error:
             status.set(str(error))
 
+    def begin_mask_selection():
+        nonlocal mask_mode, crop_mode, start
+        if preview_running:
+            pause_monitoring()
+        if frame is None or photo is None:
+            status.set("Retain and select a local image region before adding an exclusion mask.")
+            return
+        invalidate_analysis()
+        crop_mode = False
+        mask_mode = True
+        start = None
+        canvas.delete("outline")
+        status.set("Drag over sensitive content to black it out before local analysis or vision. Masks are shown in black.")
+
+    def clear_exclusion_masks():
+        if not vision_masks:
+            status.set("There are no exclusion masks to clear.")
+            return
+        clear("Masked pixels cannot be recovered from this retained image. Re-select the source for a new unmasked capture.")
+
     def analyze():
         if preview_running:
             pause_monitoring()
@@ -1887,11 +2254,15 @@ def main(argv=None):
             status.set("Retain a preview and select a crop first.")
             return
         try:
-            result = session.analyze(
-                frame, api, target, source_label, source_rect, source_size,
-                model=model if model is not None and model.ready else None,
-                model_source=model_source if model is not None and model.ready else None,
-            )
+            analyzed_frame = apply_exclusion_masks(frame, vision_masks)
+            try:
+                result = session.analyze(
+                    analyzed_frame, api, target, source_label, source_rect, source_size,
+                    model=model if model is not None and model.ready else None,
+                    model_source=model_source if model is not None and model.ready else None,
+                )
+            finally:
+                analyzed_frame.close()
             analysis_text.set(format_analysis(result))
             status.set("Analysis used the retained image only; no game input was sent.")
         except (OSError, ValueError, MemoryError) as error:
@@ -2082,7 +2453,12 @@ def main(argv=None):
     def render_ai_result(result):
         lines = []
         lines.append(f"Source frame captured around {frame_timestamp or 'unknown local time'}.")
-        if result.modality == "text":
+        if result.modality == "scope_reading":
+            lines.append(
+                "Read-only general image interpretation. It may miss, misread, or omit visible information; "
+                "no action suggestion was requested or applied."
+            )
+        elif result.modality == "text":
             lines.append(
                 "Text-only numeric review: no image was sent. OCR, visible text, and UI-event "
                 "recognition were not requested or performed."
@@ -2109,7 +2485,8 @@ def main(argv=None):
                 f"Action suggestion: {result.suggestion.action.title()} "
                 f"({result.suggestion.confidence:.2f}) — {result.suggestion.reason}"
             )
-        lines.append("No suggested action was executed. Review or reject it below.")
+        if result.modality != "scope_reading":
+            lines.append("No suggested action was executed. Review or reject it below.")
         ai_text.set("\n".join(lines))
         update_ai_buttons()
 
@@ -2124,7 +2501,7 @@ def main(argv=None):
             return
         ai_worker_busy = False
         update_ai_buttons()
-        if token != session.generation:
+        if not session.accepts_result(token):
             return
         if error_text:
             ai_text.set("AI request failed closed: " + error_text)
@@ -2133,15 +2510,25 @@ def main(argv=None):
         ai_inspection, ai_observation = result, observation
         ai_reviewed = False
         render_ai_result(result)
-        status.set("One model response is ready for review. No game action was executed.")
+        if result.modality == "scope_reading":
+            status.set("Read-only vision response received. Check the text and region descriptions; completeness is not guaranteed. No action was proposed or executed.")
+        else:
+            status.set("One model response is ready for review. No game action was executed.")
 
-    def inspect_with_ai():
+    def inspect_with_ai(purpose="signal_review"):
         nonlocal ai_worker_busy, ai_worker_token, ai_worker_after, ai_inspection, ai_observation, ai_reviewed
+        nonlocal reading_baseline, reading_baseline_scope
         if ai_config is None:
             status.set("Configure a local or cloud model first. No request was sent.")
             return
         if frame is None or source_rect is None or source_size is None or source_label is None:
-            status.set("Retain an image and select an exact 480x300 crop first.")
+            status.set("Retain and select one authorized image region first.")
+            return
+        if purpose == "scope_reading" and ai_config.modality != "vision":
+            status.set("Read-only general scope analysis requires explicitly configured vision mode. No provider setting was changed.")
+            return
+        if ai_config.modality == "vision" and not vision_scope_reviewed.get():
+            status.set("Review the selected image and blacked-out exclusions, then check the one-request vision consent box.")
             return
         if ai_worker_busy:
             status.set("Wait for the current one-shot AI request to finish.")
@@ -2149,78 +2536,123 @@ def main(argv=None):
         if preview_running:
             pause_monitoring()
         token = session.generation
+        request_config = ai_config
+        request_frame = frame
+        request_target = target
+        request_rect = tuple(source_rect)
+        request_masks = tuple(vision_masks)
+        scope_key = current_reading_scope_key()
         image_png = None
+        context = {}
+        observation = None
+        preview = None
         try:
-            ai_config.validate()
-            if target is not None and api.identify(target.handle) != target:
+            request_config.validate()
+            if request_target is not None and api.identify(request_target.handle) != request_target:
                 raise ValueError("Window changed. Select it again.")
-            observation = analyze_retained_scope(
-                frame, api, target, source_label, source_rect, source_size,
-            )
-            context = {"dx": observation.dx, "dy": observation.dy}
-            if ai_config.modality == "vision":
-                import io
-                image_buffer = io.BytesIO()
-                frame.save(image_buffer, format="PNG")
-                image_png = image_buffer.getvalue()
-                image_buffer.close()
-            preview = payload_preview(image_png, context, ai_config.modality)
+            with apply_exclusion_masks(request_frame, request_masks) as masked_frame:
+                if purpose == "scope_reading":
+                    if reading_baseline_scope != scope_key:
+                        clear_reading_baseline()
+                    local_summary = format_frame_change_summary(
+                        summarize_frame_changes(reading_baseline, masked_frame),
+                    )
+                    prepared = prepare_masked_png(masked_frame, mask_applied=True)
+                    image_png = prepared.png_bytes
+                    preview = payload_preview(
+                        image_png, {}, "vision", purpose="scope_reading",
+                    )
+                    analysis_text.set(local_summary)
+                else:
+                    observation = analyze_retained_scope(
+                        masked_frame, api, request_target, source_label,
+                        request_rect, source_size,
+                    )
+                    context = {"dx": observation.dx, "dy": observation.dy}
+                    if request_config.modality == "vision":
+                        prepared = prepare_masked_png(masked_frame, mask_applied=True)
+                        image_png = prepared.png_bytes
+                    preview = payload_preview(
+                        image_png, context, request_config.modality,
+                    )
         except (OSError, ValueError, MemoryError) as error:
             status.set(str(error))
             return
 
-        provider_label = PROVIDER_LABELS[ai_config.provider]
-        if ai_config.modality == "vision":
+        provider_label = PROVIDER_LABELS[request_config.provider]
+        if purpose == "scope_reading":
             details = (
-                f"Send one {preview['image_size']} PNG crop ({preview['image_bytes']} bytes, "
-                f"SHA-256 {preview['image_sha256']}) to {provider_label} at {ai_config.endpoint} "
-                f"using model {ai_config.model}?\n\n"
-                f"Source: {source_label}; rectangle: {source_rect}; "
-                f"numeric context: dx={observation.dx:.1f}, dy={observation.dy:.1f}.\n\n"
-                "The request includes exactly the selected crop plus numeric dx/dy offsets. "
+                f"Send one masked {preview['image_size']} PNG ({preview['image_bytes']} bytes, "
+                f"SHA-256 {preview['image_sha256']}) to {provider_label} at {request_config.endpoint} "
+                f"using model {request_config.model}?\n\n"
+                f"Source: {source_label}; selected rectangle: {request_rect}; "
+                f"black exclusion masks: {len(request_masks)}.\n\n"
+                "This is read-only general image interpretation. The request contains only the selected, "
+                "masked image; no game offsets, filenames, window titles, app events, or input history are sent. "
+                "The model may miss, misread, or omit visible information; it is not guaranteed to read everything. "
+                "No action suggestion is requested or applied. A cloud key is sent only in the authentication "
+                "header and is not saved to a file, log, or ZIP. There is no automatic fallback."
+            )
+        elif request_config.modality == "vision":
+            details = (
+                f"Send one masked {preview['image_size']} PNG ({preview['image_bytes']} bytes, "
+                f"SHA-256 {preview['image_sha256']}) to {provider_label} at {request_config.endpoint} "
+                f"using model {request_config.model}?\n\n"
+                f"Source: {source_label}; selected rectangle: {request_rect}; "
+                f"black exclusion masks: {len(request_masks)}; numeric context: "
+                f"dx={observation.dx:.1f}, dy={observation.dy:.1f}.\n\n"
+                "The request includes exactly the selected image after masks and numeric dx/dy offsets. "
                 "No full desktop or input history is included. The provider/model must support image input. "
                 "A cloud key is sent only in the provider's authentication header; it is not saved to a "
-                "file, log, or ZIP. There is no automatic fallback. The screenshot preview remains visible."
+                "file, log, or ZIP. There is no automatic fallback."
             )
         else:
             details = (
-                f"Send only this numeric JSON to {provider_label} at {ai_config.endpoint} "
-                f"using model {ai_config.model}?\n\n"
+                f"Send only this numeric JSON to {provider_label} at {request_config.endpoint} "
+                f"using model {request_config.model}?\n\n"
                 f"{{\"dx\": {observation.dx:.1f}, \"dy\": {observation.dy:.1f}}}\n\n"
                 "No image, pixels, OCR text, UI events, or input history will be sent. "
                 "This text-only request does not perform OCR or visual game-UI recognition. "
                 "A cloud key is sent only in the provider's authentication header; it is not saved to a "
                 "file, log, or ZIP. There is no automatic fallback."
             )
-        if ai_config.mode == "cloud":
+        if request_config.mode == "cloud":
             details += "\n\nThis cloud request may incur provider charges; verify the provider's current pricing before sending."
         if not messagebox.askokcancel("Confirm one AI request", details, parent=root):
-            status.set("AI request cancelled. No image was sent.")
+            status.set("AI request cancelled. No model request was sent.")
             return
 
-        if token != session.generation or frame is None:
+        if (token != session.generation or frame is not request_frame
+                or target != request_target or source_rect != request_rect
+                or tuple(vision_masks) != request_masks or ai_config is not request_config
+                or request_config.modality == "vision" and not vision_scope_reviewed.get()):
             status.set("The selected scope changed during confirmation. No image was sent.")
             return
-        if target is not None and api.identify(target.handle) != target:
+        if request_target is not None and api.identify(request_target.handle) != request_target:
             invalidate_analysis()
             status.set("Window changed during confirmation. No image was sent.")
             return
 
-        context = {"dx": observation.dx, "dy": observation.dy}
-        configuration = ai_config
+        configuration = request_config
         ai_inspection = ai_observation = None
         ai_reviewed = False
         ai_text.set("One explicitly confirmed model request is in progress…")
         ai_worker_busy = True
         ai_worker_token = token
+        ai_send_gate.arm(token)
         update_ai_buttons()
 
         def request_once():
             try:
                 result = MultimodalClient(configuration).inspect(
                     image_png, context, confirmed=True,
+                    purpose=purpose,
+                    authorize_send=lambda: ai_send_gate.authorize(token),
                 )
-                entry = (token, result, (observation.dx, observation.dy), None)
+                request_observation = (
+                    (observation.dx, observation.dy) if observation is not None else None
+                )
+                entry = (token, result, request_observation, None)
             except Exception as error:
                 detail = str(error) if isinstance(error, (ProviderError, PermissionError)) else "provider request did not complete"
                 entry = (token, None, None, f"{type(error).__name__}: {detail}")
@@ -2232,10 +2664,18 @@ def main(argv=None):
         try:
             Thread(target=request_once, daemon=True).start()
         except RuntimeError:
+            ai_send_gate.revoke()
             ai_worker_busy = False
             ai_text.set("AI request could not be started. No suggestion was applied.")
             update_ai_buttons()
             return
+        if purpose == "scope_reading":
+            if reading_baseline is not None:
+                reading_baseline.close()
+            reading_baseline = request_frame.copy()
+            reading_baseline_scope = scope_key
+        if request_config.modality == "vision":
+            vision_scope_reviewed.set(False)
         ai_worker_after = root.after(100, poll_ai)
 
     def review_ai(accepted):
@@ -2243,14 +2683,26 @@ def main(argv=None):
         if ai_reviewed:
             status.set("This suggestion was already reviewed.")
             return
-        if ai_inspection is None or ai_inspection.suggestion is None or ai_inspection.suggestion.action is None:
+        review_inspection = ai_inspection
+        review_suggestion = getattr(review_inspection, "suggestion", None)
+        if review_suggestion is None or review_suggestion.action is None:
             status.set("There is no confident action suggestion to review.")
             return
+        review_generation = session.generation
+        review_observation = ai_observation
+        review_frame = frame
+        review_target = target
         reason = simpledialog.askstring(
             "Review AI suggestion",
             "State why you accept (required) or reject (optional); up to 500 characters.",
             parent=root,
         )
+        if not review_context_is_current(
+                session, review_generation, review_inspection, review_suggestion,
+                review_observation, review_frame, review_target,
+                ai_inspection, ai_observation, frame, target):
+            status.set("The selected scope or suggestion changed while the review dialog was open. No decision was applied.")
+            return
         if reason is None:
             return
         reason = reason.strip()
@@ -2260,31 +2712,50 @@ def main(argv=None):
         if accepted and not reason:
             status.set("Enter a reason before accepting the suggestion.")
             return
+        if target is not None and api.identify(target.handle) != target:
+            invalidate_analysis()
+            status.set("The target window changed while the review dialog was open. No decision was applied.")
+            return
         try:
+            training_label_added = False
             if accepted:
                 if model is None:
                     model = PlayStyle()
+                had_frozen_model = model.ready
                 trained = add_accepted_action_label(
-                    model, ai_inspection.suggestion, ai_observation[0], ai_observation[1],
+                    model, review_suggestion, review_observation[0], review_observation[1],
                     accepted=True,
                 )
-                if imitate_controller is not None:
-                    imitate_controller.set_policy(model)
-                model_source = "AI-assisted in-memory update; export to persist"
-                session.result = None
-                analysis_text.set("")
-                refresh_learning_summary()
-                if trained:
-                    status.set(f"Accepted one labeled sample; local model now has {model.sample_count} samples.")
+                not_added = accepted_label_not_added(had_frozen_model, trained)
+                training_label_added = not not_added
+                if not_added:
+                    status.set(
+                        "Suggestion accepted for review, but its label would remove the model's "
+                        "last distinct action. No sample was added; the existing model was kept."
+                    )
+                    log_lines.append(
+                        "AI review: user accepted the suggestion, but the training label was "
+                        "not added because it would remove the model's last distinct action."
+                    )
                 else:
-                    status.set(f"Accepted one label ({model.sample_count} collected); more varied labels are needed to train.")
+                    if imitate_controller is not None:
+                        imitate_controller.set_policy(model)
+                    model_source = "AI-assisted in-memory update; export to persist"
+                    session.result = None
+                    analysis_text.set("")
+                    refresh_learning_summary()
+                    if trained:
+                        status.set(f"Accepted one labeled sample; local model now has {model.sample_count} samples.")
+                    else:
+                        status.set(f"Accepted one label ({model.sample_count} collected); more varied labels are needed to train.")
             else:
                 status.set("Suggestion rejected. The model and training samples were not changed.")
             ai_reviews.record(
-                ai_inspection.suggestion, accepted, reason,
+                review_suggestion, accepted, reason,
                 ai_config.mode if ai_config else "local",
                 ai_config.model if ai_config else "unknown",
                 ai_config.provider if ai_config else "custom",
+                training_label_added=training_label_added,
             )
             ai_reviewed = True
             update_ai_buttons()
@@ -2334,13 +2805,38 @@ def main(argv=None):
             status.set("An export path already exists. Choose new names; existing files were preserved.")
             return
 
+        package_plan = None
+        if package_path is not None:
+            try:
+                package_plan = prepare_package_preview(
+                    model, source_category="unknown",
+                    consent_scope="this_local_export_only",
+                )
+                review_text = format_package_preview(package_plan)
+            except (OSError, ValueError, RuntimeError) as error:
+                status.set("Learning ZIP preview failed; no files were saved: " + str(error))
+                return
+            if log_path is not None:
+                review_text += (
+                    "\n\nA separate JSON log is also selected. It may contain timestamps, "
+                    "status, selected rectangle coordinates, model names, and user or AI review "
+                    "reasons. Inspect it before sharing; it is not part of the learning ZIP."
+                )
+        elif log_path is not None:
+            review_text = (
+                "Save a separate local JSON operation/review log? It may contain timestamps, "
+                "status, selected rectangle coordinates, model names, and user or AI review "
+                "reasons. Inspect it before sharing. No screenshot or API key is included."
+            )
+        if not messagebox.askokcancel(
+                "Review local export", review_text, parent=root):
+            status.set("Export cancelled. No files were saved.")
+            return
+
         saved = []
         try:
             if package_path is not None:
-                save_package(
-                    model, package_path,
-                    quality=getattr(model, "teach_quality", None),
-                )
+                save_package_preview(package_plan, package_path)
                 model_source = str(package_path.resolve())
                 record_recent_project(model_source, model.sample_count)
                 saved.append("learning ZIP")
@@ -2358,11 +2854,13 @@ def main(argv=None):
     def check():
         if active_page not in ("monitor", "ai_assist"):
             return
-        if active_page == "ai_assist" and target is None:
-            return
-        if target and api.identify(target.handle) != target:
+        if target is not None and api.identify(target.handle) != target:
             clear("Window changed. Select it again.")
-        root.after(250, check)
+
+    scope_check_loop = ScopeCheckLoop(
+        root.after, root.after_cancel,
+        lambda: active_page in ("monitor", "ai_assist"), check,
+    )
 
     def game_policy_changed(updated, reason):
         nonlocal model, model_source
@@ -2406,7 +2904,9 @@ def main(argv=None):
     if region_enabled and not ui_test_screen2:
         ttk.Button(toolbar_top, text="Allow one screen region…", command=region).pack(side="left", padx=4)
         ttk.Label(toolbar_top, text="A selected region can contain overlapping windows.").pack(side="left", padx=4)
-    for label, command in (("Select 480x300 crop", select_fixed_crop),
+    for label, command in (("Mask next drag", begin_mask_selection),
+                           ("Stop and re-select to clear masks", clear_exclusion_masks),
+                           ("Select 480x300 crop", select_fixed_crop),
                            ("Analyze Signal Catch", analyze)):
         ttk.Button(toolbar_top, text=label, command=command).pack(side="left", padx=4)
     for label, command in (("Apply x/y crop", select_crop_offsets),
@@ -2442,6 +2942,7 @@ def main(argv=None):
     def close_app(skip_unsaved=False):
         if not skip_unsaved and not workspace_panel.confirm_pending_changes():
             return
+        scope_check_loop.stop()
         if teach_controller is not None:
             teach_controller.stop("Application closed; Teach session stopped.")
         if imitate_controller is not None:

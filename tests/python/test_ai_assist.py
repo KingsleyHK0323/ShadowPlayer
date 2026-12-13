@@ -19,6 +19,7 @@ from shadowplayer_worker.ai_assist import (
     provider_defaults,
 )
 from shadowplayer_worker.play_style import PlayStyle
+from shadowplayer_worker.scope_preview import AnalysisSession, OneShotSendGate
 
 try:
     from PIL import Image
@@ -40,11 +41,11 @@ class FakeResponse:
         return self._body[:limit]
 
 
-def png():
+def png(size=(480, 300)):
     from io import BytesIO
 
     output = BytesIO()
-    Image.new("RGB", (480, 300), "#102030").save(output, format="PNG")
+    Image.new("RGB", size, "#102030").save(output, format="PNG")
     return output.getvalue()
 
 
@@ -104,20 +105,117 @@ class ProviderTests(unittest.TestCase):
                     self.assertNotIn(key.encode("ascii"), request.data)
                 if provider == "anthropic":
                     self.assertIn("system", body)
+                    self.assertEqual(body["max_tokens"], 1200)
+                    self.assertNotIn("temperature", body)
                     self.assertEqual(body["messages"][0]["role"], "user")
                     self.assertEqual(body["messages"][0]["content"][1]["type"], "image")
                     self.assertEqual(body["messages"][0]["content"][1]["source"]["media_type"], "image/png")
                 elif provider in ("ollama_cloud", "ollama_local"):
                     self.assertIs(body["stream"], False)
-                    self.assertEqual(body["format"], "json")
+                    self.assertEqual(body.get("format"), "json" if provider == "ollama_local" else None)
                     self.assertEqual(bool(body["messages"][1].get("images")), modality == "vision")
+                elif provider == "openai":
+                    self.assertEqual(body["max_completion_tokens"], 1200)
+                    self.assertNotIn("max_tokens", body)
+                    self.assertNotIn("temperature", body)
                 elif modality == "vision":
+                    self.assertEqual(body["max_tokens"], 1200)
+                    self.assertNotIn("temperature", body)
                     self.assertIn("data:image/png;base64,", body["messages"][1]["content"][1]["image_url"]["url"])
                 else:
                     self.assertIsInstance(body["messages"][1]["content"], str)
                     self.assertNotIn(b"data:image", request.data)
                     self.assertNotIn(b"image_url", request.data)
                     self.assertNotIn(b'"images"', request.data)
+
+    def test_general_scope_reading_accepts_bounded_masks_without_signal_context_or_actions(self):
+        vision_response = {"text": [], "events": []}
+        transport = Mock(return_value=FakeResponse(json.dumps({
+            "message": {"content": json.dumps(vision_response)}, "done": True,
+        }).encode()))
+        config = ProviderConfig(
+            "local", "http://127.0.0.1:11434/api/chat", "llava:7b",
+            provider="ollama_local", modality="vision",
+        )
+        result = MultimodalClient(config, transport).inspect(
+            png((800, 600)), {}, confirmed=True, purpose="scope_reading",
+        )
+        request = json.loads(transport.call_args.args[0].data)
+        self.assertIn("already-masked image region", request["messages"][0]["content"])
+        self.assertEqual(result.suggestion, None)
+        self.assertEqual(result.modality, "scope_reading")
+        self.assertNotIn("image_path", transport.call_args.args[0].data.decode("utf-8"))
+
+        with self.assertRaisesRegex(ProviderError, "game or app metadata"):
+            MultimodalClient(config, Mock()).inspect(
+                png((800, 600)), {"dx": 1}, confirmed=True, purpose="scope_reading",
+            )
+        with self.assertRaisesRegex(ProviderError, "unsupported schema"):
+            MultimodalClient(config, Mock(return_value=FakeResponse(json.dumps({
+                "message": {"content": json.dumps({
+                    "text": [], "events": [],
+                    "suggestion": {"action": "left", "reason": "go", "confidence": .99},
+                })}, "done": True,
+            }).encode()))).inspect(
+                png((800, 600)), {}, confirmed=True, purpose="scope_reading",
+            )
+        with self.assertRaisesRegex(ProviderError, "exact 480x300"):
+            MultimodalClient(config, Mock()).inspect(
+                png((800, 600)), {}, confirmed=True, purpose="signal_review",
+            )
+
+    def test_provider_protocols_reject_incomplete_refused_and_error_envelopes(self):
+        providers = (
+            "deepseek", "anthropic", "openai", "openrouter", "moonshot",
+            "ollama_cloud", "ollama_local",
+        )
+        content = json.dumps({
+            "suggestion": {"action": "left", "reason": "must not be adopted", "confidence": .99},
+        })
+        for provider in providers:
+            mode = "local" if provider == "ollama_local" else "cloud"
+            _default, endpoint = provider_defaults(provider)
+            key = "offline-test-key" if mode == "cloud" else ""
+            model = "llava:7b" if provider == "ollama_local" else "offline-model"
+            config = ProviderConfig(mode, endpoint, model, key, provider=provider, modality="text")
+            for marker in ("truncated", "refused", "common_error"):
+                with self.subTest(provider=provider, marker=marker):
+                    if marker == "common_error":
+                        response = {"error": {"message": "secret provider detail"}}
+                        expected_error = "provider reported an error"
+                    elif provider == "anthropic":
+                        response = {
+                            "content": [{"type": "text", "text": content}],
+                            "stop_reason": "max_tokens" if marker == "truncated" else "refusal",
+                        }
+                        expected_error = "incomplete or refused"
+                    elif provider in ("ollama_cloud", "ollama_local"):
+                        response = {
+                            "message": {"content": content},
+                            "done": marker == "refused",
+                            "done_reason": "length" if marker == "truncated" else "content_filter",
+                        }
+                        expected_error = "incomplete or refused"
+                    else:
+                        message = {"content": content}
+                        if marker == "refused":
+                            message["refusal"] = "secret refusal detail"
+                        response = {
+                            "choices": [{
+                                "message": message,
+                                "finish_reason": "length" if marker == "truncated" else "stop",
+                            }],
+                        }
+                        expected_error = "incomplete or refused"
+                    transport = Mock(return_value=FakeResponse(json.dumps(response).encode("utf-8")))
+                    with self.assertRaisesRegex(ProviderError, expected_error) as caught:
+                        MultimodalClient(config, transport).inspect(
+                            None, {"dx": 0, "dy": 1}, confirmed=True,
+                        )
+                    self.assertNotIn("private reason", str(caught.exception))
+                    self.assertNotIn("secret", str(caught.exception))
+                    self.assertNotIn("must not be adopted", str(caught.exception))
+                    transport.assert_called_once()
 
     def test_text_mode_omits_image_and_rejects_visual_claims(self):
         transport = Mock(return_value=FakeResponse(envelope({
@@ -203,6 +301,70 @@ class ProviderTests(unittest.TestCase):
         with self.assertRaises(PermissionError):
             client.inspect(None, {"dx": 1}, confirmed=False)
         transport.assert_not_called()
+
+    def test_revoked_scope_before_transport_sends_nothing(self):
+        gate = OneShotSendGate()
+        gate.arm(7)
+        gate.revoke()
+        transport = Mock()
+        client = MultimodalClient(
+            ProviderConfig("local", "http://127.0.0.1/v1/chat/completions", "model"),
+            transport,
+        )
+        with self.assertRaisesRegex(PermissionError, "scope was revoked"):
+            client.inspect(
+                None, {"dx": 1}, confirmed=True,
+                authorize_send=lambda: gate.authorize(7),
+            )
+        transport.assert_not_called()
+
+    def test_already_authorized_send_may_finish_but_stale_result_is_rejected(self):
+        from queue import Queue
+        from threading import Event, Thread
+
+        started, release = Event(), Event()
+        responses = Queue()
+        gate = OneShotSendGate()
+        session = AnalysisSession()
+        token = session.generation
+        gate.arm(token)
+
+        def transport(_request, timeout):
+            self.assertGreater(timeout, 0)
+            started.set()
+            if not release.wait(2):
+                raise TimeoutError("test barrier timed out")
+            return FakeResponse(envelope({"suggestion": {
+                "action": "stay", "reason": "Synthetic response.", "confidence": .9,
+            }}))
+
+        client = MultimodalClient(
+            ProviderConfig("local", "http://127.0.0.1/v1/chat/completions", "model"),
+            transport,
+        )
+
+        def request():
+            try:
+                responses.put(client.inspect(
+                    None, {"dx": 1}, confirmed=True,
+                    authorize_send=lambda: gate.authorize(token),
+                ))
+            except Exception as error:
+                responses.put(error)
+
+        worker = Thread(target=request)
+        worker.start()
+        try:
+            self.assertTrue(started.wait(2))
+            gate.revoke()
+            session.invalidate()
+        finally:
+            release.set()
+            worker.join(2)
+        self.assertFalse(worker.is_alive())
+        result = responses.get_nowait()
+        self.assertNotIsInstance(result, Exception)
+        self.assertFalse(session.accepts_result(token))
 
     def test_context_rejects_unbounded_values_and_unapproved_fields(self):
         transport = Mock()
@@ -357,6 +519,167 @@ class ProviderTests(unittest.TestCase):
         self.assertTrue(add_accepted_action_label(policy, suggestion, 75, 80, accepted=True))
         self.assertEqual(policy.sample_count, 13)
         self.assertEqual(policy.trained_samples()[-1][3], 1)
+
+    def test_accepted_labels_use_absolute_recording_timeline_and_remain_retrainable(self):
+        suggestion = ActionSuggestion("right", "Visible target is right.", .9)
+        for count in (5, 12, PlayStyle.CAPACITY):
+            with self.subTest(count=count):
+                policy = PlayStyle()
+                for index in range(count):
+                    action = -1 if index % 2 == 0 else 1
+                    policy.record(7210 + index * .05, action * 10, 10, action)
+                policy.train()
+
+                trained = add_accepted_action_label(
+                    policy, suggestion, 10, 10, accepted=True,
+                )
+                if count >= PlayStyle.MIN_SAMPLES:
+                    self.assertTrue(trained)
+                    self.assertTrue(policy.ready)
+                else:
+                    self.assertFalse(trained)
+                    self.assertFalse(policy.ready)
+                    for index in range(6):
+                        action = -1 if index % 2 == 0 else 1
+                        policy.record(policy.latest_timestamp + 1 / 30, action * 10, 10, action)
+                    self.assertTrue(policy.train())
+                expected_count = 12 if count < PlayStyle.MIN_SAMPLES else min(count + 1, PlayStyle.CAPACITY)
+                self.assertEqual(policy.sample_count, expected_count)
+                self.assertEqual(policy.trained_samples()[-1][3], 1)
+
+    def test_accepted_label_follows_untrained_ticks_after_frozen_model(self):
+        policy = PlayStyle()
+        for index in range(12):
+            action = -1 if index < 6 else 1
+            policy.record(7210 + index * .05, action * 20, 10, action)
+        self.assertTrue(policy.train())
+        for index in range(3):
+            policy.record(7210 + (12 + index) * .05, index, 10, 0)
+
+        self.assertTrue(add_accepted_action_label(
+            policy, ActionSuggestion("right", "Visible target is right.", .9),
+            30, 10, accepted=True,
+        ))
+        self.assertAlmostEqual(policy.trained_samples()[-1][0], 14 * .05)
+        self.assertEqual(policy.trained_samples()[-1][3], 1)
+
+    def test_failed_accepted_label_retraining_preserves_frozen_model(self):
+        from unittest.mock import patch
+
+        policy = PlayStyle()
+        for index in range(12):
+            action = -1 if index < 6 else 1
+            policy.record(7210 + index * .05, action * 20, 10, action)
+        self.assertTrue(policy.train())
+        before_samples = policy.trained_samples()
+        before_prediction = policy.predict(-20, 10)
+        before_count = policy.sample_count
+
+        with patch.object(PlayStyle, "train", side_effect=RuntimeError("simulated training failure")):
+            with self.assertRaisesRegex(RuntimeError, "simulated training failure"):
+                add_accepted_action_label(
+                    policy, ActionSuggestion("right", "Visible target is right.", .9),
+                    30, 10, accepted=True,
+                )
+
+        self.assertEqual(policy.sample_count, before_count)
+        self.assertEqual(policy.trained_samples(), before_samples)
+        self.assertEqual(policy.predict(-20, 10), before_prediction)
+
+    def test_capacity_rollover_keeps_frozen_policy_and_allows_later_retraining(self):
+        policy = PlayStyle()
+        policy.record(7210, -40, 10, -1)
+        for index in range(1, PlayStyle.CAPACITY):
+            policy.record(7210 + index * .05, 40, 10, 1)
+        self.assertTrue(policy.train())
+        frozen_samples = policy.trained_samples()
+        frozen_prediction = policy.predict(40, 10)
+
+        self.assertFalse(add_accepted_action_label(
+            policy, ActionSuggestion("right", "Visible target is right.", .9),
+            40, 10, accepted=True,
+        ))
+        self.assertEqual(policy.sample_count, PlayStyle.CAPACITY)
+        self.assertTrue(policy.ready)
+        self.assertEqual(policy.trained_samples(), frozen_samples)
+        self.assertEqual(policy.predict(40, 10), frozen_prediction)
+
+        policy.record(policy.latest_timestamp + 1 / 30, -40, 10, -1)
+        self.assertTrue(policy.train())
+        self.assertNotEqual(policy.trained_samples(), frozen_samples)
+
+    def test_label_at_3600_second_package_boundary_remains_loadable(self):
+        import tempfile
+        from pathlib import Path
+        from shadowplayer_worker.learning_package import load_package, save_package
+
+        policy = PlayStyle()
+        for index in range(12):
+            action = -1 if index % 2 == 0 else 1
+            timestamp = 7210 + (index * 300 if index < 11 else 3600)
+            policy.record(timestamp, action * 15, 10, action)
+        self.assertTrue(policy.train())
+        self.assertTrue(add_accepted_action_label(
+            policy, ActionSuggestion("right", "Visible target is right.", .9),
+            15, 10, accepted=True,
+        ))
+        self.assertEqual(policy.trained_samples()[-1][0], 3600)
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "boundary.zip"
+            save_package(policy, path)
+            self.assertEqual(load_package(path).trained_samples(), policy.trained_samples())
+
+    def test_rejected_or_invalid_advice_leaves_frozen_strategy_unchanged(self):
+        policy = PlayStyle()
+        for index in range(12):
+            action = -1 if index < 6 else 1
+            policy.record(7210 + index * .05, action * 20, 10, action)
+        self.assertTrue(policy.train())
+        before_samples = policy.trained_samples()
+        before_prediction = policy.predict(-20, 10)
+
+        with self.assertRaises(PermissionError):
+            add_accepted_action_label(
+                policy, ActionSuggestion("right", "Visible target is right.", .9),
+                30, 10, accepted=False,
+            )
+        with self.assertRaises(ValueError):
+            add_accepted_action_label(
+                policy, ActionSuggestion("right", "Visible target is right.", .9),
+                float("nan"), 10, accepted=True,
+            )
+
+        self.assertEqual(policy.trained_samples(), before_samples)
+        self.assertEqual(policy.predict(-20, 10), before_prediction)
+
+    def test_absolute_timeline_label_exports_and_reloads_same_predictions(self):
+        import tempfile
+        from pathlib import Path
+        from shadowplayer_worker.learning_package import load_package, save_package
+
+        policy = PlayStyle()
+        for index in range(PlayStyle.CAPACITY):
+            action = -1 if index < PlayStyle.CAPACITY // 2 else 1
+            x = -50 if action < 0 else 50
+            policy.record(7210 + index * .05, x, 10, action)
+        self.assertTrue(policy.train())
+        self.assertTrue(add_accepted_action_label(
+            policy, ActionSuggestion("right", "Visible target is right.", .9),
+            50, 10, accepted=True,
+        ))
+        probes = ((-50, 10), (50, 10), (0, 10), (300, 10))
+        before = tuple(policy.predict(*probe) for probe in probes)
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "accepted-label.zip"
+            save_package(policy, path)
+            restored = load_package(path)
+            self.assertEqual(tuple(restored.predict(*probe) for probe in probes), before)
+            rows = restored.trained_samples()
+            self.assertEqual(rows[0][0], 0)
+            self.assertLessEqual(rows[-1][0], 3600)
+            self.assertEqual(rows[-1][3], 1)
 
 if __name__ == "__main__":
     unittest.main()

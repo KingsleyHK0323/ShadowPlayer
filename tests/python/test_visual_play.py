@@ -242,6 +242,56 @@ class PixelTests(unittest.TestCase):
         self.assertEqual(policy.predict(dx, dy), 1)
         self.assertIsNone(policy.predict(0, 10))
 
+    def test_imitation_requires_support_but_preserves_explicit_zero(self):
+        class FixedPolicy:
+            def __init__(self, action):
+                self.action = action
+
+            def predict(self, _dx, _dy):
+                return self.action
+
+        self.assertEqual(play.resolve_imitation_action(FixedPolicy(0), 0, 10), 0)
+        self.assertEqual(play.resolve_imitation_action(FixedPolicy(0.0), 0, 10), 0.0)
+        with self.assertRaisesRegex(play.UnsupportedImitationAction, "no supported action"):
+            play.resolve_imitation_action(FixedPolicy(None), 0, 10)
+
+    def test_standalone_export_reviews_and_saves_the_same_package_preview(self):
+        source_path = Path(play.__file__).resolve()
+        module = ast.parse(source_path.read_text(encoding="utf-8"))
+        main = next(node for node in module.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        transfer = next(node for node in ast.walk(main)
+                        if isinstance(node, ast.FunctionDef) and node.name == "transfer")
+        calls = sorted(
+            (node for node in ast.walk(transfer) if isinstance(node, ast.Call)),
+            key=lambda node: node.lineno,
+        )
+        prepare = next(node for node in calls
+                       if isinstance(node.func, ast.Name)
+                       and node.func.id == "prepare_package_preview")
+        confirm = next(node for node in calls
+                       if isinstance(node.func, ast.Attribute)
+                       and node.func.attr == "askokcancel")
+        save = next(node for node in calls
+                    if isinstance(node.func, ast.Name)
+                    and node.func.id == "save_package_preview")
+        self.assertLess(prepare.lineno, confirm.lineno)
+        self.assertLess(confirm.lineno, save.lineno)
+        self.assertTrue(any(
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "format_package_preview"
+            for node in ast.walk(confirm)
+        ))
+        self.assertIsInstance(save.args[0], ast.Name)
+        self.assertEqual(save.args[0].id, "plan")
+        preview_call = next(node for node in calls
+                            if isinstance(node.func, ast.Name)
+                            and node.func.id == "prepare_package_preview")
+        keywords = {item.arg: item.value for item in preview_call.keywords}
+        self.assertEqual(ast.literal_eval(keywords["source_category"]), "unknown")
+        self.assertEqual(ast.literal_eval(keywords["consent_scope"]), "this_local_export_only")
+
 
 class RoundTests(unittest.TestCase):
     def test_limits_and_misses(self):

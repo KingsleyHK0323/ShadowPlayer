@@ -1,5 +1,15 @@
 # Change Log
 
+## 2026-12-13 — v1.0.0 beta code-path hardening (not a release)
+
+- Add a read-only selected-region vision path for the already authorized image. Require a fresh explicit vision review and per-request confirmation; bound the prepared PNG to 8,192 pixels per side, 16 million pixels, and 2 MiB. Return text/events without action advice, and keep local masked-frame changes in an in-memory, scope-bound baseline.
+- Revise the app notice to `2026-12-13-r1` so remembered decisions for the previous disclosure do not carry forward. Document the two separate vision payloads, in-memory masked comparison baseline, mask clearing, per-request consent, and the current base revision (`5f0e2f9`); do not change the public legal terms, contact details, or license.
+- Apply privacy masks to pixels before thumbnails, local analysis, continuous-preview queueing, or vision preparation. Close replaced unmasked frames, reject sub-cropping while masks exist, map mask drags outward, and clear scope/baseline state on stop or re-selection. Continuous scope checks now keep at most one cancellable timer and stop when leaving the monitor/AI pages or closing the app.
+- Reject provider-declared errors, refusals, tool calls, and incomplete responses with a fixed fail-closed result. Keep the existing provider-specific body limits and offline success-envelope compatibility; do not retry or switch models.
+- Route both Python UI ZIP export entrances through `prepare_package_preview` and `save_package_preview`: show exact archive/entry sizes and SHA-256, package fields, provenance, holdout status and a bounded sample preview, then save the same reviewed bytes exclusively. The current UI uses unknown provenance when it cannot establish a source. Add a separate privacy warning before optional operation-log export.
+- Keep accepted AI labels on the raw capture timestamp timeline, restore the prior frozen strategy when label retraining fails or would remove its last distinct action, and retain the distinction between unsupported `None` (stop and explain) and explicit neutral `0` (stay). Document `PlayStyle.predict` as returning `int`, `float`, or `None` according to model actions and evidence.
+- Run the complete offline Python test suite: 262 tests, 261 passed and one Windows symlink-creation test skipped due to unavailable privilege. No GUI, live provider, real game, runner, or workflow was used. The v1.0.0 acceptance requirements remain unverified; this development work does not make either release ready. <!-- OpenAI-Codex -->
+
 ## 2026-12-13 — Windows app privacy and accessibility notice
 
 - Add a pre-shell, versioned offline notice for the Python Windows development app. Agreement is unchecked by default; Cancel, Escape, and window close exit safely. A separate unchecked opt-in stores only the current notice version in `%LOCALAPPDATA%/ShadowPlayer/notice-acceptance.json`; missing, invalid, outdated, duplicate-key, oversized, or reparse-point records fail closed. Withdrawal invalidates only the notice version and does not modify app preferences or project data.

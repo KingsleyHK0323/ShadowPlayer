@@ -50,6 +50,11 @@ class PlayStyle:
         return len(self._ticks)
 
     @property
+    def latest_timestamp(self) -> float:
+        """Return the last raw recording time, or zero for an empty policy."""
+        return self._ticks[-1].timestamp if self._ticks else 0.0
+
+    @property
     def ready(self) -> bool:
         return bool(self._model)
 
@@ -90,8 +95,28 @@ class PlayStyle:
         self._model = tuple(self._ticks) if enough and diverse else ()
         return self.ready
 
-    def predict(self, dx: float, dy: float) -> int | None:
-        """Return an int majority or float weighted estimate, or None without support."""
+    def record_and_train(self, timestamp: float, dx: float, dy: float,
+                         action: int | float) -> bool:
+        """Append a label and train without losing the previous frozen model on error."""
+        previous_ticks = tuple(self._ticks)
+        previous_model = self._model
+        previous_quality = self.teach_quality
+        self.record(timestamp, dx, dy, action)
+        try:
+            trained = self.train()
+        except Exception:
+            self._ticks = deque(previous_ticks, maxlen=self.CAPACITY)
+            self._model = previous_model
+            self.teach_quality = previous_quality
+            raise
+        if not trained and previous_model:
+            self._ticks = deque(previous_ticks, maxlen=self.CAPACITY)
+            self._model = previous_model
+            self.teach_quality = previous_quality
+        return trained
+
+    def predict(self, dx: float, dy: float) -> int | float | None:
+        """Return a discrete int or continuous float prediction, or None without support."""
         dx, dy = _position(dx, dy)
         if not self.ready:
             return None

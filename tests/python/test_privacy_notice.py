@@ -252,19 +252,19 @@ class NoticeStorageTests(unittest.TestCase):
 
     def test_reads_only_exact_utf8_version_record(self):
         path = Path("C:/local/ShadowPlayer/notice-acceptance.json")
-        raw = b'{"version":"2026-12-13"}'
+        raw = b'{"version":"2026-12-13-r1"}'
         reader = MemoryReader(raw)
         info = memory_path_info(path)
         self.assertEqual(notice.read_notice_version(
             path, file_info=info, open_binary=lambda _path: reader,
-        ), "2026-12-13")
+        ), "2026-12-13-r1")
         self.assertEqual(reader.read_sizes, [notice.NOTICE_ACCEPTANCE_MAX_BYTES + 1])
 
     def test_rejects_duplicate_keys_including_same_and_conflicting_values(self):
         path = Path("C:/local/ShadowPlayer/notice-acceptance.json")
         samples = (
-            b'{"version":"2026-12-12","version":"2026-12-13"}',
-            b'{"version":"2026-12-13","version":"2026-12-13"}',
+            b'{"version":"2026-12-13","version":"2026-12-13-r1"}',
+            b'{"version":"2026-12-13-r1","version":"2026-12-13-r1"}',
         )
         for raw in samples:
             with self.subTest(raw=raw):
@@ -319,7 +319,7 @@ class NoticeStorageTests(unittest.TestCase):
                         notice, "_safe_notice_target",
                         side_effect=lambda candidate, path_info=info: safe_guard(candidate, path_info),
                     ), patch.object(notice, "NamedTemporaryFile", temporary_writer):
-                        self.assertFalse(notice._atomic_write_notice_payload(target, b'{"version":"2026-12-13"}'))
+                        self.assertFalse(notice._atomic_write_notice_payload(target, b'{"version":"2026-12-13-r1"}'))
                     self.assertFalse(target.parent.exists())
                     temporary_writer.assert_not_called()
 
@@ -336,7 +336,10 @@ class NoticeStorageTests(unittest.TestCase):
         opener.assert_not_called()
 
     def test_current_old_future_same_day_revision_and_invalid_expected_versions(self):
-        versions = ("2026-12-13", "2026-12-12", "2026-12-14", "2026-12-13-r2")
+        versions = (
+            "2026-12-13", "2026-12-12", "2026-12-14", "2026-12-13-r2",
+            notice.NOTICE_VERSION,
+        )
         for stored in versions:
             with self.subTest(stored=stored):
                 with tempfile.TemporaryDirectory() as directory:
@@ -373,7 +376,10 @@ class NoticeStorageTests(unittest.TestCase):
             self.assertTrue(result.accepted)
             self.assertTrue(result.remembered)
             self.assertTrue(result.persistence_succeeded)
-            self.assertEqual(path.read_bytes(), b'{"version":"2026-12-13"}')
+            self.assertEqual(
+                path.read_bytes(),
+                ('{"version":"' + notice.NOTICE_VERSION + '"}').encode("utf-8"),
+            )
             self.assertTrue(notice.notice_is_current(path))
 
     def test_revoke_missing_record_does_not_create_directory_or_file(self):
@@ -387,11 +393,11 @@ class NoticeStorageTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "ShadowPlayer" / "notice-acceptance.json"
             path.parent.mkdir()
-            path.write_text('{"version":"2026-12-13"}', encoding="utf-8")
+            path.write_text(json.dumps({"version": notice.NOTICE_VERSION}), encoding="utf-8")
             self.assertTrue(notice.invalidate_notice_decision(path))
             self.assertEqual(path.read_bytes(), b'{"version":null}')
             self.assertIsNone(notice.read_notice_version(path))
-            for version in (None, "2026-12-12", "2026-12-13", "2026-12-14", "2026-12-13-r2"):
+            for version in (None, "2026-12-12", "2026-12-13", "2026-12-14", "2026-12-13-r2", notice.NOTICE_VERSION):
                 with self.subTest(version=version):
                     self.assertFalse(notice.notice_is_current(path, version))
 
@@ -399,14 +405,20 @@ class NoticeStorageTests(unittest.TestCase):
         self.assertEqual(notice.scaled_font_size(11, -100), 9)
         self.assertEqual(notice.scaled_font_size(11, 100), 26)
         self.assertEqual(notice.notice_dialog_geometry(1600, 900), (1024, 820, 288, 40))
-        self.assertEqual(notice.NOTICE_VERSION, "2026-12-13")
+        self.assertEqual(notice.NOTICE_VERSION, "2026-12-13-r1")
         body = notice.build_disclosure_text(2026)
         self.assertIn(f"Notice version: {notice.NOTICE_VERSION}", body)
         self.assertIn("Last updated: 2026-12-13", body)
         self.assertIn(notice.DEVELOPMENT_BUILD_LABEL, body)
         self.assertIn("does not request location or collect device identifiers", body)
+        self.assertIn("Mask pixels replace the retained image itself", body)
+        self.assertIn("The separate read-only selected-region mode sends one prepared masked image", body)
+        self.assertIn("The app does not automatically switch providers or models", body)
         self.assertIn("DeepSeek, Anthropic, OpenAI, OpenRouter, Kimi (Moonshot), or Ollama Cloud", body)
         self.assertIn("Select a link to view the Windows app terms, privacy practices, copyright, or accessibility information in your browser.", body)
+        readme = (Path(__file__).resolve().parents[2] / "README.md").read_text(encoding="utf-8")
+        self.assertIn(f"version `{notice.NOTICE_VERSION}`", readme)
+        self.assertIn(notice.DEVELOPMENT_BUILD_LABEL, readme.replace("`", ""))
         for internal_word in ("Main", "Fork", "planned"):
             self.assertNotIn(internal_word, body)
 
