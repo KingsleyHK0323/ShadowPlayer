@@ -50,6 +50,7 @@ from shadowplayer_worker import learning_package as package
 from shadowplayer_worker import learning_workspace as workspace_api
 from shadowplayer_worker import learning_workspace_drop as drop_api
 from shadowplayer_worker.learning_workspace_ui import LearningWorkspacePanel
+from shadowplayer_worker.scope_preview import append_bounded_log
 
 
 class LearningWorkspaceTests(unittest.TestCase):
@@ -840,6 +841,85 @@ class LearningWorkspaceTests(unittest.TestCase):
         self.assertEqual(summary["files_scanned"], 2)
         self.assertGreater(summary["skipped_sensitive"], 0)
         self.assertTrue(summary["truncated"])
+
+    def test_continuous_v3_v4_v5_ai_integrity_and_workspace_summaries(self):
+        def continuous_policy():
+            policy = package.PlayStyle()
+            for index in range(24):
+                action = (-0.75, 0.0, 0.4)[index % 3]
+                policy.record(index / 30, (index % 3) * 20, 50, action)
+            self.assertTrue(policy.train())
+            return policy
+
+        v3_policy = continuous_policy()
+        v3_path = self.root / "continuous-v3.zip"
+        package.save_package(v3_policy, v3_path)
+
+        v4_policy = continuous_policy()
+        v4_path = self.root / "continuous-v4.zip"
+        v4_plan = package.prepare_package_preview(
+            v4_policy, source_category="manual_keyboard", consent_scope="unknown",
+        )
+        package.save_package_preview(v4_plan, v4_path)
+
+        v5_policy = continuous_policy()
+        last = v5_policy.recorded_samples()[-1]
+        v5_policy.record(last[0] + 0.05, 12, 40, 0.25)
+        self.assertTrue(v5_policy.train())
+        v5_path = self.root / "continuous-v5-ai.zip"
+        sources = ("manual_keyboard",) * 24 + ("reviewed_ai_annotation",)
+        v5_plan = package.prepare_package_preview(
+            v5_policy, source_category="mixed", consent_scope="this_local_export_only",
+            sample_sources=sources, temporal_indices=(),
+        )
+        package.save_package_preview(v5_plan, v5_path)
+
+        expected_counts = {
+            "continuous-v3.zip": {-1: 8, 0: 8, 1: 8},
+            "continuous-v4.zip": {-1: 8, 0: 8, 1: 8},
+            "continuous-v5-ai.zip": {-1: 8, 0: 8, 1: 9},
+        }
+        for path in (v3_path, v4_path, v5_path):
+            with self.subTest(package=path.name):
+                report = check_file_integrity(self.root, path)
+                self.assertTrue(report["valid"], report["issues"])
+                model = report["model"]
+                self.assertEqual(model["algorithm"], "signal-catch-knn-v2-continuous")
+                self.assertEqual(model["time_basis"], "elapsed_seconds_relative_to_first_row")
+                self.assertEqual(model["action_counts"], expected_counts[path.name])
+                self.assertEqual(model["continuous_action_min"], -0.75)
+                self.assertEqual(model["continuous_action_max"], 0.4)
+        v5_report = check_file_integrity(self.root, v5_path)["model"]
+        self.assertEqual(v5_report["package_version"], 5)
+        self.assertEqual(v5_report["temporal_status"], "not_included")
+        self.assertEqual(v5_report["sample_source_counts"]["reviewed_ai_annotation"], 1)
+        self.assertEqual(v5_report["source_category"], "mixed")
+
+        summary = summarize_workspace(self.root)
+        self.assertEqual(summary["valid_models"], 3)
+        self.assertEqual(summary["model_samples"], 73)
+        self.assertEqual(summary["model_action_counts"], {-1: 24, 0: 24, 1: 25})
+        self.assertEqual(summary["model_continuous_action_min"], -0.75)
+        self.assertEqual(summary["model_continuous_action_max"], 0.4)
+
+        loaded = package.load_package(v5_path)
+        panel = object.__new__(LearningWorkspacePanel)
+        panel.get_model = lambda: loaded
+        panel.get_model_source = lambda: str(v5_path)
+        panel.get_temporal_model = lambda: loaded.temporal_model
+        panel.get_active_strategy = lambda: "PlayStyle"
+        description = panel._active_model_description()
+        self.assertIn("signal-catch-knn-v2-continuous", description)
+        self.assertIn("continuous action range -0.750 to +0.400", description)
+        self.assertIn("relative elapsed seconds", description)
+        self.assertNotIn("no timestamp is recorded", description)
+
+    def test_monitor_log_auxiliary_entries_obey_the_same_200_line_cap(self):
+        lines = [f"existing {index}" for index in range(200)]
+        append_bounded_log(lines, "AI review rejected at capacity")
+        self.assertEqual(len(lines), 200)
+        self.assertEqual(lines[0], "existing 1")
+        self.assertEqual(lines[-1], "AI review rejected at capacity")
 
     def test_drop_rejects_unc_and_mapped_drives_before_path_queries_and_reports_error(self):
         class PathSpy:

@@ -20,7 +20,8 @@ class LearningWorkspacePanel:
 
     def __init__(
         self, parent, tk, ttk, messagebox, filedialog, simpledialog, on_load_package,
-        *, get_model=None, get_model_source=None,
+        *, get_model=None, get_model_source=None, get_temporal_model=None,
+        get_active_strategy=None,
     ):
         self.tk = tk
         self.ttk = ttk
@@ -30,6 +31,8 @@ class LearningWorkspacePanel:
         self.on_load_package = on_load_package
         self.get_model = get_model
         self.get_model_source = get_model_source
+        self.get_temporal_model = get_temporal_model
+        self.get_active_strategy = get_active_strategy
         self.roots = []
         self.active_root = None
         self.documents = {}
@@ -1006,11 +1009,29 @@ class LearningWorkspacePanel:
             model = report["model"]
             actions = model["action_counts"]
             lines.extend((
-                f"Model: {model['algorithm']} · {model['sample_count']:,} samples · "
+                f"Model: {model['algorithm']} · v{model['package_version']} package · {model['sample_count']:,} samples · "
                 f"actions left/neutral/right: {actions[-1]}/{actions[0]}/{actions[1]}",
                 "Teach quality: " + workspace.format_quality_summary(model.get("teach_quality")),
                 "The ZIP was inspected without replacing the active in-memory model.",
             ))
+            if model.get("continuous_action_min") is not None:
+                lines.append(
+                    "Continuous action range retained: "
+                    f"{model['continuous_action_min']:+.3f} to {model['continuous_action_max']:+.3f}."
+                )
+            lines.append(
+                f"Temporal policy: {model['temporal_status']} · "
+                f"{model['temporal_sample_count']:,} mapped demonstration row(s)."
+            )
+            if model.get("sample_source_counts") is not None:
+                ai_rows = model["sample_source_counts"].get("reviewed_ai_annotation", 0)
+                lines.append(
+                    f"Per-row provenance is present; {ai_rows:,} explicitly reviewed AI label(s)."
+                )
+            lines.append(
+                f"Source category: {model['source_category']} · export scope: {model['consent_scope']} · "
+                "sample times are relative elapsed seconds, not wall-clock timestamps."
+            )
         if external_change:
             lines.append("Disk SHA-256 differs from the open editor snapshot; reload or compare before saving.")
         if report["issues"]:
@@ -1038,6 +1059,12 @@ class LearningWorkspacePanel:
             f"ZIP action rows left/neutral/right: {counts[-1]}/{counts[0]}/{counts[1]}",
             f"Skipped: {summary['skipped_files']} by analysis bounds · {summary['skipped_sensitive']} sensitive paths · {summary['skipped_links']} links",
         ]
+        if summary["model_continuous_action_min"] is not None:
+            lines.append(
+                "Continuous action range across scanned ZIPs: "
+                f"{summary['model_continuous_action_min']:+.3f} to "
+                f"{summary['model_continuous_action_max']:+.3f}."
+            )
         if summary["truncated"]:
             lines.append("Statistics reached a file, byte, or tree-scan limit; displayed totals are partial.")
         lines.append(self._active_model_description())
@@ -1051,13 +1078,35 @@ class LearningWorkspacePanel:
         readiness = "ready" if getattr(model, "ready", False) else "not trained / insufficient action diversity"
         source = self.get_model_source() if self.get_model_source is not None else None
         source_label = Path(source).name if source else "in-memory Teach session"
-        actions = {-1: 0, 0: 0, 1: 0}
-        if getattr(model, "ready", False):
-            for sample in model.trained_samples():
-                actions[sample[3]] += 1
+        samples = (
+            model.trained_samples() if getattr(model, "ready", False)
+            else model.recorded_samples()
+        )
+        action_summary = workspace.summarize_model_actions(samples)
+        actions = action_summary["action_counts"]
+        temporal_model = self.get_temporal_model() if self.get_temporal_model is not None else None
+        strategy = self.get_active_strategy() if self.get_active_strategy is not None else "PlayStyle"
+        if strategy == "Temporal" and temporal_model is None:
+            algorithm = "unavailable (Temporal is selected; no fallback is used)"
+        else:
+            algorithm = workspace.model_algorithm(
+                model, samples, temporal_model if strategy == "Temporal" else None,
+            )
+        optional_temporal = ""
+        if temporal_model is not None and strategy != "Temporal":
+            temporal_name = temporal_model.to_dict().get("algorithm", "unknown")
+            optional_temporal = f" · opt-in Temporal {temporal_name} is loaded but not selected"
+        continuous = ""
+        if action_summary["continuous_action_min"] is not None:
+            continuous = (
+                f" · continuous action range {action_summary['continuous_action_min']:+.3f}"
+                f" to {action_summary['continuous_action_max']:+.3f}"
+            )
         return (
-            f"Active model: {model.sample_count} samples · {readiness} · source {source_label} · "
-            f"left/neutral/right {actions[-1]}/{actions[0]}/{actions[1]} · no timestamp is recorded."
+            f"Active strategy: {strategy} · algorithm {algorithm} · {model.sample_count} samples · "
+            f"{readiness} · source {source_label} · left/neutral/right "
+            f"{actions[-1]}/{actions[0]}/{actions[1]}{continuous}{optional_temporal} · "
+            "sample times are relative elapsed seconds; no wall-clock timestamp is stored."
         )
 
     def update_active_model(self):

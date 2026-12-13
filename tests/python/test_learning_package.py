@@ -1,4 +1,4 @@
-"""Signal Catch package checks. Phase 31 A4 OpenAI-Codex_beta_package."""
+"""Signal Catch package checks. Phase 31 A4 OpenAI-Codex_beta_package; integration OpenAI-Codex."""
 
 import hashlib
 import io
@@ -13,6 +13,7 @@ from zipfile import ZipFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src" / "python"))
 from shadowplayer_worker import learning_package as package
+from shadowplayer_worker.temporal_imitation import TemporalImitation
 
 
 class PackageTests(unittest.TestCase):
@@ -210,6 +211,22 @@ class PackageTests(unittest.TestCase):
             policy.record(timestamp, dx, 5, action)
         self.assertTrue(policy.train())
         return policy
+
+    def _temporal_demonstrations(self):
+        rows = []
+        segments = []
+        timestamp = 0.0
+        segment = 0
+        for _ in range(8):
+            rows.extend(((timestamp, 10, 50, 0), (timestamp + 0.05, 0, 50, -1)))
+            segments.extend((segment, segment))
+            timestamp += 0.1
+            segment += 1
+            rows.extend(((timestamp, 0, 50, 0), (timestamp + 0.05, 10, 50, 1)))
+            segments.extend((segment, segment))
+            timestamp += 0.1
+            segment += 1
+        return rows, segments
 
     def test_legacy_v1_v2_v3_packages_remain_loadable(self):
         quality = {
@@ -458,6 +475,121 @@ class PackageTests(unittest.TestCase):
                 package.save_package_preview(preview, self.path.with_name("failed.zip"))
         self.assertEqual(hashlib.sha256(self.path.read_bytes()).hexdigest(), original_hash)
         self.assertEqual(list(self.path.parent.iterdir()), [self.path])
+
+    def test_v5_temporal_package_round_trips_quality_models_and_prediction(self):
+        rows, segments = self._temporal_demonstrations()
+        policy = package.PlayStyle()
+        for row in rows:
+            policy.record(*row)
+        self.assertTrue(policy.train())
+        quality = {
+            "schema": "shadowplayer-teach-quality/1",
+            "observations": len(rows),
+            "direction_labels": 16,
+            "merged_short_press_intervals": 0,
+            "merged_short_press_extra_taps": 0,
+            "ambiguous_skipped_intervals": 0,
+        }
+        policy.teach_quality = quality
+        temporal = TemporalImitation.fit(rows, segments)
+        sources = ("manual_keyboard",) * len(rows)
+        plan = package.prepare_package_preview(
+            policy, source_category="manual_keyboard",
+            consent_scope="this_local_export_only", temporal_policy=temporal,
+            sample_sources=sources, temporal_indices=tuple(range(len(rows))),
+        )
+        manifest = plan.manifest
+        self.assertEqual(manifest["version"], 5)
+        self.assertEqual(manifest["algorithm"], "signal-catch-knn-v1+observed-dx-velocity-thresholds/1")
+        self.assertEqual(manifest["evaluation_algorithm"], "signal-catch-knn-v1")
+        self.assertEqual(manifest["temporal_evaluation"]["status"], "unavailable")
+        self.assertEqual(manifest["sample_counts"], {
+            "total": len(rows), "reviewed_ai_annotation": 0, "other_sources": len(rows),
+        })
+        play_probes = ((-80, 5), (80, 5), (0, 5))
+        expected_play = tuple(policy.predict(*probe) for probe in play_probes)
+        temporal_trace = ((0.0, 10, 50), (0.05, 0, 50), (0.1, 0, 50), (0.15, 10, 50))
+        temporal.reset()
+        expected_temporal = tuple(temporal.observe(*row) for row in temporal_trace)
+
+        package.save_package_preview(plan, self.path)
+        loaded = package.load_package(self.path)
+        self.assertIsInstance(loaded, package.LearningPackage)
+        self.assertEqual(loaded.teach_quality, quality)
+        self.assertEqual(loaded.sample_sources, sources)
+        self.assertEqual(loaded.temporal_indices, tuple(range(len(rows))))
+        self.assertEqual(loaded.trained_samples(), policy.trained_samples())
+        self.assertEqual(tuple(loaded.model.predict(*probe) for probe in play_probes), expected_play)
+        loaded.temporal_model.reset()
+        self.assertEqual(
+            tuple(loaded.temporal_model.observe(*row) for row in temporal_trace),
+            expected_temporal,
+        )
+
+    def test_v5_provenance_only_keeps_ai_rows_and_omits_absent_temporal_algorithm(self):
+        from shadowplayer_worker.scope_preview import format_package_preview
+
+        def add_ai_row(policy, action):
+            last = policy.recorded_samples()[-1]
+            policy.record(last[0] + 0.05, 12, 40, action)
+            self.assertTrue(policy.train())
+            sources = ("manual_keyboard",) * (policy.sample_count - 1) + ("reviewed_ai_annotation",)
+            return package.prepare_package_preview(
+                policy, source_category="mixed", consent_scope="this_local_export_only",
+                sample_sources=sources, temporal_indices=(),
+            )
+
+        discrete = package.PlayStyle()
+        for index in range(20):
+            action = -1 if index < 10 else 1
+            discrete.record(index / 32, 80 * action, 5, action)
+        self.assertTrue(discrete.train())
+
+        continuous = package.PlayStyle()
+        for index in range(24):
+            action = (-0.75, 0.0, 0.4)[index % 3]
+            continuous.record(index / 30, (index % 3) * 20, 50, action)
+        self.assertTrue(continuous.train())
+
+        for policy, action, expected_algorithm in (
+            (discrete, -1, "signal-catch-knn-v1"),
+            (continuous, 0.25, "signal-catch-knn-v2-continuous"),
+        ):
+            with self.subTest(algorithm=expected_algorithm):
+                plan = add_ai_row(policy, action)
+                manifest = plan.manifest
+                self.assertEqual(manifest["algorithm"], expected_algorithm)
+                self.assertEqual(manifest["temporal"]["status"], "not_included")
+                self.assertIsNone(manifest["temporal"]["algorithm"])
+                self.assertEqual(manifest["sample_counts"]["reviewed_ai_annotation"], 1)
+                text = format_package_preview(plan)
+                self.assertNotIn("+observed-dx-velocity-thresholds/1", text)
+                self.assertIn("does not include a temporal policy", text)
+                loaded = package._load_package_bytes(plan.data)
+                self.assertIsNone(loaded.temporal_model)
+                self.assertEqual(loaded.sample_sources[-1], "reviewed_ai_annotation")
+                self.assertEqual(loaded.recorded_samples()[-1][3], action)
+
+    def test_v5_rejects_non_string_consent_scope_without_mutating_source_policy(self):
+        policy = self._continuous_policy()
+        rows = policy.trained_samples()
+        sources = ("manual_keyboard",) * len(rows)
+        plan = package.prepare_package_preview(
+            policy, source_category="manual_keyboard", consent_scope="this_local_export_only",
+            sample_sources=sources, temporal_indices=(),
+        )
+        source_rows = policy.recorded_samples()
+        source_hash = hashlib.sha256(plan.data).hexdigest()
+        manifest_bytes, payload = package._read_archive(plan.data)
+        for invalid in ([], {}):
+            with self.subTest(invalid_type=type(invalid).__name__):
+                document = json.loads(manifest_bytes.decode("ascii"))
+                document["provenance"]["consent_scope"] = invalid
+                damaged = package._archive_bytes(package._encode(document), payload)
+                with self.assertRaises(ValueError):
+                    package._load_package_bytes(damaged)
+                self.assertEqual(policy.recorded_samples(), source_rows)
+                self.assertEqual(hashlib.sha256(plan.data).hexdigest(), source_hash)
 
 
 if __name__ == "__main__":

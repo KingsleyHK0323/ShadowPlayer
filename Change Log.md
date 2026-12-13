@@ -1,5 +1,14 @@
 # Change Log
 
+## 2026-12-14 — v1.0.0 Public Beta development follow-up (batch 3; not a release)
+
+- Integrate the opt-in temporal imitation strategy with the main app's selection, review and v5 ZIP path. Keep versions 1–4 and continuous PlayStyle behavior compatible; no strategy is switched automatically. Reject v5 strategy packages in the standalone Signal Catch window, which cannot preserve or select their metadata.
+- Keep reviewed examples aligned with model rows through removal, timestamp rebasing, repeated edits and package reload. Preserve per-row AI provenance, withdraw accepted labels only after confirmation, return to an untrained or empty state when only AI labels are removed, and refuse ordinary removals that cannot safely retrain a ready model. Capacity and failed rebuilds leave the current model and source rows intact.
+- Display continuous action counts by direction while retaining each original numeric strength. Derive discrete/continuous algorithm descriptions from loaded model data, distinguish PlayStyle holdout evaluation from temporal-model evaluation, and describe sample times as relative elapsed time rather than wall-clock timestamps.
+- When Teach stops early through Escape, focus loss or Stop, publish its captured rows once after observation and input cleanup. Mark them visibly incomplete and untrained, do not fit a temporal model or record a completed round, and preserve their input-source category for review. A completed course uses the same one-shot handoff. Notification failures cannot bypass stop cleanup.
+- Keep AI review and retraction events inside the 200-line operation-log bound. Distinguish manual example removal from AI-label withdrawal in the visible status message.
+- Verify with `python -B -m unittest tests.python.test_play_style tests.python.test_visual_play tests.python.test_scope_preview tests.python.test_learning_package tests.python.test_temporal_imitation tests.python.test_learning_review tests.python.test_learning_workspace -q`: 168 tests, 167 passed and one file-symlink test skipped because this environment could not create symlinks. The selection excludes the separately restricted worker-health integration case. No GUI, real input device, external game, live model, runner, or workflow was used. <!-- OpenAI-Codex -->
+
 ## 2026-12-14 — v1.0.0 Public Beta A5 scope-safety follow-up (development code only)
 
 - Recheck the foreground process and selected window before/after each continuous capture, before queue publication, and before UI delivery. A stale worker can no longer clear or replace a newer preview generation; workers do not call Tk or revoke newer AI gates.

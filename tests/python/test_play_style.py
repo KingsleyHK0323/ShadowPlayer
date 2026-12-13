@@ -95,6 +95,50 @@ class PlayStyleTests(unittest.TestCase):
             self.assertEqual([row[3] for row in restored.trained_samples()[:6]], [0.0] * 6)
             self.assertEqual([row[3] for row in restored.trained_samples()[6:]], [0.45] * 6)
 
+    def test_supported_prediction_rejects_repeated_strong_opposite_actions_at_one_pose(self):
+        from shadowplayer_worker.visual_play import (
+            UnsupportedImitationAction, resolve_imitation_action,
+        )
+
+        for actions in (
+                [-1.0, 1.0] * 6,
+                [-0.95, 0.9] * 6,
+                [-1] * 5 + [-1.0, 1] * 1 + [1.0] * 5):
+            policy = PlayStyle()
+            for index, action in enumerate(actions):
+                policy.record(index / 30, 10, 44, action)
+            self.assertTrue(policy.train())
+            with self.subTest(actions=actions):
+                self.assertIsNone(policy.predict_supported(10, 44))
+                with self.assertRaisesRegex(UnsupportedImitationAction, "Unknown is not treated"):
+                    resolve_imitation_action(policy, 10, 44)
+
+    def test_supported_prediction_keeps_neutral_noise_and_single_direction_intensity(self):
+        neutral = PlayStyle()
+        for index, action in enumerate([0.0, 0.0, 0.0, 0.01, -0.01, 0.0,
+                                        0.8, 0.8, 0.8, 0.8, 0.8, 0.8]):
+            dx = 10 if index < 6 else 200
+            neutral.record(index / 30, dx, 44, action)
+        self.assertTrue(neutral.train())
+        self.assertEqual(neutral.predict_supported(10, 44), 0.0)
+
+        analog = PlayStyle()
+        for index, action in enumerate([0.2, 0.3, 0.4, 0.5, 0.6, 0.7,
+                                        0.2, 0.3, 0.4, 0.5, 0.6, 0.7]):
+            analog.record(index / 30, 10 + index % 2, 44, action)
+        self.assertTrue(analog.train())
+        predicted = analog.predict_supported(10, 44)
+        self.assertIs(type(predicted), float)
+        self.assertGreater(predicted, 0.2)
+
+    def test_supported_prediction_does_not_mix_opposite_labels_from_adjacent_poses(self):
+        policy = PlayStyle()
+        for index, action in enumerate([-1.0] * 6 + [1.0] * 6):
+            dx = 9 if index < 6 else 11
+            policy.record(index / 30, dx, 44, action)
+        self.assertTrue(policy.train())
+        self.assertIsNotNone(policy.predict_supported(10, 44))
+
 
 if __name__ == "__main__":
     unittest.main()

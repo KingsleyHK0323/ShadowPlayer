@@ -23,6 +23,7 @@ from shadowplayer_worker.scope_preview import (
     APP_PAGE_IDS, APP_PAGE_LABELS, APP_PREFERENCE_SCHEMA, HOME_SECTION_LABELS, Target,
     UI_TEST_SCREEN2_ARGUMENT, UI_TEST_SCREEN2_GEOMETRY, UI_TEST_SCREEN2_TITLE,
     app_preferences_path, confirmed_learning_candidate, confirmed_package_replacement,
+    format_example_removal_status,
     focus_was_lost, foreground_application_is_current, foreground_scope_is_current,
     authorized_source_is_current, authorized_monitor_snapshot, preview_delivery_is_current,
     authorize_ai_transport, ai_result_scope_is_current, format_ai_result,
@@ -31,7 +32,8 @@ from shadowplayer_worker.scope_preview import (
     page_transition_actions, parse_startup_options, save_app_preferences,
     save_monitor_log, selection, snapshot, window_presentation, accepted_label_not_added,
     review_context_is_current, AnalysisSession, OneShotSendGate, ScopeCheckLoop,
-    selection_outward, format_package_preview,
+    selection_outward, format_package_preview, analyze_retained_scope,
+    format_analysis, format_model_action,
 )
 from shadowplayer_worker.learning_package import (
     load_package, save_package, prepare_package_preview, save_package_preview,
@@ -40,6 +42,60 @@ from shadowplayer_worker.play_style import PlayStyle
 
 
 class ScopeTests(unittest.TestCase):
+    def test_example_removal_status_distinguishes_manual_and_ai_withdrawal(self):
+        manual = format_example_removal_status(1, 0, 0, False, False)
+        self.assertIn("Removed 1 selected example(s)", manual)
+        self.assertNotIn("AI labels were withdrawn", manual)
+
+        ai = format_example_removal_status(12, 12, 0, False, False)
+        self.assertIn("All selected reviewed AI labels were withdrawn", ai)
+        self.assertIn("Imitate is disabled", ai)
+
+    def test_incomplete_teach_rows_are_labeled_and_excluded_from_temporal_fit(self):
+        source_path = (
+            Path(__file__).resolve().parents[2]
+            / "src" / "python" / "shadowplayer_worker" / "scope_preview.py"
+        )
+        module = ast.parse(source_path.read_text(encoding="utf-8"))
+        main = next(node for node in module.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        nested = {node.name: node for node in ast.walk(main)
+                  if isinstance(node, ast.FunctionDef)}
+        changed = nested["game_demonstration_changed"]
+        self.assertTrue(any(arg.arg == "completed" for arg in changed.args.kwonlyargs))
+        self.assertFalse(any(
+            isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "train"
+            for node in ast.walk(changed)
+        ))
+        temporal_fit = next(node for node in ast.walk(main)
+                            if isinstance(node, ast.Call)
+                            and isinstance(node.func, ast.Attribute)
+                            and node.func.attr == "fit"
+                            and isinstance(node.func.value, ast.Name)
+                            and node.func.value.id == "TemporalImitation")
+        self.assertTrue(any(
+            isinstance(parent, ast.If)
+            and any(isinstance(test_node, ast.Name) and test_node.id == "completed"
+                    for test_node in ast.walk(parent.test))
+            and temporal_fit in ast.walk(parent)
+            for parent in ast.walk(changed)
+        ))
+        render = nested["render_review_examples"]
+        self.assertTrue(any(
+            isinstance(node, ast.Constant) and isinstance(node.value, str)
+            and "Incomplete Teach" in node.value
+            for node in ast.walk(render)
+        ))
+        reset = nested["game_policy_changed"]
+        self.assertTrue(any(
+            isinstance(node, ast.Assign)
+            and any(isinstance(target, ast.Name) and target.id == "review_examples"
+                    for target in node.targets)
+            and isinstance(node.value, ast.Tuple) and not node.value.elts
+            for node in ast.walk(reset)
+        ))
+
     def setUp(self):
         self.target = Target(100, 101, 102, "Fixture", "TestWindow", (800, 450))
         self.api = Mock()
@@ -742,6 +798,63 @@ class ScopeTests(unittest.TestCase):
             for keyword in teach_embed.keywords
         ))
 
+    def test_shared_policy_readiness_refresh_does_not_replace_or_stop_same_instance(self):
+        source_path = (
+            Path(__file__).resolve().parents[2]
+            / "src" / "python" / "shadowplayer_worker" / "scope_preview.py"
+        )
+        module = ast.parse(source_path.read_text(encoding="utf-8"))
+        main = next(node for node in module.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        nested = {node.name: node for node in ast.walk(main)
+                  if isinstance(node, ast.FunctionDef)}
+        apply = nested["apply_selected_imitation_policy"]
+        identity_branch = next(node for node in ast.walk(apply)
+                               if isinstance(node, ast.If)
+                               and isinstance(node.test, ast.Compare)
+                               and isinstance(node.test.left, ast.Attribute)
+                               and node.test.left.attr == "policy"
+                               and any(isinstance(part, ast.Name)
+                                       and part.id == "candidate" for part in node.test.comparators))
+        self.assertTrue(any(
+            isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "refresh_policy_state"
+            for node in ast.walk(identity_branch)
+        ))
+        self.assertFalse(any(
+            isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "stop"
+            for node in ast.walk(identity_branch)
+        ))
+        self.assertTrue(any(
+            isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+            and node.func.id == "apply_selected_imitation_policy"
+            for node in ast.walk(nested["game_policy_changed"])
+        ))
+
+    def test_ai_retraction_cancel_precedes_all_review_model_mutation(self):
+        source_path = (
+            Path(__file__).resolve().parents[2]
+            / "src" / "python" / "shadowplayer_worker" / "scope_preview.py"
+        )
+        module = ast.parse(source_path.read_text(encoding="utf-8"))
+        main = next(node for node in module.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        remove = next(node for node in ast.walk(main)
+                      if isinstance(node, ast.FunctionDef) and node.name == "remove_reviewed_examples")
+        confirm_line = min(node.lineno for node in ast.walk(remove)
+                           if isinstance(node, ast.Call)
+                           and isinstance(node.func, ast.Attribute)
+                           and node.func.attr == "askokcancel")
+        mutation_lines = [node.lineno for node in ast.walk(remove)
+                          if isinstance(node, ast.Assign)
+                          and any(isinstance(target, ast.Name)
+                                  and target.id in {"model", "temporal_policy", "review_examples"}
+                                  for target in node.targets)]
+        self.assertTrue(mutation_lines)
+        self.assertLess(confirm_line, min(mutation_lines))
+        self.assertIn("empty, untrained state", source_path.read_text(encoding="utf-8"))
+
     def test_non_gui_shell_wires_routes_home_sections_and_settings_return(self):
         source_path = (
             Path(__file__).resolve().parents[2]
@@ -927,7 +1040,18 @@ class ScopeTests(unittest.TestCase):
                             if isinstance(node.func, ast.Name)
                             and node.func.id == "prepare_package_preview")
         keywords = {item.arg: item.value for item in preview_call.keywords}
-        self.assertEqual(ast.literal_eval(keywords["source_category"]), "unknown")
+        self.assertIsInstance(keywords["source_category"], ast.Name)
+        self.assertEqual(keywords["source_category"].id, "category")
+        self.assertTrue(any(
+            isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+            and node.func.id == "aggregate_source_categories"
+            for node in ast.walk(export)
+        ))
+        self.assertTrue(any(
+            isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+            and node.func.id == "can_append_reviewed_ai_example"
+            for node in ast.walk(main)
+        ))
         self.assertEqual(ast.literal_eval(keywords["consent_scope"]), "this_local_export_only")
 
     def test_screen2_ui_test_launch_is_explicit_and_preserves_normal_defaults(self):
@@ -943,6 +1067,67 @@ class ScopeTests(unittest.TestCase):
     def test_screen2_ui_test_launch_rejects_unrecognized_arguments(self):
         with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
             parse_startup_options(["--not-a-shadowplayer-option"])
+
+    def test_region_analysis_accepts_discrete_and_continuous_model_actions(self):
+        from shadowplayer_worker import visual_play
+
+        frame = SimpleNamespace(size=(480, 300))
+        model = SimpleNamespace(ready=True, sample_count=12)
+        for action, expected in (
+                (-1, "Left"), (0, "Stay"), (1, "Right"),
+                (0.25, "Right · strength 0.25"),
+                (-0.75, "Left · strength 0.75"), (0.0, "Stay · strength 0.00"),
+                (1.0, "Right · strength 1.00"), (-1.0, "Left · strength 1.00"),
+                (None, "Unknown")):
+            model.predict_supported = Mock(return_value=action)
+            with patch.object(visual_play, "observe", return_value=(12.5, 80.0)), \
+                    patch.object(visual_play, "choose_action", return_value=1):
+                result = analyze_retained_scope(
+                    frame, None, None, "Primary display selection",
+                    (0, 0, 480, 300), (480, 300), model, "in-memory demonstration",
+                )
+            self.assertEqual(format_model_action(result.model_action), expected)
+            text = format_analysis(result)
+            self.assertIn("PlayStyle prediction:", text)
+            self.assertIn("Model source: in-memory demonstration (12 samples).", text)
+
+    def test_region_analysis_rejects_bool_nonfinite_and_out_of_range_actions(self):
+        from shadowplayer_worker import visual_play
+
+        frame = SimpleNamespace(size=(480, 300))
+        model = SimpleNamespace(ready=True, sample_count=12)
+        for action in (True, float("nan"), float("inf"), -float("inf"),
+                       1.01, -1.01, 10 ** 400):
+            model.predict_supported = Mock(return_value=action)
+            with self.subTest(action=repr(action)), \
+                    patch.object(visual_play, "observe", return_value=(0.0, 1.0)), \
+                    patch.object(visual_play, "choose_action", return_value=0), \
+                    self.assertRaisesRegex(ValueError, "invalid action"):
+                analyze_retained_scope(
+                    frame, None, None, "Primary display selection",
+                    (0, 0, 480, 300), (480, 300), model, "memory",
+                )
+
+    def test_single_frame_analysis_does_not_advance_temporal_policy(self):
+        from shadowplayer_worker import visual_play
+
+        class TemporalOnly:
+            ready = True
+            sample_count = 24
+
+            def observe(self, *_args):
+                raise AssertionError("A one-frame preview must not advance temporal history")
+
+        frame = SimpleNamespace(size=(480, 300))
+        with patch.object(visual_play, "observe", return_value=(8.0, 90.0)), \
+                patch.object(visual_play, "choose_action", return_value=0):
+            result = analyze_retained_scope(
+                frame, None, None, "Primary display selection",
+                (0, 0, 480, 300), (480, 300), TemporalOnly(), "temporal model",
+            )
+        self.assertIsNone(result.model_action)
+        self.assertIn("TemporalImitation prediction: Unknown", format_analysis(result))
+        self.assertIn("did not advance or reset", format_analysis(result))
 
 
 if __name__ == "__main__":

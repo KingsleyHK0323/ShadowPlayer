@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import difflib
 import hashlib
 import json
+from math import isfinite
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -33,6 +34,7 @@ _SENSITIVE_TOKENS = {
     "privatekey", "secret", "secrets", "token",
 }
 _STAGING_PREFIXES = (".shadowplayer-transfer-", ".shadowplayer-batch-")
+_TEMPORAL_UNSET = object()
 
 
 class WorkspaceError(ValueError):
@@ -1441,6 +1443,46 @@ def format_quality_summary(summary) -> str:
     return format_teach_quality(summary)
 
 
+def summarize_model_actions(samples):
+    """Count left/neutral/right by sign and retain the observed float range."""
+    actions = {-1: 0, 0: 0, 1: 0}
+    continuous = []
+    for sample in samples:
+        if not isinstance(sample, (tuple, list)) or len(sample) != 4:
+            raise WorkspaceError("The learning model contains a malformed action row")
+        action = sample[3]
+        if type(action) not in (int, float) or not isfinite(action):
+            raise WorkspaceError("The learning model contains an invalid action value")
+        direction = (action > 0) - (action < 0)
+        actions[direction] += 1
+        if type(action) is float:
+            continuous.append(action)
+    return {
+        "action_counts": actions,
+        "continuous_action_min": min(continuous) if continuous else None,
+        "continuous_action_max": max(continuous) if continuous else None,
+    }
+
+
+def model_algorithm(model, samples=None, temporal_model=_TEMPORAL_UNSET):
+    """Describe the active numeric model family without promoting a v5 option."""
+    if samples is None:
+        samples = model.trained_samples() if getattr(model, "ready", False) else ()
+    algorithm = (
+        "signal-catch-knn-v2-continuous"
+        if any(type(sample[3]) is float for sample in samples)
+        else "signal-catch-knn-v1"
+    )
+    if temporal_model is _TEMPORAL_UNSET:
+        temporal_model = getattr(model, "temporal_model", None)
+    if temporal_model is not None:
+        checkpoint = temporal_model.to_dict()
+        temporal_algorithm = checkpoint.get("algorithm") if isinstance(checkpoint, dict) else None
+        if type(temporal_algorithm) is str and temporal_algorithm:
+            algorithm += "+" + temporal_algorithm
+    return algorithm
+
+
 def check_file_integrity(
     root: str | os.PathLike[str], path: str | os.PathLike[str],
 ) -> dict:
@@ -1490,17 +1532,32 @@ def check_file_integrity(
         result["issues"] = (str(error),)
         return result
     samples = model.trained_samples()
-    actions = {-1: 0, 0: 0, 1: 0}
-    for sample in samples:
-        actions[sample[3]] += 1
+    action_summary = summarize_model_actions(samples)
+    temporal_model = getattr(model, "temporal_model", None)
+    package_version = getattr(model, "package_version", None)
+    sample_sources = getattr(model, "sample_sources", None)
+    source_counts = None
+    if isinstance(sample_sources, tuple):
+        source_counts = {category: sample_sources.count(category) for category in sorted(set(sample_sources))}
     result["valid"] = True
     result["record_count"] = len(samples)
     result["model"] = {
-        "algorithm": "signal-catch-knn-v1",
+        "algorithm": model_algorithm(model, samples, temporal_model),
+        "package_version": package_version,
+        "time_basis": "elapsed_seconds_relative_to_first_row",
         "ready": model.ready,
         "sample_count": model.sample_count,
-        "action_counts": actions,
+        **action_summary,
         "teach_quality": getattr(model, "teach_quality", None),
+        "source_category": getattr(model, "source_category", "unknown"),
+        "consent_scope": getattr(model, "consent_scope", "unknown"),
+        "sample_source_counts": source_counts,
+        "temporal_status": (
+            "included" if temporal_model is not None else
+            "not_included" if package_version == 5 else
+            "not_available_in_legacy_format"
+        ),
+        "temporal_sample_count": len(getattr(model, "temporal_indices", ())),
     }
     return result
 
@@ -1533,6 +1590,8 @@ def summarize_workspace(
         "invalid_models": 0,
         "model_samples": 0,
         "model_action_counts": {-1: 0, 0: 0, 1: 0},
+        "model_continuous_action_min": None,
+        "model_continuous_action_max": None,
         "bytes_scanned": 0,
         "skipped_files": 0,
         "truncated": listing.truncated,
@@ -1569,6 +1628,13 @@ def summarize_workspace(
             result["model_samples"] += report["record_count"]
             for action, count in report["model"]["action_counts"].items():
                 result["model_action_counts"][action] += count
+            minimum = report["model"]["continuous_action_min"]
+            maximum = report["model"]["continuous_action_max"]
+            if minimum is not None:
+                current = result["model_continuous_action_min"]
+                result["model_continuous_action_min"] = minimum if current is None else min(current, minimum)
+                current = result["model_continuous_action_max"]
+                result["model_continuous_action_max"] = maximum if current is None else max(current, maximum)
         else:
             result["invalid_models"] += 1
     result["skipped_files"] += max(0, len(candidates) - result["files_scanned"] - result["skipped_files"])

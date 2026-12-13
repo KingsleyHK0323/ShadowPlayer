@@ -39,6 +39,8 @@ class PlayStyle:
 
     MIN_SAMPLES = 12
     CAPACITY = 2048
+    CONTINUOUS_CONFLICT_MAGNITUDE = 0.5
+    CONTINUOUS_CONFLICT_VOTES_PER_DIRECTION = 3
 
     def __init__(self) -> None:
         self._ticks: deque[_Sample] = deque(maxlen=self.CAPACITY)
@@ -64,6 +66,14 @@ class PlayStyle:
             raise ValueError("Train the policy before exporting it")
         start = self._model[0].timestamp
         return tuple((t.timestamp - start, t.dx, t.dy, t.action) for t in self._model)
+
+    def recorded_samples(self) -> tuple[tuple[float, float, float, int | float], ...]:
+        """Return all current examples on a relative timeline, including unfrozen rows."""
+        if not self._ticks:
+            return ()
+        start = self._ticks[0].timestamp
+        return tuple((tick.timestamp - start, tick.dx, tick.dy, tick.action)
+                     for tick in self._ticks)
 
     def clear(self) -> None:
         self._ticks.clear()
@@ -153,3 +163,28 @@ class PlayStyle:
                 votes[action] += 1 / (0.04 + distance)
         winner = max(votes, key=votes.get)
         return winner if votes[winner] >= 0.6 * sum(votes.values()) else None
+
+    def predict_supported(self, dx: float, dy: float) -> int | float | None:
+        """Abstain only when repeated labels conflict at the exact same pose."""
+        dx, dy = _position(dx, dy)
+        prediction = self.predict(dx, dy)
+        if prediction is None or type(prediction) is int or not self.ready:
+            return prediction
+
+        same_pose = [
+            float(tick.action) for tick in self._model
+            if tick.dx == dx and tick.dy == dy
+        ]
+        negative = [action for action in same_pose
+                    if action <= -self.CONTINUOUS_CONFLICT_MAGNITUDE]
+        positive = [action for action in same_pose
+                    if action >= self.CONTINUOUS_CONFLICT_MAGNITUDE]
+        if (len(negative) >= self.CONTINUOUS_CONFLICT_VOTES_PER_DIRECTION
+                and len(positive) >= self.CONTINUOUS_CONFLICT_VOTES_PER_DIRECTION):
+            negative_strength = sum(abs(action) for action in negative)
+            positive_strength = sum(positive)
+            directional_strength = negative_strength + positive_strength
+            majority = max(negative_strength, positive_strength) / directional_strength
+            if majority < 0.8:
+                return None
+        return prediction

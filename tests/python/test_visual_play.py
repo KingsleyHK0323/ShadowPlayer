@@ -6,6 +6,7 @@ import time
 import unittest
 from pathlib import Path
 from threading import Event
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src" / "python"))
@@ -19,6 +20,156 @@ except ImportError:
 
 
 class EmbeddedControllerTests(unittest.TestCase):
+    def test_interrupted_teach_rows_are_delivered_once_without_training(self):
+        policy = PlayStyle()
+        policy.record(10.0, 12.5, 52.0, 1)
+        handoff = play._TeachDemonstrationHandoff()
+        handoff.begin_round()
+        game = SimpleNamespace(mode="Teach")
+        callback = Mock()
+
+        self.assertTrue(handoff.publish(
+            game, policy, callback, "manual_keyboard", completed=False,
+        ))
+        self.assertFalse(handoff.publish(
+            game, policy, callback, "manual_keyboard", completed=False,
+        ))
+        callback.assert_called_once_with(
+            policy, ((0.0, 12.5, 52.0, 1),), "manual_keyboard", completed=False,
+        )
+        self.assertFalse(policy.ready)
+        self.assertEqual(policy.recorded_samples(), ((0.0, 12.5, 52.0, 1),))
+
+    def test_stop_cleanup_completes_before_and_survives_notification_error(self):
+        events = []
+
+        def cleanup():
+            events.append("cleanup")
+
+        def notify():
+            events.append("notify")
+            raise RuntimeError("simulated UI refresh failure")
+
+        self.assertFalse(play._cleanup_then_notify(cleanup, notify))
+        self.assertEqual(events, ["cleanup", "notify"])
+
+    def test_stop_paths_handoff_only_a_teach_round_and_start_resets_delivery(self):
+        source = Path(play.__file__).read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        main = next(node for node in tree.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        nested = {node.name: node for node in ast.walk(main)
+                  if isinstance(node, ast.FunctionDef)}
+
+        def calls(node):
+            return [child for child in ast.walk(node) if isinstance(child, ast.Call)]
+
+        stop_calls = calls(nested["stop"])
+        self.assertTrue(any(
+            isinstance(call.func, ast.Name) and call.func.id == "_cleanup_then_notify"
+            for call in stop_calls
+        ))
+        self.assertTrue(any(
+            isinstance(call.func, ast.Attribute)
+            and call.func.attr == "publish"
+            and isinstance(call.func.value, ast.Name)
+            and call.func.value.id == "teach_handoff"
+            for call in stop_calls
+        ))
+        self.assertTrue(any(
+            isinstance(node, ast.Assign)
+            and any(isinstance(target, ast.Name) and target.id == "teach_source"
+                    for target in node.targets)
+            and any(isinstance(child, ast.Name) and child.id == "input_source_category"
+                    for child in ast.walk(node.value))
+            for node in ast.walk(nested["stop"])
+        ))
+        start_calls = calls(nested["start"])
+        self.assertTrue(any(
+            isinstance(call.func, ast.Attribute)
+            and call.func.attr == "begin_round"
+            and isinstance(call.func.value, ast.Name)
+            and call.func.value.id == "teach_handoff"
+            for call in start_calls
+        ))
+        canvas_focus_bind = next(node for node in ast.walk(main)
+                                 if isinstance(node, ast.Call)
+                                 and isinstance(node.func, ast.Attribute)
+                                 and node.func.attr == "bind"
+                                 and len(node.args) >= 2
+                                 and isinstance(node.args[0], ast.Constant)
+                                 and node.args[0].value == "<FocusOut>")
+        self.assertTrue(any(
+            isinstance(call.func, ast.Name) and call.func.id == "stop"
+            for call in calls(canvas_focus_bind)
+        ))
+        embedded_escape = next(node for node in ast.walk(main)
+                               if isinstance(node, ast.Call)
+                               and isinstance(node.func, ast.Attribute)
+                               and node.func.attr == "bind"
+                               and len(node.args) >= 2
+                               and isinstance(node.args[0], ast.Constant)
+                               and node.args[0].value == "<Escape>")
+        self.assertTrue(any(
+            isinstance(call.func, ast.Name) and call.func.id == "stop"
+            for call in calls(embedded_escape)
+        ))
+
+    def test_same_policy_instance_refreshes_availability_without_stopping(self):
+        policy = PlayStyle()
+        button = Mock()
+        stop = Mock()
+        refresh = lambda: button.configure(
+            state="normal" if policy.ready else "disabled",
+        )
+        controller = play.EmbeddedPlayController(
+            object(), "Imitation", policy, Mock(), stop, Mock(), refresh,
+        )
+        controller.refresh_policy_state()
+        button.configure.assert_called_with(state="disabled")
+
+        for index in range(12):
+            action = -1 if index < 6 else 1
+            policy.record(index / 30, action * 30, 50, action)
+        self.assertTrue(policy.train())
+        controller.refresh_policy_state()
+        button.configure.assert_called_with(state="normal")
+
+        policy.clear()
+        controller.refresh_policy_state()
+        button.configure.assert_called_with(state="disabled")
+        stop.assert_not_called()
+
+    def test_v5_multi_strategy_import_is_reserved_for_main_shell(self):
+        from types import SimpleNamespace
+        package = SimpleNamespace(
+            package_version=5, model=PlayStyle(), temporal_model=None,
+            sample_sources=("reviewed_ai_annotation",),
+        )
+        self.assertTrue(play.requires_strategy_aware_import(package))
+        self.assertFalse(play.requires_strategy_aware_import(PlayStyle()))
+
+        source = Path(play.__file__).read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        main = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "main")
+        transfer = next(node for node in ast.walk(main)
+                        if isinstance(node, ast.FunctionDef) and node.name == "transfer")
+        calls = [node for node in ast.walk(transfer)
+                 if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)]
+        guard_line = min(node.lineno for node in calls
+                         if node.func.id == "requires_strategy_aware_import")
+        replacement_line = min(node.lineno for node in ast.walk(transfer)
+                               if isinstance(node, ast.Assign)
+                               and any(isinstance(target, ast.Name) and target.id == "policy"
+                                       for target in node.targets))
+        self.assertLess(guard_line, replacement_line)
+
+    def test_policy_description_reports_actual_selected_strategy(self):
+        temporal = SimpleNamespace(ready=True, strategy_name="Temporal imitation")
+        unavailable = SimpleNamespace(ready=False, strategy_name="Temporal imitation (unavailable)")
+        self.assertIn("Temporal imitation", play.imitation_policy_description(temporal))
+        self.assertIn("no other strategy", play.imitation_policy_description(unavailable))
+
     def test_controller_dispatches_only_its_fixed_mode(self):
         widget = object()
         policy = PlayStyle()
@@ -254,6 +405,56 @@ class PixelTests(unittest.TestCase):
         self.assertEqual(play.resolve_imitation_action(FixedPolicy(0.0), 0, 10), 0.0)
         with self.assertRaisesRegex(play.UnsupportedImitationAction, "no supported action"):
             play.resolve_imitation_action(FixedPolicy(None), 0, 10)
+
+    def test_imitation_uses_supported_prediction_for_continuous_models(self):
+        policy = PlayStyle()
+        for index, action in enumerate([-1.0, 1.0] * 6):
+            policy.record(index / 30, 10, 44, action)
+        self.assertTrue(policy.train())
+        self.assertEqual(policy.predict(10, 44), 0.0)
+        with self.assertRaisesRegex(play.UnsupportedImitationAction, "Unknown is not treated"):
+            play.resolve_imitation_action(policy, 10, 44)
+
+        smooth = PlayStyle()
+        for index, action in enumerate([0.1, 0.2, 0.3, 0.4, 0.5, 0.6] * 2):
+            smooth.record(index / 30, 10 + index % 2, 44, action)
+        self.assertTrue(smooth.train())
+        self.assertIsInstance(play.resolve_imitation_action(smooth, 10, 44), float)
+
+    def test_temporal_imitation_requires_ordered_observations_and_resets_between_runs(self):
+        class TemporalPolicy:
+            def __init__(self):
+                self.calls = []
+                self.reset_count = 0
+
+            def observe(self, timestamp, dx, dy):
+                self.calls.append((timestamp, dx, dy))
+                return 1 if len(self.calls) == 1 else None
+
+            def reset(self):
+                self.calls.clear()
+                self.reset_count += 1
+
+        policy = TemporalPolicy()
+        with self.assertRaisesRegex(play.UnsupportedImitationAction, "requires sequential observations"):
+            play.resolve_imitation_action(policy, 5, 10)
+        self.assertEqual(policy.calls, [])
+        self.assertEqual(play.resolve_imitation_action(policy, 5, 10, 1.25), 1)
+        self.assertEqual(policy.calls, [(1.25, 5, 10)])
+        with self.assertRaisesRegex(play.UnsupportedImitationAction, "Unknown is not treated"):
+            play.resolve_imitation_action(policy, 5, 10, 1.3)
+
+        policy.reset()
+        self.assertEqual(policy.reset_count, 1)
+        self.assertEqual(play.resolve_imitation_action(policy, 5, 10, 8.0), 1)
+
+    def test_teach_input_provenance_is_category_only(self):
+        self.assertEqual(play.input_source_category({"Keyboard"}), "manual_keyboard")
+        self.assertEqual(play.input_source_category({"Mouse / touchpad pointer"}), "manual_pointer")
+        self.assertEqual(play.input_source_category({"Rudder pedals"}), "manual_game_controller")
+        self.assertEqual(play.input_source_category({"Keyboard", "Stylus / pen"}), "mixed")
+        self.assertEqual(play.input_source_category(set()), "unknown")
+        self.assertEqual(play.input_source_category({"private device name"}), "unknown")
 
     def test_standalone_export_reviews_and_saves_the_same_package_preview(self):
         source_path = Path(play.__file__).resolve()

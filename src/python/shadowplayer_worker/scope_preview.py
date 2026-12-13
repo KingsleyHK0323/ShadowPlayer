@@ -12,6 +12,7 @@ from ctypes import wintypes as wt
 from dataclasses import dataclass
 from datetime import datetime
 import json
+from math import isfinite
 import os
 from pathlib import Path
 from queue import Empty, Queue
@@ -40,6 +41,16 @@ HOME_SECTION_LABELS = (
 UI_TEST_SCREEN2_ARGUMENT = "--ui-test-screen2"
 UI_TEST_SCREEN2_TITLE = "ShadowPlayer UI Test — Screen 2"
 UI_TEST_SCREEN2_GEOMETRY = "1600x900+2000+50"
+MAX_MONITOR_LOG_LINES = 200
+
+
+def append_bounded_log(lines, entry, maximum=MAX_MONITOR_LOG_LINES):
+    """Append one local event while keeping the exportable log within its bound."""
+    if (type(lines) is not list or type(entry) is not str or not entry
+            or type(maximum) is not int or maximum < 1):
+        raise ValueError("Invalid bounded log entry")
+    lines.append(entry)
+    del lines[:-maximum]
 
 
 def parse_startup_options(argv=None):
@@ -74,6 +85,29 @@ def page_transition_actions(previous, target):
     return tuple(actions)
 
 
+def format_example_removal_status(removed_count, ai_removed, remaining_count,
+                                  play_style_ready, temporal_available):
+    """Describe the reviewed-row removal outcome without mislabeling manual data as AI."""
+    if remaining_count == 0:
+        if ai_removed:
+            return (
+                "All selected reviewed AI labels were withdrawn. No training rows remain; "
+                "PlayStyle Imitate is disabled."
+            )
+        return (
+            f"Removed {removed_count} selected example(s). No training rows remain; "
+            "PlayStyle Imitate is disabled."
+        )
+    message = f"Removed {removed_count} example(s) and rebuilt the remaining policy data. "
+    if not play_style_ready:
+        message += "The PlayStyle model is untrained; PlayStyle Imitate stays disabled. "
+    message += (
+        "The temporal model is unavailable." if not temporal_available else
+        "The temporal policy was rebuilt from its retained labeled rows."
+    )
+    return message
+
+
 @dataclass(frozen=True)
 class AnalysisResult:
     source: str
@@ -82,9 +116,11 @@ class AnalysisResult:
     dx: float
     dy: float
     visual_action: int
-    model_action: int | None
+    model_action: int | float | None
     model_source: str | None
     model_samples: int | None
+    model_kind: str | None = None
+    model_note: str | None = None
 
 
 def fixed_crop(frame, origin):
@@ -154,14 +190,15 @@ def format_frame_change_summary(summary):
 
 
 def format_package_preview(plan, *, maximum_rows=3):
-    """Build a bounded, human-readable preview from the exact v4 package plan."""
+    """Build a bounded, human-readable preview from the exact local package plan."""
     if type(maximum_rows) is not int or not 1 <= maximum_rows <= 5:
         raise ValueError("The preview row limit must be from one through five")
     try:
         manifest = plan.manifest
         entries = {entry.name: entry for entry in plan.entries}
         sample_entry = entries["samples.json"]
-        rows = json.loads(sample_entry.content_preview)
+        payload = json.loads(sample_entry.content_preview)
+        rows = payload.get("rows") if isinstance(payload, dict) else payload
         provenance = manifest["provenance"]
         evaluation = manifest["evaluation"]
     except (AttributeError, KeyError, TypeError, ValueError, json.JSONDecodeError) as error:
@@ -181,21 +218,45 @@ def format_package_preview(plan, *, maximum_rows=3):
     lines.extend((
         f"Format: v{manifest.get('version')} · algorithm {manifest.get('algorithm')} · "
         f"{manifest['count']} demonstration row(s)",
-        "Fields: elapsed_seconds, dx, dy, action. The package includes demonstration values and "
-        "the nearest-neighbor model; it contains no screenshots, API keys, device identifiers, or operation log.",
+        "Fields: elapsed_seconds, dx, dy, action. The package contains numeric demonstrations and "
+        "local model data; it contains no screenshots, API keys, device identifiers, or operation log.",
         f"Recorded source category: {provenance.get('source_category', 'unknown')}; "
         f"export consent scope: {provenance.get('consent_scope', 'unknown')}.",
     ))
+    if manifest.get("version") == 5:
+        temporal = manifest.get("temporal", {})
+        counts = manifest.get("sample_counts", {})
+        if temporal.get("count", 0):
+            lines.append(
+                f"Opt-in temporal policy: {temporal.get('algorithm', 'unknown')} · "
+                f"{temporal.get('count', 0)} sequential demonstration row(s). "
+                "It is stored beside the PlayStyle model and is never selected automatically."
+            )
+        else:
+            lines.append(
+                "This v5 package preserves per-sample provenance but does not include a temporal policy."
+            )
+        lines.append(
+            f"Examples: {counts.get('total', len(rows))} total · "
+            f"{counts.get('other_sources', 0)} non-AI · "
+            f"{counts.get('reviewed_ai_annotation', 0)} explicitly reviewed AI label(s)."
+        )
+        lines.append(
+            "The chronological holdout below evaluates only the PlayStyle model; "
+            "the temporal policy has not been separately evaluated in this package."
+        )
     if evaluation.get("status") == "available":
         lines.append(
-            "Internal chronological holdout: "
+            ("Internal chronological PlayStyle holdout: " if manifest.get("version") == 5
+             else "Internal chronological holdout: ") +
             f"{evaluation.get('train_count')} train / {evaluation.get('test_count')} test, "
             f"{evaluation.get('unknown_count')} unknown; MAE "
             f"{evaluation.get('mae_x10000', 'unreported')}/10000."
         )
     else:
         lines.append(
-            "Internal chronological holdout unavailable: "
+            ("Internal chronological PlayStyle holdout unavailable: "
+             if manifest.get("version") == 5 else "Internal chronological holdout unavailable: ") +
             f"{evaluation.get('reason', 'reason not recorded')}."
         )
     lines.append(f"Sample preview (first {min(maximum_rows, len(rows))} row(s) only):")
@@ -309,9 +370,33 @@ def analyze_retained_scope(frame, api, target, source, source_rect, source_size,
     if target is not None and api.identify(target.handle) != target:
         raise ValueError("Window changed during analysis")
     visual_action = choose_action(dx)
-    model_action = model.predict(dx, dy) if model is not None else None
-    if model_action is not None and (type(model_action) is not int or model_action not in (-1, 0, 1)):
-        raise ValueError("The local model returned an invalid action")
+    model_action = None
+    model_kind = None
+    model_note = None
+    if model is not None:
+        temporal_only = (callable(getattr(model, "observe", None))
+                         and not callable(getattr(model, "predict", None)))
+        if temporal_only:
+            model_kind = "TemporalImitation"
+            model_note = (
+                "A single image cannot provide sequence history. This preview did not "
+                "advance or reset the temporal model; action is unknown."
+            )
+        else:
+            model_kind = "PlayStyle"
+            predictor = getattr(model, "predict_supported", None)
+            if not callable(predictor):
+                predictor = model.predict
+            model_action = predictor(dx, dy)
+            if model_action is not None:
+                if type(model_action) not in (int, float):
+                    raise ValueError("The local model returned an invalid action")
+                try:
+                    numeric_action = float(model_action)
+                except (OverflowError, ValueError) as error:
+                    raise ValueError("The local model returned an invalid action") from error
+                if not isfinite(numeric_action) or not -1 <= numeric_action <= 1:
+                    raise ValueError("The local model returned an invalid action")
     return AnalysisResult(
         source=source,
         source_rect=tuple(source_rect),
@@ -322,6 +407,8 @@ def analyze_retained_scope(frame, api, target, source, source_rect, source_size,
         model_action=model_action,
         model_source=model_source,
         model_samples=getattr(model, "sample_count", None) if model is not None else None,
+        model_kind=model_kind,
+        model_note=model_note,
     )
 
 
@@ -382,8 +469,48 @@ class OneShotSendGate:
             return True
 
 
+class TemporalPolicyAdapter:
+    """Present the selected temporal model through the embedded play policy contract."""
+
+    def __init__(self, model):
+        self.model = model
+        self.ready = True
+        self.sample_count = len(model.to_dict()["samples"])
+        self.strategy_name = "Temporal imitation"
+
+    def observe(self, timestamp, dx, dy):
+        return self.model.observe(timestamp, dx, dy)
+
+    def reset(self):
+        self.model.reset()
+
+
+class UnavailableTemporalPolicy:
+    """Fail closed when a temporal choice exists but no compatible model is loaded."""
+
+    ready = False
+    sample_count = 0
+    strategy_name = "Temporal imitation (unavailable)"
+
+    def observe(self, _timestamp, _dx, _dy):
+        return None
+
+    def reset(self):
+        return None
+
+
 def action_name(action):
     return {-1: "Left", 0: "Stay", 1: "Right"}.get(action, "No prediction")
+
+
+def format_model_action(action):
+    """Show discrete predictions or continuous direction and normalized strength."""
+    if type(action) is int:
+        return action_name(action) if action in (-1, 0, 1) else "Unknown"
+    if type(action) is not float or not isfinite(action) or not -1 <= action <= 1:
+        return "Unknown"
+    direction = "Left" if action < 0 else "Right" if action > 0 else "Stay"
+    return f"{direction} · strength {abs(action):.2f}"
 
 
 def format_analysis(result):
@@ -397,12 +524,13 @@ def format_analysis(result):
         f"Visual rule (choose_action): {action_name(result.visual_action)}",
     ]
     if result.model_source is None:
-        lines.append("PlayStyle prediction: no local package loaded.")
+        lines.append("Local model prediction: no local model loaded.")
     else:
-        lines.append(
-            f"PlayStyle prediction: {action_name(result.model_action)} from local ZIP "
-            f"{result.model_source} ({result.model_samples} samples)."
-        )
+        model_kind = result.model_kind or "Local model"
+        lines.append(f"{model_kind} prediction: {format_model_action(result.model_action)}.")
+        lines.append(f"Model source: {result.model_source} ({result.model_samples} samples).")
+    if result.model_note:
+        lines.append(result.model_note)
     lines.append("Source: this retained image only; no game state or input automation.")
     return "\n".join(lines)
 
@@ -1033,7 +1161,14 @@ def main(argv=None):
             PROVIDER_LABELS, add_accepted_action_label, payload_preview, provider_defaults,
         )
         from .play_style import PlayStyle
-        from .learning_package import prepare_package_preview, save_package_preview
+        from .learning_package import (
+            SOURCE_CATEGORIES, prepare_package_preview, save_package_preview,
+        )
+        from .learning_review import (
+            aggregate_source_categories, append_reviewed_ai_example,
+            can_append_reviewed_ai_example, examples_from_rows, rebuild_after_removal,
+        )
+        from .temporal_imitation import TemporalImitation
         from .scope_reading import prepare_masked_png, summarize_frame_changes
         from .human_input import format_quality_summary
         from .learning_workspace_ui import LearningWorkspacePanel
@@ -1052,7 +1187,14 @@ def main(argv=None):
             PROVIDER_LABELS, add_accepted_action_label, payload_preview, provider_defaults,
         )
         from play_style import PlayStyle
-        from learning_package import prepare_package_preview, save_package_preview
+        from learning_package import (
+            SOURCE_CATEGORIES, prepare_package_preview, save_package_preview,
+        )
+        from learning_review import (
+            aggregate_source_categories, append_reviewed_ai_example,
+            can_append_reviewed_ai_example, examples_from_rows, rebuild_after_removal,
+        )
+        from temporal_imitation import TemporalImitation
         from scope_reading import prepare_masked_png, summarize_frame_changes
         from human_input import format_quality_summary
         from learning_workspace_ui import LearningWorkspacePanel
@@ -1542,6 +1684,11 @@ def main(argv=None):
     reading_baseline_scope = None
     model = PlayStyle()
     model_source = None
+    model_source_category = "unknown"
+    temporal_policy = None
+    temporal_runtime_policy = None
+    review_examples = ()
+    imitation_strategy = tk.StringVar(master=root, value="PlayStyle")
     workspace_panel = None
     teach_controller = None
     imitate_controller = None
@@ -1574,12 +1721,77 @@ def main(argv=None):
         command=lambda: export_selected(), state="disabled",
     )
     learning_export_button.pack(side="left", padx=6)
+    review_panel = ttk.Labelframe(
+        learning_content, text="Review local examples", padding=8,
+    )
+    review_panel.pack(fill="x", pady=(0, 8))
+    ttk.Label(
+        review_panel,
+        text=("Rows show numeric observations, action labels and known/unknown source. "
+              "Select examples to remove; replacement models are built before any change. "
+              "Retracting an AI label removes its training row while keeping the review history."),
+        wraplength=1120, justify="left",
+    ).pack(anchor="w", pady=(0, 5))
+    review_count = tk.StringVar(master=root, value="No reviewable examples.")
+    ttk.Label(review_panel, textvariable=review_count).pack(anchor="w", pady=(0, 4))
+    review_table = ttk.Frame(review_panel)
+    review_table.pack(fill="x", expand=True)
+    review_table.columnconfigure(0, weight=1)
+    review_tree = ttk.Treeview(
+        review_table, columns=("source", "strategy", "time", "dx", "dy", "action"),
+        show="headings", height=6, selectmode="extended",
+    )
+    for name, title, width in (
+            ("source", "Source", 175), ("strategy", "Included in", 235),
+            ("time", "Elapsed seconds", 150), ("dx", "dx", 100),
+            ("dy", "dy", 100), ("action", "Action", 100)):
+        review_tree.heading(name, text=title)
+        review_tree.column(name, width=width, anchor="w", stretch=name in ("source", "strategy"))
+    review_scroll = ttk.Scrollbar(review_table, orient="vertical", command=review_tree.yview)
+    review_tree.configure(yscrollcommand=review_scroll.set)
+    review_tree.grid(row=0, column=0, sticky="ew")
+    review_scroll.grid(row=0, column=1, sticky="ns")
+    remove_examples_button = ttk.Button(
+        review_panel, text="Remove selected and retrain…", state="disabled",
+        command=lambda: remove_reviewed_examples(),
+    )
+    remove_examples_button.pack(anchor="w", pady=(5, 0))
+    review_tree.bind(
+        "<<TreeviewSelect>>",
+        lambda _event: remove_examples_button.configure(
+            state="normal" if review_tree.selection() else "disabled"
+        ),
+    )
     workspace_panel = LearningWorkspacePanel(
         learning_content, tk, ttk, messagebox, filedialog, simpledialog,
         lambda selected_path: load_model(selected_path),
         get_model=lambda: model,
         get_model_source=lambda: model_source,
+        get_temporal_model=lambda: temporal_policy,
+        get_active_strategy=lambda: imitation_strategy.get(),
     )
+    imitate_strategy_panel = ttk.Frame(feature_page_content["imitate"], style="Panel.TFrame")
+    imitate_strategy_panel.pack(fill="x", pady=(0, 8))
+    ttk.Label(imitate_strategy_panel, text="Selected local strategy", style="Section.TLabel").pack(anchor="w")
+    strategy_buttons = ttk.Frame(imitate_strategy_panel, style="Panel.TFrame")
+    strategy_buttons.pack(anchor="w", pady=(3, 2))
+    playstyle_strategy_button = ttk.Radiobutton(
+        strategy_buttons, text="PlayStyle (position model)", variable=imitation_strategy,
+        value="PlayStyle", command=lambda: select_imitation_strategy("PlayStyle"),
+    )
+    playstyle_strategy_button.pack(side="left", padx=(0, 10))
+    temporal_strategy_button = ttk.Radiobutton(
+        strategy_buttons, text="Temporal imitation (sequence model)", variable=imitation_strategy,
+        value="Temporal", command=lambda: select_imitation_strategy("Temporal"),
+        state="disabled",
+    )
+    temporal_strategy_button.pack(side="left")
+    imitation_strategy_status = tk.StringVar(
+        master=root,
+        value="PlayStyle is selected. Temporal imitation is opt-in and needs a compatible discrete Teach set or v5 ZIP.",
+    )
+    ttk.Label(imitate_strategy_panel, textvariable=imitation_strategy_status,
+              wraplength=1120, justify="left").pack(anchor="w", pady=(2, 0))
     ttk.Label(learning_content, textvariable=status, wraplength=1160,
               justify="left").pack(anchor="w", pady=(8, 0))
     session = AnalysisSession()
@@ -1612,19 +1824,21 @@ def main(argv=None):
             source_body.pack_forget()
             source_toggle.configure(text="Input sources  ▸")
 
-    def record_status(*_args):
-        message = status.get().strip()
-        if not message or log_lines and log_lines[-1].endswith("  " + message):
-            return
+    def append_log_event(message):
         timestamp = datetime.now().astimezone().isoformat(timespec="seconds")
-        log_lines.append(f"{timestamp}  {message}")
-        del log_lines[:-200]
+        append_bounded_log(log_lines, f"{timestamp}  {message}")
         log_text_widget.configure(state="normal")
         log_text_widget.delete("1.0", "end")
         log_text_widget.insert("end", "\n\n".join(log_lines))
         log_text_widget.configure(state="disabled")
         if auto_follow.get():
             log_text_widget.see("end")
+
+    def record_status(*_args):
+        message = status.get().strip()
+        if not message or log_lines and log_lines[-1].endswith("  " + message):
+            return
+        append_log_event(message)
 
     status.trace_add("write", record_status)
     record_status()
@@ -1664,6 +1878,199 @@ def main(argv=None):
             learning_summary.set(f"{sample_count} samples · {readiness} · Source: {source}. Screenshots are not stored.")
         if workspace_panel is not None:
             workspace_panel.update_active_model()
+
+    def render_review_examples():
+        for iid in review_tree.get_children(""):
+            review_tree.delete(iid)
+        for item in review_examples:
+            temporal = item.temporal_order is not None
+            timestamp, dx, dy, action = item.row
+            included_in = (
+                "Incomplete Teach · " if item.round_completed is False else ""
+            ) + ("PlayStyle + Temporal" if temporal else "PlayStyle")
+            review_tree.insert("", "end", iid=item.example_id, values=(
+                item.source_category,
+                included_in,
+                f"{timestamp:.6f}", f"{dx:.3f}", f"{dy:.3f}", str(action),
+            ))
+        incomplete_count = sum(item.round_completed is False for item in review_examples)
+        incomplete_note = (
+            f" · {incomplete_count} row(s) from interrupted Teach (not a completed round)"
+            if incomplete_count else ""
+        )
+        review_count.set(
+            f"{len(review_examples)} numeric example(s) · "
+            f"{sum(item.source_category == 'reviewed_ai_annotation' for item in review_examples)} "
+            f"reviewed AI label(s){incomplete_note} · screenshots are not stored."
+            if review_examples else "No reviewable examples."
+        )
+        remove_examples_button.configure(state="disabled")
+
+    def selected_imitation_policy():
+        if imitation_strategy.get() == "Temporal":
+            return temporal_runtime_policy or UnavailableTemporalPolicy()
+        return model
+
+    def update_imitation_strategy_controls():
+        temporal_available = temporal_policy is not None
+        temporal_strategy_button.configure(state="normal" if temporal_available else "disabled")
+        if imitation_strategy.get() == "Temporal":
+            if temporal_available:
+                imitation_strategy_status.set(
+                    "Temporal imitation is explicitly selected. It uses only sequential, labeled in-app Teach observations; unknown states stop."
+                )
+            else:
+                imitation_strategy_status.set(
+                    "Temporal remains selected but is unavailable. Imitate is disabled until a compatible temporal model is loaded; no PlayStyle fallback is used."
+                )
+        else:
+            imitation_strategy_status.set(
+                "PlayStyle is explicitly selected. Temporal models are never activated automatically."
+            )
+
+    def apply_selected_imitation_policy():
+        if imitate_controller is None:
+            return
+        candidate = selected_imitation_policy()
+        if imitate_controller.policy is candidate:
+            imitate_controller.refresh_policy_state()
+            return
+        imitate_controller.stop("The selected local strategy changed; the in-app round was stopped.")
+        imitate_controller.set_policy(candidate)
+
+    def select_imitation_strategy(strategy):
+        if strategy not in ("PlayStyle", "Temporal"):
+            imitation_strategy.set("PlayStyle")
+            return
+        if strategy == "Temporal" and temporal_policy is None:
+            imitation_strategy.set("Temporal")
+            update_imitation_strategy_controls()
+            apply_selected_imitation_policy()
+            status.set("Temporal imitation is unavailable. No fallback strategy was selected.")
+            return
+        imitation_strategy.set(strategy)
+        apply_selected_imitation_policy()
+        update_imitation_strategy_controls()
+        status.set(f"{strategy} is selected for the next in-app Imitate round.")
+
+    def remove_reviewed_examples():
+        nonlocal model, temporal_policy, temporal_runtime_policy, review_examples
+        nonlocal model_source, model_source_category
+        selected_ids = tuple(review_tree.selection())
+        if not selected_ids:
+            status.set("Select one or more examples to remove.")
+            return
+        try:
+            rebuilt = rebuild_after_removal(
+                review_examples, selected_ids, current_play_style=model,
+                current_temporal=temporal_policy,
+            )
+        except (ValueError, RuntimeError, MemoryError) as error:
+            status.set(f"Retraining failed; existing models and examples were kept. {error}")
+            return
+        removed = tuple(item for item in review_examples if item.example_id in selected_ids)
+        ai_removed = sum(item.source_category == "reviewed_ai_annotation" for item in removed)
+        if not rebuilt.examples:
+            replacement_description = (
+                "the empty, untrained state; all training rows will be cleared and Imitate will be disabled"
+            )
+        elif not rebuilt.play_style.ready:
+            replacement_description = (
+                "an untrained PlayStyle state; the remaining numeric examples will be kept and "
+                "PlayStyle Imitate will remain disabled"
+            )
+        else:
+            replacement_description = "the validated retrained model"
+        if not messagebox.askokcancel(
+                "Remove examples and retrain",
+                f"Remove {len(removed)} selected numeric row(s) and replace the local model(s) with "
+                f"{replacement_description}? "
+                f"{ai_removed} reviewed AI label(s) will be retracted. Existing review history remains in the session log.",
+                parent=root,
+        ):
+            status.set("Example removal cancelled; current models and rows were kept.")
+            return
+        model = rebuilt.play_style
+        temporal_policy = rebuilt.temporal
+        temporal_runtime_policy = (
+            TemporalPolicyAdapter(temporal_policy) if temporal_policy is not None else None
+        )
+        review_examples = rebuilt.examples
+        model_source = "Retrained from reviewed local examples"
+        model_source_category = aggregate_source_categories(
+            item.source_category for item in review_examples
+        )
+        if teach_controller is not None:
+            teach_controller.set_policy(model)
+        apply_selected_imitation_policy()
+        if ai_removed:
+            append_log_event(
+                f"AI review: user retracted {ai_removed} accepted training label(s); "
+                "the historical review record is retained for this session."
+            )
+        render_review_examples()
+        refresh_learning_summary()
+        update_imitation_strategy_controls()
+        update_export_button()
+        status.set(format_example_removal_status(
+            len(removed), ai_removed, len(review_examples), model.ready,
+            temporal_policy is not None,
+        ))
+
+    def game_demonstration_changed(updated, rows, source_category, *, completed):
+        nonlocal model, temporal_policy, temporal_runtime_policy
+        nonlocal review_examples, model_source, model_source_category
+        model = updated
+        model_source = (
+            "Unsaved in-app Teach demonstration" if completed else
+            "Interrupted in-app Teach demonstration (incomplete; no round result recorded)"
+        )
+        model_source_category = source_category
+        temporal_policy = None
+        temporal_indices = ()
+        temporal_segments = ()
+        if completed and rows and all(type(row[3]) is int for row in rows):
+            try:
+                temporal_policy = TemporalImitation.fit(
+                    rows, [0] * len(rows),
+                )
+                temporal_indices = tuple(range(len(rows)))
+                temporal_segments = tuple(temporal_policy.to_dict()["segments"])
+            except ValueError:
+                temporal_policy = None
+        temporal_runtime_policy = (
+            TemporalPolicyAdapter(temporal_policy) if temporal_policy is not None else None
+        )
+        review_examples = examples_from_rows(
+            rows, source_category, temporal_indices, temporal_segments,
+            round_completed=completed,
+        )
+        render_review_examples()
+        apply_selected_imitation_policy()
+        update_imitation_strategy_controls()
+        refresh_learning_summary()
+
+    def load_review_examples(candidate):
+        nonlocal review_examples
+        rows = candidate.recorded_samples()
+        if hasattr(candidate, "model") and hasattr(candidate, "temporal_model"):
+            source = candidate.sample_sources
+            temporal_indices = candidate.temporal_indices
+            temporal_segments = (
+                candidate.temporal_model.to_dict()["segments"]
+                if candidate.temporal_model is not None else ()
+            )
+        else:
+            category = getattr(candidate, "source_category", "unknown")
+            if type(category) is not str or category not in SOURCE_CATEGORIES:
+                category = "unknown"
+            source = (category,) * len(rows)
+            temporal_indices = ()
+            temporal_segments = ()
+        review_examples = examples_from_rows(
+            rows, source, temporal_indices, temporal_segments,
+        )
+        render_review_examples()
 
     def update_ai_scope_summary():
         if frame is None or source_rect is None or source_label is None:
@@ -2224,8 +2631,20 @@ def main(argv=None):
         dialog.after(0, data_text.focus_set)
 
     def replace_learning_model(candidate, path):
-        nonlocal model, model_source
+        nonlocal model, model_source, model_source_category
+        nonlocal temporal_policy, temporal_runtime_policy
         resolved_source = str(Path(path).resolve())
+
+        if hasattr(candidate, "model") and hasattr(candidate, "temporal_model"):
+            replacement_model = candidate.model
+            replacement_temporal = candidate.temporal_model
+            replacement_category = candidate.source_category
+        else:
+            replacement_model = candidate
+            replacement_temporal = None
+            replacement_category = getattr(candidate, "source_category", "unknown")
+        if type(replacement_category) is not str or replacement_category not in SOURCE_CATEGORIES:
+            replacement_category = "unknown"
 
         def stop_and_clear_old_scope():
             if teach_controller is not None:
@@ -2235,13 +2654,19 @@ def main(argv=None):
             clear("Learning package loaded. Select and allow a window again; preview and analysis stopped.")
 
         model = confirmed_package_replacement(
-            model, candidate, True, stop_and_clear_old_scope,
+            model, replacement_model, True, stop_and_clear_old_scope,
+        )
+        temporal_policy = replacement_temporal
+        temporal_runtime_policy = (
+            TemporalPolicyAdapter(temporal_policy) if temporal_policy is not None else None
         )
         model_source = resolved_source
+        model_source_category = replacement_category
         if teach_controller is not None:
             teach_controller.set_policy(model)
-        if imitate_controller is not None:
-            imitate_controller.set_policy(model)
+        load_review_examples(candidate)
+        apply_selected_imitation_policy()
+        update_imitation_strategy_controls()
         refresh_learning_summary()
         update_ai_buttons()
 
@@ -2510,14 +2935,19 @@ def main(argv=None):
         try:
             analyzed_frame = apply_exclusion_masks(frame, vision_masks)
             try:
+                analysis_model = selected_imitation_policy()
+                selected_ready = bool(getattr(analysis_model, "ready", False))
                 result = session.analyze(
                     analyzed_frame, api, target, source_label, source_rect, source_size,
-                    model=model if model is not None and model.ready else None,
-                    model_source=model_source if model is not None and model.ready else None,
+                    model=analysis_model if selected_ready else None,
+                    model_source=model_source if selected_ready else None,
                 )
             finally:
                 analyzed_frame.close()
-            analysis_text.set(format_analysis(result))
+            text = format_analysis(result)
+            if imitation_strategy.get() == "Temporal" and temporal_policy is None:
+                text += "\nTemporal remains selected but unavailable; no other model was used."
+            analysis_text.set(text)
             status.set("Analysis used the retained image only; no game input was sent.")
         except (OSError, ValueError, MemoryError) as error:
             analysis_text.set("")
@@ -2950,7 +3380,7 @@ def main(argv=None):
         ai_worker_after = root.after(100, poll_ai)
 
     def review_ai(accepted):
-        nonlocal model, model_source, ai_reviewed
+        nonlocal model, model_source, model_source_category, ai_reviewed, review_examples
         if not authorized_source_is_current(api, target, source_label):
             clear("Foreground or selected source authorization changed; scope was cleared.")
             return
@@ -3016,33 +3446,51 @@ def main(argv=None):
             if accepted:
                 if model is None:
                     model = PlayStyle()
-                had_frozen_model = model.ready
-                trained = add_accepted_action_label(
-                    model, review_suggestion, review_observation[0], review_observation[1],
-                    accepted=True,
-                )
-                not_added = accepted_label_not_added(had_frozen_model, trained)
-                training_label_added = not not_added
-                if not_added:
+                if not can_append_reviewed_ai_example(model, review_examples):
                     status.set(
-                        "Suggestion accepted for review, but its label would remove the model's "
-                        "last distinct action. No sample was added; the existing model was kept."
+                        "Suggestion review was recorded, but the training label was not added. "
+                        "The reviewed row limit or sample mapping was reached; export or remove a row first."
                     )
-                    log_lines.append(
-                        "AI review: user accepted the suggestion, but the training label was "
-                        "not added because it would remove the model's last distinct action."
+                    append_log_event(
+                        "AI review: user accepted the suggestion, but the application-level "
+                        "sample capacity/provenance preflight prevented a training change."
                     )
                 else:
-                    if imitate_controller is not None:
-                        imitate_controller.set_policy(model)
-                    model_source = "AI-assisted in-memory update; export to persist"
-                    session.result = None
-                    analysis_text.set("")
-                    refresh_learning_summary()
-                    if trained:
-                        status.set(f"Accepted one labeled sample; local model now has {model.sample_count} samples.")
+                    had_frozen_model = model.ready
+                    previous_count = model.sample_count
+                    trained = add_accepted_action_label(
+                        model, review_suggestion, review_observation[0], review_observation[1],
+                        accepted=True,
+                    )
+                    not_added = (accepted_label_not_added(had_frozen_model, trained)
+                                 or model.sample_count == previous_count)
+                    training_label_added = not not_added
+                    if not_added:
+                        status.set(
+                            "Suggestion accepted for review, but the label would invalidate the frozen model. "
+                            "No sample was added; the existing model was kept."
+                        )
+                        append_log_event(
+                            "AI review: user accepted the suggestion, but its training label "
+                            "was not added because it would invalidate the frozen model."
+                        )
                     else:
-                        status.set(f"Accepted one label ({model.sample_count} collected); more varied labels are needed to train.")
+                        review_examples = append_reviewed_ai_example(
+                            review_examples, model.recorded_samples()[-1],
+                        )
+                        model_source_category = aggregate_source_categories(
+                            item.source_category for item in review_examples
+                        )
+                        model_source = "AI-assisted in-memory update; export to persist"
+                        apply_selected_imitation_policy()
+                        render_review_examples()
+                        session.result = None
+                        analysis_text.set("")
+                        refresh_learning_summary()
+                        if trained:
+                            status.set(f"Accepted one labeled sample; local model now has {model.sample_count} samples.")
+                        else:
+                            status.set(f"Accepted one label ({model.sample_count} collected); more varied labels are needed to train.")
             else:
                 status.set("Suggestion rejected. The model and training samples were not changed.")
             ai_reviews.record(
@@ -3067,6 +3515,9 @@ def main(argv=None):
             return
         if wants_package and (model is None or not model.ready):
             status.set("Learning data and the KNN model share one ZIP; load a model or accept enough varied labels first.")
+            return
+        if wants_package and imitation_strategy.get() == "Temporal" and temporal_policy is None:
+            status.set("Temporal remains selected but unavailable. No KNN fallback package was prepared.")
             return
         if wants_log and not (log_lines or ai_reviews.records):
             status.set("There is no monitor or AI review activity to export.")
@@ -3103,10 +3554,32 @@ def main(argv=None):
         package_plan = None
         if package_path is not None:
             try:
-                package_plan = prepare_package_preview(
-                    model, source_category="unknown",
-                    consent_scope="this_local_export_only",
-                )
+                sample_sources = tuple(item.source_category for item in review_examples)
+                if len(sample_sources) != model.sample_count:
+                    raise ValueError("Reviewed sample provenance no longer matches the model rows")
+                category = aggregate_source_categories(sample_sources)
+                if imitation_strategy.get() == "Temporal":
+                    temporal_indices = tuple(
+                        index for index, item in enumerate(review_examples)
+                        if item.temporal_order is not None
+                    )
+                    package_plan = prepare_package_preview(
+                        model, source_category=category,
+                        consent_scope="this_local_export_only",
+                        temporal_policy=temporal_policy, sample_sources=sample_sources,
+                        temporal_indices=temporal_indices,
+                    )
+                elif any(source == "reviewed_ai_annotation" for source in sample_sources):
+                    package_plan = prepare_package_preview(
+                        model, source_category=category,
+                        consent_scope="this_local_export_only",
+                        sample_sources=sample_sources, temporal_indices=(),
+                    )
+                else:
+                    package_plan = prepare_package_preview(
+                        model, source_category=category,
+                        consent_scope="this_local_export_only",
+                    )
                 review_text = format_package_preview(package_plan)
             except (OSError, ValueError, RuntimeError) as error:
                 status.set("Learning ZIP preview failed; no files were saved: " + str(error))
@@ -3159,14 +3632,20 @@ def main(argv=None):
     )
 
     def game_policy_changed(updated, reason):
-        nonlocal model, model_source
+        nonlocal model, model_source, model_source_category
+        nonlocal temporal_policy, temporal_runtime_policy, review_examples
         model = updated
         if reason == "teach_reset":
             model_source = None
+            model_source_category = "unknown"
+            temporal_policy = None
+            temporal_runtime_policy = None
+            review_examples = ()
+            render_review_examples()
         elif reason == "teach_trained":
             model_source = "Unsaved in-app Teach demonstration"
-        if imitate_controller is not None:
-            imitate_controller.set_policy(updated)
+        apply_selected_imitation_policy()
+        update_imitation_strategy_controls()
         refresh_learning_summary()
         update_ai_buttons()
 
@@ -3212,6 +3691,7 @@ def main(argv=None):
         feature_page_content["teach"], model, embedded_mode="Teach",
         policy_changed=game_policy_changed,
         quality_changed=game_quality_changed,
+        demonstration_changed=game_demonstration_changed,
     )
     imitate_controller = create_embedded_play(
         feature_page_content["imitate"], model, embedded_mode="Imitation",

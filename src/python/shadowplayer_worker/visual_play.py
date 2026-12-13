@@ -25,7 +25,8 @@ EMBEDDED_MODES = {"Teach", "Imitation"}
 class EmbeddedPlayController:
     """Expose a bounded Teach or Imitate view to the main app shell."""
 
-    def __init__(self, widget, mode, policy, start, stop, replace_policy):
+    def __init__(self, widget, mode, policy, start, stop, replace_policy,
+                 refresh_policy_state=None):
         if mode not in EMBEDDED_MODES:
             raise ValueError("Embedded Signal Catch pages support Teach or Imitation")
         self.widget = widget
@@ -34,6 +35,7 @@ class EmbeddedPlayController:
         self._start = start
         self._stop = stop
         self._replace_policy = replace_policy
+        self._refresh_policy_state = refresh_policy_state
 
     def start(self):
         return self._start(self.mode)
@@ -42,8 +44,51 @@ class EmbeddedPlayController:
         return self._stop(reason)
 
     def set_policy(self, policy):
+        if policy is not self.policy and callable(getattr(policy, "reset", None)):
+            policy.reset()
         self.policy = policy
-        return self._replace_policy(policy)
+        result = self._replace_policy(policy)
+        self.refresh_policy_state()
+        return result
+
+    def refresh_policy_state(self):
+        """Refresh availability controls after an in-place policy update."""
+        if callable(self._refresh_policy_state):
+            return self._refresh_policy_state()
+        return None
+
+
+class _TeachDemonstrationHandoff:
+    """Publish recorded rows once when a Teach round completes or is interrupted."""
+
+    def __init__(self):
+        self._published = False
+
+    def begin_round(self):
+        self._published = False
+
+    def publish(self, game, policy, callback, source_category, *, completed):
+        if (game is None or game.mode != "Teach" or self._published
+                or not callable(callback)):
+            return False
+        rows = tuple(policy.recorded_samples())
+        if not rows:
+            return False
+        self._published = True
+        callback(policy, rows, source_category, completed=bool(completed))
+        return True
+
+
+def _cleanup_then_notify(cleanup, notify):
+    """Finish stop cleanup before notifying the host; notification errors are contained."""
+    cleanup()
+    if not callable(notify):
+        return True
+    try:
+        notify()
+    except Exception:
+        return False
+    return True
 
 
 def _marker_centers(frame):
@@ -120,15 +165,79 @@ class UnsupportedImitationAction(RuntimeError):
     """Raised when a model has no evidence-backed action for the observed state."""
 
 
-def resolve_imitation_action(policy, dx, dy):
-    """Require evidence for an imitation move; preserve an explicit neutral action."""
-    action = policy.predict(dx, dy)
+def resolve_imitation_action(policy, dx, dy, timestamp=None):
+    """Require supported evidence and preserve explicit neutral or continuous actions."""
+    temporal_observe = getattr(policy, "observe", None)
+    predict = getattr(policy, "predict", None)
+    if callable(temporal_observe) and not callable(predict):
+        if timestamp is None:
+            raise UnsupportedImitationAction(
+                "Imitate stopped: this temporal policy requires sequential observations."
+            )
+        action = temporal_observe(timestamp, dx, dy)
+    else:
+        supported_predict = getattr(policy, "predict_supported", None)
+        action = (supported_predict(dx, dy) if callable(supported_predict)
+                  else predict(dx, dy) if callable(predict) else None)
     if action is None:
         raise UnsupportedImitationAction(
-            "Imitate stopped: the model has no supported action at this position. "
-            "Add examples for similar positions or restart in Manual mode."
+            "Imitate stopped: the selected model has no supported action for this observation. "
+            "Unknown is not treated as neutral; add relevant examples or choose Manual mode."
         )
+    if (type(action) not in (int, float) or not isfinite(action)
+            or not -1 <= action <= 1):
+        raise UnsupportedImitationAction("Imitate stopped: the model returned an invalid action.")
     return action
+
+
+def input_source_category(sources):
+    """Classify selected Teach input without retaining a device identity."""
+    try:
+        selected = frozenset(sources)
+    except TypeError as error:
+        raise ValueError("Input sources must be iterable") from error
+    keyboard = {"Keyboard"}
+    pointer = {"Mouse / touchpad pointer", "Touchscreen", "Stylus / pen"}
+    controller = {
+        "Game controller", "Steering wheel", "Accelerator pedal", "Brake pedal",
+        "Clutch pedal", "Gear shifter", "Flight stick", "Throttle lever",
+        "Rudder pedals", "Arcade stick",
+    }
+    if any(type(source) is not str for source in selected):
+        raise ValueError("Input source labels must be text")
+    families = set()
+    if selected & keyboard:
+        families.add("manual_keyboard")
+    if selected & pointer:
+        families.add("manual_pointer")
+    if selected & controller:
+        families.add("manual_game_controller")
+    if selected - keyboard - pointer - controller:
+        return "unknown"
+    if not families:
+        return "unknown"
+    return next(iter(families)) if len(families) == 1 else "mixed"
+
+
+def requires_strategy_aware_import(candidate):
+    """Keep v5 strategy and row provenance intact in the strategy-aware main app."""
+    return (
+        type(getattr(candidate, "package_version", None)) is int
+        and candidate.package_version >= 5
+        and hasattr(candidate, "model")
+        and hasattr(candidate, "temporal_model")
+        and hasattr(candidate, "sample_sources")
+    )
+
+
+def imitation_policy_description(policy):
+    """Describe the selected local policy without implying an automatic fallback."""
+    name = getattr(policy, "strategy_name", None)
+    if type(name) is not str or not name:
+        name = "PlayStyle nearest-neighbor"
+    if not getattr(policy, "ready", False):
+        return f"{name} is unavailable or untrained; no other strategy is selected automatically."
+    return f"{name} predicts only on this in-app canvas; no external window receives input."
 
 
 @dataclass(frozen=True)
@@ -401,7 +510,8 @@ class Round:
             self.y = 18
 
 
-def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None, quality_changed=None):
+def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
+         quality_changed=None, demonstration_changed=None):
     import tkinter as tk
     from tkinter import messagebox, ttk
     if __package__:
@@ -447,7 +557,7 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None, q
     if embedded_mode == "Teach":
         status.set("Synthetic in-app practice. Starting a new Teach round replaces the current in-memory demonstration.")
     elif embedded_mode == "Imitation":
-        status.set("Local imitation uses only the reviewed Signal Catch demonstration. No external game is controlled.")
+        status.set(imitation_policy_description(policy))
     tk.Label(surface, textvariable=status, fg="white", bg="#101c28",
              font=("Segoe UI", 11, "bold"), pady=8, wraplength=950, justify="left").pack(anchor="w")
     canvas = tk.Canvas(surface, width=WIDTH, height=HEIGHT, bg="#08121e",
@@ -463,6 +573,7 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None, q
     controls = tk.Frame(surface, bg="#101c28")
     controls.pack(pady=8)
     game = None
+    teach_handoff = _TeachDemonstrationHandoff()
     pending = None
     previous = 0.0
     session = None
@@ -651,31 +762,79 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None, q
         if quality_changed is not None:
             quality_changed(summary)
 
-    def stop(reason):
+    def stop(reason, *, teach_round_completed=False):
         nonlocal game, pending, session, capture_requested_at, latest_device_control, last_device_poll_at
-        if pending is not None:
+        stopped_game = game
+        teach_game = stopped_game if getattr(stopped_game, "mode", None) == "Teach" else None
+        teach_policy = policy
+        try:
+            teach_source = input_source_category(input_session.enabled_sources)
+        except Exception:
+            teach_source = "unknown"
+
+        def finish_stop():
+            nonlocal game, pending, session, capture_requested_at
+            nonlocal latest_device_control, last_device_poll_at
+            if pending is not None:
+                try:
+                    root.after_cancel(pending)
+                except tk.TclError:
+                    pass
+                pending = None
             try:
-                root.after_cancel(pending)
+                capture_worker.invalidate()
+            except Exception as error:
+                print(f"Signal Catch capture cleanup failed: {error}", file=sys.stderr)
+            capture_requested_at = None
+            keys.clear()
+            recorded_direction_states.clear()
+            latest_device_control = None
+            last_device_poll_at = 0.0
+            try:
+                input_session.stop()
+            except Exception as error:
+                print(f"Signal Catch input release failed: {error}", file=sys.stderr)
+            if session is not None:
+                try:
+                    session.clear()
+                except Exception as error:
+                    print(f"Signal Catch observation cleanup failed: {error}", file=sys.stderr)
+                session = None
+            try:
+                input_timeline.clear()
+                timed_controls.clear()
+                reset_policy = getattr(policy, "reset", None)
+                if callable(reset_policy):
+                    reset_policy()
+            except Exception as error:
+                print(f"Signal Catch transient state cleanup failed: {error}", file=sys.stderr)
+            if embedded_mode == "Teach":
+                try:
+                    input_status.set("Inputs released. Selected sources are idle until a focused Teach round starts.")
+                except tk.TclError:
+                    pass
+            if game is not None:
+                try:
+                    status.set(reason)
+                except tk.TclError:
+                    pass
+            game = None
+
+        notification_ok = _cleanup_then_notify(
+            finish_stop,
+            lambda: teach_handoff.publish(
+                teach_game, teach_policy, demonstration_changed, teach_source,
+                completed=bool(teach_round_completed),
+            ),
+        )
+        if not notification_ok:
+            try:
+                status.set(
+                    f"{reason} Recorded Teach rows remain in memory, but the review list could not refresh. "
+                    "The notification did not change the in-memory policy."
+                )
             except tk.TclError:
                 pass
-            pending = None
-        capture_worker.invalidate()
-        capture_requested_at = None
-        keys.clear()
-        recorded_direction_states.clear()
-        latest_device_control = None
-        last_device_poll_at = 0.0
-        input_session.stop()
-        if session is not None:
-            session.clear()
-            session = None
-        input_timeline.clear()
-        timed_controls.clear()
-        if embedded_mode == "Teach":
-            input_status.set("Inputs released. Selected sources are idle until a focused Teach round starts.")
-        if game is not None:
-            status.set(reason)
-            game = None
 
     def draw():
         x, y = COURSE[game.drops], game.y
@@ -760,7 +919,9 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None, q
                 if game.mode == "Visual":
                     action = choose_action(session.control_error(observation))
                 elif game.mode == "Imitation":
-                    action = resolve_imitation_action(policy, observation.dx, observation.dy)
+                    action = resolve_imitation_action(
+                        policy, observation.dx, observation.dy, observation.captured_at,
+                    )
                 else:
                     continuous_control = (
                         timed_controls.at(observation.captured_at)
@@ -803,12 +964,22 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None, q
             scores[game.mode] = (f"{game.catches}/{game.drops}  •  {game.travel_px:.0f} px"
                                  f"  •  {game.reversals} turns  •  {game.seconds:.1f} s")
             if game.mode == "Teach":
-                policy.train()
+                try:
+                    policy.train()
+                except Exception as error:
+                    print(f"Signal Catch Teach training failed: {error}", file=sys.stderr)
                 if policy_changed is not None:
-                    policy_changed(policy, "teach_trained")
-            results.set("\n".join(f"{m}    {scores.get(m, 'No completed round')}" for m in ("Human", "Teach", "Visual", "Imitation")))
-            print(json.dumps(asdict(game)), flush=True)
-            stop("Round complete. Replay the same course in either mode.")
+                    try:
+                        policy_changed(policy, "teach_trained")
+                    except Exception as error:
+                        print(f"Signal Catch Teach state update failed: {error}", file=sys.stderr)
+            try:
+                results.set("\n".join(f"{m}    {scores.get(m, 'No completed round')}" for m in ("Human", "Teach", "Visual", "Imitation")))
+                print(json.dumps(asdict(game)), flush=True)
+            except Exception as error:
+                print(f"Signal Catch result display failed: {error}", file=sys.stderr)
+            stop("Round complete. Replay the same course in either mode.",
+                 teach_round_completed=game.mode == "Teach")
             return
         draw()
         pending = root.after(25, tick)
@@ -840,6 +1011,8 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None, q
                 policy_changed(policy, "teach_reset")
         canvas.focus_set()
         game = Round(mode)
+        if mode == "Teach":
+            teach_handoff.begin_round()
         if mode != "Human":
             session = SignalCatchSession()
             session.activate()
@@ -905,6 +1078,16 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None, q
                 if not path:
                     return
                 candidate = load_package(Path(path))
+                if requires_strategy_aware_import(candidate):
+                    messagebox.showinfo(
+                        "Use the main Windows app",
+                        "This v5 ZIP preserves per-example sources and may include an explicitly selected temporal model. "
+                        "The standalone Signal Catch window cannot preserve or choose those strategies. "
+                        "Open the ZIP in the main app under Learning data; the current model was kept.",
+                        parent=root,
+                    )
+                    status.set("Version 5 ZIP was not applied here. Open it in the main app under Learning data.")
+                    return
                 if not messagebox.askokcancel(
                     "Load demonstration",
                     f"Replace the current demonstration with {candidate.sample_count} samples? "
@@ -953,7 +1136,7 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None, q
         explainer = (
             "Teach records actions delivered to this in-app canvas. Selected local inputs are released on stop or focus loss; the image observer reads this canvas only."
             if embedded_mode == "Teach" else
-            "Imitate predicts from the local PlayStyle model. It does not send input to an external window."
+            imitation_policy_description(policy)
         )
         tk.Label(surface, text=explainer, bg="#101c28", fg="#b7cbd8",
                  wraplength=950, justify="left").pack(anchor="w", pady=(0, 4))
@@ -964,6 +1147,11 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None, q
             tk.Label(surface, textvariable=quality_status, bg="#101c28", fg="#87f4ef",
                      wraplength=950, justify="left").pack(anchor="w", pady=(0, 4))
 
+    def refresh_embedded_start_button():
+        if embedded_start_button is not None:
+            enabled = policy.ready or embedded_mode == "Teach"
+            embedded_start_button.configure(state="normal" if enabled else "disabled")
+
     def replace_policy(candidate):
         nonlocal policy
         stop("Loaded learning data; no round is running.")
@@ -971,8 +1159,7 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None, q
         publish_quality(getattr(policy, "teach_quality", None))
         scores.clear()
         results.set("")
-        if embedded_start_button is not None:
-            embedded_start_button.configure(state="normal" if policy.ready or embedded_mode == "Teach" else "disabled")
+        refresh_embedded_start_button()
         return policy
     def key_down(event):
         if event.keysym not in ("Left", "Right"):
@@ -1016,9 +1203,9 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None, q
     surface.bind("<Escape>", lambda _event: (stop("Stopped"), "break")[1])
     controller = EmbeddedPlayController(
         surface, embedded_mode, policy, start, stop, replace_policy,
+        refresh_embedded_start_button,
     )
-    if embedded_start_button is not None and embedded_mode == "Imitation" and not policy.ready:
-        embedded_start_button.configure(state="disabled")
+    refresh_embedded_start_button()
     return controller
 
 
