@@ -26,11 +26,11 @@
   <link rel="stylesheet" href="assets/site.css?v=20261212-locale-announcement-1">
   <link rel="stylesheet" href="assets/action-comparison.css">
   <link rel="stylesheet" href="assets/local-image-lens.css">
-  <script type="module" src="assets/i18n-boot.js?v=20261212-locale-announcement-1"></script>
+  <script type="module" src="assets/i18n-boot.js?v=20261213-mobile-nav-locale-1"></script>
   <!-- OpenAI-Codex_links -->
   <link rel="stylesheet" href="assets/legal-links.css">
   <link rel="stylesheet" href="assets/privacy.css">
-  <script src="assets/privacy.js"></script>
+  <script defer src="assets/privacy.js"></script>
 </head>
 <body>
   <!-- Page plan: software documentation; candy-on-black palette with cyan signals and Chivo type shared with the home page. -->
@@ -42,7 +42,7 @@
     <button class="site-nav-toggle" type="button" aria-controls="site-nav" aria-expanded="false" aria-label="Open navigation"><svg viewBox="0 0 18 18" aria-hidden="true"><path d="M2 5h14M2 9h14M2 13h14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg></button>
     <div class="theme-picker" hidden><label for="theme-select">Appearance</label><select id="theme-select" aria-label="Appearance"><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select></div>
   </div></header>
-  <main id="main" class="guide-main wrap">
+  <main id="main" class="guide-main wrap" tabindex="-1">
     <div class="guide-heading"><a class="back-link" href="./">← Back to the project</a><p class="eyebrow">User guide</p><h1>How to use ShadowPlayer.</h1><p>ShadowPlayer remains an early-stage project. This guide covers the published worker and host prototypes, synthetic tools, and browser-only website demonstrations; it does not describe a complete desktop application.</p></div>
     <div class="guide-layout">
       <aside class="guide-aside" aria-label="Guide navigation"><p>On this page</p><button class="doc-search-trigger" type="button" data-doc-search-open aria-haspopup="dialog" aria-controls="doc-search-dialog" aria-expanded="false" aria-keyshortcuts="Control+K Meta+K" hidden><span aria-hidden="true">⌕</span><span>Search docs</span><kbd>Ctrl / ⌘ K</kbd></button><nav><a href="#overview">Overview</a><a href="#python-worker">Python worker commands</a><a href="#dotnet-host">.NET host</a><a href="#data-export">Data export</a><a href="#game-adapter">Game adapter</a><a href="#action-comparison">Action comparison</a><a href="#limitations">Current limitations</a></nav></aside>

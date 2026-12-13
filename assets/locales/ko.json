@@ -1253,7 +1253,14 @@
     "Load sample ZIP": "샘플 ZIP 불러오기",
     "The built-in sample manifest and data passed validation. Loading replaces only this root’s sample learning data.": "기본 제공 예제의 manifest와 데이터가 검증되었습니다. 불러오면 이 루트의 샘플 학습 데이터만 교체됩니다.",
     "Save and load": "저장 후 불러오기",
-    "Folder tree width": "폴더 트리 너비"
+    "Folder tree width": "폴더 트리 너비",
+    "Game Monitor": "게임 모니터",
+    "Learning and AI": "학습 및 AI",
+    "Safety and scope": "안전 및 범위",
+    "Help mode": "도움말 모드",
+    "Turn on Help mode to highlight controls with guides.": "도움말 모드를 켜면 기능 안내가 있는 컨트롤이 강조 표시됩니다.",
+    "Help mode is off.": "도움말 모드가 꺼져 있습니다.",
+    "Help mode is on. Select a highlighted control to open its feature guide.": "도움말 모드가 켜져 있습니다. 강조 표시된 컨트롤을 선택하면 기능 안내가 열립니다."
   },
   "signature": "OpenAI-Codex"
 }

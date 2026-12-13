@@ -1254,6 +1254,13 @@
     "Load sample ZIP": "Wczytaj przykładowy ZIP",
     "The built-in sample manifest and data passed validation. Loading replaces only this root’s sample learning data.": "Manifest i dane wbudowanego przykładu zostały sprawdzone. Wczytanie zastąpi tylko przykładowe dane uczenia w tym katalogu głównym.",
     "Save and load": "Zapisz i wczytaj",
-    "Folder tree width": "Szerokość drzewa folderów"
+    "Folder tree width": "Szerokość drzewa folderów",
+    "Game Monitor": "Monitor gry",
+    "Learning and AI": "Uczenie i AI",
+    "Safety and scope": "Bezpieczeństwo i zakres",
+    "Help mode": "Tryb pomocy",
+    "Turn on Help mode to highlight controls with guides.": "Włącz tryb pomocy, aby wyróżnić elementy z przypisanymi instrukcjami.",
+    "Help mode is off.": "Tryb pomocy jest wyłączony.",
+    "Help mode is on. Select a highlighted control to open its feature guide.": "Tryb pomocy jest włączony. Wybierz wyróżniony element, aby otworzyć instrukcję."
   }
 }

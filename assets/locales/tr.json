@@ -1254,6 +1254,13 @@
     "Load sample ZIP": "Örnek ZIP'i yükle",
     "The built-in sample manifest and data passed validation. Loading replaces only this root’s sample learning data.": "Yerleşik örneğin manifesti ve verileri doğrulandı. Yükleme yalnızca bu kökün örnek öğrenme verilerini değiştirir.",
     "Save and load": "Kaydet ve yükle",
-    "Folder tree width": "Klasör ağacı genişliği"
+    "Folder tree width": "Klasör ağacı genişliği",
+    "Game Monitor": "Oyun monitörü",
+    "Learning and AI": "Öğrenme ve yapay zekâ",
+    "Safety and scope": "Güvenlik ve kapsam",
+    "Help mode": "Yardım modu",
+    "Turn on Help mode to highlight controls with guides.": "Kılavuzu bulunan denetimleri vurgulamak için yardım modunu açın.",
+    "Help mode is off.": "Yardım modu kapalı.",
+    "Help mode is on. Select a highlighted control to open its feature guide.": "Yardım modu açık. Kılavuzu açmak için vurgulanan bir denetimi seçin."
   }
 }

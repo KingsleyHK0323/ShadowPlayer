@@ -8,10 +8,13 @@
   <meta name="author" content="OpenAI-Codex">
   <meta name="description" content="A local visual demonstration of the ShadowPlayer Teach interface.">
   <title>ShadowPlayer</title>
-  <link rel="stylesheet" href="app.css?v=20261212-locale-announcement-1">
-  <link rel="stylesheet" href="feature-pages.css">
+  <link rel="stylesheet" href="app.css?v=20261213-app-ui-windows-alignment-1">
+  <link rel="stylesheet" href="feature-pages.css?v=20261213-app-ui-windows-alignment-1">
+  <link rel="stylesheet" href="mobile-nav.css?v=20261213-mobile-nav-locale-1">
+  <script type="module" src="mobile-nav.mjs?v=20261213-mobile-nav-locale-1"></script>
   <script src="feature-pages.js" defer></script>
-  <script type="module" src="../assets/i18n-boot.js?v=20261212-locale-announcement-1"></script>
+  <script type="module" src="../assets/i18n-boot.js?v=20261213-mobile-nav-locale-1"></script>
+  <script type="module" src="help-mode.mjs?v=20261213-help-mode-1"></script>
   <!-- OpenAI-Codex -->
 </head>
 <body data-locale-flow data-feature-screen="teach">
@@ -20,11 +23,22 @@
     <a class="skip-link" href="#screen-main">Skip to content</a>
     <div class="feature-shell">
       <aside class="feature-sidebar">
-        <a class="feature-brand" href="index.html"><img src="../assets/brand/shadowplayer-app-icon-96.png" alt="" width="34" height="34"><span>ShadowPlayer</span></a>
-        <nav class="feature-app-menu" aria-label="Home navigation">
-          <a href="index.html">Home</a><a href="monitor.html">Observe</a><a href="teach.html" aria-current="page">Teach</a><a href="imitate.html">Imitate</a><a href="ai-assist.html" aria-label="AI assist, optional">AI assist</a><a href="learning-data.html">Learning data</a>
+        <div class="feature-sidebar-heading">
+          <a class="feature-brand" href="index.html"><img src="../assets/brand/shadowplayer-app-icon-96.png" alt="" width="34" height="34"><span>ShadowPlayer</span></a>
+          <button class="mobile-nav-toggle" type="button" data-mobile-nav-toggle aria-controls="feature-app-menu" aria-expanded="false" aria-label="Menu">
+            <span class="mobile-nav-glyph" aria-hidden="true">☰</span><span data-mobile-nav-label>Menu</span>
+          </button>
+        </div>
+        <nav class="feature-app-menu mobile-nav-panel" id="feature-app-menu" aria-label="Home navigation">
+          <a href="index.html">Home</a><a href="monitor.html" data-help-guide="nav-observe">Game Monitor</a><a href="teach.html" aria-current="page" data-help-guide="nav-teach">Teach</a><a href="imitate.html" data-help-guide="nav-imitate">Imitate</a><a href="ai-assist.html" aria-label="AI assist, optional" data-help-guide="nav-ai">AI assist</a><a href="learning-data.html" data-help-guide="nav-data">Learning data</a>
         </nav>
-        <a class="feature-guide-link" data-feature="nav-teach" href="../features/nav-teach.html">Open feature guide</a>
+        <details class="app-settings feature-settings">
+          <summary><span aria-hidden="true">⚙</span><span>Settings</span></summary>
+          <label class="help-mode-label"><input type="checkbox" data-help-mode aria-describedby="help-mode-instructions"><span>Help mode</span></label>
+          <p class="help-mode-status" id="help-mode-instructions" data-help-status role="status" aria-live="polite">Turn on Help mode to highlight controls with guides.</p>
+          <a class="feature-guide-link" data-feature="nav-teach" href="../features/nav-teach.html">Open feature guide</a>
+          <a href="../legal.html#cookies">Cookie policy</a>
+        </details>
       </aside>
       <main class="feature-main" id="screen-main" tabindex="-1">
         <div class="feature-locale-row"><p>Preview links open feature guides; they do not operate the Windows application.</p><div class="locale-host" data-locale-host></div></div>
@@ -32,9 +46,9 @@
         <section class="feature-workspace teach-workspace" aria-labelledby="teach-title">
           <div class="feature-workspace-heading"><h2 id="teach-title">Recorded action sequence</h2><p class="feature-state" data-teach-status role="status" aria-live="polite">No sample actions yet.</p></div>
           <div class="feature-controls" role="group" aria-label="Demonstration controls">
-            <button class="button button--primary" type="button" data-teach-start>Start demonstration</button>
-            <button class="button button--secondary" type="button" data-teach-stop disabled>Stop demonstration</button>
-            <button class="button button--quiet" type="button" data-teach-clear>Clear sequence</button>
+            <button class="button button--primary" type="button" data-teach-start data-help-guide="record-demonstration">Start demonstration</button>
+            <button class="button button--secondary" type="button" data-teach-stop data-help-guide="record-demonstration" disabled>Stop demonstration</button>
+            <button class="button button--quiet" type="button" data-teach-clear data-help-guide="record-demonstration">Clear sequence</button>
           </div>
           <div class="teach-layout">
             <div class="teach-scene" aria-label="Illustrative Signal Catch scene. No game is connected.">
@@ -45,9 +59,9 @@
             <section class="teach-action-panel" aria-labelledby="teach-actions-title">
               <h3 id="teach-actions-title">Add a sample action</h3>
               <div class="teach-action-buttons">
-                <button class="button button--quiet" type="button" data-teach-action="Move right" disabled>Move right</button>
-                <button class="button button--quiet" type="button" data-teach-action="Jump" disabled>Jump</button>
-                <button class="button button--quiet" type="button" data-teach-action="Interact" disabled>Interact</button>
+                <button class="button button--quiet" type="button" data-teach-action="Move right" data-help-guide="record-demonstration" disabled>Move right</button>
+                <button class="button button--quiet" type="button" data-teach-action="Jump" data-help-guide="record-demonstration" disabled>Jump</button>
+                <button class="button button--quiet" type="button" data-teach-action="Interact" data-help-guide="record-demonstration" disabled>Interact</button>
               </div>
               <ol class="teach-action-list" data-teach-list aria-label="Recorded action sequence" aria-live="off"><li class="teach-empty">No sample actions yet.</li></ol>
             </section>

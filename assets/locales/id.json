@@ -1253,7 +1253,14 @@
     "Load sample ZIP": "Muat ZIP contoh",
     "The built-in sample manifest and data passed validation. Loading replaces only this root’s sample learning data.": "Manifest dan data contoh bawaan telah divalidasi. Pemuatan hanya mengganti data pembelajaran contoh pada folder akar ini.",
     "Save and load": "Simpan dan muat",
-    "Folder tree width": "Lebar pohon folder"
+    "Folder tree width": "Lebar pohon folder",
+    "Game Monitor": "Monitor permainan",
+    "Learning and AI": "Pembelajaran dan AI",
+    "Safety and scope": "Keamanan dan cakupan",
+    "Help mode": "Mode bantuan",
+    "Turn on Help mode to highlight controls with guides.": "Aktifkan mode bantuan untuk menyorot kontrol yang memiliki panduan.",
+    "Help mode is off.": "Mode bantuan nonaktif.",
+    "Help mode is on. Select a highlighted control to open its feature guide.": "Mode bantuan aktif. Pilih kontrol yang disorot untuk membuka panduannya."
   },
   "signature": "OpenAI-Codex"
 }

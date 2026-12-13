@@ -1253,7 +1253,14 @@
     "Load sample ZIP": "Загрузить пример ZIP",
     "The built-in sample manifest and data passed validation. Loading replaces only this root’s sample learning data.": "Манифест и данные встроенного примера проверены. Загрузка заменит только примеры обучения в этой корневой папке.",
     "Save and load": "Сохранить и загрузить",
-    "Folder tree width": "Ширина дерева папок"
+    "Folder tree width": "Ширина дерева папок",
+    "Game Monitor": "Игровой монитор",
+    "Learning and AI": "Обучение и ИИ",
+    "Safety and scope": "Безопасность и область действия",
+    "Help mode": "Режим справки",
+    "Turn on Help mode to highlight controls with guides.": "Включите режим справки, чтобы выделить элементы с руководствами.",
+    "Help mode is off.": "Режим справки выключен.",
+    "Help mode is on. Select a highlighted control to open its feature guide.": "Режим справки включён. Выберите выделенный элемент, чтобы открыть руководство."
   },
   "signature": "OpenAI-Codex"
 }

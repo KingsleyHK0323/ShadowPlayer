@@ -22,7 +22,7 @@
   <link rel="icon" href="assets/brand/shadowplayer-app-icon-96.png" type="image/png" sizes="96x96">
   <link rel="apple-touch-icon" href="assets/brand/shadowplayer-app-icon.png">
   <meta name="theme-color" content="#000000">
-  <link rel="stylesheet" href="assets/system.css?v=20261212-locale-announcement-1">
+  <link rel="stylesheet" href="assets/system.css?v=20261213-mobile-nav-locale-1">
   <link rel="stylesheet" href="assets/ui/cards.css">
   <link rel="stylesheet" href="assets/motion/motion.css">
   <link rel="stylesheet" href="assets/backgrounds/backgrounds.css">
@@ -54,9 +54,9 @@
   <!-- OpenAI-Codex_links -->
   <link rel="stylesheet" href="assets/legal-links.css">
   <link rel="stylesheet" href="assets/privacy.css">
-  <script src="assets/privacy.js"></script>
+  <script defer src="assets/privacy.js"></script>
 </head>
-<body>
+<body data-locale-flow>
   <!-- Page plan: software; candy-on-black palette with cyan signal accents; Chivo and Chivo Mono; statement hero; model-goal hub and host-worker sync diagrams. -->
   <!-- Modified by: OpenAI-Codex, OpenAI-Codex_footer -->
   <header class="nav nav--centre nav--home">
@@ -81,12 +81,12 @@
     </div>
   </header>
 
-  <main id="top">
+  <main id="top" tabindex="-1">
     <section class="hero hero--statement bg-horizon" data-enter style="--h: 1; --hm: 1" aria-labelledby="hero-h">
       <div class="wrap">
         <div class="hero-text hero__in">
           <div>
-            <h1 id="hero-h">AI gameplay assistant for gamers</h1>
+            <h1 id="hero-h" data-i18n-key="AI gameplay assistant for gamers">AI gameplay assistant for gamers</h1>
             <p class="hero__lead">ShadowPlayer explores player-led gameplay learning with optional AI assistance. Prototypes are available, but no complete application, live model, or game compatibility has been verified.</p>
             <div class="btn-row">
               <a class="btn btn--primary" href="#route-demo">Train your shadow</a>
@@ -107,7 +107,7 @@
       <img src="assets/brand/shadowplayer-banner-1600.jpg" width="1600" height="533" alt="The ShadowPlayer logo and wordmark beside a cyan jump path between two platforms." loading="eager" fetchpriority="high" decoding="async">
     </figure>
 
-    <section class="section" id="approach" style="--h: 1; --hm: 2" aria-labelledby="approach-h">
+    <section class="section" id="approach" style="--h: 1" aria-labelledby="approach-h">
       <div class="wrap">
         <div class="section-head">
           <h2 id="approach-h">Current development status</h2>
@@ -132,7 +132,7 @@
       </div>
     </section>
 
-    <section class="section ground-surface" id="status" style="--h: 1; --hm: 2" aria-labelledby="status-h">
+    <section class="section ground-surface" id="status" style="--h: 1" aria-labelledby="status-h">
       <div class="wrap">
         <div class="section-head">
           <h2 id="status-h">Host and worker status</h2>
@@ -154,7 +154,7 @@
       </div>
     </section>
 
-    <section class="section route-demo-section" id="route-demo" style="--h: 1; --hm: 2" aria-labelledby="route-demo-h">
+    <section class="section route-demo-section" id="route-demo" style="--h: 1" aria-labelledby="route-demo-h">
       <div class="wrap">
         <div class="section-head">
           <p class="eyebrow">Interactive demonstration</p>
@@ -211,7 +211,7 @@
       </div>
     </section>
 
-    <section class="section" id="docs" style="--h: 1; --hm: 2" aria-labelledby="docs-h">
+    <section class="section" id="docs" style="--h: 1" aria-labelledby="docs-h">
       <div class="wrap">
         <div class="section-head">
           <h2 id="docs-h">Project documentation</h2>
@@ -248,7 +248,7 @@
     </section>
   </main>
 
-  <footer class="footer closing footer--dark" id="contact" style="--h: 1; --hm: 2" aria-labelledby="close-h">
+  <footer class="footer closing footer--dark" id="contact" style="--h: 1" aria-labelledby="close-h">
     <div class="wrap">
       <div class="closing__cta close--type">
         <div class="section-head">
@@ -289,6 +289,6 @@
     </div>
   </footer>
 
-  <script type="module" src="assets/i18n-boot.js?v=20261212-locale-announcement-1"></script>
+  <script type="module" src="assets/i18n-boot.js?v=20261213-mobile-nav-locale-1"></script>
 </body>
 </html>

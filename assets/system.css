@@ -262,17 +262,19 @@ main > :is(section, .section).g2 > :is(.wrap, .container) > :is(.group, .fill) {
      check then asks for --hm: 2 or less content); a fixed height would lay its last rows over the next
      section, the fault the phone shots showed most (a list under the closing heading and its button) */
   main > :is(section, .section):not(.hero, .section--hero), footer.closing {
-    height: auto; min-height: calc(var(--hm, var(--h, 1)) * 100vh); min-height: calc(var(--hm, var(--h, 1)) * 100lvh);
+    height: auto; min-height: 0;
   }
   /* one grid row at least the screens tall that grows with the .wrap's content: the .wrap is stretched to
      it, so its .fill and its two groups still share a definite height */
   /* (at no weight, as on the tablet: a page's own section.desk-only { display: none } still hides it) */
   :where(main > :is(section, .section):not(.hero, .section--hero):has(> :is(.wrap, .container)), footer.closing) {
-    display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: 1fr; grid-auto-rows: auto;
+    display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto; grid-auto-rows: auto;
   }
-  main > :is(section, .section):not(.hero, .section--hero) > :is(.wrap, .container), footer.closing > .wrap { height: auto; }
+  main > :is(section, .section):not(.hero, .section--hero) > :is(.wrap, .container), footer.closing > .wrap { height: auto; min-height: 0; }
   main > :is(section, .section).g2m, footer.closing.g2m { --hm: 2; }
-  main > :is(section, .section).g2m > :is(.wrap, .container), footer.closing.g2m > .wrap { display: grid; grid-template-rows: minmax(0, 1fr) minmax(0, 1fr); row-gap: calc(var(--padt) + var(--padb) + var(--bar)); }
+  main > :is(section, .section).g2m > :is(.wrap, .container), footer.closing.g2m > .wrap { display: flex; flex-direction: column; grid-template-rows: auto; row-gap: var(--s-6); }
+  main > :is(section, .section) > .wrap > .fill, .group > .fill { flex: 0 1 auto; min-height: 0; }
+  .grid.fill > .frame--fill, .frame--fill { height: auto; min-height: 0; }
   /* stacked in one, the two groups keep the open cards' 32px, so the first group's last panel never meets
      the next card's title */
   main > :is(section, .section).g2:not(.g2m) > :is(.wrap, .container) { display: flex; row-gap: var(--s-6); }
@@ -1039,9 +1041,9 @@ footer.closing.g2 > .wrap { grid-template-rows: minmax(0, 1fr) minmax(0, 1fr); }
 /* a phone: a close with a photograph takes a screen of its own (the photograph fills what the words
    leave) and the links the next; a close in type stays one screen with its links */
 @media (max-width: 639px) {
-  footer.closing:has(> .wrap > .closing__cta > .close__media) { --hm: 2; }
-  footer.closing:has(> .wrap > .closing__cta > .close__media) > .wrap { grid-template-rows: minmax(0, 1fr) minmax(0, 1fr); row-gap: calc(var(--padt) + var(--padb) + var(--bar)); }
-  footer.closing:has(> .wrap > .closing__cta > .close__media) .closing__links { align-self: start; }
+  footer.closing:has(> .wrap > .closing__cta > .close__media) { --hm: 1; }
+  footer.closing:has(> .wrap > .closing__cta > .close__media) > .wrap { display: flex; flex-direction: column; grid-template-rows: auto; row-gap: var(--s-7); }
+  footer.closing:has(> .wrap > .closing__cta > .close__media) .closing__links { align-self: stretch; }
 }
 @media (max-width: 639px) {
   footer.closing > .wrap { row-gap: var(--s-7); }

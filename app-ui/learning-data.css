@@ -138,6 +138,8 @@ body[data-learning-data] [hidden] { display: none !important; }
   body[data-learning-data] .ld-editor-content { grid-template-columns: 28px minmax(0, 1fr); }
   body[data-learning-data] .ld-line-numbers { font-size: 10px; }
   body[data-learning-data] .ld-editor-text { padding: 8px; font-size: 10px; }
+  body[data-learning-data] .ld-root-button, body[data-learning-data] .ld-tree-item,
+  body[data-learning-data] .ld-folder-node > summary, body[data-learning-data] .ld-export-options label { min-height: 44px; }
 }
 @media (prefers-reduced-motion: reduce) {
   body[data-learning-data] *, body[data-learning-data] *::before, body[data-learning-data] *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; transition-duration: .01ms !important; }

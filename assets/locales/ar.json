@@ -1254,6 +1254,13 @@
     "Load sample ZIP": "تحميل ملف ZIP النموذجي",
     "The built-in sample manifest and data passed validation. Loading replaces only this root’s sample learning data.": "تم التحقق من البيان والبيانات في المثال المضمن. سيستبدل التحميل بيانات التعلّم النموذجية في هذا المجلد الجذر فقط.",
     "Save and load": "حفظ وتحميل",
-    "Folder tree width": "عرض شجرة المجلدات"
+    "Folder tree width": "عرض شجرة المجلدات",
+    "Game Monitor": "مراقبة اللعبة",
+    "Learning and AI": "التعلّم والذكاء الاصطناعي",
+    "Safety and scope": "السلامة والنطاق",
+    "Help mode": "وضع المساعدة",
+    "Turn on Help mode to highlight controls with guides.": "فعّل وضع المساعدة لإبراز عناصر التحكم المرتبطة بأدلة الميزات.",
+    "Help mode is off.": "وضع المساعدة متوقف.",
+    "Help mode is on. Select a highlighted control to open its feature guide.": "وضع المساعدة مفعّل. اختر عنصر تحكم مميزًا لفتح دليله."
   }
 }

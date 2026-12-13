@@ -24,11 +24,11 @@
   <link rel="icon" href="assets/brand/shadowplayer-app-icon-96.png" type="image/png" sizes="96x96">
   <link rel="apple-touch-icon" href="assets/brand/shadowplayer-app-icon.png">
   <link rel="stylesheet" href="assets/site.css?v=20261212-locale-announcement-1">
-  <script type="module" src="assets/i18n-boot.js?v=20261212-locale-announcement-1"></script>
+  <script type="module" src="assets/i18n-boot.js?v=20261213-mobile-nav-locale-1"></script>
   <!-- OpenAI-Codex_links -->
   <link rel="stylesheet" href="assets/legal-links.css">
   <link rel="stylesheet" href="assets/privacy.css">
-  <script src="assets/privacy.js"></script>
+  <script defer src="assets/privacy.js"></script>
 </head>
 <body>
   <!-- Page plan: software documentation; candy-on-black palette with cyan signals and Chivo type shared with the home page. -->
@@ -40,7 +40,7 @@
     <button class="site-nav-toggle" type="button" aria-controls="site-nav" aria-expanded="false" aria-label="Open navigation"><svg viewBox="0 0 18 18" aria-hidden="true"><path d="M2 5h14M2 9h14M2 13h14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg></button>
     <div class="theme-picker" hidden><label for="theme-select">Appearance</label><select id="theme-select" aria-label="Appearance"><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select></div>
   </div></header>
-  <main id="main" class="guide-main wrap">
+  <main id="main" class="guide-main wrap" tabindex="-1">
     <div class="guide-heading"><a class="back-link" href="./">← Back to the project</a><p class="eyebrow">API reference</p><h1>ShadowPlayer API reference.</h1><p>Command-line interfaces and Python APIs for the worker, export tool, game adapter, and .NET host prototypes.</p></div>
     <div class="guide-layout">
       <aside class="guide-aside" aria-label="Guide navigation"><p>On this page</p><button class="doc-search-trigger" type="button" data-doc-search-open aria-haspopup="dialog" aria-controls="doc-search-dialog" aria-expanded="false" aria-keyshortcuts="Control+K Meta+K" hidden><span aria-hidden="true">⌕</span><span>Search docs</span><kbd>Ctrl / ⌘ K</kbd></button><nav><a href="#worker-cli">Python worker CLI (worker.py)</a><a href="#export-cli">Export data CLI (export_data.py)</a><a href="#game-adapter-api">Game adapter API (game_adapter.py)</a><a href="#mock-app">Mock app CLI (mock_app.py)</a><a href="#dotnet-host-cli">.NET host CLI</a></nav></aside>

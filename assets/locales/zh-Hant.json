@@ -1253,7 +1253,14 @@
     "Load sample ZIP": "載入示例 ZIP",
     "The built-in sample manifest and data passed validation. Loading replaces only this root’s sample learning data.": "內建示例的 manifest 與資料已通過驗證。載入只會取代此根目錄的示例學習資料。",
     "Save and load": "儲存並載入",
-    "Folder tree width": "資料夾樹寬度"
+    "Folder tree width": "資料夾樹寬度",
+    "Game Monitor": "遊戲監控",
+    "Learning and AI": "學習與 AI",
+    "Safety and scope": "安全與範圍",
+    "Help mode": "說明模式",
+    "Turn on Help mode to highlight controls with guides.": "開啟說明模式，標示可查看功能指南的控制項。",
+    "Help mode is off.": "說明模式已關閉。",
+    "Help mode is on. Select a highlighted control to open its feature guide.": "說明模式已開啟。選取已標示的控制項以開啟功能指南。"
   },
   "modifiedBy": "OpenAI-Codex"
 }

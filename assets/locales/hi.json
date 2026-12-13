@@ -1254,6 +1254,13 @@
     "Load sample ZIP": "नमूना ZIP लोड करें",
     "The built-in sample manifest and data passed validation. Loading replaces only this root’s sample learning data.": "अंतर्निहित उदाहरण के मैनिफ़ेस्ट और डेटा का सत्यापन हो चुका है। लोड करने पर केवल इस मूल फ़ोल्डर का नमूना लर्निंग डेटा बदलेगा।",
     "Save and load": "सहेजें और लोड करें",
-    "Folder tree width": "फ़ोल्डर ट्री की चौड़ाई"
+    "Folder tree width": "फ़ोल्डर ट्री की चौड़ाई",
+    "Game Monitor": "गेम मॉनिटर",
+    "Learning and AI": "सीखना और AI",
+    "Safety and scope": "सुरक्षा और दायरा",
+    "Help mode": "सहायता मोड",
+    "Turn on Help mode to highlight controls with guides.": "गाइड वाले नियंत्रणों को हाइलाइट करने के लिए सहायता मोड चालू करें।",
+    "Help mode is off.": "सहायता मोड बंद है।",
+    "Help mode is on. Select a highlighted control to open its feature guide.": "सहायता मोड चालू है। गाइड खोलने के लिए हाइलाइट किए गए नियंत्रण को चुनें।"
   }
 }

@@ -81,6 +81,10 @@ function nav() {
     nav.classList.toggle('is-open', open);
     document.body.classList.toggle('nav-locked', open);
     if (toggle) { toggle.setAttribute('aria-expanded', String(open)); toggle.setAttribute('aria-label', text(open ? 'Close navigation' : 'Open navigation')); toggle.innerHTML = open ? cross : bars; }
+    if (open) requestAnimationFrame(() => {
+      if (!nav.classList.contains('is-open')) return;
+      nav.querySelector('.nav__links a[href]')?.focus({ preventScroll: true });
+    });
   };
   setOpen(nav.classList.contains('is-open'));
   window.addEventListener('shadowplayer:localechange', () => {

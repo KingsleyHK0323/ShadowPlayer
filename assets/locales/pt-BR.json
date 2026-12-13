@@ -1253,7 +1253,14 @@
     "Load sample ZIP": "Carregar ZIP de exemplo",
     "The built-in sample manifest and data passed validation. Loading replaces only this root’s sample learning data.": "O manifesto e os dados do exemplo integrado foram validados. O carregamento substitui apenas os dados de aprendizado de exemplo desta raiz.",
     "Save and load": "Salvar e carregar",
-    "Folder tree width": "Largura da árvore de pastas"
+    "Folder tree width": "Largura da árvore de pastas",
+    "Game Monitor": "Monitor do jogo",
+    "Learning and AI": "Aprendizado e IA",
+    "Safety and scope": "Segurança e escopo",
+    "Help mode": "Modo de ajuda",
+    "Turn on Help mode to highlight controls with guides.": "Ative o modo de ajuda para destacar os controles com um guia.",
+    "Help mode is off.": "O modo de ajuda está desativado.",
+    "Help mode is on. Select a highlighted control to open its feature guide.": "O modo de ajuda está ativado. Selecione um controle destacado para abrir o guia."
   },
   "modifiedBy": "OpenAI-Codex"
 }

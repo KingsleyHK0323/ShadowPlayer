@@ -1252,7 +1252,14 @@
     "Load sample ZIP": "Beispiel-ZIP laden",
     "The built-in sample manifest and data passed validation. Loading replaces only this root’s sample learning data.": "Das Manifest und die Daten des integrierten Beispiels wurden geprüft. Beim Laden werden nur die Beispieldaten dieses Stammordners ersetzt.",
     "Save and load": "Speichern und laden",
-    "Folder tree width": "Breite des Ordnerbaums"
+    "Folder tree width": "Breite des Ordnerbaums",
+    "Game Monitor": "Spielmonitor",
+    "Learning and AI": "Lernen und KI",
+    "Safety and scope": "Sicherheit und Umfang",
+    "Help mode": "Hilfemodus",
+    "Turn on Help mode to highlight controls with guides.": "Aktiviere den Hilfemodus, um Bedienelemente mit Funktionsanleitungen hervorzuheben.",
+    "Help mode is off.": "Der Hilfemodus ist ausgeschaltet.",
+    "Help mode is on. Select a highlighted control to open its feature guide.": "Der Hilfemodus ist eingeschaltet. Wähle ein hervorgehobenes Bedienelement, um die Anleitung zu öffnen."
   },
   "signature": "OpenAI-Codex",
   "modifiedBy": "OpenAI-Codex"

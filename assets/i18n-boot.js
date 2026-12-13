@@ -1,13 +1,13 @@
-import { initI18n } from "./i18n.js?v=20261212-locale-announcement-1";
+import { initI18n } from "./i18n.js?v=20261213-mobile-nav-locale-1";
 
 await initI18n();
 
 const isHome = Boolean(document.querySelector("[data-route-demo]"));
 if (isHome) {
-  await import("./home-interactions.js");
+  await import("./home-interactions.js?v=20261213-home-headline-1");
   await import("./route-learning-model.js");
   await import("./route-demo.js");
-  await import("./system.js");
+  await import("./system.js?v=20261213-nav-focus-1");
   await import("./motion/motion.js");
   await import("./layout/layout.js");
   await import("./diagrams/mount.js");

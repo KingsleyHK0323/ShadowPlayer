@@ -1253,7 +1253,14 @@
     "Load sample ZIP": "加载示例 ZIP",
     "The built-in sample manifest and data passed validation. Loading replaces only this root’s sample learning data.": "内置示例的 manifest 和数据已通过验证。加载只会替换此根目录的示例学习数据。",
     "Save and load": "保存并加载",
-    "Folder tree width": "文件夹树宽度"
+    "Folder tree width": "文件夹树宽度",
+    "Game Monitor": "游戏监控",
+    "Learning and AI": "学习与 AI",
+    "Safety and scope": "安全与范围",
+    "Help mode": "帮助模式",
+    "Turn on Help mode to highlight controls with guides.": "开启帮助模式以标示可查看功能指南的控件。",
+    "Help mode is off.": "帮助模式已关闭。",
+    "Help mode is on. Select a highlighted control to open its feature guide.": "帮助模式已开启。选择已标示的控件以打开功能指南。"
   },
   "signature": "OpenAI-Codex"
 }

@@ -1254,6 +1254,13 @@
     "Load sample ZIP": "โหลด ZIP ตัวอย่าง",
     "The built-in sample manifest and data passed validation. Loading replaces only this root’s sample learning data.": "ตรวจสอบ manifest และข้อมูลของตัวอย่างในตัวแล้ว การโหลดจะแทนที่เฉพาะข้อมูลการเรียนรู้ตัวอย่างของรูทนี้",
     "Save and load": "บันทึกและโหลด",
-    "Folder tree width": "ความกว้างของแผนผังโฟลเดอร์"
+    "Folder tree width": "ความกว้างของแผนผังโฟลเดอร์",
+    "Game Monitor": "จอภาพเกม",
+    "Learning and AI": "การเรียนรู้และ AI",
+    "Safety and scope": "ความปลอดภัยและขอบเขต",
+    "Help mode": "โหมดช่วยเหลือ",
+    "Turn on Help mode to highlight controls with guides.": "เปิดโหมดช่วยเหลือเพื่อเน้นตัวควบคุมที่มีคู่มือฟีเจอร์",
+    "Help mode is off.": "ปิดโหมดช่วยเหลือแล้ว",
+    "Help mode is on. Select a highlighted control to open its feature guide.": "เปิดโหมดช่วยเหลือแล้ว เลือกตัวควบคุมที่ไฮไลต์เพื่อเปิดคู่มือฟีเจอร์"
   }
 }

@@ -149,4 +149,11 @@
   .home-policy-bar { padding: 8px 10px; gap: 5px; }
   .home-policy-bar nav { gap: 0 9px; }
 }
+@media (max-width: 720px) {
+  .home-window { min-height: 100vh; }
+  .home-shell { min-height: 0; }
+  .home-locale-row { min-height: 44px; }
+  .home-locale-row > p { display: none; }
+  .home-settings > summary { min-height: 44px; }
+}
 /* Modified by: OpenAI-Codex */

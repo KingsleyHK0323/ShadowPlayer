@@ -8,10 +8,13 @@
   <meta name="author" content="OpenAI-Codex">
   <meta name="description" content="ShadowPlayer">
   <title>ShadowPlayer</title>
-  <link rel="stylesheet" href="app.css?v=20261212-locale-announcement-1">
-  <link rel="stylesheet" href="home.css">
+  <link rel="stylesheet" href="app.css?v=20261213-app-ui-windows-alignment-1">
+  <link rel="stylesheet" href="home.css?v=20261213-app-ui-windows-alignment-1">
+  <link rel="stylesheet" href="mobile-nav.css?v=20261213-mobile-nav-locale-1">
+  <script type="module" src="mobile-nav.mjs?v=20261213-mobile-nav-locale-1"></script>
   <script src="home.js" defer></script>
-  <script type="module" src="../assets/i18n-boot.js?v=20261212-locale-announcement-1"></script>
+  <script type="module" src="../assets/i18n-boot.js?v=20261213-mobile-nav-locale-1"></script>
+  <script type="module" src="help-mode.mjs?v=20261213-help-mode-1"></script>
   <!-- OpenAI-Codex -->
 </head>
 <body data-locale-flow>
@@ -38,41 +41,46 @@
             <img src="../assets/brand/shadowplayer-app-icon-96.png" alt="" width="42" height="42">
             <span>ShadowPlayer</span>
           </a>
+          <button class="mobile-nav-toggle" type="button" data-mobile-nav-toggle aria-controls="home-menu" aria-expanded="false" aria-label="Menu">
+            <span class="mobile-nav-glyph" aria-hidden="true">☰</span><span data-mobile-nav-label>Menu</span>
+          </button>
           <a class="home-profile-link" href="https://github.com/KingsleyHK0323" target="_blank" rel="noopener noreferrer" aria-label="KingsleyHK0323 GitHub profile">
             <span>KingsleyHK0323</span>
             <span aria-hidden="true">↗</span>
           </a>
         </div>
 
-        <nav class="home-menu" aria-label="Home navigation">
+        <nav class="home-menu mobile-nav-panel" id="home-menu" aria-label="Home navigation">
           <p class="sidebar-heading">WORKSPACE</p>
           <a class="nav-item is-active" href="index.html" aria-current="page">
             <span class="home-mark" aria-hidden="true">⌂</span><span>Home</span>
           </a>
-          <a class="nav-item" href="monitor.html">
-            <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#observe"></use></svg><span>Observe</span>
+          <a class="nav-item" href="monitor.html" data-help-guide="nav-observe">
+            <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#observe"></use></svg><span>Game Monitor</span>
           </a>
-          <a class="nav-item" href="teach.html">
+          <a class="nav-item" href="teach.html" data-help-guide="nav-teach">
             <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#teach"></use></svg><span>Teach</span>
           </a>
-          <a class="nav-item" href="imitate.html">
+          <a class="nav-item" href="imitate.html" data-help-guide="nav-imitate">
             <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#imitate"></use></svg><span>Imitate</span>
           </a>
-          <a class="nav-item" href="ai-assist.html" aria-label="AI assist, optional">
+          <a class="nav-item" href="ai-assist.html" aria-label="AI assist, optional" data-help-guide="nav-ai">
             <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#assist"></use></svg><span>AI assist</span><span class="nav-optional">OPTIONAL</span>
           </a>
-          <a class="nav-item" href="learning-data.html">
+          <a class="nav-item" href="learning-data.html" data-help-guide="nav-data">
             <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#package"></use></svg><span>Learning data</span>
           </a>
         </nav>
 
-        <details class="home-settings">
+        <details class="home-settings app-settings">
           <summary><span aria-hidden="true">⚙</span><span>Settings</span></summary>
           <fieldset>
             <legend>Right panel</legend>
             <label><input type="radio" name="home-panel" value="quick" checked><span>Quick links</span></label>
             <label><input type="radio" name="home-panel" value="recent"><span>Recent learning projects</span></label>
           </fieldset>
+          <label class="help-mode-label"><input type="checkbox" data-help-mode aria-describedby="help-mode-instructions"><span>Help mode</span></label>
+          <p class="help-mode-status" id="help-mode-instructions" data-help-status role="status" aria-live="polite">Turn on Help mode to highlight controls with guides.</p>
           <p>Panel choice is saved only if optional preference storage is enabled.</p>
           <a href="../legal.html#cookies">Cookie policy</a>
         </details>
@@ -91,16 +99,16 @@
               <h1 id="home-title">Learn from player input.</h1>
               <p>Machine learning leads the play loop. AI assistance stays optional.</p>
             </div>
-            <a class="button button--primary home-open-monitor" href="monitor.html">
+            <a class="button button--primary home-open-monitor" href="monitor.html" data-help-guide="nav-observe">
               <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#observe"></use></svg>
               <span>Open monitor preview</span>
             </a>
           </div>
 
           <div class="home-tabs" role="tablist" aria-label="Home">
-            <button id="home-tab-overview" type="button" role="tab" aria-selected="true" aria-controls="home-panel-overview" tabindex="0" data-home-tab="overview">Overview</button>
-            <button id="home-tab-workflow" type="button" role="tab" aria-selected="false" aria-controls="home-panel-workflow" tabindex="-1" data-home-tab="workflow">Learning workflow</button>
-            <button id="home-tab-status" type="button" role="tab" aria-selected="false" aria-controls="home-panel-status" tabindex="-1" data-home-tab="status">Project status</button>
+            <button id="home-tab-overview" type="button" role="tab" aria-selected="true" aria-controls="home-panel-overview" tabindex="0" data-home-tab="overview" data-help-guide="mode-manual">Overview</button>
+            <button id="home-tab-workflow" type="button" role="tab" aria-selected="false" aria-controls="home-panel-workflow" tabindex="-1" data-home-tab="workflow" data-help-guide="mode-teach">Learning and AI</button>
+            <button id="home-tab-status" type="button" role="tab" aria-selected="false" aria-controls="home-panel-status" tabindex="-1" data-home-tab="status" data-help-guide="scope-boundaries">Safety and scope</button>
           </div>
 
           <section class="home-tab-panel" id="home-panel-overview" role="tabpanel" aria-labelledby="home-tab-overview" tabindex="0" data-home-panel-content="overview">
@@ -129,7 +137,7 @@
               <span class="home-step-index">03</span><h2>Review the preview</h2>
               <p>Explore the route and session controls without connecting to a game.</p>
             </div>
-            <a class="button button--secondary home-workflow-link" href="monitor.html">Open monitor preview</a>
+            <a class="button button--secondary home-workflow-link" href="monitor.html" data-help-guide="nav-observe">Open monitor preview</a>
           </section>
 
           <section class="home-tab-panel home-status-panel" id="home-panel-status" role="tabpanel" aria-labelledby="home-tab-status" tabindex="0" data-home-panel-content="status" hidden>

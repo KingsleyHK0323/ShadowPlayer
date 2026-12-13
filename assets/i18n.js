@@ -1,4 +1,6 @@
 // Modified by: OpenAI-Codex
+import { localizedInternalHref } from "./locale-navigation.mjs?v=20261213-mobile-nav-locale-1";
+
 const localeCatalog = [
   { code: "en", label: "English", dir: "ltr" },
   { code: "zh-Hant", label: "繁體中文", dir: "ltr" },
@@ -38,6 +40,26 @@ let pickerLabel = null;
 let localeRequestId = 0;
 let localeStatusTimer = null;
 let localeStatusAnnouncementId = 0;
+const websiteRoot = new URL("../", import.meta.url);
+const initialLocaleQuery = new URLSearchParams(window.location.search).get(localeQueryKey);
+if (localeCatalog.some((item) => item.code === initialLocaleQuery)) currentRequestedLocale = initialLocaleQuery;
+
+function preserveLocaleOnNavigation(event) {
+  if (event.button !== undefined && event.button !== 0 && event.button !== 1) return;
+  const target = event.target instanceof Element ? event.target : event.target?.parentElement;
+  const anchor = target?.closest("a[href]");
+  if (!anchor) return;
+  const localizedHref = localizedInternalHref(anchor.getAttribute("href"), {
+    base: document.baseURI,
+    root: websiteRoot,
+    locale: currentRequestedLocale,
+    queryKey: localeQueryKey,
+  });
+  if (localizedHref !== null) anchor.setAttribute("href", localizedHref);
+}
+
+document.addEventListener("click", preserveLocaleOnNavigation, true);
+document.addEventListener("auxclick", preserveLocaleOnNavigation, true);
 
 function setLocaleStatus(text, { visible = false } = {}) {
   const announcementId = ++localeStatusAnnouncementId;
@@ -235,6 +257,8 @@ async function selectLocale(requested, persist) {
   const requestId = ++localeRequestId;
   setLocaleStatus("");
   const requestedEntry = localeCatalog.find((item) => item.code === requested) || localeCatalog[0];
+  currentRequestedLocale = requestedEntry.code;
+  syncLocaleFlow(currentRequestedLocale);
   let loaded = null;
   let policy = true;
   try {
@@ -289,21 +313,22 @@ function syncLocaleFlow(code) {
   else currentUrl.searchParams.set(localeQueryKey, code);
   window.history.replaceState(window.history.state, "", currentUrl);
 
-  const websiteRoot = new URL("../", import.meta.url);
   document.querySelectorAll("a[href]").forEach((anchor) => {
-    try {
-      const target = new URL(anchor.getAttribute("href"), document.baseURI);
-      if (target.origin !== window.location.origin || !target.pathname.startsWith(websiteRoot.pathname)) return;
-      if (code === "en") target.searchParams.delete(localeQueryKey);
-      else target.searchParams.set(localeQueryKey, code);
-      anchor.setAttribute("href", `${target.pathname}${target.search}${target.hash}`);
-    } catch { /* Leave malformed and non-HTTP links unchanged. */ }
+    const localizedHref = localizedInternalHref(anchor.getAttribute("href"), {
+      base: document.baseURI,
+      root: websiteRoot,
+      locale: code,
+      queryKey: localeQueryKey,
+    });
+    if (localizedHref !== null) anchor.setAttribute("href", localizedHref);
   });
 }
 
 let loadPolicy, englishPolicy;
 export async function initI18n(policyLoader) {
   loadPolicy = policyLoader;
+  const queryLocale = new URLSearchParams(window.location.search).get(localeQueryKey);
+  if (localeCatalog.some((item) => item.code === queryLocale)) currentRequestedLocale = queryLocale;
   if (loadPolicy) englishPolicy = await loadPolicy("en");
   english = await fetchLocale("en");
   if (!english) return;

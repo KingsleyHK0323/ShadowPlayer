@@ -1253,7 +1253,14 @@
     "Load sample ZIP": "サンプル ZIP を読み込む",
     "The built-in sample manifest and data passed validation. Loading replaces only this root’s sample learning data.": "組み込みサンプルの manifest とデータは検証済みです。読み込むと、このルートのサンプル学習データのみが置き換わります。",
     "Save and load": "保存して読み込む",
-    "Folder tree width": "フォルダーツリーの幅"
+    "Folder tree width": "フォルダーツリーの幅",
+    "Game Monitor": "ゲームモニター",
+    "Learning and AI": "学習と AI",
+    "Safety and scope": "安全と対象範囲",
+    "Help mode": "ヘルプモード",
+    "Turn on Help mode to highlight controls with guides.": "ヘルプモードを有効にすると、機能ガイドのある操作項目が強調表示されます。",
+    "Help mode is off.": "ヘルプモードはオフです。",
+    "Help mode is on. Select a highlighted control to open its feature guide.": "ヘルプモードはオンです。強調表示された操作項目を選択すると機能ガイドが開きます。"
   },
   "signature": "OpenAI-Codex"
 }

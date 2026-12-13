@@ -1,6 +1,16 @@
 (() => {
   "use strict";
 
+  const headline = document.querySelector("#hero-h[data-i18n-key]");
+  if (headline) {
+    const sourceKey = headline.dataset.i18nKey;
+    const updateHeadline = () => {
+      headline.textContent = window.shadowPlayerI18n?.t(sourceKey) ?? sourceKey;
+    };
+    updateHeadline();
+    window.addEventListener("shadowplayer:localechange", updateHeadline);
+  }
+
   const wordmark = document.querySelector("[data-pointer-wordmark]");
   if (!wordmark) return;
 

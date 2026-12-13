@@ -1254,6 +1254,13 @@
     "Load sample ZIP":"Tải ZIP mẫu",
     "The built-in sample manifest and data passed validation. Loading replaces only this root’s sample learning data.":"Manifest và dữ liệu mẫu tích hợp đã được xác thực. Tải sẽ chỉ thay dữ liệu học tập mẫu của thư mục gốc này.",
     "Save and load":"Lưu và tải",
-    "Folder tree width":"Chiều rộng cây thư mục"
+    "Folder tree width":"Chiều rộng cây thư mục",
+    "Game Monitor":"Giám sát trò chơi",
+    "Learning and AI":"Học tập và AI",
+    "Safety and scope":"An toàn và phạm vi",
+    "Help mode":"Chế độ trợ giúp",
+    "Turn on Help mode to highlight controls with guides.":"Bật chế độ trợ giúp để làm nổi bật các nút có hướng dẫn tính năng.",
+    "Help mode is off.":"Chế độ trợ giúp đã tắt.",
+    "Help mode is on. Select a highlighted control to open its feature guide.":"Chế độ trợ giúp đã bật. Chọn nút được làm nổi bật để mở hướng dẫn tính năng."
   }
 }

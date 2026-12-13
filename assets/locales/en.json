@@ -1253,7 +1253,14 @@
     "Load sample ZIP": "Load sample ZIP",
     "The built-in sample manifest and data passed validation. Loading replaces only this root’s sample learning data.": "The built-in sample manifest and data passed validation. Loading replaces only this root’s sample learning data.",
     "Save and load": "Save and load",
-    "Folder tree width": "Folder tree width"
+    "Folder tree width": "Folder tree width",
+    "Game Monitor": "Game Monitor",
+    "Learning and AI": "Learning and AI",
+    "Safety and scope": "Safety and scope",
+    "Help mode": "Help mode",
+    "Turn on Help mode to highlight controls with guides.": "Turn on Help mode to highlight controls with guides.",
+    "Help mode is off.": "Help mode is off.",
+    "Help mode is on. Select a highlighted control to open its feature guide.": "Help mode is on. Select a highlighted control to open its feature guide."
   },
   "modifiedBy": "OpenAI-Codex"
 }
