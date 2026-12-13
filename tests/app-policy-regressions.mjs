@@ -125,6 +125,22 @@ assert.equal((p88.match(/href="https:\/\/polyformproject\.org\/licenses\/noncomm
 
 const appCss = read("app-ui/app.css");
 assert.match(appCss, /\.settings-policy-links a\s*\{[^}]*min-height:\s*44px/s, "Windows policy links have touch-sized targets.");
+const homeCss = read("app-ui/home.css");
+const homeIndex = read("app-ui/index.html");
+const appSettingsAnchorRule = appCss.match(/^\s*\.app-settings\s*>\s*a\s*\{([^}]*)\}/m)?.[1] || "";
+const broadHomeAnchorRule = homeCss.match(/^\s*\.home-settings\s*>\s*a\s*\{([^}]*)\}/m)?.[1] || "";
+const cookieAnchorRule = homeCss.match(/^\s*\.home-settings\s*>\s*a\.home-cookie-policy-link\s*\{([^}]*)\}/m)?.[1] || "";
+const declaration = (rule, property) => new RegExp(`(?:^|;)\\s*${property}\\s*:\\s*([^;]+)`, "i").exec(rule)?.[1]?.trim();
+assert.equal(declaration(appSettingsAnchorRule, "min-height"), "44px");
+assert.equal(declaration(broadHomeAnchorRule, "min-height"), "32px", "The regression fixture retains the broad home.css override that caused the defect.");
+assert.equal(declaration(cookieAnchorRule, "min-height"), "44px", "The cookie-specific selector wins over the broad 32px rule.");
+assert.equal(declaration(cookieAnchorRule, "display"), "flex");
+assert.equal(declaration(cookieAnchorRule, "align-items"), "center");
+assert.equal(declaration(cookieAnchorRule, "font-size"), "10px");
+assert.equal(declaration(cookieAnchorRule, "overflow-wrap"), "anywhere");
+assert.ok((cookieAnchorRule.match(/\./g) || []).length > (broadHomeAnchorRule.match(/\./g) || []).length, "The cookie-specific selector has greater class specificity than the overriding selector.");
+assert.match(homeIndex, /<a\s+class="home-cookie-policy-link"\s+href="\.\.\/legal\.html#cookies">Website cookie policy<\/a>/);
+assert.match(homeIndex, /home\.css\?v=20261213-home-cookie-target-1/, "The homepage reloads the updated cascade after deployment.");
 for (const file of appUiFiles) {
   const appHtml = read(`app-ui/${file}`);
   assert.match(appHtml, /<details\b(?=[^>]*\bclass="[^"]*\bapp-settings\b[^"]*")[^>]*>[\s\S]*?Windows app information[\s\S]*?<\/details>/i, `${file} exposes the information in Settings.`);

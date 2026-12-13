@@ -44,6 +44,7 @@
 .home-settings input { width: 16px; height: 16px; flex: 0 0 16px; accent-color: var(--cyan); }
 .home-settings > p, .home-settings > a { display: block; margin: 7px 4px 0; color: #84979a; font-size: 9px; line-height: 1.45; overflow-wrap: anywhere; }
 .home-settings > a { min-height: 32px; padding: 6px 4px; color: var(--cyan); }
+.home-settings > a.home-cookie-policy-link { min-width: 0; min-height: 44px; padding: 8px 4px; display: flex; align-items: center; color: var(--cyan); font-size: 10px; line-height: 1.4; overflow-wrap: anywhere; }
 .home-main { min-width: 0; grid-column: 2; grid-row: 1; padding: 8px 18px 20px; display: flex; flex-direction: column; gap: 16px; }
 .home-locale-row { min-width: 0; min-height: 48px; display: flex; align-items: center; justify-content: space-between; gap: 12px; border-bottom: 1px solid #20292b; }
 .home-locale-row > p { min-width: 0; max-width: 32rem; margin: 0; color: #819396; font-size: 9px; line-height: 1.4; overflow-wrap: anywhere; }
