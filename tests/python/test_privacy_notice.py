@@ -1,0 +1,595 @@
+"""Offline consent, disclosure, and keyboard-dialog tests. OpenAI-Codex."""
+
+import ast
+import io
+import json
+from pathlib import Path
+import stat
+import sys
+import tempfile
+import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src" / "python"))
+from shadowplayer_worker import privacy_notice as notice
+from shadowplayer_worker import privacy_notice_ui as notice_ui
+
+
+class MemoryReader:
+    def __init__(self, raw):
+        self.raw = raw
+        self.read_sizes = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return False
+
+    def read(self, size):
+        self.read_sizes.append(size)
+        return self.raw[:size]
+
+
+def regular_info(mode):
+    return SimpleNamespace(st_mode=mode, st_file_attributes=0)
+
+
+def memory_path_info(path, *, parent_attributes=0, file_mode=None, file_attributes=0):
+    path = Path(path)
+    parent = path.parent
+
+    def lstat(candidate):
+        candidate = Path(candidate)
+        if candidate == parent:
+            return SimpleNamespace(st_mode=stat.S_IFDIR | 0o700,
+                                   st_file_attributes=parent_attributes)
+        if candidate == path:
+            return SimpleNamespace(
+                st_mode=file_mode if file_mode is not None else stat.S_IFREG | 0o600,
+                st_file_attributes=file_attributes,
+            )
+        raise FileNotFoundError(str(candidate))
+
+    return lstat
+
+
+class FakeVar:
+    def __init__(self, value=False):
+        self.value = value
+        self.traces = []
+
+    def get(self):
+        return self.value
+
+    def set(self, value):
+        self.value = value
+        for callback in self.traces:
+            callback("", "", "write")
+
+    def trace_add(self, _mode, callback):
+        self.traces.append(callback)
+
+
+class FakeWidget:
+    def __init__(self, master=None, **options):
+        self.master = master
+        self.options = dict(options)
+        self.bindings = {}
+        self.focus_count = 0
+        self.destroyed = False
+        if master is not None and hasattr(master, "children"):
+            master.children.append(self)
+
+    def grid(self, **_kwargs):
+        return None
+
+    def pack(self, **_kwargs):
+        return None
+
+    def configure(self, **options):
+        self.options.update(options)
+
+    config = configure
+
+    def bind(self, event, callback):
+        self.bindings[event] = callback
+
+    def rowconfigure(self, *_args, **_kwargs):
+        return None
+
+    def columnconfigure(self, *_args, **_kwargs):
+        return None
+
+    def insert(self, *_args):
+        return None
+
+    def yview(self, *_args):
+        return None
+
+    def set(self, *_args):
+        return None
+
+    def focus_set(self):
+        self.focus_count += 1
+
+    def tk_focusNext(self):
+        return self
+
+    def tk_focusPrev(self):
+        return self
+
+    def protocol(self, event, callback):
+        self.protocols[event] = callback
+
+    def after(self, _delay, callback):
+        callback()
+
+    def title(self, value):
+        self.title_value = value
+
+    def geometry(self, value):
+        self.geometry_value = value
+
+    def minsize(self, *_args):
+        return None
+
+    def resizable(self, *_args):
+        return None
+
+    def transient(self, *_args):
+        return None
+
+    def configure_background(self, *_args):
+        return None
+
+    def winfo_screenwidth(self):
+        return 1600
+
+    def winfo_screenheight(self):
+        return 900
+
+    def destroy(self):
+        self.destroyed = True
+
+    def mainloop(self):
+        if self.mainloop_action:
+            self.mainloop_action(self)
+
+
+class FakeButton(FakeWidget):
+    def invoke(self):
+        if self.options.get("state") == "disabled":
+            return None
+        command = self.options.get("command")
+        return command() if command else None
+
+
+class FakeText(FakeWidget):
+    pass
+
+
+class FakeTtk:
+    def __init__(self):
+        self.widgets = []
+
+    def _widget(self, kind, *args, **kwargs):
+        cls = FakeButton if kind == "Button" else FakeText if kind == "Text" else FakeWidget
+        result = cls(args[0] if args else None, **kwargs)
+        if "text" in kwargs:
+            result.text = kwargs["text"]
+        self.widgets.append(result)
+        return result
+
+    def Frame(self, *args, **kwargs):
+        return self._widget("Frame", *args, **kwargs)
+
+    def LabelFrame(self, *args, **kwargs):
+        return self._widget("LabelFrame", *args, **kwargs)
+
+    def Label(self, *args, **kwargs):
+        return self._widget("Label", *args, **kwargs)
+
+    def Button(self, *args, **kwargs):
+        return self._widget("Button", *args, **kwargs)
+
+    def Checkbutton(self, *args, **kwargs):
+        return self._widget("Checkbutton", *args, **kwargs)
+
+    def Scrollbar(self, *args, **kwargs):
+        return self._widget("Scrollbar", *args, **kwargs)
+
+
+class FakeTk:
+    def __init__(self, action=None):
+        self.action = action
+        self.root = None
+        self.variables = []
+
+    def Tk(self):
+        root = FakeWidget()
+        root.children = []
+        root.protocols = {}
+        root.mainloop_action = self.action
+        self.root = root
+        return root
+
+    def Toplevel(self, parent=None):
+        window = FakeWidget(parent)
+        window.children = []
+        window.protocols = {}
+        window.mainloop_action = None
+        return window
+
+    def BooleanVar(self, master=None, value=False):
+        variable = FakeVar(value)
+        self.variables.append(variable)
+        return variable
+
+    def Text(self, *args, **kwargs):
+        return FakeText(args[0] if args else None, **kwargs)
+
+
+class FakeFont:
+    def __init__(self, *_args, **kwargs):
+        self.options = kwargs
+
+    def configure(self, **kwargs):
+        self.options.update(kwargs)
+
+
+class NoticeStorageTests(unittest.TestCase):
+    def test_acceptance_path_is_independent_and_does_not_create_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            path = notice.notice_acceptance_path(str(base))
+            self.assertEqual(path, base / "ShadowPlayer" / "notice-acceptance.json")
+            self.assertFalse(path.parent.exists())
+        with patch.dict("os.environ", {"LOCALAPPDATA": ""}):
+            self.assertIsNone(notice.notice_acceptance_path(None))
+        self.assertIsNone(notice.notice_acceptance_path("relative/appdata"))
+
+    def test_reads_only_exact_utf8_version_record(self):
+        path = Path("C:/local/ShadowPlayer/notice-acceptance.json")
+        raw = b'{"version":"2026-12-13"}'
+        reader = MemoryReader(raw)
+        info = memory_path_info(path)
+        self.assertEqual(notice.read_notice_version(
+            path, file_info=info, open_binary=lambda _path: reader,
+        ), "2026-12-13")
+        self.assertEqual(reader.read_sizes, [notice.NOTICE_ACCEPTANCE_MAX_BYTES + 1])
+
+    def test_rejects_duplicate_keys_including_same_and_conflicting_values(self):
+        path = Path("C:/local/ShadowPlayer/notice-acceptance.json")
+        samples = (
+            b'{"version":"2026-12-12","version":"2026-12-13"}',
+            b'{"version":"2026-12-13","version":"2026-12-13"}',
+        )
+        for raw in samples:
+            with self.subTest(raw=raw):
+                self.assertIsNone(notice.read_notice_version(
+                    path, file_info=memory_path_info(path),
+                    open_binary=lambda _path, value=raw: io.BytesIO(value),
+                ))
+
+    def test_reading_bounds_bytes_and_rejects_corruption_invalid_versions_and_extra_keys(self):
+        path = Path("C:/local/ShadowPlayer/notice-acceptance.json")
+        invalid = (
+            b"{", b"\xff", b'{"version":null}', b'{"version":7}',
+            b'{"version":"2026-02-30"}', b'{"version":"2026-12-13-r0"}',
+            b'{"version":"2026-12-12","other":true}',
+            b" " * (notice.NOTICE_ACCEPTANCE_MAX_BYTES + 1),
+        )
+        for raw in invalid:
+            with self.subTest(raw=raw[:32]):
+                self.assertIsNone(notice.read_notice_version(
+                    path, file_info=memory_path_info(path),
+                    open_binary=lambda _path, value=raw: io.BytesIO(value),
+                ))
+
+    def test_rejects_file_and_shadowplayer_directory_symlinks_or_junctions_before_open(self):
+        path = Path("C:/local/ShadowPlayer/notice-acceptance.json")
+        cases = (
+            memory_path_info(path, file_mode=stat.S_IFLNK | 0o777),
+            memory_path_info(path, file_attributes=0x400),
+            memory_path_info(path, parent_attributes=0x400),
+        )
+        for info in cases:
+            with self.subTest(info=info):
+                open_binary = Mock()
+                self.assertIsNone(notice.read_notice_version(
+                    path, file_info=info, open_binary=open_binary,
+                ))
+                open_binary.assert_not_called()
+
+    def test_atomic_writer_rejects_mocked_directory_or_file_reparse_point_before_create(self):
+        safe_guard = notice._safe_notice_target
+        for info_options in (
+            {"parent_attributes": 0x400},
+            {"file_attributes": 0x400},
+            {"file_mode": stat.S_IFLNK | 0o777},
+        ):
+            with self.subTest(info_options=info_options):
+                with tempfile.TemporaryDirectory() as directory:
+                    target = Path(directory) / "ShadowPlayer" / "notice-acceptance.json"
+                    info = memory_path_info(target, **info_options)
+                    temporary_writer = Mock()
+                    with patch.object(
+                        notice, "_safe_notice_target",
+                        side_effect=lambda candidate, path_info=info: safe_guard(candidate, path_info),
+                    ), patch.object(notice, "NamedTemporaryFile", temporary_writer):
+                        self.assertFalse(notice._atomic_write_notice_payload(target, b'{"version":"2026-12-13"}'))
+                    self.assertFalse(target.parent.exists())
+                    temporary_writer.assert_not_called()
+
+    def test_access_failure_fails_closed(self):
+        path = Path("C:/local/ShadowPlayer/notice-acceptance.json")
+
+        def lstat(candidate):
+            if Path(candidate) == path.parent:
+                return regular_info(stat.S_IFDIR | 0o700)
+            raise PermissionError("blocked")
+
+        opener = Mock()
+        self.assertIsNone(notice.read_notice_version(path, file_info=lstat, open_binary=opener))
+        opener.assert_not_called()
+
+    def test_current_old_future_same_day_revision_and_invalid_expected_versions(self):
+        versions = ("2026-12-13", "2026-12-12", "2026-12-14", "2026-12-13-r2")
+        for stored in versions:
+            with self.subTest(stored=stored):
+                with tempfile.TemporaryDirectory() as directory:
+                    path = Path(directory) / "ShadowPlayer" / "notice-acceptance.json"
+                    path.parent.mkdir()
+                    path.write_text(json.dumps({"version": stored}), encoding="utf-8")
+                    self.assertEqual(notice.notice_is_current(path), stored == notice.NOTICE_VERSION)
+        self.assertFalse(notice.notice_is_current(None, None))
+        self.assertFalse(notice.notice_is_current(None, "invalid"))
+
+    def test_cancel_and_unremembered_acceptance_do_not_write(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "ShadowPlayer" / "notice-acceptance.json"
+            cancelled = notice.complete_notice_decision(path, False, True)
+            accepted = notice.complete_notice_decision(path, True, False)
+            self.assertFalse(cancelled.accepted)
+            self.assertTrue(accepted.accepted)
+            self.assertFalse(accepted.remembered)
+            self.assertFalse(path.parent.exists())
+
+    def test_remember_write_failure_stays_session_only_and_shows_warning(self):
+        decision = notice.complete_notice_decision(None, True, True)
+        self.assertTrue(decision.accepted)
+        self.assertFalse(decision.remembered)
+        self.assertFalse(decision.persistence_succeeded)
+        source = (Path(__file__).resolve().parents[2] / "src" / "python" / "shadowplayer_worker" / "scope_preview.py").read_text(encoding="utf-8")
+        self.assertIn("if notice_storage_warning:", source)
+        self.assertIn("the device decision could not be saved", source)
+
+    def test_opted_in_acceptance_writes_only_current_version(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "ShadowPlayer" / "notice-acceptance.json"
+            result = notice.complete_notice_decision(path, True, True)
+            self.assertTrue(result.accepted)
+            self.assertTrue(result.remembered)
+            self.assertTrue(result.persistence_succeeded)
+            self.assertEqual(path.read_bytes(), b'{"version":"2026-12-13"}')
+            self.assertTrue(notice.notice_is_current(path))
+
+    def test_revoke_missing_record_does_not_create_directory_or_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "ShadowPlayer" / "notice-acceptance.json"
+            self.assertTrue(notice.invalidate_notice_decision(path))
+            self.assertFalse(path.parent.exists())
+            self.assertFalse(path.exists())
+
+    def test_revoke_existing_record_writes_null_marker_and_fails_closed_for_all_versions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "ShadowPlayer" / "notice-acceptance.json"
+            path.parent.mkdir()
+            path.write_text('{"version":"2026-12-13"}', encoding="utf-8")
+            self.assertTrue(notice.invalidate_notice_decision(path))
+            self.assertEqual(path.read_bytes(), b'{"version":null}')
+            self.assertIsNone(notice.read_notice_version(path))
+            for version in (None, "2026-12-12", "2026-12-13", "2026-12-14", "2026-12-13-r2"):
+                with self.subTest(version=version):
+                    self.assertFalse(notice.notice_is_current(path, version))
+
+    def test_notice_font_geometry_and_current_version_are_readable(self):
+        self.assertEqual(notice.scaled_font_size(11, -100), 9)
+        self.assertEqual(notice.scaled_font_size(11, 100), 26)
+        self.assertEqual(notice.notice_dialog_geometry(1600, 900), (1024, 820, 288, 40))
+        self.assertEqual(notice.NOTICE_VERSION, "2026-12-13")
+        body = notice.build_disclosure_text(2026)
+        self.assertIn(f"Notice version: {notice.NOTICE_VERSION}", body)
+        self.assertIn("Last updated: 2026-12-13", body)
+        self.assertIn(notice.DEVELOPMENT_BUILD_LABEL, body)
+        self.assertIn("does not request location or collect device identifiers", body)
+        self.assertIn("DeepSeek, Anthropic, OpenAI, OpenRouter, Kimi (Moonshot), or Ollama Cloud", body)
+        self.assertIn("Select a link to view the Windows app terms, privacy practices, copyright, or accessibility information in your browser.", body)
+        for internal_word in ("Main", "Fork", "planned"):
+            self.assertNotIn(internal_word, body)
+
+
+class DialogMockTests(unittest.TestCase):
+    def run_notice(self, action):
+        tk = FakeTk(action)
+        ttk = FakeTtk()
+        opened = []
+        with patch("tkinter.font.Font", FakeFont):
+            result = notice_ui.run_startup_notice(tk, ttk, opened.append)
+        return result, tk, ttk, opened
+
+    def test_cancel_escape_and_window_close_do_not_accept(self):
+        for action_name in ("cancel", "escape", "close"):
+            with self.subTest(action=action_name):
+                def action(root):
+                    buttons = {getattr(item, "text", ""): item for item in ttk.widgets}
+                    if action_name == "cancel":
+                        buttons["Continue"].invoke()
+                        buttons["Cancel"].invoke()
+                    elif action_name == "escape":
+                        root.bindings["<Escape>"](None)
+                    else:
+                        root.protocols["WM_DELETE_WINDOW"]()
+                tk = FakeTk(action)
+                ttk = FakeTtk()
+                with patch("tkinter.font.Font", FakeFont):
+                    result = notice_ui.run_startup_notice(tk, ttk, lambda _url: None)
+                self.assertEqual(result, (False, False))
+                self.assertTrue(tk.root.destroyed)
+
+    def test_continue_requires_checkbox_and_remember_is_independent(self):
+        def action(root):
+            buttons = {getattr(item, "text", ""): item for item in ttk.widgets}
+            self.assertEqual([var.get() for var in tk.variables], [False, False])
+            buttons["Continue"].invoke()
+            self.assertFalse(root.destroyed)
+            tk.variables[0].set(True)
+            buttons["Continue"].invoke()
+
+        tk = FakeTk(action)
+        ttk = FakeTtk()
+        with patch("tkinter.font.Font", FakeFont):
+            result = notice_ui.run_startup_notice(tk, ttk, lambda _url: None)
+        self.assertEqual(result, (True, False))
+
+    def test_remember_requires_explicit_second_checkbox(self):
+        def action(_root):
+            buttons = {getattr(item, "text", ""): item for item in ttk.widgets}
+            tk.variables[0].set(True)
+            tk.variables[1].set(True)
+            buttons["Continue"].invoke()
+
+        tk = FakeTk(action)
+        ttk = FakeTtk()
+        with patch("tkinter.font.Font", FakeFont):
+            result = notice_ui.run_startup_notice(tk, ttk, lambda _url: None)
+        self.assertEqual(result, (True, True))
+
+    def test_all_eight_links_open_only_after_each_button_is_invoked(self):
+        def action(_root):
+            self.assertEqual(opened, [])
+            for label, _url in (*notice.LEGAL_LINKS, *notice.DEPENDENCY_LINKS):
+                next(button for button in ttk.widgets if getattr(button, "text", None) == label).invoke()
+            ttk_by_text = {getattr(item, "text", ""): item for item in ttk.widgets}
+            tk.variables[0].set(True)
+            ttk_by_text["Continue"].invoke()
+
+        tk = FakeTk(action)
+        ttk = FakeTtk()
+        opened = []
+        with patch("tkinter.font.Font", FakeFont):
+            result = notice_ui.run_startup_notice(tk, ttk, opened.append)
+        self.assertEqual(result, (True, False))
+        self.assertEqual(opened, [url for _label, url in (*notice.LEGAL_LINKS, *notice.DEPENDENCY_LINKS)])
+
+    def test_text_tab_keys_escape_tk_text_class_and_font_scale_reverses_at_clamps(self):
+        ttk = FakeTtk()
+        parent = FakeWidget()
+        reader = notice_ui._text_area(parent, FakeTk(), ttk, "Readable", FakeFont(), label="Notice")
+        self.assertEqual(reader.bindings["<Tab>"](None), "break")
+        self.assertEqual(reader.bindings["<Shift-Tab>"](None), "break")
+        self.assertEqual(reader.focus_count, 2)
+        font = FakeFont(size=11)
+        scale = [0]
+        controls = notice_ui._font_controls(parent, ttk, font, 11, scale)
+        buttons = [item for item in ttk.widgets if getattr(item, "text", None) in ("A−", "A+")]
+        increase = next(item for item in buttons if item.text == "A+")
+        decrease = next(item for item in buttons if item.text == "A−")
+        for _ in range(50):
+            increase.invoke()
+        self.assertEqual(scale[0], 8)
+        self.assertEqual(font.options["size"], 26)
+        decrease.invoke()
+        self.assertEqual(scale[0], 7)
+        self.assertEqual(font.options["size"], 25)
+        for _ in range(50):
+            decrease.invoke()
+        self.assertEqual(scale[0], -1)
+        self.assertEqual(font.options["size"], 9)
+        increase.invoke()
+        self.assertEqual(scale[0], 0)
+        self.assertEqual(font.options["size"], 11)
+
+    def test_about_text_links_and_withdraw_action_are_visible_but_not_automatic(self):
+        tk = FakeTk()
+        ttk = FakeTtk()
+        parent = FakeWidget()
+        opened = []
+        revoked = []
+        with patch("tkinter.font.Font", FakeFont):
+            dialog = notice_ui.open_about_dialog(parent, tk, ttk, opened.append, lambda: revoked.append(True))
+        self.assertEqual(opened, [])
+        self.assertEqual(revoked, [])
+        next(item for item in ttk.widgets if getattr(item, "text", None) == "Privacy").invoke()
+        self.assertEqual(opened, [dict(notice.LEGAL_LINKS)["Privacy"]])
+        next(item for item in ttk.widgets if getattr(item, "text", None) == "Withdraw notice acceptance and close app").invoke()
+        self.assertEqual(revoked, [True])
+        self.assertTrue(dialog.bindings["<Escape>"])
+
+
+class AppWiringTests(unittest.TestCase):
+    def test_notice_gate_precedes_windows_api_and_preference_loading(self):
+        source_path = Path(__file__).resolve().parents[2] / "src" / "python" / "shadowplayer_worker" / "scope_preview.py"
+        module = ast.parse(source_path.read_text(encoding="utf-8"))
+        main = next(node for node in module.body if isinstance(node, ast.FunctionDef) and node.name == "main")
+        positions = {}
+        for node in ast.walk(main):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+                positions.setdefault(node.func.id, node.lineno)
+        self.assertLess(positions["notice_acceptance_path"], positions["notice_is_current"])
+        self.assertLess(positions["notice_is_current"], positions["run_startup_notice"])
+        self.assertLess(positions["run_startup_notice"], positions["Windows"])
+        self.assertLess(positions["Windows"], positions["load_app_preferences"])
+        self.assertLess(positions["run_startup_notice"], positions["load_app_preferences"])
+        self.assertLess(positions["run_startup_notice"], positions["notice_acceptance_path"] + 100)
+
+    def test_public_links_and_ai_capture_consents_remain_independent(self):
+        self.assertEqual([url.rsplit("#", 1)[1] for _, url in notice.LEGAL_LINKS], [
+            "app-terms", "app-privacy", "app-ip", "app-accessibility",
+        ])
+        self.assertIn("messagebox.askokcancel(\"Confirm one AI request\"", (
+            Path(__file__).resolve().parents[2] / "src" / "python" / "shadowplayer_worker" / "scope_preview.py"
+        ).read_text(encoding="utf-8"))
+        self.assertIn("text=\"Allow selected window\"", (
+            Path(__file__).resolve().parents[2] / "src" / "python" / "shadowplayer_worker" / "scope_preview.py"
+        ).read_text(encoding="utf-8"))
+        source = (Path(__file__).resolve().parents[2] / "src" / "python" / "shadowplayer_worker" / "scope_preview.py").read_text(encoding="utf-8")
+        self.assertIn('text="Privacy & data use…"', source)
+        self.assertIn("command=lambda: open_about(dialog)", source)
+
+    def test_notice_build_version_and_links_match_shared_settings_data(self):
+        settings = notice_ui.build_settings_data_summary(2026)
+        self.assertIn(f"notice version {notice.NOTICE_VERSION}", settings)
+        self.assertIn("withdraw notice acceptance", settings.casefold())
+        self.assertEqual(notice.LEGAL_LINKS, (
+            ("Terms of use", "https://kingsleyhk0323.github.io/ShadowPlayer/legal.html#app-terms"),
+            ("Privacy", "https://kingsleyhk0323.github.io/ShadowPlayer/legal.html#app-privacy"),
+            ("Copyright and IP", "https://kingsleyhk0323.github.io/ShadowPlayer/legal.html#app-ip"),
+            ("Accessibility", "https://kingsleyhk0323.github.io/ShadowPlayer/legal.html#app-accessibility"),
+        ))
+        self.assertTrue(all(anchor in url for (label, url), anchor in zip(
+            notice.LEGAL_LINKS, ("#app-terms", "#app-privacy", "#app-ip", "#app-accessibility"),
+        )))
+
+    def test_disabled_text_color_contrast_is_computed_above_four_point_five(self):
+        source_path = Path(__file__).resolve().parents[2] / "src" / "python" / "shadowplayer_worker" / "scope_preview.py"
+        source = source_path.read_text(encoding="utf-8")
+        self.assertEqual(source.count('foreground=[("disabled", "#78888B")]'), 2)
+
+        def luminance(hex_color):
+            channels = [int(hex_color[index:index + 2], 16) / 255 for index in (1, 3, 5)]
+            linear = [value / 12.92 if value <= 0.04045 else ((value + 0.055) / 1.055) ** 2.4
+                      for value in channels]
+            return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
+
+        foreground, background = luminance("#78888B"), luminance("#111516")
+        ratio = (max(foreground, background) + 0.05) / (min(foreground, background) + 0.05)
+        self.assertGreaterEqual(ratio, 4.5)
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+# OpenAI-Codex

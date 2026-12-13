@@ -1,5 +1,13 @@
 # Change Log
 
+## 2026-12-13 — Windows app privacy and accessibility notice
+
+- Add a pre-shell, versioned offline notice for the Python Windows development app. Agreement is unchecked by default; Cancel, Escape, and window close exit safely. A separate unchecked opt-in stores only the current notice version in `%LOCALAPPDATA%/ShadowPlayer/notice-acceptance.json`; missing, invalid, outdated, duplicate-key, oversized, or reparse-point records fail closed. Withdrawal invalidates only the notice version and does not modify app preferences or project data.
+- Provide matching About and Settings disclosures with the four legal topics and dependency-license links. User-selected links open in the browser only after a click. Keep notice acceptance independent from saved preferences, capture authorization, and per-request AI consent; add visible data-use links at the capture, AI, and Learning data entry points.
+- Add scrollable disclosure text, explicit text-size controls, keyboard focus traversal, and a visible warning when an opted-in local save fails. Raise disabled button text from `#718084` to `#78888B` on `#111516`; the computed contrast ratio is 4.982:1. Screen-reader output and rendered Windows layout remain unverified.
+- Describe actual local capture, input, workspace, export-log, retention, AI sharing, credential, dependency, and contact behavior without claiming a fixed retention period or a mobile-store certification. Keep the published C# UI-only preview at version 0.0.1.0, separate from the Python development snapshot.
+- Verify with a combined 108-test selection (107 passed; one Windows symlink-creation case skipped). No Tk window, browser, real provider, runner, or workflow was used. <!-- OpenAI-Codex -->
+
 ## 2026-12-13 — Canvas-scoped Windows input devices
 
 - Add opt-in, session-only input settings to the embedded Teach page for keyboard, the shared mouse/touchpad pointer path, touchscreen, pen, game controllers, wheel and pedal controls, shifters, flight controls, rudder pedals, and arcade sticks. New sources default off; no device names or identifiers are stored.

@@ -553,6 +553,7 @@ def main(argv=None):
         raise SystemExit("Scope preview requires Windows")
     import tkinter as tk
     from tkinter import ttk, messagebox, simpledialog, filedialog
+    from tkinter import font as tkfont
     from PIL import ImageTk, Image
     if __package__:
         from .ai_assist import (
@@ -564,6 +565,14 @@ def main(argv=None):
         from .human_input import format_quality_summary
         from .learning_workspace_ui import LearningWorkspacePanel
         from .visual_play import main as create_embedded_play
+        from .privacy_notice import (
+            LEGAL_LINKS, NOTICE_LAST_UPDATED, NOTICE_VERSION, complete_notice_decision,
+            invalidate_notice_decision, notice_acceptance_path, notice_dialog_geometry,
+            notice_is_current, scaled_font_size,
+        )
+        from .privacy_notice_ui import (
+            build_settings_data_summary, open_about_dialog, run_startup_notice,
+        )
     else:
         from ai_assist import (
             MultimodalClient, ProviderConfig, ProviderError, ReviewLedger,
@@ -574,6 +583,23 @@ def main(argv=None):
         from human_input import format_quality_summary
         from learning_workspace_ui import LearningWorkspacePanel
         from visual_play import main as create_embedded_play
+        from privacy_notice import (
+            LEGAL_LINKS, NOTICE_LAST_UPDATED, NOTICE_VERSION, complete_notice_decision,
+            invalidate_notice_decision, notice_acceptance_path, notice_dialog_geometry,
+            notice_is_current, scaled_font_size,
+        )
+        from privacy_notice_ui import (
+            build_settings_data_summary, open_about_dialog, run_startup_notice,
+        )
+
+    notice_path = notice_acceptance_path()
+    notice_storage_warning = False
+    if not notice_is_current(notice_path):
+        accepted, remember_notice = run_startup_notice(tk, ttk, webbrowser.open)
+        if not accepted:
+            return 0
+        decision = complete_notice_decision(notice_path, True, remember_notice)
+        notice_storage_warning = remember_notice and not decision.persistence_succeeded
 
     user = ct.WinDLL("user32")
     dpi = getattr(user, "SetThreadDpiAwarenessContext", None)
@@ -600,11 +626,11 @@ def main(argv=None):
     style.configure("Muted.TLabel", background="#0D0D0D", foreground="#A3B4B7")
     style.configure("TButton", background="#111516", foreground="#FFFFFF", padding=(9, 6))
     style.map("TButton", background=[("active", "#315778"), ("disabled", "#111516")],
-              foreground=[("disabled", "#718084")])
+              foreground=[("disabled", "#78888B")])
     style.configure("Accent.TButton", background="#005F67", foreground="#FFFFFF",
                     padding=(11, 7), font=("Segoe UI", 9, "bold"))
     style.map("Accent.TButton", background=[("active", "#08727A"), ("disabled", "#111516")],
-              foreground=[("disabled", "#718084")])
+              foreground=[("disabled", "#78888B")])
     style.configure("TCheckbutton", background="#0D0D0D", foreground="#C6D3DF")
     style.map("TCheckbutton", background=[("active", "#0D0D0D")])
 
@@ -755,6 +781,11 @@ def main(argv=None):
               text="Signal Catch examples and per-request AI review are available in the local preview. External-game training and AI takeover are unavailable.",
               wraplength=650, justify="left").pack(anchor="w", pady=(4, 0))
     home_feedback = tk.StringVar(value="Local app preview · no account or cloud connection required to open Home.")
+    if notice_storage_warning:
+        home_feedback.set(
+            "Notice accepted for this session, but the device decision could not be saved. "
+            "The notice will appear again next time."
+        )
     ttk.Label(home_center, textvariable=home_feedback, wraplength=760,
               justify="left").grid(row=2, column=0, columnspan=2, sticky="ew", pady=(8, 0))
 
@@ -790,15 +821,10 @@ def main(argv=None):
     home_footer = ttk.Frame(home_shell, style="Panel.TFrame", padding=(12, 8))
     home_footer.grid(row=1, column=0, columnspan=2, sticky="ew")
     ttk.Label(home_footer, text="Terms and policies", style="Section.TLabel").pack(side="left", padx=(0, 10))
-    for label, anchor in (("Terms of use", "terms"), ("Privacy", "privacy"),
-                          ("Cookies", "cookies"), ("Disclaimer", "disclaimer"),
-                          ("Copyright", "copyright"), ("Community", "community"),
-                          ("Accessibility", "accessibility")):
+    for label, url in LEGAL_LINKS:
         ttk.Button(
             home_footer, text=label,
-            command=lambda section=anchor: open_external(
-                f"https://kingsleyhk0323.github.io/ShadowPlayer/legal.html#{section}"
-            ),
+            command=lambda address=url: open_external(address),
         ).pack(side="left", padx=2)
 
     outer = ttk.Frame(monitor_page, style="Shell.TFrame")
@@ -827,6 +853,8 @@ def main(argv=None):
         command=lambda: allow(), state="disabled" if ui_test_screen2 else "normal",
     )
     allow_target_button.pack(fill="x", pady=2)
+    ttk.Button(target_buttons, text="Privacy & data use…",
+               command=lambda: open_about()).pack(fill="x", pady=2)
     ttk.Label(target_panel, text="Capture is limited to this window's client area. Select and allow it before monitoring.",
               wraplength=190, justify="left").pack(anchor="w", pady=(7, 0))
 
@@ -956,6 +984,8 @@ def main(argv=None):
         state="disabled",
     )
     ai_page_reject_button.pack(side="left", padx=5)
+    ttk.Button(ai_page_toolbar, text="Privacy & data use…",
+               command=lambda: open_about()).pack(side="left", padx=(10, 4))
     ttk.Label(ai_content, text="AI RESPONSE / REVIEW STATE", style="Section.TLabel").pack(anchor="w", pady=(4, 5))
     ai_detail_frame = ttk.Frame(ai_content, style="Panel.TFrame")
     ai_detail_frame.pack(fill="both", expand=True)
@@ -1008,6 +1038,8 @@ def main(argv=None):
     learning_content = feature_page_content["learning_data"]
     learning_summary = tk.StringVar(value="No Signal Catch demonstration is loaded or trained yet.")
     ttk.Label(learning_content, text="CURRENT LOCAL DEMONSTRATION", style="Section.TLabel").pack(anchor="w")
+    ttk.Button(learning_content, text="Privacy & local file use…",
+               command=lambda: open_about()).pack(anchor="w", pady=(2, 6))
     ttk.Label(learning_content, textvariable=learning_summary, wraplength=1160,
               justify="left").pack(anchor="w", pady=(5, 10))
     learning_quality_summary = tk.StringVar(value=format_quality_summary(None))
@@ -1475,29 +1507,156 @@ def main(argv=None):
                 if not saved:
                     home_feedback.set("Recent project is session-only; a local preferences folder is unavailable.")
 
+    def revoke_notice_acceptance():
+        confirmed = messagebox.askyesno(
+            "Withdraw notice acceptance",
+            "Invalidate the remembered notice version and close ShadowPlayer? This does not remove projects or preferences. The notice will be shown again next time.",
+            parent=root,
+        )
+        if not confirmed or not workspace_panel.confirm_pending_changes():
+            return
+        if not invalidate_notice_decision(notice_path):
+            messagebox.showerror(
+                "Notice decision unchanged",
+                "The local decision could not be invalidated safely. ShadowPlayer will stay open.",
+                parent=root,
+            )
+            return
+        close_app(skip_unsaved=True)
+
+    def open_about(parent=None):
+        return open_about_dialog(parent or root, tk, ttk, open_external, revoke_notice_acceptance)
+
     def open_settings():
         dialog = tk.Toplevel(root)
-        dialog.title("ShadowPlayer settings")
+        dialog.title("Settings — About, license and privacy")
         dialog.transient(root)
-        dialog.resizable(False, False)
-        panel = ttk.Frame(dialog, padding=16, style="Panel.TFrame")
-        panel.pack(fill="both", expand=True)
-        ttk.Label(panel, text="HOME RIGHT PANEL", style="Section.TLabel").pack(anchor="w")
+        screen_width, screen_height = dialog.winfo_screenwidth(), dialog.winfo_screenheight()
+        width, height, x, y = notice_dialog_geometry(screen_width, screen_height)
+        dialog.geometry(f"{width}x{height}+{x}+{y}")
+        dialog.minsize(min(600, width), min(520, height))
+        dialog.resizable(True, True)
+        dialog.columnconfigure(0, weight=1)
+        dialog.rowconfigure(0, weight=1)
+        panel = ttk.Frame(dialog, padding=12, style="Panel.TFrame")
+        panel.grid(row=0, column=0, sticky="nsew")
+        panel.columnconfigure(0, weight=1)
+        panel.rowconfigure(2, weight=1)
+        header = ttk.Frame(panel, style="Panel.TFrame")
+        header.grid(row=0, column=0, sticky="ew", pady=(0, 6))
+        header.columnconfigure(0, weight=1)
+        ttk.Label(header, text="Settings · About, license and privacy",
+                  style="Title.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Label(header,
+                  text=f"Notice version {NOTICE_VERSION} · Last updated {NOTICE_LAST_UPDATED}",
+                  wraplength=760, justify="left").grid(row=1, column=0, sticky="w", pady=(3, 0))
+        base_size = 11
+        scale_state = [0]
+        reader_font = tkfont.Font(dialog, family="Segoe UI", size=base_size)
+        font_controls = ttk.Frame(header, style="Panel.TFrame")
+        font_controls.grid(row=0, column=1, rowspan=2, sticky="e", padx=(8, 0))
+        ttk.Label(font_controls, text="Text size:").pack(side="left", padx=(0, 4))
+
+        def adjust_settings_text(delta):
+            minimum_step = -((base_size - 9) // 2)
+            maximum_step = (26 - base_size + 1) // 2
+            scale_state[0] = max(minimum_step, min(maximum_step, scale_state[0] + delta))
+            reader_font.configure(size=scaled_font_size(base_size, scale_state[0]))
+
+        ttk.Button(font_controls, text="A−", takefocus=True,
+                   command=lambda: adjust_settings_text(-1)).pack(side="left", padx=2)
+        ttk.Button(font_controls, text="A+", takefocus=True,
+                   command=lambda: adjust_settings_text(1)).pack(side="left", padx=2)
+
+        preferences = ttk.LabelFrame(panel, text="Home preferences", padding=8)
+        preferences.grid(row=1, column=0, sticky="ew", pady=(0, 6))
         mode = tk.StringVar(value=home_panel_mode.get())
-        ttk.Radiobutton(panel, text="Quick links — guide, Discord, and issue reporting",
-                        variable=mode, value="quick_links").pack(anchor="w", pady=(9, 3))
-        ttk.Radiobutton(panel, text="Recent learning projects — local ZIP shortcuts",
-                        variable=mode, value="recent_projects").pack(anchor="w", pady=3)
+        ttk.Radiobutton(preferences, text="Quick links — guide, Discord, and issue reporting",
+                        variable=mode, value="quick_links", takefocus=True).pack(anchor="w", pady=2)
+        ttk.Radiobutton(preferences, text="Recent learning projects — local ZIP shortcuts",
+                        variable=mode, value="recent_projects", takefocus=True).pack(anchor="w", pady=2)
         consent = tk.BooleanVar(value=home_storage_consent.get())
         ttk.Checkbutton(
-            panel, text="Save this preference and recent local ZIP metadata on this device",
-            variable=consent,
-        ).pack(anchor="w", pady=(12, 3))
+            preferences, text="Save this preference and recent local ZIP metadata on this device",
+            variable=consent, takefocus=True,
+        ).pack(anchor="w", pady=(6, 2))
         ttk.Label(
-            panel,
-            text="When unchecked, the selection and recent projects stay in this app session only. Consent stores the panel choice and local ZIP path, name, sample count, and date in your user profile; ZIP contents are not copied.",
-            wraplength=520, justify="left",
-        ).pack(anchor="w", pady=(2, 12))
+            preferences,
+            text="This setting is independent of the startup notice. When off, recent project metadata stays in this session.",
+            wraplength=760, justify="left",
+        ).pack(anchor="w", pady=(2, 0))
+
+        data_group = ttk.LabelFrame(panel, text="Privacy and data use — scroll to read", padding=6)
+        data_group.grid(row=2, column=0, sticky="nsew", pady=6)
+        data_group.columnconfigure(0, weight=1)
+        data_group.rowconfigure(0, weight=1)
+        data_text = tk.Text(
+            data_group, wrap="word", font=reader_font, takefocus=True,
+            bg="#111516", fg="#E3ECEE", insertbackground="#FFFFFF",
+            relief="flat", padx=8, pady=8,
+        )
+        data_scroll = ttk.Scrollbar(data_group, orient="vertical", command=data_text.yview)
+        data_text.configure(yscrollcommand=data_scroll.set)
+        data_text.grid(row=0, column=0, sticky="nsew")
+        data_scroll.grid(row=0, column=1, sticky="ns")
+        data_text.insert("1.0", build_settings_data_summary(datetime.now().year))
+        data_text.configure(state="disabled")
+
+        def focus_next(_event=None):
+            data_text.tk_focusNext().focus_set()
+            return "break"
+
+        def focus_previous(_event=None):
+            data_text.tk_focusPrev().focus_set()
+            return "break"
+
+        data_text.bind("<Tab>", focus_next)
+        data_text.bind("<Shift-Tab>", focus_previous)
+
+        link_row = ttk.Frame(panel, style="Panel.TFrame")
+        link_row.grid(row=3, column=0, sticky="ew", pady=(3, 4))
+        for index, (label, url) in enumerate(LEGAL_LINKS):
+            ttk.Button(link_row, text=label, takefocus=True,
+                       command=lambda address=url: open_external(address)).grid(
+                row=0, column=index, sticky="ew", padx=2,
+            )
+            link_row.columnconfigure(index, weight=1)
+
+        def clear_recent_metadata():
+            if not recent_learning_projects:
+                home_feedback.set("There are no recent project links to clear.")
+                return
+            if not messagebox.askyesno(
+                "Clear recent project links",
+                "Remove only the recent ZIP path list from ShadowPlayer? The ZIP files themselves will not be changed.",
+                parent=dialog,
+            ):
+                return
+            if home_storage_consent.get():
+                try:
+                    saved = save_app_preferences(
+                        preferences_file, home_panel_mode.get(), True, [],
+                    )
+                except (OSError, ValueError, TypeError) as error:
+                    messagebox.showerror("Could not clear recent links", str(error), parent=dialog)
+                    return
+                if not saved:
+                    messagebox.showerror(
+                        "Could not clear recent links",
+                        "Local preference storage is unavailable; no stored history was changed.",
+                        parent=dialog,
+                    )
+                    return
+            recent_learning_projects.clear()
+            render_recent_projects()
+            home_feedback.set("Recent project links cleared. The ZIP files were not changed.")
+
+        footer = ttk.Frame(panel, style="Panel.TFrame")
+        footer.grid(row=4, column=0, sticky="ew", pady=(4, 0))
+        ttk.Button(footer, text="About / license and privacy…", takefocus=True,
+                   command=lambda: open_about()).pack(side="left", padx=(0, 4))
+        ttk.Button(footer, text="Clear recent project links…", takefocus=True,
+                   command=clear_recent_metadata).pack(side="left", padx=4)
 
         def save_settings():
             home_panel_mode.set(mode.get() if mode.get() in HOME_PANEL_MODES else "quick_links")
@@ -1520,7 +1679,12 @@ def main(argv=None):
             show_home_panel()
             dialog.destroy()
 
-        ttk.Button(panel, text="Save", style="Accent.TButton", command=save_settings).pack(anchor="e")
+        ttk.Button(footer, text="Close", takefocus=True,
+                   command=dialog.destroy).pack(side="right")
+        ttk.Button(footer, text="Save", style="Accent.TButton", takefocus=True,
+                   command=save_settings).pack(side="right", padx=4)
+        dialog.bind("<Escape>", lambda _event: dialog.destroy())
+        dialog.after(0, data_text.focus_set)
 
     def replace_learning_model(candidate, path):
         nonlocal model, model_source
@@ -1910,6 +2074,8 @@ def main(argv=None):
         modality_box.bind("<<ComboboxSelected>>", modality_changed)
         endpoint.trace_add("write", endpoint_changed)
         update_fields()
+        ttk.Button(panel, text="Privacy & data use…",
+                   command=lambda: open_about(dialog)).grid(row=7, column=0, sticky="w", pady=(10, 0))
         ttk.Button(panel, text="Keep in memory", command=save_config).grid(row=7, column=1, sticky="e", pady=(10, 0))
         dialog.bind("<Escape>", lambda _event: dialog.destroy())
 
@@ -2273,8 +2439,8 @@ def main(argv=None):
             clear("Escape stopped preview and cleared the selected scope.")
         return "break"
 
-    def close_app():
-        if not workspace_panel.confirm_pending_changes():
+    def close_app(skip_unsaved=False):
+        if not skip_unsaved and not workspace_panel.confirm_pending_changes():
             return
         if teach_controller is not None:
             teach_controller.stop("Application closed; Teach session stopped.")
