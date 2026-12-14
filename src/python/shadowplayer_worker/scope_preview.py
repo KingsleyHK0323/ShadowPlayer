@@ -331,6 +331,307 @@ class AnalysisResult:
     model_note: str | None = None
 
 
+@dataclass(frozen=True)
+class PreviewCaptureStamp:
+    """Keep capture time separate from the later UI delivery time."""
+
+    wall_time: str
+    elapsed_ms: int
+
+
+@dataclass(frozen=True)
+class ScreenReviewContext:
+    """Identify one reviewed frame without retaining the frame or project data."""
+
+    source_generation: int
+    frame_id: int
+    captured_at_ms: int
+    scope_revision: int
+    frame_identity: int
+    frame_size: tuple[int, int]
+    masks: tuple[tuple[int, int, int, int], ...]
+    projects: tuple[
+        tuple[
+            int,
+            tuple[int, int, int, int],
+            tuple[float, float, float, float],
+            tuple[int, tuple[int, ...]],
+        ],
+        ...,
+    ]
+
+
+def relative_capture_milliseconds(scope_origin, captured_at):
+    """Return elapsed monotonic milliseconds for the actual capture completion."""
+    if (type(scope_origin) not in (int, float)
+            or type(captured_at) not in (int, float)
+            or not isfinite(scope_origin) or not isfinite(captured_at)
+            or scope_origin < 0 or captured_at < scope_origin):
+        raise ValueError("Capture timestamps must be finite and ordered monotonic values")
+    return max(0, int(round((captured_at - scope_origin) * 1000)))
+
+
+def make_preview_capture_stamp(scope_origin, captured_at, wall_time):
+    """Bind wall-clock display text to the actual monotonic capture completion."""
+    if type(wall_time) is not str or not wall_time:
+        raise ValueError("Capture wall time must be a non-empty string")
+    return PreviewCaptureStamp(
+        wall_time, relative_capture_milliseconds(scope_origin, captured_at),
+    )
+
+
+def _pixel_union_area(rectangles):
+    """Return the exact integer area covered by a bounded set of rectangles."""
+    rects = tuple(rectangles)
+    if not rects:
+        return 0
+    x_edges = sorted({edge for rect in rects for edge in (rect[0], rect[2])})
+    area = 0
+    for left, right in zip(x_edges, x_edges[1:]):
+        intervals = sorted(
+            (top, bottom) for x0, top, x1, bottom in rects
+            if x0 < right and x1 > left
+        )
+        covered = 0
+        start = end = None
+        for top, bottom in intervals:
+            if start is None:
+                start, end = top, bottom
+            elif top <= end:
+                end = max(end, bottom)
+            else:
+                covered += end - start
+                start, end = top, bottom
+        if start is not None:
+            covered += end - start
+        area += (right - left) * covered
+    return area
+
+
+def format_screen_review_item(item):
+    """Format a conservative review status without exposing unsupported labels."""
+    status = getattr(item, "review_status", None)
+    if status == "supported":
+        return "Supported", getattr(item, "confirmed_label", "")
+    if status == "blocked":
+        return "Blocked by mask", ""
+    if status == "manual_review" and getattr(item, "review_reason", None) == "small_color_detail":
+        return "Manual review · small color detail", ""
+    if status == "manual_review":
+        return "Manual review required", ""
+    if status == "conflict":
+        return "Conflict · manual review", ""
+    return "Unknown · no label", ""
+
+
+def _screen_review_model_revision(model):
+    """Identify the fitted model and its immutable example rows without copying them."""
+    if model is None:
+        return None
+    examples = getattr(model, "examples", ())
+    if not isinstance(examples, (tuple, list)) or len(examples) > 512:
+        raise ValueError("A visual project model has an invalid example revision")
+    return id(model), tuple(id(example) for example in examples)
+
+
+def screen_review_catalog_signature(rows):
+    """Build a bounded identity signature for the current ordered project catalog."""
+    signature = []
+    for slot, name, project, model, examples, anchor in tuple(rows):
+        signature.append((
+            slot, name, id(project), _screen_review_model_revision(model),
+            tuple(id(example) for example in examples), tuple(anchor),
+        ))
+    return tuple(signature)
+
+
+def make_screen_review_context(source_generation, frame_id, captured_at_ms,
+                               scope_revision, frame, masks, selections):
+    """Build a bounded freshness token without copying or retaining image pixels."""
+    if (type(source_generation) is not int or source_generation < 0
+            or type(frame_id) is not int or frame_id < 1
+            or type(captured_at_ms) is not int or captured_at_ms < 0
+            or type(scope_revision) is not int or scope_revision < 0):
+        raise ValueError("The authorized frame token is invalid")
+    size = getattr(frame, "size", None)
+    if (not isinstance(size, (tuple, list)) or len(size) != 2
+            or any(type(value) is not int for value in size)
+            or not (1 <= size[0] <= 8192 and 1 <= size[1] <= 8192)
+            or size[0] * size[1] > 16_000_000):
+        raise ValueError("The authorized frame dimensions are invalid")
+    if not isinstance(masks, (tuple, list)) or len(masks) > 64:
+        raise ValueError("The authorized frame mask list is invalid")
+    checked_masks = []
+    for area in masks:
+        if (not isinstance(area, (tuple, list)) or len(area) != 4
+                or any(type(value) is not int for value in area)
+                or area[0] < 0 or area[1] < 0
+                or area[0] >= area[2] or area[1] >= area[3]
+                or area[2] > size[0] or area[3] > size[1]):
+            raise ValueError("The authorized frame mask bounds are invalid")
+        checked_masks.append(tuple(area))
+    if not isinstance(selections, (tuple, list)) or not 1 <= len(selections) <= 8:
+        raise ValueError("Select between one and eight trained visual projects")
+    checked_projects = []
+    seen_slots = set()
+    for selection_item in selections:
+        slot = getattr(selection_item, "slot", None)
+        pixels = getattr(selection_item, "pixel_region", None)
+        normalized = getattr(selection_item, "normalized_region", None)
+        model = getattr(selection_item, "model", None)
+        if type(slot) is not int or slot < 1 or slot in seen_slots or model is None:
+            raise ValueError("A selected visual project is invalid")
+        if (not isinstance(pixels, (tuple, list)) or len(pixels) != 4
+                or any(type(value) is not int for value in pixels)
+                or pixels[0] < 0 or pixels[1] < 0
+                or pixels[0] >= pixels[2] or pixels[1] >= pixels[3]
+                or pixels[2] > size[0] or pixels[3] > size[1]):
+            raise ValueError("A selected visual project region is invalid")
+        if (not isinstance(normalized, (tuple, list)) or len(normalized) != 4
+                or any(type(value) not in (int, float) or not isfinite(value) for value in normalized)):
+            raise ValueError("A selected visual project anchor is invalid")
+        seen_slots.add(slot)
+        checked_projects.append((
+            slot, tuple(pixels), tuple(normalized), _screen_review_model_revision(model),
+        ))
+    return ScreenReviewContext(
+        source_generation, frame_id, captured_at_ms, scope_revision, id(frame),
+        tuple(size), tuple(sorted(checked_masks)), tuple(sorted(checked_projects)),
+    )
+
+
+def screen_review_context_is_current(expected, current):
+    """Require the exact source, frame, range, masks and project revisions."""
+    return isinstance(expected, ScreenReviewContext) and expected == current
+
+
+def screen_review_contexts_are_comparable(previous, current):
+    """Allow only a later real capture within an unchanged authorized review scope."""
+    if not isinstance(previous, ScreenReviewContext) or not isinstance(current, ScreenReviewContext):
+        return False
+    stable_previous = (
+        previous.source_generation, previous.scope_revision, previous.frame_size,
+        previous.masks, previous.projects,
+    )
+    stable_current = (
+        current.source_generation, current.scope_revision, current.frame_size,
+        current.masks, current.projects,
+    )
+    return stable_previous == stable_current and (
+        current.frame_id > previous.frame_id
+        and current.captured_at_ms > previous.captured_at_ms
+    )
+
+
+def analyze_authorized_frame_checked(analyze, frame, masks, selections, context,
+                                     current_context, is_authorized):
+    """Run one local review only while its exact retained frame remains authorized."""
+    if is_authorized() is not True or not screen_review_context_is_current(context, current_context()):
+        raise PermissionError("The authorized frame changed before review")
+    result = analyze(
+        frame, masks, selections,
+        source_generation=context.source_generation,
+        frame_id=context.frame_id,
+        captured_at_ms=context.captured_at_ms,
+    )
+    if is_authorized() is not True or not screen_review_context_is_current(context, current_context()):
+        raise PermissionError("The authorized frame changed during review")
+    return result
+
+
+def compare_authorized_frames_checked(compare, previous, current,
+                                      previous_context, current_context,
+                                      live_context, is_authorized):
+    """Compare two explicit results only while the current frame is still authorized."""
+    if (is_authorized() is not True
+            or not screen_review_context_is_current(current_context, live_context())
+            or not screen_review_contexts_are_comparable(previous_context, current_context)):
+        raise PermissionError("The reviewed frames no longer share a current authorized scope")
+    result = compare(previous, current)
+    if is_authorized() is not True or not screen_review_context_is_current(current_context, live_context()):
+        raise PermissionError("The authorized frame changed during comparison")
+    return result
+
+
+def validate_screen_review_snapshot(snapshot, context):
+    """Reject malformed review metadata before any labels or areas reach the UI."""
+    if not isinstance(context, ScreenReviewContext):
+        raise ValueError("The screen review context is invalid")
+    for name, expected in (
+        ("source_generation", context.source_generation),
+        ("frame_id", context.frame_id),
+        ("captured_at_ms", context.captured_at_ms),
+        ("frame_size", context.frame_size),
+        ("masks", context.masks),
+    ):
+        if getattr(snapshot, name, None) != expected:
+            raise ValueError("The screen review result does not match the confirmed frame")
+    width, height = context.frame_size
+    counts = {}
+    for name in ("total_pixels", "masked_pixels", "visible_pixels", "reviewed_pixels",
+                 "supported_pixels", "unreviewed_pixels"):
+        value = getattr(snapshot, name, None)
+        if type(value) is not int or value < 0:
+            raise ValueError("The screen review area summary is invalid")
+        counts[name] = value
+    masks = context.masks
+    regions = tuple(row[1] for row in context.projects)
+    blocked_regions = tuple(
+        region for region in regions
+        if any(
+            max(region[0], mask[0]) < min(region[2], mask[2])
+            and max(region[1], mask[1]) < min(region[3], mask[3])
+            for mask in masks
+        )
+    )
+    reviewed_regions = tuple(region for region in regions if region not in blocked_regions)
+    supported_regions = tuple(
+        getattr(item, "pixel_region", None) for item in getattr(snapshot, "items", ())
+        if getattr(item, "review_status", None) == "supported"
+    )
+    expected_masked = _pixel_union_area(masks)
+    expected_reviewed = _pixel_union_area(reviewed_regions)
+    expected_supported = _pixel_union_area(supported_regions)
+    if (counts["total_pixels"] != width * height
+            or counts["masked_pixels"] != expected_masked
+            or counts["visible_pixels"] != counts["total_pixels"] - expected_masked
+            or counts["reviewed_pixels"] != expected_reviewed
+            or counts["supported_pixels"] != expected_supported
+            or counts["unreviewed_pixels"] != counts["visible_pixels"] - expected_reviewed):
+        raise ValueError("The screen review pixel totals are inconsistent")
+    expected_projects = context.projects
+    items = getattr(snapshot, "items", None)
+    if not isinstance(items, (tuple, list)) or len(items) != len(expected_projects):
+        raise ValueError("The screen review result does not match the selected projects")
+    allowed_statuses = {"supported", "unknown", "conflict", "manual_review", "blocked"}
+    for item, (slot, pixels, normalized, _model_revision) in zip(items, expected_projects):
+        if (getattr(item, "slot", None) != slot
+                or getattr(item, "pixel_region", None) != pixels
+                or getattr(item, "normalized_region", None) != normalized
+                or getattr(item, "review_status", None) not in allowed_statuses):
+            raise ValueError("The screen review item is inconsistent with the confirmed region")
+        label_id = getattr(item, "label_id", None)
+        label = getattr(item, "confirmed_label", None)
+        if item.review_status == "supported":
+            if type(label_id) is not int or label_id < 1 or type(label) is not str or not label:
+                raise ValueError("A supported screen review item has no confirmed label")
+        elif label_id is not None or label is not None:
+            raise ValueError("Unsupported screen review items must not expose labels")
+        support_count = getattr(item, "support_count", None)
+        if type(support_count) is not int or support_count < 0:
+            raise ValueError("A screen review support count is invalid")
+        distance = getattr(item, "distance", None)
+        if distance is not None and (
+                type(distance) not in (int, float) or not isfinite(distance) or distance < 0):
+            raise ValueError("A screen review distance is invalid")
+        changed = getattr(item, "changed", None)
+        if changed is not None and type(changed) is not bool:
+            raise ValueError("A screen review change marker is invalid")
+    if tuple(getattr(item, "slot", None) for item in items) != tuple(row[0] for row in expected_projects):
+        raise ValueError("Screen review items must be sorted by project slot")
+    return None
+
+
 def fixed_crop(frame, origin):
     """Crop exactly one Signal Catch canvas without expanding the request."""
     if getattr(frame, "size", None) is None:
@@ -1271,12 +1572,14 @@ class Windows:
                 self.DeleteObject(bitmap)
 
 
-def snapshot(api, target):
+def snapshot(api, target, *, on_captured=None):
     """A fresh button press authorizes exactly one client-area preview."""
     if not target or not target.handle or api.identify(target.handle) != target:
         raise ValueError("Window changed. Select it again.")
     frame = api.render(target.handle, target.size)
     try:
+        if on_captured is not None:
+            on_captured()
         if api.identify(target.handle) != target or frame.size != target.size:
             raise ValueError("Window changed during capture")
     except Exception:
@@ -1285,9 +1588,9 @@ def snapshot(api, target):
     return frame
 
 
-def monitor_snapshot(api, target, source_rect=None):
+def monitor_snapshot(api, target, source_rect=None, *, on_captured=None):
     """Capture only the authorized window, optionally retaining its authorized crop."""
-    frame = snapshot(api, target)
+    frame = snapshot(api, target, on_captured=on_captured)
     if source_rect is None or source_rect == (0, 0, *target.size):
         return frame
     try:
@@ -1306,9 +1609,9 @@ def monitor_snapshot(api, target, source_rect=None):
     return cropped
 
 
-def capture_masked_monitor_snapshot(api, target, source_rect, masks):
+def capture_masked_monitor_snapshot(api, target, source_rect, masks, *, on_captured=None):
     """Capture one authorized region and apply the bound masks before queueing it."""
-    captured = monitor_snapshot(api, target, source_rect)
+    captured = monitor_snapshot(api, target, source_rect, on_captured=on_captured)
     if not masks:
         return captured
     try:
@@ -1364,11 +1667,14 @@ def authorized_source_is_current(api, target, source_label, application_pid=None
     )
 
 
-def authorized_monitor_snapshot(api, target, source_rect, masks, application_pid=None):
+def authorized_monitor_snapshot(api, target, source_rect, masks, application_pid=None,
+                                *, on_captured=None):
     """Capture only while foreground and target identity checks succeed before and after."""
     if target is None or not foreground_scope_is_current(api, target, application_pid):
         raise PermissionError("Foreground or selected-window authorization could not be verified")
-    image = capture_masked_monitor_snapshot(api, target, source_rect, masks)
+    image = capture_masked_monitor_snapshot(
+        api, target, source_rect, masks, on_captured=on_captured,
+    )
     try:
         if not foreground_scope_is_current(api, target, application_pid):
             raise PermissionError("Foreground or selected-window authorization changed during capture")
@@ -2141,9 +2447,18 @@ def main(argv=None):
     visual_prediction_text = tk.StringVar(master=root, value="No visual prediction. Select an authorized region.")
     visual_project_status = tk.StringVar(master=root, value="No visual examples recorded.")
     visual_region_status = tk.StringVar(master=root, value="No visual region selected.")
+    screen_review_status = tk.StringVar(
+        master=root, value="No screen review. Select up to eight fitted projects explicitly."
+    )
+    screen_review_bounds_text = tk.StringVar(
+        master=root, value="No pixel bounds are confirmed. Preview selected project bounds first."
+    )
+    screen_review_confirmed = tk.BooleanVar(master=root, value=False)
     visual_scope_generation = 0
+    visual_scope_time_origin = None
+    visual_frame_captured_at_ms = None
+    visual_scope_revision = 0
     visual_frame_id = 0
-    visual_frame_timestamp_ms = None
     visual_region_frame_id = None
     visual_region_generation = None
     visual_scope_mode = None
@@ -2154,6 +2469,12 @@ def main(argv=None):
     visual_controller_after = None
     visual_projects = {"Visual project 1": VisualTeachingProject()}
     visual_project_number = 1
+    screen_review_plan = None
+    screen_review_snapshots = []
+    screen_review_last_attempted_frame = None
+    screen_review_project_signature = None
+    screen_review_projects_by_slot = {}
+    screen_review_updating_choices = False
     visual_export_tree = None
     visual_export_selection_status = tk.StringVar(
         master=root, value="No visual projects selected for the next general ZIP export.",
@@ -2305,6 +2626,111 @@ def main(argv=None):
     offset_y_box.pack(side="left", padx=2)
     status = tk.StringVar(value="Choose a window, then allow it to capture.")
     ttk.Label(center, textvariable=status, wraplength=720, justify="left").pack(anchor="w", pady=(5, 0))
+
+    screen_review_panel = ttk.Labelframe(
+        center, text="Review taught regions in the current frame", padding=6,
+    )
+    screen_review_panel.pack(fill="x", pady=(7, 2))
+    screen_review_panel.columnconfigure(0, weight=1)
+    ttk.Label(
+        screen_review_panel,
+        text=("Select one to eight fitted projects. This reads only their exact pixel regions from the current, "
+              "already masked frame. Similarity is not a probability or general OCR. Unknown and conflict "
+              "remain unresolved. Pause and check important content when asked. A small color mark may need "
+              "a smaller region and new teaching. Nothing is enlarged automatically. No image or feature values are saved."),
+        wraplength=700, justify="left",
+    ).grid(row=0, column=0, columnspan=3, sticky="ew", padx=3, pady=(0, 4))
+    screen_review_project_tree = ttk.Treeview(
+        screen_review_panel, columns=("region", "examples", "availability"),
+        show="tree headings", height=4, selectmode="extended",
+    )
+    screen_review_project_tree.heading("#0", text="Visual project slot")
+    screen_review_project_tree.column("#0", width=140, anchor="w", stretch=False)
+    for name, title, width in (
+        ("region", "Normalized region", 230),
+        ("examples", "Examples", 75),
+        ("availability", "Review status", 180),
+    ):
+        screen_review_project_tree.heading(name, text=title)
+        screen_review_project_tree.column(name, width=width, anchor="w", stretch=name != "examples")
+    screen_review_project_scroll = ttk.Scrollbar(
+        screen_review_panel, orient="vertical", command=screen_review_project_tree.yview,
+    )
+    screen_review_project_xscroll = ttk.Scrollbar(
+        screen_review_panel, orient="horizontal", command=screen_review_project_tree.xview,
+    )
+    screen_review_project_tree.configure(
+        yscrollcommand=screen_review_project_scroll.set,
+        xscrollcommand=screen_review_project_xscroll.set,
+    )
+    screen_review_project_tree.grid(row=1, column=0, sticky="nsew")
+    screen_review_project_scroll.grid(row=1, column=1, sticky="ns")
+    screen_review_project_xscroll.grid(row=2, column=0, sticky="ew")
+    ttk.Label(
+        screen_review_panel, textvariable=screen_review_bounds_text,
+        wraplength=700, justify="left",
+    ).grid(row=3, column=0, columnspan=3, sticky="ew", padx=3, pady=(4, 2))
+    screen_review_consent_check = ttk.Checkbutton(
+        screen_review_panel,
+        text="I reviewed these exact pixel bounds and allow one local inspection of this retained frame.",
+        variable=screen_review_confirmed,
+    )
+    screen_review_consent_check.grid(row=4, column=0, columnspan=3, sticky="w", padx=3, pady=2)
+    screen_review_actions = ttk.Frame(screen_review_panel, style="Panel.TFrame")
+    screen_review_actions.grid(row=5, column=0, columnspan=3, sticky="ew", pady=(2, 3))
+    screen_review_preview_button = ttk.Button(
+        screen_review_actions, text="Preview selected pixel bounds…",
+        command=lambda: preview_screen_review_regions(), state="disabled",
+    )
+    screen_review_preview_button.pack(side="left", padx=(0, 5))
+    screen_review_run_button = ttk.Button(
+        screen_review_actions, text="Review this frame once",
+        command=lambda: review_screen_frame_once(), state="disabled",
+    )
+    screen_review_run_button.pack(side="left", padx=5)
+    screen_review_clear_button = ttk.Button(
+        screen_review_actions, text="Clear review",
+        command=lambda: invalidate_screen_review(
+            "Screen review results and pending bounds were cleared.", clear_selection=False,
+        ), state="disabled",
+    )
+    screen_review_clear_button.pack(side="left", padx=5)
+    ttk.Label(
+        screen_review_panel, textvariable=screen_review_status,
+        wraplength=700, justify="left",
+    ).grid(row=6, column=0, columnspan=3, sticky="ew", padx=3, pady=(2, 4))
+    screen_review_result_frame = ttk.Frame(screen_review_panel, style="Panel.TFrame")
+    screen_review_result_frame.grid(row=7, column=0, columnspan=3, sticky="nsew", pady=(2, 0))
+    screen_review_result_frame.columnconfigure(0, weight=1)
+    screen_review_result_frame.rowconfigure(0, weight=1)
+    screen_review_result_tree = ttk.Treeview(
+        screen_review_result_frame,
+        columns=("region", "status", "support", "distance", "label", "change"),
+        show="headings", height=4,
+    )
+    for name, title, width in (
+        ("region", "Project / pixel region", 190),
+        ("status", "Review", 105),
+        ("support", "Calibrated examples", 120),
+        ("distance", "Feature distance", 100),
+        ("label", "Confirmed label", 170),
+        ("change", "Compared frame", 110),
+    ):
+        screen_review_result_tree.heading(name, text=title)
+        screen_review_result_tree.column(name, width=width, anchor="w", stretch=name in ("label", "region"))
+    screen_review_result_scroll = ttk.Scrollbar(
+        screen_review_result_frame, orient="vertical", command=screen_review_result_tree.yview,
+    )
+    screen_review_result_xscroll = ttk.Scrollbar(
+        screen_review_result_frame, orient="horizontal", command=screen_review_result_tree.xview,
+    )
+    screen_review_result_tree.configure(
+        yscrollcommand=screen_review_result_scroll.set,
+        xscrollcommand=screen_review_result_xscroll.set,
+    )
+    screen_review_result_tree.grid(row=0, column=0, sticky="nsew")
+    screen_review_result_scroll.grid(row=0, column=1, sticky="ns")
+    screen_review_result_xscroll.grid(row=1, column=0, sticky="ew")
 
     ttk.Label(right, text="CONTROL / LEARNING LOG", style="Section.TLabel").pack(anchor="w")
     ttk.Label(right, text="Live status and review activity", style="Muted.TLabel").pack(anchor="w", pady=(2, 7))
@@ -3505,6 +3931,7 @@ def main(argv=None):
             live_badge.set("●  PREVIEW PAUSED")
         else:
             live_badge.set("●  PREVIEW STOPPED")
+        update_screen_review_controls()
 
     def update_export_button():
         wants_package = export_training.get() or export_model.get()
@@ -4131,6 +4558,364 @@ def main(argv=None):
             ))
         )
 
+    def _screen_review_api():
+        if __package__:
+            from . import visual_screen_review
+        else:
+            import visual_screen_review
+        return visual_screen_review
+
+    def update_screen_review_controls():
+        selected_count = len(screen_review_project_tree.selection())
+        frame_ready = frame is not None and visual_frame_captured_at_ms is not None
+        screen_review_preview_button.configure(
+            state=("normal" if active_page == "monitor" and frame_ready
+                   and 1 <= selected_count <= 8 else "disabled"),
+        )
+        screen_review_consent_check.configure(
+            state="normal" if screen_review_plan is not None else "disabled",
+        )
+        screen_review_run_button.configure(
+            state=("normal" if screen_review_plan is not None
+                   and screen_review_confirmed.get() is True
+                   and not preview_running and active_page == "monitor" else "disabled"),
+        )
+        screen_review_clear_button.configure(
+            state=("normal" if screen_review_plan is not None or screen_review_snapshots
+                   or screen_review_result_tree.get_children("") else "disabled"),
+        )
+
+    def invalidate_screen_review(message, *, clear_selection=True, clear_history=True):
+        nonlocal visual_scope_revision, screen_review_plan
+        nonlocal screen_review_updating_choices
+        screen_review_plan = None
+        visual_scope_revision += 1
+        screen_review_confirmed.set(False)
+        screen_review_bounds_text.set(
+            "No pixel bounds are confirmed. Preview selected project bounds first."
+        )
+        if clear_history:
+            screen_review_snapshots.clear()
+            for item_id in screen_review_result_tree.get_children(""):
+                screen_review_result_tree.delete(item_id)
+        if clear_selection:
+            screen_review_updating_choices = True
+            try:
+                screen_review_project_tree.selection_set(())
+            finally:
+                screen_review_updating_choices = False
+        screen_review_status.set(message)
+        update_screen_review_controls()
+
+    def _screen_review_project_rows():
+        rows = []
+        for slot, (name, project) in enumerate(visual_projects.items(), 1):
+            model = project.model
+            examples = tuple(project.examples)
+            anchor = tuple(model.normalized_region_anchor) if model is not None else ()
+            rows.append((slot, name, project, model, examples, anchor))
+        return tuple(rows)
+
+    def refresh_screen_review_choices():
+        nonlocal screen_review_project_signature, screen_review_projects_by_slot
+        nonlocal screen_review_updating_choices
+        rows = _screen_review_project_rows()
+        signature = screen_review_catalog_signature(rows)
+        changed = screen_review_project_signature is not None and signature != screen_review_project_signature
+        if changed:
+            invalidate_screen_review(
+                "Visual project data changed. Review the projects and frame again.",
+                clear_selection=True,
+            )
+        preserved = set(screen_review_project_tree.selection()) if not changed else set()
+        screen_review_projects_by_slot = {}
+        screen_review_updating_choices = True
+        try:
+            for item_id in screen_review_project_tree.get_children(""):
+                screen_review_project_tree.delete(item_id)
+            available = set()
+            for slot, name, project, model, examples, anchor in rows:
+                screen_review_projects_by_slot[slot] = (name, project, model)
+                if model is None:
+                    region_text = "Unavailable"
+                    availability = "Not fitted; add reviewed examples"
+                else:
+                    region_text = ", ".join(f"{value:.3f}" for value in anchor)
+                    availability = "Available for conservative review"
+                    available.add(str(slot))
+                screen_review_project_tree.insert(
+                    "", "end", iid=str(slot), text=f"Project {slot}",
+                    values=(region_text, len(examples), availability),
+                )
+            retained = tuple(item_id for item_id in preserved if item_id in available)
+            if retained:
+                screen_review_project_tree.selection_set(retained)
+        finally:
+            screen_review_updating_choices = False
+        screen_review_project_signature = signature
+        update_screen_review_controls()
+
+    def screen_review_selection_changed(_event=None):
+        nonlocal screen_review_updating_choices
+        if screen_review_updating_choices:
+            return
+        selected = tuple(screen_review_project_tree.selection())
+        if len(selected) > 8:
+            screen_review_updating_choices = True
+            try:
+                screen_review_project_tree.selection_set(())
+            finally:
+                screen_review_updating_choices = False
+            invalidate_screen_review(
+                "Select no more than eight visual projects. The selection was cleared.",
+                clear_selection=False,
+            )
+            return
+        unavailable = tuple(
+            item_id for item_id in selected
+            if (int(item_id) not in screen_review_projects_by_slot
+                or screen_review_projects_by_slot[int(item_id)][2] is None)
+        )
+        if unavailable:
+            screen_review_updating_choices = True
+            try:
+                screen_review_project_tree.selection_remove(*unavailable)
+            finally:
+                screen_review_updating_choices = False
+            screen_review_status.set(
+                "Only fitted visual projects can be reviewed. Untrained examples remain available in Learning data."
+            )
+        invalidate_screen_review(
+            "Project selection changed. Preview its exact pixel bounds before review.",
+            clear_selection=False,
+        )
+
+    def _selected_screen_review_projects(review_api):
+        rows = _screen_review_project_rows()
+        signature = screen_review_catalog_signature(rows)
+        if signature != screen_review_project_signature:
+            refresh_screen_review_choices()
+            raise PermissionError(
+                "Visual project data changed. Select the current project and preview its bounds again."
+            )
+        selected = tuple(screen_review_project_tree.selection())
+        if not 1 <= len(selected) <= 8:
+            raise ValueError("Select one to eight fitted visual projects first")
+        live_by_slot = {
+            slot: (name, project, model)
+            for slot, name, project, model, _examples, _anchor in rows
+        }
+        selections = []
+        for item_id in sorted(selected, key=int):
+            slot = int(item_id)
+            entry = live_by_slot.get(slot)
+            if entry is None or entry[2] is None:
+                raise ValueError("A selected visual project is not fitted")
+            _name, _project, model = entry
+            normalized = tuple(model.normalized_region_anchor)
+            pixel_region = review_api.project_region(tuple(frame.size), normalized)
+            selections.append(review_api.ScreenReviewSelection(
+                slot, pixel_region, normalized, model,
+            ))
+        return tuple(selections)
+
+    def _current_screen_review_context(selections):
+        return make_screen_review_context(
+            visual_scope_generation, visual_frame_id, visual_frame_captured_at_ms,
+            visual_scope_revision, frame, tuple(vision_masks), selections,
+        )
+
+    def _live_screen_review_context(review_api):
+        return _current_screen_review_context(
+            _selected_screen_review_projects(review_api),
+        )
+
+    def _screen_review_is_authorized():
+        return bool(
+            not preview_running and _visual_scope_is_current(require_region=False)
+            and frame is not None and visual_frame_captured_at_ms is not None
+        )
+
+    def _screen_review_snapshot_secrets(snapshot):
+        labels = [
+            item.confirmed_label for item in snapshot.items
+            if getattr(item, "review_status", None) == "supported"
+        ]
+        return _contains_configured_secret(labels, current_configured_secrets())
+
+    def _render_screen_review_snapshot(snapshot, comparison_available):
+        for item_id in screen_review_result_tree.get_children(""):
+            screen_review_result_tree.delete(item_id)
+        counts = (
+            f"Frame {snapshot.frame_id} · {snapshot.frame_size[0]}×{snapshot.frame_size[1]} px · "
+            f"visible {snapshot.visible_pixels:,} · masked {snapshot.masked_pixels:,} · "
+            f"reviewed {snapshot.reviewed_pixels:,} · supported {snapshot.supported_pixels:,} · "
+            f"unreviewed {snapshot.unreviewed_pixels:,}"
+        )
+        lines = [counts]
+        for item in snapshot.items:
+            status_text, label = format_screen_review_item(item)
+            if item.distance is None:
+                distance = ""
+            else:
+                distance = f"{item.distance:.3f}"
+            changed = (
+                "Changed" if item.changed is True else
+                "No change" if item.changed is False else "Not compared"
+            )
+            screen_review_result_tree.insert(
+                "", "end", iid=str(item.slot),
+                values=(
+                    f"Project {item.slot} · {item.pixel_region}", status_text,
+                    item.support_count, distance, label, changed,
+                ),
+            )
+            lines.append(
+                f"Project {item.slot}: {status_text}; calibrated examples {item.support_count}; "
+                f"feature distance {distance or 'unavailable'}; {changed.lower()}."
+            )
+            if status_text == "Manual review · small color detail":
+                lines.append(
+                    f"Project {item.slot}: pause and check the important content manually. "
+                    "For a small color mark, select a smaller authorized region, teach it again, and verify it."
+                )
+            elif status_text == "Manual review required":
+                lines.append(
+                    f"Project {item.slot}: pause and check the important content manually before relying on it."
+                )
+        comparison = (
+            "Compared with the previous explicit review of the same projects and scope."
+            if comparison_available else
+            "First review for this scope. No change claim is available until a later captured frame is reviewed."
+        )
+        screen_review_status.set("\n".join(lines + [comparison]))
+        update_screen_review_controls()
+
+    def preview_screen_review_regions():
+        nonlocal screen_review_plan
+        if preview_running:
+            pause_monitoring()
+        if not _screen_review_is_authorized():
+            clear("Screen review stopped because the current frame or foreground authorization is unavailable.")
+            return False
+        try:
+            review_api = _screen_review_api()
+            selections = _selected_screen_review_projects(review_api)
+            context = _current_screen_review_context(selections)
+            if (not _screen_review_is_authorized()
+                    or not screen_review_context_is_current(
+                        context, _current_screen_review_context(selections))):
+                raise PermissionError("The retained frame changed while project bounds were prepared")
+        except ImportError:
+            screen_review_status.set(
+                "Local screen review is unavailable because its isolated review module is not installed in this build."
+            )
+            return False
+        except (OSError, ValueError, TypeError, RuntimeError, PermissionError) as error:
+            safe_detail = _safe_configured_text(str(error), current_configured_secrets())
+            invalidate_screen_review(
+                "No pixel region was prepared. " + safe_detail, clear_selection=False,
+            )
+            return False
+        screen_review_plan = (context, selections, review_api)
+        screen_review_confirmed.set(False)
+        bounds = "\n".join(
+            f"Project {item.slot}: pixel region {item.pixel_region}, normalized {item.normalized_region}"
+            for item in selections
+        )
+        screen_review_bounds_text.set(
+            f"Current retained frame {context.frame_id} · captured at {context.captured_at_ms} ms "
+            f"within this authorized source · {context.frame_size[0]}×{context.frame_size[1]} px.\n{bounds}"
+        )
+        screen_review_status.set(
+            "Bounds only. No pixels have been inspected. Confirm the exact regions to run one local review."
+        )
+        update_screen_review_controls()
+        return True
+
+    def review_screen_frame_once():
+        nonlocal screen_review_plan, screen_review_last_attempted_frame
+        if screen_review_plan is None or screen_review_confirmed.get() is not True:
+            screen_review_status.set(
+                "Preview exact pixel bounds and confirm them before inspecting one retained frame."
+            )
+            return False
+        context, selections, review_api = screen_review_plan
+        attempted = context.frame_id
+        if screen_review_last_attempted_frame == attempted:
+            invalidate_screen_review(
+                "This retained frame was already reviewed. Wait for a later captured frame or select a new authorized image.",
+                clear_selection=False, clear_history=False,
+            )
+            return False
+        try:
+            current_selections = _selected_screen_review_projects(review_api)
+            current_context = _current_screen_review_context(current_selections)
+            if (not _screen_review_is_authorized()
+                    or not screen_review_context_is_current(context, current_context)):
+                raise PermissionError("The confirmed frame, scope, masks or projects changed")
+        except (OSError, ValueError, TypeError, RuntimeError, PermissionError) as error:
+            invalidate_screen_review(
+                "The confirmed frame is stale or no longer authorized. "
+                + _safe_configured_text(str(error), current_configured_secrets()),
+                clear_selection=True,
+            )
+            if not _visual_scope_is_current(require_region=False):
+                clear("Foreground or source authorization expired; select the source again.")
+            return False
+
+        screen_review_last_attempted_frame = attempted
+        screen_review_plan = None
+        screen_review_confirmed.set(False)
+        update_screen_review_controls()
+        try:
+            snapshot_result = analyze_authorized_frame_checked(
+                review_api.analyze_authorized_frame, frame, tuple(vision_masks), selections,
+                context, lambda: _live_screen_review_context(review_api),
+                _screen_review_is_authorized,
+            )
+            validate_screen_review_snapshot(snapshot_result, context)
+            if _screen_review_snapshot_secrets(snapshot_result):
+                raise ValueError("A currently configured sensitive value was withheld from screen review")
+            comparison_available = False
+            if screen_review_snapshots:
+                previous_snapshot, previous_context = screen_review_snapshots[-1]
+                if screen_review_contexts_are_comparable(previous_context, context):
+                    compared = compare_authorized_frames_checked(
+                        review_api.compare_authorized_frames,
+                        previous_snapshot, snapshot_result, previous_context, context,
+                        lambda: _live_screen_review_context(review_api),
+                        _screen_review_is_authorized,
+                    )
+                    validate_screen_review_snapshot(compared, context)
+                    if _screen_review_snapshot_secrets(compared):
+                        raise ValueError("A currently configured sensitive value was withheld from comparison")
+                    snapshot_result = compared
+                    comparison_available = True
+                else:
+                    screen_review_snapshots.clear()
+            if (not _screen_review_is_authorized()
+                    or not screen_review_context_is_current(
+                        context, _live_screen_review_context(review_api))):
+                raise PermissionError("The current source changed before review results could be shown")
+        except (OSError, ValueError, TypeError, RuntimeError, MemoryError, PermissionError) as error:
+            screen_review_snapshots.clear()
+            for item_id in screen_review_result_tree.get_children(""):
+                screen_review_result_tree.delete(item_id)
+            screen_review_status.set(
+                "No screen review result was shown. This frame cannot be retried. "
+                + _safe_configured_text(str(error), current_configured_secrets())
+            )
+            if not _visual_scope_is_current(require_region=False):
+                clear("Foreground or source authorization expired; screen review data was cleared.")
+            update_screen_review_controls()
+            return False
+
+        screen_review_snapshots.append((snapshot_result, context))
+        del screen_review_snapshots[:-2]
+        _render_screen_review_snapshot(snapshot_result, comparison_available)
+        return True
+
     def update_visual_export_selection_status():
         if visual_export_tree is None:
             return
@@ -4210,6 +4995,7 @@ def main(argv=None):
         visual_remove_button.configure(state="disabled")
         visual_export_button.configure(state="normal" if count else "disabled")
         render_visual_project_export_choices()
+        refresh_screen_review_choices()
 
     def _visual_action_source_token():
         return {
@@ -4493,7 +5279,7 @@ def main(argv=None):
         if visual_project.recorder.state != "recording":
             status.set("Start visual teaching and explicitly consent before recording an example.")
             return
-        if frame is None or visual_frame_timestamp_ms is None:
+        if frame is None or visual_frame_captured_at_ms is None:
             status.set("No current authorized frame is available; no example was recorded.")
             return
         if (visual_scope_mode == "one_shot_region"
@@ -4523,7 +5309,7 @@ def main(argv=None):
                 return
             row = visual_project.capture(
                 frame, masks=tuple(vision_masks), label_id=label_id,
-                confirmed_label=label, frame_timestamp_ms=visual_frame_timestamp_ms,
+                confirmed_label=label, frame_timestamp_ms=visual_frame_captured_at_ms,
                 frame_id=visual_frame_id, source_generation=visual_scope_generation,
                 scope_current=True, focused=True, frame_ledger=visual_frame_ledger,
             )
@@ -4944,13 +5730,24 @@ def main(argv=None):
         stop_visual_teaching("Visual teaching stopped. Select and authorize a region to start again.")
         status.set("Visual teaching stopped. Pending inputs and suggestions were cleared.")
 
-    def monitor_frames(authorized_target, authorized_rect, authorized_masks, token, stop_event):
+    def monitor_frames(authorized_target, authorized_rect, authorized_masks,
+                       scope_time_origin, token, stop_event):
         while not stop_event.is_set():
             try:
                 if not foreground_scope_is_current(api, authorized_target):
                     raise PermissionError("Foreground or selected-window authorization changed")
+                capture_stamps = []
+
+                def mark_capture_complete():
+                    captured_at = monotonic()
+                    capture_stamps.append(make_preview_capture_stamp(
+                        scope_time_origin, captured_at,
+                        datetime.now().astimezone().isoformat(timespec="seconds"),
+                    ))
+
                 image = authorized_monitor_snapshot(
                     api, authorized_target, authorized_rect, authorized_masks,
+                    on_captured=mark_capture_complete,
                 )
                 if stop_event.is_set():
                     image.close()
@@ -4958,7 +5755,10 @@ def main(argv=None):
                 if not foreground_scope_is_current(api, authorized_target):
                     image.close()
                     raise PermissionError("Foreground or selected-window authorization changed")
-                captured_at = datetime.now().astimezone().isoformat(timespec="seconds")
+                if len(capture_stamps) != 1:
+                    image.close()
+                    raise RuntimeError("Capture time could not be verified")
+                captured_at = capture_stamps[0]
                 publish_preview((token, image, captured_at, None), stop_event)
             except PermissionError:
                 stop_worker_for_scope_error(
@@ -4975,7 +5775,7 @@ def main(argv=None):
 
     def poll_preview(expected_generation):
         nonlocal frame, photo, frame_timestamp
-        nonlocal visual_frame_id, visual_frame_timestamp_ms
+        nonlocal visual_frame_id, visual_frame_captured_at_ms, screen_review_plan
         if expected_generation != preview_generation:
             return
         if preview_running and not foreground_scope_is_current(api, target):
@@ -4998,6 +5798,11 @@ def main(argv=None):
             if error:
                 clear("Monitoring stopped; selected window is no longer available: " + error)
                 break
+            if not isinstance(captured_at, PreviewCaptureStamp):
+                if image is not None:
+                    image.close()
+                clear("Capture time could not be verified; the old scope was cleared.")
+                return
             previous = frame
             if discard_dimension_mismatch(
                     previous, image,
@@ -5009,13 +5814,25 @@ def main(argv=None):
                 return
             invalidate_analysis()
             frame = image
-            frame_timestamp = captured_at
+            frame_timestamp = captured_at.wall_time
             visual_frame_id += 1
-            now_ms = int(monotonic() * 1000)
-            visual_frame_timestamp_ms = max(
-                now_ms,
-                (visual_frame_timestamp_ms + 1) if visual_frame_timestamp_ms is not None else 0,
+            visual_frame_captured_at_ms = captured_at.elapsed_ms
+            screen_review_plan = None
+            screen_review_confirmed.set(False)
+            screen_review_bounds_text.set(
+                "A newer authorized frame arrived. Preview its exact pixel bounds before review."
             )
+            for item_id in screen_review_result_tree.get_children(""):
+                screen_review_result_tree.delete(item_id)
+            if screen_review_snapshots:
+                screen_review_status.set(
+                    "A newer authorized frame is available. The prior visible result was cleared; "
+                    "its metadata is retained only as a comparison baseline."
+                )
+            else:
+                screen_review_status.set(
+                    "A newer authorized frame is available. Preview its exact pixel bounds before review."
+                )
             visual_prediction_text.set("New authorized frame available. Preview a label or record one example.")
             if previous is not None:
                 previous.close()
@@ -5025,7 +5842,7 @@ def main(argv=None):
             preview_poll_loop.schedule(lambda: poll_preview(expected_generation))
 
     def start_monitoring():
-        nonlocal preview_stop_event, preview_generation, preview_running
+        nonlocal preview_stop_event, preview_generation, preview_running, screen_review_plan
         if target is None or frame is None:
             status.set("Select and allow one window before starting preview.")
             return
@@ -5036,6 +5853,24 @@ def main(argv=None):
             return
         authorized_target, authorized_rect = target, source_rect
         authorized_masks = tuple(vision_masks)
+        scope_time_origin = visual_scope_time_origin
+        if (type(scope_time_origin) not in (int, float)
+                or not isfinite(scope_time_origin) or scope_time_origin < 0):
+            clear("The authorized capture time is unavailable; select the window again.")
+            return
+        screen_review_plan = None
+        screen_review_confirmed.set(False)
+        screen_review_bounds_text.set(
+            "Preview a later captured frame before reviewing exact pixel bounds."
+        )
+        for item_id in screen_review_result_tree.get_children(""):
+            screen_review_result_tree.delete(item_id)
+        screen_review_status.set(
+            "Preview is starting. Previous visible results were cleared. "
+            "A prior explicit review is retained only as a comparison baseline."
+            if screen_review_snapshots else
+            "Preview is starting. Review will use a later explicitly captured frame."
+        )
         with preview_lock:
             preview_generation += 1
             token = preview_generation
@@ -5044,7 +5879,7 @@ def main(argv=None):
         try:
             Thread(target=monitor_frames,
                    args=(authorized_target, authorized_rect, authorized_masks,
-                         token, preview_stop_event),
+                         scope_time_origin, token, preview_stop_event),
                    daemon=True).start()
         except RuntimeError:
             preview_running = False
@@ -5075,7 +5910,11 @@ def main(argv=None):
     def clear(message="Preview cleared"):
         nonlocal target, frame, photo, start, source_label, source_rect, source_size, crop_mode, mask_mode, frame_timestamp
         nonlocal visual_scope_generation, visual_scope_mode, visual_region_mode
-        nonlocal visual_frame_timestamp_ms, visual_keyboard_focus
+        nonlocal visual_scope_time_origin, visual_frame_captured_at_ms, visual_keyboard_focus
+        invalidate_screen_review(
+            "The source or page changed. Select current visual projects and review bounds again.",
+            clear_selection=True,
+        )
         visual_cleanup_ok = stop_visual_teaching(clear_all_projects=True)
         stop_monitoring()
         canvas.delete("all")
@@ -5091,7 +5930,8 @@ def main(argv=None):
         visual_scope_generation += 1
         visual_scope_mode = None
         visual_region_mode = False
-        visual_frame_timestamp_ms = None
+        visual_scope_time_origin = None
+        visual_frame_captured_at_ms = None
         visual_keyboard_focus = False
         invalidate_analysis()
         status.set(message)
@@ -5193,6 +6033,11 @@ def main(argv=None):
         if active_page == "learning_data" and not workspace_panel.confirm_pending_changes():
             return
         previous_page = active_page
+        if previous_page == "monitor" and page != "monitor":
+            invalidate_screen_review(
+                "The page changed. Screen review results and selected projects were cleared.",
+                clear_selection=True,
+            )
         if previous_page == "learning_data":
             invalidate_comparison_view()
         for action in page_transition_actions(previous_page, page):
@@ -5743,7 +6588,7 @@ def main(argv=None):
     def allow():
         nonlocal frame, target, source_label, source_rect, source_size, frame_timestamp
         nonlocal visual_scope_generation, visual_scope_mode, visual_frame_id
-        nonlocal visual_frame_timestamp_ms
+        nonlocal visual_scope_time_origin, visual_frame_captured_at_ms
         clear()
         index = picker.current()
         if not 0 <= index < len(items):
@@ -5751,24 +6596,30 @@ def main(argv=None):
             return
         try:
             target = items[index]
-            frame = snapshot(api, target)
+            captured_at = []
+            frame = snapshot(api, target, on_captured=lambda: captured_at.append(monotonic()))
+            if len(captured_at) != 1:
+                frame.close()
+                frame = None
+                raise RuntimeError("The authorized frame capture time could not be verified")
             frame_timestamp = datetime.now().astimezone().isoformat(timespec="seconds")
             source_label = f"Window {target.title!r}, PID {target.pid}, client area"
             source_rect = (0, 0, target.size[0], target.size[1])
             source_size = target.size
             visual_scope_generation += 1
             visual_scope_mode = "selected_window"
+            visual_scope_time_origin = captured_at[0]
             visual_frame_id += 1
-            visual_frame_timestamp_ms = int(monotonic() * 1000)
+            visual_frame_captured_at_ms = 0
             show()
             status.set("Window authorized. Start preview for continuous observation, or select a crop for analysis.")
             update_monitor_buttons()
-        except (OSError, ValueError, MemoryError) as error:
+        except (OSError, ValueError, RuntimeError, MemoryError) as error:
             clear(str(error))
 
     def select_crop_at(origin):
         nonlocal frame, source_rect, crop_mode, mask_mode, visual_scope_generation
-        nonlocal visual_scope_mode, visual_frame_id, visual_frame_timestamp_ms
+        nonlocal visual_scope_mode
         if preview_running:
             pause_monitoring()
         if frame is None or source_rect is None:
@@ -5800,8 +6651,10 @@ def main(argv=None):
             previous.close()
             if target is not None:
                 visual_scope_generation += 1
-            visual_frame_id += 1
-            visual_frame_timestamp_ms = int(monotonic() * 1000)
+            invalidate_screen_review(
+                "The retained crop changed. Select projects and review its new bounds again.",
+                clear_selection=False,
+            )
             visual_scope_mode = "selected_window" if target is not None else "one_shot_region"
             crop_mode = False
             show()
@@ -5856,7 +6709,7 @@ def main(argv=None):
     def finish(event):
         nonlocal frame, start, source_rect, mask_mode
         nonlocal visual_region_mode, visual_region_frame_id, visual_region_generation
-        nonlocal visual_scope_generation, visual_frame_id, visual_frame_timestamp_ms
+        nonlocal visual_scope_generation
         nonlocal visual_scope_mode
         if not start:
             return
@@ -5901,8 +6754,10 @@ def main(argv=None):
                 vision_masks.append(area)
                 if target is not None:
                     visual_scope_generation += 1
-                visual_frame_id += 1
-                visual_frame_timestamp_ms = int(monotonic() * 1000)
+                invalidate_screen_review(
+                    "An exclusion mask changed. Select projects and review the masked frame again.",
+                    clear_selection=False,
+                )
                 mask_mode = False
                 vision_scope_reviewed.set(False)
                 clear_reading_baseline()
@@ -5932,8 +6787,10 @@ def main(argv=None):
             source_rect = new_rect
             if target is not None:
                 visual_scope_generation += 1
-            visual_frame_id += 1
-            visual_frame_timestamp_ms = int(monotonic() * 1000)
+            invalidate_screen_review(
+                "The retained crop changed. Select projects and review its new bounds again.",
+                clear_selection=False,
+            )
             visual_scope_mode = "selected_window" if target is not None else "one_shot_region"
             show()
             status.set(f"Kept source pixels {source_rect}. Select an exact 480x300 crop before analysis.")
@@ -6936,7 +7793,8 @@ def main(argv=None):
 
         def receive(image, area):
             nonlocal frame, target, source_label, source_rect, source_size, crop_mode, frame_timestamp
-            nonlocal visual_scope_generation, visual_scope_mode, visual_frame_id, visual_frame_timestamp_ms
+            nonlocal visual_scope_generation, visual_scope_mode, visual_frame_id
+            nonlocal visual_scope_time_origin, visual_frame_captured_at_ms
             nonlocal visual_region_frame_id, visual_region_generation, visual_region_mode
             frame = image
             frame_timestamp = datetime.now().astimezone().isoformat(timespec="seconds")
@@ -6948,7 +7806,8 @@ def main(argv=None):
             visual_scope_generation += 1
             visual_scope_mode = "one_shot_region"
             visual_frame_id += 1
-            visual_frame_timestamp_ms = int(monotonic() * 1000)
+            visual_scope_time_origin = monotonic()
+            visual_frame_captured_at_ms = 0
             visual_region_frame_id = None
             visual_region_generation = None
             visual_region_mode = False
@@ -7029,6 +7888,7 @@ def main(argv=None):
     )
     for selection_var in (export_training, export_model, export_log):
         selection_var.trace_add("write", lambda *_args: update_export_button())
+    render_visual_examples()
     update_ai_buttons()
     update_monitor_buttons()
     picker.bind("<<ComboboxSelected>>", lambda _: clear("Select Allow selected window to preview it."))
@@ -7042,6 +7902,12 @@ def main(argv=None):
     canvas.bind("<KeyRelease>", visual_key_release)
     visual_project_combo.bind("<<ComboboxSelected>>", visual_project_changed)
     visual_action_source_combo.bind("<<ComboboxSelected>>", visual_action_source_changed)
+    screen_review_project_tree.bind(
+        "<<TreeviewSelect>>", screen_review_selection_changed,
+    )
+    screen_review_confirmed.trace_add(
+        "write", lambda *_args: update_screen_review_controls(),
+    )
     def handle_escape(_event=None):
         if active_page == "teach" and teach_controller is not None:
             teach_controller.stop("Teach stopped with Esc; in-app observation memory was cleared.")

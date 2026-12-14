@@ -563,6 +563,25 @@ class ScopeTests(unittest.TestCase):
             snapshot(self.api, self.target)
         self.api.render.return_value.close.assert_called_once()
 
+    def test_snapshot_marks_capture_completion_before_post_capture_validation(self):
+        events = []
+
+        class Frame:
+            size = (800, 450)
+
+            def close(self):
+                events.append("close")
+
+        api = SimpleNamespace(
+            identify=lambda _handle: (events.append("identify") or self.target),
+            render=lambda *_args: (events.append("render") or Frame()),
+        )
+        result = snapshot(
+            api, self.target, on_captured=lambda: events.append("capture_complete"),
+        )
+        self.assertEqual(events, ["identify", "render", "capture_complete", "identify"])
+        self.assertEqual(result.size, self.target.size)
+
     def test_unexpected_frame_size(self):
         self.api.render.return_value.size = (900, 450)
         with self.assertRaises(ValueError):
@@ -2195,6 +2214,220 @@ class ScopeTests(unittest.TestCase):
         self.assertIn("item.example_id", review_render)
         self.assertIn("item.ai_mode", review_render)
         self.assertIn("reviewed_ai_annotation", review_render)
+
+    def test_screen_review_capture_time_and_range_revision_are_independent(self):
+        stamp = scope_module.make_preview_capture_stamp(100.0, 100.125, "captured")
+        self.assertEqual(stamp.wall_time, "captured")
+        self.assertEqual(stamp.elapsed_ms, 125)
+        for captured_at in (99.999, float("nan"), True):
+            with self.assertRaises(ValueError):
+                scope_module.relative_capture_milliseconds(100.0, captured_at)
+
+        frame = SimpleNamespace(size=(80, 80))
+        model = object()
+        selection = SimpleNamespace(
+            slot=1, pixel_region=(8, 8, 48, 48),
+            normalized_region=(0.1, 0.1, 0.6, 0.6), model=model,
+        )
+        masks = ((20, 20, 25, 25), (1, 1, 4, 4), (20, 20, 25, 25))
+        first = scope_module.make_screen_review_context(
+            7, 11, 125, 3, frame, masks, (selection,),
+        )
+        same_scope = scope_module.make_screen_review_context(
+            7, 11, 125, 3, frame, tuple(reversed(masks)), (selection,),
+        )
+        self.assertEqual(first, same_scope)
+        self.assertEqual(first.masks, tuple(sorted(masks)))
+        later = scope_module.make_screen_review_context(
+            7, 12, 375, 3, SimpleNamespace(size=(80, 80)), masks, (selection,),
+        )
+        self.assertTrue(scope_module.screen_review_contexts_are_comparable(first, later))
+
+        changed_range = scope_module.make_screen_review_context(
+            7, 11, 125, 4, frame, masks + ((30, 30, 32, 32),), (selection,),
+        )
+        self.assertEqual(changed_range.frame_id, first.frame_id)
+        self.assertEqual(changed_range.captured_at_ms, first.captured_at_ms)
+        self.assertFalse(scope_module.screen_review_contexts_are_comparable(first, changed_range))
+        with self.assertRaises(ValueError):
+            scope_module.make_screen_review_context(
+                7, 11, 125, 3, frame, ((79, 79, 81, 81),), (selection,),
+            )
+
+    def test_screen_review_rejects_model_rows_changed_before_analysis_and_compare(self):
+        frame = SimpleNamespace(size=(80, 80))
+        row_one, row_two = object(), object()
+        model = SimpleNamespace(examples=(row_one, row_two))
+        selection = SimpleNamespace(
+            slot=3, pixel_region=(8, 8, 48, 48),
+            normalized_region=(0.1, 0.1, 0.6, 0.6), model=model,
+        )
+
+        def context(frame_id, captured_at_ms):
+            return scope_module.make_screen_review_context(
+                4, frame_id, captured_at_ms, 9, frame, (), (selection,),
+            )
+
+        expected = context(10, 100)
+        project_rows = ((3, "current", object(), model, model.examples,
+                         selection.normalized_region),)
+        original_signature = scope_module.screen_review_catalog_signature(project_rows)
+        project = project_rows[0][2]
+        self.assertNotEqual(
+            original_signature,
+            scope_module.screen_review_catalog_signature((
+                (3, "current", object(), model, model.examples, selection.normalized_region),
+            )),
+        )
+        self.assertNotEqual(
+            original_signature,
+            scope_module.screen_review_catalog_signature((
+                (3, "renamed", project, model, model.examples, selection.normalized_region),
+            )),
+        )
+        self.assertNotEqual(
+            original_signature,
+            scope_module.screen_review_catalog_signature((
+                (4, "current", project, model, model.examples, selection.normalized_region),
+            )),
+        )
+        replacement_model = SimpleNamespace(examples=model.examples)
+        self.assertNotEqual(
+            original_signature,
+            scope_module.screen_review_catalog_signature((
+                (3, "current", project, replacement_model, model.examples,
+                 selection.normalized_region),
+            )),
+        )
+        row_three = object()
+        model.examples = (row_one, row_three)
+        changed_signature = scope_module.screen_review_catalog_signature((
+            (3, "current", project_rows[0][2], model, model.examples,
+             selection.normalized_region),
+        ))
+        self.assertNotEqual(original_signature, changed_signature)
+        changed_context = context(10, 100)
+        self.assertNotEqual(expected.projects, changed_context.projects)
+
+        called = []
+        with self.assertRaises(PermissionError):
+            scope_module.analyze_authorized_frame_checked(
+                lambda *args, **kwargs: called.append("analyzed"),
+                frame, (), (selection,), expected, lambda: changed_context, lambda: True,
+            )
+        self.assertEqual(called, [])
+
+        model.examples = (row_one, row_two)
+        expected = context(10, 100)
+
+        def mutate_during_analysis(*_args, **_kwargs):
+            model.examples = (row_two, row_three)
+            return SimpleNamespace(result="must not be shown")
+
+        with self.assertRaises(PermissionError):
+            scope_module.analyze_authorized_frame_checked(
+                mutate_during_analysis, frame, (), (selection,), expected,
+                lambda: context(10, 100), lambda: True,
+            )
+
+        model.examples = (row_one, row_two)
+        previous_context = context(10, 100)
+        current_context = context(11, 200)
+
+        def mutate_during_comparison(_previous, _current):
+            model.examples = (row_three, row_two)
+            return SimpleNamespace(result="must not be shown")
+
+        with self.assertRaises(PermissionError):
+            scope_module.compare_authorized_frames_checked(
+                mutate_during_comparison, object(), object(),
+                previous_context, current_context, lambda: context(11, 200), lambda: True,
+            )
+
+    def test_screen_review_status_formatter_hides_unconfirmed_labels(self):
+        for status, reason, expected in (
+                ("blocked", None, "Blocked by mask"),
+                ("unknown", None, "Unknown · no label"),
+                ("conflict", None, "Conflict · manual review"),
+                ("manual_review", None, "Manual review required"),
+                ("manual_review", "small_color_detail", "Manual review · small color detail")):
+            row = SimpleNamespace(
+                review_status=status, review_reason=reason,
+                confirmed_label=None, label_id=None,
+            )
+            self.assertEqual(scope_module.format_screen_review_item(row), (expected, ""))
+
+        supported = SimpleNamespace(
+            review_status="supported", review_reason=None,
+            confirmed_label="Confirmed", label_id=1,
+        )
+        self.assertEqual(
+            scope_module.format_screen_review_item(supported), ("Supported", "Confirmed"),
+        )
+
+    def test_screen_review_callbacks_are_manual_and_clear_visible_stale_results(self):
+        source = Path(__file__).resolve().parents[2] / "src" / "python" / "shadowplayer_worker" / "scope_preview.py"
+        module = ast.parse(source.read_text(encoding="utf-8"))
+        main = next(node for node in module.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        nested = {node.name: node for node in ast.walk(main)
+                  if isinstance(node, ast.FunctionDef)}
+        required = (
+            "refresh_screen_review_choices", "screen_review_selection_changed",
+            "preview_screen_review_regions", "review_screen_frame_once",
+            "invalidate_screen_review", "monitor_frames", "poll_preview",
+            "start_monitoring", "show_page", "render_visual_examples",
+        )
+        for name in required:
+            self.assertIn(name, nested)
+        source_text = ast.unparse(main)
+        self.assertIn("screen_review_project_tree.bind", source_text)
+        self.assertIn("screen_review_confirmed.trace_add", source_text)
+        self.assertIn("analyze_authorized_frame_checked", ast.unparse(nested["review_screen_frame_once"]))
+        self.assertIn("compare_authorized_frames_checked", ast.unparse(nested["review_screen_frame_once"]))
+        self.assertIn("refresh_screen_review_choices", ast.unparse(nested["render_visual_examples"]))
+
+        poll_text = ast.unparse(nested["poll_preview"])
+        self.assertIn("visual_frame_id += 1", poll_text)
+        self.assertIn("captured_at.elapsed_ms", poll_text)
+        self.assertIn("screen_review_result_tree.delete", poll_text)
+        self.assertNotIn("_render_screen_review_snapshot", poll_text)
+        self.assertNotIn("review_screen_frame_once", poll_text)
+        self.assertLess(poll_text.index("screen_review_result_tree.delete"), poll_text.index("show()"))
+        self.assertNotIn("screen_review_snapshots.clear", poll_text)
+        self.assertNotIn("selection_set", poll_text)
+
+        start_text = ast.unparse(nested["start_monitoring"])
+        self.assertIn("screen_review_result_tree.delete", start_text)
+        self.assertIn("screen_review_snapshots", start_text)
+        self.assertNotIn("screen_review_snapshots.clear", start_text)
+        self.assertNotIn("_render_screen_review_snapshot", start_text)
+        self.assertNotIn("review_screen_frame_once", start_text)
+        self.assertIn("screen_review_plan = None", start_text)
+
+        selected = ast.unparse(nested["_selected_screen_review_projects"])
+        self.assertIn("_screen_review_project_rows", selected)
+        self.assertIn("screen_review_catalog_signature", selected)
+        self.assertIn("refresh_screen_review_choices", selected)
+        self.assertIn("Visual project data changed", selected)
+        self.assertIn("live_by_slot", selected)
+        self.assertNotIn("screen_review_projects_by_slot", selected)
+        project_rows = ast.unparse(nested["_screen_review_project_rows"])
+        self.assertIn("visual_projects.items", project_rows)
+
+        crop_text = ast.unparse(nested["select_crop_at"])
+        self.assertIn("invalidate_screen_review", crop_text)
+        self.assertNotIn("visual_frame_id += 1", crop_text)
+        self.assertNotIn("visual_frame_captured_at_ms =", crop_text)
+        finish_text = ast.unparse(nested["finish"])
+        self.assertIn("invalidate_screen_review", finish_text)
+        self.assertNotIn("visual_frame_id += 1", finish_text)
+        self.assertNotIn("visual_frame_captured_at_ms =", finish_text)
+
+        bounds = ast.unparse(nested["preview_screen_review_regions"])
+        self.assertIn("screen_review_confirmed.set(False)", bounds)
+        self.assertIn("pixel_region", bounds)
+        self.assertIn("normalized_region", bounds)
 
 
 if __name__ == "__main__":

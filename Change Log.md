@@ -1,5 +1,12 @@
 # Change Log
 
+## 2026-12-14 — v1.0.0 Public Beta authorized-frame visual review (batch 9, development code only)
+
+- Add an explicit local review of up to eight fitted visual projects against one already authorized, cropped and masked frame. Show exact pixel bounds before the user confirms. Do not capture again, extend one-shot authorization, enlarge regions or suggest actions.
+- Keep comparison limited to two in-memory metadata snapshots. Clear visible result rows when a newer frame arrives, while retaining the previous metadata only as a possible baseline for the same source, mask, regions, projects and model rows. Require the current project selection and confirmation again after project data changes.
+- Separate actual capture timestamps from crop, mask and scope revisions. Reject stale project models, unsupported labels and masked regions. Require manual review for uncertain or small color details.
+- Run `python3.14 -B -I tests/python/test_scope_preview.py`. All 81 tests passed using offline synthetic data and fake components. No GUI, live capture, external service, game, full discovery, runner or workflow was used. <!-- OpenAI-Codex -->
+
 ## 2026-12-14 — v1.0.0 Public Beta supplementary Teach rounds (batch 8, development code only)
 
 - Add a separate supplementary Teach round that keeps the active model unchanged until reviewed rows are explicitly appended. Interrupted rows remain inspect-only. A confirmed append can be undone until the next learning-data change.
