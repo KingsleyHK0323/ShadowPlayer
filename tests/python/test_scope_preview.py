@@ -4,6 +4,7 @@ import base64
 from contextlib import redirect_stderr
 import ast
 from dataclasses import asdict, replace
+import gc
 import hashlib
 import importlib
 import inspect
@@ -18,6 +19,7 @@ from threading import Event, Lock, Thread
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
+import weakref
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src" / "python"))
 from shadowplayer_worker.ai_assist import (
@@ -65,6 +67,9 @@ from shadowplayer_worker.scope_preview import (
     _practice_close_callback_is_current,
     _ai_reading_baseline_for_request,
     _ai_reading_baseline_update_is_current,
+    _bar_measurement_frame_token, BarMeasurementReviewState,
+    _bar_measurement_clear_frame_barrier,
+    bar_measurement_context_is_current,
     run_region_selection_ui_transaction, close_region_delivery_image_once,
     release_region_delivery_image,
 )
@@ -3983,6 +3988,728 @@ class PracticeCallbackOwnershipTests(unittest.TestCase):
         self.assertFalse(_practice_poll_owner_is_current(
             **{**values, "current_round_id": 3},
         ))
+
+
+class BarMeasurementCallbackSafetyTests(unittest.TestCase):
+    @staticmethod
+    def source_nodes():
+        source = (
+            Path(__file__).resolve().parents[2]
+            / "src" / "python" / "shadowplayer_worker" / "scope_preview.py"
+        )
+        module = ast.parse(source.read_text(encoding="utf-8"))
+        main = next(node for node in module.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        return {
+            node.name: node for node in ast.walk(main)
+            if isinstance(node, ast.FunctionDef)
+        }
+
+    def test_clear_preserves_a_newer_frame_barrier(self):
+        self.assertEqual(_bar_measurement_clear_frame_barrier(
+            12, 12, require_new_frame=False, blocked_scope=None,
+        ), 12)
+        self.assertEqual(_bar_measurement_clear_frame_barrier(
+            12, 9, require_new_frame=False, blocked_scope=None,
+        ), 12)
+        self.assertEqual(_bar_measurement_clear_frame_barrier(
+            4, 15, require_new_frame=True, blocked_scope=None,
+        ), 15)
+        self.assertIsNone(_bar_measurement_clear_frame_barrier(
+            4, 15, require_new_frame=False, blocked_scope=None,
+        ))
+
+        class FakeImage:
+            size = (80, 40)
+
+        state = BarMeasurementReviewState()
+        scope = ("selected-window", 1)
+        image_12 = FakeImage()
+        self.assertEqual(state.bind_frame(scope, 12, 1200, image_12), "ready")
+        state.reset(require_frame_after=12)
+        state.reset()
+        self.assertEqual(state.minimum_frame_id, 12)
+        self.assertEqual(state.bind_frame(scope, 12, 1200, image_12), "await_new_frame")
+        with self.assertRaises(ValueError):
+            state.set_region((0, 0, 24, 4), "left_to_right")
+        self.assertEqual(state.bind_frame(scope, 13, 1300, FakeImage()), "new_frame")
+        state.set_region((0, 0, 24, 4), "left_to_right")
+
+    def test_same_authorization_keeps_monotonic_frame_and_time_high_water(self):
+        class FakeImage:
+            size = (80, 40)
+
+        old_scope = (1, ("target",), "source", (0, 0, 80, 40), (80, 40), (80, 40), ())
+        state = BarMeasurementReviewState()
+        self.assertEqual(state.bind_frame(old_scope, 10, 1000, FakeImage()), "ready")
+        self.assertEqual(state._last_source_fingerprint, 1)
+        self.assertEqual(state.bind_frame(old_scope, 11, 999, FakeImage()), "invalid")
+        self.assertEqual(state.blocked_scope, 1)
+        state.reset()
+        self.assertEqual(state.bind_frame(old_scope, 12, 1000, FakeImage()), "invalid")
+        state.reset()
+        self.assertEqual(state.bind_frame(old_scope, 13, 1001, FakeImage()), "new_frame")
+        self.assertEqual(state.bind_frame(old_scope, 9, 1002, FakeImage()), "invalid")
+        state.reset()
+        self.assertEqual(state.bind_frame(old_scope, 10, 1002, FakeImage()), "invalid")
+        state.reset()
+        self.assertEqual(state.bind_frame(old_scope, 14, 1002, FakeImage()), "new_frame")
+        frame_15 = FakeImage()
+        self.assertEqual(state.bind_frame(old_scope, 15, 1003, frame_15), "new_frame")
+
+        masked_scope = (*old_scope[:6], ((2, 2, 3, 3),))
+        self.assertEqual(
+            state.bind_frame(masked_scope, 15, 1003, frame_15),
+            "scope_changed",
+        )
+        self.assertEqual(state.minimum_frame_id, 15)
+        self.assertEqual(state.bind_frame(masked_scope, 15, 1003, frame_15), "await_new_frame")
+        frame_16 = FakeImage()
+        self.assertEqual(state.bind_frame(masked_scope, 16, 1004, frame_16), "new_frame")
+        state.reset(require_frame_after=16, scope_key=masked_scope)
+        state.reset()
+        self.assertEqual(state.minimum_frame_id, 16)
+        self.assertEqual(state.bind_frame(masked_scope, 16, 1004, frame_16), "await_new_frame")
+        state.reset()
+        self.assertEqual(state.bind_frame(masked_scope, 17, 1005, FakeImage()), "new_frame")
+
+        new_authorization = (2, *old_scope[1:])
+        state.reset(require_frame_after=17, scope_key=masked_scope)
+        self.assertEqual(state.bind_frame(new_authorization, 1, 0, FakeImage()), "ready")
+        self.assertEqual(state.minimum_frame_id, 0)
+        self.assertEqual(state.bind_frame(new_authorization, 2, 250, FakeImage()), "new_frame")
+
+    def test_reordered_frame_clear_keeps_last_valid_frame_boundary(self):
+        class FakeImage:
+            size = (80, 40)
+
+        scope = (1, ("target",), "source", (0, 0, 80, 40), (80, 40), (80, 40), ())
+        state = BarMeasurementReviewState()
+        frame_a = FakeImage()
+        self.assertEqual(state.bind_frame(scope, 10, 1000, frame_a), "ready")
+        self.assertEqual(state.bind_frame(scope, 9, 1100, FakeImage()), "invalid")
+        self.assertEqual(state.minimum_frame_id, 10)
+        barrier = _bar_measurement_clear_frame_barrier(
+            state.minimum_frame_id, 9,
+            require_new_frame=False, blocked_scope=state.blocked_scope,
+        )
+        self.assertEqual(barrier, 10)
+        state.reset(require_frame_after=barrier, scope_key=scope)
+        self.assertEqual(state.bind_frame(scope, 10, 1000, frame_a), "await_new_frame")
+        with self.assertRaises(ValueError):
+            state.set_region((0, 0, 24, 4), "left_to_right")
+
+        state.reset(scope_key=scope)
+        self.assertEqual(state.bind_frame(scope, 10, 1000, FakeImage()), "invalid")
+        state.reset(scope_key=scope)
+        self.assertEqual(state.bind_frame(scope, 9, 1101, FakeImage()), "invalid")
+        state.reset(scope_key=scope)
+        self.assertEqual(state.bind_frame(scope, 11, 1000, FakeImage()), "invalid")
+        state.reset(scope_key=scope)
+        self.assertEqual(state.bind_frame(scope, 11, 1101, FakeImage()), "new_frame")
+
+        ordinary_clear = BarMeasurementReviewState()
+        ordinary_frame = FakeImage()
+        self.assertEqual(ordinary_clear.bind_frame(scope, 10, 1000, ordinary_frame), "ready")
+        ordinary_clear.reset(scope_key=scope)
+        self.assertEqual(ordinary_clear.bind_frame(scope, 10, 1000, ordinary_frame), "ready")
+
+    def test_clear_without_authorization_preserves_barrier_until_new_authorization(self):
+        import textwrap
+
+        class FakeImage:
+            size = (80, 40)
+
+        class FakeCanvas:
+            def delete(self, _tag):
+                return None
+
+        class FakeVar:
+            def __init__(self, value=None):
+                self.value = value
+                self.values = []
+
+            def get(self):
+                return self.value
+
+            def set(self, value):
+                self.value = value
+                self.values.append(value)
+
+        nodes = self.source_nodes()
+        clear_node = nodes["clear_bar_measurement"]
+        nonlocals = sorted({
+            name for child in ast.walk(clear_node)
+            if isinstance(child, ast.Nonlocal) for name in child.names
+        })
+        declarations = "\n".join(f"    {name} = None" for name in nonlocals)
+        setup = """\
+    bar_measurement_generation = 4
+    bar_measurement_mode = False
+    bar_selection_start = None
+    bar_selection_snapshot = None
+    bar_selection_generation = None
+    bar_selection_masks = ()
+    bar_measurement_state = state
+    canvas = FakeCanvas()
+    frame = None
+    target = None
+    active_page = "monitor"
+    visual_frame_id = None
+    visual_frame_captured_at_ms = None
+    scope_reads = []
+    def current_reading_scope_key():
+        scope_reads.append(True)
+        return (2, None, None, None, None, None, ())
+    current_bar_measurement_context = lambda: None
+    set_bar_measurement_form = lambda: None
+    bar_roles_confirmed = FakeVar(False)
+    bar_sample_text = FakeVar()
+    bar_measurement_status = FakeVar()
+    update_bar_measurement_controls = lambda: None
+"""
+        source = (
+            "def _factory(state):\n" + declarations + "\n" + setup
+            + textwrap.indent(ast.unparse(clear_node), "    ")
+            + "\n    return clear_bar_measurement, state, scope_reads\n"
+        )
+        namespace = {
+            "FakeCanvas": FakeCanvas,
+            "FakeVar": FakeVar,
+            "_bar_measurement_clear_frame_barrier": _bar_measurement_clear_frame_barrier,
+            "_bar_measurement_source_fingerprint": scope_module._bar_measurement_source_fingerprint,
+        }
+        exec(source, namespace)
+
+        old_scope = (1, ("target",), "source", (0, 0, 80, 40), (80, 40), (80, 40), ())
+        state = BarMeasurementReviewState()
+        old_frame = FakeImage()
+        self.assertEqual(state.bind_frame(old_scope, 11, 1100, old_frame), "ready")
+        state.reset(require_frame_after=11, scope_key=old_scope)
+        clear, state, scope_reads = namespace["_factory"](state)
+        clear()
+        self.assertEqual(state.minimum_frame_id, 11)
+        self.assertEqual(state._minimum_source_fingerprint, 1)
+        self.assertEqual(state._last_source_fingerprint, 1)
+        self.assertEqual(scope_reads, [])
+        self.assertEqual(state.bind_frame(old_scope, 11, 1100, old_frame), "await_new_frame")
+        with self.assertRaises(ValueError):
+            state.set_region((0, 0, 24, 4), "left_to_right")
+
+        new_scope = (2, ("new-target",), "source", (0, 0, 80, 40), (80, 40), (80, 40), ())
+        self.assertEqual(state.bind_frame(new_scope, 1, 0, FakeImage()), "ready")
+        self.assertEqual(state.minimum_frame_id, 0)
+
+    def test_bar_measurement_context_requires_selected_window_and_current_geometry(self):
+        import textwrap
+
+        baseline = dict(
+            page="monitor", scope_mode="selected_window",
+            target_present=True, image_present=True, preview_running=False,
+            foreground_current=True, source_rect=(10, 20, 90, 60),
+            source_size=(120, 80), image_size=(80, 40),
+            frame_id=5, captured_at_ms=1000,
+            expected_scope=("authorized-scope",),
+            current_scope=("authorized-scope",), minimum_frame_id=4,
+            selection_conflict=False,
+        )
+        self.assertTrue(bar_measurement_context_is_current(**baseline))
+        rejected = (
+            ("one_shot_region", {"scope_mode": "one_shot_region"}),
+            ("missing_target", {"target_present": False}),
+            ("wrong_page", {"page": "ai_assist"}),
+            ("preview_running", {"preview_running": True}),
+            ("lost_focus", {"foreground_current": False}),
+            ("selection_conflict", {"selection_conflict": True}),
+            ("invalid_frame_id", {"frame_id": 0}),
+            ("boolean_frame_id", {"frame_id": True}),
+            ("frame_not_newer_than_barrier", {"frame_id": 4}),
+            ("invalid_capture_time", {"captured_at_ms": -1}),
+            ("scope_changed", {"current_scope": ("other-scope",)}),
+            ("horizontal_geometry_mismatch", {"source_rect": (10, 20, 89, 60)}),
+            ("vertical_geometry_mismatch", {"source_rect": (10, 20, 90, 61)}),
+            ("source_geometry_out_of_bounds", {"source_rect": (10, 20, 121, 60)}),
+        )
+        for name, changes in rejected:
+            with self.subTest(reason=name):
+                self.assertFalse(bar_measurement_context_is_current(
+                    **{**baseline, **changes},
+                ))
+
+        class FakeVar:
+            def __init__(self, value=None):
+                self.value = value
+                self.values = []
+
+            def get(self):
+                return self.value
+
+            def set(self, value):
+                self.value = value
+                self.values.append(value)
+
+        class FakeState:
+            def __init__(self):
+                self.region = (1, 1, 25, 5)
+                self.direction = "left_to_right"
+                self.prepare_calls = 0
+
+            def prepare_sampling(self):
+                self.prepare_calls += 1
+
+        nodes = self.source_nodes()
+        callback = nodes["begin_bar_measurement_selection"]
+        self.assertFalse(any(
+            isinstance(node, ast.Call)
+            and ((isinstance(node.func, ast.Name)
+                  and node.func.id in {"capture", "capture_window", "monitor_frames"})
+                 or (isinstance(node.func, ast.Attribute)
+                     and node.func.attr in {"capture", "PrintWindow"}))
+            for node in ast.walk(callback)
+        ))
+        nonlocals = sorted({
+            name for child in ast.walk(callback)
+            if isinstance(child, ast.Nonlocal) for name in child.names
+        })
+        declarations = "\n".join(f"    {name} = None" for name in nonlocals)
+        setup = """\
+    bar_measurement_mode = False
+    bar_measurement_generation = 10
+    bar_selection_start = None
+    bar_selection_snapshot = None
+    bar_selection_generation = None
+    bar_selection_masks = ()
+    bar_measurement_status = FakeVar()
+    bar_direction_var = FakeVar("Left to right")
+    bar_direction_tokens = {"Left to right": "left_to_right"}
+    visual_scope_mode = "one_shot_region"
+    bar_measurement_state = FakeState()
+    context_calls = []
+    def current_bar_measurement_context():
+        context_calls.append(True)
+        return (object() if bar_measurement_context_is_current(**context_values) else None)
+    def inspect_state():
+        return (bar_measurement_mode, bar_measurement_generation,
+                bar_selection_start, bar_selection_snapshot,
+                bar_selection_generation, bar_selection_masks)
+"""
+        source = (
+            "def _factory(context_values):\n" + declarations + "\n" + setup
+            + textwrap.indent(ast.unparse(callback), "    ")
+            + "\n    return (begin_bar_measurement_selection, bar_measurement_status, "
+              "bar_measurement_state, context_calls, inspect_state)\n"
+        )
+        namespace = {
+            "FakeVar": FakeVar,
+            "FakeState": FakeState,
+            "bar_measurement_context_is_current": bar_measurement_context_is_current,
+        }
+        exec(source, namespace)
+        begin, status, state, context_calls, inspect_state = namespace["_factory"](
+            {**baseline, "scope_mode": "one_shot_region"},
+        )
+        begin()
+        (mode, generation, selection_start, selection_snapshot,
+         selection_generation, selection_masks) = inspect_state()
+        self.assertEqual(context_calls, [True])
+        self.assertIn("selected-window", status.values[-1])
+        self.assertFalse(mode)
+        self.assertEqual(generation, 10)
+        self.assertIsNone(selection_start)
+        self.assertIsNone(selection_snapshot)
+        self.assertIsNone(selection_generation)
+        self.assertEqual(selection_masks, ())
+        self.assertEqual(state.prepare_calls, 0)
+
+    def test_drag_callback_keeps_only_numeric_token_and_late_release_is_inert(self):
+        import textwrap
+
+        nodes = self.source_nodes()
+        callbacks = [nodes[name] for name in (
+            "begin", "finish", "cancel_bar_measurement_gesture",
+        )]
+        nonlocals = sorted({
+            name
+            for node in callbacks
+            for child in ast.walk(node)
+            if isinstance(child, ast.Nonlocal)
+            for name in child.names
+        })
+        declarations = "\n".join(f"    {name} = None" for name in nonlocals)
+        factory_body = """\
+    frame = image_holder[0]
+    start = None
+    crop_mode = False
+    source_rect = None
+    mask_mode = False
+    visual_region_mode = False
+    visual_region_frame_id = None
+    visual_region_generation = None
+    visual_scope_generation = 1
+    visual_scope_mode = "selected_window"
+    bar_measurement_mode = True
+    bar_measurement_generation = 7
+    bar_selection_start = None
+    bar_selection_snapshot = None
+    bar_selection_generation = None
+    bar_selection_masks = ()
+    bar_measurement_status = status
+
+    def drop_frame():
+        nonlocal frame
+        frame = None
+
+    def inspect_state():
+        return (bar_measurement_mode, bar_selection_start,
+                bar_selection_snapshot, bar_selection_generation,
+                bar_selection_masks, bar_measurement_generation)
+
+    def current_bar_measurement_context(*, allow_bar_gesture=False):
+        current = image_holder[0]
+        if current is None:
+            return None
+        return (token, current, scope_key, masks)
+
+    def update_bar_measurement_controls():
+        return None
+
+    def finish_bar_measurement_selection(*args):
+        handoffs.append(args)
+
+"""
+        nested_source = "\n\n".join(ast.unparse(node) for node in callbacks)
+        factory_source = (
+            "def _factory(image_holder, token, scope_key, masks, status, canvas, handoffs):\n"
+            + declarations + "\n"
+            + factory_body
+            + textwrap.indent(nested_source, "    ")
+            + "\n    return begin, finish, cancel_bar_measurement_gesture, drop_frame, inspect_state\n"
+        )
+
+        class FakeImage:
+            size = (80, 40)
+
+        class FakePhoto:
+            def width(self):
+                return 80
+
+            def height(self):
+                return 40
+
+        class FakeCanvas:
+            def __init__(self):
+                self.deleted = []
+                self.focus_calls = 0
+
+            def delete(self, tag):
+                self.deleted.append(tag)
+
+            def focus_set(self):
+                self.focus_calls += 1
+
+        class FakeStatus:
+            def __init__(self):
+                self.values = []
+
+            def set(self, value):
+                self.values.append(value)
+
+        class Event:
+            x = 10
+            y = 10
+
+        canvas = FakeCanvas()
+        status = FakeStatus()
+        handoffs = []
+        image = FakeImage()
+        image_reference = weakref.ref(image)
+        scope_key = ("selected-window", 17)
+        token = _bar_measurement_frame_token(scope_key, 3, 120, image)
+        image_holder = [image]
+        namespace = {
+            "_bar_measurement_frame_token": _bar_measurement_frame_token,
+            "bar_measurement_status": status,
+            "canvas": canvas,
+            "photo": FakePhoto(),
+            "clear_bar_measurement": lambda *args, **kwargs: None,
+            "current_bar_measurement_context": None,
+            "update_bar_measurement_controls": lambda: None,
+        }
+        exec(factory_source, namespace)
+        begin, finish, cancel, drop_frame, inspect_state = namespace["_factory"](
+            image_holder, token, scope_key, ((1, 1, 2, 2),),
+            status, canvas, handoffs,
+        )
+        begin(Event())
+        self.assertEqual(canvas.focus_calls, 1)
+        self.assertIs(inspect_state()[2], token)
+        drop_frame()
+        image_holder[0] = None
+        del image
+        gc.collect()
+        self.assertIsNone(image_reference())
+
+        cancel()
+        self.assertFalse(inspect_state()[0])
+        self.assertIsNone(inspect_state()[1])
+        self.assertIsNone(inspect_state()[2])
+        self.assertIsNone(inspect_state()[3])
+        self.assertEqual(inspect_state()[4], ())
+        finish(Event())
+        finish(Event())
+        self.assertEqual(handoffs, [])
+        self.assertIn("bar-outline", canvas.deleted)
+
+    def test_keyboard_and_mouse_rectangles_share_one_canvas_renderer(self):
+        nodes = self.source_nodes()
+        apply_text = ast.unparse(nodes["apply_bar_measurement_rectangle"])
+        mouse_text = ast.unparse(nodes["finish_bar_measurement_selection"])
+        direction_text = ast.unparse(nodes["bar_measurement_form_changed"])
+        draw_start_text = ast.unparse(nodes["begin_bar_measurement_selection"])
+        self.assertIn("draw_bar_measurement_region(region)", apply_text)
+        self.assertIn("draw_bar_measurement_region(region)", mouse_text)
+        self.assertIn("draw_bar_measurement_region(previous_region)", direction_text)
+        self.assertIn("canvas.delete('bar-measurement')", draw_start_text)
+
+        class FakeFrame:
+            size = (200, 100)
+
+        class FakePhoto:
+            def width(self):
+                return 100
+
+            def height(self):
+                return 50
+
+        class FakeCanvas:
+            def __init__(self):
+                self.rectangles = []
+
+            def delete(self, tag):
+                return None
+
+            def create_rectangle(self, *coords, **kwargs):
+                self.rectangles.append((coords, kwargs))
+
+        renderer = nodes["draw_bar_measurement_region"]
+        namespace = {"frame": FakeFrame(), "photo": FakePhoto(), "canvas": FakeCanvas()}
+        exec(ast.unparse(renderer), namespace)
+        self.assertTrue(namespace["draw_bar_measurement_region"]((20, 10, 80, 40)))
+        self.assertEqual(namespace["canvas"].rectangles[-1][0], (10.0, 5.0, 40.0, 20.0))
+        self.assertFalse(namespace["draw_bar_measurement_region"]((20, 10, 201, 40)))
+
+    def test_starting_preview_replaces_old_reading_before_worker_start(self):
+        import textwrap
+
+        nodes = self.source_nodes()
+        start_text = ast.unparse(nodes["start_monitoring"])
+        clearing = start_text.index("No current measurement. Preview is starting")
+        worker_start = start_text.index("Thread(target=monitor_frames")
+        self.assertLess(clearing, worker_start)
+        self.assertIn("Preview did not start. The previous measurement was cleared", start_text)
+
+        node = nodes["start_monitoring"]
+        nonlocals = sorted({
+            name for child in ast.walk(node)
+            if isinstance(child, ast.Nonlocal) for name in child.names
+        })
+        declarations = "\n".join(f"    {name} = None" for name in nonlocals)
+        setup = """\
+    target = object()
+    frame = object()
+    api = object()
+    source_rect = (0, 0, 80, 40)
+    vision_masks = ()
+    visual_scope_time_origin = 1.0
+    preview_running = False
+    preview_generation = 0
+    preview_stop_event = None
+    screen_review_plan = object()
+    screen_review_confirmed = SimpleNamespace(set=lambda value: None)
+    screen_review_bounds_text = SimpleNamespace(set=lambda value: None)
+    screen_review_status = FakeVar()
+    screen_review_result_tree = SimpleNamespace(get_children=lambda *args: ())
+    screen_review_snapshots = ()
+    preview_lock = Lock()
+    bar_measurement_generation = 0
+    bar_measurement_state = SimpleNamespace(clear_current_values=lambda: None)
+    bar_roles_confirmed = FakeVar(True)
+    bar_sample_text = FakeVar()
+    bar_measurement_status = FakeVar("Old reading: 42 px")
+    status = FakeVar()
+    cancel_bar_measurement_gesture = lambda: None
+    foreground_scope_is_current = lambda *_args: True
+    monitor_frames = lambda *_args: None
+    update_monitor_buttons = lambda: None
+
+    def inspect_values():
+        return bar_sample_text, bar_measurement_status, status, preview_running
+
+"""
+        source = (
+            "def _factory():\n" + declarations + "\n"
+            + setup + textwrap.indent(ast.unparse(node), "    ") + "\n"
+            + "    return start_monitoring, inspect_values\n"
+        )
+
+        class FakeVar:
+            def __init__(self, value=None):
+                self.value = value
+                self.values = []
+
+            def set(self, value):
+                self.value = value
+                self.values.append(value)
+
+        class FailingThread:
+            def __init__(self, **_kwargs):
+                pass
+
+            def start(self):
+                raise RuntimeError("injected thread-start failure")
+
+        namespace = {
+            "FakeVar": FakeVar,
+            "Lock": Lock,
+            "SimpleNamespace": SimpleNamespace,
+            "Event": Event,
+            "Thread": FailingThread,
+            "isfinite": scope_module.isfinite,
+        }
+        exec(source, namespace)
+        run, inspect_values = namespace["_factory"]()
+        run()
+        sample_text, measurement_status, status, preview_running = inspect_values()
+        self.assertFalse(preview_running)
+        self.assertIn("Starting preview", sample_text.values[0])
+        self.assertIn("No current measurement", measurement_status.values[0])
+        self.assertIn("previous measurement was cleared", measurement_status.values[-1])
+        self.assertNotIn("Old reading", " ".join(measurement_status.values))
+        self.assertIn("could not start", status.values[-1])
+
+        clear_text = ast.unparse(nodes["clear_bar_measurement"])
+        self.assertIn("_bar_measurement_clear_frame_barrier", clear_text)
+        self.assertIn("scope_key=current_scope", clear_text)
+
+    def test_reentrant_calibration_and_measurement_failures_do_not_publish_old_state(self):
+        import textwrap
+
+        nodes = self.source_nodes()
+        for callback_name, marker in (
+                ("confirm_bar_colors_and_calibrate", "state.clear_sample_and_calibration()"),
+                ("measure_current_bar", "state.measurement = None"),
+        ):
+            with self.subTest(callback=callback_name):
+                callback = nodes[callback_name]
+                tries = [node for node in ast.walk(callback) if isinstance(node, ast.Try)]
+                self.assertTrue(tries)
+                protected = False
+                for node in tries:
+                    for handler in node.handlers:
+                        if marker in ast.unparse(handler):
+                            body_text = ast.unparse(handler)
+                            guard = "not bar_operation_is_current"
+                            self.assertIn(guard, body_text)
+                            self.assertLess(body_text.index(guard), body_text.index(marker))
+                            self.assertIn("return", body_text[:body_text.index(marker)])
+                            protected = True
+                self.assertTrue(protected)
+
+                token = SimpleNamespace(
+                    scope_key=("selected-window", 1), image_size=(80, 40),
+                    frame_id=3, captured_at_ms=300,
+                )
+                original_sample = object()
+                replacement_sample = object()
+                replacement_measurement = object()
+                calibration = SimpleNamespace(roles_confirmed=True)
+                calibration_token = SimpleNamespace(
+                    scope_key=token.scope_key, image_size=token.image_size,
+                    frame_id=2, captured_at_ms=200,
+                )
+                context = (token, object(), token.scope_key, ())
+                setup = """\
+    class FakeVar:
+        def __init__(self, value=None):
+            self.value = value
+            self.values = []
+        def get(self):
+            return self.value
+        def set(self, value):
+            self.value = value
+            self.values.append(value)
+
+    bar_measurement_generation = 9
+    bar_roles_revision = [4]
+    bar_roles_confirmed = FakeVar(True)
+    bar_sample_text = FakeVar()
+    bar_measurement_status = FakeVar()
+    bar_direction_var = FakeVar("direction")
+    bar_direction_tokens = {"direction": "left_to_right"}
+    bar_measurement_state = SimpleNamespace(
+        sample=original_sample, sample_token=token,
+        calibration=calibration, calibration_token=calibration_token,
+        measurement=None, measurement_token=None,
+        region=(0, 0, 24, 4), direction="left_to_right",
+    )
+    bar_measurement_state.clear_sample_and_calibration = lambda: None
+    bar_measurement_state.accept_calibration = lambda *args, **kwargs: None
+    context_value = context
+
+    def current_bar_measurement_context():
+        return context_value
+
+    def bar_operation_is_current(snapshot, generation, *, sample=None,
+                                 calibration=None, role_revision=None,
+                                 allow_bar_gesture=False):
+        if snapshot is not context_value or generation != bar_measurement_generation:
+            return False
+        if sample is not None and bar_measurement_state.sample is not sample:
+            return False
+        if calibration is not None and bar_measurement_state.calibration is not calibration:
+            return False
+        if role_revision is not None and role_revision != bar_roles_revision[0]:
+            return False
+        return True
+
+    def update_bar_measurement_controls():
+        return None
+
+    def stale_calculation(*args, **kwargs):
+        nonlocal bar_measurement_generation
+        bar_measurement_generation += 1
+        bar_measurement_state.sample = replacement_sample
+        bar_measurement_state.sample_token = token
+        bar_measurement_state.measurement = replacement_measurement
+        bar_measurement_state.measurement_token = token
+        bar_sample_text.set("new operation preserved")
+        bar_measurement_status.set("new operation preserved")
+        raise RuntimeError("injected stale callback")
+
+    calibrate_bar = stale_calculation
+    measure_bar = stale_calculation
+"""
+                callback_source = ast.unparse(callback)
+                function_source = (
+                    "def _factory(token, original_sample, replacement_sample, "
+                    "replacement_measurement, calibration, calibration_token, context):\n"
+                    + setup
+                    + textwrap.indent(callback_source, "    ") + "\n"
+                    + "    return (" + callback_name + ", bar_measurement_state, "
+                    "bar_sample_text, bar_measurement_status)\n"
+                )
+                namespace = {"SimpleNamespace": SimpleNamespace}
+                exec(function_source, namespace)
+                run, state, sample_text, status_text = namespace["_factory"](
+                    token, original_sample, replacement_sample,
+                    replacement_measurement, calibration, calibration_token,
+                    context,
+                )
+                run()
+                self.assertIs(state.sample, replacement_sample)
+                self.assertIs(state.measurement, replacement_measurement)
+                self.assertEqual(sample_text.values, ["new operation preserved"])
+                self.assertEqual(status_text.values[-1], "new operation preserved")
 
 
 if __name__ == "__main__":

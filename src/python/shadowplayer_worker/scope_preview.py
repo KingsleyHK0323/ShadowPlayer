@@ -14,6 +14,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime
 from functools import wraps
+import hashlib
 import inspect
 import json
 from math import isfinite
@@ -1163,6 +1164,521 @@ def _validate_local_frame_pair_order(
             or current_captured_at_ms <= previous_captured_at_ms):
         raise ValueError("The local frame pair is not strictly ordered")
     return current_captured_at_ms - previous_captured_at_ms
+
+
+@dataclass(frozen=True, slots=True)
+class _BarMeasurementFrameToken:
+    """Bind a temporary bar sample to one retained image without retaining it."""
+
+    scope_key: tuple
+    frame_id: int
+    captured_at_ms: int
+    image_size: tuple[int, int]
+    image_identity: int
+
+
+def _bar_measurement_frame_token(scope_key, frame_id, captured_at_ms, image):
+    size = getattr(image, "size", None)
+    if (type(scope_key) is not tuple
+            or type(frame_id) is not int or frame_id <= 0
+            or type(captured_at_ms) is not int or captured_at_ms < 0
+            or type(size) is not tuple or len(size) != 2
+            or any(type(value) is not int or value <= 0 for value in size)):
+        raise ValueError("The authorized bar-measurement frame is invalid")
+    return _BarMeasurementFrameToken(
+        scope_key, frame_id, captured_at_ms, size, id(image),
+    )
+
+
+def _bar_measurement_source_fingerprint(scope_key):
+    if type(scope_key) is not tuple:
+        raise ValueError("The authorized bar-measurement scope is invalid")
+    # The app's numeric generation changes on a new authorization and contains no window data.
+    if scope_key and type(scope_key[0]) is int and scope_key[0] >= 0:
+        return scope_key[0]
+    return hashlib.sha256(repr(scope_key).encode("utf-8")).digest()
+
+
+def _bar_measurement_record_is_valid(value):
+    if value is None:
+        return False
+    axis_length = getattr(value, "axis_length", None)
+    filled_pixels = getattr(value, "filled_pixels", None)
+    ratio = getattr(value, "ratio", None)
+    clear_ratio = getattr(value, "clear_pixel_ratio", None)
+    line_ratio = getattr(value, "consistent_line_ratio", None)
+    spread = getattr(value, "boundary_spread_pixels", None)
+    ambiguous = getattr(value, "ambiguous_pixels", None)
+    if (type(axis_length) is not int or axis_length <= 0
+            or type(filled_pixels) is not int or not 0 <= filled_pixels <= axis_length
+            or type(ratio) not in (int, float) or not isfinite(ratio)
+            or not 0 <= ratio <= 1
+            or abs(ratio - (filled_pixels / axis_length)) > 1e-12
+            or type(clear_ratio) not in (int, float) or not isfinite(clear_ratio)
+            or not 0 <= clear_ratio <= 1
+            or type(line_ratio) not in (int, float) or not isfinite(line_ratio)
+            or not 0 <= line_ratio <= 1
+            or type(spread) is not int or spread < 0
+            or type(ambiguous) is not int or ambiguous < 0):
+        return False
+    return True
+
+
+def _bar_geometry_record_is_valid(value):
+    region = getattr(value, "region", None)
+    direction = getattr(value, "direction", None)
+    axis_length = getattr(value, "axis_length", None)
+    short_length = getattr(value, "short_length", None)
+    if (type(region) is not tuple or len(region) != 4
+            or any(type(coordinate) is not int for coordinate in region)
+            or type(direction) is not str
+            or direction not in {
+                "left_to_right", "right_to_left",
+                "top_to_bottom", "bottom_to_top",
+            }
+            or type(axis_length) is not int or not 24 <= axis_length <= 2048
+            or type(short_length) is not int or not 4 <= short_length <= 128
+            or axis_length < short_length * 3
+            or axis_length * short_length > 65_536):
+        return False
+    x0, y0, x1, y1 = region
+    horizontal = direction in ("left_to_right", "right_to_left")
+    expected_axis = x1 - x0 if horizontal else y1 - y0
+    expected_short = y1 - y0 if horizontal else x1 - x0
+    if (x0 < 0 or y0 < 0 or x1 <= x0 or y1 <= y0
+            or (axis_length, short_length) != (expected_axis, expected_short)):
+        return False
+    for color_name in ("fill_rgb", "background_rgb"):
+        color = getattr(value, color_name, None)
+        if (type(color) is not tuple or len(color) != 3
+                or any(type(channel) is not int or not 0 <= channel <= 255
+                       for channel in color)):
+            return False
+    return _bar_measurement_record_is_valid(getattr(value, "preview", None))
+
+
+def _bar_calibration_matches_sample(sample, calibration):
+    if (getattr(calibration, "roles_confirmed", None) is not True
+            or not _bar_geometry_record_is_valid(sample)
+            or not _bar_geometry_record_is_valid(calibration)):
+        return False
+    fields = (
+        "protocol", "region", "direction", "axis_length", "short_length",
+        "fill_rgb", "background_rgb", "preview",
+    )
+    protocol = getattr(sample, "protocol", None)
+    return (type(protocol) is str and bool(protocol)
+            and all(getattr(sample, field, None) == getattr(calibration, field, None)
+                    for field in fields))
+
+
+def bar_measurement_context_is_current(
+    *, page, scope_mode, target_present, image_present, preview_running,
+    foreground_current, source_rect, source_size, image_size, frame_id,
+    captured_at_ms, expected_scope, current_scope, minimum_frame_id=0,
+    selection_conflict=False,
+):
+    """Return whether an already retained frame is safe for explicit local review."""
+    if (page != "monitor" or scope_mode != "selected_window"
+            or target_present is not True or image_present is not True
+            or preview_running is not False or foreground_current is not True
+            or selection_conflict is not False
+            or type(frame_id) is not int or frame_id <= 0
+            or type(minimum_frame_id) is not int or minimum_frame_id < 0
+            or frame_id <= minimum_frame_id
+            or type(captured_at_ms) is not int or captured_at_ms < 0
+            or type(expected_scope) is not tuple or type(current_scope) is not tuple
+            or expected_scope != current_scope):
+        return False
+    if (type(source_rect) is not tuple or len(source_rect) != 4
+            or any(type(value) is not int for value in source_rect)
+            or type(source_size) is not tuple or len(source_size) != 2
+            or any(type(value) is not int or value <= 0 for value in source_size)
+            or type(image_size) is not tuple or len(image_size) != 2
+            or any(type(value) is not int or value <= 0 for value in image_size)):
+        return False
+    left, top, right, bottom = source_rect
+    return bool(
+        0 <= left < right <= source_size[0]
+        and 0 <= top < bottom <= source_size[1]
+        and right - left == image_size[0]
+        and bottom - top == image_size[1]
+    )
+
+
+def _bar_measurement_clear_frame_barrier(
+    minimum_frame_id, current_frame_id, *, require_new_frame, blocked_scope,
+):
+    if (type(minimum_frame_id) is not int or minimum_frame_id < 0
+            or (current_frame_id is not None
+                and (type(current_frame_id) is not int or current_frame_id < 0))):
+        raise ValueError("The bar review frame barrier is invalid")
+    barrier_is_pending = (
+        minimum_frame_id > 0
+        and (current_frame_id is None or current_frame_id <= minimum_frame_id)
+    )
+    must_wait = bool(require_new_frame or blocked_scope is not None or barrier_is_pending)
+    if not must_wait:
+        return None
+    return max(minimum_frame_id, current_frame_id or 0)
+
+
+class BarMeasurementReviewState:
+    """Keep only numeric bar review values, never the caller's image."""
+
+    def __init__(self):
+        self.current = None
+        self.blocked_scope = None
+        self.region = None
+        self.direction = None
+        self.sample = None
+        self.sample_token = None
+        self.calibration = None
+        self.calibration_token = None
+        self.measurement = None
+        self.measurement_token = None
+        self.minimum_frame_id = 0
+        self._minimum_source_fingerprint = None
+        self._last_source_fingerprint = None
+        self._last_valid_frame_id = 0
+        self._last_valid_captured_at_ms = -1
+        self._last_valid_image_size = None
+        self._last_valid_image_identity = None
+
+    def _clear_values(self):
+        self.current = None
+        self.region = None
+        self.direction = None
+        self.sample = None
+        self.sample_token = None
+        self.calibration = None
+        self.calibration_token = None
+        self.measurement = None
+        self.measurement_token = None
+
+    def reset(self, *, require_frame_after=None, scope_key=None):
+        if (require_frame_after is not None
+                and (type(require_frame_after) is not int or require_frame_after < 0)):
+            raise ValueError("The bar review frame barrier is invalid")
+        if scope_key is not None:
+            source_fingerprint = _bar_measurement_source_fingerprint(scope_key)
+            if (self._minimum_source_fingerprint is not None
+                    and source_fingerprint != self._minimum_source_fingerprint):
+                self.minimum_frame_id = 0
+            self._minimum_source_fingerprint = source_fingerprint
+        if require_frame_after is not None:
+            self.minimum_frame_id = max(self.minimum_frame_id, require_frame_after)
+        self._clear_values()
+        self.blocked_scope = None
+
+    def prepare_sampling(self):
+        """Invalidate prior endpoint roles before every new sampling attempt."""
+        self.sample = None
+        self.sample_token = None
+        self.calibration = None
+        self.calibration_token = None
+        self.measurement = None
+        self.measurement_token = None
+
+    def clear_sample_and_calibration(self):
+        self.prepare_sampling()
+
+    def _block_current_scope(self):
+        blocked = (
+            _bar_measurement_source_fingerprint(self.current.scope_key)
+            if self.current is not None else self.blocked_scope
+        )
+        if (self._last_source_fingerprint is not None
+                and self._last_valid_frame_id > 0):
+            self._minimum_source_fingerprint = self._last_source_fingerprint
+            self.minimum_frame_id = max(
+                self.minimum_frame_id, self._last_valid_frame_id,
+            )
+        self._clear_values()
+        self.blocked_scope = blocked
+
+    def _remember_frame_order(self, token, source_fingerprint):
+        self._last_source_fingerprint = source_fingerprint
+        self._last_valid_frame_id = token.frame_id
+        self._last_valid_captured_at_ms = token.captured_at_ms
+        self._last_valid_image_size = token.image_size
+        self._last_valid_image_identity = token.image_identity
+
+    def bind_frame(self, scope_key, frame_id, captured_at_ms, image):
+        try:
+            token = _bar_measurement_frame_token(
+                scope_key, frame_id, captured_at_ms, image,
+            )
+        except (TypeError, ValueError):
+            self._block_current_scope()
+            return "invalid"
+
+        source_fingerprint = _bar_measurement_source_fingerprint(token.scope_key)
+        same_source_authorization = (
+            self._last_source_fingerprint == source_fingerprint
+        )
+        if not same_source_authorization:
+            self._last_source_fingerprint = source_fingerprint
+            self._last_valid_frame_id = 0
+            self._last_valid_captured_at_ms = -1
+            self._last_valid_image_size = None
+            self._last_valid_image_identity = None
+        if (self._minimum_source_fingerprint is not None
+                and self._minimum_source_fingerprint != source_fingerprint):
+            self.minimum_frame_id = 0
+        elif (self._minimum_source_fingerprint is None
+                and not same_source_authorization):
+            self.minimum_frame_id = 0
+        self._minimum_source_fingerprint = source_fingerprint
+
+        if self.blocked_scope is not None:
+            if source_fingerprint == self.blocked_scope:
+                return "blocked"
+            self.reset()
+
+        if self._last_valid_frame_id > 0:
+            exact_last_frame = (
+                token.frame_id == self._last_valid_frame_id
+                and token.captured_at_ms == self._last_valid_captured_at_ms
+            )
+            if exact_last_frame:
+                if (token.image_size != self._last_valid_image_size
+                        or token.image_identity != self._last_valid_image_identity):
+                    self._block_current_scope()
+                    return "invalid"
+            elif (token.frame_id <= self._last_valid_frame_id
+                    or token.captured_at_ms <= self._last_valid_captured_at_ms):
+                self._block_current_scope()
+                return "invalid"
+
+        previous = self.current
+        if previous is None:
+            if token.frame_id <= self.minimum_frame_id:
+                return "await_new_frame"
+            had_prior_valid_frame = (
+                same_source_authorization
+                and token.frame_id > self._last_valid_frame_id > 0
+            )
+            self.current = token
+            self._remember_frame_order(token, source_fingerprint)
+            return "new_frame" if had_prior_valid_frame else "ready"
+        if (token.scope_key != previous.scope_key
+                or token.image_size != previous.image_size):
+            if same_source_authorization:
+                self.minimum_frame_id = max(self.minimum_frame_id, previous.frame_id)
+            self._clear_values()
+            self.current = token
+            self._remember_frame_order(token, source_fingerprint)
+            return "scope_changed"
+        if (token.frame_id == previous.frame_id
+                and token.captured_at_ms == previous.captured_at_ms):
+            if token.image_identity != previous.image_identity:
+                self._block_current_scope()
+                return "invalid"
+            self._remember_frame_order(token, source_fingerprint)
+            return "await_new_frame" if token.frame_id <= self.minimum_frame_id else "same"
+        if (token.frame_id <= previous.frame_id
+                or token.captured_at_ms <= previous.captured_at_ms):
+            self._block_current_scope()
+            return "invalid"
+
+        self.sample = None
+        self.sample_token = None
+        self.measurement = None
+        self.measurement_token = None
+        if (self.calibration_token is None
+                or self.calibration_token.scope_key != token.scope_key
+                or self.calibration_token.image_size != token.image_size):
+            self.region = None
+            self.direction = None
+            self.calibration = None
+            self.calibration_token = None
+        self.current = token
+        self._remember_frame_order(token, source_fingerprint)
+        return "await_new_frame" if token.frame_id <= self.minimum_frame_id else "new_frame"
+
+    def set_region(self, region, direction):
+        if (self.current is None or self.current.frame_id <= self.minimum_frame_id
+                or type(region) is not tuple or len(region) != 4
+                or any(type(value) is not int for value in region)
+                or type(direction) is not str
+                or direction not in {
+                    "left_to_right", "right_to_left",
+                    "top_to_bottom", "bottom_to_top",
+                }):
+            raise ValueError("Choose a valid bar rectangle and direction")
+        x0, y0, x1, y1 = region
+        width, height = self.current.image_size
+        if not (0 <= x0 < x1 <= width and 0 <= y0 < y1 <= height):
+            raise ValueError("The bar rectangle must stay inside the retained frame")
+        self.region = region
+        self.direction = direction
+        self.sample = None
+        self.sample_token = None
+        self.calibration = None
+        self.calibration_token = None
+        self.measurement = None
+        self.measurement_token = None
+
+    def accept_sample(self, sample, token):
+        horizontal = self.direction in ("left_to_right", "right_to_left")
+        expected_axis = (
+            self.region[2] - self.region[0] if self.region is not None and horizontal
+            else self.region[3] - self.region[1] if self.region is not None
+            else None
+        )
+        expected_short = (
+            self.region[3] - self.region[1] if self.region is not None and horizontal
+            else self.region[2] - self.region[0] if self.region is not None
+            else None
+        )
+        x0, y0, x1, y1 = self.region if self.region is not None else (0, 0, 0, 0)
+        if (self.current is None or token != self.current
+                or token.frame_id <= self.minimum_frame_id
+                or self.region is None or self.direction is None
+                or getattr(sample, "region", None) != self.region
+                or getattr(sample, "direction", None) != self.direction
+                or getattr(sample, "axis_length", None) != expected_axis
+                or getattr(sample, "short_length", None) != expected_short
+                or x0 < 0 or y0 < 0
+                or x1 > token.image_size[0] or y1 > token.image_size[1]
+                or type(getattr(sample, "protocol", None)) is not str
+                or not getattr(sample, "protocol", "")
+                or not _bar_geometry_record_is_valid(sample)):
+            raise ValueError("The bar sample does not match the current frame and selection")
+        self.prepare_sampling()
+        self.sample = sample
+        self.sample_token = token
+
+    def accept_calibration(self, calibration, sample, token, *, roles_confirmed):
+        if (roles_confirmed is not True or self.current is None
+                or token != self.current or token != self.sample_token
+                or token.frame_id <= self.minimum_frame_id
+                or sample is not self.sample
+                or calibration is None
+                or getattr(calibration, "region", None) != self.region
+                or getattr(calibration, "direction", None) != self.direction
+                or not _bar_calibration_matches_sample(sample, calibration)):
+            raise ValueError("The confirmed colors no longer match this sampled frame")
+        self.calibration = calibration
+        self.calibration_token = _BarMeasurementFrameToken(
+            token.scope_key, token.frame_id, token.captured_at_ms,
+            token.image_size, 0,
+        )
+        self.sample = None
+        self.sample_token = None
+        self.measurement = None
+        self.measurement_token = None
+
+    def accept_measurement(self, measurement, token):
+        calibration_token = self.calibration_token
+        if (self.current is None or token != self.current
+                or self.calibration is None or calibration_token is None
+                or getattr(self.calibration, "roles_confirmed", None) is not True
+                or token.frame_id <= self.minimum_frame_id
+                or token.scope_key != calibration_token.scope_key
+                or token.image_size != calibration_token.image_size
+                or token.frame_id <= calibration_token.frame_id
+                or token.captured_at_ms <= calibration_token.captured_at_ms
+                or getattr(self.calibration, "region", None) != self.region
+                or getattr(self.calibration, "direction", None) != self.direction
+                or not _bar_geometry_record_is_valid(self.calibration)
+                or not _bar_measurement_record_is_valid(measurement)
+                or getattr(measurement, "axis_length", None)
+                    != getattr(self.calibration, "axis_length", None)):
+            raise ValueError("The bar result does not match a later authorized frame")
+        self.measurement = measurement
+        self.measurement_token = token
+
+    def clear_current_values(self):
+        self.sample = None
+        self.sample_token = None
+        self.measurement = None
+        self.measurement_token = None
+
+
+def format_bar_measurement_summary(
+    calibration, measurement, *, calibration_frame_id,
+    calibration_captured_at_ms, frame_id, captured_at_ms,
+):
+    """Format one explicit, same-scope bar reading without inferring game meaning."""
+    spacing = _validate_local_frame_pair_order(
+        calibration_frame_id, frame_id,
+        calibration_captured_at_ms, captured_at_ms,
+    )
+    if (not _bar_geometry_record_is_valid(calibration)
+            or getattr(calibration, "roles_confirmed", None) is not True
+            or not _bar_measurement_record_is_valid(measurement)
+            or measurement.axis_length != calibration.axis_length):
+        raise ValueError("The bar measurement is invalid")
+    difference = measurement.filled_pixels - calibration.preview.filled_pixels
+    if difference > 0:
+        change = f"increased by {difference} px since calibration"
+    elif difference < 0:
+        change = f"decreased by {abs(difference)} px since calibration"
+    else:
+        change = "no change in estimated fill length since calibration"
+    return (
+        f"Snapshot only — frame {frame_id} at +{captured_at_ms:,} ms; "
+        f"calibrated on frame {calibration_frame_id} at +{calibration_captured_at_ms:,} ms "
+        f"({spacing:,} ms later).\n"
+        f"Estimated fill: {measurement.ratio * 100:.2f}% · "
+        f"{measurement.filled_pixels} / {measurement.axis_length} px · {change}.\n"
+        f"Readability cue: {measurement.clear_pixel_ratio * 100:.1f}% clear pixels; "
+        f"{measurement.consistent_line_ratio * 100:.1f}% consistent scan lines; "
+        f"boundary spread {measurement.boundary_spread_pixels} px; "
+        f"{measurement.ambiguous_pixels} ambiguous pixels. This is not proof of correctness."
+    )
+
+
+def format_bar_calibration_summary(calibration, *, frame_id, captured_at_ms):
+    if (type(frame_id) is not int or frame_id <= 0
+            or type(captured_at_ms) is not int or captured_at_ms < 0
+            or not _bar_geometry_record_is_valid(calibration)
+            or getattr(calibration, "roles_confirmed", None) is not True):
+        raise ValueError("The confirmed bar calibration is invalid")
+    preview = calibration.preview
+    return (
+        f"Confirmed calibration from paused snapshot frame {frame_id} at +{captured_at_ms:,} ms. "
+        f"Estimated fill at calibration: {preview.filled_pixels} / {preview.axis_length} px "
+        f"({preview.ratio * 100:.2f}%)."
+    )
+
+
+def format_bar_refusal(code):
+    """Map internal refusal codes to bounded, user-readable next steps."""
+    messages = {
+        "invalid_image": "Unknown — the retained image is unavailable. Re-select the window and pause on a new frame.",
+        "unsupported_image_mode": "Unknown — this frame format cannot be measured. Re-select the authorized window.",
+        "invalid_direction": "Unknown — choose a fill direction before sampling.",
+        "invalid_region": "Unknown — draw or enter a valid inner rectangle inside the frame.",
+        "region_out_of_bounds": "Unknown — keep the complete rectangle inside the retained image.",
+        "invalid_masks": "Unknown — the current exclusion-mask list is invalid. Re-select the authorized scope.",
+        "mask_intersection": "Unknown — the bar rectangle touches an exclusion mask. Choose a separate unmasked rectangle.",
+        "axis_length_out_of_range": "Unknown — the bar axis must be 24 to 2,048 source pixels.",
+        "short_dimension_out_of_range": "Unknown — the bar thickness must be 4 to 128 source pixels.",
+        "aspect_ratio_below_minimum": "Unknown — choose a rectangle at least three times longer than it is thick.",
+        "region_pixel_limit_exceeded": "Unknown — choose a smaller rectangle within the pixel limit.",
+        "transparent_pixels": "Unknown — transparent pixels are not measured. Choose a fully opaque frame area.",
+        "color_roles_not_confirmed": "Unknown — explicitly confirm which endpoint is fill and which is background.",
+        "calibration_needs_two_visible_colors": "Unknown — both endpoint colors must be visible in a partially filled bar.",
+        "calibration_contrast_below_minimum": "Unknown — endpoint colors have insufficient contrast. Choose a clearer bar.",
+        "calibration_endpoint_not_flat": "Unknown — endpoint colors are not consistent enough. Choose a flatter rectangle.",
+        "invalid_calibration": "Unknown — the color calibration is invalid. Clear it and sample the paused frame again.",
+        "selected_region_changed": "Unknown — the selected rectangle changed. Re-select and calibrate it.",
+        "non_monotone_or_reversed": "Unknown — the fill boundary is reversed or has multiple segments. Check direction and rectangle.",
+        "transition_not_located": "Unknown — the transition could not be located. Wait for a partial fill and calibrate again.",
+        "boundary_ambiguity_exceeded": "Unknown — too many uncertain pixels occur at the boundary. Choose a clearer frame.",
+        "ambiguity_away_from_boundary": "Unknown — uncertain pixels occur away from one boundary. Choose a clearer rectangle.",
+        "insufficient_clear_pixels": "Unknown — too few pixels match the confirmed colors. Check the bar and resample.",
+        "inconsistent_scanlines": "Unknown — scan lines disagree. Check the rectangle and frame.",
+        "boundary_spread_exceeded": "Unknown — the fill boundary varies too much across the bar. Choose a more consistent frame.",
+        "invalid_measurement": "Unknown — the measured boundary failed validation. No value was kept.",
+    }
+    return messages.get(
+        code,
+        "Unknown — the bar could not be verified. Clear the selection and choose a new paused frame.",
+    )
 
 
 def _ai_reading_baseline_for_request(
@@ -3356,6 +3872,10 @@ def main(argv=None, *, _dpi_context_active=False):
             ScopeMaskIntersectionError, prepare_masked_png,
             summarize_frame_changes, verify_scope_reading,
         )
+        from .bar_measurement import (
+            BarRefusal, calibrate as calibrate_bar,
+            measure as measure_bar, sample_bar,
+        )
         from .human_input import format_quality_summary
         from .input_devices import InputDeviceSession, JOYSTICK_SOURCES
         from .learning_workspace_ui import LearningWorkspacePanel
@@ -3411,6 +3931,10 @@ def main(argv=None, *, _dpi_context_active=False):
         from scope_reading import (
             ScopeMaskIntersectionError, prepare_masked_png,
             summarize_frame_changes, verify_scope_reading,
+        )
+        from bar_measurement import (
+            BarRefusal, calibrate as calibrate_bar,
+            measure as measure_bar, sample_bar,
         )
         from human_input import format_quality_summary
         from input_devices import InputDeviceSession, JOYSTICK_SOURCES
@@ -3873,6 +4397,108 @@ def main(argv=None, *, _dpi_context_active=False):
     local_change_details_text.pack(side="left", fill="both", expand=True)
     local_change_details_scroll.pack(side="right", fill="y")
     local_change_details_frame.pack_forget()
+    bar_measurement_toggle = ttk.Button(
+        center, text="Measure bar fill…", takefocus=True,
+        command=lambda: toggle_bar_measurement_panel(),
+    )
+    bar_measurement_toggle.pack(fill="x", pady=(0, 8))
+    bar_measurement_panel = ttk.LabelFrame(
+        center, text="Local bar measurement", padding=7,
+    )
+    bar_measurement_intro = ttk.Label(
+        bar_measurement_panel,
+        text=("Use only the currently retained selected-window image while preview updates are paused. "
+              "This is a static snapshot, not a live reading. No new capture, AI request, input, or saved data is used. "
+              "Single-frame screen selection cannot be compared across captures."),
+        wraplength=620, justify="left", style="Muted.TLabel",
+    )
+    bar_measurement_intro.pack(anchor="w", fill="x", pady=(0, 5))
+    bar_direction_var = tk.StringVar(master=root, value="")
+    bar_direction_box = ttk.Combobox(
+        bar_measurement_panel, textvariable=bar_direction_var,
+        values=("Left to right", "Right to left", "Top to bottom", "Bottom to top"),
+        state="readonly", width=24, takefocus=True,
+    )
+    ttk.Label(bar_measurement_panel, text="Fill starts at:").pack(anchor="w")
+    bar_direction_box.pack(anchor="w", fill="x", pady=(1, 5))
+    bar_geometry = ttk.Frame(bar_measurement_panel)
+    bar_geometry.pack(fill="x", pady=(0, 4))
+    bar_x_var = tk.StringVar(master=root, value="")
+    bar_y_var = tk.StringVar(master=root, value="")
+    bar_width_var = tk.StringVar(master=root, value="")
+    bar_height_var = tk.StringVar(master=root, value="")
+    bar_coordinate_entries = {}
+    for row, pairs in enumerate((("X", bar_x_var), ("Y", bar_y_var),
+                                 ("Width", bar_width_var), ("Height", bar_height_var))):
+        label, variable = pairs
+        column = (row % 2) * 2
+        grid_row = row // 2
+        ttk.Label(bar_geometry, text=label + ":").grid(
+            row=grid_row, column=column, sticky="w", padx=(0, 3), pady=2,
+        )
+        entry = ttk.Entry(
+            bar_geometry, textvariable=variable, width=8, takefocus=True,
+        )
+        entry.grid(row=grid_row, column=column + 1, sticky="ew", padx=(0, 9), pady=2)
+        bar_coordinate_entries[label.lower()] = entry
+    bar_geometry.columnconfigure(1, weight=1)
+    bar_geometry.columnconfigure(3, weight=1)
+    bar_measurement_actions = ttk.Frame(bar_measurement_panel)
+    bar_measurement_actions.pack(fill="x", pady=(2, 3))
+    bar_select_button = ttk.Button(
+        bar_measurement_actions, text="Draw inner rectangle", takefocus=True,
+        command=lambda: begin_bar_measurement_selection(), state="disabled",
+    )
+    bar_select_button.grid(row=0, column=0, sticky="ew", padx=(0, 3), pady=2)
+    bar_apply_button = ttk.Button(
+        bar_measurement_actions, text="Apply X / Y / Width / Height", takefocus=True,
+        command=lambda: apply_bar_measurement_rectangle(), state="disabled",
+    )
+    bar_apply_button.grid(row=0, column=1, sticky="ew", padx=(3, 0), pady=2)
+    bar_sample_button = ttk.Button(
+        bar_measurement_actions, text="Sample endpoint colors", takefocus=True,
+        command=lambda: sample_current_bar(), state="disabled",
+    )
+    bar_sample_button.grid(row=1, column=0, sticky="ew", padx=(0, 3), pady=2)
+    bar_calibrate_button = ttk.Button(
+        bar_measurement_actions, text="Confirm colors and calibrate", takefocus=True,
+        command=lambda: confirm_bar_colors_and_calibrate(), state="disabled",
+    )
+    bar_calibrate_button.grid(row=1, column=1, sticky="ew", padx=(3, 0), pady=2)
+    bar_measure_button = ttk.Button(
+        bar_measurement_actions, text="Measure current paused frame", takefocus=True,
+        command=lambda: measure_current_bar(), state="disabled",
+    )
+    bar_measure_button.grid(row=2, column=0, columnspan=2, sticky="ew", pady=2)
+    bar_clear_button = ttk.Button(
+        bar_measurement_actions, text="Clear bar measurement", takefocus=True,
+        command=lambda: clear_bar_measurement(), state="disabled",
+    )
+    bar_clear_button.grid(row=3, column=0, columnspan=2, sticky="ew", pady=2)
+    bar_measurement_actions.columnconfigure(0, weight=1)
+    bar_measurement_actions.columnconfigure(1, weight=1)
+    bar_roles_confirmed = tk.BooleanVar(master=root, value=False)
+    bar_roles_check = ttk.Checkbutton(
+        bar_measurement_panel,
+        text="I confirm the first edge is fill and the last edge is background",
+        variable=bar_roles_confirmed, takefocus=True,
+    )
+    bar_roles_check.pack(anchor="w", fill="x", pady=(2, 4))
+    bar_sample_text = tk.StringVar(
+        master=root, value="No endpoint colors sampled. Choose a direction and rectangle first.",
+    )
+    ttk.Label(
+        bar_measurement_panel, textvariable=bar_sample_text,
+        wraplength=620, justify="left",
+    ).pack(anchor="w", fill="x", pady=(1, 3))
+    bar_measurement_status = tk.StringVar(
+        master=root, value="No bar measurement. Nothing has been captured by this panel.",
+    )
+    ttk.Label(
+        bar_measurement_panel, textvariable=bar_measurement_status,
+        wraplength=620, justify="left",
+    ).pack(anchor="w", fill="x", pady=(2, 2))
+    bar_measurement_panel.pack_forget()
     learning_toolbar = ttk.Frame(center, style="Raised.TFrame", padding=(8, 7))
     learning_toolbar.pack(fill="x", pady=(0, 8))
     visual_toolbar_top = ttk.Frame(learning_toolbar, style="Raised.TFrame")
@@ -4241,6 +4867,25 @@ def main(argv=None, *, _dpi_context_active=False):
     local_change_poll_after = None
     local_change_results = Queue(maxsize=1)
     local_change_worker_slot = BoundedSemaphore(1)
+    bar_measurement_state = BarMeasurementReviewState()
+    bar_measurement_generation = 0
+    bar_measurement_mode = False
+    bar_selection_start = None
+    bar_selection_snapshot = None
+    bar_selection_generation = None
+    bar_selection_masks = ()
+    bar_form_update = [False]
+    bar_roles_revision = [0]
+    bar_direction_var.trace_add(
+        "write", lambda *_args: bar_measurement_form_changed("direction"),
+    )
+    for variable in (bar_x_var, bar_y_var, bar_width_var, bar_height_var):
+        variable.trace_add(
+            "write", lambda *_args: bar_measurement_form_changed("rectangle"),
+        )
+    bar_roles_confirmed.trace_add(
+        "write", lambda *_args: bar_roles_changed(),
+    )
     model = PlayStyle()
     practice_window = None
     practice_run = None
@@ -5944,6 +6589,7 @@ def main(argv=None, *, _dpi_context_active=False):
             live_badge.set("●  PREVIEW STOPPED")
         update_screen_review_controls()
         update_local_change_controls()
+        update_bar_measurement_controls()
 
     def update_export_button():
         wants_package = export_training.get() or export_model.get()
@@ -7100,6 +7746,7 @@ def main(argv=None, *, _dpi_context_active=False):
 
     def begin_visual_region_selection():
         nonlocal start, crop_mode, mask_mode, visual_region_mode
+        cancel_bar_measurement_gesture()
         if not _visual_scope_or_clear(require_region=False):
             return
         if preview_running and target is None:
@@ -7896,11 +8543,22 @@ def main(argv=None, *, _dpi_context_active=False):
 
     def start_monitoring():
         nonlocal preview_stop_event, preview_generation, preview_running, screen_review_plan
+        nonlocal bar_measurement_generation
         if target is None or frame is None:
             status.set("Select and allow one window before starting preview.")
             return
         if preview_running:
             return
+        cancel_bar_measurement_gesture()
+        bar_measurement_generation += 1
+        bar_measurement_state.clear_current_values()
+        bar_roles_confirmed.set(False)
+        bar_sample_text.set(
+            "Starting preview. Any unconfirmed sample and previous estimate were cleared; confirmed colors remain tied to this scope."
+        )
+        bar_measurement_status.set(
+            "No current measurement. Preview is starting; a new reading requires a later authorized frame and an explicit Measure action."
+        )
         if not foreground_scope_is_current(api, target):
             clear("Foreground or selected-window authorization could not be verified; scope was cleared and preview did not start.")
             return
@@ -7938,6 +8596,9 @@ def main(argv=None, *, _dpi_context_active=False):
             preview_running = False
             preview_stop_event = None
             status.set("Preview thread could not start. No capture is running.")
+            bar_measurement_status.set(
+                "Preview did not start. The previous measurement was cleared; no current-frame reading is available."
+            )
             update_monitor_buttons()
             return
         status.set("Selected-window preview is live at up to four snapshots per second.")
@@ -7953,6 +8614,8 @@ def main(argv=None, *, _dpi_context_active=False):
             pause_visual_teaching()
         stop_monitoring(paused=True)
         status.set("Preview paused. The selected-window authorization remains active until Stop or focus loss.")
+        sync_bar_measurement_frame()
+        update_bar_measurement_controls()
 
     def handle_focus_loss(_event=None):
         if practice_run is not None and practice_run.is_active:
@@ -7981,6 +8644,10 @@ def main(argv=None, *, _dpi_context_active=False):
         nonlocal visual_scope_generation, visual_scope_mode, visual_region_mode
         nonlocal visual_scope_time_origin, visual_frame_captured_at_ms, visual_keyboard_focus
         stop_active_practice("page", close_window=True)
+        clear_bar_measurement(
+            "Selected source authorization was cleared. Bar colors and results were discarded.",
+            require_new_frame=True,
+        )
         invalidate_local_change_comparison(
             "The selected source or authorization was cleared. Local comparison data was discarded."
         )
@@ -8909,6 +9576,10 @@ def main(argv=None, *, _dpi_context_active=False):
         previous_page = active_page
         if previous_page == "monitor" and page != "monitor":
             stop_active_practice("page", close_window=True)
+            clear_bar_measurement(
+                "Monitor was left. Bar selection, colors, and result were cleared; use the existing preview and pause on a newer frame before measuring again.",
+                require_new_frame=True,
+            )
         if previous_page == "teach" and page != "teach":
             close_teach_round_dialog()
         if previous_page == "monitor" and page != "monitor":
@@ -9497,6 +10168,803 @@ def main(argv=None, *, _dpi_context_active=False):
             and foreground_scope_is_current(api, target)
         )
 
+    bar_direction_tokens = {
+        "Left to right": "left_to_right",
+        "Right to left": "right_to_left",
+        "Top to bottom": "top_to_bottom",
+        "Bottom to top": "bottom_to_top",
+    }
+    bar_direction_edges = {
+        "left_to_right": ("left edge", "right edge"),
+        "right_to_left": ("right edge", "left edge"),
+        "top_to_bottom": ("top edge", "bottom edge"),
+        "bottom_to_top": ("bottom edge", "top edge"),
+    }
+
+    def set_bar_measurement_form(region=None, direction=None):
+        bar_form_update[0] = True
+        try:
+            bar_direction_var.set(next(
+                (label for label, token in bar_direction_tokens.items()
+                 if token == direction),
+                "",
+            ))
+            if region is None:
+                bar_x_var.set("")
+                bar_y_var.set("")
+                bar_width_var.set("")
+                bar_height_var.set("")
+            else:
+                x0, y0, x1, y1 = region
+                bar_x_var.set(str(x0))
+                bar_y_var.set(str(y0))
+                bar_width_var.set(str(x1 - x0))
+                bar_height_var.set(str(y1 - y0))
+        finally:
+            bar_form_update[0] = False
+
+    def bar_selection_conflicts(*, allow_bar_gesture=False):
+        try:
+            practice_active = bool(
+                practice_window is not None
+                or (practice_run is not None and practice_run.is_active)
+            )
+            visual_recording = visual_project.recorder.state == "recording"
+            visual_permission_pending = visual_teach_consent.get() is True
+        except Exception:
+            return True
+        return bool(
+            crop_mode or mask_mode or visual_region_mode or visual_recording
+            or visual_permission_pending or practice_active
+            or (bar_measurement_mode and not allow_bar_gesture)
+            or (start is not None and not allow_bar_gesture)
+        )
+
+    def current_bar_measurement_context(*, allow_bar_gesture=False):
+        if frame is None or target is None:
+            return None
+        try:
+            scope_key = current_reading_scope_key()
+            foreground_current = local_change_scope_is_current(scope_key)
+            if not bar_measurement_context_is_current(
+                page=active_page,
+                scope_mode=visual_scope_mode,
+                target_present=target is not None,
+                image_present=frame is not None,
+                preview_running=preview_running,
+                foreground_current=foreground_current,
+                source_rect=source_rect,
+                source_size=source_size,
+                image_size=tuple(frame.size),
+                frame_id=visual_frame_id,
+                captured_at_ms=visual_frame_captured_at_ms,
+                expected_scope=scope_key,
+                current_scope=current_reading_scope_key(),
+                minimum_frame_id=bar_measurement_state.minimum_frame_id,
+                selection_conflict=bar_selection_conflicts(
+                    allow_bar_gesture=allow_bar_gesture,
+                ),
+            ):
+                return None
+            token = _bar_measurement_frame_token(
+                scope_key, visual_frame_id, visual_frame_captured_at_ms, frame,
+            )
+        except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
+            return None
+        if token != bar_measurement_state.current:
+            return None
+        return token, frame, scope_key, tuple(vision_masks)
+
+    def bar_operation_is_current(snapshot, generation, *, sample=None,
+                                 calibration=None, role_revision=None,
+                                 allow_bar_gesture=False):
+        current = current_bar_measurement_context(
+            allow_bar_gesture=allow_bar_gesture,
+        )
+        if (snapshot is None or current is None
+                or current[0] != snapshot[0]
+                or current[1] is not snapshot[1]
+                or current[2] != snapshot[2]
+                or current[3] != snapshot[3]
+                or generation != bar_measurement_generation
+                or bar_measurement_state.current != snapshot[0]):
+            return False
+        if sample is not None and (
+                sample is not bar_measurement_state.sample
+                or bar_measurement_state.sample_token != snapshot[0]):
+            return False
+        if calibration is not None and calibration is not bar_measurement_state.calibration:
+            return False
+        if role_revision is not None and role_revision != bar_roles_revision[0]:
+            return False
+        return True
+
+    def clear_bar_measurement(message=None, *, require_new_frame=False):
+        nonlocal bar_measurement_generation, bar_measurement_mode, bar_selection_start
+        nonlocal bar_selection_snapshot, bar_selection_generation
+        nonlocal bar_selection_masks
+        bar_measurement_generation += 1
+        was_selecting = bar_measurement_mode
+        bar_measurement_mode = False
+        bar_selection_start = None
+        bar_selection_snapshot = None
+        bar_selection_generation = None
+        bar_selection_masks = ()
+        if was_selecting:
+            canvas.delete("bar-outline")
+        canvas.delete("bar-measurement")
+        current_frame_id = visual_frame_id if type(visual_frame_id) is int else None
+        current_context = current_bar_measurement_context()
+        current_scope = current_context[2] if current_context is not None else None
+        current_scope_minimum = bar_measurement_state.minimum_frame_id
+        if (current_scope is not None
+                and bar_measurement_state._minimum_source_fingerprint is not None
+                and bar_measurement_state._minimum_source_fingerprint
+                != _bar_measurement_source_fingerprint(current_scope)):
+            current_scope_minimum = 0
+        barrier = _bar_measurement_clear_frame_barrier(
+            current_scope_minimum, current_frame_id,
+            require_new_frame=require_new_frame,
+            blocked_scope=bar_measurement_state.blocked_scope,
+        )
+        must_wait_for_new_frame = barrier is not None
+        bar_measurement_state.reset(
+            require_frame_after=barrier, scope_key=current_scope,
+        )
+        if (not must_wait_for_new_frame and current_context is not None
+                and active_page == "monitor"):
+            try:
+                bar_measurement_state.bind_frame(
+                    current_context[2], current_context[0].frame_id,
+                    current_context[0].captured_at_ms, current_context[1],
+                )
+            except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
+                pass
+        set_bar_measurement_form()
+        if bar_roles_confirmed.get() is not False:
+            bar_roles_confirmed.set(False)
+        bar_sample_text.set("No endpoint colors sampled.")
+        status_message = (
+            message or "Bar selection, colors, and result cleared. No image was retained by this panel."
+        )
+        if must_wait_for_new_frame:
+            status_message += (
+                " A newer authorized frame is still required before this tool can be used."
+            )
+        bar_measurement_status.set(status_message)
+        update_bar_measurement_controls()
+
+    def bar_measurement_form_changed(kind="rectangle"):
+        nonlocal bar_measurement_generation, bar_measurement_mode, bar_selection_start
+        nonlocal bar_selection_snapshot, bar_selection_generation, bar_selection_masks
+        if bar_form_update[0]:
+            return
+        previous_region = bar_measurement_state.region
+        bar_measurement_generation += 1
+        was_selecting = bar_measurement_mode
+        bar_measurement_mode = False
+        bar_selection_start = None
+        bar_selection_snapshot = None
+        bar_selection_generation = None
+        bar_selection_masks = ()
+        if was_selecting:
+            canvas.delete("bar-outline")
+        canvas.delete("bar-measurement")
+        bar_measurement_state.clear_sample_and_calibration()
+        bar_measurement_state.region = None
+        selected_direction = bar_direction_tokens.get(bar_direction_var.get())
+        bar_measurement_state.direction = selected_direction
+        if (kind == "direction" and previous_region is not None
+                and selected_direction is not None):
+            context = current_bar_measurement_context()
+            if context is not None:
+                operation_generation = bar_measurement_generation
+                try:
+                    bar_measurement_state.set_region(previous_region, selected_direction)
+                    displayed = draw_bar_measurement_region(previous_region)
+                except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
+                    displayed = False
+                if (not displayed
+                        or not bar_operation_is_current(context, operation_generation)
+                        or bar_measurement_state.region != previous_region
+                        or bar_measurement_state.direction != selected_direction):
+                    if operation_generation == bar_measurement_generation:
+                        bar_measurement_state.region = None
+                        bar_measurement_state.direction = None
+                        canvas.delete("bar-measurement")
+                    return
+        if bar_roles_confirmed.get() is not False:
+            bar_roles_confirmed.set(False)
+        bar_sample_text.set(
+            "Selection or direction changed. Sample endpoint colors again; prior calibration was discarded."
+        )
+        bar_measurement_status.set(
+            "The prior calibration and estimate were cleared. Apply or draw the rectangle, then sample explicitly."
+        )
+        update_bar_measurement_controls()
+
+    def bar_frame_was_bound(result):
+        nonlocal bar_measurement_generation, bar_measurement_mode, bar_selection_start
+        nonlocal bar_selection_snapshot, bar_selection_generation, bar_selection_masks
+        if result == "same":
+            return
+        bar_measurement_generation += 1
+        if (bar_measurement_mode or bar_selection_snapshot is not None
+                or bar_selection_start is not None):
+            bar_measurement_mode = False
+            bar_selection_start = None
+            bar_selection_snapshot = None
+            bar_selection_generation = None
+            bar_selection_masks = ()
+            canvas.delete("bar-outline")
+        if result in ("scope_changed", "invalid", "blocked"):
+            canvas.delete("bar-measurement")
+            set_bar_measurement_form()
+            bar_roles_confirmed.set(False)
+            bar_sample_text.set("No endpoint colors sampled.")
+            bar_measurement_status.set(
+                "Unknown — authorization, geometry, frame order, or masks changed. Clear the selection and authorize a fresh window frame."
+            )
+        elif result == "await_new_frame":
+            bar_measurement_status.set(
+                "Unknown — this retained frame predates the current Monitor visit. Use the existing preview, then pause on a newer authorized frame."
+            )
+        elif result == "new_frame":
+            bar_roles_confirmed.set(False)
+            calibration = bar_measurement_state.calibration
+            if calibration is None:
+                bar_sample_text.set("The previous sample and estimate were cleared for this newer authorized frame.")
+            else:
+                first_edge, last_edge = bar_direction_edges[calibration.direction]
+                bar_sample_text.set(
+                    f"Confirmed colors remain bound to calibration frame "
+                    f"{bar_measurement_state.calibration_token.frame_id}: fill RGB "
+                    f"{calibration.fill_rgb} at {first_edge}; background RGB "
+                    f"{calibration.background_rgb} at {last_edge}."
+                )
+            bar_measurement_status.set(
+                f"New authorized frame {visual_frame_id} arrived. The previous estimate was cleared. "
+                "Pause the existing preview, then explicitly measure this snapshot."
+                if preview_running else
+                f"Paused snapshot frame {visual_frame_id} is ready. Measure it explicitly against the confirmed calibration."
+            )
+        elif result == "ready":
+            bar_measurement_status.set(
+                f"Authorized paused snapshot frame {visual_frame_id} is available. No bar region or colors have been selected."
+            )
+
+    def draw_bar_measurement_region(region):
+        canvas.delete("bar-measurement")
+        if (type(region) is not tuple or len(region) != 4
+                or any(type(value) is not int for value in region)
+                or frame is None or photo is None):
+            return False
+        x0, y0, x1, y1 = region
+        try:
+            width, height = tuple(frame.size)
+            if not (0 <= x0 < x1 <= width and 0 <= y0 < y1 <= height):
+                return False
+            canvas.create_rectangle(
+                x0 * photo.width() / width, y0 * photo.height() / height,
+                x1 * photo.width() / width, y1 * photo.height() / height,
+                outline="#E7BD70", width=2, tags="bar-measurement",
+            )
+        except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
+            canvas.delete("bar-measurement")
+            return False
+        return True
+
+    def sync_bar_measurement_frame():
+        if frame is None:
+            return
+        try:
+            result = bar_measurement_state.bind_frame(
+                current_reading_scope_key(), visual_frame_id,
+                visual_frame_captured_at_ms, frame,
+            )
+        except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
+            result = "invalid"
+        bar_frame_was_bound(result)
+        try:
+            bar_scope_current = bool(
+                bar_measurement_state.current is not None
+                and local_change_scope_is_current(
+                    bar_measurement_state.current.scope_key,
+                )
+            )
+        except Exception:
+            bar_scope_current = False
+        if (bar_measurement_state.region is not None and photo is not None
+                and bar_measurement_context_is_current(
+                    page=active_page, scope_mode=visual_scope_mode,
+                    target_present=target is not None, image_present=frame is not None,
+                    preview_running=preview_running,
+                    foreground_current=bar_scope_current,
+                    source_rect=source_rect, source_size=source_size,
+                    image_size=tuple(frame.size), frame_id=visual_frame_id,
+                    captured_at_ms=visual_frame_captured_at_ms,
+                    expected_scope=bar_measurement_state.current.scope_key,
+                    current_scope=current_reading_scope_key(),
+                    minimum_frame_id=bar_measurement_state.minimum_frame_id,
+                    selection_conflict=False,
+                )):
+            draw_bar_measurement_region(bar_measurement_state.region)
+        update_bar_measurement_controls()
+
+    def update_bar_measurement_controls():
+        context = current_bar_measurement_context()
+        direction = bar_direction_tokens.get(bar_direction_var.get())
+        region = bar_measurement_state.region
+        selection_ready = bool(context is not None and direction is not None)
+        rectangle_ready = bool(context is not None and region is not None
+                               and direction == bar_measurement_state.direction)
+        sample_ready = bool(rectangle_ready and bar_measurement_state.sample is None)
+        confirm_ready = bool(
+            rectangle_ready and bar_measurement_state.sample is not None
+            and bar_measurement_state.sample_token == context[0]
+            and bar_roles_confirmed.get() is True
+        )
+        calibration_token = bar_measurement_state.calibration_token
+        measure_ready = bool(
+            rectangle_ready and bar_measurement_state.calibration is not None
+            and calibration_token is not None
+            and context[0].scope_key == calibration_token.scope_key
+            and context[0].image_size == calibration_token.image_size
+            and context[0].frame_id > calibration_token.frame_id
+            and context[0].captured_at_ms > calibration_token.captured_at_ms
+        )
+        bar_select_button.configure(state="normal" if selection_ready else "disabled")
+        bar_apply_button.configure(state="normal" if selection_ready else "disabled")
+        bar_sample_button.configure(state="normal" if sample_ready else "disabled")
+        bar_calibrate_button.configure(state="normal" if confirm_ready else "disabled")
+        bar_measure_button.configure(state="normal" if measure_ready else "disabled")
+        has_bar_values = bool(
+            region is not None or bar_measurement_state.sample is not None
+            or bar_measurement_state.calibration is not None
+            or bar_measurement_state.measurement is not None or bar_measurement_mode
+        )
+        bar_clear_button.configure(state="normal" if has_bar_values else "disabled")
+
+    def bar_roles_changed():
+        bar_roles_revision[0] += 1
+        update_bar_measurement_controls()
+
+    def toggle_bar_measurement_panel():
+        if bar_measurement_panel.winfo_manager():
+            cancel_bar_measurement_gesture()
+            bar_measurement_panel.pack_forget()
+            bar_measurement_toggle.configure(text="Measure bar fill…")
+        else:
+            bar_measurement_panel.pack(
+                fill="x", pady=(0, 8), before=learning_toolbar,
+            )
+            bar_measurement_toggle.configure(text="Hide bar measurement")
+        update_bar_measurement_controls()
+
+    def begin_bar_measurement_selection():
+        nonlocal bar_measurement_mode, bar_measurement_generation, bar_selection_start
+        nonlocal bar_selection_snapshot, bar_selection_generation, bar_selection_masks
+        direction = bar_direction_tokens.get(bar_direction_var.get())
+        if direction is None:
+            bar_measurement_status.set("Choose where the fill starts before drawing the rectangle.")
+            return
+        context = current_bar_measurement_context()
+        if context is None:
+            bar_measurement_status.set(
+                "Unknown — pause a selected-window preview on the Monitor page and verify its authorization first."
+            )
+            return
+        if visual_scope_mode != "selected_window":
+            bar_measurement_status.set("Single-frame screen selection cannot be used for bar measurement.")
+            return
+        bar_measurement_state.prepare_sampling()
+        bar_measurement_state.region = None
+        bar_measurement_state.direction = direction
+        bar_measurement_generation += 1
+        bar_measurement_mode = True
+        bar_selection_start = None
+        bar_selection_snapshot = None
+        bar_selection_generation = None
+        bar_selection_masks = ()
+        bar_roles_confirmed.set(False)
+        set_bar_measurement_form(None, direction)
+        bar_sample_text.set("New selection started. Previous endpoint roles and estimates were cleared.")
+        canvas.delete("bar-outline")
+        canvas.delete("bar-measurement")
+        bar_measurement_status.set(
+            "Drag an inner rectangle wholly inside the displayed image. Coordinates map inward to source pixels."
+        )
+        update_bar_measurement_controls()
+
+    def cancel_bar_measurement_gesture():
+        nonlocal bar_measurement_generation
+        nonlocal bar_measurement_mode, bar_selection_start
+        nonlocal bar_selection_snapshot, bar_selection_generation, bar_selection_masks
+        if (not bar_measurement_mode and bar_selection_snapshot is None
+                and bar_selection_start is None):
+            return
+        bar_measurement_generation += 1
+        bar_measurement_mode = False
+        bar_selection_start = None
+        bar_selection_snapshot = None
+        bar_selection_generation = None
+        bar_selection_masks = ()
+        canvas.delete("bar-outline")
+        bar_measurement_status.set(
+            "Rectangle gesture cancelled. No pixels were sampled or retained."
+        )
+        update_bar_measurement_controls()
+
+    def apply_bar_measurement_rectangle():
+        nonlocal bar_measurement_generation
+        context = current_bar_measurement_context()
+        direction = bar_direction_tokens.get(bar_direction_var.get())
+        if context is None or direction is None:
+            clear_bar_measurement(
+                "Unknown — choose a direction and obtain a newer authorized paused snapshot if the scope expired.",
+                require_new_frame=True,
+            )
+            return
+        try:
+            values = tuple(variable.get() for variable in (
+                bar_x_var, bar_y_var, bar_width_var, bar_height_var,
+            ))
+            if any(not value or not value.isascii() or not value.isdecimal() for value in values):
+                raise ValueError("Enter nonnegative ASCII pixel integers for X, Y, Width, and Height.")
+            x, y, width, height = (int(value) for value in values)
+            region = (x, y, x + width, y + height)
+            bar_measurement_state.set_region(region, direction)
+        except (OverflowError, TypeError, ValueError):
+            bar_measurement_generation += 1
+            bar_measurement_state.prepare_sampling()
+            bar_measurement_state.region = None
+            bar_measurement_state.direction = None
+            canvas.delete("bar-measurement")
+            bar_measurement_status.set(
+                "Unknown — the inner rectangle is invalid. Use integer source pixels fully inside the image."
+            )
+            update_bar_measurement_controls()
+            return
+        bar_measurement_generation += 1
+        generation = bar_measurement_generation
+        bar_roles_confirmed.set(False)
+        if (not draw_bar_measurement_region(region)
+                or not bar_operation_is_current(context, generation)
+                or bar_measurement_state.region != region
+                or bar_measurement_state.direction != direction):
+            bar_measurement_generation += 1
+            bar_measurement_state.prepare_sampling()
+            bar_measurement_state.region = None
+            bar_measurement_state.direction = None
+            canvas.delete("bar-measurement")
+            bar_roles_confirmed.set(False)
+            bar_sample_text.set("The rectangle could not be displayed for the current authorized frame.")
+            bar_measurement_status.set(
+                "Unknown — the frame or selection changed while applying the rectangle. Apply it again on a current paused frame."
+            )
+            update_bar_measurement_controls()
+            return
+        bar_sample_text.set("Rectangle applied. Sampling endpoint colors is a separate action.")
+        bar_measurement_status.set(
+            f"Selected source pixels {region}. No image has been sampled by the bar tool yet."
+        )
+        update_bar_measurement_controls()
+
+    def finish_bar_measurement_selection(
+        first, end, expected_token, expected_masks, generation,
+    ):
+        nonlocal bar_measurement_mode, bar_measurement_generation, bar_selection_start
+        nonlocal bar_selection_snapshot, bar_selection_generation, bar_selection_masks
+        bar_measurement_mode = False
+        bar_selection_start = None
+        bar_selection_snapshot = None
+        bar_selection_generation = None
+        bar_selection_masks = ()
+        if (photo is None or frame is None
+                or any(type(value) is not int for value in (*first, *end))
+                or not (0 <= end[0] < photo.width() and 0 <= end[1] < photo.height())):
+            bar_measurement_generation += 1
+            bar_measurement_state.prepare_sampling()
+            bar_measurement_state.region = None
+            bar_measurement_state.direction = None
+            canvas.delete("bar-measurement")
+            bar_roles_confirmed.set(False)
+            bar_sample_text.set("Rectangle cancelled; no endpoint colors were sampled.")
+            bar_measurement_status.set("Keep the complete drag inside the displayed image and try again.")
+            update_bar_measurement_controls()
+            return
+        context = current_bar_measurement_context()
+        direction = bar_direction_tokens.get(bar_direction_var.get())
+        if (context is None or direction is None
+                or context[0] != expected_token
+                or context[3] != expected_masks
+                or not bar_operation_is_current(context, generation)):
+            bar_measurement_generation += 1
+            bar_measurement_state.prepare_sampling()
+            bar_measurement_state.region = None
+            bar_measurement_state.direction = None
+            canvas.delete("bar-measurement")
+            bar_roles_confirmed.set(False)
+            bar_sample_text.set("Selection expired; no endpoint colors were sampled.")
+            bar_measurement_status.set(
+                "Unknown — the source or paused snapshot changed. Re-authorize or pause on a newer frame."
+            )
+            update_bar_measurement_controls()
+            return
+        try:
+            region = selection(
+                first, end, (photo.width(), photo.height()), frame.size,
+            )
+            bar_measurement_state.set_region(region, direction)
+        except (TypeError, ValueError):
+            bar_measurement_generation += 1
+            bar_measurement_state.prepare_sampling()
+            bar_measurement_state.region = None
+            bar_measurement_state.direction = None
+            canvas.delete("bar-measurement")
+            bar_roles_confirmed.set(False)
+            bar_sample_text.set("Rectangle rejected; no endpoint colors were sampled.")
+            bar_measurement_status.set(
+                "Unknown — draw a larger in-bounds inner rectangle and explicitly apply it."
+            )
+            update_bar_measurement_controls()
+            return
+        if (not bar_operation_is_current(context, generation)
+                or bar_direction_tokens.get(bar_direction_var.get()) != direction):
+            bar_measurement_generation += 1
+            bar_measurement_state.prepare_sampling()
+            bar_measurement_state.region = None
+            bar_measurement_state.direction = None
+            canvas.delete("bar-measurement")
+            bar_roles_confirmed.set(False)
+            bar_sample_text.set("Selection expired; no endpoint colors were sampled.")
+            bar_measurement_status.set(
+                "Unknown — the authorization or selection changed before the rectangle could be accepted."
+            )
+            update_bar_measurement_controls()
+            return
+        bar_measurement_generation += 1
+        generation = bar_measurement_generation
+        bar_roles_confirmed.set(False)
+        set_bar_measurement_form(region, direction)
+        if (not draw_bar_measurement_region(region)
+                or not bar_operation_is_current(context, generation)
+                or bar_measurement_state.region != region
+                or bar_measurement_state.direction != direction):
+            bar_measurement_generation += 1
+            bar_measurement_state.prepare_sampling()
+            bar_measurement_state.region = None
+            bar_measurement_state.direction = None
+            canvas.delete("bar-measurement")
+            bar_roles_confirmed.set(False)
+            bar_sample_text.set("The rectangle could not be displayed for the current authorized frame.")
+            bar_measurement_status.set(
+                "Unknown — the authorization or selection changed while displaying the rectangle. Draw it again on a current paused frame."
+            )
+            update_bar_measurement_controls()
+            return
+        bar_sample_text.set("Rectangle selected. Sampling endpoint colors remains a separate explicit action.")
+        bar_measurement_status.set(
+            f"Selected source pixels {region} from paused snapshot {visual_frame_id}. No new capture was made."
+        )
+        update_bar_measurement_controls()
+
+    def sample_current_bar():
+        nonlocal bar_measurement_generation
+        context = current_bar_measurement_context()
+        state = bar_measurement_state
+        if (context is None or state.region is None or state.direction is None
+                or bar_direction_tokens.get(bar_direction_var.get()) != state.direction):
+            clear_bar_measurement(
+                "Unknown — apply a current inner rectangle and direction. Obtain a newer paused frame if the prior scope expired.",
+                require_new_frame=True,
+            )
+            return
+        region, direction = state.region, state.direction
+        bar_measurement_generation += 1
+        generation = bar_measurement_generation
+        state.prepare_sampling()
+        bar_roles_confirmed.set(False)
+        bar_sample_text.set("Sampling in progress. No image will be retained by the result.")
+        bar_measurement_status.set("Inspecting the selected, already retained rectangle only.")
+        try:
+            candidate = sample_bar(context[1], region, direction, masks=context[3])
+            if (not bar_operation_is_current(
+                    context, generation, allow_bar_gesture=False)
+                    or state.region != region or state.direction != direction
+                    or bar_direction_tokens.get(bar_direction_var.get()) != direction):
+                raise RuntimeError("The authorized bar sample became stale")
+            state.accept_sample(candidate, context[0])
+        except Exception as error:
+            if (not bar_operation_is_current(context, generation)
+                    or state.region != region or state.direction != direction):
+                return
+            state.prepare_sampling()
+            bar_sample_text.set("No endpoint colors were retained. Sample again on a valid paused frame.")
+            bar_measurement_status.set(format_bar_refusal(getattr(error, "code", None)))
+            update_bar_measurement_controls()
+            return
+        if (not bar_operation_is_current(context, generation, sample=candidate)
+                or state.region != region or state.direction != direction):
+            return
+        first_edge, last_edge = bar_direction_edges[direction]
+        bar_sample_text.set(
+            f"Provisional by direction only — first edge ({first_edge}) RGB {candidate.fill_rgb}; "
+            f"last edge ({last_edge}) RGB {candidate.background_rgb}. "
+            f"Preview {candidate.preview.filled_pixels} / {candidate.axis_length} px "
+            f"({candidate.preview.ratio * 100:.2f}%). Reversing direction can invert this estimate."
+        )
+        if (not bar_operation_is_current(context, generation, sample=candidate)
+                or state.region != region or state.direction != direction):
+            return
+        bar_measurement_status.set(
+            f"Sampled paused snapshot frame {context[0].frame_id} at +{context[0].captured_at_ms:,} ms. "
+            "Confirm the endpoint roles explicitly; this preview is not a confirmed reading."
+        )
+        update_bar_measurement_controls()
+
+    def confirm_bar_colors_and_calibrate():
+        nonlocal bar_measurement_generation
+        context = current_bar_measurement_context()
+        state = bar_measurement_state
+        sample = state.sample
+        if context is None:
+            clear_bar_measurement(
+                "Unknown — authorization or pause state changed. Obtain a newer authorized paused frame.",
+                require_new_frame=True,
+            )
+            return
+        if (sample is None or state.sample_token != context[0]
+                or bar_roles_confirmed.get() is not True
+                or bar_direction_tokens.get(bar_direction_var.get()) != state.direction):
+            bar_measurement_status.set(
+                "Unknown — explicitly confirm the sampled endpoint roles on this same paused frame."
+            )
+            return
+        region, direction = state.region, state.direction
+        generation = bar_measurement_generation
+        role_revision = bar_roles_revision[0]
+        try:
+            calibration = calibrate_bar(
+                context[1], region, direction,
+                roles_confirmed=bar_roles_confirmed.get() is True,
+                masks=context[3],
+            )
+            if (not bar_operation_is_current(
+                    context, generation, sample=sample,
+                    role_revision=role_revision)
+                    or bar_roles_confirmed.get() is not True
+                    or state.region != region or state.direction != direction
+                    or bar_direction_tokens.get(bar_direction_var.get()) != direction):
+                raise RuntimeError("The color confirmation became stale")
+            state.accept_calibration(
+                calibration, sample, context[0],
+                roles_confirmed=bar_roles_confirmed.get() is True,
+            )
+        except Exception as error:
+            if (not bar_operation_is_current(
+                    context, generation, sample=sample,
+                    role_revision=role_revision)
+                    or bar_roles_confirmed.get() is not True
+                    or state.region != region or state.direction != direction):
+                return
+            state.clear_sample_and_calibration()
+            bar_roles_confirmed.set(False)
+            bar_sample_text.set("The sample and any previous calibration were cleared. Sample this frame again.")
+            bar_measurement_status.set(format_bar_refusal(getattr(error, "code", None)))
+            update_bar_measurement_controls()
+            return
+        calibration_token = state.calibration_token
+        if (not bar_operation_is_current(
+                context, generation, calibration=calibration)
+                or calibration_token is None
+                or state.region != region or state.direction != direction):
+            return
+        bar_roles_confirmed.set(False)
+        if (not bar_operation_is_current(
+                context, generation, calibration=calibration)
+                or state.calibration_token is not calibration_token
+                or state.region != region or state.direction != direction):
+            return
+        first_edge, last_edge = bar_direction_edges[direction]
+        bar_sample_text.set(
+            f"Confirmed roles: fill RGB {calibration.fill_rgb} at {first_edge}; "
+            f"background RGB {calibration.background_rgb} at {last_edge}. "
+            "Only these two RGB colors and numeric results remain in memory; no image is stored."
+        )
+        if (not bar_operation_is_current(
+                context, generation, calibration=calibration)
+                or state.calibration_token is not calibration_token):
+            return
+        token = calibration_token
+        bar_measurement_status.set(format_bar_calibration_summary(
+            calibration, frame_id=token.frame_id,
+            captured_at_ms=token.captured_at_ms,
+        ) + " Use the existing preview to obtain a newer frame, pause it, then choose Measure current paused frame.")
+        if (not bar_operation_is_current(
+                context, generation, calibration=calibration)
+                or state.calibration_token is not calibration_token):
+            return
+        update_bar_measurement_controls()
+
+    def measure_current_bar():
+        nonlocal bar_measurement_generation
+        context = current_bar_measurement_context()
+        state = bar_measurement_state
+        calibration = state.calibration
+        calibration_token = state.calibration_token
+        region, direction = state.region, state.direction
+        if context is None:
+            clear_bar_measurement(
+                "Unknown — authorization or pause state changed. Obtain a newer authorized paused frame.",
+                require_new_frame=True,
+            )
+            return
+        if (calibration is None or calibration_token is None
+                or calibration.roles_confirmed is not True
+                or region is None or direction is None
+                or bar_direction_tokens.get(bar_direction_var.get()) != direction
+                or context[0].frame_id <= calibration_token.frame_id
+                or context[0].captured_at_ms <= calibration_token.captured_at_ms):
+            bar_measurement_status.set(
+                "Unknown — obtain a newer authorized frame using the existing preview, pause it, then measure explicitly."
+            )
+            return
+        bar_measurement_generation += 1
+        generation = bar_measurement_generation
+        bar_roles_confirmed.set(False)
+        state.measurement = None
+        state.measurement_token = None
+        bar_measurement_status.set(
+            f"Measuring only paused snapshot frame {context[0].frame_id}; no capture or AI request was made."
+        )
+        try:
+            result = measure_bar(context[1], calibration, region, masks=context[3])
+            if (not bar_operation_is_current(
+                    context, generation, calibration=calibration)
+                    or state.calibration_token != calibration_token
+                    or state.region != region or state.direction != direction
+                    or bar_direction_tokens.get(bar_direction_var.get()) != direction):
+                raise RuntimeError("The bar measurement became stale")
+            state.accept_measurement(result, context[0])
+            summary = format_bar_measurement_summary(
+                calibration, result,
+                calibration_frame_id=calibration_token.frame_id,
+                calibration_captured_at_ms=calibration_token.captured_at_ms,
+                frame_id=context[0].frame_id,
+                captured_at_ms=context[0].captured_at_ms,
+            )
+        except Exception as error:
+            if (not bar_operation_is_current(
+                    context, generation, calibration=calibration)
+                    or state.calibration_token is not calibration_token
+                    or state.region != region or state.direction != direction):
+                return
+            state.measurement = None
+            state.measurement_token = None
+            if getattr(error, "code", None) in {
+                    "invalid_calibration", "selected_region_changed"}:
+                state.clear_sample_and_calibration()
+                bar_sample_text.set("The calibration was cleared. Sample and confirm the current bar again.")
+            bar_measurement_status.set(format_bar_refusal(getattr(error, "code", None)))
+            update_bar_measurement_controls()
+            return
+        if (not bar_operation_is_current(
+                context, generation, calibration=calibration)
+                or state.calibration_token is not calibration_token
+                or state.measurement is not result
+                or state.measurement_token != context[0]
+                or state.region != region or state.direction != direction):
+            return
+        bar_measurement_status.set(summary)
+        if (not bar_operation_is_current(
+                context, generation, calibration=calibration)
+                or state.calibration_token is not calibration_token
+                or state.measurement is not result
+                or state.measurement_token != context[0]):
+            return
+        update_bar_measurement_controls()
+
     def note_local_change_frame_arrived():
         reference = local_change_reference
         if reference is None:
@@ -9866,6 +11334,7 @@ def main(argv=None, *, _dpi_context_active=False):
             offset_y.set("0")
         update_ai_buttons()
         update_local_change_controls()
+        sync_bar_measurement_frame()
 
     def allow():
         nonlocal frame, target, source_label, source_rect, source_size, frame_timestamp
@@ -9951,7 +11420,23 @@ def main(argv=None, *, _dpi_context_active=False):
 
     def begin(event):
         nonlocal start, crop_mode
+        nonlocal bar_selection_start, bar_selection_snapshot, bar_selection_generation
+        nonlocal bar_selection_masks
         if frame is None or photo is None or not (0 <= event.x < photo.width() and 0 <= event.y < photo.height()):
+            return
+        if bar_measurement_mode:
+            context = current_bar_measurement_context(allow_bar_gesture=True)
+            if context is None:
+                clear_bar_measurement(
+                    "Unknown — the paused selected-window frame changed. Clear and re-authorize before drawing.",
+                    require_new_frame=True,
+                )
+                return
+            bar_selection_start = event.x, event.y
+            bar_selection_snapshot = context[0]
+            bar_selection_generation = bar_measurement_generation
+            bar_selection_masks = context[3]
+            canvas.focus_set()
             return
         if visual_region_mode:
             if not _visual_scope_or_clear(require_region=False):
@@ -9974,6 +11459,13 @@ def main(argv=None, *, _dpi_context_active=False):
         start = event.x, event.y
 
     def drag(event):
+        if bar_measurement_mode and bar_selection_start is not None:
+            canvas.delete("bar-outline")
+            canvas.create_rectangle(
+                *bar_selection_start, event.x, event.y,
+                outline="#E7BD70", width=2, tags="bar-outline",
+            )
+            return
         if crop_mode and frame is not None and photo is not None:
             canvas.delete("outline")
             try:
@@ -9995,9 +11487,30 @@ def main(argv=None, *, _dpi_context_active=False):
 
     def finish(event):
         nonlocal frame, start, source_rect, mask_mode
+        nonlocal bar_measurement_mode, bar_selection_start
+        nonlocal bar_selection_snapshot, bar_selection_generation, bar_selection_masks
         nonlocal visual_region_mode, visual_region_frame_id, visual_region_generation
         nonlocal visual_scope_generation
         nonlocal visual_scope_mode
+        if bar_measurement_mode:
+            first = bar_selection_start
+            expected_token = bar_selection_snapshot
+            expected_masks = bar_selection_masks
+            generation = bar_selection_generation
+            bar_selection_start = None
+            bar_selection_snapshot = None
+            bar_selection_generation = None
+            bar_selection_masks = ()
+            canvas.delete("bar-outline")
+            if first is not None and generation is not None:
+                finish_bar_measurement_selection(
+                    first, (event.x, event.y), expected_token,
+                    expected_masks, generation,
+                )
+            else:
+                bar_measurement_mode = False
+                update_bar_measurement_controls()
+            return
         if not start:
             return
         selecting_visual_region = visual_region_mode
@@ -10103,6 +11616,7 @@ def main(argv=None, *, _dpi_context_active=False):
 
     def select_fixed_crop():
         nonlocal crop_mode, start, visual_region_mode
+        cancel_bar_measurement_gesture()
         if preview_running:
             pause_monitoring()
         if frame is None or photo is None:
@@ -10129,6 +11643,7 @@ def main(argv=None, *, _dpi_context_active=False):
 
     def begin_mask_selection():
         nonlocal mask_mode, crop_mode, start, visual_region_mode
+        cancel_bar_measurement_gesture()
         if preview_running:
             pause_monitoring()
         if frame is None or photo is None:

@@ -1,5 +1,12 @@
 # Change Log
 
+## 2026-12-15 — Local bar-fill estimates (#35 B18, development code only)
+
+- Add an explicit Game Monitor panel for estimating fill length inside a selected, unmasked bar rectangle. Require a paused, authorized selected-window frame, explicit direction, same-frame endpoint-color confirmation, and a separate user-triggered measurement of a later frame. Keep one-shot screen-region capture, AI, OCR, and action sending out of this path.
+- Use one canvas renderer for typed and dragged rectangles. Cancel stale drag callbacks without retaining frame objects, clear old overlays on re-selection or rejection, and preserve a strict per-authorization frame-ID and capture-time high-water mark across clears. A new authorization generation may start with a fresh frame sequence.
+- Clear the visible reading before preview startup and keep it cleared if the preview worker cannot start. Guard calibration and measurement callbacks against reentrant source changes before publishing results. Keep only the two confirmed RGB values and numeric summaries; do not retain an additional image.
+- Run `python3.14 -B -I tests/python/test_scope_preview.py -q` (126 tests) and the frozen `python3.14 -B -I -m unittest discover -s tests/python -p test_bar_measurement.py -q` (22 tests). All 148 selected offline tests passed; AST parsing and `git diff --check` also passed. No rendered GUI, real screen, window, capture, game, device, runner, workflow, or AI service was used. <!-- OpenAI-Codex -->
+
 ## 2026-12-15 — Mask-aware local visual review (#35 B16, development code only)
 
 - Report local visual changes with exact changed-pixel counts over visible, unmasked pixel unions. Show nonzero changes below 0.1% as `<0.1%` and prevent a partial change from rounding to 100%.
