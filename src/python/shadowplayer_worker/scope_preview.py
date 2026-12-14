@@ -9,8 +9,10 @@ from __future__ import annotations
 import argparse
 import ctypes as ct
 from ctypes import wintypes as wt
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
+from functools import wraps
 import inspect
 import json
 from math import isfinite
@@ -54,6 +56,67 @@ UI_TEST_SCREEN2_GEOMETRY = "1600x900+2000+50"
 MAX_MONITOR_LOG_LINES = 200
 
 
+class _Point(ct.Structure):
+    _fields_ = (("x", wt.LONG), ("y", wt.LONG))
+
+
+class _MonitorInfo(ct.Structure):
+    _fields_ = (
+        ("cbSize", wt.DWORD),
+        ("rcMonitor", wt.RECT),
+        ("rcWork", wt.RECT),
+        ("dwFlags", wt.DWORD),
+    )
+
+
+@contextmanager
+def thread_dpi_awareness_context(setter):
+    """Temporarily use per-monitor awareness on this thread and restore its prior context."""
+    if not callable(setter):
+        yield False
+        return
+    setter.argtypes = [ct.c_void_p]
+    setter.restype = ct.c_void_p
+    previous = setter(ct.c_void_p(-4))
+    if not previous:
+        yield False
+        return
+    try:
+        yield True
+    finally:
+        if not setter(previous):
+            raise OSError("The previous thread DPI context could not be restored")
+
+
+def _thread_dpi_scoped_main(function):
+    """Keep the UI thread's DPI context scoped through Tk setup and its event loop."""
+    @wraps(function)
+    def run(argv=None):
+        if sys.platform != "win32":
+            return function(argv, _dpi_context_active=False)
+        user = ct.WinDLL("user32", use_last_error=True)
+        setter = getattr(user, "SetThreadDpiAwarenessContext", None)
+        with thread_dpi_awareness_context(setter) as active:
+            return function(argv, _dpi_context_active=active)
+    return run
+
+
+def _window_geometry_module():
+    if __package__:
+        from . import window_geometry
+    else:
+        import window_geometry
+    return window_geometry
+
+
+def _monitor_handle_value(handle):
+    value = getattr(handle, "value", handle)
+    maximum = (1 << (ct.sizeof(ct.c_void_p) * 8)) - 1
+    if type(value) is not int or not 0 < value <= maximum:
+        raise ValueError("The monitor handle is unavailable")
+    return value
+
+
 def learning_io_preflight_actions(teaching_state, teaching_consent, preview_running):
     """Return cleanup actions required before a learning-file operation starts."""
     actions = []
@@ -92,6 +155,57 @@ def run_recent_project_update_safely(action, on_failure):
         except Exception:
             pass
         return False, None
+
+
+def run_region_selection_ui_transaction(stage, is_current, publishers, rollback):
+    """Publish a one-shot region only while its provisional state remains current."""
+    previous = stage()
+    try:
+        for publish in publishers:
+            if is_current() is not True:
+                return False
+            publish()
+        return is_current() is True
+    except Exception:
+        try:
+            still_current = is_current() is True
+        except Exception:
+            still_current = False
+        if still_current:
+            rollback(previous)
+        return False
+
+
+def close_region_delivery_image_once(images, image):
+    """Close a tracked image at most once and forget it after delivery rejection."""
+    entry = images.get(id(image))
+    if entry is not None and entry[0] is image:
+        if entry[1]:
+            return False
+        entry[1] = True
+    close = getattr(image, "close", None)
+    try:
+        if callable(close):
+            close()
+    except Exception:
+        pass
+    return True
+
+
+def release_region_delivery_image(images, image, current_frame):
+    """Reject a stale delivery without closing an image now owned by a newer frame."""
+    entry = images.get(id(image))
+    if image is current_frame:
+        if entry is not None and entry[0] is image:
+            images.pop(id(image), None)
+        return False
+    try:
+        close_region_delivery_image_once(images, image)
+    finally:
+        entry = images.get(id(image))
+        if entry is not None and entry[0] is image:
+            images.pop(id(image), None)
+    return True
 
 
 def parse_startup_options(argv=None):
@@ -1194,7 +1308,8 @@ def analyze_retained_scope(frame, api, target, source, source_rect, source_size,
         raise ValueError("The retained scope changed")
     if not isinstance(source, str) or not source:
         raise ValueError("Missing scope provenance")
-    if target is not None and (api is None or api.identify(target.handle) != target):
+    if target is not None and (
+            api is None or not target_identity_matches(api, target, api.identify(target.handle))):
         raise ValueError("Window changed. Select it again.")
     if model is not None:
         if not getattr(model, "ready", False) or not isinstance(model_source, str) or not model_source:
@@ -1205,7 +1320,8 @@ def analyze_retained_scope(frame, api, target, source, source_rect, source_size,
     else:
         from visual_play import observe, choose_action
     dx, dy = observe(frame)
-    if target is not None and api.identify(target.handle) != target:
+    if target is not None and not target_identity_matches(
+            api, target, api.identify(target.handle)):
         raise ValueError("Window changed during analysis")
     visual_action = choose_action(dx)
     model_action = None
@@ -1381,6 +1497,7 @@ class Target:
     title: str
     kind: str
     size: tuple[int, int]
+    geometry: object | None = None
 
 
 def selection(start, end, preview, source):
@@ -1476,6 +1593,9 @@ class Windows:
         user = ct.WinDLL("user32", use_last_error=True)
         gdi = ct.WinDLL("gdi32", use_last_error=True)
         self.callback = ct.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+        self.monitor_callback = ct.WINFUNCTYPE(
+            wt.BOOL, wt.HANDLE, wt.HDC, ct.POINTER(wt.RECT), wt.LPARAM,
+        )
         handle, integer, ptr = wt.HANDLE, ct.c_int, ct.c_void_p
 
         def bind(lib, name, result, *args):
@@ -1493,13 +1613,33 @@ class Windows:
             bind(user, name, integer, handle, wt.LPWSTR, integer)
         bind(user, "GetWindowThreadProcessId", wt.DWORD, handle, ct.POINTER(wt.DWORD))
         bind(user, "GetClientRect", wt.BOOL, handle, ct.POINTER(wt.RECT))
+        bind(user, "ClientToScreen", wt.BOOL, handle, ct.POINTER(_Point))
+        try:
+            bind(user, "GetDpiForWindow", wt.UINT, handle)
+        except AttributeError:
+            self.GetDpiForWindow = None
+        bind(user, "MonitorFromWindow", handle, handle, wt.DWORD)
+        bind(user, "EnumDisplayMonitors", wt.BOOL, handle, ct.POINTER(wt.RECT),
+             self.monitor_callback, wt.LPARAM)
+        bind(user, "GetMonitorInfoW", wt.BOOL, handle, ct.POINTER(_MonitorInfo))
+        bind(user, "GetSystemMetrics", integer, integer)
+        bind(user, "GetDC", wt.HDC, wt.HWND)
+        bind(user, "ReleaseDC", integer, wt.HWND, wt.HDC)
+        try:
+            bind(user, "SetThreadDpiAwarenessContext", ptr, ptr)
+        except AttributeError:
+            self.SetThreadDpiAwarenessContext = None
         bind(user, "PrintWindow", wt.BOOL, handle, handle, wt.UINT)
         bind(gdi, "CreateCompatibleDC", handle, handle)
         bind(gdi, "CreateDIBSection", handle, handle, ptr, wt.UINT, ptr, handle, wt.DWORD)
         bind(gdi, "SelectObject", handle, handle, handle)
         bind(gdi, "DeleteObject", wt.BOOL, handle)
         bind(gdi, "DeleteDC", wt.BOOL, handle)
+        bind(gdi, "BitBlt", wt.BOOL, handle, integer, integer, integer, integer,
+             handle, integer, integer, wt.DWORD)
         bind(gdi, "GdiFlush", wt.BOOL)
+        dwm = ct.WinDLL("dwmapi", use_last_error=True)
+        bind(dwm, "DwmFlush", ct.c_long)
 
     def foreground_pid(self):
         hwnd = self.GetForegroundWindow()
@@ -1510,6 +1650,15 @@ class Windows:
         return pid.value
 
     def identify(self, hwnd):
+        try:
+            with thread_dpi_awareness_context(self.SetThreadDpiAwarenessContext) as active:
+                if not active:
+                    return None
+                return self._identify(hwnd)
+        except Exception:
+            return None
+
+    def _identify(self, hwnd):
         if not hwnd or hwnd in (self.GetDesktopWindow(), self.GetShellWindow()):
             return None
         if not self.IsWindowVisible(hwnd) or self.IsIconic(hwnd) or self.IsHungAppWindow(hwnd):
@@ -1524,9 +1673,95 @@ class Windows:
         if not self.GetClassNameW(hwnd, kind, len(kind)) or kind.value in (
                 "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"):
             return None
-        if min(rect.right, rect.bottom) <= 0 or rect.right * rect.bottom > 16_777_216:
+        width, height = rect.right - rect.left, rect.bottom - rect.top
+        if min(width, height) <= 0 or width * height > 16_777_216:
             return None
-        return Target(hwnd, pid.value, thread, name.value, kind.value, (rect.right, rect.bottom))
+        origin, end = _Point(rect.left, rect.top), _Point(rect.right, rect.bottom)
+        if not self.ClientToScreen(hwnd, ct.byref(origin)) or not self.ClientToScreen(hwnd, ct.byref(end)):
+            return None
+        dpi = self.GetDpiForWindow(hwnd)
+        monitor_handle = _monitor_handle_value(self.MonitorFromWindow(hwnd, 0))
+        topology = self._monitor_topology()
+        geometry_module = _window_geometry_module()
+        monitor = next((item for item in topology if item.handle == monitor_handle), None)
+        if monitor is None:
+            return None
+        geometry = geometry_module.make_window_geometry(
+            client_size=(width, height),
+            client_origin=(origin.x, origin.y),
+            client_end=(end.x, end.y),
+            dpi=dpi,
+            monitor_handle=monitor_handle,
+            monitor_bounds=monitor.bounds,
+            topology=topology,
+        )
+        return Target(
+            hwnd, pid.value, thread, name.value, kind.value, (width, height), geometry,
+        )
+
+    def _monitor_topology(self):
+        MonitorGeometry = _window_geometry_module().MonitorGeometry
+
+        monitors, errors = [], []
+
+        @self.monitor_callback
+        def collect(handle, _dc, _rect, _data):
+            try:
+                info = _MonitorInfo()
+                info.cbSize = ct.sizeof(_MonitorInfo)
+                if not self.GetMonitorInfoW(handle, ct.byref(info)):
+                    errors.append("monitor info")
+                    return False
+                monitors.append(MonitorGeometry(
+                    _monitor_handle_value(handle),
+                    (info.rcMonitor.left, info.rcMonitor.top,
+                     info.rcMonitor.right, info.rcMonitor.bottom),
+                    bool(info.dwFlags & 1),
+                ))
+                if len(monitors) > 64:
+                    errors.append("monitor count")
+                    return False
+                return True
+            except Exception as error:
+                errors.append(error)
+                return False
+
+        if not self.EnumDisplayMonitors(None, None, collect, 0) or errors:
+            raise OSError("Display topology could not be verified")
+        return tuple(monitors)
+
+    def primary_size(self):
+        with thread_dpi_awareness_context(self.SetThreadDpiAwarenessContext) as active:
+            if not active:
+                raise OSError("Thread DPI awareness could not be verified")
+            size = (self.GetSystemMetrics(0), self.GetSystemMetrics(1))
+            if any(type(value) is not int or value <= 0 for value in size):
+                raise OSError("Primary display dimensions are unavailable")
+            return size
+
+    def display_geometry(self, dpi_window):
+        with thread_dpi_awareness_context(self.SetThreadDpiAwarenessContext) as active:
+            if not active or self.GetDpiForWindow is None:
+                raise OSError("Thread DPI awareness could not be verified")
+            geometry_module = _window_geometry_module()
+
+            topology = self._monitor_topology()
+            primary = next((item for item in topology if item.primary), None)
+            if primary is None:
+                raise OSError("Primary display is unavailable")
+            handle = _monitor_handle_value(self.MonitorFromWindow(dpi_window, 0))
+            if handle != primary.handle:
+                raise OSError("The region overlay is not on the primary display")
+            dpi = self.GetDpiForWindow(dpi_window)
+            primary_size = (primary.bounds[2] - primary.bounds[0],
+                            primary.bounds[3] - primary.bounds[1])
+            if primary_size != (self.GetSystemMetrics(0), self.GetSystemMetrics(1)):
+                raise OSError("Primary display dimensions changed")
+            return geometry_module.make_display_geometry(primary_size, dpi, topology)
+
+    @staticmethod
+    def same_display_geometry(expected, current):
+        return _window_geometry_module().same_display_geometry(expected, current)
 
     def targets(self):
         found = []
@@ -1543,6 +1778,19 @@ class Windows:
         return found
 
     def render(self, hwnd, size):
+        image = None
+        try:
+            with thread_dpi_awareness_context(self.SetThreadDpiAwarenessContext) as active:
+                if not active:
+                    raise OSError("Thread DPI awareness could not be verified")
+                image = self._render(hwnd, size)
+        except Exception:
+            if image is not None:
+                image.close()
+            raise
+        return image
+
+    def _render(self, hwnd, size):
         from PIL import Image
         import struct
 
@@ -1565,7 +1813,7 @@ class Windows:
                 raise OSError("This window does not support preview")
             return Image.frombytes("RGB", size, ct.string_at(pixels, w * h * 4), "raw", "BGRX")
         finally:
-            if old:
+            if old and old != ct.c_void_p(-1).value:
                 self.SelectObject(dc, old)
             self.DeleteDC(dc)
             if bitmap:
@@ -1574,13 +1822,15 @@ class Windows:
 
 def snapshot(api, target, *, on_captured=None):
     """A fresh button press authorizes exactly one client-area preview."""
-    if not target or not target.handle or api.identify(target.handle) != target:
+    if not target or not target.handle or not target_identity_matches(
+            api, target, api.identify(target.handle)):
         raise ValueError("Window changed. Select it again.")
     frame = api.render(target.handle, target.size)
     try:
         if on_captured is not None:
             on_captured()
-        if api.identify(target.handle) != target or frame.size != target.size:
+        if (not target_identity_matches(api, target, api.identify(target.handle))
+                or frame.size != target.size):
             raise ValueError("Window changed during capture")
     except Exception:
         frame.close()
@@ -1652,7 +1902,28 @@ def foreground_scope_is_current(api, target, application_pid=None):
 def api_target_is_current(api, target):
     """Check one selected window identity without trusting cached handles."""
     try:
-        return target is not None and api.identify(target.handle) == target
+        return target is not None and target_identity_matches(
+            api, target, api.identify(target.handle),
+        )
+    except Exception:
+        return False
+
+
+def target_identity_matches(api, expected, current):
+    """Require both ordinary window identity and a valid matching geometry snapshot."""
+    if expected is None or current is None:
+        return False
+    if (expected.handle, expected.pid, expected.thread, expected.title,
+            expected.kind, expected.size) != (
+            current.handle, current.pid, current.thread, current.title,
+            current.kind, current.size):
+        return False
+    if expected.geometry is None or current.geometry is None:
+        return False
+    try:
+        return _window_geometry_module().same_window_geometry(
+            expected.geometry, current.geometry,
+        ) is True
     except Exception:
         return False
 
@@ -1715,7 +1986,8 @@ def ai_result_scope_is_current(session, token, api, request_target, current_targ
     """Require the same explicitly authorized source, frame, and configuration."""
     return (
         session.accepts_result(token)
-        and current_target == request_target
+        and ((request_target is None and current_target is None)
+             or target_identity_matches(api, request_target, current_target))
         and request_source == current_source
         and (request_target is not None or request_source == "Primary display selection")
         and current_frame is request_frame
@@ -2026,7 +2298,8 @@ def save_app_preferences(path, sidebar_mode, storage_consent, recent_projects=()
     return True
 
 
-def main(argv=None):
+@_thread_dpi_scoped_main
+def main(argv=None, *, _dpi_context_active=False):
     startup_options = parse_startup_options(argv)
     ui_test_screen2 = startup_options.ui_test_screen2
     if sys.platform != "win32":
@@ -2147,9 +2420,7 @@ def main(argv=None):
         decision = complete_notice_decision(notice_path, True, remember_notice)
         notice_storage_warning = remember_notice and not decision.persistence_succeeded
 
-    user = ct.WinDLL("user32")
-    dpi = getattr(user, "SetThreadDpiAwarenessContext", None)
-    region_enabled = bool(dpi and dpi(ct.c_void_p(-4)))
+    region_enabled = _dpi_context_active is True
     api = Windows()
     root = tk.Tk()
     if ui_test_screen2:
@@ -2866,6 +3137,9 @@ def main(argv=None):
 
     items = []
     target = frame = photo = start = None
+    region_selection_token = None
+    region_selection_cancel = None
+    region_delivery_images = {}
     source_label = source_rect = source_size = None
     frame_timestamp = None
     crop_mode = False
@@ -5907,10 +6181,25 @@ def main(argv=None):
         if not authorized_source_is_current(api, target, source_label):
             clear("ShadowPlayer lost foreground focus or the selected window changed; scope was cleared.")
 
+    def cancel_pending_region_selection():
+        nonlocal region_selection_token, region_selection_cancel
+        cancel_selection = region_selection_cancel
+        region_selection_token = None
+        region_selection_cancel = None
+        if cancel_selection is not None:
+            try:
+                cancel_selection()
+            except Exception:
+                pass
+
+    def close_region_delivery_image(image):
+        close_region_delivery_image_once(region_delivery_images, image)
+
     def clear(message="Preview cleared"):
         nonlocal target, frame, photo, start, source_label, source_rect, source_size, crop_mode, mask_mode, frame_timestamp
         nonlocal visual_scope_generation, visual_scope_mode, visual_region_mode
         nonlocal visual_scope_time_origin, visual_frame_captured_at_ms, visual_keyboard_focus
+        cancel_pending_region_selection()
         invalidate_screen_review(
             "The source or page changed. Select current visual projects and review bounds again.",
             clear_selection=True,
@@ -5919,7 +6208,11 @@ def main(argv=None):
         stop_monitoring()
         canvas.delete("all")
         if frame is not None:
-            frame.close()
+            delivery_entry = region_delivery_images.get(id(frame))
+            if delivery_entry is not None and delivery_entry[0] is frame:
+                close_region_delivery_image(frame)
+            else:
+                frame.close()
         clear_reading_baseline()
         vision_masks.clear()
         target = frame = photo = start = None
@@ -6033,6 +6326,8 @@ def main(argv=None):
         if active_page == "learning_data" and not workspace_panel.confirm_pending_changes():
             return
         previous_page = active_page
+        if previous_page == "monitor" and page != "monitor":
+            cancel_pending_region_selection()
         if previous_page == "monitor" and page != "monitor":
             invalidate_screen_review(
                 "The page changed. Screen review results and selected projects were cleared.",
@@ -6629,11 +6924,13 @@ def main(argv=None):
             status.set("A masked image cannot be cropped again. Stop and re-select the source before creating a new crop.")
             return
         try:
-            if target is not None and api.identify(target.handle) != target:
+            if target is not None and not target_identity_matches(
+                    api, target, api.identify(target.handle)):
                 clear("Window changed. Select it again.")
                 return
             cropped = fixed_crop(frame, origin)
-            if target is not None and api.identify(target.handle) != target:
+            if target is not None and not target_identity_matches(
+                    api, target, api.identify(target.handle)):
                 cropped.close()
                 clear("Window changed. Select it again.")
                 return
@@ -6738,7 +7035,8 @@ def main(argv=None):
                 show()
                 status.set("Visual region selected from the already retained, masked image. Grant teaching consent separately.")
                 return
-            if target is not None and api.identify(target.handle) != target:
+            if target is not None and not target_identity_matches(
+                    api, target, api.identify(target.handle)):
                 clear("Window changed. Select it again.")
                 return
             mapper = selection_outward if mask_mode else selection
@@ -6772,7 +7070,8 @@ def main(argv=None):
                 return
             stop_visual_teaching("The retained crop changed. Select the visual region and consent again.")
             cropped = frame.crop(area)
-            if target is not None and api.identify(target.handle) != target:
+            if target is not None and not target_identity_matches(
+                    api, target, api.identify(target.handle)):
                 cropped.close()
                 clear("Window changed. Select it again.")
                 return
@@ -7396,7 +7695,8 @@ def main(argv=None):
         if _contains_configured_secret(sensitive_values, configured_secrets):
             status.set("The response or review reason contains configured sensitive data. Nothing was recorded or trained; enter a different reason.")
             return
-        if target is not None and api.identify(target.handle) != target:
+        if target is not None and not target_identity_matches(
+                api, target, api.identify(target.handle)):
             invalidate_analysis()
             status.set("The target window changed while the review dialog was open. No decision was applied.")
             return
@@ -7791,36 +8091,174 @@ def main(argv=None):
         else:
             from region_preview import select_region
 
-        def receive(image, area):
+        nonlocal region_selection_token, region_selection_cancel
+        clear()
+        picker.set("")
+        selection_generation = visual_scope_generation
+        selection_page = active_page
+        try:
+            expected_primary_size = api.primary_size()
+        except Exception:
+            if (visual_scope_generation == selection_generation
+                    and active_page == selection_page == "monitor"
+                    and frame is None and target is None and source_label is None):
+                status.set("The primary display geometry could not be verified. Select again.")
+            return
+        if (not isinstance(expected_primary_size, tuple)
+                or len(expected_primary_size) != 2
+                or any(type(value) is not int or value <= 0
+                       for value in expected_primary_size)):
+            if (visual_scope_generation == selection_generation
+                    and active_page == selection_page == "monitor"
+                    and frame is None and target is None and source_label is None):
+                status.set("The primary display geometry could not be verified. Select again.")
+            return
+        if (visual_scope_generation != selection_generation
+                or active_page != selection_page
+                or frame is not None or target is not None or source_label is not None):
+            return
+        selection_token = object()
+        region_selection_token = selection_token
+
+        def is_current(candidate):
+            return (
+                candidate is selection_token
+                and region_selection_token is selection_token
+                and visual_scope_generation == selection_generation
+                and active_page == selection_page == "monitor"
+                and frame is None and target is None and source_label is None
+            )
+
+        def close_untransferred(image):
+            release_region_delivery_image(region_delivery_images, image, frame)
+
+        def receive(image, area, candidate):
             nonlocal frame, target, source_label, source_rect, source_size, crop_mode, frame_timestamp
             nonlocal visual_scope_generation, visual_scope_mode, visual_frame_id
             nonlocal visual_scope_time_origin, visual_frame_captured_at_ms
             nonlocal visual_region_frame_id, visual_region_generation, visual_region_mode
-            frame = image
-            frame_timestamp = datetime.now().astimezone().isoformat(timespec="seconds")
-            target = None
-            source_label = "Primary display selection"
-            source_rect = area
-            source_size = (root.winfo_screenwidth(), root.winfo_screenheight())
-            crop_mode = False
-            visual_scope_generation += 1
-            visual_scope_mode = "one_shot_region"
-            visual_frame_id += 1
-            visual_scope_time_origin = monotonic()
-            visual_frame_captured_at_ms = 0
-            visual_region_frame_id = None
-            visual_region_generation = None
-            visual_region_mode = False
-            show()
-            status.set(
-                f"Primary display {area} is authorized as one retained image. "
-                "Select one visible teaching region for at most one example, or choose a 480x300 crop for analysis."
-            )
-            update_monitor_buttons()
+            nonlocal photo
+            if not is_current(candidate):
+                return False
+            try:
+                primary_size = api.primary_size()
+                if (primary_size != expected_primary_size
+                        or not is_current(candidate)
+                        or not isinstance(area, tuple) or len(area) != 4
+                        or any(type(value) is not int for value in area)
+                        or image.size != (area[2] - area[0], area[3] - area[1])
+                        or not (0 <= area[0] < area[2] <= expected_primary_size[0]
+                                and 0 <= area[1] < area[3] <= expected_primary_size[1])):
+                    return False
+            except Exception:
+                return False
 
-        clear()
-        picker.set("")
-        select_region(root, api, receive, status)
+            def provisional_current():
+                return (
+                    candidate is selection_token
+                    and region_selection_token is selection_token
+                    and visual_scope_generation == selection_generation + 1
+                    and active_page == selection_page == "monitor"
+                    and frame is image and target is None
+                    and source_label == "Primary display selection"
+                    and source_rect == area and source_size == expected_primary_size
+                    and visual_scope_mode == "one_shot_region"
+                )
+
+            def stage():
+                nonlocal frame, target, source_label, source_rect, source_size, crop_mode
+                nonlocal frame_timestamp, visual_scope_generation, visual_scope_mode, visual_frame_id
+                nonlocal visual_scope_time_origin, visual_frame_captured_at_ms
+                nonlocal visual_region_frame_id, visual_region_generation, visual_region_mode
+                new_timestamp = datetime.now().astimezone().isoformat(timespec="seconds")
+                new_time_origin = monotonic()
+                previous = (
+                    frame, target, photo, source_label, source_rect, source_size, crop_mode,
+                    frame_timestamp, visual_scope_generation, visual_scope_mode, visual_frame_id,
+                    visual_scope_time_origin, visual_frame_captured_at_ms,
+                    visual_region_frame_id, visual_region_generation, visual_region_mode,
+                )
+                region_delivery_images[id(image)] = [image, False]
+                frame = image
+                frame_timestamp = new_timestamp
+                target = None
+                source_label = "Primary display selection"
+                source_rect = area
+                source_size = primary_size
+                crop_mode = False
+                visual_scope_generation += 1
+                visual_scope_mode = "one_shot_region"
+                visual_frame_id += 1
+                visual_scope_time_origin = new_time_origin
+                visual_frame_captured_at_ms = 0
+                visual_region_frame_id = None
+                visual_region_generation = None
+                visual_region_mode = False
+                return previous
+
+            def rollback(previous):
+                nonlocal frame, target, photo, source_label, source_rect, source_size, crop_mode
+                nonlocal frame_timestamp, visual_scope_generation, visual_scope_mode, visual_frame_id
+                nonlocal visual_scope_time_origin, visual_frame_captured_at_ms
+                nonlocal visual_region_frame_id, visual_region_generation, visual_region_mode
+                (frame, target, photo, source_label, source_rect, source_size, crop_mode,
+                 frame_timestamp, visual_scope_generation, visual_scope_mode, visual_frame_id,
+                 visual_scope_time_origin, visual_frame_captured_at_ms,
+                 visual_region_frame_id, visual_region_generation, visual_region_mode) = previous
+                try:
+                    canvas.delete("all")
+                    update_monitor_buttons()
+                except Exception:
+                    pass
+
+            def publish_status():
+                status.set(
+                    f"Primary display {area} is authorized as one retained image. "
+                    "Select one visible teaching region for at most one example, or choose a 480x300 crop for analysis."
+                )
+
+            def verify_display_size():
+                if (api.primary_size() != expected_primary_size
+                        or not provisional_current()):
+                    raise PermissionError("Primary display selection is no longer current")
+
+            if not run_region_selection_ui_transaction(
+                    stage, provisional_current,
+                    (show, publish_status, update_monitor_buttons, verify_display_size), rollback):
+                return False
+            if not provisional_current():
+                return False
+            region_delivery_images.pop(id(image), None)
+            return True
+
+        def selection_finished(candidate, accepted, message):
+            nonlocal region_selection_token, region_selection_cancel
+            if candidate is not region_selection_token:
+                return
+            region_selection_token = None
+            region_selection_cancel = None
+            if (not accepted and message and active_page == selection_page
+                    and visual_scope_generation == selection_generation):
+                try:
+                    status.set(message)
+                except Exception:
+                    pass
+
+        try:
+            cancel_selection = select_region(
+                root, api, receive, status,
+                selection_token=selection_token,
+                is_current=is_current,
+                on_finished=selection_finished,
+                close_image=close_untransferred,
+                expected_primary_size=expected_primary_size,
+            )
+        except Exception:
+            cancel_pending_region_selection()
+            status.set("The primary display region could not be verified. Select again.")
+            return
+        if region_selection_token is selection_token:
+            region_selection_cancel = cancel_selection
 
     if region_enabled and not ui_test_screen2:
         ttk.Button(toolbar_top, text="Allow one screen region…", command=region).pack(side="left", padx=4)

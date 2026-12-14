@@ -19,6 +19,7 @@ from shadowplayer_worker.scope_preview import (
     load_local_learning_package,
     preview_point,
 )
+from shadowplayer_worker.window_geometry import MonitorGeometry, make_window_geometry
 
 try:
     from PIL import Image, ImageDraw
@@ -78,6 +79,7 @@ class ScopeAnalysisTests(unittest.TestCase):
         crop.close()
         source.close()
 
+    # OpenAI-Codex keeps the analysis fixture bound to the validated geometry contract.
     def test_invalid_dimensions_and_changed_window_discard_old_result(self):
         frame = self.image()
         session = AnalysisSession()
@@ -92,7 +94,12 @@ class ScopeAnalysisTests(unittest.TestCase):
             )
         self.assertIsNone(session.result)
 
-        target = Target(100, 101, 102, "Fixture", "TestWindow", (480, 300))
+        bounds = (0, 0, 480, 300)
+        geometry = make_window_geometry(
+            (480, 300), (0, 0), (480, 300), 96, 1, bounds,
+            (MonitorGeometry(1, bounds, True),),
+        )
+        target = Target(100, 101, 102, "Fixture", "TestWindow", (480, 300), geometry)
         api = Mock()
         api.identify.return_value = target
         session.analyze(
@@ -102,6 +109,15 @@ class ScopeAnalysisTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Window changed"):
             session.analyze(
                 frame, api, target, "Fixture window", (0, 0, 480, 300), (480, 300),
+            )
+        self.assertIsNone(session.result)
+        api.render.assert_not_called()
+
+        geometryless = replace(target, geometry=None)
+        api.identify.return_value = geometryless
+        with self.assertRaisesRegex(ValueError, "Window changed"):
+            session.analyze(
+                frame, api, geometryless, "Fixture window", (0, 0, 480, 300), (480, 300),
             )
         self.assertIsNone(session.result)
         api.render.assert_not_called()

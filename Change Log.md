@@ -1,5 +1,12 @@
 # Change Log
 
+## 2026-12-14 — v1.0.0 Public Beta window and display identity checks (batch 10, development code only)
+
+- Bind selected-window authorization to client dimensions and screen-space bounds, reported DPI, monitor identity and a validated display topology. Unknown or changed geometry requires a new selection.
+- Pin primary display dimensions before opening the one-shot selector. Recheck its geometry and token before capture and delivery. Reject stale callbacks and preserve a newer source during reentrant UI updates.
+- Keep native DPI awareness scoped to the current thread and restore its prior context. Close rejected one-shot images once and never fall back from target capture to desktop pixels.
+- Run the four focused files separately with `python3.14 -B -I` and `-q`: `tests/python/test_scope_analysis.py` (7), `tests/python/test_scope_preview.py` (87), `tests/python/test_region_preview.py` (16) and `tests/python/test_window_geometry.py` (15). All 125 tests passed with synthetic data and fake APIs. No live window, desktop, rendered Tk UI, game, external service, full discovery, runner or workflow was used. <!-- OpenAI-Codex -->
+
 ## 2026-12-14 — v1.0.0 Public Beta authorized-frame visual review (batch 9, development code only)
 
 - Add an explicit local review of up to eight fitted visual projects against one already authorized, cropped and masked frame. Show exact pixel bounds before the user confirms. Do not capture again, extend one-shot authorization, enlarge regions or suggest actions.

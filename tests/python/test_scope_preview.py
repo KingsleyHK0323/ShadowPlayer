@@ -21,7 +21,7 @@ from shadowplayer_worker.ai_assist import (
 )
 from shadowplayer_worker import scope_preview as scope_module, verified_storage
 from shadowplayer_worker.scope_preview import (
-    APP_PAGE_IDS, APP_PAGE_LABELS, APP_PREFERENCE_SCHEMA, HOME_SECTION_LABELS, Target,
+    APP_PAGE_IDS, APP_PAGE_LABELS, APP_PREFERENCE_SCHEMA, HOME_SECTION_LABELS, Target, Windows,
     UI_TEST_SCREEN2_ARGUMENT, UI_TEST_SCREEN2_GEOMETRY, UI_TEST_SCREEN2_TITLE,
     app_preferences_path, confirmed_learning_candidate, confirmed_package_replacement,
     format_example_removal_status,
@@ -43,6 +43,12 @@ from shadowplayer_worker.scope_preview import (
     selection_outward, format_package_preview, analyze_retained_scope,
     prepare_monitor_log_bytes,
     format_analysis, format_model_action,
+    target_identity_matches, thread_dpi_awareness_context,
+    run_region_selection_ui_transaction, close_region_delivery_image_once,
+    release_region_delivery_image,
+)
+from shadowplayer_worker.window_geometry import (
+    MonitorGeometry, make_window_geometry,
 )
 from shadowplayer_worker.learning_package import (
     load_package, save_package, prepare_package_preview, save_package_preview,
@@ -469,10 +475,151 @@ class ScopeTests(unittest.TestCase):
         ))
 
     def setUp(self):
-        self.target = Target(100, 101, 102, "Fixture", "TestWindow", (800, 450))
+        bounds = (0, 0, 800, 450)
+        geometry = make_window_geometry(
+            (800, 450), (0, 0), (800, 450), 96, 1, bounds,
+            (MonitorGeometry(1, bounds, True),),
+        )
+        self.target = Target(
+            100, 101, 102, "Fixture", "TestWindow", (800, 450), geometry,
+        )
         self.api = Mock()
         self.api.identify.return_value = self.target
         self.api.render.return_value.size = self.target.size
+
+    def test_region_selection_ui_transaction_preserves_reentrant_new_scope(self):
+        for raise_after_change in (False, True):
+            state = {"scope": "empty"}
+            rollbacks = []
+
+            def stage():
+                previous = dict(state)
+                state["scope"] = "provisional"
+                return previous
+
+            def current():
+                return state["scope"] == "provisional"
+
+            def show_new_scope():
+                state["scope"] = "new authorized window"
+                if raise_after_change:
+                    raise RuntimeError("synthetic stale UI callback")
+
+            accepted = run_region_selection_ui_transaction(
+                stage, current, (show_new_scope,),
+                lambda previous: (rollbacks.append(previous), state.update(previous)),
+            )
+            self.assertFalse(accepted)
+            self.assertEqual(state["scope"], "new authorized window")
+            self.assertEqual(rollbacks, [])
+
+    def test_region_selection_ui_transaction_rolls_back_only_its_own_failure(self):
+        state = {"scope": "empty"}
+        rollbacks = []
+
+        def stage():
+            previous = dict(state)
+            state["scope"] = "provisional"
+            return previous
+
+        def rollback(previous):
+            rollbacks.append(previous)
+            state.update(previous)
+
+        def failed_publisher():
+            raise RuntimeError("synthetic display failure")
+
+        self.assertFalse(run_region_selection_ui_transaction(
+            stage, lambda: state["scope"] == "provisional",
+            (failed_publisher,), rollback,
+        ))
+        self.assertEqual(state["scope"], "empty")
+        self.assertEqual(rollbacks, [{"scope": "empty"}])
+
+    def test_region_delivery_closes_rejected_image_once_and_preserves_reused_owner(self):
+        class Image:
+            def __init__(self):
+                self.close_count = 0
+
+            def close(self):
+                self.close_count += 1
+
+        rejected = Image()
+        rejected_registry = {id(rejected): [rejected, False]}
+        self.assertTrue(close_region_delivery_image_once(rejected_registry, rejected))
+        self.assertTrue(release_region_delivery_image(rejected_registry, rejected, None))
+        self.assertEqual(rejected.close_count, 1)
+        self.assertNotIn(id(rejected), rejected_registry)
+
+        retained = Image()
+        retained_registry = {id(retained): [retained, False]}
+        self.assertFalse(release_region_delivery_image(
+            retained_registry, retained, retained,
+        ))
+        self.assertEqual(retained.close_count, 0)
+        self.assertNotIn(id(retained), retained_registry)
+
+    def test_screen_region_delivery_pins_size_and_rechecks_live_token(self):
+        source = Path(__file__).resolve().parents[2] / "src" / "python" / "shadowplayer_worker" / "scope_preview.py"
+        module = ast.parse(source.read_text(encoding="utf-8"))
+        main = next(node for node in module.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        nested = {node.name: node for node in ast.walk(main)
+                  if isinstance(node, ast.FunctionDef)}
+        region_text = ast.unparse(nested["region"])
+        receive = next(node for node in ast.walk(nested["region"])
+                       if isinstance(node, ast.FunctionDef) and node.name == "receive")
+        receive_text = ast.unparse(receive)
+        self.assertIn("expected_primary_size = api.primary_size()", region_text)
+        self.assertIn("expected_primary_size=expected_primary_size", region_text)
+        self.assertIn("run_region_selection_ui_transaction", receive_text)
+        self.assertIn("primary_size != expected_primary_size", receive_text)
+        self.assertIn("not is_current(candidate)", receive_text)
+        self.assertIn("visual_scope_generation == selection_generation + 1", receive_text)
+        self.assertIn("frame is image", receive_text)
+        self.assertIn("release_region_delivery_image", ast.unparse(nested["region"]))
+        self.assertIn("verify_display_size", receive_text)
+
+    def test_thread_dpi_context_is_restored_after_success_and_failure(self):
+        def setter(value):
+            calls.append(value)
+            return scope_module.ct.c_void_p(501 if len(calls) == 1 else 1)
+
+        calls = []
+        with thread_dpi_awareness_context(setter) as active:
+            self.assertTrue(active)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(setter.argtypes, [scope_module.ct.c_void_p])
+        self.assertIs(setter.restype, scope_module.ct.c_void_p)
+
+        calls.clear()
+        with self.assertRaisesRegex(RuntimeError, "synthetic body failure"):
+            with thread_dpi_awareness_context(setter) as active:
+                self.assertTrue(active)
+                raise RuntimeError("synthetic body failure")
+        self.assertEqual(len(calls), 2)
+
+    def test_render_does_not_restore_hgdi_error_as_selected_object(self):
+        api = Windows.__new__(Windows)
+        calls = []
+        api.CreateCompatibleDC = lambda _dc: 10
+
+        def create_bitmap(_dc, _header, _usage, pixels, _section, _offset):
+            scope_module.ct.cast(pixels, scope_module.ct.POINTER(scope_module.ct.c_void_p)).contents.value = 400
+            return 20
+
+        api.CreateDIBSection = create_bitmap
+        invalid = scope_module.ct.c_void_p(-1).value
+        api.SelectObject = lambda dc, obj: (calls.append((dc, obj)) or invalid)
+        api.PrintWindow = lambda *_args: self.fail("PrintWindow must not run after HGDI_ERROR")
+        api.GdiFlush = lambda: True
+        api.DeleteDC = lambda dc: calls.append(("DeleteDC", dc))
+        api.DeleteObject = lambda bitmap: calls.append(("DeleteObject", bitmap))
+        with self.assertRaisesRegex(OSError, "Cannot select bitmap"):
+            api._render(100, (2, 2))
+        self.assertEqual(calls.count((10, 20)), 1)
+        self.assertEqual(calls.count(("DeleteDC", 10)), 1)
+        self.assertEqual(calls.count(("DeleteObject", 20)), 1)
 
     def test_reverse_drag_rounds_inward(self):
         self.assertEqual(selection((99, 99), (1, 1), (100, 100), (250, 150)), (3, 2, 247, 148))
