@@ -1,0 +1,1511 @@
+"""UI and bounded coordination for the first-party offline practice window.
+
+OpenAI-Codex
+"""
+
+from __future__ import annotations
+
+from copy import deepcopy
+from queue import Empty, Full, Queue
+from threading import BoundedSemaphore, Event, Lock, Thread
+from time import monotonic
+import math
+import secrets
+
+
+_PRACTICE_WORK_SLOT = BoundedSemaphore(1)
+_ALLOWED_GROUPS = {
+    "teach": ("training",),
+    "preview": ("dry",),
+    "imitate": ("dry", "evaluation"),
+}
+_ALLOWED_SOURCES = {
+    "manual_keyboard", "manual_pointer", "manual_game_controller",
+}
+_MAX_IN_FLIGHT_MS = 450
+_CAPTURE_INTERVAL_MS = 250
+_MAX_SESSION_MS = 30_000
+
+
+def _clock_milliseconds(clock):
+    value = clock()
+    if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+        raise ValueError("The monotonic clock is unavailable")
+    return int(value * 1000)
+
+
+def _close_image(image):
+    close = getattr(image, "close", None)
+    if callable(close):
+        try:
+            close()
+        except Exception:
+            pass
+
+
+class PracticeRun:
+    """Coordinate one explicitly authorized round without blocking Tk."""
+
+    def __init__(self, session_api, *, host_launcher, identify_target,
+                 validate_target, capture_frame, scope_is_current,
+                 on_ready, on_frame, on_status, on_complete,
+                 clock=monotonic, token_factory=secrets.token_hex,
+                 worker_slot=None):
+        self._session_api = session_api
+        self._host_launcher = host_launcher
+        self._identify_target = identify_target
+        self._validate_target = validate_target
+        self._capture_frame = capture_frame
+        self._scope_is_current = scope_is_current
+        self._on_ready = on_ready
+        self._on_frame = on_frame
+        self._on_status = on_status
+        self._on_complete = on_complete
+        self._clock = clock
+        self._token_factory = token_factory
+        self._worker_slot = worker_slot or _PRACTICE_WORK_SLOT
+        self._lock = Lock()
+        self._revoked = Event()
+        self._authorized = Event()
+        self._host = None
+        self._target = None
+        self._state = None
+        self._policy = None
+        self._mode = None
+        self._group = None
+        self._index = None
+        self._source = None
+        self._generation = None
+        self._round_id = None
+        self._base_revision = None
+        self._phase = "idle"
+        self._task = None
+        self._task_serial = 0
+        self._task_started_ms = None
+        self._capture_due = 0.0
+        self._target_ready_at = None
+        self._frame_displayed = False
+        self._awaiting_frame = False
+        self._completion_delivered = False
+        self._thread = None
+        self._stop_reason = None
+
+    @property
+    def phase(self):
+        with self._lock:
+            return self._phase
+
+    @property
+    def state(self):
+        with self._lock:
+            return self._state
+
+    @property
+    def host(self):
+        with self._lock:
+            return self._host
+
+    @property
+    def target(self):
+        with self._lock:
+            return self._target
+
+    @property
+    def generation(self):
+        return self._generation
+
+    @property
+    def mode(self):
+        return self._mode
+
+    @property
+    def authorized(self):
+        return self._authorized.is_set() and not self._revoked.is_set()
+
+    @property
+    def is_active(self):
+        with self._lock:
+            return self._phase in ("launching", "ready", "authorized")
+
+    @property
+    def has_pending_operation(self):
+        with self._lock:
+            return self._task is not None
+
+    @property
+    def needs_frame(self):
+        with self._lock:
+            return (
+                self._phase == "authorized" and self._authorized.is_set()
+                and self._awaiting_frame and self._task is None
+                and self._state is not None
+            )
+
+    def launch(self, *, mode, group, index, source, generation, round_id,
+               base_revision, policy=None):
+        if (type(mode) is not str or mode not in _ALLOWED_GROUPS
+                or type(group) is not str or group not in _ALLOWED_GROUPS[mode]
+                or type(index) is not int or index < 0
+                or (group == "training" and index >= 45)
+                or (group in ("dry", "evaluation") and index >= 20)
+                or type(generation) is not int or generation <= 0
+                or type(round_id) is not int or round_id <= 0
+                or type(base_revision) is not int or base_revision < 0
+                or type(source) is not str or source not in _ALLOWED_SOURCES):
+            return False
+        try:
+            ready = getattr(policy, "ready", False) is True
+        except Exception:
+            ready = False
+        if mode == "imitate" and (group == "evaluation" or group == "dry") and not ready:
+            return False
+        try:
+            policy_snapshot = deepcopy(policy) if ready else None
+        except Exception:
+            return False
+        if mode == "preview" and group != "dry":
+            return False
+        if mode == "teach" and group != "training":
+            return False
+        try:
+            session_id = self._token_factory(16)
+        except Exception:
+            return False
+        if (type(session_id) is not str or len(session_id) != 32
+                or any(ch not in "0123456789abcdef" for ch in session_id)):
+            return False
+        with self._lock:
+            if self._phase != "idle":
+                return False
+            self._mode, self._group, self._index = mode, group, index
+            self._source = source
+            self._generation, self._round_id = generation, round_id
+            self._base_revision = base_revision
+            self._policy = policy_snapshot
+            self._phase = "launching"
+        self._notify_status(
+            "Opening the fixed first-party practice window. No capture or action is authorized yet."
+        )
+
+        def work(emit):
+            host = None
+            try:
+                host = self._host_launcher(session_id, group, index)
+                if self._revoked.is_set():
+                    self._stop_host(host)
+                    emit("cancelled", None)
+                    return
+                if getattr(host, "is_alive", lambda: False)() is not True:
+                    raise RuntimeError("Practice process is unavailable")
+                target = self._identify_target(host)
+                if not self._target_current(host, target):
+                    raise RuntimeError("Practice target identity could not be verified")
+                if not self._is_current_for(host, target):
+                    self._stop_host(host)
+                    emit("cancelled", None)
+                    return
+                with self._lock:
+                    current = self._phase == "launching" and not self._revoked.is_set()
+                    if current:
+                        self._host, self._target = host, target
+                        self._phase = "ready"
+                        self._target_ready_at = self._clock()
+                if not current:
+                    self._stop_host(host)
+                    emit("cancelled", None)
+                    return
+                emit("ready", target)
+            except Exception:
+                if host is not None:
+                    self._stop_host(host)
+                emit("error", "The first-party practice window could not be verified.")
+
+        return self._start_task("launch", 5000, work)
+
+    def authorize_first_frame(self):
+        with self._lock:
+            if self._phase != "ready" or self._host is None or self._target is None:
+                return False
+            host, target = self._host, self._target
+        if not self._is_current_for(host, target):
+            self.stop("invalid")
+            return False
+        try:
+            started_at_ms = _clock_milliseconds(self._clock)
+            state = self._session_api.begin_session(
+                generation=self._generation,
+                mode=self._mode,
+                started_at_ms=started_at_ms,
+                round_id=self._round_id,
+                base_revision=self._base_revision,
+                source=self._source,
+            )
+        except Exception:
+            self.stop("invalid")
+            return False
+        with self._lock:
+            if self._phase != "ready" or self._revoked.is_set():
+                return False
+            self._state = state
+            self._authorized.set()
+            self._phase = "authorized"
+            self._awaiting_frame = True
+            self._capture_due = self._target_ready_at + (_CAPTURE_INTERVAL_MS / 1000)
+        if not self._scope_ok(host, target):
+            self.stop("invalid")
+            return False
+        self._notify_status(
+            "This one round is authorized. Waiting until 250 ms after target readiness before its first image."
+        )
+        return True
+
+    def request_frame(self):
+        with self._lock:
+            if (self._phase != "authorized" or self._task is not None
+                    or not self._authorized.is_set() or not self._awaiting_frame
+                    or self._frame_displayed or self._state is None
+                    or getattr(self._state, "pending", None) is not None
+                    or getattr(self._state, "result", None) is not None):
+                return False
+            now = self._clock()
+            if (type(now) not in (int, float) or not math.isfinite(now)
+                    or now < self._capture_due):
+                return False
+            state, host, target = self._state, self._host, self._target
+            self._awaiting_frame = False
+        if not self._scope_ok(host, target):
+            self.stop("focus")
+            return False
+
+        def work(emit):
+            image = None
+            try:
+                if not self._scope_ok(host, target):
+                    raise RuntimeError("Practice authorization changed")
+                frame_id = getattr(state, "next_frame_id", None)
+                if type(frame_id) is not int or not 0 <= frame_id <= 18:
+                    raise RuntimeError("Practice frame sequence is invalid")
+                image = self._capture_frame(target)
+                if getattr(image, "size", None) != (480, 300):
+                    raise RuntimeError("Practice frame dimensions changed")
+                captured_at_ms = _clock_milliseconds(self._clock)
+                if not self._scope_ok(host, target):
+                    raise RuntimeError("Practice authorization changed during capture")
+                observation = self._session_api.observe_frame(
+                    image, generation=self._generation, frame_id=frame_id,
+                    captured_at_ms=captured_at_ms,
+                )
+                candidate = self._session_api.observe_authorized_frame(
+                    state, observation, self._policy,
+                    now_ms=_clock_milliseconds(self._clock),
+                )
+                if not self._scope_ok(host, target):
+                    raise RuntimeError("Practice authorization changed during observation")
+                with self._lock:
+                    if (self._phase != "authorized" or self._state is not state
+                            or self._revoked.is_set()):
+                        raise RuntimeError("Practice result became stale")
+                    self._frame_displayed = False
+                result = (image, observation, candidate, state)
+                image = None
+                emit("frame", result)
+            except Exception:
+                _close_image(image)
+                emit("error", "The authorized practice frame was unavailable or ambiguous.")
+
+        if not self._start_task("capture", _MAX_IN_FLIGHT_MS, work):
+            self.stop("capacity")
+            return False
+        return True
+
+    def submit_manual_action(self, action):
+        if type(action) not in (int, float):
+            return False
+        try:
+            numeric = float(action)
+        except OverflowError:
+            return False
+        if not math.isfinite(numeric) or not -1 <= numeric <= 1:
+            return False
+        with self._lock:
+            state = self._state
+            if (self._phase != "authorized" or self._mode != "teach"
+                    or not self._frame_displayed or self._task is not None
+                    or state is None or getattr(state, "pending", None) is not None
+                    or getattr(state, "result", None) is not None):
+                return False
+            host, target = self._host, self._target
+            self._frame_displayed = False
+        if not self._scope_ok(host, target):
+            self.stop("focus")
+            return False
+        if not self._start_manual_step(state, host, target, action):
+            self.stop("capacity")
+            return False
+        return True
+
+    def _start_manual_step(self, state, host, target, action):
+        def work(emit):
+            try:
+                if not self._scope_ok(host, target):
+                    raise RuntimeError("Practice authorization changed")
+                candidate = self._session_api.prepare_manual_step(
+                    state, action, now_ms=_clock_milliseconds(self._clock),
+                )
+                proposal = getattr(candidate, "pending", None)
+                if proposal is None or not self._send_and_accept(
+                        state, candidate, proposal, host, target, emit):
+                    raise RuntimeError("Practice action was not accepted")
+            except Exception:
+                emit("error", "The practice action could not be completed safely.")
+
+        return self._start_task("step", _MAX_IN_FLIGHT_MS, work)
+
+    def _start_model_step(self, state, host, target, proposal):
+        def work(emit):
+            try:
+                if not self._scope_ok(host, target):
+                    raise RuntimeError("Practice authorization changed")
+                if not self._send_and_accept(state, state, proposal, host, target, emit):
+                    raise RuntimeError("Practice action was not accepted")
+            except Exception:
+                emit("error", "The practice action could not be completed safely.")
+
+        return self._start_task("step", _MAX_IN_FLIGHT_MS, work)
+
+    def _send_and_accept(self, previous, candidate, proposal, host, target, emit):
+        if not self._scope_ok(host, target):
+            return False
+
+        def authorize():
+            with self._lock:
+                current = (
+                    self._phase == "authorized" and not self._revoked.is_set()
+                    and self._authorized.is_set() and self._state is previous
+                    and self._host is host and self._target is target
+                )
+            if not current or not self._scope_ok(host, target):
+                return False
+            try:
+                now_ms = _clock_milliseconds(self._clock)
+                captured_at = getattr(candidate, "pending_captured_at_ms", None)
+                started_at = getattr(candidate, "started_at_ms", None)
+                return (
+                    type(captured_at) is int and type(started_at) is int
+                    and 0 <= now_ms - captured_at <= 500
+                    and 0 <= now_ms - started_at <= _MAX_SESSION_MS
+                    and getattr(candidate, "pending", None) is proposal
+                    and proposal.frame_id == getattr(candidate, "next_frame_id", None)
+                    and proposal.sequence == proposal.frame_id + 1
+                )
+            except Exception:
+                return False
+
+        status = host.send_step(
+            proposal.frame_id, proposal.sequence, proposal.action,
+            authorize=authorize,
+        )
+        expected = "finished" if proposal.sequence == 18 else "running"
+        if status != expected or not self._scope_ok(host, target):
+            return False
+        accepted = self._session_api.accept_ack(
+            candidate, proposal.sequence, now_ms=_clock_milliseconds(self._clock),
+        )
+        if not self._scope_ok(host, target):
+            return False
+        with self._lock:
+            if (self._phase != "authorized" or self._revoked.is_set()
+                    or self._state is not previous or self._host is not host):
+                return False
+            self._state = accepted
+            self._capture_due = self._clock() + (_CAPTURE_INTERVAL_MS / 1000)
+            self._awaiting_frame = getattr(accepted, "result", None) is None
+        emit("ack", accepted)
+        return True
+
+    def stop(self, reason="stop", *, deliver_outcome=True):
+        if reason not in {"stop", "escape", "focus", "page", "close", "unavailable", "invalid", "capture", "capacity", "timeout"}:
+            reason = "invalid"
+        with self._lock:
+            if self._phase in ("idle", "stopped", "complete"):
+                return False
+            self._revoked.set()
+            self._authorized.clear()
+            self._awaiting_frame = False
+            self._stop_reason = reason
+            host = self._host
+            state = self._state
+            self._phase = "stopped"
+            self._frame_displayed = False
+            task = self._task
+        if task is not None:
+            self._drain_results(task[4])
+        self._stop_host(host)
+        stopped_state = state
+        if state is not None and getattr(state, "result", None) is None:
+            try:
+                stopped_state = self._session_api.stop_session(
+                    state, reason, now_ms=_clock_milliseconds(self._clock),
+                )
+            except Exception:
+                stopped_state = state
+        with self._lock:
+            self._state = stopped_state
+            if self._task is task and task is not None and task[5].is_set():
+                self._task = None
+                self._task_started_ms = None
+            should_deliver = (
+                deliver_outcome and not self._completion_delivered
+                and self._mode == "teach" and stopped_state is not None
+                and getattr(stopped_state, "outcome", None) is not None
+            )
+            if should_deliver:
+                self._completion_delivered = True
+        if should_deliver:
+            self._deliver_complete(stopped_state)
+        self._notify_status("Practice stopped and its one-round permission was revoked.")
+        return True
+
+    def poll(self):
+        with self._lock:
+            task = self._task
+        if task is None:
+            return False
+        task_id, task_name, limit, started, results = task[:5]
+        try:
+            elapsed = _clock_milliseconds(self._clock) - started
+        except ValueError:
+            elapsed = limit + 1
+        if elapsed > limit and self.is_active:
+            self.stop("unavailable")
+            self._notify_status(
+                "Practice stopped after a bounded background operation timed out. No retry was queued."
+            )
+        try:
+            result_id, kind, payload = results.get_nowait()
+        except Empty:
+            return False
+        with self._lock:
+            if self._task is task and result_id == task_id:
+                self._task = None
+                self._task_started_ms = None
+            active = self._phase not in ("stopped", "complete")
+        if not active:
+            if kind == "frame":
+                _close_image(payload[0])
+            return True
+        if kind == "cancelled":
+            return True
+        if kind == "ready":
+            if not self._is_current_for(self._host, payload):
+                self.stop("invalid")
+                return True
+            try:
+                ready = self._on_ready(payload) is not False
+            except Exception:
+                ready = False
+            if not ready or not self._is_current_for(self._host, payload):
+                self.stop("invalid")
+                self._notify_status("Practice target details could not be shown. No frame was read.")
+            return True
+        if kind == "frame":
+            image, observation, candidate, previous = payload
+            if not self._scope_ok(self._host, self._target) or self._state is not previous:
+                _close_image(image)
+                self.stop("invalid")
+                return True
+            try:
+                displayed = self._on_frame(image, observation, candidate) is True
+            except Exception:
+                displayed = False
+            finally:
+                _close_image(image)
+            if (not displayed or self._state is not previous
+                    or not self._frame_is_current(observation, started)
+                    or not self._scope_ok(self._host, self._target)):
+                self.stop("capture")
+                self._notify_status("The authorized frame could not be displayed as current. The round was stopped.")
+                return True
+            result = getattr(candidate, "result", None)
+            if result is not None:
+                if result.success is True and (
+                        self._mode == "preview" or getattr(candidate, "steps", None) != 18):
+                    self.stop("invalid")
+                else:
+                    self._complete(
+                        candidate, previous=previous, observation=observation,
+                        task_started_ms=started,
+                    )
+                return True
+            with self._lock:
+                if (self._phase != "authorized" or self._state is not previous
+                        or self._revoked.is_set()):
+                    return True
+                self._state = candidate
+                self._frame_displayed = True
+            state = candidate
+            if self._mode == "imitate":
+                proposal = getattr(state, "pending", None)
+                if proposal is None:
+                    self.stop("invalid")
+                elif not self._start_model_step(state, self._host, self._target, proposal):
+                    self.stop("unavailable")
+            return True
+        if kind == "ack":
+            state = payload
+            with self._lock:
+                if self._phase != "authorized" or self._state is not state:
+                    return True
+                self._frame_displayed = False
+            if not self._scope_ok(self._host, self._target):
+                self.stop("focus")
+            elif getattr(state, "result", None) is not None:
+                self._complete(state)
+            else:
+                self._notify_status(
+                    "The step was acknowledged. Waiting at least 250 ms for a new authorized image."
+                )
+            return True
+        if kind == "error":
+            self.stop("capture" if task_name == "capture" else "invalid")
+            self._notify_status(payload)
+            return True
+        return True
+
+    def _complete(self, state, *, previous=None, observation=None,
+                  task_started_ms=None):
+        result = getattr(state, "result", None)
+        expected_state = state if previous is None else previous
+        if result is None or self._state is not expected_state:
+            return False
+        if not self._scope_ok(self._host, self._target):
+            self.stop("invalid")
+            return False
+        if observation is not None and not self._frame_is_current(
+                observation, task_started_ms):
+            self.stop("timeout")
+            return False
+        if result.success is True and (
+                self._mode == "preview" or getattr(state, "steps", None) != 18):
+            self.stop("invalid")
+            return False
+        with self._lock:
+            if self._phase in ("stopped", "complete") or self._completion_delivered:
+                return False
+            if self._state is not expected_state or self._revoked.is_set():
+                return False
+            self._state = state
+            self._phase = "complete"
+            self._revoked.set()
+            self._authorized.clear()
+            self._awaiting_frame = False
+            self._frame_displayed = False
+            self._completion_delivered = True
+            host = self._host
+        try:
+            self._deliver_complete(state)
+        finally:
+            self._stop_host(host)
+        return True
+
+    def _frame_is_current(self, observation, task_started_ms):
+        try:
+            now_ms = _clock_milliseconds(self._clock)
+            captured_at = getattr(observation, "captured_at_ms", None)
+            if (type(task_started_ms) is not int or type(captured_at) is not int
+                    or not task_started_ms <= captured_at <= now_ms
+                    or now_ms - captured_at > 500
+                    or now_ms - task_started_ms > _MAX_IN_FLIGHT_MS):
+                return False
+            return True
+        except Exception:
+            return False
+
+    def _deliver_complete(self, state):
+        try:
+            self._on_complete(state)
+        except Exception:
+            self._notify_status(
+                "Practice ended, but its result could not be handed to review. No data was added automatically."
+            )
+
+    def _is_current_for(self, host, target):
+        if self._revoked.is_set() or not self._target_current(host, target):
+            return False
+        try:
+            return self._scope_is_current(self._generation, host, target) is True
+        except Exception:
+            return False
+
+    def _scope_ok(self, host, target):
+        if self._revoked.is_set() or not self._authorized.is_set():
+            return False
+        try:
+            now_ms = _clock_milliseconds(self._clock)
+            started = getattr(self._state, "started_at_ms", None)
+            if (type(started) is not int
+                    or not 0 <= now_ms - started <= _MAX_SESSION_MS):
+                return False
+        except Exception:
+            return False
+        return self._is_current_for(host, target)
+
+    def _target_current(self, host, target):
+        try:
+            if (host is None or target is None
+                    or getattr(host, "is_alive", lambda: False)() is not True
+                    or self._validate_target(host, target) is not True):
+                return False
+            current = self._identify_target(host)
+            return self._validate_target(host, current) is True and current == target
+        except Exception:
+            return False
+
+    def _start_task(self, name, timeout_ms, work):
+        with self._lock:
+            if self._task is not None or self._phase in ("stopped", "complete", "idle"):
+                return False
+            self._task_serial += 1
+            task_id = self._task_serial
+            results = Queue(maxsize=1)
+            started = _clock_milliseconds(self._clock)
+            done = Event()
+            task = (task_id, name, timeout_ms, started, results, done)
+            self._task = task
+            self._task_started_ms = started
+
+        if not self._worker_slot.acquire(blocking=False):
+            with self._lock:
+                if self._task is task:
+                    self._task = None
+                    self._task_started_ms = None
+            self.stop("capacity")
+            self._notify_status(
+                "A previous bounded practice operation has not returned. The host was stopped; no retry was queued."
+            )
+            return False
+
+        with self._lock:
+            current = (
+                self._task is task and self._phase not in ("stopped", "complete", "idle")
+                and not self._revoked.is_set()
+            )
+            if not current and self._task is task:
+                self._task = None
+                self._task_started_ms = None
+        if not current:
+            self._worker_slot.release()
+            return False
+
+        emitted = []
+
+        def emit(kind, payload):
+            if emitted:
+                if kind == "frame":
+                    _close_image(payload[0])
+                return False
+            emitted.append((kind, payload))
+            return True
+
+        def worker():
+            try:
+                work(emit)
+                if not emitted and not self._revoked.is_set():
+                    emit("error", "The bounded practice operation returned no result.")
+            except Exception:
+                emit("error", "The bounded practice operation failed safely.")
+            finally:
+                self._worker_slot.release()
+                stale_image = None
+                with self._lock:
+                    current = self._task is task
+                    revoked = self._revoked.is_set() or not current
+                    if emitted and not revoked:
+                        kind, payload = emitted[0]
+                        try:
+                            results.put_nowait((task_id, kind, payload))
+                        except Full:
+                            if kind == "frame":
+                                stale_image = payload[0]
+                    elif emitted and emitted[0][0] == "frame":
+                        stale_image = emitted[0][1][0]
+                    if revoked and self._task is task:
+                        self._task = None
+                        self._task_started_ms = None
+                    done.set()
+                _close_image(stale_image)
+
+        thread = Thread(target=worker, name="ShadowPlayerPracticeOperation", daemon=True)
+        self._thread = thread
+        try:
+            thread.start()
+        except Exception:
+            self._worker_slot.release()
+            with self._lock:
+                if self._task is task:
+                    self._task = None
+                    self._task_started_ms = None
+            self.stop("unavailable")
+            self._notify_status("The bounded practice worker could not start. The host was stopped.")
+            return False
+        return True
+
+    def _drain_results(self, results):
+        while True:
+            try:
+                _task_id, kind, payload = results.get_nowait()
+            except Empty:
+                return
+            if kind == "frame":
+                _close_image(payload[0])
+
+    def _notify_status(self, text):
+        try:
+            self._on_status(text)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _stop_host(host):
+        if host is not None:
+            try:
+                host.stop()
+            except Exception:
+                pass
+
+
+class PracticeWindow:
+    """Accessible Tk view for one isolated practice target and session."""
+
+    def __init__(self, parent, *, tk, ttk, messagebox, image_tk,
+                 on_launch, on_authorize, on_manual_action, on_stop, on_close,
+                 on_focus_changed, playstyle_ready, temporal_selected,
+                 model_digest, ui_test=False, input_session_factory=None,
+                 joystick_source="Game controller", scope_is_current=None,
+                 clock=monotonic):
+        self._tk, self._ttk = tk, ttk
+        self._messagebox = messagebox
+        self._image_tk = image_tk
+        self._on_launch = on_launch
+        self._on_authorize = on_authorize
+        self._on_manual_action = on_manual_action
+        self._on_stop = on_stop
+        self._on_close = on_close
+        self._on_focus_changed = on_focus_changed
+        self._scope_is_current = scope_is_current or (lambda: True)
+        self._clock = clock
+        self._input_session_factory = input_session_factory
+        self._joystick_source = joystick_source
+        self._playstyle_ready = playstyle_ready is True
+        self._temporal_selected = temporal_selected is True
+        self._model_digest = model_digest if type(model_digest) is str else "Unavailable"
+        self._ui_test = ui_test is True
+        self._photo = None
+        self._target = None
+        self._phase = "planning"
+        self._mode = None
+        self._source = None
+        self._group = None
+        self._index = None
+        self._frame_ready = False
+        self._canvas_focused = False
+        self._controller_session = None
+        self._controller_after = None
+        self._controller_value = None
+        self._controller_value_at = None
+        self._close_started = False
+        self.window = tk.Toplevel(parent)
+        self.window.title("ShadowPlayer First-party Practice")
+        self.window.geometry("840x640")
+        self.window.minsize(560, 360)
+        self.window.transient(parent)
+        self.window.protocol("WM_DELETE_WINDOW", self.close)
+        self.window.bind("<Escape>", self._escape)
+        self._build()
+
+    def _build(self):
+        ttk = self._ttk
+        self.window.columnconfigure(0, weight=1)
+        self.window.rowconfigure(0, weight=1)
+        scroll_shell = ttk.Frame(self.window)
+        scroll_shell.grid(row=0, column=0, sticky="nsew")
+        scroll_shell.columnconfigure(0, weight=1)
+        scroll_shell.rowconfigure(0, weight=1)
+        self._content_canvas = self._tk.Canvas(scroll_shell, highlightthickness=0)
+        self._content_canvas.grid(row=0, column=0, sticky="nsew")
+        self._content_scroll = ttk.Scrollbar(
+            scroll_shell, orient="vertical", command=self._content_canvas.yview,
+        )
+        self._content_scroll.grid(row=0, column=1, sticky="ns")
+        self._content_canvas.configure(yscrollcommand=self._content_scroll.set)
+        shell = ttk.Frame(self._content_canvas, padding=12)
+        self._content_window = self._content_canvas.create_window(
+            (0, 0), window=shell, anchor="nw",
+        )
+        shell.bind("<Configure>", lambda _event: self._content_canvas.configure(
+            scrollregion=self._content_canvas.bbox("all"),
+        ))
+        self._content_canvas.bind("<Configure>", lambda event: self._content_canvas.itemconfigure(
+            self._content_window, width=event.width,
+        ))
+        shell.columnconfigure(0, weight=1)
+        shell.rowconfigure(4, weight=1)
+        ttk.Label(shell, text="FIRST-PARTY OFFLINE PRACTICE").grid(
+            row=0, column=0, sticky="w",
+        )
+        ttk.Label(
+            shell,
+            text=("Only the fixed ShadowPlayer Practice child process is eligible. "
+                  "This is a separate window, not an in-process game. No external window, "
+                  "OS input, network, or AI service is used."),
+            wraplength=840, justify="left",
+        ).grid(row=1, column=0, sticky="ew", pady=(4, 10))
+
+        plan = ttk.LabelFrame(shell, text="1 · Choose one mode and fixed start")
+        plan.grid(row=2, column=0, sticky="ew", pady=(0, 8))
+        plan.columnconfigure(1, weight=1)
+        self.mode_var = self._tk.StringVar(master=self.window, value="preview")
+        self.source_var = self._tk.StringVar(master=self.window, value="")
+        self.training_group_var = self._tk.StringVar(master=self.window, value="Training set A")
+        self.training_index_var = self._tk.StringVar(master=self.window, value="1")
+        self.dry_index_var = self._tk.StringVar(master=self.window, value="1")
+        self.evaluation_index_var = self._tk.StringVar(master=self.window, value="1")
+        self.formal_evaluation_var = self._tk.BooleanVar(master=self.window, value=False)
+        self.mode_controls = []
+        for row, (value, label) in enumerate((
+            ("teach", "Teach manually · record numeric input for later review"),
+            ("preview", "Preview advice only · one image, never sends an action"),
+            ("imitate", "Imitate · explicitly allow the selected PlayStyle for this round"),
+        )):
+            control = ttk.Radiobutton(
+                plan, text=label, value=value, variable=self.mode_var,
+                command=self._selection_changed,
+            )
+            control.grid(row=row, column=0, columnspan=2, sticky="w", padx=8, pady=2)
+            self.mode_controls.append(control)
+
+        self.training_group = ttk.Combobox(
+            plan, state="readonly", width=22,
+            values=("Training set A", "Training set B", "Training set C"),
+            textvariable=self.training_group_var,
+        )
+        self.training_group.grid(row=3, column=0, sticky="w", padx=8, pady=3)
+        self.training_index = ttk.Combobox(
+            plan, state="readonly", width=10, values=tuple(str(n) for n in range(1, 16)),
+            textvariable=self.training_index_var,
+        )
+        self.training_index.grid(row=3, column=1, sticky="w", padx=8, pady=3)
+        self.dry_index = ttk.Combobox(
+            plan, state="readonly", width=18, values=tuple(str(n) for n in range(1, 21)),
+            textvariable=self.dry_index_var,
+        )
+        self.dry_index.grid(row=4, column=0, sticky="w", padx=8, pady=3)
+        self.evaluation_check = ttk.Checkbutton(
+            plan, text="Explicitly choose the reserved formal evaluation set",
+            variable=self.formal_evaluation_var, command=self._selection_changed,
+        )
+        self.evaluation_check.grid(row=5, column=0, columnspan=2, sticky="w", padx=8, pady=2)
+        self.evaluation_index = ttk.Combobox(
+            plan, state="readonly", width=18, values=tuple(str(n) for n in range(1, 21)),
+            textvariable=self.evaluation_index_var,
+        )
+        self.evaluation_index.grid(row=6, column=0, sticky="w", padx=8, pady=3)
+        for widget in (self.training_group, self.training_index, self.dry_index, self.evaluation_index):
+            widget.bind("<<ComboboxSelected>>", lambda _event: self._selection_changed())
+
+        source_row = ttk.Frame(plan)
+        source_row.grid(row=7, column=0, columnspan=2, sticky="ew", padx=8, pady=3)
+        ttk.Label(source_row, text="Teach input source").pack(side="left", padx=(0, 8))
+        self.source_controls = []
+        for text, source in (
+            ("Keyboard arrows / Space", "manual_keyboard"),
+            ("Canvas pointer", "manual_pointer"),
+            ("Game controller · WinMM slot 0", "manual_game_controller"),
+        ):
+            control = ttk.Radiobutton(
+                source_row, text=text, value=source, variable=self.source_var,
+                command=self._selection_changed,
+            )
+            control.pack(side="left", padx=3)
+            self.source_controls.append(control)
+
+        self.strategy_note = ttk.Label(plan, wraplength=840, justify="left")
+        self.strategy_note.grid(row=8, column=0, columnspan=2, sticky="ew", padx=8, pady=(3, 6))
+        self.plan_note = ttk.Label(
+            plan,
+            text=("Dry starts are the default for preview and imitation. Training starts are for manual Teach. "
+                  "The 20 evaluation starts are reserved for a user-explicit formal evaluation and must not "
+                  "be used for development, preview, retries, or tuning."),
+            wraplength=840, justify="left",
+        )
+        self.plan_note.grid(row=9, column=0, columnspan=2, sticky="ew", padx=8, pady=(2, 8))
+        self.launch_button = ttk.Button(
+            plan, text="Open fixed practice window…", command=self.launch,
+        )
+        self.launch_button.grid(row=10, column=0, sticky="w", padx=8, pady=(0, 8))
+
+        target = ttk.LabelFrame(shell, text="2 · Verify the first-party child target")
+        target.grid(row=3, column=0, sticky="ew", pady=(0, 8))
+        target.columnconfigure(0, weight=1)
+        self.target_text = self._tk.StringVar(master=self.window, value="No practice target is open.")
+        ttk.Label(target, textvariable=self.target_text, wraplength=840, justify="left").grid(
+            row=0, column=0, sticky="ew", padx=8, pady=6,
+        )
+        self.target_confirmed = self._tk.BooleanVar(master=self.window, value=False)
+        self.target_check = ttk.Checkbutton(
+            target, text="I checked this new ShadowPlayer Practice child target.",
+            variable=self.target_confirmed, command=self._selection_changed,
+        )
+        self.target_check.grid(row=1, column=0, sticky="w", padx=8, pady=2)
+        self.authorize_button = ttk.Button(
+            target, text="Authorize this round and its first image…",
+            command=self.authorize,
+        )
+        self.authorize_button.grid(row=2, column=0, sticky="w", padx=8, pady=(3, 8))
+        self.authorize_button.configure(state="disabled")
+
+        display = ttk.LabelFrame(shell, text="3 · Practice observation · 480 × 300 client pixels")
+        display.grid(row=4, column=0, sticky="nsew", pady=(0, 8))
+        display.columnconfigure(0, weight=1)
+        display.rowconfigure(0, weight=1)
+        self.canvas = self._tk.Canvas(
+            display, width=480, height=300, background="#000000",
+            highlightthickness=1, takefocus=True,
+        )
+        self.canvas.grid(row=0, column=0, sticky="n", padx=8, pady=8)
+        self.canvas.bind("<FocusIn>", self._focus_in)
+        self.canvas.bind("<FocusOut>", self._focus_out)
+        self.canvas.bind("<Escape>", self._escape)
+        self.canvas.bind("<KeyPress-Left>", lambda _event: self._keyboard_action(-1))
+        self.canvas.bind("<KeyPress-Right>", lambda _event: self._keyboard_action(1))
+        self.canvas.bind("<KeyPress-space>", lambda _event: self._keyboard_action(0))
+        self.canvas.bind("<Button-1>", self._pointer_action)
+        input_actions = ttk.Frame(display)
+        input_actions.grid(row=1, column=0, sticky="ew", padx=8)
+        self.input_help = ttk.Label(
+            input_actions,
+            text=("Teach only: the focused Canvas accepts one explicit action for the current image. "
+                  "Keyboard values are integers; pointer and controller values remain continuous."),
+            wraplength=680, justify="left",
+        )
+        self.input_help.pack(side="left", fill="x", expand=True)
+        self.controller_button = ttk.Button(
+            input_actions, text="Use sampled controller value once",
+            command=self._submit_controller_value, state="disabled",
+        )
+        self.controller_button.pack(side="right", padx=(8, 0))
+
+        self.status_var = self._tk.StringVar(master=self.window, value="Dry start 1 is selected by default.")
+        ttk.Label(shell, textvariable=self.status_var, wraplength=840, justify="left").grid(
+            row=5, column=0, sticky="ew", pady=(0, 5),
+        )
+        self.result_var = self._tk.StringVar(master=self.window, value="")
+        ttk.Label(shell, textvariable=self.result_var, wraplength=840, justify="left").grid(
+            row=6, column=0, sticky="ew",
+        )
+
+        persistent_actions = ttk.Frame(self.window, padding=(8, 5))
+        persistent_actions.grid(row=1, column=0, sticky="ew")
+        persistent_actions.columnconfigure(0, weight=1)
+        self.stop_button = ttk.Button(
+            persistent_actions, text="Stop and revoke", command=self.stop,
+            state="disabled",
+        )
+        self.stop_button.grid(row=0, column=1, sticky="e")
+        self.close_button = ttk.Button(
+            persistent_actions, text="Close", command=self.close,
+        )
+        self.close_button.grid(row=0, column=2, sticky="e", padx=(6, 0))
+        self._selection_changed()
+        if self._ui_test:
+            self.launch_button.configure(state="disabled")
+            self.status_var.set("Practice is disabled in UI test mode.")
+
+    def _selection_changed(self):
+        mode = self.mode_var.get()
+        planning = self._phase == "planning"
+        self.training_group.configure(state="readonly" if planning and mode == "teach" else "disabled")
+        self.training_index.configure(state="readonly" if planning and mode == "teach" else "disabled")
+        self.dry_index.configure(
+            state="readonly" if planning and mode in ("preview", "imitate")
+            and not (mode == "imitate" and self.formal_evaluation_var.get() is True)
+            else "disabled",
+        )
+        self.evaluation_check.configure(state="normal" if planning and mode == "imitate" else "disabled")
+        self.evaluation_index.configure(
+            state="readonly" if planning and mode == "imitate"
+            and self.formal_evaluation_var.get() is True else "disabled",
+        )
+        for control in self.source_controls:
+            control.configure(state="normal" if planning and mode == "teach" else "disabled")
+        for control in self.mode_controls:
+            control.configure(state="normal" if planning else "disabled")
+        if mode == "teach":
+            self.strategy_note.configure(
+                text="Manual input is recorded only as pending PlayStyle Teach rows after explicit per-image actions. "
+                     "The selected imitation strategy is not changed."
+            )
+        elif self._temporal_selected:
+            self.strategy_note.configure(
+                text="Temporal remains selected and is incompatible with 4 Hz practice. No PlayStyle fallback is used. "
+                     "Change the selected strategy manually before using a model."
+            )
+        elif mode == "imitate" and not self._playstyle_ready:
+            self.strategy_note.configure(
+                text="PlayStyle is not trained. Imitate stays unavailable; no fallback strategy is selected."
+            )
+        elif mode == "imitate":
+            self.strategy_note.configure(
+                text=f"Selected PlayStyle SHA-256 {self._model_digest}. The model receives only the current visible dx/dy."
+            )
+        else:
+            self.strategy_note.configure(
+                text="Preview reads one authorized frame and never sends an action. Unknown remains unknown."
+            )
+        enabled = planning and self._selection_valid()
+        if self._ui_test or (mode == "imitate" and (self._temporal_selected or not self._playstyle_ready)):
+            enabled = False
+        self.launch_button.configure(state="normal" if enabled else "disabled")
+        self.authorize_button.configure(
+            state="normal" if self._phase == "ready" and self.target_confirmed.get() is True else "disabled",
+        )
+
+    def _selection_valid(self):
+        mode = self.mode_var.get()
+        if type(mode) is not str or mode not in _ALLOWED_GROUPS:
+            return False
+        if mode == "teach":
+            return (
+                self.training_group_var.get() in ("Training set A", "Training set B", "Training set C")
+                and self.training_index_var.get() in tuple(str(n) for n in range(1, 16))
+                and self.source_var.get() in _ALLOWED_SOURCES
+            )
+        if mode == "preview":
+            return self.dry_index_var.get() in tuple(str(n) for n in range(1, 21))
+        if self.formal_evaluation_var.get() is True:
+            return self.evaluation_index_var.get() in tuple(str(n) for n in range(1, 21))
+        return self.dry_index_var.get() in tuple(str(n) for n in range(1, 21))
+
+    def _selected_start(self):
+        mode = self.mode_var.get()
+        if mode == "teach":
+            offset = {
+                "Training set A": 0, "Training set B": 15, "Training set C": 30,
+            }[self.training_group_var.get()]
+            return "training", offset + int(self.training_index_var.get()) - 1
+        if mode == "preview":
+            return "dry", int(self.dry_index_var.get()) - 1
+        if mode == "imitate" and self.formal_evaluation_var.get() is True:
+            return "evaluation", int(self.evaluation_index_var.get()) - 1
+        return "dry", int(self.dry_index_var.get()) - 1
+
+    def launch(self):
+        if self._phase != "planning" or not self._selection_valid():
+            return False
+        mode = self.mode_var.get()
+        group, index = self._selected_start()
+        source = self.source_var.get() if mode == "teach" else "manual_keyboard"
+        if group == "evaluation":
+            if self._messagebox.askyesno(
+                    "Use one formal evaluation start",
+                    "This consumes one reserved evaluation start. Use it only for an explicitly planned formal "
+                    "Windows evaluation. Do not use it for development, preview, retries, or model tuning. "
+                    "One round will be run and recorded without automatic retry. Continue?",
+                    parent=self.window,
+            ) is not True:
+                return False
+        if self._messagebox.askyesno(
+                "Open the first-party practice target",
+                "Open only the fixed ShadowPlayer Practice child process? It has no network, external input, "
+                "or access to other windows. No frame will be read until the separate authorization step.",
+                parent=self.window,
+        ) is not True:
+            return False
+        try:
+            started = self._on_launch(mode, group, index, source)
+        except Exception:
+            started = False
+        if started is not True:
+            self.status_var.set("Practice could not start safely. No frame was read and no external target was used.")
+            return False
+        self._mode, self._group, self._index, self._source = mode, group, index, source
+        self._phase = "launching"
+        self._lock_plan()
+        self.status_var.set("Waiting for the fixed child process and its verified identity.")
+        return True
+
+    def target_ready(self, target):
+        if self._phase != "launching":
+            return False
+        self._target = target
+        self._phase = "ready"
+        handle = getattr(target, "handle", 0)
+        pid = getattr(target, "pid", 0)
+        thread = getattr(target, "thread", 0)
+        title = getattr(target, "title", "")
+        kind = getattr(target, "kind", "")
+        size = getattr(target, "size", None)
+        geometry = getattr(target, "geometry", None)
+        self.target_text.set(
+            f"Separate child process · PID {pid} · HWND {handle:#x} · thread {thread}\n"
+            f"Class: {kind} · Title: {title} · Client: {size}\n"
+            f"Geometry: {geometry!r}"
+        )
+        self.target_confirmed.set(False)
+        self._selection_changed()
+        return True
+
+    def authorize(self):
+        if (self._phase != "ready" or self.target_confirmed.get() is not True
+                or self._target is None):
+            return False
+        mode, group, index, source = self._mode, self._group, self._index, self._source
+        details = (
+            f"Mode: {mode}\nStart group: {group} · start number: {index + 1}\n"
+            f"Input source: {source}\nTarget: ShadowPlayer Practice child process, PID {self._target.pid}, "
+            f"client {self._target.size}\nModel SHA-256: {self._model_digest}\n"
+            "Maximum session: 30 seconds · step timeout: 500 ms · capture rate: at most 4 images per second.\n"
+            "The first image waits until at least 250 ms after target readiness. Every action uses one fresh image.\n"
+            "This separate child process is not an in-process game. Stop, Escape, focus loss, page change, timeout, "
+            "or target change revokes the round. No screenshot is saved."
+        )
+        if mode == "preview":
+            details += "\nPreview is read-only and sends no action."
+        elif mode == "teach":
+            details += "\nTeach rows remain pending for separate review and confirmation."
+        if self._messagebox.askyesno(
+                "Authorize one practice round",
+                details + "\n\nAuthorize the first image and this one round?",
+                parent=self.window,
+        ) is not True:
+            return False
+        try:
+            self.canvas.focus_set()
+            focused = self.window.focus_get() is self.canvas
+        except Exception:
+            focused = False
+        if not focused:
+            self.status_var.set("The practice Canvas did not receive focus. Nothing was authorized or captured.")
+            return False
+        self._canvas_focused = True
+        self.set_focus_active(True)
+        try:
+            if mode == "teach" and source == "manual_game_controller":
+                self._start_controller_session()
+            authorized = self._on_authorize() is True
+        except Exception:
+            authorized = False
+        if not authorized:
+            self._stop_controller_session()
+            self._canvas_focused = False
+            self.set_focus_active(False)
+            self.status_var.set("Authorization did not start. No image or action was accepted.")
+            return False
+        self._phase = "authorized"
+        self.target_check.configure(state="disabled")
+        self.authorize_button.configure(state="disabled")
+        self.stop_button.configure(state="normal")
+        self.status_var.set("This one round is authorized. Waiting for the first verified image at the 4 Hz limit.")
+        return True
+
+    def show_frame(self, image, observation, state):
+        if self._phase != "authorized" or self._scope_is_current() is not True:
+            return False
+        try:
+            photo = self._image_tk.PhotoImage(image, master=self.canvas)
+            self.canvas.delete("all")
+            self.canvas.create_image(0, 0, anchor="nw", image=photo)
+            self._photo = photo
+            self.canvas.update_idletasks()
+            if self._phase != "authorized" or self._scope_is_current() is not True:
+                self._frame_ready = False
+                return False
+            self._frame_ready = self._mode == "teach"
+            frame_id = getattr(observation, "frame_id", None)
+            dx, dy = getattr(observation, "dx", None), getattr(observation, "dy", None)
+            self.status_var.set(
+                f"Authorized image {frame_id} · visible observation dx={dx}, dy={dy}. "
+                "The model receives only this current observation."
+            )
+            if self._mode == "imitate":
+                action = getattr(getattr(state, "pending", None), "action", None)
+                self.result_var.set(f"Selected PlayStyle proposal: {action!r}; no other policy will be used.")
+            elif self._mode == "preview":
+                result = getattr(state, "result", None)
+                suggestion = getattr(result, "suggestion", None)
+                self.result_var.set(f"Read-only suggestion: {suggestion!r}. No action was sent.")
+            if self._frame_ready and self._source == "manual_game_controller":
+                self._schedule_controller_poll()
+            return True
+        except Exception:
+            self._photo = None
+            return False
+
+    def set_status(self, text):
+        if type(text) is str:
+            try:
+                self.status_var.set(text)
+            except Exception:
+                pass
+
+    def show_result(self, state):
+        result = getattr(state, "result", None)
+        if result is None:
+            return False
+        self._phase = "complete"
+        self._clear_frame()
+        self.set_focus_active(False)
+        self._stop_controller_session()
+        self.stop_button.configure(state="disabled")
+        self.result_var.set(
+            f"{self._group} start {self._index + 1} · model SHA-256 {self._model_digest}. "
+            f"Round result: {'success' if result.success else 'not successful'} · "
+            f"reason {result.reason} · steps {result.steps} · elapsed {result.elapsed_ms} ms · "
+            f"distance {result.distance!r} · suggestion {result.suggestion!r}. "
+            "A synthetic/local result is not real-game acceptance or a success-rate claim."
+        )
+        self.status_var.set("Round finished. Its permission is revoked; start a new explicitly authorized round to continue.")
+        return True
+
+    def set_focus_active(self, active):
+        self._canvas_focused = active is True
+        try:
+            self._on_focus_changed(self._canvas_focused)
+        except Exception:
+            pass
+
+    def stop(self, reason="stop"):
+        if self._phase not in ("launching", "ready", "authorized"):
+            return False
+        self._clear_frame()
+        self._stop_controller_session()
+        self.set_focus_active(False)
+        try:
+            self._on_stop(reason if reason in {
+                "stop", "escape", "focus", "page", "close", "unavailable",
+                "invalid", "capture", "capacity", "timeout",
+            } else "invalid")
+        except Exception:
+            pass
+        if self._phase != "complete":
+            self._phase = "stopped"
+            try:
+                self.stop_button.configure(state="disabled")
+            except Exception:
+                pass
+            self.status_var.set("Stopped. This round's permission was revoked; no action will be replayed.")
+        return True
+
+    def set_stopped(self, text):
+        if self._phase not in ("complete", "closed"):
+            self._clear_frame()
+            self._stop_controller_session()
+            self.set_focus_active(False)
+            self._phase = "stopped"
+            try:
+                self.stop_button.configure(state="disabled")
+            except Exception:
+                pass
+        self.set_status(text)
+
+    def _clear_frame(self):
+        self._frame_ready = False
+        self._photo = None
+        try:
+            self.canvas.delete("all")
+        except Exception:
+            pass
+
+    def _keyboard_action(self, action):
+        if (self._phase != "authorized" or self._mode != "teach"
+                or self._source != "manual_keyboard" or not self._frame_ready
+                or not self._canvas_focused):
+            return "break"
+        self._submit_action(action)
+        return "break"
+
+    def _pointer_action(self, event):
+        if (self._phase != "authorized" or self._mode != "teach"
+                or self._source != "manual_pointer" or not self._frame_ready
+                or not self._canvas_focused):
+            return "break"
+        x, y = getattr(event, "x", None), getattr(event, "y", None)
+        if (type(x) is not int or type(y) is not int
+                or not 0 <= x < 480 or not 0 <= y < 300):
+            self.stop("invalid")
+            return "break"
+        self._submit_action(float(x - 240) / 240.0)
+        return "break"
+
+    def _start_controller_session(self):
+        if not callable(self._input_session_factory):
+            raise RuntimeError("Canvas-scoped controller input is unavailable")
+        session = self._input_session_factory()
+        session.configure((self._joystick_source,))
+        self._controller_session = session
+
+    def _schedule_controller_poll(self):
+        if self._controller_after is not None:
+            return
+        try:
+            self._controller_after = self.window.after(50, self._poll_controller)
+        except Exception:
+            self.stop()
+
+    def _poll_controller(self):
+        self._controller_after = None
+        if (self._phase != "authorized" or self._mode != "teach"
+                or self._source != "manual_game_controller" or not self._frame_ready
+                or not self._canvas_focused):
+            return
+        if self._scope_is_current() is not True:
+            self.stop()
+            return
+        try:
+            session = self._controller_session
+            if session is None:
+                raise RuntimeError("Controller input is unavailable")
+            value = session.poll(
+                focused=True, canvas_handle=self.canvas.winfo_id(),
+                paddle_x=240.0, canvas_width=480.0,
+            )
+            if session.selected_sources_are_unavailable:
+                raise RuntimeError("The selected controller is unavailable")
+            if value is None:
+                self._controller_value = None
+                self._controller_value_at = None
+                self.controller_button.configure(state="disabled")
+                self.status_var.set("No controller sample is available for this image. No zero action was recorded.")
+            else:
+                if type(value) not in (int, float) or not math.isfinite(float(value)):
+                    raise ValueError("Controller value is invalid")
+                self._controller_value = float(value)
+                self._controller_value_at = _clock_milliseconds(self._clock_for_ui)
+                self.controller_button.configure(state="normal")
+                self.status_var.set(
+                    f"Controller sample {self._controller_value:.6g} is ready for this image. "
+                    "Click Use sampled controller value once to record it."
+                )
+            self._schedule_controller_poll()
+        except Exception:
+            self.stop()
+            self.status_var.set("Controller input stopped safely. No fallback or neutral action was recorded.")
+
+    @property
+    def _clock_for_ui(self):
+        return self._clock
+
+    def _submit_controller_value(self):
+        if (self._phase != "authorized" or self._mode != "teach"
+                or self._source != "manual_game_controller" or not self._frame_ready
+                or not self._canvas_focused or self._controller_value is None
+                or self._controller_value_at is None
+                or _clock_milliseconds(self._clock_for_ui) - self._controller_value_at > 500):
+            return False
+        value = self._controller_value
+        self._controller_value = self._controller_value_at = None
+        self.controller_button.configure(state="disabled")
+        return self._submit_action(value)
+
+    def _stop_controller_session(self):
+        after = self._controller_after
+        self._controller_after = None
+        if after is not None:
+            try:
+                self.window.after_cancel(after)
+            except Exception:
+                pass
+        session = self._controller_session
+        self._controller_session = None
+        self._controller_value = self._controller_value_at = None
+        try:
+            self.controller_button.configure(state="disabled")
+        except Exception:
+            pass
+        if session is not None:
+            try:
+                session.stop()
+            except Exception:
+                pass
+
+    def _submit_action(self, action):
+        if (self._phase != "authorized" or not self._canvas_focused
+                or self._scope_is_current() is not True):
+            self.stop("focus")
+            return False
+        self._frame_ready = False
+        try:
+            sent = self._on_manual_action(action) is True
+        except Exception:
+            sent = False
+        if not sent:
+            self.status_var.set("No step was accepted for this image. The round is stopped; the action was not retried.")
+            self.stop()
+            return False
+        self.status_var.set("One explicit manual action was accepted for this image. Waiting for its acknowledgement and a new image.")
+        return True
+
+    def _focus_in(self, _event=None):
+        self.set_focus_active(True)
+
+    def _focus_out(self, _event=None):
+        self.set_focus_active(False)
+        self._frame_ready = False
+        self._stop_controller_session()
+        if self._phase == "authorized":
+            self.stop("focus")
+
+    def _recheck_focus(self):
+        if self._phase != "authorized":
+            return
+        try:
+            focused = self.window.focus_get() is self.canvas
+        except Exception:
+            focused = False
+        self.set_focus_active(focused)
+        if not focused:
+            self.stop("focus")
+
+    def _escape(self, _event=None):
+        self.stop("escape")
+        return "break"
+
+    def _lock_plan(self):
+        for widget in (
+            *self.mode_controls, self.training_group, self.training_index,
+            self.dry_index, self.evaluation_check, self.evaluation_index,
+            *self.source_controls, self.launch_button,
+        ):
+            widget.configure(state="disabled")
+
+    def close(self):
+        if self._phase == "closed" or getattr(self, "_close_started", False):
+            return False
+        self._close_started = True
+        if self._phase in ("launching", "ready", "authorized"):
+            try:
+                self._on_stop("close")
+            except Exception:
+                pass
+        self._stop_controller_session()
+        self.set_focus_active(False)
+        self._phase = "closed"
+        self._frame_ready = False
+        self._photo = None
+        try:
+            self.canvas.delete("all")
+        except Exception:
+            pass
+        try:
+            self._on_close(self)
+        except Exception:
+            pass
+        try:
+            if self.window.winfo_exists():
+                self.window.destroy()
+        except Exception:
+            pass
+        return True
+
+
+__all__ = ("PracticeRun", "PracticeWindow")

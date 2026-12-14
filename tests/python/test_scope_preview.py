@@ -54,6 +54,9 @@ from shadowplayer_worker.scope_preview import (
     prepare_monitor_log_bytes,
     format_analysis, format_model_action,
     target_identity_matches, thread_dpi_awareness_context,
+    _practice_model_digest,
+    _practice_poll_owner_is_current, _practice_poll_ticket_is_current,
+    _practice_close_callback_is_current,
     run_region_selection_ui_transaction, close_region_delivery_image_once,
     release_region_delivery_image,
 )
@@ -3296,6 +3299,110 @@ class ScopeTests(unittest.TestCase):
         self.assertIn("this app does not change that setting", inspect_text)
         self.assertNotIn("payload_preview", inspect_text)
         self.assertNotIn(":.1f", inspect_text)
+
+
+class PracticeModelFingerprintTests(unittest.TestCase):
+    @staticmethod
+    def make_model(*, continuous=False):
+        model = PlayStyle()
+        for index in range(12):
+            action = -1 if index % 2 == 0 else 1
+            if continuous:
+                action = float(action)
+            model.record(index * 0.05, 0, 100, action)
+        model.train()
+        return model
+
+    def test_empty_and_untrained_models_have_bounded_fingerprints(self):
+        empty = PlayStyle()
+        self.assertEqual(_practice_model_digest(empty), _practice_model_digest(PlayStyle()))
+
+        empty.record(0.0, 0, 100, 0)
+        self.assertNotEqual(_practice_model_digest(empty), _practice_model_digest(PlayStyle()))
+
+    def test_ready_fingerprint_preserves_discrete_and_continuous_actions(self):
+        discrete = self.make_model()
+        continuous = self.make_model(continuous=True)
+
+        self.assertTrue(discrete.ready)
+        self.assertTrue(continuous.ready)
+        self.assertNotEqual(
+            _practice_model_digest(discrete), _practice_model_digest(continuous),
+        )
+
+
+class PracticeCallbackOwnershipTests(unittest.TestCase):
+    def test_delayed_close_from_replaced_window_cannot_clear_current_round(self):
+        old_window = object()
+        new_window = object()
+        old_run = object()
+        new_run = object()
+        old_context = {"window": old_window, "run": old_run, "round_id": 4}
+        new_context = {"window": new_window, "run": new_run, "round_id": 4}
+
+        self.assertTrue(_practice_close_callback_is_current(
+            new_context, new_window,
+            current_context=new_context, current_window=new_window,
+        ))
+        self.assertFalse(_practice_close_callback_is_current(
+            old_context, old_window,
+            current_context=new_context, current_window=new_window,
+        ))
+        self.assertFalse(_practice_close_callback_is_current(
+            new_context, old_window,
+            current_context=new_context, current_window=new_window,
+        ))
+
+    def test_repeated_and_reused_timer_ids_cannot_consume_a_new_round_poll(self):
+        old_window = object()
+        old_run = object()
+        old_ticket = object()
+        old_context = {"window": old_window, "run": old_run, "round_id": 8}
+        original = dict(
+            context=old_context, run=old_run, window=old_window, round_id=8,
+            timer_id="after#2",
+        )
+
+        def current(**overrides):
+            values = {
+                "current_context": old_context,
+                "current_run": old_run,
+                "current_window": old_window,
+                "current_round_id": 8,
+                "current_timer_id": "after#2",
+                "ticket": old_ticket,
+                "current_ticket": old_ticket,
+            }
+            values.update(overrides)
+            return _practice_poll_ticket_is_current(**{**original, **values})
+
+        self.assertTrue(current())
+        self.assertFalse(current(current_timer_id=None, current_ticket=None))
+
+        # Tk timer IDs may be reused; the new callback ticket and round still differ.
+        new_window = object()
+        new_run = object()
+        new_context = {"window": new_window, "run": new_run, "round_id": 8}
+        self.assertFalse(current(
+            current_context=new_context, current_run=new_run,
+            current_window=new_window, current_timer_id="after#2",
+            current_ticket=object(),
+        ))
+        self.assertFalse(current(current_round_id=9, current_timer_id="after#2"))
+
+    def test_poll_owner_requires_same_context_run_window_and_round(self):
+        window = object()
+        run = object()
+        context = {"window": window, "run": run, "round_id": 2}
+        values = dict(
+            context=context, run=run, window=window, round_id=2,
+            current_context=context, current_run=run, current_window=window,
+            current_round_id=2,
+        )
+        self.assertTrue(_practice_poll_owner_is_current(**values))
+        self.assertFalse(_practice_poll_owner_is_current(
+            **{**values, "current_round_id": 3},
+        ))
 
 
 if __name__ == "__main__":

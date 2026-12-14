@@ -1,5 +1,13 @@
 # Change Log
 
+## 2026-12-14 — First-party offline Practice integration (batch 15, development code only)
+
+- Add a Game Monitor entry for the fixed, first-party Practice child window. Require a clean Monitor scope, explicit process opening, target review, and separate one-round image authorization. Do not reuse ordinary window or display-capture permission.
+- Keep manual Teach, read-only Preview, and PlayStyle Imitate as separate modes. Training, dry, and reserved evaluation starts remain isolated. Evaluation starts require an explicit Imitate choice. Temporal stays unavailable at the practice capture rate, with no automatic strategy fallback.
+- Stage completed manual rows for the existing explicit Teach review and confirmation. Interrupted rows remain review-only. Validate target identity, source generation, model revision, frame age and session timing before display or action; publish terminal state only after the final frame has been displayed and rechecked.
+- Clear the displayed image, retained PhotoImage, Canvas content and active input-focus state after a result while keeping the numeric round summary. Re-enable strategy controls after the Practice run closes. Guard delayed close and poll callbacks by current context, round, timer and one-shot ticket; make repeated close callbacks idempotent. <!-- OpenAI-Codex -->
+- Run `python3.14 -B -I tests/python/test_practice_ui.py -q` (5 tests) and `python3.14 -B -I tests/python/test_scope_preview.py -q` (106 tests). All 111 selected offline tests passed with fake host, synthetic data, and in-memory images. No GUI, child process, external window, real screen, hardware, runner, or workflow was used. <!-- OpenAI-Codex -->
+
 ## 2026-12-14 — Explicit AI request previews and provider gates (batch 14, development code only)
 
 - Freeze one request body in memory before confirmation. Show the selected provider, connection mode, protocol, endpoint and model, exact numeric context JSON, request-body byte size and SHA-256, plus image dimensions, byte size and SHA-256 when an image is included. Send the same body bytes only after the one-request confirmation and current-scope checks. API keys remain in authentication headers and are excluded from the preview and JSON body.

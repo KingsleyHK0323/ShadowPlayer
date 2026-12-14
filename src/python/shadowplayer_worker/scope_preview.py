@@ -2407,6 +2407,76 @@ def target_identity_matches(api, expected, current):
         return False
 
 
+def _practice_model_digest(candidate):
+    """Fingerprint the fixed PlayStyle fields used by one practice session."""
+    import hashlib
+
+    try:
+        ready = candidate.ready is True
+        recorded = tuple(candidate.recorded_samples())
+        trained = tuple(candidate.trained_samples()) if ready else ()
+        data = json.dumps(
+            {
+                "schema": "shadowplayer-practice-playstyle/1",
+                "ready": ready,
+                "recorded_samples": recorded,
+                "trained_samples": trained,
+            },
+            sort_keys=True, separators=(",", ":"),
+            ensure_ascii=True, allow_nan=False,
+        ).encode("utf-8")
+    except Exception as error:
+        raise ValueError("The selected PlayStyle could not be fingerprinted safely") from error
+    if len(data) > 2_000_000:
+        raise ValueError("The selected PlayStyle is outside the bounded practice limit")
+    return hashlib.sha256(data).hexdigest()
+
+
+def _practice_poll_owner_is_current(context, run, window, round_id, *,
+                                    current_context, current_run, current_window,
+                                    current_round_id):
+    """Match one poll callback to the exact live Practice round."""
+    return (
+        context is current_context
+        and run is current_run
+        and window is current_window
+        and context.get("run") is run
+        and context.get("window") is window
+        and type(round_id) is int and round_id > 0
+        and type(current_round_id) is int and current_round_id == round_id
+        and context.get("round_id") == round_id
+    )
+
+
+def _practice_poll_ticket_is_current(context, run, window, round_id, timer_id, *,
+                                     current_context, current_run, current_window,
+                                     current_round_id, current_timer_id,
+                                     ticket, current_ticket):
+    """Reject cancelled, delayed, repeated, or cross-round poll callbacks."""
+    return (
+        ticket is not None and ticket is current_ticket
+        and (
+            (timer_id is None and current_timer_id is None)
+            or (timer_id is not None and timer_id == current_timer_id)
+        )
+        and _practice_poll_owner_is_current(
+            context, run, window, round_id,
+            current_context=current_context, current_run=current_run,
+            current_window=current_window, current_round_id=current_round_id,
+        )
+    )
+
+
+def _practice_close_callback_is_current(context, closed_window, *,
+                                        current_context, current_window):
+    """Only let the currently owned window release its Practice reservation."""
+    return (
+        context is current_context
+        and closed_window is current_window
+        and context.get("window") is closed_window
+    )
+
+
 def authorized_source_is_current(api, target, source_label, application_pid=None):
     """Allow either one selected window or the explicitly selected single display crop."""
     if target is not None:
@@ -3426,6 +3496,12 @@ def main(argv=None, *, _dpi_context_active=False):
         command=lambda: allow(), state="disabled" if ui_test_screen2 else "normal",
     )
     allow_target_button.pack(fill="x", pady=2)
+    practice_button = ttk.Button(
+        target_buttons, text="First-party Practice…",
+        command=lambda: open_first_party_practice(),
+        state="disabled" if ui_test_screen2 else "normal",
+    )
+    practice_button.pack(fill="x", pady=2)
     ttk.Button(target_buttons, text="Privacy & data use…",
                command=lambda: open_about()).pack(fill="x", pady=2)
     ttk.Label(target_panel, text="Capture is limited to this window's client area. Select and allow it before monitoring.",
@@ -3873,6 +3949,14 @@ def main(argv=None, *, _dpi_context_active=False):
     reading_baseline = None
     reading_baseline_scope = None
     model = PlayStyle()
+    practice_window = None
+    practice_run = None
+    practice_context = None
+    practice_generation = 0
+    practice_round_serial = 0
+    practice_poll_after = None
+    practice_poll_ticket = None
+    practice_focus_active = False
     model_source = None
     model_source_category = "unknown"
     temporal_policy = None
@@ -3918,6 +4002,7 @@ def main(argv=None, *, _dpi_context_active=False):
     comparison_busy = False
     comparison_poll_after = None
     imitation_strategy = tk.StringVar(master=root, value="PlayStyle")
+    practice_strategy_value = [imitation_strategy.get()]
     workspace_panel = None
     teach_controller = None
     imitate_controller = None
@@ -4358,11 +4443,16 @@ def main(argv=None, *, _dpi_context_active=False):
         except Exception:
             return False
 
-    def teach_round_comparison_baseline_is_current(baseline, outcome, parent=None):
+    def teach_round_comparison_baseline_is_current(
+            baseline, outcome, parent=None, *, allow_practice_handoff=False):
         """Reject late results unless the exact pre-round learning state is still current."""
+        page_is_current = (
+            active_page == "teach"
+            or (allow_practice_handoff is True and active_page == "monitor")
+        )
         if (baseline is None or baseline is not teach_round_comparison_baseline
                 or outcome is not pending_teach_outcome or pending_teach_stale
-                or teach_round_active or active_page != "teach"
+                or teach_round_active or not page_is_current
                 or teach_round_revision != baseline["revision"]
                 or teach_round_base_revision != baseline["revision"]
                 or getattr(outcome, "base_revision", None) != baseline["revision"]
@@ -4896,6 +4986,7 @@ def main(argv=None, *, _dpi_context_active=False):
         nonlocal teach_round_undo_token, teach_round_undo_revision, teach_round_undo_metadata
         nonlocal teach_round_temporal_selected
         nonlocal teach_round_comparison_baseline
+        stop_active_practice("invalid")
         teach_round_comparison_baseline = None
         if teach_round_revision < MAX_TEACH_ROUND_REVISION:
             teach_round_revision += 1
@@ -4954,7 +5045,7 @@ def main(argv=None, *, _dpi_context_active=False):
             ))
             return None
 
-    def receive_teach_supplement(outcome):
+    def receive_teach_supplement(outcome, *, practice_handoff=False):
         nonlocal teach_round_active, teach_round_active_id, teach_round_base_revision
         nonlocal pending_teach_outcome, pending_teach_plan, pending_teach_stale
         nonlocal teach_round_temporal_selected
@@ -4998,7 +5089,8 @@ def main(argv=None, *, _dpi_context_active=False):
             ))
         elif outcome.completed:
             if not teach_round_comparison_baseline_is_current(
-                    teach_round_comparison_baseline, outcome):
+                    teach_round_comparison_baseline, outcome,
+                    allow_practice_handoff=practice_handoff is True):
                 pending_teach_stale = True
                 teach_round_comparison_baseline = None
                 run_teach_round_ui_update(lambda: teach_round_status.set(
@@ -5863,7 +5955,13 @@ def main(argv=None, *, _dpi_context_active=False):
 
     def update_imitation_strategy_controls():
         temporal_available = temporal_policy is not None
-        temporal_strategy_button.configure(state="normal" if temporal_available else "disabled")
+        practice_active = practice_window is not None
+        playstyle_strategy_button.configure(
+            state="disabled" if practice_active else "normal",
+        )
+        temporal_strategy_button.configure(
+            state=("normal" if temporal_available and not practice_active else "disabled"),
+        )
         if imitation_strategy.get() == "Temporal":
             if temporal_available:
                 imitation_strategy_status.set(
@@ -7542,6 +7640,8 @@ def main(argv=None, *, _dpi_context_active=False):
         status.set("Preview paused. The selected-window authorization remains active until Stop or focus loss.")
 
     def handle_focus_loss(_event=None):
+        if practice_run is not None and practice_run.is_active:
+            stop_active_practice("focus")
         if active_page not in ("monitor", "ai_assist") or (not preview_running and frame is None):
             return
         if not authorized_source_is_current(api, target, source_label):
@@ -7565,6 +7665,7 @@ def main(argv=None, *, _dpi_context_active=False):
         nonlocal target, frame, photo, start, source_label, source_rect, source_size, crop_mode, mask_mode, frame_timestamp
         nonlocal visual_scope_generation, visual_scope_mode, visual_region_mode
         nonlocal visual_scope_time_origin, visual_frame_captured_at_ms, visual_keyboard_focus
+        stop_active_practice("page", close_window=True)
         cancel_pending_region_selection()
         invalidate_screen_review(
             "The source or page changed. Select current visual projects and review bounds again.",
@@ -7612,6 +7713,590 @@ def main(argv=None, *, _dpi_context_active=False):
             status.set(str(error))
         picker["values"] = [f"{t.title}  •  PID {t.pid}  •  {t.handle:#x}" for t in items]
         allow_target_button.configure(state="normal" if items else "disabled")
+
+    def stop_active_practice(reason="stop", *, close_window=False):
+        nonlocal practice_poll_after, practice_poll_ticket
+        context = practice_context
+        run = practice_run
+        if practice_poll_after is not None:
+            try:
+                root.after_cancel(practice_poll_after)
+            except Exception:
+                pass
+            practice_poll_after = None
+        if context is not None and practice_poll_ticket is context.get("poll_ticket"):
+            practice_poll_ticket = None
+            context["poll_ticket"] = None
+            context["poll_timer_id"] = None
+        if run is not None and run.is_active:
+            run.stop(reason)
+        window = practice_window
+        if window is not None and window._phase not in ("complete", "closed"):
+            window.set_stopped("Practice stopped and its one-round permission was revoked.")
+        if close_window and window is not None:
+            window.close()
+        if context is not None and context is practice_context:
+            context["scope_invalidated"] = True
+
+    def schedule_practice_poll(context):
+        nonlocal practice_poll_after, practice_poll_ticket
+        run = context.get("run")
+        window = context.get("window")
+        round_id = context.get("round_id")
+        if (context is not practice_context or run is None
+                or practice_window is not window
+                or run is not practice_run
+                or type(round_id) is not int
+                or context.get("scope_invalidated") is True):
+            return
+        if not run.is_active and not run.has_pending_operation:
+            return
+        if practice_poll_ticket is not None:
+            return
+
+        timer = {"id": None}
+        ticket = object()
+        practice_poll_ticket = ticket
+        context["poll_ticket"] = ticket
+        context["poll_timer_id"] = None
+
+        def poll():
+            nonlocal practice_poll_after, practice_poll_ticket
+            timer_id = timer["id"]
+            if not _practice_poll_ticket_is_current(
+                    context, run, window, round_id, timer_id,
+                    current_context=practice_context,
+                    current_run=practice_run,
+                    current_window=practice_window,
+                    current_round_id=context.get("round_id"),
+                    current_timer_id=practice_poll_after,
+                    ticket=ticket, current_ticket=practice_poll_ticket):
+                return
+            practice_poll_after = None
+            practice_poll_ticket = None
+            context["poll_ticket"] = None
+            context["poll_timer_id"] = None
+            if (not _practice_poll_owner_is_current(
+                    context, run, window, round_id,
+                    current_context=practice_context,
+                    current_run=practice_run,
+                    current_window=practice_window,
+                    current_round_id=context.get("round_id"))
+                    or context.get("scope_invalidated") is True):
+                return
+            try:
+                run.poll()
+                if (not _practice_poll_owner_is_current(
+                        context, run, window, round_id,
+                        current_context=practice_context,
+                        current_run=practice_run,
+                        current_window=practice_window,
+                        current_round_id=context.get("round_id"))
+                        or context.get("scope_invalidated") is True):
+                    return
+                if run.needs_frame:
+                    run.request_frame()
+            except Exception:
+                if (not _practice_poll_owner_is_current(
+                        context, run, window, round_id,
+                        current_context=practice_context,
+                        current_run=practice_run,
+                        current_window=practice_window,
+                        current_round_id=context.get("round_id"))):
+                    return
+                run.stop("unavailable")
+                window.set_stopped(
+                    "Practice stopped after an internal check failed. No action was retried."
+                )
+            if (context is practice_context and practice_run is run
+                    and practice_window is window
+                    and context.get("round_id") == round_id):
+                schedule_practice_poll(context)
+
+        try:
+            timer_id = root.after(25, poll)
+            if (practice_poll_ticket is ticket
+                    and _practice_poll_owner_is_current(
+                        context, run, window, round_id,
+                        current_context=practice_context,
+                        current_run=practice_run,
+                        current_window=practice_window,
+                        current_round_id=context.get("round_id"))):
+                timer["id"] = timer_id
+                practice_poll_after = timer_id
+                context["poll_timer_id"] = timer_id
+            else:
+                try:
+                    root.after_cancel(timer_id)
+                except Exception:
+                    pass
+        except Exception:
+            if (practice_poll_ticket is ticket
+                    and _practice_poll_owner_is_current(
+                        context, run, window, round_id,
+                        current_context=practice_context,
+                        current_run=practice_run,
+                        current_window=practice_window,
+                        current_round_id=context.get("round_id"))):
+                practice_poll_ticket = None
+                context["poll_ticket"] = None
+                context["poll_timer_id"] = None
+                run.stop("unavailable")
+                window.set_stopped(
+                    "Practice polling could not continue. Its permission was revoked."
+                )
+
+    def open_first_party_practice():
+        nonlocal practice_window, practice_run, practice_context
+        nonlocal practice_generation, practice_round_serial, practice_focus_active
+        if ui_test_screen2:
+            status.set("First-party Practice is unavailable in this UI test mode.")
+            return False
+        if active_page != "monitor":
+            status.set("Open Game Monitor before opening first-party Practice.")
+            return False
+        if (target is not None or frame is not None or source_label is not None
+                or preview_running or region_selection_token is not None):
+            status.set(
+                "Stop and clear the current Monitor source and finish any one-shot selection before opening Practice."
+            )
+            return False
+        if practice_window is not None:
+            try:
+                if practice_window.window.winfo_exists():
+                    practice_window.window.lift()
+                    return False
+            except Exception:
+                pass
+            practice_window = None
+        try:
+            if __package__:
+                from . import practice_host as practice_host_module
+                from . import practice_session as practice_session_module
+                from .practice_ui import PracticeRun, PracticeWindow
+            else:
+                import practice_host as practice_host_module
+                import practice_session as practice_session_module
+                from practice_ui import PracticeRun, PracticeWindow
+            model_digest = _practice_model_digest(model)
+        except Exception:
+            status.set("First-party Practice could not load its fixed local modules. No target was opened.")
+            return False
+
+        practice_generation += 1
+        generation = practice_generation
+        strategy_snapshot = practice_strategy_value[0]
+        window_holder = {"window": None}
+        context = {
+            "generation": generation,
+            "visual_scope_generation": visual_scope_generation,
+            "window": None,
+            "run": None,
+            "strategy": strategy_snapshot,
+            "model": model,
+            "model_digest": model_digest,
+            "revision": teach_round_revision,
+            "round_id": None,
+            "baseline": None,
+            "mode": None,
+            "group": None,
+            "index": None,
+            "source": None,
+            "authorized": False,
+            "scope_invalidated": False,
+        }
+        practice_context = context
+        practice_focus_active = False
+
+        def validate_practice_target(host, candidate):
+            try:
+                return (
+                    type(candidate) is Target
+                    and type(host.pid) is int and host.pid > 0
+                    and type(host.hwnd) is int and host.hwnd > 0
+                    and candidate.handle == host.hwnd
+                    and candidate.pid == host.pid
+                    and candidate.thread > 0
+                    and candidate.title == practice_host_module.PRACTICE_WINDOW_TITLE
+                    and candidate.kind == practice_host_module.PRACTICE_WINDOW_CLASS
+                    and candidate.size == practice_host_module.PRACTICE_CLIENT_SIZE
+                    and candidate.geometry is not None
+                )
+            except Exception:
+                return False
+
+        def practice_scope_is_current(request_generation, host, candidate):
+            if (context is not practice_context
+                    or request_generation != generation
+                    or practice_generation != generation
+                    or practice_window is not window_holder["window"]
+                    or practice_run is not context.get("run")
+                    or active_page != "monitor"
+                    or visual_scope_generation != context["visual_scope_generation"]
+                    or target is not None or frame is not None or source_label is not None
+                    or preview_running or region_selection_token is not None
+                    or context.get("scope_invalidated") is True
+                    or practice_strategy_value[0] != strategy_snapshot
+                    or model is not context["model"]
+                    or teach_round_revision != context["revision"]
+                    or not validate_practice_target(host, candidate)
+                    or not foreground_application_is_current(api)):
+                return False
+            run = context.get("run")
+            if run is not None and run.authorized and not practice_focus_active:
+                return False
+            if context.get("mode") == "imitate":
+                if (strategy_snapshot != "PlayStyle" or model.ready is not True
+                        or _practice_model_digest(model) != context["model_digest"]):
+                    return False
+            if context.get("mode") == "teach" and context.get("authorized"):
+                if (not teach_round_active
+                        or teach_round_active_id != context["round_id"]
+                        or teach_round_base_revision != context["revision"]):
+                    return False
+            try:
+                current = api.identify(candidate.handle)
+                return target_identity_matches(api, candidate, current)
+            except Exception:
+                return False
+
+        def on_launch(mode, group, index, source):
+            nonlocal practice_run, practice_round_serial
+            if (context is not practice_context or active_page != "monitor"
+                    or practice_window is not window_holder["window"]
+                    or visual_scope_generation != context["visual_scope_generation"]
+                    or target is not None or frame is not None or source_label is not None
+                    or preview_running or region_selection_token is not None
+                    or practice_strategy_value[0] != strategy_snapshot
+                    or teach_round_revision != context["revision"]
+                    or practice_run is not None):
+                return False
+            if (mode == "teach" and (
+                    teach_round_active or pending_teach_outcome is not None
+                    or teach_round_busy or model.sample_count >= PlayStyle.CAPACITY)):
+                return False
+            if (mode == "imitate" and (
+                    strategy_snapshot != "PlayStyle" or model.ready is not True
+                    or _practice_model_digest(model) != context["model_digest"])):
+                return False
+            if practice_round_serial >= MAX_TEACH_ROUND_REVISION:
+                return False
+            practice_round_serial += 1
+            round_id = practice_round_serial
+            context.update({
+                "round_id": round_id,
+                "mode": mode,
+                "group": group,
+                "index": index,
+                "source": source,
+                "revision": teach_round_revision,
+                "model": model,
+                "model_digest": _practice_model_digest(model),
+            })
+            policy = model if mode == "imitate" or (
+                mode == "preview" and strategy_snapshot == "PlayStyle" and model.ready is True
+            ) else None
+            run = PracticeRun(
+                practice_session_module,
+                host_launcher=lambda session, selected_group, selected_index: (
+                    practice_host_module.PracticeHost.launch(
+                        session, selected_group, selected_index,
+                    )
+                ),
+                identify_target=lambda host: api.identify(host.hwnd),
+                validate_target=validate_practice_target,
+                capture_frame=lambda selected_target: api.render(
+                    selected_target.handle, selected_target.size,
+                ),
+                scope_is_current=practice_scope_is_current,
+                on_ready=lambda selected_target: window_holder["window"].target_ready(selected_target),
+                on_frame=lambda image, observation, state: (
+                    window_holder["window"].show_frame(image, observation, state)
+                ),
+                on_status=lambda text: on_status(text),
+                on_complete=lambda state: on_complete(state),
+                clock=monotonic,
+            )
+            context["run"] = run
+            practice_run = run
+            started = run.launch(
+                mode=mode, group=group, index=index, source=source,
+                generation=generation, round_id=round_id,
+                base_revision=context["revision"], policy=policy,
+            )
+            if started is not True:
+                practice_run = None
+                context["run"] = None
+                return False
+            playstyle_strategy_button.configure(state="disabled")
+            temporal_strategy_button.configure(state="disabled")
+            schedule_practice_poll(context)
+            return True
+
+        def on_authorize():
+            nonlocal teach_round_active, teach_round_active_id
+            nonlocal teach_round_base_revision, teach_round_comparison_baseline
+            run = context.get("run")
+            if (run is None or context is not practice_context
+                    or active_page != "monitor"
+                    or practice_strategy_value[0] != strategy_snapshot
+                    or teach_round_revision != context["revision"]
+                    or practice_focus_active is not True):
+                return False
+            if context["mode"] == "teach":
+                if (teach_round_active or pending_teach_outcome is not None
+                        or teach_round_busy or model.sample_count >= PlayStyle.CAPACITY):
+                    return False
+                try:
+                    baseline = make_teach_round_comparison_baseline()
+                except Exception:
+                    return False
+                if baseline.get("revision") != context["revision"]:
+                    return False
+                context["baseline"] = baseline
+                teach_round_comparison_baseline = baseline
+                teach_round_active = True
+                teach_round_active_id = context["round_id"]
+                teach_round_base_revision = context["revision"]
+                update_teach_supplement_controls()
+            authorized = run.authorize_first_frame() is True
+            if authorized:
+                context["authorized"] = True
+                schedule_practice_poll(context)
+                return True
+            if context["mode"] == "teach" and teach_round_active_id == context["round_id"]:
+                teach_round_active = False
+                teach_round_active_id = None
+                teach_round_base_revision = None
+                if teach_round_comparison_baseline is context["baseline"]:
+                    teach_round_comparison_baseline = None
+                context["baseline"] = None
+                update_teach_supplement_controls()
+            return False
+
+        def on_stop(reason):
+            run = context.get("run")
+            if run is None:
+                context["scope_invalidated"] = True
+                return False
+            context["scope_invalidated"] = True
+            return run.stop(reason)
+
+        def on_focus_changed(active):
+            nonlocal practice_focus_active
+            if context is practice_context:
+                practice_focus_active = active is True
+
+        def release_practice_teach_reservation(owner, round_id, *, status_text=None):
+            nonlocal teach_round_active, teach_round_active_id
+            nonlocal teach_round_base_revision, teach_round_comparison_baseline
+            if (owner is not practice_context
+                    or owner.get("generation") != practice_generation
+                    or owner.get("mode") != "teach"
+                    or type(round_id) is not int
+                    or owner.get("round_id") != round_id
+                    or teach_round_active_id != round_id
+                    or teach_round_active is not True):
+                return False
+            teach_round_active = False
+            teach_round_active_id = None
+            teach_round_base_revision = None
+            if teach_round_comparison_baseline is owner.get("baseline"):
+                teach_round_comparison_baseline = None
+            update_teach_supplement_controls()
+            if type(status_text) is str:
+                run_teach_round_ui_update(lambda: teach_round_status.set(status_text))
+            return True
+
+        def on_status(text):
+            window = window_holder["window"]
+            if context is not practice_context or window is None:
+                return
+            run = context.get("run")
+            if (text == "Practice ended, but its result could not be handed to review. No data was added automatically."
+                    and context.get("mode") == "teach"):
+                release_practice_teach_reservation(
+                    context, context.get("round_id"),
+                    status_text="The Practice result could not be handed to Teach review. The reservation was released; no rows were added.",
+                )
+            if run is not None and run.phase in ("stopped", "complete"):
+                window.set_stopped(text)
+            else:
+                window.set_status(text)
+
+        def on_complete(state):
+            window = window_holder["window"]
+            run = context.get("run")
+            outcome = getattr(state, "outcome", None)
+            current = (
+                context is practice_context
+                and context.get("generation") == generation
+                and practice_generation == generation
+                and context.get("window") is window
+                and window is practice_window
+                and context.get("run") is run
+                and run is practice_run
+                and run is not None
+                and run.state is state
+                and active_page == "monitor"
+                and visual_scope_generation == context["visual_scope_generation"]
+                and target is None and frame is None and source_label is None
+                and not preview_running and region_selection_token is None
+                and teach_round_revision == context["revision"]
+                and model is context["model"]
+            )
+            handed_off = False
+            failure = None
+            try:
+                if current and context.get("mode") == "teach" and outcome is not None:
+                    result = getattr(state, "result", None)
+                    outcome_matches = (
+                        getattr(outcome, "round_id", None) == context.get("round_id")
+                        and getattr(outcome, "base_revision", None) == context["revision"]
+                        and outcome is getattr(state, "outcome", None)
+                        and teach_round_active is True
+                        and teach_round_active_id == context.get("round_id")
+                        and teach_round_base_revision == context["revision"]
+                    )
+                    if getattr(outcome, "completed", None) is True:
+                        handoff_current = (
+                            outcome_matches
+                            and run.phase == "complete"
+                            and getattr(result, "success", None) is True
+                            and getattr(state, "steps", None) == 18
+                            and context.get("authorized") is True
+                            and context.get("scope_invalidated") is not True
+                            and practice_scope_is_current(
+                                generation, run.host, run.target,
+                            ) is True
+                        )
+                        if handoff_current:
+                            handed_off = receive_teach_supplement(
+                                outcome, practice_handoff=True,
+                            ) is True
+                        else:
+                            failure = (
+                                "The completed Practice round no longer matches its authorized Monitor scope. "
+                                "No Teach rows were handed off."
+                            )
+                    elif (outcome_matches and run.phase == "stopped"
+                            and getattr(result, "success", None) is False):
+                        handed_off = receive_teach_supplement(outcome) is True
+                    else:
+                        failure = "The Practice result did not match the current Teach round. No rows were handed off."
+                elif (context is practice_context
+                        and context.get("mode") == "teach"
+                        and teach_round_active_id == context.get("round_id")):
+                    failure = "The Practice callback became stale. Its Teach reservation was released; no rows were added."
+            except Exception:
+                failure = "The Practice result could not be verified for Teach review. No rows were added."
+            finally:
+                if context.get("mode") == "teach" and not handed_off:
+                    release_practice_teach_reservation(
+                        context, context.get("round_id"), status_text=failure,
+                    )
+                if current and window is not None:
+                    try:
+                        window.show_result(state)
+                        if failure is not None:
+                            window.set_status(failure)
+                    except Exception:
+                        if context.get("mode") == "teach":
+                            release_practice_teach_reservation(
+                                context, context.get("round_id"),
+                            )
+
+        def on_close(closed_window):
+            nonlocal practice_window, practice_run, practice_context
+            nonlocal practice_generation, practice_poll_after, practice_poll_ticket
+            nonlocal practice_focus_active
+            if not _practice_close_callback_is_current(
+                    context, closed_window,
+                    current_context=practice_context,
+                    current_window=practice_window):
+                return False
+            closing_run = context.get("run")
+            closing_round_id = context.get("round_id")
+            closing_ticket = context.get("poll_ticket")
+            closing_timer_id = context.get("poll_timer_id")
+            release_practice_teach_reservation(
+                context, context.get("round_id"),
+                status_text=(
+                    "Practice closed before the Teach result was handed off. The reservation was released; no rows were added."
+                ),
+            )
+            if (not _practice_close_callback_is_current(
+                    context, closed_window,
+                    current_context=practice_context,
+                    current_window=practice_window)
+                    or context.get("run") is not closing_run
+                    or context.get("round_id") != closing_round_id):
+                return False
+            if (practice_poll_ticket is closing_ticket
+                    and closing_ticket is not None
+                    and practice_poll_after == closing_timer_id):
+                try:
+                    if closing_timer_id is not None:
+                        root.after_cancel(closing_timer_id)
+                except Exception:
+                    pass
+                if (practice_poll_ticket is closing_ticket
+                        and practice_poll_after == closing_timer_id
+                        and context is practice_context
+                        and closed_window is practice_window
+                        and context.get("run") is closing_run
+                        and context.get("round_id") == closing_round_id):
+                    practice_poll_after = None
+                    practice_poll_ticket = None
+                    context["poll_ticket"] = None
+                    context["poll_timer_id"] = None
+            practice_focus_active = False
+            if practice_window is closed_window:
+                practice_window = None
+            if practice_run is context.get("run"):
+                practice_run = None
+            if practice_context is context:
+                practice_context = None
+                practice_generation += 1
+            update_imitation_strategy_controls()
+            return True
+
+        window = PracticeWindow(
+            root, tk=tk, ttk=ttk, messagebox=messagebox, image_tk=ImageTk,
+            on_launch=on_launch, on_authorize=on_authorize,
+            on_manual_action=lambda action: (
+                context.get("run") is not None
+                and context["run"].submit_manual_action(action) is True
+            ),
+            on_stop=on_stop, on_close=on_close,
+            on_focus_changed=on_focus_changed,
+            playstyle_ready=model.ready is True,
+            temporal_selected=strategy_snapshot == "Temporal",
+            model_digest=model_digest,
+            input_session_factory=InputDeviceSession,
+            joystick_source=JOYSTICK_SOURCES[0],
+            scope_is_current=lambda: practice_scope_is_current(
+                generation, context.get("run").host, context.get("run").target,
+            ) if context.get("run") is not None and context.get("run").authorized else (
+                context is practice_context and practice_generation == generation
+                and active_page == "monitor" and not context.get("scope_invalidated")
+            ),
+            clock=monotonic,
+        )
+        context["window"] = window
+        window_holder["window"] = window
+        practice_window = window
+        return True
+
+    def practice_strategy_changed(*_args):
+        practice_strategy_value[0] = imitation_strategy.get()
+        context = practice_context
+        if (context is not None and context.get("run") is not None
+                and context.get("strategy") != practice_strategy_value[0]
+                and context.get("run").is_active):
+            stop_active_practice("invalid")
+
+    imitation_strategy.trace_add("write", practice_strategy_changed)
 
     def open_external(url):
         try:
@@ -7692,6 +8377,8 @@ def main(argv=None, *, _dpi_context_active=False):
         if active_page == "learning_data" and not workspace_panel.confirm_pending_changes():
             return
         previous_page = active_page
+        if previous_page == "monitor" and page != "monitor":
+            stop_active_practice("page", close_window=True)
         if previous_page == "teach" and page != "teach":
             close_teach_round_dialog()
         if previous_page == "monitor" and page != "monitor":
@@ -7720,6 +8407,7 @@ def main(argv=None, *, _dpi_context_active=False):
             elif action == "clear_scope":
                 clear("Page changed; the selected external scope and retained frame were cleared.")
         active_page = page
+        update_teach_supplement_controls()
         if page in ("monitor", "ai_assist"):
             scope_check_loop.start()
         else:
@@ -10417,6 +11105,7 @@ def main(argv=None, *, _dpi_context_active=False):
         elif active_page == "imitate" and imitate_controller is not None:
             imitate_controller.stop("Imitate stopped with Esc; in-app observation memory was cleared.")
         elif active_page in ("monitor", "ai_assist"):
+            stop_active_practice("escape", close_window=True)
             clear("Escape stopped preview and cleared the selected scope.")
         return "break"
 
@@ -10424,6 +11113,7 @@ def main(argv=None, *, _dpi_context_active=False):
         nonlocal comparison_poll_after
         if not skip_unsaved and not workspace_panel.confirm_pending_changes():
             return
+        stop_active_practice("close", close_window=True)
         close_teach_round_dialog()
         invalidate_comparison_view()
         if comparison_poll_after is not None:
