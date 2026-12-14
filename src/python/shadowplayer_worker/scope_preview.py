@@ -265,7 +265,34 @@ def format_example_removal_status(removed_count, ai_removed, remaining_count,
     return message
 
 
-def format_teach_round_outcome(outcome):
+def _practice_teach_handoff_kind(outcome, result, *, phase, steps,
+                                 context_current, outcome_matches,
+                                 authorized=False, scope_current=False):
+    """Classify only current Practice terminal states that may enter Teach review."""
+    if context_current is not True or outcome_matches is not True:
+        return None
+    if authorized is not True or scope_current is not True:
+        return None
+    completed = getattr(outcome, "completed", None)
+    if (completed is True and phase == "complete"
+            and getattr(result, "success", None) is True
+            and type(steps) is int and steps == 18):
+        return "complete"
+    rows = getattr(outcome, "rows", None)
+    sources = getattr(outcome, "sample_sources", None)
+    if (completed is False and phase == "complete"
+            and getattr(result, "success", None) is False
+            and getattr(result, "reason", None) == "miss"
+            and getattr(result, "steps", None) == 18
+            and type(steps) is int and steps == 18
+            and getattr(outcome, "reason", None) == "stop"
+            and type(rows) is tuple and len(rows) == 18
+            and type(sources) is tuple and len(sources) == 18):
+        return "miss"
+    return None
+
+
+def format_teach_round_outcome(outcome, *, practice_miss=False):
     """Summarize a bounded Teach supplement without changing the active model."""
     round_id = getattr(outcome, "round_id", None)
     base_revision = getattr(outcome, "base_revision", None)
@@ -279,6 +306,10 @@ def format_teach_round_outcome(outcome):
             or len(rows) != len(sources) or type(completed) is not bool
             or type(reason) is not str or not reason):
         raise ValueError("Invalid Teach supplement review data")
+    practice_miss = practice_miss is True
+    if (practice_miss and (completed is not False or reason != "stop"
+                           or len(rows) != 18)):
+        raise ValueError("Invalid Practice miss review data")
 
     source_labels = {
         "manual_keyboard": "keyboard",
@@ -308,16 +339,25 @@ def format_teach_round_outcome(outcome):
     action_summary = ", ".join(
         f"{label} {count}" for label, count in action_counts.items() if count
     ) or "no actions"
-    state = "complete" if completed else f"interrupted ({reason})"
-    eligibility = (
-        "This round can be reviewed for an explicit append."
-        if completed else
-        "This round is inspect-only and cannot be appended."
+    if practice_miss:
+        state = "missed at landing review"
+        eligibility = "This 18-step miss is inspect-only and cannot be appended or trained."
+    else:
+        state = "complete" if completed else f"interrupted ({reason})"
+        eligibility = (
+            "This round can be reviewed for an explicit append."
+            if completed else
+            "This round is inspect-only and cannot be appended."
+        )
+    unchanged = (
+        "The active model and saved rows remain unchanged."
+        if not completed else
+        "The active model and saved rows remain unchanged until explicit confirmation."
     )
     return (
         f"Supplement round {round_id} is {state} with {len(rows)} row(s). "
         f"Sources: {source_summary}. Actions: {action_summary}. "
-        f"{eligibility} The active model and saved rows remain unchanged until confirmation."
+        f"{eligibility} {unchanged}"
     )
 
 
@@ -2576,6 +2616,47 @@ def _practice_model_digest(candidate):
     if len(data) > 2_000_000:
         raise ValueError("The selected PlayStyle is outside the bounded practice limit")
     return hashlib.sha256(data).hexdigest()
+
+
+def _practice_model_runtime_snapshot(candidate):
+    """Capture cheap immutable PlayStyle identities for recurring Practice polls."""
+    ticks = getattr(candidate, "_ticks", None)
+    if ticks is None:
+        raise ValueError("The selected PlayStyle has no verifiable sample store")
+    count = len(ticks)
+    return (
+        candidate.ready is True,
+        candidate.sample_count,
+        candidate.latest_timestamp,
+        getattr(candidate, "_model", None),
+        ticks,
+        ticks[0] if count else None,
+        ticks[-1] if count else None,
+    )
+
+
+def _practice_model_runtime_is_current(candidate, expected):
+    """Check supported PlayStyle API changes without serializing or rebuilding a model."""
+    if type(expected) is not tuple or len(expected) != 7:
+        return False
+    try:
+        ticks = getattr(candidate, "_ticks", None)
+        if ticks is None:
+            return False
+        count = len(ticks)
+        first = ticks[0] if count else None
+        last = ticks[-1] if count else None
+        return (
+            candidate.ready is expected[0]
+            and candidate.sample_count == expected[1]
+            and candidate.latest_timestamp == expected[2]
+            and getattr(candidate, "_model", None) is expected[3]
+            and ticks is expected[4]
+            and first is expected[5]
+            and last is expected[6]
+        )
+    except Exception:
+        return False
 
 
 def _practice_poll_owner_is_current(context, run, window, round_id, *,
@@ -5240,6 +5321,12 @@ def main(argv=None, *, _dpi_context_active=False):
                 "The rows can only be reviewed and discarded."
             ))
             return None
+        if getattr(outcome, "completed", None) is not True:
+            pending_teach_plan = None
+            run_teach_round_ui_update(lambda: teach_round_preview.set(
+                "This Teach result is for inspection and discard only; incomplete or missed rounds cannot be appended."
+            ))
+            return None
         try:
             state = current_teach_round_state()
             plan = prepare_round_append(
@@ -5257,7 +5344,8 @@ def main(argv=None, *, _dpi_context_active=False):
             ))
             return None
 
-    def receive_teach_supplement(outcome, *, practice_handoff=False):
+    def receive_teach_supplement(outcome, *, practice_handoff=False,
+                                 practice_miss=False):
         nonlocal teach_round_active, teach_round_active_id, teach_round_base_revision
         nonlocal pending_teach_outcome, pending_teach_plan, pending_teach_stale
         nonlocal teach_round_temporal_selected
@@ -5279,7 +5367,9 @@ def main(argv=None, *, _dpi_context_active=False):
         invalidate_teach_round_comparison("A new Teach round result replaced the previous comparison.")
         run_teach_round_ui_update(lambda: teach_round_temporal_choice.set(False))
         try:
-            outcome_text = format_teach_round_outcome(outcome)
+            outcome_text = format_teach_round_outcome(
+                outcome, practice_miss=practice_miss,
+            )
         except (ValueError, TypeError, AttributeError):
             pending_teach_stale = True
             run_teach_round_ui_update(lambda: teach_round_status.set(
@@ -5324,12 +5414,20 @@ def main(argv=None, *, _dpi_context_active=False):
                 ))
         else:
             teach_round_comparison_baseline = None
-            run_teach_round_ui_update(lambda: teach_round_status.set(
-                "The supplement was interrupted. Its rows are review-only and will not be added automatically."
-            ))
-            run_teach_round_ui_update(lambda: teach_round_preview.set(
-                outcome_text + "\nThe existing model and all saved rows remain unchanged."
-            ))
+            if practice_miss is True:
+                run_teach_round_ui_update(lambda: teach_round_status.set(
+                    "Practice missed at landing review. Its 18 manual actions are pending inspection only; no rows were added."
+                ))
+                run_teach_round_ui_update(lambda: teach_round_preview.set(
+                    outcome_text + "\nInspect or discard these rows. They cannot be appended or trained."
+                ))
+            else:
+                run_teach_round_ui_update(lambda: teach_round_status.set(
+                    "The supplement was interrupted. Its rows are review-only and will not be added automatically."
+                ))
+                run_teach_round_ui_update(lambda: teach_round_preview.set(
+                    outcome_text + "\nThe existing model and all saved rows remain unchanged."
+                ))
         teach_round_base_revision = outcome.base_revision
         update_teach_supplement_controls()
         return True
@@ -5566,7 +5664,10 @@ def main(argv=None, *, _dpi_context_active=False):
         )
         teach_round_comparison_button.pack(side="left", padx=(0, 6))
         teach_round_commit_button = ttk.Button(
-            controls, text="Confirm append", style="Accent.TButton",
+            controls,
+            text=("Confirm append" if outcome.completed
+                  else "Append unavailable (inspect only)"),
+            style="Accent.TButton",
             command=lambda item=outcome, owner=dialog:
                 confirm_teach_supplement_append(item, owner), state="disabled",
         )
@@ -8090,12 +8191,27 @@ def main(argv=None, *, _dpi_context_active=False):
             if __package__:
                 from . import practice_host as practice_host_module
                 from . import practice_session as practice_session_module
-                from .practice_ui import PracticeRun, PracticeWindow
+                from .practice_ui import (
+                    PracticeRun, PracticeWindow,
+                    validate_keyboard_practice_data,
+                )
+                try:
+                    from .practice_keyboard import KeyboardPracticePolicy
+                except ImportError:
+                    KeyboardPracticePolicy = None
             else:
                 import practice_host as practice_host_module
                 import practice_session as practice_session_module
-                from practice_ui import PracticeRun, PracticeWindow
+                from practice_ui import (
+                    PracticeRun, PracticeWindow,
+                    validate_keyboard_practice_data,
+                )
+                try:
+                    from practice_keyboard import KeyboardPracticePolicy
+                except ImportError:
+                    KeyboardPracticePolicy = None
             model_digest = _practice_model_digest(model)
+            model_runtime_snapshot = _practice_model_runtime_snapshot(model)
         except Exception:
             status.set("First-party Practice could not load its fixed local modules. No target was opened.")
             return False
@@ -8112,6 +8228,7 @@ def main(argv=None, *, _dpi_context_active=False):
             "strategy": strategy_snapshot,
             "model": model,
             "model_digest": model_digest,
+            "model_runtime_snapshot": model_runtime_snapshot,
             "revision": teach_round_revision,
             "round_id": None,
             "baseline": None,
@@ -8124,6 +8241,66 @@ def main(argv=None, *, _dpi_context_active=False):
         }
         practice_context = context
         practice_focus_active = False
+
+        def current_keyboard_snapshot():
+            if strategy_snapshot != "PlayStyle":
+                return (
+                    False,
+                    "Select PlayStyle manually before choosing the experimental keyboard policy.",
+                    (), (), None,
+                )
+            return validate_keyboard_practice_data(
+                model, tuple(review_examples), ai_reviews.records,
+                active_teach=(teach_round_active is True or teach_round_busy is True),
+                pending_teach=(pending_teach_outcome is not None
+                               or pending_teach_plan is not None
+                               or pending_teach_stale is True),
+                ai_pending=(ai_worker_busy is True or ai_review_busy is True
+                            or ai_active_mailbox is not None
+                            or (ai_inspection is not None and ai_reviewed is not True)
+                            or (ai_result_request_token is not None and ai_reviewed is not True)),
+            )
+
+        keyboard_snapshot = current_keyboard_snapshot()
+        keyboard_available = (
+            KeyboardPracticePolicy is not None
+            and callable(getattr(KeyboardPracticePolicy, "fit", None))
+            and keyboard_snapshot[0] is True
+        )
+        keyboard_reason = (
+            keyboard_snapshot[1] if keyboard_snapshot[0] is not True
+            else "The experimental keyboard classifier is not available in this build."
+        )
+
+        def practice_model_is_current():
+            return (
+                model is context["model"]
+                and teach_round_revision == context["revision"]
+                and _practice_model_runtime_is_current(
+                    model, context["model_runtime_snapshot"],
+                )
+            )
+
+        def keyboard_runtime_binding_is_current():
+            try:
+                bound_examples = context.get("keyboard_examples_ref")
+                bound_ledger = context.get("keyboard_ledger_ref")
+                if (context.get("keyboard_binding") is None
+                        or bound_examples is None or review_examples is not bound_examples
+                        or bound_ledger is None or ai_reviews is not bound_ledger
+                        or tuple(ai_reviews.records) != context.get("keyboard_ledger_records")
+                        or not practice_model_is_current()
+                        or teach_round_active is True or teach_round_busy is True
+                        or pending_teach_outcome is not None
+                        or pending_teach_plan is not None or pending_teach_stale is True
+                        or ai_worker_busy is True or ai_review_busy is True
+                        or ai_active_mailbox is not None
+                        or (ai_inspection is not None and ai_reviewed is not True)
+                        or (ai_result_request_token is not None and ai_reviewed is not True)):
+                    return False
+                return True
+            except Exception:
+                return False
 
         def validate_practice_target(host, candidate):
             try:
@@ -8164,7 +8341,18 @@ def main(argv=None, *, _dpi_context_active=False):
                 return False
             if context.get("mode") == "imitate":
                 if (strategy_snapshot != "PlayStyle" or model.ready is not True
-                        or _practice_model_digest(model) != context["model_digest"]):
+                        or not practice_model_is_current()):
+                    return False
+            if context.get("policy_kind") == "play_style":
+                if (context.get("policy") is not model
+                        or not practice_model_is_current()
+                        or context.get("policy_digest") != context.get("model_digest")):
+                    return False
+            if context.get("policy_kind") == "keyboard_tree":
+                policy = context.get("policy")
+                if (not keyboard_runtime_binding_is_current()
+                        or getattr(policy, "ready", False) is not True
+                        or getattr(policy, "sha256", None) != context.get("policy_digest")):
                     return False
             if context.get("mode") == "teach" and context.get("authorized"):
                 if (not teach_round_active
@@ -8179,8 +8367,9 @@ def main(argv=None, *, _dpi_context_active=False):
 
         def on_launch(mode, group, index, source):
             nonlocal practice_run, practice_round_serial
+            window = window_holder["window"]
             if (context is not practice_context or active_page != "monitor"
-                    or practice_window is not window_holder["window"]
+                    or practice_window is not window
                     or visual_scope_generation != context["visual_scope_generation"]
                     or target is not None or frame is not None or source_label is not None
                     or preview_running or region_selection_token is not None
@@ -8192,9 +8381,91 @@ def main(argv=None, *, _dpi_context_active=False):
                     teach_round_active or pending_teach_outcome is not None
                     or teach_round_busy or model.sample_count >= PlayStyle.CAPACITY)):
                 return False
-            if (mode == "imitate" and (
-                    strategy_snapshot != "PlayStyle" or model.ready is not True
-                    or _practice_model_digest(model) != context["model_digest"])):
+            selected_policy = getattr(window, "selected_policy", "play_style")
+            policy = None
+            policy_kind = "none"
+            policy_name = "No prepared strategy"
+            policy_digest = None
+            policy_samples = 0
+            keyboard_binding = None
+            keyboard_rows = ()
+            keyboard_sources = ()
+            if mode == "teach":
+                policy_name = "Manual Teach"
+            elif selected_policy == "keyboard_tree":
+                if (mode not in ("preview", "imitate")
+                        or group == "evaluation"
+                        or strategy_snapshot != "PlayStyle"
+                        or KeyboardPracticePolicy is None):
+                    if window is not None:
+                        window.set_launch_error(
+                            "The experimental keyboard policy is unavailable for this mode, strategy, or reserved evaluation start."
+                        )
+                    return False
+                eligibility = current_keyboard_snapshot()
+                if eligibility[0] is not True:
+                    window.set_launch_error(
+                        "The experimental keyboard policy is no longer eligible: " + eligibility[1]
+                    )
+                    return False
+                try:
+                    candidate_policy = KeyboardPracticePolicy.fit(
+                        eligibility[2], sample_sources=eligibility[3],
+                    )
+                    candidate_digest = candidate_policy.sha256
+                    if (getattr(candidate_policy, "ready", False) is not True
+                            or type(candidate_digest) is not str
+                            or len(candidate_digest) != 64
+                            or any(ch not in "0123456789abcdef" for ch in candidate_digest)
+                            or getattr(candidate_policy, "sample_count", None) != len(eligibility[2])):
+                        raise ValueError("The experimental policy fingerprint did not match its source rows")
+                except Exception:
+                    window.set_launch_error(
+                        "The experimental keyboard policy could not be built from the verified frozen rows. No fallback was selected."
+                    )
+                    return False
+                policy = candidate_policy
+                policy_kind = "keyboard_tree"
+                policy_name = "Keyboard decision tree (experimental)"
+                policy_digest = candidate_digest
+                policy_samples = candidate_policy.sample_count
+                keyboard_binding = eligibility[4]
+                keyboard_rows = eligibility[2]
+                keyboard_sources = eligibility[3]
+            elif selected_policy == "play_style":
+                if strategy_snapshot != "PlayStyle":
+                    window.set_launch_error(
+                        "PlayStyle is not the selected strategy. Change the app strategy manually; no fallback is used."
+                    )
+                    return False
+                if mode == "imitate" and (
+                        model.ready is not True
+                        or not practice_model_is_current()):
+                    window.set_launch_error("The selected PlayStyle is not ready or its fingerprint changed.")
+                    return False
+                if model.ready is True or mode == "preview":
+                    policy = model
+                    policy_kind = "play_style"
+                    policy_name = (
+                        "PlayStyle" if model.ready is True
+                        else "PlayStyle not trained"
+                    )
+                    policy_digest = context["model_digest"]
+                    policy_samples = model.sample_count
+                elif mode == "preview":
+                    policy_name = "PlayStyle not trained"
+                else:
+                    policy_name = "No trained PlayStyle strategy"
+            elif selected_policy == "none" and mode == "preview":
+                if strategy_snapshot == "Temporal":
+                    policy_name = "Temporal selected; no compatible Practice policy"
+                else:
+                    policy_name = "No prepared strategy"
+            else:
+                if window is not None:
+                    window.set_launch_error(
+                        "Imitation requires an explicitly selected, eligible policy. No fallback was selected."
+                    )
                 return False
             if practice_round_serial >= MAX_TEACH_ROUND_REVISION:
                 return False
@@ -8208,11 +8479,29 @@ def main(argv=None, *, _dpi_context_active=False):
                 "source": source,
                 "revision": teach_round_revision,
                 "model": model,
-                "model_digest": _practice_model_digest(model),
+                "model_digest": model_digest,
+                "policy_kind": policy_kind,
+                "policy_name": policy_name,
+                "policy": policy,
+                "policy_digest": policy_digest,
+                "policy_samples": policy_samples,
+                "keyboard_binding": keyboard_binding,
+                "keyboard_rows": keyboard_rows,
+                "keyboard_sources": keyboard_sources,
+                "keyboard_examples_ref": (
+                    review_examples if selected_policy == "keyboard_tree" else None
+                ),
+                "keyboard_ledger_ref": (
+                    ai_reviews if selected_policy == "keyboard_tree" else None
+                ),
+                "keyboard_ledger_records": (
+                    tuple(ai_reviews.records) if selected_policy == "keyboard_tree" else None
+                ),
             })
-            policy = model if mode == "imitate" or (
-                mode == "preview" and strategy_snapshot == "PlayStyle" and model.ready is True
-            ) else None
+            if window is not None:
+                window.set_policy_identity(
+                    policy_name, policy_digest, policy_samples,
+                )
             run = PracticeRun(
                 practice_session_module,
                 host_launcher=lambda session, selected_group, selected_index: (
@@ -8375,25 +8664,43 @@ def main(argv=None, *, _dpi_context_active=False):
                         and teach_round_active_id == context.get("round_id")
                         and teach_round_base_revision == context["revision"]
                     )
+                    miss_authorized = (
+                        context.get("authorized") is True
+                        and context.get("scope_invalidated") is not True
+                    )
+                    miss_scope_current = False
+                    if current and outcome_matches and miss_authorized:
+                        miss_scope_current = practice_scope_is_current(
+                            generation, run.host, run.target,
+                        ) is True
+                    handoff_kind = _practice_teach_handoff_kind(
+                        outcome, result, phase=run.phase,
+                        steps=getattr(state, "steps", None),
+                        context_current=current,
+                        outcome_matches=outcome_matches,
+                        authorized=miss_authorized,
+                        scope_current=miss_scope_current,
+                    )
                     if getattr(outcome, "completed", None) is True:
-                        handoff_current = (
-                            outcome_matches
-                            and run.phase == "complete"
-                            and getattr(result, "success", None) is True
-                            and getattr(state, "steps", None) == 18
-                            and context.get("authorized") is True
-                            and context.get("scope_invalidated") is not True
-                            and practice_scope_is_current(
-                                generation, run.host, run.target,
-                            ) is True
-                        )
-                        if handoff_current:
+                        if handoff_kind == "complete":
                             handed_off = receive_teach_supplement(
                                 outcome, practice_handoff=True,
                             ) is True
                         else:
                             failure = (
                                 "The completed Practice round no longer matches its authorized Monitor scope. "
+                                "No Teach rows were handed off."
+                            )
+                    elif (getattr(outcome, "completed", None) is False
+                            and run.phase == "complete"
+                            and getattr(result, "reason", None) == "miss"):
+                        if handoff_kind == "miss":
+                            handed_off = receive_teach_supplement(
+                                outcome, practice_handoff=True, practice_miss=True,
+                            ) is True
+                        else:
+                            failure = (
+                                "The missed Practice round no longer matches its authorized Monitor scope. "
                                 "No Teach rows were handed off."
                             )
                     elif (outcome_matches and run.phase == "stopped"
@@ -8490,6 +8797,12 @@ def main(argv=None, *, _dpi_context_active=False):
             playstyle_ready=model.ready is True,
             temporal_selected=strategy_snapshot == "Temporal",
             model_digest=model_digest,
+            selected_strategy=strategy_snapshot,
+            keyboard_policy_available=keyboard_available,
+            keyboard_policy_reason=keyboard_reason,
+            keyboard_policy_samples=(len(keyboard_snapshot[2])
+                                     if keyboard_snapshot[0] is True else 0),
+            playstyle_samples=model.sample_count,
             input_session_factory=InputDeviceSession,
             joystick_source=JOYSTICK_SOURCES[0],
             scope_is_current=lambda: practice_scope_is_current(

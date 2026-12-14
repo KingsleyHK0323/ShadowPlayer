@@ -1,6 +1,7 @@
 """Pure state transitions for the first-party offline practice candidate.
 
 OpenAI-Codex_beta_practice_session
+B17 integration: OpenAI-Codex
 """
 
 from __future__ import annotations
@@ -45,7 +46,8 @@ EVALUATION_STARTS = (
 )
 
 _SUPPORT_REASONS = frozenset({
-    "supported", "untrained", "insufficient_support", "conflicting_actions",
+    "supported", "no_strategy", "untrained", "insufficient_support",
+    "conflicting_actions",
 })
 _STOP_REASONS = frozenset({
     "stop", "escape", "focus", "page", "unavailable", "capture",
@@ -130,6 +132,7 @@ class PracticeRoundResult:
     elapsed_ms: int
     distance: int | None
     suggestion: int | float | None
+    suggestion_reason: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -323,7 +326,7 @@ def _expired(state, now_ms):
 
 def _support_action(policy, observation):
     if policy is None:
-        return None, "untrained"
+        return None, "no_strategy"
     reason_predictor = getattr(policy, "predict_supported_with_reason", None)
     if callable(reason_predictor):
         response = reason_predictor(observation.dx, observation.dy)
@@ -349,7 +352,7 @@ def _support_action(policy, observation):
 
 
 def _result(state, *, success, reason, now_ms, distance=None,
-            suggestion=None):
+            suggestion=None, suggestion_reason=None):
     return PracticeRoundResult(
         success=bool(success),
         reason=reason,
@@ -357,6 +360,7 @@ def _result(state, *, success, reason, now_ms, distance=None,
         elapsed_ms=now_ms - state.started_at_ms,
         distance=distance,
         suggestion=suggestion,
+        suggestion_reason=suggestion_reason,
     )
 
 
@@ -384,10 +388,11 @@ def _outcome_for(state, result):
 
 
 def _finish(state, *, success, reason, now_ms, distance=None,
-            suggestion=None):
+            suggestion=None, suggestion_reason=None):
     result = _result(
         state, success=success, reason=reason, now_ms=now_ms,
         distance=distance, suggestion=suggestion,
+        suggestion_reason=suggestion_reason,
     )
     outcome = _outcome_for(state, result)
     return _replace_state(
@@ -453,10 +458,10 @@ def observe_authorized_frame(state, observation, policy=None, *, now_ms):
     if state.mode == "preview":
         if observation.frame_id != 0:
             raise PracticeError("Preview mode accepts only its first frame")
-        suggestion, _reason = _support_action(policy, observation)
+        suggestion, support_reason = _support_action(policy, observation)
         return _finish(
             updated, success=False, reason="preview", now_ms=now_ms,
-            suggestion=suggestion,
+            suggestion=suggestion, suggestion_reason=support_reason,
         )
 
     if observation.frame_id == MAX_STEPS:

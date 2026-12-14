@@ -8,6 +8,13 @@
 - Keep prior masked images and comparison summaries on-device and outside the prepared request body. State this boundary in the confirmation. Keep same-field numeric conflict checks conservative and limited to manual review.
 - Run `python3.14 -B -I tests/python/test_scope_preview.py -q` (113 tests) and `python3.14 -B -I tests/python/test_scope_reading.py -q` (26 tests). All 139 focused offline tests passed with synthetic images, values, and an in-memory fake transport. No GUI, real screen, external AI service, runner, or workflow was used. <!-- OpenAI-Codex -->
 
+## 2026-12-15 — First-party Practice result clarity and opt-in keyboard policy (#35 B17, development code only)
+
+- Route a current, authorized 18-step Practice landing miss to pending Teach inspection and discard only. It cannot be appended, trained, or treated as a successful round. Stale scope, changed round identity, revoked authorization, and incomplete step counts remain rejected.
+- Clarify Preview completion, read-only behavior, neutral zero suggestions, and unavailable-policy reasons. Show readable input sources and mark policy fingerprints not applicable when no policy is used. Remove the duplicate Imitate start line.
+- Keep the experimental keyboard decision tree opt-in and limited to eligible non-evaluation Preview or Imitate rounds. Preserve the default strategy, model fingerprint and no-fallback behavior.
+- Run the four focused offline suites: `test_practice_session.py` (19), `test_practice_ui.py` (17), `test_scope_preview.py` (117), and the frozen `test_practice_keyboard.py` (19). All 172 selected tests passed with synthetic data and fake interfaces. No GUI, child process, real screen, physical input, game, live model, network, runner, or workflow was used. <!-- OpenAI-Codex -->
+
 ## 2026-12-14 — First-party offline Practice integration (batch 15, development code only)
 
 - Add a Game Monitor entry for the fixed, first-party Practice child window. Require a clean Monitor scope, explicit process opening, target review, and separate one-round image authorization. Do not reuse ordinary window or display-capture permission.

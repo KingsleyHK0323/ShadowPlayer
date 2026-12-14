@@ -1,6 +1,7 @@
 """Offline tests for the first-party practice session state machine.
 
 OpenAI-Codex_beta_practice_session
+B17 regression updates: OpenAI-Codex
 """
 
 from __future__ import annotations
@@ -102,14 +103,17 @@ class UncertainPolicy:
         raise AssertionError("There must be no teacher or legacy fallback")
 
 
-def run_teach_round(*, success=True, source="manual_pointer"):
+def run_teach_round(*, success=True, source="manual_pointer", landing_distance=None):
     started = 2_000
     state = begin_session(
         generation=5, mode="teach", started_at_ms=started,
         round_id=22, base_revision=4, source=source,
     )
     paddle_x = 300
-    ball_x = 300 if success else 380
+    ball_x = (
+        300 + landing_distance
+        if landing_distance is not None else 300 if success else 380
+    )
     for frame_id in range(MAX_STEPS):
         now = started + frame_id * 250
         frame_observation = observe(
@@ -345,6 +349,29 @@ class PracticeSessionTests(unittest.TestCase):
         self.assertEqual(state.outcome.reason, "stop")
         plan = prepare_round_append(
             RoundState(4, PlayStyle(), None, ()), state.outcome, False,
+        )
+        self.assertFalse(plan.committable)
+        self.assertEqual(plan.state.play_style.sample_count, 0)
+
+    def test_landing_distance_32_completes_and_33_misses_with_inspect_only_rows(self):
+        caught = run_teach_round(landing_distance=32)
+        missed = run_teach_round(landing_distance=33)
+
+        self.assertEqual(caught.result.distance, 32)
+        self.assertTrue(caught.result.success)
+        self.assertTrue(caught.outcome.completed)
+        self.assertEqual(caught.outcome.reason, "complete")
+        self.assertEqual(len(caught.outcome.rows), MAX_STEPS)
+
+        self.assertEqual(missed.result.distance, 33)
+        self.assertEqual(missed.result.reason, "miss")
+        self.assertFalse(missed.result.success)
+        self.assertEqual(missed.steps, MAX_STEPS)
+        self.assertFalse(missed.outcome.completed)
+        self.assertEqual(missed.outcome.reason, "stop")
+        self.assertEqual(len(missed.outcome.rows), MAX_STEPS)
+        plan = prepare_round_append(
+            RoundState(4, PlayStyle(), None, ()), missed.outcome, False,
         )
         self.assertFalse(plan.committable)
         self.assertEqual(plan.state.play_style.sample_count, 0)

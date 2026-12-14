@@ -6,6 +6,7 @@ OpenAI-Codex
 from __future__ import annotations
 
 from copy import deepcopy
+from hashlib import sha256
 from queue import Empty, Full, Queue
 from threading import BoundedSemaphore, Event, Lock, Thread
 from time import monotonic
@@ -25,13 +26,31 @@ _ALLOWED_SOURCES = {
 _MAX_IN_FLIGHT_MS = 450
 _CAPTURE_INTERVAL_MS = 250
 _MAX_SESSION_MS = 30_000
+_KEYBOARD_POLICY_NAME = "Keyboard decision tree (experimental)"
 
 
 def _clock_milliseconds(clock):
-    value = clock()
-    if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+    value = _clock_seconds(clock)
+    try:
+        milliseconds = value * 1000
+        if not math.isfinite(milliseconds):
+            raise ValueError
+    except (OverflowError, TypeError, ValueError):
         raise ValueError("The monotonic clock is unavailable")
-    return int(value * 1000)
+    return int(milliseconds)
+
+
+def _clock_seconds(clock):
+    value = clock()
+    if type(value) not in (int, float):
+        raise ValueError("The monotonic clock is unavailable")
+    try:
+        value = float(value)
+    except (OverflowError, TypeError, ValueError) as error:
+        raise ValueError("The monotonic clock is unavailable") from error
+    if not math.isfinite(value) or value < 0:
+        raise ValueError("The monotonic clock is unavailable")
+    return value
 
 
 def _close_image(image):
@@ -41,6 +60,279 @@ def _close_image(image):
             close()
         except Exception:
             pass
+
+
+def _keyboard_number(value, minimum, maximum):
+    """Return a bounded normalized number, rejecting bools and overflow."""
+    if type(value) not in (int, float):
+        return None
+    try:
+        normalized = float(value)
+    except (OverflowError, TypeError, ValueError):
+        return None
+    if not math.isfinite(normalized) or not minimum <= normalized <= maximum:
+        return None
+    return normalized
+
+
+def _keyboard_row(row):
+    if type(row) not in (tuple, list) or len(row) != 4:
+        return None
+    timestamp = _keyboard_number(row[0], 0, 3600)
+    dx = _keyboard_number(row[1], -480, 480)
+    dy = _keyboard_number(row[2], 0, 300)
+    action = row[3]
+    if (timestamp is None or dx is None or dy is None
+            or type(action) is not int or action not in (-1, 0, 1)):
+        return None
+    return (timestamp, dx, dy, action)
+
+
+def _valid_review_identifier(value):
+    return (
+        type(value) is str and 0 < len(value) <= 256
+        and all(ord(character) >= 32 and ord(character) != 127 for character in value)
+    )
+
+
+def _keyboard_ledger_snapshot(records):
+    """Validate bounded historical review metadata without treating it as current rows."""
+    if len(records) > 64:
+        return None
+    snapshot = []
+    for record in records:
+        action = getattr(record, "action", None)
+        accepted = getattr(record, "accepted", None)
+        reason = getattr(record, "reason", None)
+        confidence = _keyboard_number(getattr(record, "confidence", None), 0, 1)
+        suggestion_reason = getattr(record, "suggestion_reason", None)
+        provider_mode = getattr(record, "provider_mode", None)
+        provider = getattr(record, "provider", None)
+        model_name = getattr(record, "model", None)
+        training_label_added = getattr(record, "training_label_added", None)
+        if (
+            type(action) is not str or not 0 < len(action) <= 64
+            or type(accepted) is not bool
+            or type(reason) is not str or len(reason) > 500
+            or confidence is None
+            or type(suggestion_reason) is not str or len(suggestion_reason) > 1000
+            or type(provider_mode) is not str or provider_mode not in ("local", "cloud")
+            or type(provider) is not str or not 0 < len(provider) <= 64
+            or type(model_name) is not str or not 0 < len(model_name) <= 128
+            or type(training_label_added) is not bool
+            or (training_label_added and not accepted)
+        ):
+            return None
+        snapshot.append((
+            action, accepted, reason, confidence, suggestion_reason,
+            provider_mode, provider, model_name, training_label_added,
+        ))
+    return tuple(snapshot)
+
+
+def validate_keyboard_practice_data(
+        model, examples, ledger_records, *, active_teach=False,
+        pending_teach=False, ai_pending=False):
+    """Validate a frozen, keyboard-only PlayStyle snapshot for the opt-in tree."""
+    if active_teach is True or pending_teach is True:
+        return False, "A Teach round or pending Teach review must be cleared first.", (), (), None
+    if ai_pending is True:
+        return False, "A pending AI result or review must be resolved first.", (), (), None
+    try:
+        if getattr(model, "ready", False) is not True:
+            return False, "PlayStyle is not trained and frozen.", (), (), None
+        recorded = tuple(model.recorded_samples())
+        trained = tuple(model.trained_samples())
+        examples = tuple(examples)
+        ledger_records = tuple(ledger_records)
+    except Exception:
+        return False, "The model, reviewed rows, or review ledger could not be verified.", (), (), None
+    if not 12 <= len(trained) <= 2048 or len(recorded) != len(trained):
+        return False, "Recorded and frozen model rows do not match the supported 12–2,048 row range.", (), (), None
+    if len(examples) != len(trained) or len(ledger_records) > 64:
+        return False, "Reviewed row provenance or the bounded review ledger is out of sync.", (), (), None
+    sources = []
+    typed_rows = []
+    example_rows = []
+    example_ids = set()
+    previous_recorded_time = None
+    previous_trained_time = None
+    for index, (row, example) in enumerate(zip(trained, examples)):
+        recorded_row = recorded[index]
+        try:
+            source = getattr(example, "source_category", None)
+            example_row = getattr(example, "row", None)
+            example_id = getattr(example, "example_id", None)
+        except Exception:
+            return False, "Reviewed keyboard row provenance could not be read.", (), (), None
+        if type(source) is not str or source != "manual_keyboard":
+            return False, "Every frozen row must come from a manually recorded keyboard action.", (), (), None
+        recorded_normalized = _keyboard_row(recorded_row)
+        trained_normalized = _keyboard_row(row)
+        example_normalized = _keyboard_row(example_row)
+        if (recorded_normalized is None or trained_normalized is None
+                or example_normalized is None):
+            return False, f"Recorded, frozen, or reviewed row {index + 1} has invalid values or types.", (), (), None
+        if (not _valid_review_identifier(example_id) or example_id in example_ids):
+            return False, "Reviewed example identifiers must be valid and unique.", (), (), None
+        example_ids.add(example_id)
+        if (recorded_normalized != trained_normalized
+                or trained_normalized != example_normalized):
+            return False, f"Reviewed provenance differs from frozen row {index + 1}.", (), (), None
+        if (previous_recorded_time is not None
+                and recorded_normalized[0] < previous_recorded_time):
+            return False, "Recorded keyboard row times must be nondecreasing.", (), (), None
+        if (previous_trained_time is not None
+                and trained_normalized[0] < previous_trained_time):
+            return False, "Frozen keyboard row times must be nondecreasing.", (), (), None
+        previous_recorded_time = recorded_normalized[0]
+        previous_trained_time = trained_normalized[0]
+        sources.append(source)
+        typed_rows.append(tuple(row))
+        example_rows.append(tuple(example_row))
+    try:
+        ledger_snapshot = _keyboard_ledger_snapshot(ledger_records)
+    except Exception:
+        ledger_snapshot = None
+    if ledger_snapshot is None:
+        return False, "A review ledger entry could not be verified.", (), (), None
+    binding_payload = {
+        "schema": "shadowplayer-practice-keyboard-source/1",
+        "rows": [[(type(value).__name__, value) for value in row] for row in typed_rows],
+        "examples": [
+            {
+                "id": getattr(example, "example_id", None),
+                "row": [
+                    (type(value).__name__, value)
+                    for value in example_rows[index]
+                ],
+            }
+            for index, example in enumerate(examples)
+        ],
+        "sources": sources,
+        "ledger": ledger_snapshot,
+    }
+    try:
+        import json
+        encoded = json.dumps(
+            binding_payload, sort_keys=True, separators=(",", ":"),
+            ensure_ascii=True, allow_nan=False,
+        ).encode("ascii")
+    except (TypeError, ValueError, OverflowError):
+        return False, "The keyboard-only source snapshot could not be fingerprinted safely.", (), (), None
+    return True, "Ready for explicit per-round selection.", tuple(typed_rows), tuple(sources), sha256(encoded).hexdigest()
+
+
+def _action_text(action):
+    if action is None:
+        return "no action"
+    if type(action) is int:
+        label = {-1: "left", 0: "neutral", 1: "right"}.get(action)
+        return f"{label} ({action})" if label is not None else f"{action}"
+    if type(action) is float and math.isfinite(action):
+        label = "neutral" if action == 0 else "left" if action < 0 else "right"
+        return f"{label} ({action:+.3f}, continuous)"
+    return "unavailable"
+
+
+def _support_reason_text(reason):
+    return {
+        "no_strategy": "No model strategy was prepared for this round.",
+        "untrained": "The selected model is not trained.",
+        "insufficient_support": "There are too few similar demonstrations for this position.",
+        "conflicting_actions": "Nearby demonstrations conflict, so no action was sent.",
+        "supported": "A supported suggestion is available.",
+    }.get(reason, "The reason could not be verified.")
+
+
+def _stop_reason_text(reason):
+    return {
+        "timeout": "The 30-second round or 500-millisecond image limit expired.",
+        "focus": "The Practice Canvas lost focus.",
+        "unavailable": "The authorized Practice target or clock is unavailable.",
+        "invalid": "The model, source identity, or one-round authorization changed.",
+        "capture": "The current Practice image could not be verified or displayed.",
+        "capacity": "A previous bounded operation did not finish; no retry was queued.",
+        "escape": "The user pressed Escape.",
+        "page": "The app left Game Monitor.",
+        "close": "The Practice window was closed.",
+        "stop": "The user stopped the round.",
+    }.get(reason, "The round stopped safely.")
+
+
+def _input_source_text(source):
+    return {
+        "manual_keyboard": "Keyboard",
+        "manual_pointer": "Practice Canvas pointer",
+        "manual_game_controller": "Game controller",
+    }.get(source, "Unavailable")
+
+
+def format_preview_suggestion(result):
+    suggestion = getattr(result, "suggestion", None)
+    reason = getattr(result, "suggestion_reason", None)
+    if suggestion is None:
+        detail = _support_reason_text(reason)
+    else:
+        detail = f"Suggested manual action: {_action_text(suggestion)}."
+    return f"Preview only · No action was sent. {detail}"
+
+
+def format_practice_result(mode, result, *, group, index, policy_name,
+                           policy_digest, policy_samples):
+    """Format a result for people without exposing Python values or raw reason codes."""
+    start = f"{group.title()} start {index + 1}"
+    fingerprint = (
+        f"Policy: {policy_name} · {policy_samples} frozen row(s).\n"
+        f"Policy SHA-256: {policy_digest}"
+        if type(policy_digest) is str and len(policy_digest) == 64
+        else f"Strategy: {policy_name}.\nPolicy fingerprint: not applicable (no policy was used)."
+    )
+    common = (
+        f"{start}\n{fingerprint}\n"
+        f"Round {('caught' if result.success is True else 'not caught')} · "
+        f"{result.steps} acknowledged action(s) · {result.elapsed_ms} ms"
+    )
+    if result.distance is not None:
+        common += f" · landing distance {result.distance} px"
+    if mode == "preview":
+        suggestion = getattr(result, "suggestion", None)
+        suggestion_reason = getattr(result, "suggestion_reason", None)
+        if suggestion is None:
+            advice = _support_reason_text(suggestion_reason)
+        else:
+            advice = f"Suggested manual action: {_action_text(suggestion)}."
+        read_status = (
+            "One authorized frame was read; this is not a success-rate measurement."
+            if result.reason == "preview" else
+            f"Preview did not complete: {_stop_reason_text(result.reason)} "
+            "No completed frame read is being reported."
+        )
+        return (
+            f"{start}\nPreview only · No action was sent.\n{fingerprint}\n"
+            f"{advice}\n{read_status}"
+        )
+    if mode == "teach":
+        if result.reason == "complete" and result.success is True:
+            outcome = (
+                "Teach round complete. Its manual labels are pending explicit review; "
+                "they have not been trained."
+            )
+        elif result.reason == "miss":
+            outcome = "Teach round reached landing review but missed; its labels are review-only."
+        else:
+            outcome = f"Teach round interrupted. {_stop_reason_text(result.reason)} Its labels are review-only."
+        return f"{start}\n{outcome}\n{fingerprint}\n{result.steps} manual action(s) · {result.elapsed_ms} ms"
+    if result.reason == "complete" and result.success is True:
+        outcome = "Imitation result: caught in the visible landing review."
+    elif result.reason == "miss":
+        outcome = "Imitation result: missed the visible landing target."
+    else:
+        outcome = (
+            f"Imitation stopped: {_support_reason_text(result.reason) if result.reason in {'no_strategy', 'untrained', 'insufficient_support', 'conflicting_actions'} else _stop_reason_text(result.reason)} "
+            "No fallback strategy was used. Review or add suitable demonstrations before a new round."
+        )
+    return f"{outcome}\n{common}\nA synthetic local result is not real-game acceptance."
 
 
 class PracticeRun:
@@ -89,6 +381,7 @@ class PracticeRun:
         self._completion_delivered = False
         self._thread = None
         self._stop_reason = None
+        self._last_poll_clock_value = None
 
     @property
     def phase(self):
@@ -160,7 +453,7 @@ class PracticeRun:
         if mode == "imitate" and (group == "evaluation" or group == "dry") and not ready:
             return False
         try:
-            policy_snapshot = deepcopy(policy) if ready else None
+            policy_snapshot = deepcopy(policy) if ready or (mode == "preview" and policy is not None) else None
         except Exception:
             return False
         if mode == "preview" and group != "dry":
@@ -183,6 +476,7 @@ class PracticeRun:
             self._base_revision = base_revision
             self._policy = policy_snapshot
             self._phase = "launching"
+            self._last_poll_clock_value = None
         self._notify_status(
             "Opening the fixed first-party practice window. No capture or action is authorized yet."
         )
@@ -231,7 +525,15 @@ class PracticeRun:
             self.stop("invalid")
             return False
         try:
-            started_at_ms = _clock_milliseconds(self._clock)
+            now_seconds = _clock_seconds(self._clock)
+            with self._lock:
+                previous_poll_time = self._last_poll_clock_value
+                target_ready_at = self._target_ready_at
+            if ((previous_poll_time is not None and now_seconds < previous_poll_time)
+                    or (target_ready_at is not None and now_seconds < target_ready_at)):
+                self.stop("invalid")
+                return False
+            started_at_ms = int(now_seconds * 1000)
             state = self._session_api.begin_session(
                 generation=self._generation,
                 mode=self._mode,
@@ -244,13 +546,24 @@ class PracticeRun:
             self.stop("invalid")
             return False
         with self._lock:
-            if self._phase != "ready" or self._revoked.is_set():
-                return False
-            self._state = state
-            self._authorized.set()
-            self._phase = "authorized"
-            self._awaiting_frame = True
-            self._capture_due = self._target_ready_at + (_CAPTURE_INTERVAL_MS / 1000)
+            if (self._phase != "ready" or self._revoked.is_set()
+                    or (self._last_poll_clock_value is not None
+                        and now_seconds < self._last_poll_clock_value)):
+                became_stale = True
+            else:
+                became_stale = False
+                self._last_poll_clock_value = now_seconds
+            if became_stale:
+                pass
+            else:
+                self._state = state
+                self._authorized.set()
+                self._phase = "authorized"
+                self._awaiting_frame = True
+                self._capture_due = self._target_ready_at + (_CAPTURE_INTERVAL_MS / 1000)
+        if became_stale:
+            self.stop("invalid")
+            return False
         if not self._scope_ok(host, target):
             self.stop("invalid")
             return False
@@ -274,7 +587,7 @@ class PracticeRun:
             state, host, target = self._state, self._host, self._target
             self._awaiting_frame = False
         if not self._scope_ok(host, target):
-            self.stop("focus")
+            self.stop("invalid")
             return False
 
         def work(emit):
@@ -336,8 +649,27 @@ class PracticeRun:
                 return False
             host, target = self._host, self._target
             self._frame_displayed = False
+        try:
+            now_ms = _clock_milliseconds(self._clock)
+            started_at = getattr(state, "started_at_ms", None)
+            last_now = getattr(state, "last_now_ms", None)
+            observation = getattr(state, "last_observation", None)
+            captured_at = getattr(observation, "captured_at_ms", None)
+            if (type(started_at) is not int or type(last_now) is not int
+                    or now_ms < started_at or now_ms < last_now):
+                self.stop("invalid")
+                return False
+            if now_ms - started_at > _MAX_SESSION_MS:
+                self.stop("timeout")
+                return False
+            if type(captured_at) is not int or now_ms - captured_at > 500:
+                self.stop("timeout")
+                return False
+        except Exception:
+            self.stop("unavailable")
+            return False
         if not self._scope_ok(host, target):
-            self.stop("focus")
+            self.stop("invalid")
             return False
         if not self._start_manual_step(state, host, target, action):
             self.stop("capacity")
@@ -444,8 +776,14 @@ class PracticeRun:
         stopped_state = state
         if state is not None and getattr(state, "result", None) is None:
             try:
+                try:
+                    stop_now_ms = _clock_milliseconds(self._clock)
+                except Exception:
+                    stop_now_ms = getattr(state, "last_now_ms", 0)
+                if type(stop_now_ms) is not int or stop_now_ms < getattr(state, "last_now_ms", 0):
+                    stop_now_ms = getattr(state, "last_now_ms", 0)
                 stopped_state = self._session_api.stop_session(
-                    state, reason, now_ms=_clock_milliseconds(self._clock),
+                    state, reason, now_ms=stop_now_ms,
                 )
             except Exception:
                 stopped_state = state
@@ -456,31 +794,77 @@ class PracticeRun:
                 self._task_started_ms = None
             should_deliver = (
                 deliver_outcome and not self._completion_delivered
-                and self._mode == "teach" and stopped_state is not None
-                and getattr(stopped_state, "outcome", None) is not None
+                and stopped_state is not None
+                and getattr(stopped_state, "result", None) is not None
             )
             if should_deliver:
                 self._completion_delivered = True
         if should_deliver:
             self._deliver_complete(stopped_state)
-        self._notify_status("Practice stopped and its one-round permission was revoked.")
+        else:
+            self._notify_status("Practice stopped and its one-round permission was revoked.")
         return True
 
     def poll(self):
         with self._lock:
             task = self._task
+            phase = self._phase
+            state = self._state
+            host, target = self._host, self._target
+            frame_displayed = self._frame_displayed
+        if phase in ("ready", "authorized"):
+            try:
+                now_seconds = _clock_seconds(self._clock)
+                now_ms = int(now_seconds * 1000)
+            except Exception:
+                self.stop("unavailable")
+                return True
+            with self._lock:
+                previous_poll_time = self._last_poll_clock_value
+                target_ready_at = self._target_ready_at
+                clock_reversed = (
+                    (previous_poll_time is not None and now_seconds < previous_poll_time)
+                    or (target_ready_at is not None and now_seconds < target_ready_at)
+                )
+                if not clock_reversed and self._phase == phase:
+                    self._last_poll_clock_value = now_seconds
+            if clock_reversed:
+                self.stop("invalid")
+                return True
+            if phase == "authorized":
+                started_at = getattr(state, "started_at_ms", None)
+                last_now = getattr(state, "last_now_ms", None)
+                if (type(started_at) is not int or type(last_now) is not int
+                        or now_ms < started_at or now_ms < last_now):
+                    self.stop("invalid")
+                    return True
+                if now_ms - started_at > _MAX_SESSION_MS:
+                    self.stop("timeout")
+                    return True
+                observation = getattr(state, "last_observation", None)
+                captured_at = getattr(observation, "captured_at_ms", None)
+                if (frame_displayed and type(captured_at) is int
+                        and now_ms - captured_at > 500):
+                    self.stop("timeout")
+                    return True
+            if not self._target_current(host, target):
+                self.stop("unavailable")
+                return True
+            if not self._is_current_for(host, target):
+                self.stop("invalid")
+                return True
         if task is None:
             return False
         task_id, task_name, limit, started, results = task[:5]
-        try:
-            elapsed = _clock_milliseconds(self._clock) - started
-        except ValueError:
-            elapsed = limit + 1
+        if phase in ("ready", "authorized"):
+            elapsed = now_ms - started
+        else:
+            try:
+                elapsed = _clock_milliseconds(self._clock) - started
+            except ValueError:
+                elapsed = limit + 1
         if elapsed > limit and self.is_active:
-            self.stop("unavailable")
-            self._notify_status(
-                "Practice stopped after a bounded background operation timed out. No retry was queued."
-            )
+            self.stop("timeout")
         try:
             result_id, kind, payload = results.get_nowait()
         except Empty:
@@ -782,7 +1166,10 @@ class PracticeWindow:
                  on_focus_changed, playstyle_ready, temporal_selected,
                  model_digest, ui_test=False, input_session_factory=None,
                  joystick_source="Game controller", scope_is_current=None,
-                 clock=monotonic):
+                 clock=monotonic, selected_strategy="PlayStyle",
+                 keyboard_policy_available=False,
+                 keyboard_policy_reason="The experimental policy is unavailable.",
+                 keyboard_policy_samples=0, playstyle_samples=0):
         self._tk, self._ttk = tk, ttk
         self._messagebox = messagebox
         self._image_tk = image_tk
@@ -799,10 +1186,29 @@ class PracticeWindow:
         self._playstyle_ready = playstyle_ready is True
         self._temporal_selected = temporal_selected is True
         self._model_digest = model_digest if type(model_digest) is str else "Unavailable"
+        self._default_strategy = "Temporal (currently selected; unsupported here)" if temporal_selected is True else (
+            "PlayStyle" if selected_strategy == "PlayStyle" else "Unavailable"
+        )
+        self._keyboard_policy_available = keyboard_policy_available is True
+        self._keyboard_policy_reason = (
+            keyboard_policy_reason if type(keyboard_policy_reason) is str
+            else "The experimental policy eligibility could not be verified."
+        )
+        self._keyboard_policy_samples = (
+            keyboard_policy_samples if type(keyboard_policy_samples) is int
+            and keyboard_policy_samples >= 0 else 0
+        )
+        self._active_policy_name = self._default_strategy
+        self._active_policy_digest = self._model_digest
+        self._active_policy_samples = (
+            playstyle_samples if type(playstyle_samples) is int and playstyle_samples >= 0 else 0
+        )
+        self._launch_error = None
         self._ui_test = ui_test is True
         self._photo = None
         self._target = None
         self._phase = "planning"
+        self._plan_selection_revision = 0
         self._mode = None
         self._source = None
         self._group = None
@@ -870,7 +1276,14 @@ class PracticeWindow:
         self.training_index_var = self._tk.StringVar(master=self.window, value="1")
         self.dry_index_var = self._tk.StringVar(master=self.window, value="1")
         self.evaluation_index_var = self._tk.StringVar(master=self.window, value="1")
+        self.policy_var = self._tk.StringVar(master=self.window, value=self._default_strategy)
         self.formal_evaluation_var = self._tk.BooleanVar(master=self.window, value=False)
+        for variable in (
+                self.mode_var, self.source_var, self.training_group_var,
+                self.training_index_var, self.dry_index_var,
+                self.evaluation_index_var, self.policy_var,
+                self.formal_evaluation_var):
+            variable.trace_add("write", self._plan_selection_changed)
         self.mode_controls = []
         for row, (value, label) in enumerate((
             ("teach", "Teach manually · record numeric input for later review"),
@@ -931,6 +1344,18 @@ class PracticeWindow:
 
         self.strategy_note = ttk.Label(plan, wraplength=840, justify="left")
         self.strategy_note.grid(row=8, column=0, columnspan=2, sticky="ew", padx=8, pady=(3, 6))
+        ttk.Label(plan, text="Per-round policy (Teach always records manual input):").grid(
+            row=9, column=0, sticky="w", padx=8, pady=3,
+        )
+        policy_values = ["PlayStyle", _KEYBOARD_POLICY_NAME]
+        if self._temporal_selected:
+            policy_values.append("Temporal (currently selected; unsupported here)")
+        self.policy_control = ttk.Combobox(
+            plan, state="readonly", values=tuple(policy_values), width=45,
+            textvariable=self.policy_var,
+        )
+        self.policy_control.grid(row=9, column=1, sticky="ew", padx=8, pady=3)
+        self.policy_control.bind("<<ComboboxSelected>>", lambda _event: self._selection_changed())
         self.plan_note = ttk.Label(
             plan,
             text=("Dry starts are the default for preview and imitation. Training starts are for manual Teach. "
@@ -938,11 +1363,11 @@ class PracticeWindow:
                   "be used for development, preview, retries, or tuning."),
             wraplength=840, justify="left",
         )
-        self.plan_note.grid(row=9, column=0, columnspan=2, sticky="ew", padx=8, pady=(2, 8))
+        self.plan_note.grid(row=10, column=0, columnspan=2, sticky="ew", padx=8, pady=(2, 8))
         self.launch_button = ttk.Button(
             plan, text="Open fixed practice window…", command=self.launch,
         )
-        self.launch_button.grid(row=10, column=0, sticky="w", padx=8, pady=(0, 8))
+        self.launch_button.grid(row=11, column=0, sticky="w", padx=8, pady=(0, 8))
 
         target = ttk.LabelFrame(shell, text="2 · Verify the first-party child target")
         target.grid(row=3, column=0, sticky="ew", pady=(0, 8))
@@ -1024,6 +1449,10 @@ class PracticeWindow:
     def _selection_changed(self):
         mode = self.mode_var.get()
         planning = self._phase == "planning"
+        policy_choice = self.policy_var.get()
+        if mode == "teach" and policy_choice != self._default_strategy:
+            self.policy_var.set(self._default_strategy)
+            policy_choice = self._default_strategy
         self.training_group.configure(state="readonly" if planning and mode == "teach" else "disabled")
         self.training_index.configure(state="readonly" if planning and mode == "teach" else "disabled")
         self.dry_index.configure(
@@ -1040,6 +1469,10 @@ class PracticeWindow:
             control.configure(state="normal" if planning and mode == "teach" else "disabled")
         for control in self.mode_controls:
             control.configure(state="normal" if planning else "disabled")
+        self.policy_control.configure(
+            state="readonly" if planning and mode in ("preview", "imitate")
+            and not self._temporal_selected else "disabled",
+        )
         if mode == "teach":
             self.strategy_note.configure(
                 text="Manual input is recorded only as pending PlayStyle Teach rows after explicit per-image actions. "
@@ -1050,6 +1483,21 @@ class PracticeWindow:
                 text="Temporal remains selected and is incompatible with 4 Hz practice. No PlayStyle fallback is used. "
                      "Change the selected strategy manually before using a model."
             )
+        elif policy_choice == _KEYBOARD_POLICY_NAME:
+            if mode == "imitate" and self.formal_evaluation_var.get() is True:
+                self.strategy_note.configure(
+                    text=(f"{_KEYBOARD_POLICY_NAME} is unavailable for reserved formal evaluation. "
+                          "Select a dry start or choose PlayStyle manually; no policy will be substituted.")
+                )
+            elif self._keyboard_policy_available:
+                self.strategy_note.configure(
+                    text=(f"{_KEYBOARD_POLICY_NAME}: {self._keyboard_policy_samples} frozen manual-keyboard rows. "
+                          "It is built only after explicit selection and never replaces PlayStyle.")
+                )
+            else:
+                self.strategy_note.configure(
+                    text=f"{_KEYBOARD_POLICY_NAME} is unavailable: {self._keyboard_policy_reason}"
+                )
         elif mode == "imitate" and not self._playstyle_ready:
             self.strategy_note.configure(
                 text="PlayStyle is not trained. Imitate stays unavailable; no fallback strategy is selected."
@@ -1059,9 +1507,15 @@ class PracticeWindow:
                 text=f"Selected PlayStyle SHA-256 {self._model_digest}. The model receives only the current visible dx/dy."
             )
         else:
-            self.strategy_note.configure(
-                text="Preview reads one authorized frame and never sends an action. Unknown remains unknown."
-            )
+            if self._playstyle_ready:
+                self.strategy_note.configure(
+                    text=(f"Preview uses the explicitly selected PlayStyle for one read-only suggestion. "
+                          f"SHA-256: {self._model_digest}. No action is sent.")
+                )
+            else:
+                self.strategy_note.configure(
+                    text="Preview reads one authorized frame. No trained strategy is prepared; no action is sent."
+                )
         enabled = planning and self._selection_valid()
         if self._ui_test or (mode == "imitate" and (self._temporal_selected or not self._playstyle_ready)):
             enabled = False
@@ -1070,9 +1524,48 @@ class PracticeWindow:
             state="normal" if self._phase == "ready" and self.target_confirmed.get() is True else "disabled",
         )
 
+    def _plan_selection_changed(self, *_args):
+        if self._phase == "planning":
+            self._plan_selection_revision += 1
+
+    def _plan_selection_signature(self):
+        mode = self.mode_var.get()
+        group, index = self._selected_start()
+        source = self.source_var.get() if mode == "teach" else "manual_keyboard"
+        return (
+            mode, group, index, source, self.policy_var.get(),
+            self.formal_evaluation_var.get(),
+        )
+
+    def _launch_plan_is_current(self, revision, signature):
+        if self._phase != "planning" or self._plan_selection_revision != revision:
+            return False
+        exists = getattr(self.window, "winfo_exists", None)
+        if callable(exists):
+            try:
+                if exists() != 1:
+                    return False
+            except Exception:
+                return False
+        try:
+            return self._selection_valid() and self._plan_selection_signature() == signature
+        except Exception:
+            return False
+
     def _selection_valid(self):
         mode = self.mode_var.get()
         if type(mode) is not str or mode not in _ALLOWED_GROUPS:
+            return False
+        policy_choice = self.policy_var.get()
+        if policy_choice == _KEYBOARD_POLICY_NAME:
+            if (mode not in ("preview", "imitate")
+                    or self._temporal_selected
+                    or not self._keyboard_policy_available
+                    or (mode == "imitate" and self.formal_evaluation_var.get() is True)):
+                return False
+        elif policy_choice not in (
+                "PlayStyle", "Unavailable",
+                "Temporal (currently selected; unsupported here)"):
             return False
         if mode == "teach":
             return (
@@ -1085,6 +1578,28 @@ class PracticeWindow:
         if self.formal_evaluation_var.get() is True:
             return self.evaluation_index_var.get() in tuple(str(n) for n in range(1, 21))
         return self.dry_index_var.get() in tuple(str(n) for n in range(1, 21))
+
+    @property
+    def selected_policy(self):
+        choice = self.policy_var.get()
+        if choice == _KEYBOARD_POLICY_NAME:
+            return "keyboard_tree"
+        return "play_style" if choice == "PlayStyle" else "none"
+
+    def set_policy_identity(self, name, digest, sample_count):
+        if type(name) is not str or type(sample_count) is not int or sample_count < 0:
+            return False
+        if (digest is not None and (type(digest) is not str or len(digest) != 64
+                or any(ch not in "0123456789abcdef" for ch in digest))):
+            return False
+        self._active_policy_name = name
+        self._active_policy_digest = digest
+        self._active_policy_samples = sample_count
+        return True
+
+    def set_launch_error(self, text):
+        if type(text) is str:
+            self._launch_error = text
 
     def _selected_start(self):
         mode = self.mode_var.get()
@@ -1102,31 +1617,58 @@ class PracticeWindow:
     def launch(self):
         if self._phase != "planning" or not self._selection_valid():
             return False
+        try:
+            launch_revision = self._plan_selection_revision
+            launch_signature = self._plan_selection_signature()
+        except Exception:
+            return False
         mode = self.mode_var.get()
         group, index = self._selected_start()
         source = self.source_var.get() if mode == "teach" else "manual_keyboard"
         if group == "evaluation":
-            if self._messagebox.askyesno(
+            try:
+                confirmed_evaluation = self._messagebox.askyesno(
                     "Use one formal evaluation start",
                     "This consumes one reserved evaluation start. Use it only for an explicitly planned formal "
                     "Windows evaluation. Do not use it for development, preview, retries, or model tuning. "
                     "One round will be run and recorded without automatic retry. Continue?",
                     parent=self.window,
-            ) is not True:
+                )
+            except Exception:
                 return False
-        if self._messagebox.askyesno(
+            if confirmed_evaluation is not True:
+                return False
+            if not self._launch_plan_is_current(launch_revision, launch_signature):
+                self.status_var.set(
+                    "The plan changed during confirmation. Review the current mode and start before opening Practice."
+                )
+                return False
+        try:
+            confirmed_target = self._messagebox.askyesno(
                 "Open the first-party practice target",
                 "Open only the fixed ShadowPlayer Practice child process? It has no network, external input, "
                 "or access to other windows. No frame will be read until the separate authorization step.",
                 parent=self.window,
-        ) is not True:
+            )
+        except Exception:
             return False
+        if confirmed_target is not True:
+            return False
+        if not self._launch_plan_is_current(launch_revision, launch_signature):
+            self.status_var.set(
+                "The plan changed during confirmation. Review the current mode and start before opening Practice."
+            )
+            return False
+        self._launch_error = None
         try:
             started = self._on_launch(mode, group, index, source)
         except Exception:
             started = False
         if started is not True:
-            self.status_var.set("Practice could not start safely. No frame was read and no external target was used.")
+            self.status_var.set(
+                self._launch_error or
+                "Practice could not start safely. No frame was read and no external target was used."
+            )
             return False
         self._mode, self._group, self._index, self._source = mode, group, index, source
         self._phase = "launching"
@@ -1160,10 +1702,19 @@ class PracticeWindow:
                 or self._target is None):
             return False
         mode, group, index, source = self._mode, self._group, self._index, self._source
+        policy_name = self._active_policy_name
+        policy_digest = self._active_policy_digest
+        policy_details = (
+            f"Selected strategy: {policy_name} · {self._active_policy_samples} frozen row(s)\n"
+            f"Policy SHA-256: {policy_digest}"
+            if type(policy_digest) is str and len(policy_digest) == 64
+            else f"Selected strategy: {policy_name}\nPolicy fingerprint: not applicable (no policy is used)."
+        )
         details = (
             f"Mode: {mode}\nStart group: {group} · start number: {index + 1}\n"
-            f"Input source: {source}\nTarget: ShadowPlayer Practice child process, PID {self._target.pid}, "
-            f"client {self._target.size}\nModel SHA-256: {self._model_digest}\n"
+            f"Input source: {_input_source_text(source)}\n"
+            f"Target: ShadowPlayer Practice child process, PID {self._target.pid}, "
+            f"client {self._target.size}\n{policy_details}\n"
             "Maximum session: 30 seconds · step timeout: 500 ms · capture rate: at most 4 images per second.\n"
             "The first image waits until at least 250 ms after target readiness. Every action uses one fresh image.\n"
             "This separate child process is not an in-process game. Stop, Escape, focus loss, page change, timeout, "
@@ -1229,11 +1780,14 @@ class PracticeWindow:
             )
             if self._mode == "imitate":
                 action = getattr(getattr(state, "pending", None), "action", None)
-                self.result_var.set(f"Selected PlayStyle proposal: {action!r}; no other policy will be used.")
+                self.result_var.set(
+                    f"{self._active_policy_name} proposes {_action_text(action)}; "
+                    "one action is pending acknowledgement. No fallback policy is used."
+                )
             elif self._mode == "preview":
                 result = getattr(state, "result", None)
-                suggestion = getattr(result, "suggestion", None)
-                self.result_var.set(f"Read-only suggestion: {suggestion!r}. No action was sent.")
+                if result is not None:
+                    self.result_var.set(format_preview_suggestion(result))
             if self._frame_ready and self._source == "manual_game_controller":
                 self._schedule_controller_poll()
             return True
@@ -1257,13 +1811,12 @@ class PracticeWindow:
         self.set_focus_active(False)
         self._stop_controller_session()
         self.stop_button.configure(state="disabled")
-        self.result_var.set(
-            f"{self._group} start {self._index + 1} · model SHA-256 {self._model_digest}. "
-            f"Round result: {'success' if result.success else 'not successful'} · "
-            f"reason {result.reason} · steps {result.steps} · elapsed {result.elapsed_ms} ms · "
-            f"distance {result.distance!r} · suggestion {result.suggestion!r}. "
-            "A synthetic/local result is not real-game acceptance or a success-rate claim."
-        )
+        self.result_var.set(format_practice_result(
+            self._mode, result, group=self._group, index=self._index,
+            policy_name=self._active_policy_name,
+            policy_digest=self._active_policy_digest,
+            policy_samples=self._active_policy_samples,
+        ))
         self.status_var.set("Round finished. Its permission is revoked; start a new explicitly authorized round to continue.")
         return True
 
@@ -1297,6 +1850,8 @@ class PracticeWindow:
         return True
 
     def set_stopped(self, text):
+        if self._phase in ("complete", "closed"):
+            return
         if self._phase not in ("complete", "closed"):
             self._clear_frame()
             self._stop_controller_session()
@@ -1474,7 +2029,7 @@ class PracticeWindow:
         for widget in (
             *self.mode_controls, self.training_group, self.training_index,
             self.dry_index, self.evaluation_check, self.evaluation_index,
-            *self.source_controls, self.launch_button,
+            *self.source_controls, self.policy_control, self.launch_button,
         ):
             widget.configure(state="disabled")
 

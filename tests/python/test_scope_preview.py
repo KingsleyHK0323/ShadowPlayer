@@ -38,6 +38,7 @@ from shadowplayer_worker.scope_preview import (
     format_teach_comparison_direction, format_teach_comparison_headline,
     format_teach_comparison_prediction, format_teach_comparison_reason,
     format_teach_comparison_summary,
+    _practice_teach_handoff_kind,
     visual_action_review_is_allowed,
     run_teach_round_ui_update, sample_sources_require_v5,
     run_teach_policy_state_sync, is_teach_policy_quality_mirror,
@@ -76,11 +77,15 @@ from shadowplayer_worker.learning_package import (
     load_learning_project_bytes,
 )
 from shadowplayer_worker.play_style import PlayStyle
+from shadowplayer_worker import practice_session
+from shadowplayer_worker.practice_ui import PracticeRun
 from shadowplayer_worker.scope_reading import FrameSummary, RegionChange
 from shadowplayer_worker.teach_comparison import (
     StrategyResult, compare_teach_round,
 )
-from shadowplayer_worker.teach_rounds import RoundState, TeachRoundOutcome
+from shadowplayer_worker.teach_rounds import (
+    RoundState, TeachRoundOutcome, prepare_round_append,
+)
 from shadowplayer_worker.visual_teaching import VisualExample, VisualFeature
 from shadowplayer_worker.learning_review import (
     append_reviewed_ai_example, examples_from_rows, rebuild_after_removal,
@@ -3714,7 +3719,199 @@ class PracticeModelFingerprintTests(unittest.TestCase):
         )
 
 
+class PracticeModelRuntimeGuardTests(unittest.TestCase):
+    @staticmethod
+    def full_model():
+        model = PlayStyle()
+        for index in range(2048):
+            model.record(
+                0.0, float((index % 961) - 480), 100.0,
+                -1 if index % 2 == 0 else 1,
+            )
+        if not model.train():
+            raise AssertionError("The synthetic full keyboard model did not train")
+        return model
+
+    def test_same_timestamp_append_at_capacity_invalidates_preview_and_dispatch(self):
+        model = self.full_model()
+        expected = scope_module._practice_model_runtime_snapshot(model)
+        original_count = model.sample_count
+        original_latest = model.latest_timestamp
+        original_model = model._model
+
+        model.record(0.0, 77.0, 100.0, -1)
+
+        self.assertEqual(model.sample_count, original_count)
+        self.assertEqual(model.latest_timestamp, original_latest)
+        self.assertIs(model._model, original_model)
+        self.assertFalse(scope_module._practice_model_runtime_is_current(model, expected))
+
+        class Host:
+            def __init__(self):
+                self.stopped = False
+                self.send_calls = []
+
+            def is_alive(self):
+                return not self.stopped
+
+            def stop(self):
+                self.stopped = True
+
+            def send_step(self, *args, **kwargs):
+                self.send_calls.append((args, kwargs))
+                return "running"
+
+        host = Host()
+        target = object()
+        capture_calls = []
+        clock_value = [1.5]
+
+        def make_run(state, mode):
+            run = PracticeRun(
+                practice_session,
+                host_launcher=lambda *_args: host,
+                identify_target=lambda _host: target,
+                validate_target=lambda _host, candidate: candidate is target,
+                capture_frame=lambda _target: capture_calls.append(_target),
+                scope_is_current=lambda *_args: (
+                    scope_module._practice_model_runtime_is_current(model, expected)
+                ),
+                on_ready=lambda _target: True,
+                on_frame=lambda *_args: True,
+                on_status=lambda _text: None,
+                on_complete=lambda _state: None,
+                clock=lambda: clock_value[0],
+            )
+            run._phase = "authorized"
+            run._authorized.set()
+            run._host = host
+            run._target = target
+            run._state = state
+            run._mode = mode
+            run._awaiting_frame = True
+            run._capture_due = 1.25
+            return run
+
+        preview_state = practice_session.begin_session(
+            generation=1, mode="preview", started_at_ms=1000,
+            round_id=1, base_revision=0, source="manual_keyboard",
+        )
+        preview = make_run(preview_state, "preview")
+        self.assertFalse(preview.request_frame())
+        self.assertEqual(preview.phase, "stopped")
+        self.assertEqual(preview._stop_reason, "invalid")
+        self.assertEqual(capture_calls, [])
+
+        host.stopped = False
+        proposal = SimpleNamespace(frame_id=0, sequence=1, action=-1)
+        stale_state = SimpleNamespace(
+            started_at_ms=1000, last_now_ms=1000, result=None,
+            pending=proposal, pending_captured_at_ms=1500, next_frame_id=0,
+        )
+        imitation = make_run(stale_state, "imitate")
+        self.assertFalse(imitation._send_and_accept(
+            stale_state, stale_state, proposal, host, target, lambda *_args: True,
+        ))
+        self.assertEqual(host.send_calls, [])
+        self.assertTrue(imitation.poll())
+        self.assertEqual(imitation.phase, "stopped")
+        self.assertEqual(imitation._stop_reason, "invalid")
+        self.assertEqual(host.send_calls, [])
+
+
 class PracticeCallbackOwnershipTests(unittest.TestCase):
+    @staticmethod
+    def missed_outcome(*, rows=18, completed=False, reason="stop"):
+        return SimpleNamespace(
+            round_id=5,
+            base_revision=7,
+            rows=tuple((index * 0.25, 0.0, 120.0, 0) for index in range(rows)),
+            sample_sources=("manual_keyboard",) * rows,
+            completed=completed,
+            reason=reason,
+            quality=(),
+        )
+
+    def test_valid_18_step_miss_is_handed_off_only_for_inspection(self):
+        outcome = TeachRoundOutcome(
+            5, 7,
+            tuple((index * 0.25, 0.0, 120.0, 0) for index in range(18)),
+            ("manual_keyboard",) * 18, False, "stop", (),
+        )
+        result = SimpleNamespace(success=False, reason="miss", steps=18)
+        args = dict(
+            phase="complete", steps=18, context_current=True,
+            outcome_matches=True, authorized=True, scope_current=True,
+        )
+
+        self.assertEqual(
+            _practice_teach_handoff_kind(outcome, result, **args), "miss",
+        )
+        text = format_teach_round_outcome(outcome, practice_miss=True)
+        self.assertIn("missed at landing review", text)
+        self.assertIn("inspect-only", text)
+        self.assertIn("cannot be appended or trained", text)
+        plan = prepare_round_append(
+            RoundState(7, PlayStyle(), None, ()), outcome, False,
+        )
+        self.assertFalse(plan.committable)
+        self.assertEqual(plan.state.play_style.sample_count, 0)
+
+    def test_missed_handoff_rejects_stale_or_inconsistent_owners_and_steps(self):
+        outcome = self.missed_outcome()
+        result = SimpleNamespace(success=False, reason="miss", steps=18)
+        base = dict(
+            phase="complete", steps=18, context_current=True,
+            outcome_matches=True, authorized=True, scope_current=True,
+        )
+        for name, changes in (
+                ("generation_or_page_stale", {"context_current": False}),
+                ("round_or_revision_stale", {"outcome_matches": False}),
+                ("authorization_revoked", {"authorized": False}),
+                ("scope_changed", {"scope_current": False}),
+                ("not_terminal", {"phase": "stopped"}),
+                ("wrong_step_count", {"steps": 17}),
+        ):
+            with self.subTest(name=name):
+                self.assertIsNone(_practice_teach_handoff_kind(
+                    outcome, result, **{**base, **changes},
+                ))
+        self.assertIsNone(_practice_teach_handoff_kind(
+            self.missed_outcome(rows=17), result, **base,
+        ))
+        self.assertIsNone(_practice_teach_handoff_kind(
+            self.missed_outcome(completed=True, reason="complete"), result, **base,
+        ))
+        self.assertIsNone(_practice_teach_handoff_kind(
+            outcome, SimpleNamespace(success=False, reason="focus", steps=18), **base,
+        ))
+
+    def test_practice_completion_routes_only_valid_miss_to_review_only_handoff(self):
+        source = (
+            Path(__file__).resolve().parents[2]
+            / "src" / "python" / "shadowplayer_worker" / "scope_preview.py"
+        )
+        module = ast.parse(source.read_text(encoding="utf-8"))
+        main = next(node for node in module.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        nested = {node.name: node for node in ast.walk(main)
+                  if isinstance(node, ast.FunctionDef)}
+        on_complete = ast.unparse(nested["on_complete"])
+        self.assertIn("_practice_teach_handoff_kind", on_complete)
+        self.assertIn("receive_teach_supplement(outcome, practice_handoff=True, practice_miss=True)", on_complete)
+        self.assertIn("practice_scope_is_current(generation, run.host, run.target)", on_complete)
+        self.assertIn("model is context['model']", on_complete)
+        self.assertIn("active_page == 'monitor'", on_complete)
+        self.assertIn("practice_generation == generation", on_complete)
+        self.assertIn("context.get('window') is window", on_complete)
+        self.assertIn("context.get('run') is run", on_complete)
+        self.assertIn("teach_round_active_id == context.get('round_id')", on_complete)
+        candidate = ast.unparse(nested["prepare_teach_round_candidate"])
+        self.assertLess(candidate.index("getattr(outcome, 'completed', None) is not True"),
+                        candidate.index("prepare_round_append"))
+        review = ast.unparse(nested["show_teach_supplement_review"])
+        self.assertIn("Append unavailable (inspect only)", review)
+
     def test_delayed_close_from_replaced_window_cannot_clear_current_round(self):
         old_window = object()
         new_window = object()
