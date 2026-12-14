@@ -1,5 +1,12 @@
 # Change Log
 
+## 2026-12-14 — v1.0.0 Public Beta atomic AI review and request isolation (batch 11, development code only)
+
+- Stage an accepted AI label, its row source, model copy and review record before publishing learning state. A failed review or controller update keeps the active model, examples, ledger and review decision unchanged.
+- Give each confirmed request its own one-shot send gate and bounded result mailbox. Duplicate or stale callbacks cannot consume a later request or replace its suggestion. If a result cannot be displayed, discard it before review.
+- Replace embedded Teach and selected Imitate policies transactionally. Restore controllers one at a time and disable any controller whose previous policy cannot be verified. Keep the selected imitation strategy unchanged.
+- Run `python3.14 -B -I tests/python/test_scope_preview.py`. All 93 tests passed with offline fixtures and synthetic data. Independent offline checks also passed 518 synthetic request and review cases across seven provider protocols, including stale callbacks, controller restoration and double faults. Of 577 selected Python tests, 576 passed and one symlink test was skipped because Windows did not grant the required privilege. No GUI, provider, network request, real screen, game, runner or workflow was used. <!-- OpenAI-Codex -->
+
 ## 2026-12-14 — v1.0.0 Public Beta window and display identity checks (batch 10, development code only)
 
 - Bind selected-window authorization to client dimensions and screen-space bounds, reported DPI, monitor identity and a validated display topology. Unknown or changed geometry requires a new selection.

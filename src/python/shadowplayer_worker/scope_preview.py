@@ -10,6 +10,7 @@ import argparse
 import ctypes as ct
 from ctypes import wintypes as wt
 from contextlib import contextmanager
+from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime
 from functools import wraps
@@ -21,7 +22,7 @@ from pathlib import Path
 from queue import Empty, Queue
 import stat
 import sys
-from threading import Event, Lock, Thread
+from threading import BoundedSemaphore, Event, Lock, Thread
 from time import monotonic
 import uuid
 import webbrowser
@@ -1400,27 +1401,275 @@ class OneShotSendGate:
 
     def __init__(self):
         self._lock = Lock()
-        self._generation = None
+        self._request_token = None
+        self._last_request_token = -1
 
-    def arm(self, generation):
-        if type(generation) is not int or generation < 0:
+    def arm(self, request_token):
+        if type(request_token) is not int or request_token < 0:
             raise ValueError("Invalid AI request generation")
         with self._lock:
-            self._generation = generation
+            if request_token <= self._last_request_token:
+                raise ValueError("AI request tokens cannot be reused")
+            self._last_request_token = request_token
+            self._request_token = request_token
 
-    def revoke(self, generation=None):
-        with self._lock:
-            if generation is None or self._generation == generation:
-                self._generation = None
-
-    def authorize(self, generation):
-        if type(generation) is not int or generation < 0:
+    def revoke(self, request_token=None):
+        if request_token is not None and (
+                type(request_token) is not int or request_token < 0):
             return False
         with self._lock:
-            if self._generation != generation:
+            if request_token is None or self._request_token == request_token:
+                self._request_token = None
+                return True
+        return False
+
+    def authorize(self, request_token):
+        if type(request_token) is not int or request_token < 0:
+            return False
+        with self._lock:
+            if self._request_token != request_token:
                 return False
-            self._generation = None
+            self._request_token = None
             return True
+
+
+class AIRequestMailbox:
+    """Keep one request's send and result slots separate from every later request."""
+
+    def __init__(self, request_token):
+        if type(request_token) is not int or request_token < 0:
+            raise ValueError("Invalid AI request token")
+        self.request_token = request_token
+        self._results = Queue(maxsize=1)
+        self._lock = Lock()
+        self._worker_claimed = False
+        self._result_published = False
+        self._cancelled = False
+        self._send_authorized = False
+
+    def claim_worker(self):
+        with self._lock:
+            if self._worker_claimed or self._cancelled:
+                return False
+            self._worker_claimed = True
+            return True
+
+    def cancel(self):
+        with self._lock:
+            self._cancelled = True
+            return self._send_authorized
+
+    def authorize_send(self, authorizer):
+        if not callable(authorizer):
+            return False
+        with self._lock:
+            if (not self._worker_claimed or self._cancelled
+                    or self._send_authorized):
+                return False
+            if authorizer() is not True:
+                return False
+            self._send_authorized = True
+            return True
+
+    @property
+    def send_authorized(self):
+        with self._lock:
+            return self._send_authorized
+
+    def publish(self, entry):
+        if (type(entry) is not tuple or len(entry) != 4
+                or type(entry[0]) is not int or entry[0] != self.request_token
+                or (entry[2] is not None
+                    and (type(entry[2]) not in (tuple, list) or len(entry[2]) != 2))
+                or (entry[3] is not None and type(entry[3]) is not str)):
+            return False
+        with self._lock:
+            if (not self._worker_claimed or self._cancelled
+                    or self._result_published):
+                return False
+            try:
+                self._results.put_nowait(entry)
+            except Exception:
+                return False
+            self._result_published = True
+            return True
+
+    def take(self):
+        return self._results.get_nowait()
+
+
+class ControllerPolicyRollbackError(RuntimeError):
+    """Raised when an embedded controller cannot restore its prior policy."""
+
+
+def disable_inconsistent_controller(controller, reason):
+    """Stop and permanently disable a controller that retains an uncommitted policy."""
+    disable = getattr(controller, "_disable_policy_controller", None)
+    if callable(disable):
+        try:
+            disable(reason)
+        finally:
+            try:
+                controller._policy_transaction_failed = True
+            except Exception:
+                pass
+        return
+    stopper = getattr(controller, "stop", None)
+    if callable(stopper):
+        stopper(reason)
+    try:
+        controller._policy_transaction_failed = True
+    except Exception:
+        pass
+
+
+def restore_controller_policy(controller, previous):
+    """Restore and verify one controller without changing any other controller."""
+    if getattr(controller, "_policy_transaction_failed", False) is True:
+        raise RuntimeError("The controller was disabled after a failed policy transaction")
+    if getattr(controller, "policy", None) is previous:
+        getter = getattr(controller, "_get_policy", None)
+        if callable(getter) and getter() is not previous:
+            raise RuntimeError("The host policy was not restored")
+        return True
+    transactional = getattr(controller, "replace_policy_transactionally", None)
+    if callable(transactional):
+        restored = transactional(previous)
+        if restored is not True:
+            raise RuntimeError("The controller rejected policy restoration")
+    else:
+        setter = getattr(controller, "set_policy", None)
+        if not callable(setter):
+            raise RuntimeError("The embedded controller cannot restore its prior policy")
+        restored = setter(previous)
+        if restored is False:
+            raise RuntimeError("The controller rejected policy restoration")
+    if getattr(controller, "policy", None) is not previous:
+        raise RuntimeError("The controller retained an uncommitted policy")
+    getter = getattr(controller, "_get_policy", None)
+    if callable(getter) and getter() is not previous:
+        raise RuntimeError("The host retained an uncommitted policy")
+    if not callable(transactional):
+        refresh = getattr(controller, "refresh_policy_state", None)
+        if callable(refresh) and refresh() is False:
+            raise RuntimeError("The prior controller state could not be refreshed")
+    return True
+
+
+def restore_controller_policies_individually(snapshot):
+    """Try every rollback independently and disable only controllers that fail."""
+    failures = []
+    for controller, previous in reversed(tuple(snapshot)):
+        try:
+            restore_controller_policy(controller, previous)
+        except Exception as error:
+            try:
+                disable_inconsistent_controller(
+                    controller,
+                    "A policy transaction could not restore its prior state.",
+                )
+            except Exception:
+                pass
+            failures.append(error)
+    return not failures
+
+
+@dataclass(frozen=True)
+class AIReviewCandidate:
+    model: object | None
+    examples: tuple
+    ledger: object
+    training_label_added: bool
+    model_changed: bool
+
+
+def prepare_ai_review_candidate(current_model, current_examples, current_ledger,
+                                suggestion, observation, accepted, reason, *,
+                                model_factory, ledger_factory, add_label,
+                                can_append, append_example, mode, model_name,
+                                provider, sample_mode=None, configured_secrets=()):
+    """Build an isolated model, row list, and ledger before publishing a decision."""
+    if type(accepted) is not bool or not callable(model_factory):
+        raise ValueError("Invalid AI review candidate")
+    examples = tuple(current_examples)
+    candidate_model = (
+        deepcopy(current_model) if current_model is not None else model_factory()
+    )
+    training_label_added = False
+    model_changed = False
+    if accepted:
+        if (type(observation) not in (tuple, list) or len(observation) != 2
+                or not callable(can_append) or not can_append(candidate_model, examples)):
+            candidate_model = current_model
+        else:
+            had_frozen_model = bool(candidate_model.ready)
+            previous_count = candidate_model.sample_count
+            trained = add_label(
+                candidate_model, suggestion, observation[0], observation[1],
+                accepted=True,
+            )
+            if (accepted_label_not_added(had_frozen_model, trained)
+                    or candidate_model.sample_count == previous_count):
+                candidate_model = current_model
+            else:
+                examples = append_example(
+                    examples, candidate_model.recorded_samples()[-1],
+                    ai_mode=sample_mode if sample_mode in ("local", "cloud") else "unknown",
+                )
+                training_label_added = True
+                model_changed = True
+    candidate_ledger = ledger_factory()
+    candidate_ledger._records = list(current_ledger.records)
+    candidate_ledger.record(
+        suggestion, accepted, reason, mode, model_name, provider,
+        training_label_added=training_label_added,
+        configured_secrets=configured_secrets,
+    )
+    return AIReviewCandidate(
+        candidate_model, examples, candidate_ledger,
+        training_label_added, model_changed,
+    )
+
+
+def replace_controller_policies_transactionally(updates):
+    """Replace several embedded policies together, restoring earlier controllers on failure."""
+    updates = tuple(updates)
+    seen = set()
+    attempted = []
+
+    try:
+        for controller, candidate in updates:
+            if controller is None:
+                continue
+            identity = id(controller)
+            if identity in seen:
+                raise ValueError("A controller may appear only once in a policy transaction")
+            seen.add(identity)
+            previous = getattr(controller, "policy")
+            if previous is candidate:
+                continue
+            attempted.append((controller, previous))
+            transactional = getattr(controller, "replace_policy_transactionally", None)
+            if callable(transactional):
+                result = transactional(candidate)
+            else:
+                setter = getattr(controller, "set_policy", None)
+                if not callable(setter):
+                    raise RuntimeError("The embedded controller cannot replace its policy")
+                result = setter(candidate)
+            if result is False:
+                raise RuntimeError("An embedded controller rejected the learning policy")
+            if not callable(transactional):
+                refresh = getattr(controller, "refresh_policy_state", None)
+                if callable(refresh):
+                    refresh()
+    except Exception as error:
+        if not restore_controller_policies_individually(attempted):
+            raise ControllerPolicyRollbackError(
+                "A controller policy update failed and prior controller state could not be restored"
+            ) from error
+        raise
+    return tuple(attempted)
 
 
 class TemporalPolicyAdapter:
@@ -3169,6 +3418,9 @@ def main(argv=None, *, _dpi_context_active=False):
     teach_round_busy = False
     teach_round_temporal_selected = False
     teach_round_policy_sync = [False]
+    ai_controller_sync_quality = [None]
+    ai_controller_sync_active = [False]
+    ai_controller_sync_failed = [False]
     teach_supplement_start_button = None
     teach_supplement_review_button = None
     teach_supplement_undo_button = None
@@ -3485,8 +3737,13 @@ def main(argv=None, *, _dpi_context_active=False):
     ai_config = None
     ai_inspection = ai_observation = None
     ai_reviewed = False
+    ai_result_request_token = None
+    ai_review_busy = False
+    ai_review_token = None
     ai_reviews = ReviewLedger()
-    ai_results = Queue(maxsize=1)
+    ai_active_mailbox = None
+    ai_request_serial = 0
+    ai_transport_slots = BoundedSemaphore(3)
     preview_results = Queue(maxsize=1)
     preview_lock = Lock()
     preview_stop_event = None
@@ -4741,19 +4998,26 @@ def main(argv=None, *, _dpi_context_active=False):
         )
 
     def update_ai_buttons():
-        inspect_state = "normal" if frame is not None and not ai_worker_busy else "disabled"
+        inspect_state = (
+            "normal" if frame is not None and not ai_worker_busy and not ai_review_busy
+            else "disabled"
+        )
         ai_inspect_button.configure(state=inspect_state)
         ai_page_inspect_button.configure(state=inspect_state)
         read_state = (
-            "normal" if frame is not None and not ai_worker_busy
+            "normal" if frame is not None and not ai_worker_busy and not ai_review_busy
             and ai_config is not None and ai_config.modality == "vision" else "disabled"
         )
         ai_read_button.configure(state=read_state)
         ai_page_read_button.configure(state=read_state)
-        vision_scope_review_check.configure(state="disabled" if ai_worker_busy else "normal")
-        ai_page_vision_check.configure(state="disabled" if ai_worker_busy else "normal")
+        busy = ai_worker_busy or ai_review_busy
+        vision_scope_review_check.configure(state="disabled" if busy else "normal")
+        ai_page_vision_check.configure(state="disabled" if busy else "normal")
         suggestion = getattr(ai_inspection, "suggestion", None)
-        actionable = suggestion is not None and suggestion.action is not None and not ai_reviewed
+        actionable = (
+            suggestion is not None and suggestion.action is not None
+            and not ai_reviewed and not busy
+        )
         for button in (ai_accept_button, ai_reject_button):
             button.configure(state="normal" if actionable else "disabled")
         for button in (ai_page_accept_button, ai_page_reject_button):
@@ -4763,15 +5027,35 @@ def main(argv=None, *, _dpi_context_active=False):
 
     def invalidate_analysis():
         nonlocal ai_inspection, ai_observation, ai_reviewed, ai_worker_scope
-        ai_send_gate.revoke()
+        nonlocal ai_result_request_token, ai_active_mailbox, ai_worker_busy
+        nonlocal ai_worker_token, ai_worker_after, ai_review_token
+        active_mailbox = ai_active_mailbox
+        request_was_sent = (
+            active_mailbox.cancel() if active_mailbox is not None else False
+        )
+        ai_send_gate.revoke(
+            active_mailbox.request_token if active_mailbox is not None else None,
+        )
+        ai_active_mailbox = None
+        ai_worker_busy = False
+        ai_worker_token = None
+        if ai_worker_after is not None:
+            try:
+                root.after_cancel(ai_worker_after)
+            except Exception:
+                pass
+        ai_worker_after = None
         session.invalidate()
         ai_worker_scope = None
+        ai_result_request_token = None
+        # Keep the review lock until its modal callback unwinds in finally.
+        ai_review_token = None
         vision_scope_reviewed.set(False)
         analysis_text.set("")
         ai_inspection = ai_observation = None
         ai_reviewed = False
-        if ai_worker_busy:
-            ai_text.set("Scope or model configuration changed. A request already sent cannot be recalled; its response will be discarded.")
+        if request_was_sent:
+            ai_text.set("Scope or model configuration changed. A request was authorized for sending and may have reached the provider; any late response will be discarded.")
         else:
             ai_text.set("")
         update_ai_buttons()
@@ -7362,26 +7646,58 @@ def main(argv=None, *, _dpi_context_active=False):
         ai_text.set(format_ai_result(result, frame_timestamp))
         update_ai_buttons()
 
-    def poll_ai():
+    def finish_ai_request(mailbox):
+        nonlocal ai_active_mailbox, ai_worker_busy, ai_worker_token
+        nonlocal ai_worker_after, ai_worker_scope
+        if ai_active_mailbox is not mailbox:
+            return False
+        mailbox.cancel()
+        ai_active_mailbox = None
+        ai_worker_busy = False
+        ai_worker_token = None
+        ai_worker_scope = None
+        if ai_worker_after is not None:
+            try:
+                root.after_cancel(ai_worker_after)
+            except Exception:
+                pass
+        ai_worker_after = None
+        return True
+
+    def poll_ai(mailbox, scope_generation):
         nonlocal ai_worker_busy, ai_worker_after, ai_inspection, ai_observation, ai_reviewed
-        nonlocal ai_worker_scope
+        nonlocal ai_worker_scope, ai_active_mailbox, ai_worker_token, ai_result_request_token
+        request_token = mailbox.request_token
+        if (ai_active_mailbox is not mailbox or ai_worker_token != request_token
+                or not session.accepts_result(scope_generation)):
+            return
         ai_worker_after = None
         try:
-            token, result, observation, error_text = ai_results.get_nowait()
+            token, result, observation, error_text = mailbox.take()
         except Empty:
-            if ai_worker_busy:
-                ai_worker_after = root.after(100, poll_ai)
+            try:
+                ai_worker_after = root.after(
+                    100, lambda current=mailbox, generation=scope_generation:
+                    poll_ai(current, generation),
+                )
+            except Exception:
+                if finish_ai_request(mailbox):
+                    ai_send_gate.revoke(request_token)
+                    status.set("AI response could not be delivered to the review window. No result was applied.")
+                    ai_text.set("AI response delivery failed closed.")
+                    update_ai_buttons()
             return
-        ai_worker_busy = False
-        update_ai_buttons()
-        if not session.accepts_result(token):
+        if token != request_token or ai_active_mailbox is not mailbox:
             return
-        if ai_worker_scope is None:
+        request_scope = ai_worker_scope
+        if not finish_ai_request(mailbox):
+            return
+        if request_scope is None:
             clear("AI result discarded because its authorized source snapshot expired.")
             return
-        request_target, request_source, request_frame, request_rect, request_source_size, request_masks, request_config = ai_worker_scope
+        request_target, request_source, request_frame, request_rect, request_source_size, request_masks, request_config = request_scope
         if not ai_result_scope_is_current(
-                session, token, api, request_target, target,
+                session, scope_generation, api, request_target, target,
                 request_source, source_label, frame, request_frame,
                 tuple(source_rect) if source_rect is not None else None, request_rect,
                 tuple(source_size) if source_size is not None else None, request_source_size,
@@ -7389,10 +7705,12 @@ def main(argv=None, *, _dpi_context_active=False):
             clear("AI result discarded because foreground, source, or request scope changed.")
             return
         if error_text:
+            ai_result_request_token = None
             safe_error = _safe_configured_text(error_text, (request_config.api_key,)
                                                if request_config.api_key else ())
             ai_text.set("AI request failed closed: " + safe_error)
             status.set("No suggestion was applied. Check configuration and the selected image.")
+            update_ai_buttons()
             return
         if result is not None:
             result_text = []
@@ -7410,21 +7728,59 @@ def main(argv=None, *, _dpi_context_active=False):
             if _contains_configured_secret(result_text, configured_secrets):
                 ai_inspection = ai_observation = None
                 ai_reviewed = False
+                ai_result_request_token = None
                 ai_text.set("AI response contained configured sensitive data; no result was shown or applied.")
                 status.set("The response was rejected before it could be displayed or reviewed.")
+                update_ai_buttons()
                 return
         ai_inspection, ai_observation = result, observation
         ai_reviewed = False
-        render_ai_result(result)
-        if result.modality == "scope_reading":
-            status.set("Read-only vision response received. Check the text and region descriptions; completeness is not guaranteed. No action was proposed or executed.")
+        ai_result_request_token = request_token
+        try:
+            render_ai_result(result)
+        except Exception as error:
+            if (ai_result_request_token == request_token
+                    and ai_inspection is result):
+                ai_inspection = ai_observation = None
+                ai_reviewed = False
+                ai_result_request_token = None
+                try:
+                    ai_text.set("The response could not be displayed. No suggestion is available; confirm a new request to try again.")
+                except Exception:
+                    pass
+                try:
+                    status.set("AI response display failed closed. No suggestion was applied. " +
+                               _safe_configured_text(
+                                   str(error), (request_config.api_key,)
+                                   if request_config.api_key else (),
+                               ))
+                except Exception:
+                    pass
+                try:
+                    update_ai_buttons()
+                except Exception:
+                    pass
+            return
+        if ai_result_request_token != request_token:
+            return
+        if getattr(result, "modality", None) == "scope_reading":
+            try:
+                status.set("Read-only vision response received. Check the text and region descriptions; completeness is not guaranteed. No action was proposed or executed.")
+            except Exception:
+                pass
         else:
-            status.set("One model response is ready for review. No game action was executed.")
+            try:
+                status.set("One model response is ready for review. No game action was executed.")
+            except Exception:
+                pass
 
     def inspect_with_ai(purpose="signal_review"):
         nonlocal ai_worker_busy, ai_worker_token, ai_worker_after, ai_inspection, ai_observation, ai_reviewed
-        nonlocal ai_worker_scope
+        nonlocal ai_worker_scope, ai_active_mailbox, ai_request_serial, ai_result_request_token
         nonlocal reading_baseline, reading_baseline_scope
+        if ai_worker_busy or ai_review_busy:
+            status.set("An AI request or review decision is already being prepared. Wait for it to finish.")
+            return
         if not authorized_source_is_current(api, target, source_label):
             clear("Foreground or selected source authorization could not be verified; scope was cleared.")
             return
@@ -7440,16 +7796,13 @@ def main(argv=None, *, _dpi_context_active=False):
         if ai_config.modality == "vision" and not vision_scope_reviewed.get():
             status.set("Review the selected image and blacked-out exclusions, then check the one-request vision consent box.")
             return
-        if ai_worker_busy:
-            status.set("Wait for the current one-shot AI request to finish.")
-            return
-        ai_inspection = ai_observation = None
-        ai_reviewed = False
-        ai_text.set("")
-        update_ai_buttons()
+        previous_inspection = ai_inspection
+        previous_observation = ai_observation
+        previous_reviewed = ai_reviewed
+        previous_result_request_token = ai_result_request_token
         if preview_running:
             pause_monitoring()
-        token = session.generation
+        scope_generation = session.generation
         request_config = ai_config
         request_frame = frame
         request_target = target
@@ -7458,18 +7811,42 @@ def main(argv=None, *, _dpi_context_active=False):
         request_source_size = tuple(source_size)
         request_masks = tuple(vision_masks)
         scope_key = current_reading_scope_key()
+        ai_request_serial += 1
+        request_token = ai_request_serial
+        mailbox = AIRequestMailbox(request_token)
+        ai_active_mailbox = mailbox
+        ai_worker_busy = True
+        ai_worker_token = request_token
+        ai_worker_scope = (
+            request_target, request_source, request_frame, request_rect,
+            request_source_size, request_masks, request_config,
+        )
+        try:
+            update_ai_buttons()
+        except Exception:
+            mailbox.cancel()
+            if finish_ai_request(mailbox):
+                try:
+                    update_ai_buttons()
+                    status.set("AI request preparation could not update its controls. No request was sent.")
+                except Exception:
+                    pass
+            return
         image_png = None
         context = {}
         observation = None
         preview = None
 
         def request_scope_is_current():
-            return ai_result_scope_is_current(
-                session, token, api, request_target, target,
-                request_source, source_label, frame, request_frame,
-                tuple(source_rect) if source_rect is not None else None, request_rect,
-                tuple(source_size) if source_size is not None else None, request_source_size,
-                tuple(vision_masks), request_masks, ai_config, request_config,
+            return (
+                ai_active_mailbox is mailbox and ai_worker_token == request_token
+                and ai_worker_busy and ai_result_scope_is_current(
+                    session, scope_generation, api, request_target, target,
+                    request_source, source_label, frame, request_frame,
+                    tuple(source_rect) if source_rect is not None else None, request_rect,
+                    tuple(source_size) if source_size is not None else None, request_source_size,
+                    tuple(vision_masks), request_masks, ai_config, request_config,
+                )
             )
 
         try:
@@ -7501,15 +7878,24 @@ def main(argv=None, *, _dpi_context_active=False):
                     preview = payload_preview(
                         image_png, context, request_config.modality,
                     )
-        except (OSError, ValueError, MemoryError) as error:
+        except Exception as error:
             if not request_scope_is_current():
-                clear("Foreground or selected source authorization changed; scope was cleared.")
+                if ai_active_mailbox is mailbox:
+                    clear("Foreground or selected source authorization changed; scope was cleared.")
                 return
-            status.set(str(error))
+            status.set(_safe_configured_text(
+                str(error), (request_config.api_key,) if request_config.api_key else (),
+            ))
+            if finish_ai_request(mailbox):
+                try:
+                    update_ai_buttons()
+                except Exception:
+                    pass
             return
 
         if not request_scope_is_current():
-            clear("Foreground or selected source authorization changed; scope was cleared.")
+            if ai_active_mailbox is mailbox:
+                clear("Foreground or selected source authorization changed; scope was cleared.")
             return
 
         provider_label = PROVIDER_LABELS[request_config.provider]
@@ -7551,73 +7937,155 @@ def main(argv=None, *, _dpi_context_active=False):
             )
         if request_config.mode == "cloud":
             details += "\n\nThis cloud request may incur provider charges; verify the provider's current pricing before sending."
-        confirmed = messagebox.askokcancel("Confirm one AI request", details, parent=root)
-        if not request_scope_is_current():
-            clear("Foreground, source, or request scope changed during confirmation; scope was cleared.")
+        try:
+            confirmed = messagebox.askokcancel("Confirm one AI request", details, parent=root)
+        except Exception as error:
+            safe_detail = _safe_configured_text(
+                str(error), (request_config.api_key,) if request_config.api_key else (),
+            )
+            if finish_ai_request(mailbox):
+                status.set("AI request confirmation failed. No request was sent. " + safe_detail)
+                update_ai_buttons()
             return
-        if not confirmed:
+        if not request_scope_is_current():
+            if ai_active_mailbox is mailbox:
+                clear("Foreground, source, or request scope changed during confirmation; scope was cleared.")
+            return
+        if confirmed is not True:
             status.set("AI request cancelled. No model request was sent.")
+            if finish_ai_request(mailbox):
+                update_ai_buttons()
             return
 
         if not request_scope_is_current():
-            clear("Foreground, source, or request scope changed before sending; scope was cleared.")
+            if ai_active_mailbox is mailbox:
+                clear("Foreground, source, or request scope changed before sending; scope was cleared.")
             return
         if request_config.modality == "vision" and not vision_scope_reviewed.get():
             status.set("The selected scope changed during confirmation. No image was sent.")
+            if finish_ai_request(mailbox):
+                update_ai_buttons()
             return
 
         configuration = request_config
         ai_inspection = ai_observation = None
         ai_reviewed = False
-        ai_text.set("One explicitly confirmed model request is in progress…")
-        ai_worker_busy = True
-        ai_worker_token = token
-        ai_worker_scope = (
-            request_target, request_source, request_frame, request_rect,
-            request_source_size, request_masks, request_config,
-        )
-        ai_send_gate.arm(token)
-        update_ai_buttons()
+        ai_result_request_token = None
+        try:
+            ai_text.set("One explicitly confirmed model request is in progress…")
+            ai_send_gate.arm(request_token)
+            update_ai_buttons()
+        except Exception as error:
+            ai_send_gate.revoke(request_token)
+            mailbox.cancel()
+            ai_inspection = previous_inspection
+            ai_observation = previous_observation
+            ai_reviewed = previous_reviewed
+            ai_result_request_token = previous_result_request_token
+            if finish_ai_request(mailbox):
+                try:
+                    ai_text.set("The confirmed request could not be prepared. No request was sent; the previous review remains available.")
+                    status.set("AI request preparation failed before sending. " +
+                               _safe_configured_text(
+                                   str(error),
+                                   (request_config.api_key,) if request_config.api_key else (),
+                               ))
+                    update_ai_buttons()
+                except Exception:
+                    pass
+            return
 
         def request_once():
+            if not mailbox.claim_worker():
+                return
+            if not ai_transport_slots.acquire(blocking=False):
+                ai_send_gate.revoke(request_token)
+                mailbox.publish((
+                    request_token, None, None,
+                    "Previous authorized requests are still completing. No request was sent.",
+                ))
+                return
             try:
-                if not authorized_source_is_current(api, request_target, request_source):
+                if not request_scope_is_current():
                     raise PermissionError("Foreground or selected source authorization changed before sending")
                 result = MultimodalClient(configuration).inspect(
                     image_png, context, confirmed=True,
                     purpose=purpose,
-                    authorize_send=lambda: authorize_ai_transport(
-                        ai_send_gate, token, api, request_target, request_source,
+                    authorize_send=lambda: mailbox.authorize_send(
+                        lambda: authorize_ai_transport(
+                            ai_send_gate, request_token, api, request_target, request_source,
+                        ),
                     ),
                 )
-                if (not session.accepts_result(token)
+                if (not session.accepts_result(scope_generation)
                         or not authorized_source_is_current(api, request_target, request_source)):
-                    entry = (token, None, None, "Foreground or selected source changed; response discarded")
-                    ai_results.put_nowait(entry)
-                    return
-                request_observation = (
-                    (observation.dx, observation.dy) if observation is not None else None
-                )
-                entry = (token, result, request_observation, None)
+                    entry = (
+                        request_token, None, None,
+                        "Foreground or selected source changed; response discarded",
+                    )
+                else:
+                    request_observation = (
+                        (observation.dx, observation.dy) if observation is not None else None
+                    )
+                    entry = (request_token, result, request_observation, None)
             except Exception as error:
-                detail = str(error) if isinstance(error, (ProviderError, PermissionError)) else "provider request did not complete"
+                detail = (
+                    str(error) if isinstance(error, (ProviderError, PermissionError))
+                    else "provider request did not complete"
+                )
                 safe_detail = _safe_configured_text(
                     f"{type(error).__name__}: {detail}",
                     (request_config.api_key,) if request_config.api_key else (),
                 )
-                entry = (token, None, None, safe_detail)
-            try:
-                ai_results.put_nowait(entry)
-            except Exception:
-                pass
+                entry = (request_token, None, None, safe_detail)
+            finally:
+                ai_transport_slots.release()
+            mailbox.publish(entry)
 
+        request_thread = None
         try:
-            Thread(target=request_once, daemon=True).start()
-        except RuntimeError:
-            ai_send_gate.revoke()
-            ai_worker_busy = False
-            ai_text.set("AI request could not be started. No suggestion was applied.")
-            update_ai_buttons()
+            ai_worker_after = root.after(
+                100, lambda current=mailbox, generation=scope_generation:
+                poll_ai(current, generation),
+            )
+            request_thread = Thread(target=request_once, daemon=True)
+            request_thread.start()
+        except Exception as error:
+            request_was_sent = mailbox.cancel()
+            ai_send_gate.revoke(request_token)
+            if ai_worker_after is not None:
+                try:
+                    root.after_cancel(ai_worker_after)
+                except Exception:
+                    pass
+                ai_worker_after = None
+            if finish_ai_request(mailbox):
+                if not request_was_sent:
+                    ai_inspection = previous_inspection
+                    ai_observation = previous_observation
+                    ai_reviewed = previous_reviewed
+                    ai_result_request_token = previous_result_request_token
+                try:
+                    ai_text.set(
+                        "AI request could not start. No result was applied."
+                        if not request_was_sent else
+                        "A request was authorized for sending and may have reached the provider; any late result was discarded."
+                    )
+                    status.set(
+                        ("AI request did not start safely. No request was sent. "
+                         if not request_was_sent else
+                         "AI request startup failed after send authorization. Its response was discarded. ")
+                        + _safe_configured_text(
+                            str(error),
+                            (request_config.api_key,) if request_config.api_key else (),
+                        )
+                    )
+                except Exception:
+                    pass
+                try:
+                    update_ai_buttons()
+                except Exception:
+                    pass
             return
         if purpose == "scope_reading":
             if reading_baseline is not None:
@@ -7625,22 +8093,36 @@ def main(argv=None, *, _dpi_context_active=False):
             reading_baseline = request_frame.copy()
             reading_baseline_scope = scope_key
         if request_config.modality == "vision":
-            vision_scope_reviewed.set(False)
-        ai_worker_after = root.after(100, poll_ai)
+            try:
+                vision_scope_reviewed.set(False)
+            except Exception:
+                pass
+        try:
+            update_ai_buttons()
+        except Exception:
+            pass
 
     def review_ai(accepted):
         nonlocal model, model_source, model_source_category, ai_reviewed, review_examples
-        if not authorized_source_is_current(api, target, source_label):
-            clear("Foreground or selected source authorization changed; scope was cleared.")
+        nonlocal ai_reviews, ai_review_busy, ai_review_token
+        nonlocal ai_inspection, ai_observation, ai_result_request_token
+        if type(accepted) is not bool:
+            status.set("Choose an explicit accept or reject decision.")
+            return
+        if ai_worker_busy or ai_review_busy:
+            status.set("An AI request or review decision is already in progress.")
             return
         if ai_reviewed:
             status.set("This suggestion was already reviewed.")
             return
         review_inspection = ai_inspection
         review_suggestion = getattr(review_inspection, "suggestion", None)
-        if review_suggestion is None or review_suggestion.action is None:
-            status.set("There is no confident action suggestion to review.")
+        review_request_token = ai_result_request_token
+        if (review_suggestion is None or review_suggestion.action is None
+                or type(review_request_token) is not int):
+            status.set("There is no current confident action suggestion to review.")
             return
+
         review_generation = session.generation
         review_observation = ai_observation
         review_frame = frame
@@ -7650,130 +8132,421 @@ def main(argv=None, *, _dpi_context_active=False):
         review_source_size = tuple(source_size) if source_size is not None else None
         review_masks = tuple(vision_masks)
         review_config = ai_config
-        if not ai_result_scope_is_current(
-                session, review_generation, api, review_target, target,
-                review_source, source_label, frame, review_frame,
-                tuple(source_rect) if source_rect is not None else None, review_rect,
-                tuple(source_size) if source_size is not None else None, review_source_size,
-                tuple(vision_masks), review_masks, ai_config, review_config):
-            clear("Foreground, source, or request scope is no longer current; scope was cleared.")
-            return
-        reason = simpledialog.askstring(
-            "Review AI suggestion",
-            "State why you accept (required) or reject (optional); up to 500 characters.",
-            parent=root,
+        base_revision = teach_round_revision
+        base_model = model
+        base_model_rows = learning_model_row_snapshot(model) if model is not None else None
+        base_model_quality = getattr(model, "teach_quality", None)
+        base_temporal = temporal_policy
+        base_temporal_runtime = temporal_runtime_policy
+        base_examples = tuple(review_examples)
+        base_ledger = ai_reviews
+        base_ledger_records = tuple(ai_reviews.records)
+        base_model_source = model_source
+        base_model_category = model_source_category
+        base_page = active_page
+        base_strategy = imitation_strategy.get()
+        base_controllers = tuple(
+            (controller, getattr(controller, "policy", None))
+            for controller in (teach_controller, imitate_controller)
+            if controller is not None
         )
-        if not ai_result_scope_is_current(
-                session, review_generation, api, review_target, target,
-                review_source, source_label, frame, review_frame,
-                tuple(source_rect) if source_rect is not None else None, review_rect,
-                tuple(source_size) if source_size is not None else None, review_source_size,
-                tuple(vision_masks), review_masks, ai_config, review_config):
-            clear("Foreground, source, or request scope changed during review; scope was cleared.")
-            return
-        if not review_context_is_current(
-                session, review_generation, review_inspection, review_suggestion,
-                review_observation, review_frame, review_target,
-                ai_inspection, ai_observation, frame, target):
-            status.set("The selected scope or suggestion changed while the review dialog was open. No decision was applied.")
-            return
-        if reason is None:
-            return
-        reason = reason.strip()
-        if len(reason) > 500:
-            status.set("Review reason must be 500 characters or fewer.")
-            return
-        if accepted and not reason:
-            status.set("Enter a reason before accepting the suggestion.")
-            return
-        configured_secrets = (
-            (review_config.api_key,) if review_config is not None and review_config.api_key else ()
-        )
-        sensitive_values = [reason, review_suggestion.reason]
-        if review_config is not None:
-            sensitive_values.extend((review_config.model, review_config.endpoint))
-        if _contains_configured_secret(sensitive_values, configured_secrets):
-            status.set("The response or review reason contains configured sensitive data. Nothing was recorded or trained; enter a different reason.")
-            return
-        if target is not None and not target_identity_matches(
-                api, target, api.identify(target.handle)):
-            invalidate_analysis()
-            status.set("The target window changed while the review dialog was open. No decision was applied.")
-            return
+        review_token = object()
+        ai_review_token = review_token
+        ai_review_busy = True
+        review_committed = False
+        controller_snapshot = ()
         try:
-            training_label_added = False
-            if accepted:
-                if model is None:
-                    model = PlayStyle()
-                if not can_append_reviewed_ai_example(model, review_examples):
-                    status.set(
-                        "Suggestion review was recorded, but the training label was not added. "
-                        "The reviewed row limit or sample mapping was reached; export or remove a row first."
+            update_ai_buttons()
+        except Exception as error:
+            ai_review_busy = False
+            ai_review_token = None
+            try:
+                status.set("Review controls could not be disabled safely. No decision was applied. " +
+                           _safe_configured_text(str(error), current_configured_secrets()))
+            except Exception:
+                pass
+            return
+
+        def review_scope_is_current():
+            return (
+                ai_review_busy and ai_review_token is review_token
+                and ai_result_request_token == review_request_token
+                and not ai_reviewed and ai_inspection is review_inspection
+                and ai_observation == review_observation
+                and review_context_is_current(
+                    session, review_generation, review_inspection, review_suggestion,
+                    review_observation, review_frame, review_target,
+                    ai_inspection, ai_observation, frame, target,
+                )
+                and ai_result_scope_is_current(
+                    session, review_generation, api, review_target, target,
+                    review_source, source_label, frame, review_frame,
+                    tuple(source_rect) if source_rect is not None else None, review_rect,
+                    tuple(source_size) if source_size is not None else None, review_source_size,
+                    tuple(vision_masks), review_masks, ai_config, review_config,
+                )
+            )
+
+        def learning_state_is_current(*, expected_controllers=None):
+            try:
+                current_rows = (
+                    learning_model_row_snapshot(model) if model is not None else None
+                )
+                current_controllers = tuple(
+                    (controller, getattr(controller, "policy", None))
+                    for controller in (teach_controller, imitate_controller)
+                    if controller is not None
+                )
+            except Exception:
+                return False
+            if expected_controllers is None:
+                expected_controllers = base_controllers
+            return (
+                teach_round_revision == base_revision and model is base_model
+                and current_rows == base_model_rows
+                and getattr(model, "teach_quality", None) == base_model_quality
+                and temporal_policy is base_temporal
+                and temporal_runtime_policy is base_temporal_runtime
+                and tuple(review_examples) == base_examples
+                and ai_reviews is base_ledger
+                and tuple(ai_reviews.records) == base_ledger_records
+                and model_source == base_model_source
+                and model_source_category == base_model_category
+                and active_page == base_page
+                and imitation_strategy.get() == base_strategy
+                and (
+                    len(current_controllers) == len(expected_controllers)
+                    and all(
+                        current[0] is expected[0] and current[1] is expected[1]
+                        for current, expected in zip(current_controllers, expected_controllers)
                     )
+                )
+            )
+
+        def request_and_learning_state_are_current():
+            return review_scope_is_current() and learning_state_is_current()
+
+        def rollback_controller_snapshot():
+            nonlocal controller_snapshot
+            if not controller_snapshot:
+                return
+            restored = run_teach_policy_state_sync(
+                teach_round_policy_sync,
+                lambda: restore_controller_policies_individually(controller_snapshot),
+            )
+            if not restored:
+                raise ControllerPolicyRollbackError(
+                    "One or more controllers could not restore their prior policy"
+                )
+            controller_snapshot = ()
+
+        configured_secrets = (
+            (review_config.api_key,)
+            if review_config is not None and review_config.api_key else ()
+        )
+
+        def selected_review_source_is_unchanged():
+            return (
+                ai_result_request_token == review_request_token
+                and target == review_target and source_label == review_source
+                and frame is review_frame
+                and (tuple(source_rect) if source_rect is not None else None) == review_rect
+                and (tuple(source_size) if source_size is not None else None) == review_source_size
+                and tuple(vision_masks) == review_masks
+            )
+
+        def discard_review_suggestion_if_current():
+            nonlocal ai_inspection, ai_observation, ai_result_request_token, ai_reviewed
+            if ai_result_request_token != review_request_token:
+                return False
+            try:
+                invalidate_analysis()
+            except Exception:
+                ai_inspection = ai_observation = None
+                ai_result_request_token = None
+                ai_reviewed = False
+                try:
+                    vision_scope_reviewed.set(False)
+                except Exception:
+                    pass
+            return True
+
+        try:
+            if not authorized_source_is_current(api, review_target, review_source):
+                if selected_review_source_is_unchanged():
+                    clear("Foreground or selected source authorization could not be verified; scope was cleared.")
+                return
+            if not request_and_learning_state_are_current():
+                status.set("The suggestion or learning data changed before review. No decision was applied.")
+                return
+            try:
+                reason = simpledialog.askstring(
+                    "Review AI suggestion",
+                    "State why you accept (required) or reject (optional); up to 500 characters.",
+                    parent=root,
+                )
+            except Exception as error:
+                status.set("Review dialog failed. No decision was applied. " +
+                           _safe_configured_text(str(error), configured_secrets))
+                return
+            if not request_and_learning_state_are_current():
+                status.set("The suggestion, authorization, or learning data changed during review. No decision was applied.")
+                return
+            if reason is None:
+                return
+            reason = reason.strip()
+            if len(reason) > 500:
+                status.set("Review reason must be 500 characters or fewer.")
+                return
+            if accepted and not reason:
+                status.set("Enter a reason before accepting the suggestion.")
+                return
+            sensitive_values = [reason, review_suggestion.reason]
+            if review_config is not None:
+                sensitive_values.extend((review_config.model, review_config.endpoint))
+            if _contains_configured_secret(sensitive_values, current_configured_secrets()):
+                status.set("The response or review reason contains configured sensitive data. Nothing was recorded or trained; enter a different reason.")
+                return
+
+            candidate = prepare_ai_review_candidate(
+                model, review_examples, ai_reviews, review_suggestion,
+                review_observation, accepted, reason,
+                model_factory=PlayStyle, ledger_factory=ReviewLedger,
+                add_label=add_accepted_action_label,
+                can_append=can_append_reviewed_ai_example,
+                append_example=append_reviewed_ai_example,
+                mode=review_config.mode if review_config is not None else "local",
+                model_name=review_config.model if review_config is not None else "unknown",
+                provider=review_config.provider if review_config is not None else "custom",
+                sample_mode=review_config.mode if review_config is not None else "unknown",
+                configured_secrets=current_configured_secrets(),
+            )
+            candidate_source_category = (
+                aggregate_source_categories(
+                    item.source_category for item in candidate.examples
+                )
+                if candidate.model_changed else base_model_category
+            )
+            candidate_model_source = (
+                "AI-assisted in-memory update; export to persist"
+                if candidate.model_changed else base_model_source
+            )
+            if not request_and_learning_state_are_current():
+                status.set("The learning data changed while preparing this decision. It remains reviewable.")
+                return
+
+            if candidate.model_changed:
+                supplement_active = bool(teach_round_active)
+                try:
+                    supplement_active = supplement_active or bool(
+                        getattr(teach_controller, "supplement_active", False)
+                    )
+                except Exception:
+                    supplement_active = True
+                if supplement_active:
+                    try:
+                        confirmed_stop = messagebox.askokcancel(
+                            "Stop supplementary Teach",
+                            "Accepting this AI label changes the learning data. Stop the active supplementary Teach first? Any captured rows will remain review-only until you review them.",
+                            parent=root,
+                        )
+                    except Exception as error:
+                        status.set("Teach could not be safely interrupted. No learning change was applied. " +
+                                   _safe_configured_text(str(error), current_configured_secrets()))
+                        return
+                    if confirmed_stop is not True:
+                        status.set("AI acceptance cancelled. The active Teach supplement and learning data were kept.")
+                        return
+                if (not review_scope_is_current()
+                        or not learning_state_is_current(expected_controllers=base_controllers)):
+                    status.set("The request or learning data changed before Teach could stop. No decision was applied.")
+                    return
+                if not stop_active_teach_supplement(
+                        "An accepted AI label is changing the learning data; the active Teach supplement was stopped first."):
+                    status.set("The AI label was not adopted because the active Teach supplement did not stop safely.")
+                    return
+                source_authorized = authorized_source_is_current(
+                    api, review_target, review_source,
+                )
+                post_stop_secrets = [reason, review_suggestion.reason]
+                if review_config is not None:
+                    post_stop_secrets.extend((review_config.model, review_config.endpoint))
+                if (not review_scope_is_current() or not source_authorized
+                        or not learning_state_is_current(expected_controllers=base_controllers)
+                        or _contains_configured_secret(
+                            post_stop_secrets, current_configured_secrets(),
+                        )):
+                    if not source_authorized and selected_review_source_is_unchanged():
+                        clear("Foreground or selected source authorization changed; scope was cleared.")
+                        return
+                    if (review_scope_is_current()
+                            and learning_state_is_current(expected_controllers=base_controllers)):
+                        status.set("Authorization, source, sensitive values, or learning data changed after Teach stopped. No label was adopted.")
+                    return
+
+                updates = []
+                if teach_controller is not None:
+                    updates.append((teach_controller, candidate.model))
+                if imitation_strategy.get() == "PlayStyle" and imitate_controller is not None:
+                    updates.append((imitate_controller, candidate.model))
+                expected_controller_policies = {
+                    id(controller): candidate.model for controller, _ in updates
+                }
+                expected_controllers = tuple(
+                    (controller, expected_controller_policies.get(id(controller), previous))
+                    for controller, previous in base_controllers
+                )
+                try:
+                    ai_controller_sync_quality[0] = getattr(candidate.model, "teach_quality", None)
+                    ai_controller_sync_active[0] = True
+                    ai_controller_sync_failed[0] = False
+                    controller_snapshot = run_teach_policy_state_sync(
+                        teach_round_policy_sync,
+                        lambda: replace_controller_policies_transactionally(updates),
+                    )
+                finally:
+                    ai_controller_sync_active[0] = False
+                    ai_controller_sync_quality[0] = None
+                if ai_controller_sync_failed[0]:
+                    try:
+                        rollback_controller_snapshot()
+                    except Exception as rollback_error:
+                        for controller, _previous in controller_snapshot:
+                            try:
+                                controller.stop("AI learning state could not be committed safely.")
+                            except Exception:
+                                pass
+                        raise ControllerPolicyRollbackError(
+                            "Controller quality callback changed during policy synchronization"
+                        ) from rollback_error
+                    if review_scope_is_current():
+                        status.set("A controller reported inconsistent quality during synchronization. No AI decision was applied.")
+                    return
+                scope_current_after_sync = review_scope_is_current()
+                learning_current_after_sync = learning_state_is_current(
+                    expected_controllers=expected_controllers,
+                )
+                source_authorized_after_sync = authorized_source_is_current(
+                    api, review_target, review_source,
+                )
+                post_sync_values = [reason, review_suggestion.reason]
+                if review_config is not None:
+                    post_sync_values.extend((review_config.model, review_config.endpoint))
+                secret_free_after_sync = not _contains_configured_secret(
+                    post_sync_values, current_configured_secrets(),
+                )
+                if (not scope_current_after_sync or not learning_current_after_sync
+                        or not source_authorized_after_sync or not secret_free_after_sync):
+                    try:
+                        rollback_controller_snapshot()
+                    except Exception as rollback_error:
+                        for controller, _previous in controller_snapshot:
+                            try:
+                                controller.stop("AI learning state could not be committed safely.")
+                            except Exception:
+                                pass
+                        raise ControllerPolicyRollbackError(
+                            "The request became stale and controller rollback failed"
+                        ) from rollback_error
+                    if (not source_authorized_after_sync
+                            and selected_review_source_is_unchanged()):
+                        clear("Foreground or selected source authorization changed; scope was cleared.")
+                    elif review_scope_is_current():
+                        status.set("The request or learning data changed during controller synchronization. No decision was applied.")
+                    return
+
+            elif not request_and_learning_state_are_current():
+                status.set("The request or learning data changed before this decision could be recorded.")
+                return
+
+            if candidate.model_changed:
+                model = candidate.model
+                review_examples = candidate.examples
+                model_source_category = candidate_source_category
+                model_source = candidate_model_source
+            ai_reviews = candidate.ledger
+            ai_reviewed = True
+            review_committed = True
+
+            if candidate.model_changed:
+                invalidate_teach_round_state(
+                    "An accepted AI label changed the learning data. Supplement plans and undo were invalidated."
+                )
+                session.result = None
+                analysis_text.set("")
+                try:
+                    render_review_examples()
+                    refresh_learning_summary()
+                except Exception:
+                    status.set("The AI decision and learning update were saved in memory, but the review display could not refresh. This suggestion will not be applied again.")
+                else:
+                    if model.ready:
+                        status.set(f"Accepted one labeled sample; local model now has {model.sample_count} samples.")
+                    else:
+                        status.set(f"Accepted one label ({model.sample_count} collected); more varied labels are needed to train.")
+            elif accepted:
+                status.set(
+                    "Suggestion review was recorded, but the training label was not added. "
+                    "The row limit, sample mapping, or frozen model prevented a safe update; export or remove a row first."
+                )
+                try:
                     append_log_event(
                         "AI review: user accepted the suggestion, but the application-level "
-                        "sample capacity/provenance preflight prevented a training change."
+                        "sample capacity/provenance or frozen-model preflight prevented a training change."
                     )
-                else:
-                    if not stop_active_teach_supplement(
-                            "An accepted AI label is changing the learning data; the active Teach supplement was stopped first."):
-                        status.set("The AI label was not adopted because the active Teach supplement did not stop safely.")
-                        return
-                    had_frozen_model = model.ready
-                    previous_count = model.sample_count
-                    trained = add_accepted_action_label(
-                        model, review_suggestion, review_observation[0], review_observation[1],
-                        accepted=True,
-                    )
-                    not_added = (accepted_label_not_added(had_frozen_model, trained)
-                                 or model.sample_count == previous_count)
-                    training_label_added = not not_added
-                    if not_added:
-                        status.set(
-                            "Suggestion accepted for review, but the label would invalidate the frozen model. "
-                            "No sample was added; the existing model was kept."
-                        )
-                        append_log_event(
-                            "AI review: user accepted the suggestion, but its training label "
-                            "was not added because it would invalidate the frozen model."
-                        )
-                    else:
-                        review_examples = append_reviewed_ai_example(
-                            review_examples, model.recorded_samples()[-1],
-                            ai_mode=review_config.mode if review_config is not None else "unknown",
-                        )
-                        invalidate_teach_round_state(
-                            "An accepted AI label changed the learning data. Supplement plans and undo were invalidated."
-                        )
-                        model_source_category = aggregate_source_categories(
-                            item.source_category for item in review_examples
-                        )
-                        model_source = "AI-assisted in-memory update; export to persist"
-                        apply_selected_imitation_policy()
-                        render_review_examples()
-                        session.result = None
-                        analysis_text.set("")
-                        refresh_learning_summary()
-                        if trained:
-                            status.set(f"Accepted one labeled sample; local model now has {model.sample_count} samples.")
-                        else:
-                            status.set(f"Accepted one label ({model.sample_count} collected); more varied labels are needed to train.")
+                except Exception:
+                    pass
             else:
                 status.set("Suggestion rejected. The model and training samples were not changed.")
-            ai_reviews.record(
-                review_suggestion, accepted, reason,
-                ai_config.mode if ai_config else "local",
-                ai_config.model if ai_config else "unknown",
-                ai_config.provider if ai_config else "custom",
-                training_label_added=training_label_added,
-                configured_secrets=configured_secrets,
-            )
-            ai_reviewed = True
-            update_ai_buttons()
-        except (OSError, ValueError, RuntimeError) as error:
-            status.set("Review could not be applied: " + _safe_configured_text(
-                str(error), configured_secrets,
-            ))
+            try:
+                update_ai_buttons()
+            except Exception:
+                status.set("The AI decision was committed. The review controls could not refresh; this suggestion remains marked as reviewed.")
+        except ControllerPolicyRollbackError:
+            for controller, _previous in base_controllers:
+                try:
+                    controller.stop("AI learning state could not be committed safely.")
+                except Exception:
+                    pass
+            if not review_committed:
+                discard_review_suggestion_if_current()
+            if review_committed:
+                status.set("The review decision was committed, but a controller update failed afterward. The affected controls were stopped.")
+            elif ai_review_busy and ai_review_token in (review_token, None):
+                status.set("The AI decision was not applied because an embedded controller could not restore its prior policy. The affected controls were stopped and the suggestion was discarded.")
+        except Exception as error:
+            if review_committed:
+                try:
+                    status.set("The review decision was committed. A later display update failed, so this suggestion will not be applied again.")
+                except Exception:
+                    pass
+            elif ai_review_busy and ai_review_token is review_token:
+                if controller_snapshot:
+                    try:
+                        rollback_controller_snapshot()
+                    except Exception as rollback_error:
+                        for controller, _previous in controller_snapshot:
+                            try:
+                                controller.stop("AI learning state could not be committed safely.")
+                            except Exception:
+                                pass
+                        discard_review_suggestion_if_current()
+                        status.set("The learning decision was not applied because controller restoration failed. The affected controls were stopped and the suggestion was discarded. " +
+                                   _safe_configured_text(str(rollback_error), current_configured_secrets()))
+                    else:
+                        status.set("Review could not be applied; the previous model was restored and the suggestion remains available for retry. " +
+                                   _safe_configured_text(str(error), current_configured_secrets()))
+                else:
+                    status.set("Review could not be applied; the suggestion remains available for retry. " +
+                               _safe_configured_text(str(error), current_configured_secrets()))
+        finally:
+            if ai_review_busy and ai_review_token in (review_token, None):
+                ai_review_busy = False
+                ai_review_token = None
+                try:
+                    update_ai_buttons()
+                except Exception:
+                    pass
 
     def export_selected():
         nonlocal model_source
@@ -8072,8 +8845,17 @@ def main(argv=None, *, _dpi_context_active=False):
         )
 
     def game_quality_changed(summary):
+        if ai_controller_sync_active[0]:
+            if summary == ai_controller_sync_quality[0]:
+                return
+            ai_controller_sync_failed[0] = True
+            return
         if is_teach_policy_quality_mirror(
                 teach_round_policy_sync[0], summary, getattr(model, "teach_quality", None)):
+            return
+        if (teach_round_policy_sync[0]
+                and ai_controller_sync_quality[0] is not None
+                and summary == ai_controller_sync_quality[0]):
             return
         if teach_round_active:
             stop_active_teach_supplement(

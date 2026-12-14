@@ -31,6 +31,9 @@ from shadowplayer_worker.scope_preview import (
     run_teach_round_ui_update, sample_sources_require_v5,
     run_teach_policy_state_sync, is_teach_policy_quality_mirror,
     learning_model_row_snapshot,
+    AIRequestMailbox, ControllerPolicyRollbackError,
+    prepare_ai_review_candidate, replace_controller_policies_transactionally,
+    restore_controller_policies_individually,
     focus_was_lost, foreground_application_is_current, foreground_scope_is_current,
     authorized_source_is_current, authorized_monitor_snapshot, preview_delivery_is_current,
     authorize_ai_transport, ai_result_scope_is_current, format_ai_result,
@@ -57,7 +60,9 @@ from shadowplayer_worker.learning_package import (
 )
 from shadowplayer_worker.play_style import PlayStyle
 from shadowplayer_worker.visual_teaching import VisualExample, VisualFeature
-from shadowplayer_worker.learning_review import examples_from_rows, rebuild_after_removal
+from shadowplayer_worker.learning_review import (
+    append_reviewed_ai_example, examples_from_rows, rebuild_after_removal,
+)
 
 
 class ScopeTests(unittest.TestCase):
@@ -201,10 +206,14 @@ class ScopeTests(unittest.TestCase):
         )
 
         review = nested["review_ai"]
-        self.assertLess(
-            first_call_line(review, "stop_active_teach_supplement"),
-            first_call_line(review, "add_accepted_action_label"),
+        review_commit_line = min(
+            node.lineno for node in ast.walk(review)
+            if isinstance(node, ast.Assign)
+            and any(isinstance(target, ast.Name) and target.id == "model"
+                    for target in node.targets)
         )
+        self.assertLess(first_call_line(review, "stop_active_teach_supplement"),
+                        review_commit_line)
         file_preflight = nested["prepare_learning_file_dialog"]
         self.assertLess(
             first_call_line(file_preflight, "stop_active_teach_supplement"),
@@ -987,25 +996,27 @@ class ScopeTests(unittest.TestCase):
                     if isinstance(node, ast.FunctionDef) and node.name == "main")
         review = next(node for node in ast.walk(main)
                       if isinstance(node, ast.FunctionDef) and node.name == "review_ai")
-        ask_index = next(index for index, node in enumerate(review.body)
-                         if isinstance(node, ast.Assign)
-                         and any(isinstance(child, ast.Call)
-                                 and isinstance(child.func, ast.Attribute)
-                                 and child.func.attr == "askstring"
-                                 for child in ast.walk(node.value)))
-        scope_guard, context_guard = review.body[ask_index + 1:ask_index + 3]
-        self.assertIsInstance(scope_guard, ast.If)
-        self.assertIsInstance(scope_guard.test, ast.UnaryOp)
-        self.assertIsInstance(scope_guard.test.op, ast.Not)
-        self.assertIsInstance(scope_guard.test.operand, ast.Call)
-        self.assertIsInstance(scope_guard.test.operand.func, ast.Name)
-        self.assertEqual(scope_guard.test.operand.func.id, "ai_result_scope_is_current")
-        self.assertTrue(any(isinstance(child, ast.Return) for child in scope_guard.body))
-        self.assertIsInstance(context_guard, ast.If)
-        self.assertIsInstance(context_guard.test, ast.UnaryOp)
-        self.assertIsInstance(context_guard.test.operand, ast.Call)
-        self.assertEqual(context_guard.test.operand.func.id, "review_context_is_current")
-        self.assertTrue(any(isinstance(child, ast.Return) for child in context_guard.body))
+        ask_call = next(node for node in ast.walk(review)
+                        if isinstance(node, ast.Call)
+                        and isinstance(node.func, ast.Attribute)
+                        and node.func.attr == "askstring")
+        request_guard = next(node for node in ast.walk(review)
+                             if isinstance(node, ast.If)
+                             and isinstance(node.test, ast.UnaryOp)
+                             and isinstance(node.test.operand, ast.Call)
+                             and isinstance(node.test.operand.func, ast.Name)
+                             and node.test.operand.func.id == "request_and_learning_state_are_current"
+                             and node.lineno > ask_call.lineno)
+        self.assertTrue(any(isinstance(child, ast.Return) for child in request_guard.body))
+        current_guard = next(node for node in ast.walk(review)
+                             if isinstance(node, ast.FunctionDef)
+                             and node.name == "request_and_learning_state_are_current")
+        self.assertIn("review_scope_is_current", ast.unparse(current_guard))
+        scope_guard = next(node for node in ast.walk(review)
+                           if isinstance(node, ast.FunctionDef)
+                           and node.name == "review_scope_is_current")
+        self.assertIn("review_context_is_current", ast.unparse(scope_guard))
+        self.assertIn("ai_result_scope_is_current", ast.unparse(scope_guard))
 
         session = AnalysisSession()
         inspection = SimpleNamespace(suggestion=object())
@@ -1791,11 +1802,23 @@ class ScopeTests(unittest.TestCase):
             and node.func.id == "aggregate_source_categories"
             for node in ast.walk(export)
         ))
+        candidate_builder = next(node for node in ast.walk(module)
+                                 if isinstance(node, ast.FunctionDef)
+                                 and node.name == "prepare_ai_review_candidate")
         self.assertTrue(any(
             isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-            and node.func.id == "can_append_reviewed_ai_example"
-            for node in ast.walk(main)
+            and node.func.id == "can_append"
+            for node in ast.walk(candidate_builder)
         ))
+        review = next(node for node in ast.walk(main)
+                      if isinstance(node, ast.FunctionDef) and node.name == "review_ai")
+        candidate_call = next(node for node in ast.walk(review)
+                              if isinstance(node, ast.Call)
+                              and isinstance(node.func, ast.Name)
+                              and node.func.id == "prepare_ai_review_candidate")
+        callbacks = {keyword.arg: keyword.value for keyword in candidate_call.keywords}
+        self.assertIsInstance(callbacks["can_append"], ast.Name)
+        self.assertEqual(callbacks["can_append"].id, "can_append_reviewed_ai_example")
         self.assertEqual(ast.literal_eval(keywords["consent_scope"]), "this_local_export_only")
 
     def test_screen2_ui_test_launch_is_explicit_and_preserves_normal_defaults(self):
@@ -1938,28 +1961,285 @@ class ScopeTests(unittest.TestCase):
     def test_added_ai_training_row_uses_the_reviewed_request_mode(self):
         source = Path(__file__).resolve().parents[2] / "src" / "python" / "shadowplayer_worker" / "scope_preview.py"
         module = ast.parse(source.read_text(encoding="utf-8"))
-        main = next(node for node in module.body
-                    if isinstance(node, ast.FunctionDef) and node.name == "main")
-        review_ai = next(node for node in ast.walk(main)
-                         if isinstance(node, ast.FunctionDef) and node.name == "review_ai")
-        additions = [node for node in ast.walk(review_ai)
+        candidate_builder = next(node for node in module.body
+                                 if isinstance(node, ast.FunctionDef)
+                                 and node.name == "prepare_ai_review_candidate")
+        additions = [node for node in ast.walk(candidate_builder)
                      if isinstance(node, ast.Call)
                      and isinstance(node.func, ast.Name)
-                     and node.func.id == "append_reviewed_ai_example"]
+                     and node.func.id == "append_example"]
         self.assertEqual(len(additions), 1)
         mode = next(keyword.value for keyword in additions[0].keywords
                     if keyword.arg == "ai_mode")
         self.assertIsInstance(mode, ast.IfExp)
-        self.assertIsInstance(mode.test, ast.Compare)
-        self.assertIsInstance(mode.test.left, ast.Name)
-        self.assertEqual(mode.test.left.id, "review_config")
-        self.assertIsInstance(mode.body, ast.Attribute)
-        self.assertEqual(mode.body.attr, "mode")
-        self.assertIsInstance(mode.body.value, ast.Name)
-        self.assertEqual(mode.body.value.id, "review_config")
         self.assertEqual(mode.orelse.value, "unknown")
-        self.assertNotIn("provider", ast.unparse(mode).casefold())
-        self.assertNotIn("model", ast.unparse(mode).casefold())
+        self.assertEqual(ast.unparse(mode.test.left), "sample_mode")
+        main = next(node for node in module.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        review = next(node for node in ast.walk(main)
+                      if isinstance(node, ast.FunctionDef) and node.name == "review_ai")
+        candidate_call = next(node for node in ast.walk(review)
+                              if isinstance(node, ast.Call)
+                              and isinstance(node.func, ast.Name)
+                              and node.func.id == "prepare_ai_review_candidate")
+        request_mode = next(keyword.value for keyword in candidate_call.keywords
+                            if keyword.arg == "sample_mode")
+        self.assertIsInstance(request_mode, ast.IfExp)
+        self.assertIsInstance(request_mode.test, ast.Compare)
+        self.assertIsInstance(request_mode.test.left, ast.Name)
+        self.assertEqual(request_mode.test.left.id, "review_config")
+        self.assertEqual(request_mode.orelse.value, "unknown")
+        self.assertIn("review_config.mode", ast.unparse(request_mode))
+        self.assertNotIn("provider", ast.unparse(request_mode).casefold())
+        self.assertNotIn("model", ast.unparse(request_mode).casefold())
+
+    def test_ai_request_mailbox_rejects_malformed_or_unclaimed_results_without_consuming_slot(self):
+        mailbox = AIRequestMailbox(14)
+        valid = (14, "result", (1.0, 2.0), None)
+        self.assertFalse(mailbox.publish(valid))
+        self.assertTrue(mailbox.claim_worker())
+        self.assertFalse(mailbox.claim_worker())
+        for malformed in (
+            (True, "result", (1.0, 2.0), None),
+            (14.0, "result", (1.0, 2.0), None),
+            (13, "result", (1.0, 2.0), None),
+            (14,),
+            (14, "result"),
+            (14, "result", (1.0, 2.0), None, "extra"),
+        ):
+            self.assertFalse(mailbox.publish(malformed))
+        self.assertTrue(mailbox._results.empty())
+        self.assertTrue(mailbox.publish(valid))
+        self.assertFalse(mailbox.publish(valid))
+        self.assertEqual(mailbox.take(), valid)
+
+    def test_ai_request_mailbox_authorizes_one_send_and_cancels_unsent_work(self):
+        mailbox = AIRequestMailbox(22)
+        self.assertTrue(mailbox.claim_worker())
+        calls = []
+        self.assertTrue(mailbox.authorize_send(lambda: calls.append("send") or True))
+        self.assertFalse(mailbox.authorize_send(lambda: calls.append("duplicate") or True))
+        self.assertEqual(calls, ["send"])
+        self.assertTrue(mailbox.cancel())
+        self.assertFalse(mailbox.publish((22, "late", None, None)))
+
+        unsent = AIRequestMailbox(23)
+        self.assertFalse(unsent.cancel())
+        self.assertFalse(unsent.claim_worker())
+        self.assertFalse(unsent.authorize_send(lambda: self.fail("cancelled work was authorized")))
+
+    def test_ai_display_and_invalidation_failures_clear_only_the_current_request(self):
+        source_path = (
+            Path(__file__).resolve().parents[2]
+            / "src" / "python" / "shadowplayer_worker" / "scope_preview.py"
+        )
+        module = ast.parse(source_path.read_text(encoding="utf-8"))
+        main = next(node for node in module.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        nested = {
+            node.name: node for node in ast.walk(main)
+            if isinstance(node, ast.FunctionDef)
+        }
+        poll = nested["poll_ai"]
+        render_tries = [node for node in ast.walk(poll)
+                        if isinstance(node, ast.Try)
+                        and any(isinstance(child, ast.Call)
+                                and isinstance(child.func, ast.Name)
+                                and child.func.id == "render_ai_result"
+                                for child in ast.walk(node))]
+        self.assertEqual(len(render_tries), 1)
+        render_handler = render_tries[0].handlers[0]
+        self.assertIsNotNone(render_handler.type)
+        handler_text = ast.unparse(render_handler)
+        self.assertIn("ai_inspection = ai_observation = None", handler_text)
+        self.assertIn("ai_result_request_token = None", handler_text)
+        self.assertIn("ai_inspection is result", handler_text)
+
+        invalidate = nested["invalidate_analysis"]
+        invalidate_text = ast.unparse(invalidate)
+        self.assertIn("request_was_sent", invalidate_text)
+        self.assertIn("active_mailbox.cancel()", invalidate_text)
+        self.assertLess(
+            next(node.lineno for node in ast.walk(invalidate)
+                 if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                 and node.func.attr == "cancel"),
+            next(node.lineno for node in ast.walk(invalidate)
+                 if isinstance(node, ast.Assign)
+                 and any(isinstance(target, ast.Name) and target.id == "ai_worker_busy"
+                         for target in node.targets)),
+        )
+        self.assertIn("may have reached the provider", invalidate_text)
+
+    def test_ai_review_candidate_isolated_from_ledger_and_example_failures(self):
+        model = PlayStyle()
+        for index in range(12):
+            model.record(index * 0.04, float(index), 20.0, (-1, 0, 1)[index % 3])
+        self.assertTrue(model.train())
+        original_rows = model.recorded_samples()
+        original_quality = model.teach_quality
+
+        class FakeLedger:
+            def __init__(self, *, fail=False):
+                self._records = []
+                self.fail = fail
+
+            @property
+            def records(self):
+                return tuple(self._records)
+
+            def record(self, *args, **kwargs):
+                self._records.append((args, kwargs))
+                if self.fail:
+                    raise RuntimeError("synthetic ledger failure")
+
+        base_ledger = FakeLedger()
+        base_ledger._records.append(("previous",))
+        suggestion = ActionSuggestion("right", "synthetic reason", 0.9)
+
+        def add_label(candidate, _suggestion, dx, dy, *, accepted):
+            self.assertIs(accepted, True)
+            candidate.record(candidate.latest_timestamp + 0.04, dx, dy, 1)
+            return candidate.train()
+
+        common = dict(
+            model_factory=PlayStyle, ledger_factory=FakeLedger,
+            add_label=add_label, can_append=lambda _model, _rows: True,
+            append_example=append_reviewed_ai_example,
+            mode="local", model_name="synthetic-model", provider="custom",
+            sample_mode="local",
+        )
+        with self.assertRaisesRegex(RuntimeError, "synthetic ledger failure"):
+            prepare_ai_review_candidate(
+                model, (), base_ledger, suggestion, (20.0, 30.0), True, "accepted",
+                ledger_factory=lambda: FakeLedger(fail=True), **{
+                    key: value for key, value in common.items() if key != "ledger_factory"
+                },
+            )
+        self.assertEqual(model.recorded_samples(), original_rows)
+        self.assertEqual(model.teach_quality, original_quality)
+        self.assertEqual(base_ledger.records, (("previous",),))
+
+        with self.assertRaisesRegex(RuntimeError, "synthetic append failure"):
+            prepare_ai_review_candidate(
+                model, (), base_ledger, suggestion, (20.0, 30.0), True, "accepted",
+                **{**common, "append_example": lambda *_args, **_kwargs:
+                   (_ for _ in ()).throw(RuntimeError("synthetic append failure"))},
+            )
+        self.assertEqual(model.recorded_samples(), original_rows)
+        self.assertEqual(base_ledger.records, (("previous",),))
+
+        candidate = prepare_ai_review_candidate(
+            model, (), base_ledger, suggestion, (20.0, 30.0), True, "accepted",
+            **common,
+        )
+        self.assertTrue(candidate.model_changed)
+        self.assertTrue(candidate.training_label_added)
+        self.assertEqual(len(candidate.examples), 1)
+        self.assertEqual(candidate.examples[0].ai_mode, "local")
+        self.assertEqual(model.recorded_samples(), original_rows)
+        self.assertEqual(base_ledger.records, (("previous",),))
+
+        record_only = prepare_ai_review_candidate(
+            model, (), base_ledger, suggestion, (20.0, 30.0), True, "accepted",
+            **{**common, "add_label": lambda *_args, **_kwargs: False},
+        )
+        self.assertFalse(record_only.model_changed)
+        self.assertFalse(record_only.training_label_added)
+        self.assertIs(record_only.model, model)
+        self.assertEqual(record_only.examples, ())
+        self.assertEqual(record_only.ledger.records[-1][1]["training_label_added"], False)
+
+    def test_controller_policy_rollback_disables_failed_controller_and_restores_others(self):
+        class FakeController:
+            def __init__(self, policy, *, fail_restore=False, fail_new=False):
+                self.policy = policy
+                self.fail_restore = fail_restore
+                self.fail_new = fail_new
+                self.disabled = False
+                self.stopped = 0
+                self.calls = []
+
+            def replace_policy_transactionally(self, candidate):
+                self.calls.append(candidate)
+                if candidate is not original[self] and self.fail_new:
+                    return False
+                if candidate is original[self] and self.fail_restore:
+                    return False
+                self.policy = candidate
+                return True
+
+            def _disable_policy_controller(self, _reason):
+                self.disabled = True
+                self._policy_transaction_failed = True
+                self.stopped += 1
+
+            def stop(self, _reason):
+                self.stopped += 1
+
+        original = {}
+        first_old, second_old = object(), object()
+        first_new, second_new = object(), object()
+        first = FakeController(first_old, fail_restore=True)
+        second = FakeController(second_old, fail_new=True)
+        original[first], original[second] = first_old, second_old
+        with self.assertRaises(ControllerPolicyRollbackError):
+            replace_controller_policies_transactionally(
+                ((first, first_new), (second, second_new)),
+            )
+        self.assertIs(first.policy, first_new)
+        self.assertTrue(first.disabled)
+        self.assertIs(second.policy, second_old)
+
+        third_old, fourth_old = object(), object()
+        third_new, fourth_new = object(), object()
+        third = FakeController(third_new, fail_restore=True)
+        fourth = FakeController(fourth_new)
+        original[third], original[fourth] = third_old, fourth_old
+        self.assertFalse(restore_controller_policies_individually(
+            ((third, third_old), (fourth, fourth_old)),
+        ))
+        self.assertIs(third.policy, third_new)
+        self.assertTrue(third.disabled)
+        self.assertIs(fourth.policy, fourth_old)
+        self.assertFalse(restore_controller_policies_individually(
+            ((third, third_old),),
+        ))
+        self.assertTrue(third.disabled)
+
+    def test_controller_rollback_quality_mirror_does_not_advance_teach_revision(self):
+        class Policy:
+            def __init__(self, quality):
+                self.teach_quality = quality
+
+        old_policy = Policy(("old", 3))
+        new_policy = Policy(("new", 4))
+        revision = [7]
+        sync_state = [False]
+        class FakeController:
+            def __init__(self):
+                self.policy = new_policy
+                self._policy_transaction_failed = False
+
+            def replace_policy_transactionally(self, candidate):
+                self.policy = candidate
+                quality_changed(candidate.teach_quality)
+                return True
+
+        controller = FakeController()
+
+        def quality_changed(summary):
+            if is_teach_policy_quality_mirror(
+                    sync_state[0], summary, controller.policy.teach_quality):
+                return
+            revision[0] += 1
+
+        def restore():
+            return restore_controller_policies_individually(((controller, old_policy),))
+
+        self.assertTrue(run_teach_policy_state_sync(sync_state, restore))
+        self.assertIs(controller.policy, old_policy)
+        self.assertEqual(revision[0], 7)
+        self.assertFalse(sync_state[0])
 
     def test_visual_bundle_preview_uses_validated_rows_and_shared_region_grouping(self):
         feature = VisualFeature(

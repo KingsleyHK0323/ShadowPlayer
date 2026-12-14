@@ -170,7 +170,7 @@ class EmbeddedPlayController:
 
     def __init__(self, widget, mode, policy, start, stop, replace_policy,
                  refresh_policy_state=None, start_supplement=None,
-                 get_supplement_active=None):
+                 get_supplement_active=None, get_policy=None):
         if mode not in EMBEDDED_MODES:
             raise ValueError("Embedded Signal Catch pages support Teach or Imitation")
         self.widget = widget
@@ -182,14 +182,22 @@ class EmbeddedPlayController:
         self._refresh_policy_state = refresh_policy_state
         self._start_supplement = start_supplement
         self._get_supplement_active = get_supplement_active
+        self._get_policy = get_policy
+        self._policy_transaction_active = False
+        self._policy_transaction_failed = False
 
     def start(self):
+        self._require_policy_controller_usable()
         return self._start(self.mode)
 
     def stop(self, reason="Stopped"):
         return self._stop(reason)
 
     def start_supplement(self, round_id: int, base_revision: int) -> bool:
+        if self._policy_transaction_failed:
+            self._require_policy_controller_usable()
+        if self._policy_transaction_active:
+            return False
         if self.mode != "Teach" or not callable(self._start_supplement):
             return False
         return bool(self._start_supplement(round_id, base_revision))
@@ -201,6 +209,10 @@ class EmbeddedPlayController:
         return bool(self._get_supplement_active())
 
     def set_policy(self, policy):
+        if self._policy_transaction_failed:
+            self._require_policy_controller_usable()
+        if self._policy_transaction_active:
+            return False
         if self.supplement_active:
             return False
         if policy is not self.policy and callable(getattr(policy, "reset", None)):
@@ -209,6 +221,103 @@ class EmbeddedPlayController:
         result = self._replace_policy(policy)
         self.refresh_policy_state()
         return result
+
+    # OpenAI-Codex_beta_controller
+    def replace_policy_transactionally(self, candidate) -> bool:
+        """Replace the active policy or restore the prior host policy on failure."""
+        if self._policy_transaction_failed:
+            self._require_policy_controller_usable()
+        if self._policy_transaction_active:
+            return False
+        try:
+            if self.supplement_active:
+                return False
+        except Exception:
+            return False
+
+        previous_policy = self.policy
+        has_host_policy_getter = callable(self._get_policy)
+        if has_host_policy_getter:
+            try:
+                host_policy = self._get_policy()
+            except Exception:
+                return False
+            if host_policy is not previous_policy:
+                self._disable_policy_controller(
+                    "The host policy was already out of sync; the controller is disabled."
+                )
+                raise RuntimeError(
+                    "The host policy was already out of sync; the controller is disabled."
+                )
+        if candidate is previous_policy:
+            return True
+
+        self._policy_transaction_active = True
+        try:
+            try:
+                result = self._replace_policy(candidate)
+                if result is not False:
+                    if has_host_policy_getter and self._get_policy() is not candidate:
+                        raise RuntimeError("The host did not publish the candidate policy.")
+                    if self.policy is not previous_policy:
+                        raise RuntimeError("The controller policy changed during replacement.")
+                    if self.supplement_active:
+                        raise RuntimeError("A Teach supplement became active during replacement.")
+                    self.policy = candidate
+                    refreshed = self.refresh_policy_state()
+                    if refreshed is not False:
+                        if has_host_policy_getter and self._get_policy() is not candidate:
+                            raise RuntimeError("The host policy changed during refresh.")
+                        if self.policy is not candidate:
+                            raise RuntimeError("The controller policy changed during refresh.")
+                        return True
+            except Exception:
+                pass
+
+            self.policy = previous_policy
+            try:
+                restored = self._replace_policy(previous_policy)
+                if restored is False:
+                    raise RuntimeError("The host rejected restoration of the previous policy.")
+                if has_host_policy_getter:
+                    if self._get_policy() is not previous_policy:
+                        raise RuntimeError("The host policy reference was not restored.")
+                elif restored is not previous_policy:
+                    raise RuntimeError("The host did not confirm the previous policy reference.")
+                refreshed = self.refresh_policy_state()
+                if refreshed is False:
+                    raise RuntimeError("The previous policy state could not be refreshed.")
+                if has_host_policy_getter and self._get_policy() is not previous_policy:
+                    raise RuntimeError("The host policy changed during restoration refresh.")
+                if self.policy is not previous_policy:
+                    raise RuntimeError("The controller policy changed during restoration.")
+            except Exception as restore_error:
+                self._disable_policy_controller(
+                    "Policy replacement could not be rolled back; the controller is disabled."
+                )
+                raise RuntimeError(
+                    "Policy replacement could not be rolled back; the controller is disabled."
+                ) from restore_error
+            return False
+        finally:
+            self._policy_transaction_active = False
+
+    def _disable_policy_controller(self, reason):
+        self._policy_transaction_failed = True
+        try:
+            self._stop(reason)
+        except Exception:
+            pass
+        try:
+            self.refresh_policy_state()
+        except Exception:
+            pass
+
+    def _require_policy_controller_usable(self):
+        if self._policy_transaction_failed:
+            raise RuntimeError("The policy controller is disabled after a failed replacement.")
+        if self._policy_transaction_active:
+            raise RuntimeError("A policy replacement is still in progress.")
 
     def refresh_policy_state(self):
         """Refresh availability controls after an in-place policy update."""
@@ -756,6 +865,14 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
     policy = policy if policy is not None else PlayStyle()
     standalone = parent is None
     root = tk.Tk() if standalone else parent.winfo_toplevel()
+    def start_embedded_play():
+        try:
+            return controller.start()
+        except RuntimeError:
+            status.set("This controller is disabled because its policy could not be restored safely.")
+            refresh_embedded_start_button()
+            return False
+
     if standalone:
         root.title("ShadowPlayer  /  Signal Catch")
         root.resizable(False, False)
@@ -1483,6 +1600,11 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
 
     def start_supplement_round(round_id, base_revision):
         nonlocal pending, latest_device_control, last_device_poll_at, supplement_round
+        if controller is not None:
+            try:
+                controller._require_policy_controller_usable()
+            except RuntimeError:
+                return False
         if (embedded_mode != "Teach" or not callable(supplement_finished)
                 or game is not None or pending is not None or supplement_round is not None):
             return False
@@ -1656,7 +1778,7 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
     else:
         selected_label = "Teach" if embedded_mode == "Teach" else "Imitate"
         embedded_start_button = tk.Button(
-            controls, text=f"Start {selected_label}", command=lambda: controller.start(),
+            controls, text=f"Start {selected_label}", command=start_embedded_play,
             padx=14, pady=6,
         )
         embedded_start_button.pack(side="left", padx=4)
@@ -1681,7 +1803,8 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
 
     def refresh_embedded_start_button():
         if embedded_start_button is not None:
-            enabled = policy.ready or embedded_mode == "Teach"
+            usable = controller is None or not controller._policy_transaction_failed
+            enabled = usable and (policy.ready or embedded_mode == "Teach")
             embedded_start_button.configure(state="normal" if enabled else "disabled")
 
     def replace_policy(candidate):
@@ -1781,7 +1904,7 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
     controller = EmbeddedPlayController(
         surface, embedded_mode, policy, start, stop, replace_policy,
         refresh_embedded_start_button, start_supplement_round,
-        lambda: supplement_round is not None,
+        lambda: supplement_round is not None, lambda: policy,
     )
     refresh_embedded_start_button()
     return controller

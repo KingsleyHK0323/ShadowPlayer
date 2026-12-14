@@ -1,4 +1,8 @@
-"""Headless visual play checks. OpenAI-Codex_vision; supplement inputs by OpenAI-Codex_beta_teach_inputs."""
+"""Headless visual play checks.
+
+OpenAI-Codex_vision; supplement inputs by OpenAI-Codex_beta_teach_inputs;
+transactional controller by OpenAI-Codex_beta_controller.
+"""
 
 import ast
 import sys
@@ -465,6 +469,423 @@ class EmbeddedControllerTests(unittest.TestCase):
             with self.subTest(mode=mode), self.assertRaises(ValueError):
                 play.EmbeddedPlayController(object(), mode, PlayStyle(), lambda _: None,
                                             lambda _reason: None, lambda _policy: None)
+
+    def _transaction_controller(self, policy, replace_policy, *, refresh=None,
+                                get_policy=None, get_supplement_active=None,
+                                start=None, start_supplement=None, stop=None):
+        return play.EmbeddedPlayController(
+            object(), "Imitation", policy,
+            start or (lambda _mode: "started"),
+            stop or (lambda _reason: None),
+            replace_policy,
+            refresh,
+            start_supplement,
+            get_supplement_active,
+            get_policy,
+        )
+
+    def test_transactional_replacement_commits_twice_without_resetting_candidates(self):
+        class Candidate:
+            def __init__(self):
+                self.reset_calls = 0
+
+            def reset(self):
+                self.reset_calls += 1
+
+        original, first, second = Candidate(), Candidate(), Candidate()
+        host_policy = original
+        refreshes = []
+
+        def replace(candidate):
+            nonlocal host_policy
+            host_policy = candidate
+            return host_policy
+
+        controller = self._transaction_controller(
+            original, replace, refresh=lambda: refreshes.append(controller.policy),
+            get_policy=lambda: host_policy,
+        )
+
+        self.assertTrue(controller.replace_policy_transactionally(first))
+        self.assertIs(controller.policy, first)
+        self.assertIs(host_policy, first)
+        self.assertTrue(controller.replace_policy_transactionally(second))
+        self.assertIs(controller.policy, second)
+        self.assertIs(host_policy, second)
+        self.assertEqual(refreshes, [first, second])
+        self.assertEqual((original.reset_calls, first.reset_calls, second.reset_calls), (0, 0, 0))
+
+    def test_transactional_replacement_recovers_after_rejection_and_allows_retry(self):
+        original, candidate = object(), object()
+        host_policy = original
+        rejected = False
+
+        def replace(proposed):
+            nonlocal host_policy, rejected
+            if proposed is candidate and not rejected:
+                rejected = True
+                return False
+            host_policy = proposed
+            return host_policy
+
+        controller = self._transaction_controller(
+            original, replace, get_policy=lambda: host_policy,
+        )
+
+        self.assertFalse(controller.replace_policy_transactionally(candidate))
+        self.assertIs(controller.policy, original)
+        self.assertIs(host_policy, original)
+        self.assertTrue(controller.replace_policy_transactionally(candidate))
+        self.assertIs(controller.policy, candidate)
+        self.assertIs(host_policy, candidate)
+
+    def test_transactional_replacement_restores_host_that_wrote_then_rejected(self):
+        original, candidate = object(), object()
+        host_policy = original
+        rejected = False
+
+        def replace(proposed):
+            nonlocal host_policy, rejected
+            host_policy = proposed
+            if proposed is candidate and not rejected:
+                rejected = True
+                return False
+            return host_policy
+
+        controller = self._transaction_controller(
+            original, replace, get_policy=lambda: host_policy,
+        )
+
+        self.assertFalse(controller.replace_policy_transactionally(candidate))
+        self.assertIs(controller.policy, original)
+        self.assertIs(host_policy, original)
+        self.assertTrue(controller.replace_policy_transactionally(candidate))
+        self.assertIs(host_policy, candidate)
+
+    def test_transactional_replacement_restores_host_that_wrote_then_raised(self):
+        original, candidate = object(), object()
+        host_policy = original
+        raised = False
+
+        def replace(proposed):
+            nonlocal host_policy, raised
+            host_policy = proposed
+            if proposed is candidate and not raised:
+                raised = True
+                raise RuntimeError("failure after host write")
+            return host_policy
+
+        controller = self._transaction_controller(
+            original, replace, get_policy=lambda: host_policy,
+        )
+
+        self.assertFalse(controller.replace_policy_transactionally(candidate))
+        self.assertIs(controller.policy, original)
+        self.assertIs(host_policy, original)
+        self.assertTrue(controller.replace_policy_transactionally(candidate))
+        self.assertIs(host_policy, candidate)
+
+    def test_transactional_replacement_restores_host_that_raised_before_write(self):
+        original, candidate = object(), object()
+        host_policy = original
+        raised = False
+
+        def replace(proposed):
+            nonlocal host_policy, raised
+            if proposed is candidate and not raised:
+                raised = True
+                raise RuntimeError("failure before host write")
+            host_policy = proposed
+            return host_policy
+
+        controller = self._transaction_controller(
+            original, replace, get_policy=lambda: host_policy,
+        )
+
+        self.assertFalse(controller.replace_policy_transactionally(candidate))
+        self.assertIs(controller.policy, original)
+        self.assertIs(host_policy, original)
+
+    def test_transactional_replacement_rolls_back_when_refresh_raises(self):
+        original, candidate = object(), object()
+        host_policy = original
+        refresh_count = 0
+
+        def replace(proposed):
+            nonlocal host_policy
+            host_policy = proposed
+            return host_policy
+
+        def refresh():
+            nonlocal refresh_count
+            refresh_count += 1
+            if refresh_count == 1:
+                raise RuntimeError("refresh failed after host write")
+
+        controller = self._transaction_controller(
+            original, replace, refresh=refresh, get_policy=lambda: host_policy,
+        )
+
+        self.assertFalse(controller.replace_policy_transactionally(candidate))
+        self.assertEqual(refresh_count, 2)
+        self.assertIs(controller.policy, original)
+        self.assertIs(host_policy, original)
+        self.assertTrue(controller.start() == "started")
+
+    def test_transactional_replacement_rolls_back_when_refresh_returns_false(self):
+        original, candidate = object(), object()
+        host_policy = original
+        refresh_count = 0
+
+        def replace(proposed):
+            nonlocal host_policy
+            host_policy = proposed
+            return host_policy
+
+        def refresh():
+            nonlocal refresh_count
+            refresh_count += 1
+            return False if refresh_count == 1 else None
+
+        controller = self._transaction_controller(
+            original, replace, refresh=refresh, get_policy=lambda: host_policy,
+        )
+
+        self.assertFalse(controller.replace_policy_transactionally(candidate))
+        self.assertEqual(refresh_count, 2)
+        self.assertIs(controller.policy, original)
+        self.assertIs(host_policy, original)
+
+    def test_transactional_replacement_detects_host_change_during_success_refresh(self):
+        original, candidate, drift = object(), object(), object()
+        host_policy = original
+        refresh_count = 0
+
+        def replace(proposed):
+            nonlocal host_policy
+            host_policy = proposed
+            return host_policy
+
+        def refresh():
+            nonlocal host_policy, refresh_count
+            refresh_count += 1
+            if refresh_count == 1:
+                host_policy = drift
+
+        controller = self._transaction_controller(
+            original, replace, refresh=refresh, get_policy=lambda: host_policy,
+        )
+
+        self.assertFalse(controller.replace_policy_transactionally(candidate))
+        self.assertEqual(refresh_count, 2)
+        self.assertIs(controller.policy, original)
+        self.assertIs(host_policy, original)
+
+    def test_transactional_replacement_fails_closed_if_restore_refresh_changes_host(self):
+        original, candidate, drift = object(), object(), object()
+        host_policy = original
+        refresh_count = 0
+        stopped = []
+
+        def replace(proposed):
+            nonlocal host_policy
+            host_policy = proposed
+            if proposed is candidate:
+                return False
+            return host_policy
+
+        def refresh():
+            nonlocal host_policy, refresh_count
+            refresh_count += 1
+            host_policy = drift
+
+        controller = self._transaction_controller(
+            original, replace, refresh=refresh, get_policy=lambda: host_policy,
+            stop=lambda reason: stopped.append(reason),
+        )
+
+        with self.assertRaisesRegex(RuntimeError, "controller is disabled"):
+            controller.replace_policy_transactionally(candidate)
+        self.assertEqual(refresh_count, 2)
+        self.assertIs(controller.policy, original)
+        self.assertIs(host_policy, drift)
+        self.assertEqual(len(stopped), 1)
+
+    def test_transactional_replacement_fails_closed_when_host_restore_is_rejected(self):
+        original, candidate = object(), object()
+        host_policy = original
+        stopped = []
+        starts = []
+
+        def replace(proposed):
+            nonlocal host_policy
+            if proposed is candidate:
+                host_policy = candidate
+                raise RuntimeError("candidate write failed")
+            return False
+
+        controller = self._transaction_controller(
+            original, replace,
+            get_policy=lambda: host_policy,
+            start=lambda _mode: starts.append("start"),
+            start_supplement=lambda *_args: starts.append("supplement"),
+            stop=lambda reason: stopped.append(reason),
+        )
+
+        with self.assertRaisesRegex(RuntimeError, "controller is disabled"):
+            controller.replace_policy_transactionally(candidate)
+        self.assertIs(controller.policy, original)
+        self.assertIs(host_policy, candidate)
+        self.assertEqual(len(stopped), 1)
+        with self.assertRaisesRegex(RuntimeError, "disabled"):
+            controller.start()
+        with self.assertRaisesRegex(RuntimeError, "disabled"):
+            controller.start_supplement(1, 0)
+        with self.assertRaisesRegex(RuntimeError, "disabled"):
+            controller.replace_policy_transactionally(original)
+        self.assertEqual(starts, [])
+
+    def test_transactional_replacement_fails_closed_if_restore_writes_then_raises(self):
+        original, candidate = object(), object()
+        host_policy = original
+        refresh_count = 0
+        stopped = []
+
+        def replace(proposed):
+            nonlocal host_policy
+            host_policy = proposed
+            if proposed is original:
+                raise RuntimeError("restore wrote then failed")
+            return host_policy
+
+        def refresh():
+            nonlocal refresh_count
+            refresh_count += 1
+            if refresh_count == 1:
+                raise RuntimeError("candidate refresh failed")
+
+        controller = self._transaction_controller(
+            original, replace, refresh=refresh, get_policy=lambda: host_policy,
+            stop=lambda reason: stopped.append(reason),
+        )
+
+        with self.assertRaisesRegex(RuntimeError, "controller is disabled"):
+            controller.replace_policy_transactionally(candidate)
+        self.assertIs(controller.policy, original)
+        self.assertIs(host_policy, original)
+        self.assertEqual(len(stopped), 1)
+
+    def test_transactional_replacement_fails_closed_if_restore_writes_then_rejects(self):
+        original, candidate = object(), object()
+        host_policy = original
+        refresh_count = 0
+        stopped = []
+
+        def replace(proposed):
+            nonlocal host_policy
+            host_policy = proposed
+            if proposed is candidate:
+                return host_policy
+            return False
+
+        def refresh():
+            nonlocal refresh_count
+            refresh_count += 1
+            if refresh_count == 1:
+                raise RuntimeError("candidate refresh failed")
+
+        controller = self._transaction_controller(
+            original, replace, refresh=refresh, get_policy=lambda: host_policy,
+            stop=lambda reason: stopped.append(reason),
+        )
+
+        with self.assertRaisesRegex(RuntimeError, "controller is disabled"):
+            controller.replace_policy_transactionally(candidate)
+        self.assertIs(controller.policy, original)
+        self.assertIs(host_policy, original)
+        self.assertEqual(len(stopped), 1)
+
+    def test_transactional_replacement_rejects_supplement_and_reentrancy(self):
+        original, candidate, nested_candidate = object(), object(), object()
+        host_policy = original
+        calls = []
+        controller = None
+
+        def replace(proposed):
+            nonlocal host_policy
+            calls.append(proposed)
+            if proposed is candidate:
+                self.assertFalse(controller.replace_policy_transactionally(nested_candidate))
+                host_policy = proposed
+            return host_policy
+
+        active_controller = self._transaction_controller(
+            original, lambda proposed: calls.append(proposed) or proposed,
+            get_policy=lambda: original,
+            get_supplement_active=lambda: True,
+        )
+        self.assertFalse(active_controller.replace_policy_transactionally(candidate))
+        self.assertEqual(calls, [])
+
+        controller = self._transaction_controller(
+            original, replace, get_policy=lambda: host_policy,
+        )
+        self.assertTrue(controller.replace_policy_transactionally(candidate))
+        self.assertIs(controller.policy, candidate)
+        self.assertEqual(calls, [candidate])
+
+    def test_transactional_replacement_without_getter_requires_restore_identity(self):
+        original, candidate = object(), object()
+        host_policy = original
+        rejected = False
+
+        def replace(proposed):
+            nonlocal host_policy, rejected
+            host_policy = proposed
+            if proposed is candidate and not rejected:
+                rejected = True
+                return False
+            return host_policy
+
+        controller = self._transaction_controller(original, replace)
+        self.assertFalse(controller.replace_policy_transactionally(candidate))
+        self.assertIs(controller.policy, original)
+        self.assertIs(host_policy, original)
+
+    def test_embedded_controls_cannot_restart_a_failed_policy_controller(self):
+        source = Path(play.__file__).read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        main = next(node for node in tree.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        nested = {node.name: node for node in ast.walk(main)
+                  if isinstance(node, ast.FunctionDef)}
+
+        refresh = nested["refresh_embedded_start_button"]
+        self.assertIn("_policy_transaction_failed", {
+            node.attr for node in ast.walk(refresh) if isinstance(node, ast.Attribute)
+        })
+
+        start_button_call = next(
+            node for node in ast.walk(main)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "Button"
+            and any(keyword.arg == "command" and isinstance(keyword.value, ast.Name)
+                    and keyword.value.id == "start_embedded_play"
+                    for keyword in node.keywords)
+        )
+        self.assertIsNotNone(start_button_call)
+        embedded_start = nested["start_embedded_play"]
+        self.assertTrue(any(
+            isinstance(node, ast.ExceptHandler)
+            and isinstance(node.type, ast.Name) and node.type.id == "RuntimeError"
+            for node in ast.walk(embedded_start)
+        ))
+
+        supplement_start = nested["start_supplement_round"]
+        self.assertIn("_require_policy_controller_usable", {
+            node.attr for node in ast.walk(supplement_start)
+            if isinstance(node, ast.Attribute)
+        })
 
     def test_teach_quality_is_published_on_capture_and_reset_without_gui(self):
         source_path = Path(play.__file__).resolve()
