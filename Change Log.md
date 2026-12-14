@@ -1,5 +1,12 @@
 # Change Log
 
+## 2026-12-14 — v1.0.0 Public Beta supplementary Teach rounds (batch 8, development code only)
+
+- Add a separate supplementary Teach round that keeps the active model unchanged until reviewed rows are explicitly appended. Interrupted rows remain inspect-only. A confirmed append can be undone until the next learning-data change.
+- Make temporal inclusion a separate opt-in and preserve the selected imitation strategy. Export mixed-source and reviewed AI rows with per-row provenance while retaining the compatible format for uniform manual-source data.
+- Stop an active supplement before learning rows or packages change. Ignore only synchronous quality callbacks that mirror a policy exchange, so append and undo failures preserve the prior revision and undo token. Independent learning-data changes still invalidate pending plans.
+- Run three bounded offline Python modules directly with `python3.14 -B -I`. All 130 tests passed. The checks used synthetic data and fake controllers only. No GUI, capture, external service, full discovery, runner, or workflow was used. <!-- OpenAI-Codex -->
+
 ## 2026-12-14 — v1.0.0 Public Beta independent visual bundles and verified log export (batch 7, development code only)
 
 - Add an explicit visual-project selection to the general export. No project is selected by default. One selected project uses v6, while two or more independent projects use v7. The dedicated visual export remains a visual-only v6 ZIP.

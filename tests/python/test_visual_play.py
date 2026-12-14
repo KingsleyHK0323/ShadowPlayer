@@ -1,4 +1,4 @@
-"""Headless visual play checks. OpenAI-Codex_vision; embedded integration OpenAI-Codex."""
+"""Headless visual play checks. OpenAI-Codex_vision; supplement inputs by OpenAI-Codex_beta_teach_inputs."""
 
 import ast
 import sys
@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src" / "python"))
+from shadowplayer_worker import input_devices as devices
 from shadowplayer_worker import visual_play as play
 from shadowplayer_worker.play_style import PlayStyle
 
@@ -192,6 +193,272 @@ class EmbeddedControllerTests(unittest.TestCase):
         self.assertEqual(controller.set_policy(replacement), "replaced")
         self.assertIs(controller.policy, replacement)
         replace_policy.assert_called_once_with(replacement)
+
+    def test_supplement_controller_is_optional_and_teach_only(self):
+        supplement_start = Mock(return_value=True)
+        supplement_active = Mock(return_value=True)
+        current_policy = PlayStyle()
+        replace_policy = Mock()
+        teach = play.EmbeddedPlayController(
+            object(), "Teach", current_policy, Mock(), Mock(), replace_policy,
+            start_supplement=supplement_start,
+            get_supplement_active=supplement_active,
+        )
+        self.assertTrue(teach.start_supplement(12, 4))
+        supplement_start.assert_called_once_with(12, 4)
+        self.assertTrue(teach.supplement_active)
+        supplement_active.assert_called_once_with()
+        candidate = PlayStyle()
+        candidate.reset = Mock()
+        self.assertFalse(teach.set_policy(candidate))
+        self.assertIs(teach.policy, current_policy)
+        candidate.reset.assert_not_called()
+        replace_policy.assert_not_called()
+
+        imitate_start = Mock(return_value=True)
+        imitate = play.EmbeddedPlayController(
+            object(), "Imitation", PlayStyle(), Mock(), Mock(), Mock(),
+            start_supplement=imitate_start,
+        )
+        self.assertFalse(imitate.start_supplement(12, 4))
+        imitate_start.assert_not_called()
+        self.assertFalse(imitate.supplement_active)
+        no_callback = play.EmbeddedPlayController(
+            object(), "Teach", PlayStyle(), Mock(), Mock(), Mock(),
+        )
+        self.assertFalse(no_callback.start_supplement(12, 4))
+        self.assertFalse(no_callback.supplement_active)
+
+    def test_supplement_round_preserves_typed_actions_and_never_drops_capacity_rows(self):
+        supplement = play._SupplementRound(12, 4)
+        supplement.append(80.0, 12.5, 44.0, -1, "manual_keyboard")
+        supplement.append(80.025, 13.0, 44.5, 0.4, "manual_pointer")
+        self.assertEqual(supplement.rows[0], (0.0, 12.5, 44.0, -1))
+        self.assertAlmostEqual(supplement.rows[1][0], 0.025)
+        self.assertEqual(supplement.rows[1][1:], (13.0, 44.5, 0.4))
+        self.assertIs(type(supplement.rows[0][3]), int)
+        self.assertIs(type(supplement.rows[1][3]), float)
+        self.assertEqual(supplement.sample_sources, ["manual_keyboard", "manual_pointer"])
+        stopped = supplement.outcome("stop")
+        self.assertEqual(stopped.reason, "stop")
+        self.assertFalse(stopped.completed)
+        self.assertEqual(stopped.round_id, 12)
+
+        capacity = play._SupplementRound(13, 4)
+        for index in range(capacity.CAPACITY):
+            capacity.append(100.0 + index / 30, 0, 10, 0, "manual_keyboard")
+        self.assertTrue(capacity.full)
+        self.assertEqual(len(capacity.rows), 2048)
+        self.assertEqual(len(capacity.sample_sources), 2048)
+        with self.assertRaises(OverflowError):
+            capacity.append(200.0, 0, 10, 0, "manual_keyboard")
+        self.assertEqual(len(capacity.rows), 2048)
+
+    def test_supplement_start_ids_actions_and_reason_mapping_are_strict(self):
+        for round_id, revision in ((0, 0), (True, 0), (1, -1), (1, False)):
+            with self.subTest(round_id=round_id, revision=revision), self.assertRaises(ValueError):
+                play._SupplementRound(round_id, revision)
+        supplement = play._SupplementRound(1, 0)
+        for action in (True, 2, float("nan"), 1.01):
+            with self.subTest(action=action), self.assertRaises(ValueError):
+                supplement.append(1.0, 0, 10, action, "manual_keyboard")
+        with self.assertRaises(ValueError):
+            supplement.append(1.0, 0, 10, 0, "unknown")
+        for message, reason in (
+                ("complete", "stop"), ("incomplete", "stop"),
+                ("user stopped", "stop"), ("Escape pressed", "escape"),
+                ("Focus lost", "focus"), ("Page navigation", "page"),
+                ("Window closed", "close"), ("Source unavailable", "unavailable"),
+                ("Capture failed", "capture"), ("capacity reached", "capacity"),
+                ("invalid input", "invalid")):
+            with self.subTest(message=message):
+                self.assertEqual(play._supplement_stop_reason(message), reason)
+
+    def test_supplement_input_sources_follow_active_values_and_preserve_cancellation(self):
+        sources, active = play._control_contributor_sources((
+            ("Keyboard", 0), ("Mouse / touchpad pointer", 0.5),
+            ("Game controller", 0),
+        ))
+        self.assertEqual(sources, frozenset({"Mouse / touchpad pointer"}))
+        self.assertEqual(active, sources)
+        self.assertEqual(play.input_source_category(sources), "manual_pointer")
+
+        neutral, active = play._control_contributor_sources((
+            ("Keyboard", 0), ("Game controller", 0),
+        ))
+        self.assertEqual(neutral, frozenset({"Keyboard", "Game controller"}))
+        self.assertEqual(active, frozenset())
+        self.assertEqual(play._supplement_source_category(neutral), "mixed")
+
+        opposing, active = play._control_contributor_sources((
+            ("Keyboard", 1), ("Mouse / touchpad pointer", -1),
+        ))
+        self.assertEqual(devices.combine_controls((1, -1)), 0.0)
+        self.assertEqual(opposing, frozenset({"Keyboard", "Mouse / touchpad pointer"}))
+        self.assertEqual(active, opposing)
+        self.assertEqual(play._supplement_source_category(opposing), "mixed")
+
+        for pointer_value in (-1.0, 0.0, 0.484375, 1.0):
+            contributors, _active = play._control_contributor_sources((
+                ("Keyboard", -1), ("Mouse / touchpad pointer", pointer_value),
+            ))
+            self.assertEqual(
+                devices.combine_controls((-1, pointer_value)),
+                0.0 if pointer_value == 1.0 else -1.0,
+            )
+            self.assertEqual(
+                play._supplement_source_category(contributors),
+                "mixed" if pointer_value not in (0.0,) else "manual_keyboard",
+            )
+
+        control, _active = play._control_contributor_sources((
+            ("Keyboard", 1), ("Mouse / touchpad pointer", -1),
+        ))
+        self.assertEqual(devices.combine_controls((1, -1)), 0.0)
+        self.assertEqual(control, frozenset({"Keyboard", "Mouse / touchpad pointer"}))
+        self.assertEqual(play._supplement_source_category(control), "mixed")
+
+        self.assertEqual(play._supplement_source_category({
+            "Mouse / touchpad pointer", "Stylus / pen",
+        }), "mixed")
+        self.assertEqual(play._supplement_source_category({
+            "Game controller", "Steering wheel",
+        }), "mixed")
+
+    def test_supplement_taps_only_override_confirmed_neutral_control(self):
+        self.assertEqual(play._supplement_action(0.4, 1, short_press=True), 0.4)
+        self.assertIs(type(play._supplement_action(None, 1)), int)
+        self.assertEqual(play._supplement_action(0.0, 1), 0.0)
+        self.assertEqual(play._supplement_action(0.0, 1, short_press=True), 1.0)
+        self.assertEqual(play._supplement_action(0.0, 0, short_press=False), 0.0)
+
+        history = devices.TimedControlHistory()
+        history.record(1.0, 0.0, {"Keyboard", "Game controller"}, active_sources=())
+        self.assertTrue(play._has_unopposed_keyboard_tap(
+            [(1.1, 1.12, "Right")], 1, None, 1.2, history,
+        ))
+        history.record(1.11, 0.4, {"Keyboard", "Game controller"},
+                       active_sources={"Game controller"})
+        self.assertFalse(play._has_unopposed_keyboard_tap(
+            [(1.1, 1.12, "Right")], 1, None, 1.2, history,
+        ))
+
+    def test_capture_timestamps_must_be_finite_and_inside_the_request_interval(self):
+        self.assertTrue(play._capture_timestamp_is_valid(2.0, 2.01, 2.02))
+        self.assertFalse(play._capture_timestamp_is_valid(2.0, 1.999, 2.02))
+        self.assertFalse(play._capture_timestamp_is_valid(2.0, 2.021, 2.02))
+        self.assertFalse(play._capture_timestamp_is_valid(2.0, float("nan"), 2.02))
+        self.assertFalse(play._capture_timestamp_is_valid(2.0, True, 2.02))
+
+        source = Path(play.__file__).read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        main = next(node for node in tree.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        tick = next(node for node in ast.walk(main)
+                    if isinstance(node, ast.FunctionDef) and node.name == "tick")
+        self.assertIn("_capture_timestamp_is_valid", {
+            node.func.id for node in ast.walk(tick)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+        })
+
+    def test_pointer_wait_has_no_round_or_frame_capture_until_a_source_is_available(self):
+        source = Path(play.__file__).read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        main = next(node for node in tree.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        nested = {node.name: node for node in ast.walk(main)
+                  if isinstance(node, ast.FunctionDef)}
+        waiting = nested["await_supplement_source"]
+        calls = [node for node in ast.walk(waiting) if isinstance(node, ast.Call)]
+        call_names = {
+            node.func.id if isinstance(node.func, ast.Name)
+            else node.func.attr if isinstance(node.func, ast.Attribute) else ""
+            for node in calls
+        }
+        self.assertIn("poll", call_names)
+        self.assertIn("after", call_names)
+        self.assertNotIn("request", call_names)
+        self.assertNotIn("Round", call_names)
+        self.assertNotIn("SignalCatchSession", call_names)
+        self.assertTrue(any(
+            isinstance(node, ast.Constant) and isinstance(node.value, str)
+            and "no frame is being captured" in node.value
+            for node in ast.walk(waiting)
+        ))
+        canvas_escape = next(
+            node for node in ast.walk(main)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "bind"
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "canvas"
+            and node.args and isinstance(node.args[0], ast.Constant)
+            and node.args[0].value == "<Escape>"
+        )
+        self.assertTrue(any(
+            isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+            and node.func.id == "stop"
+            for node in ast.walk(canvas_escape)
+        ))
+
+    def test_supplement_path_preserves_policy_and_uses_only_its_completion_callback(self):
+        source = Path(play.__file__).read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        main = next(node for node in tree.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        self.assertIn("supplement_finished", {
+            argument.arg for argument in main.args.kwonlyargs
+        })
+        nested = {node.name: node for node in ast.walk(main)
+                  if isinstance(node, ast.FunctionDef)}
+        start = nested["start_supplement_round"]
+        start_calls = {
+            call.func.attr if isinstance(call.func, ast.Attribute)
+            else call.func.id if isinstance(call.func, ast.Name) else ""
+            for call in ast.walk(start) if isinstance(call, ast.Call)
+        }
+        self.assertNotIn("policy_changed", start_calls)
+        self.assertNotIn("publish_quality", start_calls)
+        self.assertFalse(any(
+            isinstance(call.func, ast.Attribute) and call.func.attr == "clear"
+            and isinstance(call.func.value, ast.Name) and call.func.value.id == "policy"
+            for call in ast.walk(start) if isinstance(call, ast.Call)
+        ))
+        self.assertFalse(any(
+            isinstance(call.func, ast.Attribute) and call.func.attr == "train"
+            and isinstance(call.func.value, ast.Name) and call.func.value.id == "policy"
+            for call in ast.walk(start) if isinstance(call, ast.Call)
+        ))
+
+        stop = nested["stop"]
+        reset_guard = next(
+            node for node in ast.walk(stop)
+            if isinstance(node, ast.If)
+            and isinstance(node.test, ast.Compare)
+            and isinstance(node.test.left, ast.Name)
+            and node.test.left.id == "finishing_supplement"
+            and any(isinstance(operator, ast.Is) for operator in node.test.ops)
+            and any(isinstance(value, ast.Constant) and value.value is None
+                    for value in node.test.comparators)
+        )
+        reset_calls = {
+            call.func.attr if isinstance(call.func, ast.Attribute)
+            else call.func.id if isinstance(call.func, ast.Name) else ""
+            for call in ast.walk(reset_guard) if isinstance(call, ast.Call)
+        }
+        self.assertIn("reset_policy", reset_calls)
+        self.assertTrue(any(
+            isinstance(call.func, ast.Name) and call.func.id == "getattr"
+            and len(call.args) > 1 and isinstance(call.args[1], ast.Constant)
+            and call.args[1].value == "reset"
+            for call in ast.walk(reset_guard) if isinstance(call, ast.Call)
+        ))
+        cleanup_call = next(node for node in ast.walk(stop)
+                            if isinstance(node, ast.Call)
+                            and isinstance(node.func, ast.Name)
+                            and node.func.id == "_cleanup_then_notify")
+        self.assertEqual(ast.unparse(cleanup_call.args[0]), "finish_stop")
+        self.assertEqual(ast.unparse(cleanup_call.args[1]), "notify")
 
     def test_controller_rejects_unbounded_embedded_modes(self):
         for mode in ("Human", "Visual", "AI"):

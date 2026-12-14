@@ -1,4 +1,4 @@
-"""Offline input adapter checks with injected Windows API responses. OpenAI-Codex."""
+"""Offline input adapter checks with injected Windows API responses. OpenAI-Codex_beta_teach_inputs."""
 
 import ast
 import ctypes
@@ -429,6 +429,28 @@ class InputDeviceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             history.record(1.07, 0.25)
 
+    def test_timed_control_history_preserves_source_only_changes_and_active_intervals(self):
+        history = devices.TimedControlHistory()
+        self.assertTrue(history.record(1.0, 0.0, {devices.SOURCE_KEYBOARD},
+                                       active_sources=()))
+        self.assertTrue(history.record(1.1, 0.0, {"Game controller"},
+                                       active_sources=()))
+        self.assertEqual(history.count, 2)
+        self.assertEqual(history.at_snapshot(1.05), (0.0, frozenset({devices.SOURCE_KEYBOARD}), frozenset()))
+        self.assertEqual(history.at_snapshot(1.1), (0.0, frozenset({"Game controller"}), frozenset()))
+
+        history.record(1.2, 0.5, {"Game controller"}, active_sources={"Game controller"})
+        history.record(1.3, 0.0, {devices.SOURCE_KEYBOARD, "Game controller"}, active_sources=())
+        self.assertEqual(
+            history.active_sources_between(1.15, 1.25), frozenset({"Game controller"}),
+        )
+        self.assertEqual(history.active_sources_between(1.3, 1.4), frozenset())
+        with self.assertRaises(ValueError):
+            history.record(1.4, 0.0, {"Private device name"})
+        with self.assertRaises(ValueError):
+            history.record(1.4, 0.0, {devices.SOURCE_KEYBOARD},
+                           active_sources={"Game controller"})
+
     def test_pointer_router_is_canvas_selected_contact_only_and_releases_on_capture_loss(self):
         received = []
         api = FakePointerApi({
@@ -571,6 +593,16 @@ class InputDeviceTests(unittest.TestCase):
         self.assertFalse(bridge.attached)
         self.assertEqual(api.register_calls, [(700, True), (700, False)])
 
+    def test_pointer_source_snapshot_does_not_change_existing_opposing_control_semantics(self):
+        pointers = devices.PointerAccumulator()
+        pointers.update(devices.PointerInput("mouse", 1, 360, 80, True))
+        pointers.update(devices.PointerInput("pen", 2, 120, 80, True, 1.0))
+        self.assertEqual(pointers.controls_by_source(240, 480), {
+            "mouse": 0.5,
+            "pen": -0.5,
+        })
+        self.assertEqual(pointers.control(240, 480), 0.0)
+
     def test_pointer_bridge_interrupted_install_disables_same_canvas(self):
         api = FakeCanvasApi()
         api.install_error = True
@@ -599,6 +631,66 @@ class InputDeviceTests(unittest.TestCase):
         self.assertEqual(session.pointers.active_count, 0)
         self.assertEqual(bridge.uninstalls, 1)
         self.assertFalse(session.active)
+
+    def test_session_records_current_pointer_value_and_source_changes_without_identity(self):
+        bridge = FakeBridge()
+        session = devices.InputDeviceSession(pointer_bridge=bridge)
+        session.configure({devices.SOURCE_SHARED_POINTER})
+        self.assertEqual(session.poll(
+            focused=True, canvas_handle=123, paddle_x=240, canvas_width=480,
+        ), 0.0)
+        initial_revision = session.pointer_revision
+        session.record_shared_pointer(360.0, 80.0)
+        self.assertEqual(session.pointer_revision, initial_revision + 1)
+        self.assertEqual(session.last_control_value, 0.5)
+        self.assertEqual(session.last_control_values, ((devices.SOURCE_SHARED_POINTER, 0.5),))
+        session.record_shared_pointer(240.0, 80.0)
+        self.assertEqual(session.last_control_value, 0.0)
+        self.assertEqual(session.last_control_values, ((devices.SOURCE_SHARED_POINTER, 0.0),))
+        session.stop()
+        self.assertEqual(session.last_control_values, ())
+        self.assertIsNone(session.last_control_value)
+
+    def test_neutral_connected_controller_is_a_valid_source_and_disconnect_is_not(self):
+        api = FakeWinMM({0: devices.JoystickReading((32767,) * 6, devices.POV_CENTERED)})
+        session = devices.InputDeviceSession(joystick_backend=devices.WinMMJoystickBackend(api))
+        binding = devices.JoystickBinding(
+            "Game controller", axis="X", left_button=None, right_button=None,
+            use_pov=False,
+        )
+        session.configure({"Game controller"}, {"Game controller": binding})
+        self.assertEqual(session.poll(focused=True), 0.0)
+        self.assertEqual(session.last_control_values, (("Game controller", 0.0),))
+        api.readings.clear()
+        self.assertEqual(session.poll(focused=True), 0.0)
+        self.assertEqual(session.last_control_values, ())
+        self.assertTrue(session.selected_sources_are_unavailable)
+
+    def test_pointer_contact_release_refreshes_sources_at_the_event_time(self):
+        api = FakeWinMM({0: devices.JoystickReading((32767,) * 6, devices.POV_CENTERED)})
+        session = devices.InputDeviceSession(joystick_backend=devices.WinMMJoystickBackend(api))
+        controller = devices.JoystickBinding(
+            "Game controller", axis="X", left_button=None, right_button=None,
+            use_pov=False,
+        )
+        session.configure(
+            {devices.SOURCE_TOUCHSCREEN, "Game controller"},
+            {"Game controller": controller},
+        )
+        session.poll(focused=True, paddle_x=240, canvas_width=480)
+        down = devices.PointerInput("touch", 7, 360, 80, True, phase="down")
+        session.receive_pointer(down)
+        self.assertIn(devices.SOURCE_TOUCHSCREEN, session.last_control_sources)
+        self.assertEqual(session.last_control_value, 0.5)
+        release_revision = session.pointer_revision
+        session.receive_pointer(
+            devices.PointerInput("touch", 7, 360, 80, False, phase="up")
+        )
+        self.assertEqual(session.pointer_revision, release_revision + 1)
+        self.assertNotIn(devices.SOURCE_TOUCHSCREEN, session.last_control_sources)
+        self.assertEqual(session.last_control_values, (("Game controller", 0.0),))
+        self.assertEqual(session.last_control_value, 0.0)
+        self.assertGreater(session.last_control_at, 0.0)
 
     def test_continuous_control_is_recorded_trained_and_round_trips_as_package_v3(self):
         timeline = HumanInputTimeline()
@@ -716,7 +808,7 @@ class InputDeviceTests(unittest.TestCase):
         self.assertLess(text.index("input_session.selected_sources_are_unavailable"),
                         text.index("sync_teach_input"))
         self.assertIn("root.focus_get() is not canvas", text)
-        self.assertIn("timed_controls.at(observation.captured_at)", text)
+        self.assertIn("timed_controls.at_snapshot(observation.captured_at)", text)
         self.assertIn("input_session.stop()", ast.unparse(nested["stop"]))
         self.assertIn("open_input_settings", ast.unparse(main))
         self.assertIn("record_shared_pointer", ast.unparse(main))

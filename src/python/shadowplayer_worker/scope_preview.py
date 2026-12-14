@@ -11,6 +11,7 @@ import ctypes as ct
 from ctypes import wintypes as wt
 from dataclasses import dataclass
 from datetime import datetime
+import inspect
 import json
 from math import isfinite
 import os
@@ -146,6 +147,173 @@ def format_example_removal_status(removed_count, ai_removed, remaining_count,
         "The temporal policy was rebuilt from its retained labeled rows."
     )
     return message
+
+
+def format_teach_round_outcome(outcome):
+    """Summarize a bounded Teach supplement without changing the active model."""
+    round_id = getattr(outcome, "round_id", None)
+    base_revision = getattr(outcome, "base_revision", None)
+    rows = getattr(outcome, "rows", None)
+    sources = getattr(outcome, "sample_sources", None)
+    completed = getattr(outcome, "completed", None)
+    reason = getattr(outcome, "reason", None)
+    if (type(round_id) is not int or round_id < 1
+            or type(base_revision) is not int or base_revision < 0
+            or type(rows) is not tuple or type(sources) is not tuple
+            or len(rows) != len(sources) or type(completed) is not bool
+            or type(reason) is not str or not reason):
+        raise ValueError("Invalid Teach supplement review data")
+
+    source_labels = {
+        "manual_keyboard": "keyboard",
+        "manual_pointer": "pointer",
+        "manual_game_controller": "controller",
+        "mixed": "mixed sources",
+    }
+    source_counts = {}
+    action_counts = {"left": 0, "neutral": 0, "right": 0, "continuous": 0}
+    for row, source in zip(rows, sources):
+        if (type(row) is not tuple or len(row) != 4
+                or type(source) is not str or source not in source_labels):
+            raise ValueError("Invalid Teach supplement row")
+        source_counts[source] = source_counts.get(source, 0) + 1
+        action = row[3]
+        if type(action) is int and action in (-1, 0, 1):
+            action_counts[{-1: "left", 0: "neutral", 1: "right"}[action]] += 1
+        elif type(action) is float and isfinite(action) and -1 <= action <= 1:
+            action_counts["continuous"] += 1
+        else:
+            raise ValueError("Invalid Teach supplement action")
+
+    source_summary = ", ".join(
+        f"{source_labels[source]} {count}"
+        for source, count in sorted(source_counts.items())
+    ) or "no rows"
+    action_summary = ", ".join(
+        f"{label} {count}" for label, count in action_counts.items() if count
+    ) or "no actions"
+    state = "complete" if completed else f"interrupted ({reason})"
+    eligibility = (
+        "This round can be reviewed for an explicit append."
+        if completed else
+        "This round is inspect-only and cannot be appended."
+    )
+    return (
+        f"Supplement round {round_id} is {state} with {len(rows)} row(s). "
+        f"Sources: {source_summary}. Actions: {action_summary}. "
+        f"{eligibility} The active model and saved rows remain unchanged until confirmation."
+    )
+
+
+def format_teach_append_preview(current_state, plan):
+    """Show the exact in-memory change proposed by a prepared Teach append."""
+    current_model = getattr(current_state, "play_style", None)
+    candidate_state = getattr(plan, "state", None)
+    candidate_model = getattr(candidate_state, "play_style", None)
+    outcome = getattr(plan, "outcome", None)
+    if (current_model is None or candidate_model is None
+            or type(getattr(current_state, "revision", None)) is not int
+            or type(getattr(candidate_state, "revision", None)) is not int
+            or type(getattr(plan, "added_count", None)) is not int
+            or type(getattr(plan, "temporal_added", None)) is not int
+            or type(getattr(plan, "committable", None)) is not bool
+            or type(getattr(plan, "temporal_message", None)) is not str):
+        raise ValueError("Invalid Teach append preview")
+    outcome_text = format_teach_round_outcome(outcome)
+    current_count = current_model.sample_count
+    candidate_count = candidate_model.sample_count
+    remaining = candidate_model.CAPACITY - candidate_count
+    if remaining < 0:
+        raise ValueError("Teach append preview exceeds PlayStyle capacity")
+    if not plan.committable:
+        return (
+            f"{outcome_text}\nNo model change is available for this interrupted round. "
+            "The pending rows may only be discarded."
+        )
+    return (
+        f"{outcome_text}\n"
+        f"PlayStyle samples: {current_count} → {candidate_count} "
+        f"({plan.added_count} added, {remaining} capacity remaining). "
+        f"Readiness: {'ready' if current_model.ready else 'untrained'} → "
+        f"{'ready' if candidate_model.ready else 'untrained'}. "
+        f"Temporal rows added: {plan.temporal_added}. {plan.temporal_message} "
+        "This is a pending candidate; confirm before replacing the active learning state."
+    )
+
+
+def callable_accepts_keyword(function, keyword):
+    """Return whether a callable declares a keyword or accepts arbitrary keywords."""
+    if type(keyword) is not str or not keyword:
+        return False
+    try:
+        parameters = inspect.signature(function).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(
+        parameter.name == keyword or parameter.kind is inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters
+    )
+
+
+def run_teach_round_ui_update(update, fallback=None):
+    """Keep nonessential Teach review rendering failures out of data transactions."""
+    try:
+        update()
+        return True
+    except Exception:
+        if callable(fallback):
+            try:
+                fallback()
+            except Exception:
+                pass
+        return False
+
+
+def run_teach_policy_state_sync(sync_state, update):
+    """Mark synchronous controller policy updates so their quality mirror is not a new edit."""
+    if type(sync_state) is not list or len(sync_state) != 1 or not callable(update):
+        raise ValueError("Invalid Teach policy synchronization state")
+    sync_state[0] = True
+    try:
+        return update()
+    finally:
+        sync_state[0] = False
+
+
+def is_teach_policy_quality_mirror(syncing, summary, current_quality):
+    """Identify only the quality value mirrored by a synchronous policy replacement."""
+    return syncing is True and summary == current_quality
+
+
+def sample_sources_require_v5(sample_sources):
+    """Use row-level provenance when one package-wide source is insufficient."""
+    sources = tuple(sample_sources)
+    return bool(
+        sources
+        and (
+            len(set(sources)) > 1
+            or "mixed" in sources
+            or "reviewed_ai_annotation" in sources
+        )
+    )
+
+
+def learning_model_row_snapshot(model):
+    """Capture all recorded rows and read frozen rows only when the model is ready."""
+    if model is None:
+        raise ValueError("No learning model is available")
+    ready = bool(getattr(model, "ready", False))
+    recorded_samples = getattr(model, "recorded_samples", None)
+    if not callable(recorded_samples):
+        raise ValueError("The learning model cannot provide its recorded rows")
+    recorded = tuple(recorded_samples())
+    trained = ()
+    if ready:
+        trained_samples = getattr(model, "trained_samples", None)
+        if not callable(trained_samples):
+            raise ValueError("The ready learning model cannot provide its trained rows")
+        trained = tuple(trained_samples())
+    return ready, recorded, trained
 
 
 @dataclass(frozen=True)
@@ -1577,6 +1745,10 @@ def main(argv=None):
             aggregate_source_categories, append_reviewed_ai_example,
             can_append_reviewed_ai_example, examples_from_rows, rebuild_after_removal,
         )
+        from .teach_rounds import (
+            MAX_REVISION as MAX_TEACH_ROUND_REVISION, RoundState,
+            commit_round_append, prepare_round_append, undo_round_append,
+        )
         from .learning_comparison import compare_learning_data
         from .learning_comparison_package import (
             load_comparison, prepare_comparison_preview, save_comparison_preview,
@@ -1623,6 +1795,10 @@ def main(argv=None):
         from learning_review import (
             aggregate_source_categories, append_reviewed_ai_example,
             can_append_reviewed_ai_example, examples_from_rows, rebuild_after_removal,
+        )
+        from teach_rounds import (
+            MAX_REVISION as MAX_TEACH_ROUND_REVISION, RoundState,
+            commit_round_append, prepare_round_append, undo_round_append,
         )
         from learning_comparison import compare_learning_data
         from learning_comparison_package import (
@@ -2277,6 +2453,31 @@ def main(argv=None):
     temporal_policy = None
     temporal_runtime_policy = None
     review_examples = ()
+    teach_round_revision = 0
+    teach_round_serial = 0
+    teach_round_active = False
+    teach_round_active_id = None
+    teach_round_base_revision = None
+    pending_teach_outcome = None
+    pending_teach_plan = None
+    pending_teach_stale = False
+    teach_round_undo_token = None
+    teach_round_undo_revision = None
+    teach_round_undo_metadata = None
+    teach_round_dialog = None
+    teach_round_commit_button = None
+    teach_round_busy = False
+    teach_round_temporal_selected = False
+    teach_round_policy_sync = [False]
+    teach_supplement_start_button = None
+    teach_supplement_review_button = None
+    teach_supplement_undo_button = None
+    teach_round_temporal_choice = tk.BooleanVar(master=root, value=False)
+    teach_supplement_summary = tk.StringVar(master=root, value="")
+    teach_round_status = tk.StringVar(
+        master=root, value="No supplementary Teach round is pending. The current model is unchanged."
+    )
+    teach_round_preview = tk.StringVar(master=root, value="")
     comparison_window = None
     comparison_results = Queue(maxsize=1)
     comparison_generation = 0
@@ -2652,6 +2853,646 @@ def main(argv=None):
 
     status.trace_add("write", record_status)
     record_status()
+
+    def current_teach_round_state():
+        return RoundState(
+            teach_round_revision, model, temporal_policy, tuple(review_examples),
+        )
+
+    def close_teach_round_dialog():
+        nonlocal teach_round_dialog, teach_round_commit_button
+        if teach_round_dialog is not None:
+            try:
+                if teach_round_dialog.winfo_exists():
+                    teach_round_dialog.destroy()
+            except Exception:
+                pass
+            teach_round_dialog = None
+        teach_round_commit_button = None
+
+    def stop_active_teach_supplement(reason):
+        """Stop an active supplement before changing any learning data or policy."""
+        nonlocal teach_round_active, teach_round_active_id, teach_round_base_revision
+        controller = teach_controller
+        try:
+            controller_active = getattr(controller, "supplement_active", False)
+        except Exception:
+            controller_active = True
+        if not teach_round_active and controller_active is not True:
+            return True
+        stop = getattr(controller, "stop", None)
+        if not callable(stop):
+            run_teach_round_ui_update(
+                lambda: teach_round_status.set(
+                    "Learning data was kept because the active Teach supplement could not be stopped safely."
+                ),
+                lambda: status.set("Learning data was kept; Teach supplement stop was unavailable."),
+            )
+            return False
+        try:
+            stop(reason)
+            if getattr(controller, "supplement_active", False) is True:
+                raise RuntimeError("The Teach controller remained active")
+        except Exception as error:
+            try:
+                controller_active = getattr(controller, "supplement_active", True)
+            except Exception:
+                controller_active = True
+            if controller_active is not True:
+                teach_round_active = False
+                teach_round_active_id = None
+                teach_round_base_revision = None
+            safe_detail = _safe_configured_text(str(error), current_configured_secrets())
+            run_teach_round_ui_update(
+                lambda: teach_round_status.set(
+                    "Learning data was kept because the active Teach supplement did not stop cleanly. "
+                    + safe_detail
+                ),
+                lambda: status.set("Learning data was kept; Teach supplement stop did not finish cleanly."),
+            )
+            return False
+        if teach_round_active:
+            # A compatible controller may not deliver the optional completion callback.
+            teach_round_active = False
+            teach_round_active_id = None
+            teach_round_base_revision = None
+            run_teach_round_ui_update(
+                lambda: teach_round_status.set(
+                    "The Teach supplement stopped without a review result. No rows were added."
+                ),
+                lambda: status.set("Teach supplement stopped without a review result; no rows were added."),
+            )
+        return True
+
+    def refresh_teach_supplement_summary():
+        count = model.sample_count
+        readiness = "ready" if model.ready else "not trained"
+        quality = format_quality_summary(getattr(model, "teach_quality", None))
+        temporal_count = sum(item.temporal_order is not None for item in review_examples)
+        teach_supplement_summary.set(
+            f"Current PlayStyle: {count}/{PlayStyle.CAPACITY} rows, {readiness}; "
+            f"remaining capacity {PlayStyle.CAPACITY - count}. Current quality: {quality} "
+            f"Temporal rows: {temporal_count}. Selected strategy: {imitation_strategy.get()} (unchanged by supplement)."
+        )
+
+    def update_teach_supplement_controls():
+        try:
+            refresh_teach_supplement_summary()
+            if teach_supplement_start_button is None:
+                return
+            controller_ready = callable(getattr(teach_controller, "start_supplement", None))
+            pending = pending_teach_outcome is not None
+            sample_count = getattr(model, "sample_count", 0)
+            teach_supplement_start_button.configure(
+                state=("normal" if controller_ready and not teach_round_active
+                       and not pending and not teach_round_busy
+                       and sample_count < PlayStyle.CAPACITY else "disabled")
+            )
+            teach_supplement_review_button.configure(
+                state="normal" if pending and not teach_round_active and not teach_round_busy else "disabled"
+            )
+            can_undo = (
+                teach_round_undo_token is not None
+                and teach_round_undo_revision == teach_round_revision
+                and not teach_round_active and not pending and not teach_round_busy
+            )
+            teach_supplement_undo_button.configure(state="normal" if can_undo else "disabled")
+        except Exception:
+            return
+
+    def invalidate_teach_round_state(message):
+        """Advance the review revision and make prepared candidates noncommittable."""
+        nonlocal teach_round_revision, pending_teach_plan, pending_teach_stale
+        nonlocal teach_round_undo_token, teach_round_undo_revision, teach_round_undo_metadata
+        nonlocal teach_round_temporal_selected
+        if teach_round_revision < MAX_TEACH_ROUND_REVISION:
+            teach_round_revision += 1
+        pending_teach_plan = None
+        pending_teach_stale = pending_teach_outcome is not None
+        teach_round_undo_token = None
+        teach_round_undo_revision = None
+        teach_round_undo_metadata = None
+        teach_round_temporal_selected = False
+        run_teach_round_ui_update(lambda: teach_round_temporal_choice.set(False))
+        close_teach_round_dialog()
+        if pending_teach_outcome is not None:
+            run_teach_round_ui_update(lambda: teach_round_status.set(
+                "The learning data changed after this round. Its rows remain reviewable but cannot be appended; "
+                "discard them before starting another supplement."
+            ))
+            run_teach_round_ui_update(lambda: teach_round_preview.set(message))
+        else:
+            run_teach_round_ui_update(
+                lambda: teach_round_status.set(message), lambda: status.set(message),
+            )
+            run_teach_round_ui_update(lambda: teach_round_preview.set(""))
+        update_teach_supplement_controls()
+
+    def prepare_teach_round_candidate():
+        nonlocal pending_teach_plan, pending_teach_stale
+        outcome = pending_teach_outcome
+        if outcome is None:
+            run_teach_round_ui_update(
+                lambda: teach_round_preview.set("No pending Teach round is available."),
+            )
+            return None
+        if (pending_teach_stale or outcome.base_revision != teach_round_revision
+                or teach_round_base_revision != outcome.base_revision):
+            pending_teach_stale = True
+            pending_teach_plan = None
+            run_teach_round_ui_update(lambda: teach_round_preview.set(
+                "The active learning data changed after this round began. "
+                "The rows can only be reviewed and discarded."
+            ))
+            return None
+        try:
+            state = current_teach_round_state()
+            plan = prepare_round_append(
+                state, outcome, teach_round_temporal_selected,
+            )
+            pending_teach_plan = plan
+            preview = format_teach_append_preview(state, plan)
+            run_teach_round_ui_update(lambda: teach_round_preview.set(preview))
+            return plan
+        except (OSError, ValueError, TypeError, RuntimeError, MemoryError) as error:
+            pending_teach_plan = None
+            safe_detail = _safe_configured_text(str(error), current_configured_secrets())
+            run_teach_round_ui_update(lambda: teach_round_preview.set(
+                "No candidate was prepared. The active model and rows are unchanged. " + safe_detail
+            ))
+            return None
+
+    def receive_teach_supplement(outcome):
+        nonlocal teach_round_active, teach_round_active_id, teach_round_base_revision
+        nonlocal pending_teach_outcome, pending_teach_plan, pending_teach_stale
+        nonlocal teach_round_temporal_selected
+        if (not teach_round_active or teach_round_active_id is None
+                or getattr(outcome, "round_id", None) != teach_round_active_id
+                or getattr(outcome, "base_revision", None) != teach_round_base_revision):
+            run_teach_round_ui_update(lambda: teach_round_status.set(
+                "A stale Teach supplement result was ignored. The current learning data was kept."
+            ))
+            update_teach_supplement_controls()
+            return False
+        teach_round_active = False
+        teach_round_active_id = None
+        pending_teach_outcome = outcome
+        pending_teach_plan = None
+        pending_teach_stale = outcome.base_revision != teach_round_revision
+        teach_round_temporal_selected = False
+        run_teach_round_ui_update(lambda: teach_round_temporal_choice.set(False))
+        try:
+            outcome_text = format_teach_round_outcome(outcome)
+        except (ValueError, TypeError, AttributeError):
+            pending_teach_stale = True
+            run_teach_round_ui_update(lambda: teach_round_status.set(
+                "The Teach supplement result was invalid and cannot be applied. "
+                "The active model and saved rows were kept."
+            ))
+            run_teach_round_ui_update(lambda: teach_round_preview.set(
+                "Discard the invalid pending result before starting another round."
+            ))
+            update_teach_supplement_controls()
+            return False
+        if pending_teach_stale:
+            run_teach_round_ui_update(lambda: teach_round_status.set(
+                "The active learning data changed during this round. Review the rows, then discard them."
+            ))
+            run_teach_round_ui_update(lambda: teach_round_preview.set(
+                outcome_text + "\nThis result was captured against an older revision and cannot be appended."
+            ))
+        elif outcome.completed:
+            plan = prepare_teach_round_candidate()
+            if plan is None or not plan.committable:
+                run_teach_round_ui_update(lambda: teach_round_status.set(
+                    "The completed supplement is pending review. No model or existing row has changed."
+                ))
+            else:
+                run_teach_round_ui_update(lambda: teach_round_status.set(
+                    "The completed supplement is pending explicit review and confirmation."
+                ))
+        else:
+            run_teach_round_ui_update(lambda: teach_round_status.set(
+                "The supplement was interrupted. Its rows are review-only and will not be added automatically."
+            ))
+            run_teach_round_ui_update(lambda: teach_round_preview.set(
+                outcome_text + "\nThe existing model and all saved rows remain unchanged."
+            ))
+        teach_round_base_revision = outcome.base_revision
+        update_teach_supplement_controls()
+        return True
+
+    def start_teach_supplement():
+        nonlocal teach_round_serial, teach_round_active, teach_round_active_id
+        nonlocal teach_round_base_revision, teach_round_busy
+        nonlocal teach_round_temporal_selected
+        if teach_round_busy or teach_round_active or pending_teach_outcome is not None:
+            return False
+        start_supplement = getattr(teach_controller, "start_supplement", None)
+        if not callable(start_supplement):
+            run_teach_round_ui_update(lambda: teach_round_status.set(
+                "Supplementary Teach is unavailable in this build. The existing one-round Teach remains unchanged."
+            ))
+            update_teach_supplement_controls()
+            return False
+        if model.sample_count >= PlayStyle.CAPACITY:
+            run_teach_round_ui_update(lambda: teach_round_status.set(
+                "PlayStyle is at its 2,048-row limit. Export the current data or remove reviewed rows before starting a supplement."
+            ))
+            update_teach_supplement_controls()
+            return False
+        teach_round_temporal_selected = False
+        run_teach_round_ui_update(lambda: teach_round_temporal_choice.set(False))
+        base_revision = teach_round_revision
+        if not messagebox.askokcancel(
+                "Start a supplementary Teach round",
+                "Start a new in-app Signal Catch round using the currently selected input sources? "
+                "The current model and rows will remain unchanged until you review and confirm an append. "
+                "Interrupted rows can only be reviewed or discarded. AI labels and holdout examples are excluded. "
+                "No input is sent to another program.",
+                parent=root,
+        ):
+            run_teach_round_ui_update(lambda: teach_round_status.set(
+                "Supplementary Teach was not started; the current model and rows were kept."
+            ))
+            return False
+        if base_revision != teach_round_revision or teach_round_active or pending_teach_outcome is not None:
+            run_teach_round_ui_update(lambda: teach_round_status.set(
+                "Learning data changed during confirmation. No supplement was started."
+            ))
+            update_teach_supplement_controls()
+            return False
+        if teach_round_serial >= MAX_TEACH_ROUND_REVISION:
+            run_teach_round_ui_update(lambda: teach_round_status.set(
+                "The session round identifier limit was reached. Restart the app to begin another round."
+            ))
+            return False
+        teach_round_serial += 1
+        teach_round_active = True
+        teach_round_active_id = teach_round_serial
+        teach_round_base_revision = base_revision
+        teach_round_busy = True
+        update_teach_supplement_controls()
+        try:
+            started = start_supplement(teach_round_active_id, base_revision)
+            if type(started) is not bool or not started:
+                raise RuntimeError("The Teach controller did not start the supplement")
+            if getattr(teach_controller, "supplement_active", True) is not True:
+                raise RuntimeError("The Teach controller did not confirm an active supplement")
+        except Exception as error:
+            teach_round_active = False
+            teach_round_active_id = None
+            teach_round_base_revision = None
+            safe_detail = _safe_configured_text(str(error), current_configured_secrets())
+            run_teach_round_ui_update(lambda: teach_round_status.set(
+                "Supplementary Teach did not start. The current model and rows were kept. " + safe_detail
+            ), lambda: status.set("Supplementary Teach did not start. The current model and rows were kept."))
+            return False
+        finally:
+            teach_round_busy = False
+            update_teach_supplement_controls()
+        run_teach_round_ui_update(lambda: teach_round_status.set(
+            f"Supplementary Teach round {teach_round_serial} is recording. "
+            f"The current {model.sample_count} row(s) and model remain active until review and confirmation."
+        ), lambda: status.set("Supplementary Teach is recording; the current model remains active."))
+        return True
+
+    def discard_teach_supplement():
+        nonlocal pending_teach_outcome, pending_teach_plan, pending_teach_stale
+        nonlocal teach_round_base_revision
+        nonlocal teach_round_temporal_selected
+        if pending_teach_outcome is None or teach_round_busy:
+            return False
+        if not messagebox.askyesno(
+                "Discard pending Teach round",
+                "Discard only the pending supplementary rows? The active model, existing examples, "
+                "selected strategy, and any saved files will remain unchanged.",
+                parent=root,
+        ):
+            run_teach_round_ui_update(lambda: teach_round_status.set(
+                "Pending Teach rows were kept for review; no model data changed."
+            ))
+            return False
+        close_teach_round_dialog()
+        pending_teach_outcome = None
+        pending_teach_plan = None
+        pending_teach_stale = False
+        teach_round_base_revision = None
+        teach_round_temporal_selected = False
+        run_teach_round_ui_update(lambda: teach_round_temporal_choice.set(False))
+        run_teach_round_ui_update(lambda: teach_round_preview.set(""))
+        run_teach_round_ui_update(lambda: teach_round_status.set(
+            "Pending Teach rows were discarded. The active model and existing examples were kept."
+        ))
+        update_teach_supplement_controls()
+        return True
+
+    def show_teach_supplement_review():
+        nonlocal teach_round_dialog, teach_round_commit_button
+        outcome = pending_teach_outcome
+        if outcome is None or teach_round_active or teach_round_busy:
+            return
+        if teach_round_dialog is not None:
+            try:
+                if teach_round_dialog.winfo_exists():
+                    teach_round_dialog.lift()
+                    return
+            except Exception:
+                teach_round_dialog = None
+        dialog = tk.Toplevel(root)
+        teach_round_dialog = dialog
+        dialog.title("Review supplementary Teach round")
+        dialog.geometry("940x650")
+        dialog.minsize(620, 420)
+        dialog.transient(root)
+        body = ttk.Frame(dialog, padding=12)
+        body.pack(fill="both", expand=True)
+        body.columnconfigure(0, weight=1)
+        body.rowconfigure(2, weight=1)
+        ttk.Label(body, textvariable=teach_round_status, wraplength=880,
+                  justify="left").grid(row=0, column=0, sticky="ew", pady=(0, 5))
+        ttk.Label(body, textvariable=teach_round_preview, wraplength=880,
+                  justify="left").grid(row=1, column=0, sticky="ew", pady=(0, 7))
+        rows_frame = ttk.Frame(body)
+        rows_frame.grid(row=2, column=0, sticky="nsew")
+        rows_frame.columnconfigure(0, weight=1)
+        rows_frame.rowconfigure(0, weight=1)
+        tree = ttk.Treeview(
+            rows_frame, columns=("time", "dx", "dy", "action", "source"),
+            show="headings", height=12,
+        )
+        for column, title, width in (
+            ("time", "Round time (s)", 130),
+            ("dx", "dx", 110), ("dy", "dy", 110),
+            ("action", "Recorded action", 160),
+            ("source", "Input source(s)", 220),
+        ):
+            tree.heading(column, text=title)
+            tree.column(column, width=width, anchor="w", stretch=column in ("action", "source"))
+        vertical = ttk.Scrollbar(rows_frame, orient="vertical", command=tree.yview)
+        horizontal = ttk.Scrollbar(rows_frame, orient="horizontal", command=tree.xview)
+        tree.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
+        tree.grid(row=0, column=0, sticky="nsew")
+        vertical.grid(row=0, column=1, sticky="ns")
+        horizontal.grid(row=1, column=0, sticky="ew")
+        for index, (row, source) in enumerate(zip(outcome.rows, outcome.sample_sources), start=1):
+            timestamp, dx, dy, action = row
+            action_text = (
+                { -1: "left", 0: "neutral", 1: "right" }[action]
+                if type(action) is int else f"continuous {action:.6g}"
+            )
+            tree.insert(
+                "", "end", iid=f"row-{index}",
+                values=(f"{timestamp:.6f}", f"{dx:.3f}", f"{dy:.3f}", action_text, source),
+            )
+        quality_text = "Round quality metrics are unavailable."
+        if outcome.quality:
+            try:
+                quality_text = format_quality_summary(dict(outcome.quality))
+            except (TypeError, ValueError):
+                pass
+        ttk.Label(body, text=quality_text, wraplength=880,
+                  justify="left").grid(row=3, column=0, sticky="ew", pady=(6, 2))
+        temporal_choice_displayed = run_teach_round_ui_update(
+            lambda: teach_round_temporal_choice.set(teach_round_temporal_selected),
+        )
+        temporal_checkbox = ttk.Checkbutton(
+            body,
+            text="Explicitly add this round as a new temporal segment (discrete actions only)",
+            variable=teach_round_temporal_choice,
+            command=lambda: refresh_teach_supplement_candidate(),
+        )
+        temporal_checkbox.grid(row=4, column=0, sticky="w", pady=(4, 2))
+        controls = ttk.Frame(body)
+        controls.grid(row=5, column=0, sticky="ew", pady=(8, 0))
+        teach_round_commit_button = ttk.Button(
+            controls, text="Confirm append", style="Accent.TButton",
+            command=lambda: confirm_teach_supplement_append(), state="disabled",
+        )
+        teach_round_commit_button.pack(side="left", padx=(0, 6))
+        ttk.Button(
+            controls, text="Discard pending round…",
+            command=lambda: discard_teach_supplement(),
+        ).pack(side="left", padx=6)
+        ttk.Button(
+            controls, text="Close", command=lambda: close_teach_round_dialog(),
+        ).pack(side="right")
+
+        if not outcome.completed or pending_teach_stale or not temporal_choice_displayed:
+            temporal_checkbox.configure(state="disabled")
+        elif outcome.completed:
+            plan = prepare_teach_round_candidate()
+            if plan is not None and plan.committable and not pending_teach_stale:
+                teach_round_commit_button.configure(state="normal")
+        dialog.protocol("WM_DELETE_WINDOW", close_teach_round_dialog)
+
+    def refresh_teach_supplement_candidate():
+        nonlocal teach_round_temporal_selected
+        try:
+            teach_round_temporal_selected = bool(teach_round_temporal_choice.get())
+        except Exception:
+            teach_round_temporal_selected = False
+        plan = prepare_teach_round_candidate()
+        if teach_round_commit_button is not None:
+            try:
+                exists = (teach_round_dialog is not None
+                          and teach_round_dialog.winfo_exists())
+            except Exception:
+                exists = False
+            run_teach_round_ui_update(lambda: teach_round_commit_button.configure(
+                state=("normal" if exists and plan is not None
+                       and plan.committable and not pending_teach_stale
+                       and not teach_round_busy else "disabled")
+            ))
+        return plan
+
+    def apply_teach_round_state(state, source, source_category):
+        nonlocal model, temporal_policy, temporal_runtime_policy, review_examples
+        nonlocal model_source, model_source_category
+        if not stop_active_teach_supplement(
+                "A learning-state update stopped the active Teach supplement before replacement."):
+            raise RuntimeError("The active Teach supplement could not be stopped before replacement")
+        previous = (
+            model, temporal_policy, temporal_runtime_policy, review_examples,
+            model_source, model_source_category,
+        )
+        candidate_runtime = (
+            TemporalPolicyAdapter(state.temporal_policy)
+            if state.temporal_policy is not None else None
+        )
+
+        def set_controller_policies(candidate):
+            if teach_controller is not None:
+                result = teach_controller.set_policy(candidate)
+                if result is False:
+                    raise RuntimeError("The Teach controller rejected the learning state")
+            apply_selected_imitation_policy()
+
+        try:
+            model = state.play_style
+            temporal_policy = state.temporal_policy
+            temporal_runtime_policy = candidate_runtime
+            review_examples = tuple(state.examples)
+            model_source = source
+            model_source_category = source_category
+            run_teach_policy_state_sync(
+                teach_round_policy_sync,
+                lambda: set_controller_policies(model),
+            )
+            render_review_examples()
+            update_imitation_strategy_controls()
+            refresh_learning_summary()
+            update_export_button()
+            return True
+        except Exception:
+            (
+                model, temporal_policy, temporal_runtime_policy, review_examples,
+                model_source, model_source_category,
+            ) = previous
+            try:
+                run_teach_policy_state_sync(
+                    teach_round_policy_sync,
+                    lambda: set_controller_policies(model),
+                )
+                render_review_examples()
+                update_imitation_strategy_controls()
+                refresh_learning_summary()
+                update_export_button()
+            except Exception:
+                pass
+            raise
+
+    def confirm_teach_supplement_append():
+        nonlocal teach_round_busy, teach_round_revision
+        nonlocal pending_teach_outcome, pending_teach_plan, pending_teach_stale
+        nonlocal teach_round_base_revision, teach_round_undo_token
+        nonlocal teach_round_undo_revision, teach_round_undo_metadata
+        nonlocal teach_round_temporal_selected
+        plan = pending_teach_plan
+        outcome = pending_teach_outcome
+        if (teach_round_busy or teach_round_active or outcome is None or plan is None
+                or pending_teach_stale or not plan.committable):
+            return False
+        teach_round_busy = True
+        update_teach_supplement_controls()
+        try:
+            preview = format_teach_append_preview(current_teach_round_state(), plan)
+            confirmed = messagebox.askokcancel(
+                "Confirm supplementary Teach append",
+                preview
+                + "\n\nConfirm to add these rows to the current local model. "
+                "The selected imitation strategy will not change. The new temporal segment is included only if you explicitly selected it.",
+                parent=root,
+            )
+            if not confirmed:
+                run_teach_round_ui_update(lambda: teach_round_status.set(
+                    "Teach append was cancelled. The pending round remains reviewable; active learning data was unchanged."
+                ))
+                return False
+            if (pending_teach_outcome is not outcome or pending_teach_plan is not plan
+                    or pending_teach_stale or outcome.base_revision != teach_round_revision):
+                raise ValueError("The pending round changed during confirmation")
+            current = current_teach_round_state()
+            committed = commit_round_append(current, plan)
+            old_metadata = (model_source, model_source_category)
+            new_category = aggregate_source_categories(
+                item.source_category for item in committed.state.examples
+            )
+            apply_teach_round_state(
+                committed.state, "Unsaved in-app Teach supplement", new_category,
+            )
+            teach_round_revision = committed.state.revision
+            teach_round_undo_token = committed.undo_token
+            teach_round_undo_revision = committed.state.revision
+            teach_round_undo_metadata = old_metadata
+            pending_teach_outcome = None
+            pending_teach_plan = None
+            pending_teach_stale = False
+            teach_round_base_revision = None
+            teach_round_temporal_selected = False
+            success_message = (
+                f"Added {committed.added_count} reviewed row(s). "
+                f"PlayStyle now has {model.sample_count} row(s), with "
+                f"{PlayStyle.CAPACITY - model.sample_count} remaining. "
+                f"Temporal rows added: {committed.temporal_added}. "
+                "The selected imitation strategy was preserved. Undo is available until the next learning-data change."
+            )
+            run_teach_round_ui_update(lambda: teach_round_temporal_choice.set(False))
+            run_teach_round_ui_update(close_teach_round_dialog)
+            run_teach_round_ui_update(lambda: teach_round_preview.set(""))
+            run_teach_round_ui_update(
+                lambda: teach_round_status.set(success_message),
+                lambda: status.set(success_message),
+            )
+            return True
+        except Exception as error:
+            pending_teach_plan = None
+            pending_teach_stale = True
+            safe_detail = _safe_configured_text(str(error), current_configured_secrets())
+            run_teach_round_ui_update(lambda: teach_round_status.set(
+                "Teach append failed. The active model, reviewed rows, and selected strategy were kept."
+            ), lambda: status.set("Teach append failed; the existing learning data was kept."))
+            run_teach_round_ui_update(lambda: teach_round_preview.set(safe_detail))
+            return False
+        finally:
+            teach_round_busy = False
+            update_teach_supplement_controls()
+
+    def undo_last_teach_supplement():
+        nonlocal teach_round_busy, teach_round_revision
+        nonlocal teach_round_undo_token, teach_round_undo_revision, teach_round_undo_metadata
+        nonlocal teach_round_temporal_selected
+        if (teach_round_busy or teach_round_active or pending_teach_outcome is not None
+                or teach_round_undo_token is None
+                or teach_round_undo_revision != teach_round_revision):
+            return False
+        teach_round_busy = True
+        update_teach_supplement_controls()
+        token = teach_round_undo_token
+        metadata = teach_round_undo_metadata
+        revision = teach_round_revision
+        try:
+            if not messagebox.askyesno(
+                    "Undo the latest Teach supplement",
+                    "Remove only the most recently appended Teach round and restore the prior local model, "
+                    "quality metadata, provenance rows, and temporal checkpoint? The revision will advance "
+                    "and this undo cannot be reused.",
+                    parent=root,
+            ):
+                run_teach_round_ui_update(lambda: teach_round_status.set(
+                    "Supplement undo was cancelled; the current model and rows were kept."
+                ))
+                return False
+            if (token is not teach_round_undo_token or revision != teach_round_revision
+                    or teach_round_undo_revision != teach_round_revision):
+                raise ValueError("The supplement undo token is stale")
+            restored = undo_round_append(current_teach_round_state(), token)
+            source, source_category = metadata or ("Restored in-memory learning data", "unknown")
+            apply_teach_round_state(restored, source, source_category)
+            teach_round_revision = restored.revision
+            teach_round_undo_token = None
+            teach_round_undo_revision = None
+            teach_round_undo_metadata = None
+            teach_round_temporal_selected = False
+            success_message = (
+                f"The latest supplement was undone. {model.sample_count} prior row(s) and their reviewed sources were restored. "
+                "No session permission was restored."
+            )
+            run_teach_round_ui_update(lambda: teach_round_temporal_choice.set(False))
+            run_teach_round_ui_update(
+                lambda: teach_round_status.set(success_message),
+                lambda: status.set(success_message),
+            )
+            return True
+        except (OSError, ValueError, TypeError, RuntimeError, MemoryError) as error:
+            safe_detail = _safe_configured_text(str(error), current_configured_secrets())
+            run_teach_round_ui_update(lambda: teach_round_status.set(
+                "Supplement undo failed; the current model and reviewed rows were kept. " + safe_detail
+            ), lambda: status.set("Supplement undo failed; the current model and reviewed rows were kept."))
+            return False
+        finally:
+            teach_round_busy = False
+            update_teach_supplement_controls()
 
     def update_monitor_buttons():
         has_target = target is not None and frame is not None
@@ -3032,6 +3873,11 @@ def main(argv=None):
     def remove_reviewed_examples():
         nonlocal model, temporal_policy, temporal_runtime_policy, review_examples
         nonlocal model_source, model_source_category
+        base_revision = teach_round_revision
+        base_model = model
+        base_temporal_policy = temporal_policy
+        base_review_examples = tuple(review_examples)
+        base_model_rows = learning_model_row_snapshot(model)
         selected_ids = tuple(review_tree.selection())
         if not selected_ids:
             status.set("Select one or more examples to remove.")
@@ -3066,6 +3912,21 @@ def main(argv=None):
         ):
             status.set("Example removal cancelled; current models and rows were kept.")
             return
+        if (teach_round_revision != base_revision or model is not base_model
+                or temporal_policy is not base_temporal_policy
+                or tuple(review_examples) != base_review_examples
+                or learning_model_row_snapshot(model) != base_model_rows):
+            status.set("Learning data changed during confirmation; removal was cancelled and the current rows were kept.")
+            return
+        if not stop_active_teach_supplement(
+                "Reviewed learning rows are changing; the active Teach supplement was stopped first."):
+            return
+        if (teach_round_revision != base_revision or model is not base_model
+                or temporal_policy is not base_temporal_policy
+                or tuple(review_examples) != base_review_examples
+                or learning_model_row_snapshot(model) != base_model_rows):
+            status.set("Learning data changed while Teach was stopping; removal was cancelled and the current rows were kept.")
+            return
         model = rebuilt.play_style
         temporal_policy = rebuilt.temporal
         temporal_runtime_policy = (
@@ -3075,6 +3936,9 @@ def main(argv=None):
         model_source = "Retrained from reviewed local examples"
         model_source_category = aggregate_source_categories(
             item.source_category for item in review_examples
+        )
+        invalidate_teach_round_state(
+            "Reviewed examples changed. Pending supplement plans and undo were invalidated."
         )
         if teach_controller is not None:
             teach_controller.set_policy(model)
@@ -3120,6 +3984,9 @@ def main(argv=None):
         review_examples = examples_from_rows(
             rows, source_category, temporal_indices, temporal_segments,
             round_completed=completed,
+        )
+        invalidate_teach_round_state(
+            "A regular Teach round changed the learning data. Supplement plans and undo were invalidated."
         )
         render_review_examples()
         apply_selected_imitation_policy()
@@ -3651,11 +4518,17 @@ def main(argv=None):
             selected_action = _visual_action_source_token()
             if action is not None and selected_action != input_source:
                 raise ValueError("The pending action does not match the selected action source")
+            if not stop_active_teach_supplement(
+                    "A new visual teaching row is being recorded; the Signal Catch supplement was stopped first."):
+                return
             row = visual_project.capture(
                 frame, masks=tuple(vision_masks), label_id=label_id,
                 confirmed_label=label, frame_timestamp_ms=visual_frame_timestamp_ms,
                 frame_id=visual_frame_id, source_generation=visual_scope_generation,
                 scope_current=True, focused=True, frame_ledger=visual_frame_ledger,
+            )
+            invalidate_teach_round_state(
+                "Visual teaching data changed. Supplement plans and undo were invalidated."
             )
         except PermissionError as error:
             stop_visual_teaching("The region or frame permission was invalidated; select it again.")
@@ -3809,12 +4682,18 @@ def main(argv=None):
         ):
             status.set("Visual example removal cancelled; rows and model were kept.")
             return
+        if not stop_active_teach_supplement(
+                "Visual learning rows are changing; the active Teach supplement was stopped first."):
+            return
         try:
             changed = visual_project.commit_removal(plan, confirmed=True)
         except (TypeError, ValueError, RuntimeError, MemoryError) as error:
             status.set("Visual examples were kept because the removal could not be revalidated. " + str(error))
             return
         if changed:
+            invalidate_teach_round_state(
+                "Visual teaching data changed. Supplement plans and undo were invalidated."
+            )
             stop_visual_teaching("Visual examples were removed. Select and authorize the region again.")
             render_visual_examples()
             status.set("Selected visual examples were removed; remaining data was revalidated.")
@@ -3825,6 +4704,9 @@ def main(argv=None):
             comparison_status_hint.set(
                 "Wait for the local comparison to finish before opening another learning file."
             )
+            return False
+        if not stop_active_teach_supplement(
+                "A learning-file operation stopped the active Teach supplement before file access."):
             return False
         invalidate_comparison_view()
         try:
@@ -3980,6 +4862,9 @@ def main(argv=None):
                 + _safe_configured_text(str(error), current_configured_secrets())
             )
             return False
+        invalidate_teach_round_state(
+            "Visual learning projects were loaded. Pending supplement plans and undo were invalidated."
+        )
         status.set(
             f"Imported {rows_count} reviewed visual example(s) into {len(names)} project(s). "
             "No capture, input, or AI permission was restored."
@@ -4585,6 +5470,9 @@ def main(argv=None):
     def replace_learning_model(candidate, path):
         nonlocal model, model_source, model_source_category
         nonlocal temporal_policy, temporal_runtime_policy
+        if not stop_active_teach_supplement(
+                "A learning package is replacing the current model; the active Teach supplement was stopped first."):
+            raise RuntimeError("The active Teach supplement could not be stopped before package replacement")
         resolved_source = str(Path(path).resolve())
 
         if (hasattr(candidate, "play_style")
@@ -4630,6 +5518,9 @@ def main(argv=None):
         update_imitation_strategy_controls()
         refresh_learning_summary()
         update_ai_buttons()
+        invalidate_teach_round_state(
+            "Learning data was replaced from a package. Pending supplement plans and undo were invalidated."
+        )
 
     def apply_learning_candidate(candidate, path):
         """Confirm a validated v1-v7 project without flattening visual project boundaries."""
@@ -4681,6 +5572,10 @@ def main(argv=None):
                     "current models and projects were kept."
                 )
                 return False
+            if not stop_active_teach_supplement(
+                    "A learning package is being applied; the active Teach supplement was stopped first."):
+                status.set("Learning bundle was not installed; current models and projects were kept.")
+                return False
 
             old_model = model
             old_temporal_policy = temporal_policy
@@ -4731,6 +5626,10 @@ def main(argv=None):
                     + _safe_configured_text(str(error), current_configured_secrets())
                 )
                 return False
+            if not has_play_style:
+                invalidate_teach_round_state(
+                    "Visual learning projects were loaded. Pending supplement plans and undo were invalidated."
+                )
             row_count = candidate.sample_count
             record_recent_project(path, row_count)
             project_count = len(imported_names)
@@ -4754,6 +5653,10 @@ def main(argv=None):
                 "Learning ZIP load cancelled; current models and examples were kept. "
                 "Teaching consent was revoked before file access and preview remains paused."
             )
+            return False
+        if not stop_active_teach_supplement(
+                "A learning package is being applied; the active Teach supplement was stopped first."):
+            status.set("Learning package was not applied; current models and examples were kept.")
             return False
         replace_learning_model(selected, path)
         record_recent_project(model_source, model.sample_count)
@@ -5655,6 +6558,10 @@ def main(argv=None):
                         "sample capacity/provenance preflight prevented a training change."
                     )
                 else:
+                    if not stop_active_teach_supplement(
+                            "An accepted AI label is changing the learning data; the active Teach supplement was stopped first."):
+                        status.set("The AI label was not adopted because the active Teach supplement did not stop safely.")
+                        return
                     had_frozen_model = model.ready
                     previous_count = model.sample_count
                     trained = add_accepted_action_label(
@@ -5677,6 +6584,9 @@ def main(argv=None):
                         review_examples = append_reviewed_ai_example(
                             review_examples, model.recorded_samples()[-1],
                             ai_mode=review_config.mode if review_config is not None else "unknown",
+                        )
+                        invalidate_teach_round_state(
+                            "An accepted AI label changed the learning data. Supplement plans and undo were invalidated."
                         )
                         model_source_category = aggregate_source_categories(
                             item.source_category for item in review_examples
@@ -5869,7 +6779,7 @@ def main(argv=None):
                             temporal_policy=temporal_policy, sample_sources=sample_sources,
                             temporal_indices=temporal_indices,
                         )
-                    elif any(source == "reviewed_ai_annotation" for source in sample_sources):
+                    elif sample_sources_require_v5(sample_sources):
                         package_plan = prepare_package_preview(
                             model, source_category=category,
                             consent_scope="this_local_export_only",
@@ -6000,9 +6910,22 @@ def main(argv=None):
         update_imitation_strategy_controls()
         refresh_learning_summary()
         update_ai_buttons()
+        invalidate_teach_round_state(
+            "The active Teach policy changed. Pending supplement plans and undo were invalidated."
+        )
 
     def game_quality_changed(summary):
+        if is_teach_policy_quality_mirror(
+                teach_round_policy_sync[0], summary, getattr(model, "teach_quality", None)):
+            return
+        if teach_round_active:
+            stop_active_teach_supplement(
+                "Teach quality changed outside the supplement transaction; the active supplement was stopped."
+            )
         model.teach_quality = summary
+        invalidate_teach_round_state(
+            "Teach quality metadata changed. Pending supplement plans and undo were invalidated."
+        )
         refresh_learning_summary()
 
     def region():
@@ -6051,12 +6974,55 @@ def main(argv=None):
     for label, command in (("Apply x/y crop", select_crop_offsets),
                            ("Load local learning ZIP…", load_model), ("Clear (Esc)", clear)):
         ttk.Button(toolbar_bottom, text=label, command=command).pack(side="left", padx=4)
+    teach_options = {
+        "embedded_mode": "Teach",
+        "policy_changed": game_policy_changed,
+        "quality_changed": game_quality_changed,
+        "demonstration_changed": game_demonstration_changed,
+    }
+    if callable_accepts_keyword(create_embedded_play, "supplement_finished"):
+        teach_options["supplement_finished"] = receive_teach_supplement
     teach_controller = create_embedded_play(
-        feature_page_content["teach"], model, embedded_mode="Teach",
-        policy_changed=game_policy_changed,
-        quality_changed=game_quality_changed,
-        demonstration_changed=game_demonstration_changed,
+        feature_page_content["teach"], model, **teach_options,
     )
+    teach_supplement_panel = ttk.Frame(
+        feature_page_content["teach"], style="Panel.TFrame", padding=(8, 5),
+    )
+    teach_supplement_panel.pack(side="bottom", fill="x", padx=14, pady=(0, 8))
+    ttk.Label(
+        teach_supplement_panel, text="SUPPLEMENTARY TEACH · THE ACTIVE MODEL IS KEPT UNTIL CONFIRMATION",
+        style="Section.TLabel",
+    ).pack(anchor="w")
+    ttk.Label(
+        teach_supplement_panel, textvariable=teach_supplement_summary,
+        wraplength=1050, justify="left",
+    ).pack(anchor="w", pady=(2, 3))
+    supplement_actions = ttk.Frame(teach_supplement_panel, style="Panel.TFrame")
+    supplement_actions.pack(fill="x")
+    teach_supplement_start_button = ttk.Button(
+        supplement_actions, text="Start supplementary Teach…",
+        command=lambda: start_teach_supplement(), state="disabled",
+    )
+    teach_supplement_start_button.pack(side="left", padx=(0, 5))
+    teach_supplement_review_button = ttk.Button(
+        supplement_actions, text="Review pending round…",
+        command=lambda: show_teach_supplement_review(), state="disabled",
+    )
+    teach_supplement_review_button.pack(side="left", padx=5)
+    teach_supplement_undo_button = ttk.Button(
+        supplement_actions, text="Undo latest supplement…",
+        command=lambda: undo_last_teach_supplement(), state="disabled",
+    )
+    teach_supplement_undo_button.pack(side="left", padx=5)
+    ttk.Label(
+        teach_supplement_panel, textvariable=teach_round_status,
+        wraplength=1050, justify="left",
+    ).pack(anchor="w", pady=(3, 0))
+    if not callable(getattr(teach_controller, "start_supplement", None)):
+        teach_round_status.set(
+            "Supplementary Teach is unavailable in this build. The existing one-round Teach remains unchanged."
+        )
+    update_teach_supplement_controls()
     imitate_controller = create_embedded_play(
         feature_page_content["imitate"], model, embedded_mode="Imitation",
         policy_changed=game_policy_changed,

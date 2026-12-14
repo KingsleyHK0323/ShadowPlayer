@@ -27,6 +27,10 @@ from shadowplayer_worker.scope_preview import (
     format_example_removal_status,
     format_learning_candidate_preview, format_visual_bundle_preview,
     format_visual_example_action, learning_io_preflight_actions,
+    format_teach_round_outcome, format_teach_append_preview,
+    run_teach_round_ui_update, sample_sources_require_v5,
+    run_teach_policy_state_sync, is_teach_policy_quality_mirror,
+    learning_model_row_snapshot,
     focus_was_lost, foreground_application_is_current, foreground_scope_is_current,
     authorized_source_is_current, authorized_monitor_snapshot, preview_delivery_is_current,
     authorize_ai_transport, ai_result_scope_is_current, format_ai_result,
@@ -47,9 +51,369 @@ from shadowplayer_worker.learning_package import (
 )
 from shadowplayer_worker.play_style import PlayStyle
 from shadowplayer_worker.visual_teaching import VisualExample, VisualFeature
+from shadowplayer_worker.learning_review import examples_from_rows, rebuild_after_removal
 
 
 class ScopeTests(unittest.TestCase):
+    def test_synchronous_policy_quality_mirrors_do_not_invalidate_rounds(self):
+        sync_state = [False]
+        revision = [8]
+        old_policy = SimpleNamespace(teach_quality=("old", 12))
+        new_policy = SimpleNamespace(teach_quality=("new", 13))
+        current_policy = [old_policy]
+        failure_once = [True]
+
+        def quality_changed(summary):
+            if is_teach_policy_quality_mirror(
+                    sync_state[0], summary, getattr(current_policy[0], "teach_quality", None)):
+                return
+            revision[0] += 1
+
+        class FakeController:
+            def set_policy(self, policy):
+                current_policy[0] = policy
+                quality_changed(policy.teach_quality)
+                if policy is new_policy and failure_once[0]:
+                    failure_once[0] = False
+                    raise RuntimeError("synthetic controller update failure")
+                return policy
+
+        controller = FakeController()
+
+        def exchange(policy):
+            return run_teach_policy_state_sync(
+                sync_state, lambda: controller.set_policy(policy),
+            )
+
+        with self.assertRaisesRegex(RuntimeError, "synthetic controller update failure"):
+            exchange(new_policy)
+        exchange(old_policy)
+        self.assertIs(current_policy[0], old_policy)
+        self.assertEqual(revision[0], 8)
+        self.assertFalse(sync_state[0])
+
+        quality_changed(("independent", 14))
+        self.assertEqual(revision[0], 9)
+
+    def test_untrained_teach_rows_can_be_snapshotted_and_removed(self):
+        model = PlayStyle()
+        model.record(2.0, -3.0, 25.0, -1)
+        self.assertFalse(model.train())
+        rows = model.recorded_samples()
+        self.assertEqual(learning_model_row_snapshot(model), (False, rows, ()))
+
+        examples = examples_from_rows(
+            rows, "manual_keyboard", round_completed=False,
+        )
+        rebuilt = rebuild_after_removal(
+            examples, {examples[0].example_id}, current_play_style=model,
+        )
+        self.assertEqual(rebuilt.examples, ())
+        self.assertFalse(rebuilt.play_style.ready)
+        self.assertEqual(rebuilt.play_style.sample_count, 0)
+
+        ready_model = PlayStyle()
+        for index in range(12):
+            ready_model.record(index / 30, index, 25, -1 if index % 2 else 1)
+        self.assertTrue(ready_model.train())
+        self.assertEqual(
+            learning_model_row_snapshot(ready_model),
+            (True, ready_model.recorded_samples(), ready_model.trained_samples()),
+        )
+
+        source_path = (
+            Path(__file__).resolve().parents[2]
+            / "src" / "python" / "shadowplayer_worker" / "scope_preview.py"
+        )
+        module = ast.parse(source_path.read_text(encoding="utf-8"))
+        main = next(node for node in module.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        remove = next(node for node in ast.walk(main)
+                      if isinstance(node, ast.FunctionDef)
+                      and node.name == "remove_reviewed_examples")
+        remove_text = ast.unparse(remove)
+        self.assertLess(remove_text.index("if not selected_ids"),
+                        remove_text.index("rebuild_after_removal"))
+        self.assertIn("Select one or more examples to remove.", remove_text)
+
+    def test_learning_replacements_stop_active_supplement_before_mutation(self):
+        source_path = (
+            Path(__file__).resolve().parents[2]
+            / "src" / "python" / "shadowplayer_worker" / "scope_preview.py"
+        )
+        module = ast.parse(source_path.read_text(encoding="utf-8"))
+        main = next(node for node in module.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        nested = {node.name: node for node in ast.walk(main)
+                  if isinstance(node, ast.FunctionDef)}
+
+        def first_call_line(node, name):
+            lines = [child.lineno for child in ast.walk(node)
+                     if isinstance(child, ast.Call)
+                     and ((isinstance(child.func, ast.Name) and child.func.id == name)
+                          or (isinstance(child.func, ast.Attribute) and child.func.attr == name))]
+            self.assertTrue(lines, name)
+            return min(lines)
+
+        apply_round = nested["apply_teach_round_state"]
+        self.assertLess(
+            first_call_line(apply_round, "stop_active_teach_supplement"),
+            first_call_line(apply_round, "run_teach_policy_state_sync"),
+        )
+        self.assertTrue(any(
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "run_teach_policy_state_sync"
+            for node in ast.walk(apply_round)
+        ))
+        self.assertEqual(
+            sum(1 for node in ast.walk(apply_round)
+                if isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "run_teach_policy_state_sync"),
+            2,
+        )
+        quality_callback = nested["game_quality_changed"]
+        mirror_guard = first_call_line(quality_callback, "is_teach_policy_quality_mirror")
+        invalidation = first_call_line(quality_callback, "invalidate_teach_round_state")
+        self.assertLess(mirror_guard, invalidation)
+
+        remove = nested["remove_reviewed_examples"]
+        self.assertGreater(
+            first_call_line(remove, "stop_active_teach_supplement"),
+            first_call_line(remove, "askokcancel"),
+        )
+        remove_text = ast.unparse(remove)
+        self.assertEqual(remove_text.count("teach_round_revision != base_revision"), 2)
+        self.assertEqual(remove_text.count("learning_model_row_snapshot(model)"), 3)
+        self.assertLess(
+            first_call_line(remove, "stop_active_teach_supplement"),
+            min(node.lineno for node in ast.walk(remove)
+                if isinstance(node, ast.Assign)
+                and any(isinstance(target, ast.Name) and target.id == "model"
+                        for target in node.targets)),
+        )
+
+        review = nested["review_ai"]
+        self.assertLess(
+            first_call_line(review, "stop_active_teach_supplement"),
+            first_call_line(review, "add_accepted_action_label"),
+        )
+        file_preflight = nested["prepare_learning_file_dialog"]
+        self.assertLess(
+            first_call_line(file_preflight, "stop_active_teach_supplement"),
+            first_call_line(file_preflight, "learning_io_preflight_actions"),
+        )
+        replace = nested["replace_learning_model"]
+        self.assertLess(
+            first_call_line(replace, "stop_active_teach_supplement"),
+            first_call_line(replace, "confirmed_package_replacement"),
+        )
+        candidate_apply = nested["apply_learning_candidate"]
+        self.assertLess(
+            first_call_line(candidate_apply, "askokcancel"),
+            first_call_line(candidate_apply, "stop_active_teach_supplement"),
+        )
+        self.assertLess(
+            first_call_line(candidate_apply, "stop_active_teach_supplement"),
+            min(first_call_line(candidate_apply, "_install_visual_import"),
+                first_call_line(candidate_apply, "replace_learning_model")),
+        )
+
+    def test_teach_round_ui_update_failure_does_not_escape_or_fake_data_failure(self):
+        calls = []
+
+        def broken_update():
+            calls.append("primary")
+            raise RuntimeError("synthetic widget failure")
+
+        self.assertFalse(run_teach_round_ui_update(
+            broken_update, lambda: calls.append("fallback"),
+        ))
+        self.assertEqual(calls, ["primary", "fallback"])
+        self.assertTrue(run_teach_round_ui_update(lambda: calls.append("success")))
+        self.assertEqual(calls[-1], "success")
+
+    def test_multi_source_teach_rows_require_v5_row_provenance(self):
+        self.assertFalse(sample_sources_require_v5(("manual_keyboard",) * 12))
+        self.assertTrue(sample_sources_require_v5(("manual_keyboard", "manual_game_controller")))
+        self.assertTrue(sample_sources_require_v5(("manual_pointer", "mixed")))
+        self.assertTrue(sample_sources_require_v5(("mixed",)))
+        self.assertTrue(sample_sources_require_v5(("reviewed_ai_annotation",)))
+        self.assertFalse(sample_sources_require_v5(()))
+
+        source_path = (
+            Path(__file__).resolve().parents[2]
+            / "src" / "python" / "shadowplayer_worker" / "scope_preview.py"
+        )
+        module = ast.parse(source_path.read_text(encoding="utf-8"))
+        main = next(node for node in module.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        nested = {node.name: node for node in ast.walk(main)
+                  if isinstance(node, ast.FunctionDef)}
+        export = nested["export_selected"]
+        multi_source_branch = next(
+            node for node in ast.walk(export)
+            if isinstance(node, ast.If)
+            and any(isinstance(part, ast.Call)
+                    and isinstance(part.func, ast.Name)
+                    and part.func.id == "sample_sources_require_v5"
+                    for part in ast.walk(node.test))
+        )
+        package_call = next(
+            node for node in ast.walk(multi_source_branch)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "prepare_package_preview"
+        )
+        keywords = {item.arg: item.value for item in package_call.keywords}
+        self.assertIsInstance(keywords["sample_sources"], ast.Name)
+        self.assertEqual(keywords["sample_sources"].id, "sample_sources")
+        self.assertIsInstance(keywords["temporal_indices"], ast.Tuple)
+        self.assertEqual(keywords["temporal_indices"].elts, [])
+
+    def test_supplement_transactions_commit_before_nonfatal_ui_updates(self):
+        source_path = (
+            Path(__file__).resolve().parents[2]
+            / "src" / "python" / "shadowplayer_worker" / "scope_preview.py"
+        )
+        module = ast.parse(source_path.read_text(encoding="utf-8"))
+        main = next(node for node in module.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        nested = {node.name: node for node in ast.walk(main)
+                  if isinstance(node, ast.FunctionDef)}
+
+        for name, commit_call in (
+            ("confirm_teach_supplement_append", "apply_teach_round_state"),
+            ("undo_last_teach_supplement", "apply_teach_round_state"),
+        ):
+            callback = nested[name]
+            apply_line = min(
+                node.lineno for node in ast.walk(callback)
+                if isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == commit_call
+            )
+            ui_helper_lines = [
+                node.lineno for node in ast.walk(callback)
+                if isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "run_teach_round_ui_update"
+            ]
+            self.assertTrue(ui_helper_lines)
+            self.assertGreater(max(ui_helper_lines), apply_line)
+            self.assertFalse(any(
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "set"
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id in {"teach_round_status", "teach_round_preview", "teach_round_temporal_choice"}
+                and not any(
+                    isinstance(parent, ast.Call)
+                    and isinstance(parent.func, ast.Name)
+                    and parent.func.id == "run_teach_round_ui_update"
+                    and node in ast.walk(parent)
+                    for parent in ast.walk(callback)
+                )
+                for node in ast.walk(callback)
+            ))
+            self.assertTrue(any(
+                isinstance(node, ast.Return)
+                and isinstance(node.value, ast.Constant)
+                and node.value.value is True
+                and node.lineno > apply_line
+                for node in ast.walk(callback)
+            ))
+
+    def test_learning_changes_invalidate_pending_supplement_and_undo(self):
+        source_path = (
+            Path(__file__).resolve().parents[2]
+            / "src" / "python" / "shadowplayer_worker" / "scope_preview.py"
+        )
+        module = ast.parse(source_path.read_text(encoding="utf-8"))
+        main = next(node for node in module.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        nested = {node.name: node for node in ast.walk(main)
+                  if isinstance(node, ast.FunctionDef)}
+        for name in (
+            "remove_reviewed_examples", "game_policy_changed", "game_quality_changed",
+            "game_demonstration_changed", "replace_learning_model", "load_visual_project",
+            "capture_visual_example", "remove_visual_examples", "review_ai",
+        ):
+            self.assertTrue(any(
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "invalidate_teach_round_state"
+                for node in ast.walk(nested[name])
+            ), name)
+
+    def test_teach_supplement_preview_shows_per_row_sources_and_action_types(self):
+        outcome = SimpleNamespace(
+            round_id=7,
+            base_revision=3,
+            rows=(
+                (0.0, -10.0, 20.0, -1),
+                (0.4, 0.0, 20.0, 0),
+                (0.8, 10.0, 20.0, 1.0),
+                (1.2, 12.0, 20.0, -0.25),
+            ),
+            sample_sources=(
+                "manual_keyboard", "manual_pointer",
+                "manual_game_controller", "mixed",
+            ),
+            completed=True,
+            reason="complete",
+            quality=(),
+        )
+        text = format_teach_round_outcome(outcome)
+        self.assertIn("complete with 4 row(s)", text)
+        self.assertIn("keyboard 1", text)
+        self.assertIn("pointer 1", text)
+        self.assertIn("controller 1", text)
+        self.assertIn("mixed sources 1", text)
+        self.assertIn("left 1", text)
+        self.assertIn("neutral 1", text)
+        self.assertIn("continuous 2", text)
+        self.assertIn("active model and saved rows remain unchanged", text)
+
+    def test_interrupted_teach_supplement_is_inspect_only(self):
+        outcome = SimpleNamespace(
+            round_id=8,
+            base_revision=3,
+            rows=((0.0, 2.0, 20.0, 1),),
+            sample_sources=("manual_keyboard",),
+            completed=False,
+            reason="focus",
+            quality=(),
+        )
+        current = PlayStyle()
+        candidate = PlayStyle()
+        current_state = SimpleNamespace(revision=3, play_style=current)
+        candidate_state = SimpleNamespace(revision=4, play_style=candidate)
+        plan = SimpleNamespace(
+            state=candidate_state, temporal_added=0, temporal_message="Not fitted.",
+            added_count=0, outcome=outcome, committable=False,
+        )
+        text = format_teach_append_preview(current_state, plan)
+        self.assertIn("interrupted (focus)", text)
+        self.assertIn("inspect-only", text)
+        self.assertIn("cannot be appended", text)
+        self.assertIn("may only be discarded", text)
+        self.assertNotIn("capacity remaining", text)
+
+    def test_teach_supplement_preview_rejects_nonfinite_actions(self):
+        outcome = SimpleNamespace(
+            round_id=9,
+            base_revision=3,
+            rows=((0.0, 2.0, 20.0, float("nan")),),
+            sample_sources=("manual_keyboard",),
+            completed=True,
+            reason="complete",
+            quality=(),
+        )
+        with self.assertRaisesRegex(ValueError, "Invalid Teach supplement action"):
+            format_teach_round_outcome(outcome)
+
     def test_example_removal_status_distinguishes_manual_and_ai_withdrawal(self):
         manual = format_example_removal_status(1, 0, 0, False, False)
         self.assertIn("Removed 1 selected example(s)", manual)
@@ -1000,20 +1364,16 @@ class ScopeTests(unittest.TestCase):
             isinstance(node, ast.Attribute) and node.attr == "teach_quality"
             for node in ast.walk(quality_callback)
         ))
-        teach_embed = next(
-            node for node in ast.walk(main)
-            if isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Name)
-            and node.func.id == "create_embedded_play"
-            and any(keyword.arg == "embedded_mode"
-                    and isinstance(keyword.value, ast.Constant)
-                    and keyword.value.value == "Teach" for keyword in node.keywords)
+        teach_options = next(
+            node.value for node in ast.walk(main)
+            if isinstance(node, ast.Assign)
+            and any(isinstance(target, ast.Name) and target.id == "teach_options"
+                    for target in node.targets)
         )
         self.assertTrue(any(
-            keyword.arg == "quality_changed"
-            and isinstance(keyword.value, ast.Name)
-            and keyword.value.id == "game_quality_changed"
-            for keyword in teach_embed.keywords
+            isinstance(key, ast.Constant) and key.value == "quality_changed"
+            and isinstance(value, ast.Name) and value.id == "game_quality_changed"
+            for key, value in zip(teach_options.keys, teach_options.values)
         ))
 
     def test_shared_policy_readiness_refresh_does_not_replace_or_stop_same_instance(self):

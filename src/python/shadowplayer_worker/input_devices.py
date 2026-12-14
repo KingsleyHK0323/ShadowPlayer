@@ -1,4 +1,4 @@
-"""Canvas-scoped Windows input adapters for Signal Catch. OpenAI-Codex."""
+"""Canvas-scoped Windows input adapters for Signal Catch. OpenAI-Codex_beta_teach_inputs."""
 
 from __future__ import annotations
 
@@ -138,26 +138,80 @@ class TimedControlHistory:
     def clear(self):
         self._states.clear()
 
-    def record(self, timestamp: float, control: int | float) -> bool:
+    def record(self, timestamp: float, control: int | float, sources=(), *,
+               active_sources=None) -> bool:
         timestamp = _finite_number(timestamp, "Control timestamp")
         value = _finite_number(control, "Control value")
         if not -1 <= value <= 1:
             raise ValueError("Control value must be between -1 and 1")
+        try:
+            source_snapshot = frozenset(sources)
+        except TypeError as error:
+            raise ValueError("Control sources must be iterable") from error
+        if (any(type(source) is not str for source in source_snapshot)
+                or source_snapshot - set(SUPPORTED_SOURCES)):
+            raise ValueError("Control sources must be selected input categories")
+        if active_sources is None:
+            active_snapshot = source_snapshot
+        else:
+            try:
+                active_snapshot = frozenset(active_sources)
+            except TypeError as error:
+                raise ValueError("Active control sources must be iterable") from error
+            if (any(type(source) is not str for source in active_snapshot)
+                    or active_snapshot - set(SUPPORTED_SOURCES)
+                    or active_snapshot - source_snapshot):
+                raise ValueError("Active control sources must belong to the source snapshot")
         if self._states:
-            last_timestamp, last_control = self._states[-1]
+            last_timestamp, last_control, last_sources, last_active = self._states[-1]
             if timestamp < last_timestamp:
                 raise ValueError("Control timestamps must be nondecreasing")
-            if value == last_control:
+            if (value == last_control and source_snapshot == last_sources
+                    and active_snapshot == last_active):
                 return False
-        self._states.append((timestamp, value))
+        self._states.append((timestamp, value, source_snapshot, active_snapshot))
         return True
 
     def at(self, timestamp: float) -> float | None:
         timestamp = _finite_number(timestamp, "Observation timestamp")
-        for state_timestamp, control in reversed(self._states):
+        for state_timestamp, control, _sources, _active in reversed(self._states):
             if state_timestamp <= timestamp:
                 return control
         return None
+
+    def at_with_sources(self, timestamp: float):
+        """Return the control and de-identified source snapshot at one capture time."""
+        timestamp = _finite_number(timestamp, "Observation timestamp")
+        for state_timestamp, control, sources, _active in reversed(self._states):
+            if state_timestamp <= timestamp:
+                return control, sources
+        return None
+
+    def at_snapshot(self, timestamp: float):
+        """Return control, effective sources and non-neutral sources at capture time."""
+        timestamp = _finite_number(timestamp, "Observation timestamp")
+        for state_timestamp, control, sources, active_sources in reversed(self._states):
+            if state_timestamp <= timestamp:
+                return control, sources, active_sources
+        return None
+
+    def active_sources_between(self, start: float, end: float):
+        """Return non-neutral sources observed from start through end, inclusive."""
+        start = _finite_number(start, "Control interval start")
+        end = _finite_number(end, "Control interval end")
+        if end < start:
+            raise ValueError("Control interval end must not precede its start")
+        active = set()
+        prior = frozenset()
+        for timestamp, _control, _sources, active_sources in self._states:
+            if timestamp <= start:
+                prior = active_sources
+            elif timestamp <= end:
+                active.update(active_sources)
+            else:
+                break
+        active.update(prior)
+        return frozenset(active)
 
     @property
     def count(self):
@@ -441,6 +495,24 @@ class PointerAccumulator:
             target_delta = (float(pointer.x) - paddle_x) / max(1.0, canvas_width / 2)
             values.append(max(-1.0, min(1.0, target_delta)) * pressure)
         return combine_controls(values)
+
+    def controls_by_source(self, paddle_x: float, canvas_width: float) -> dict[str, float]:
+        """Return active pointer controls by native pointer type, without identities."""
+        paddle_x = _finite_number(paddle_x, "Paddle position")
+        canvas_width = _finite_number(canvas_width, "Canvas width")
+        if canvas_width <= 0:
+            raise ValueError("Canvas width must be positive")
+        values: dict[str, list[float]] = {}
+        for pointer in self._pointers.values():
+            pressure = pointer.pressure if pointer.pressure is not None else 1.0
+            target_delta = (float(pointer.x) - paddle_x) / max(1.0, canvas_width / 2)
+            values.setdefault(pointer.source, []).append(
+                max(-1.0, min(1.0, target_delta)) * pressure
+            )
+        return {
+            source: combine_controls(controls)
+            for source, controls in values.items()
+        }
 
 
 @dataclass(frozen=True)
@@ -849,6 +921,14 @@ class InputDeviceSession:
         self.unavailable_sources: frozenset[str] = frozenset()
         self._pointer_unavailable_sources: frozenset[str] = frozenset()
         self._last_native_pointer_at = 0.0
+        self.last_control_sources: frozenset[str] = frozenset()
+        self.last_control_values: tuple[tuple[str, float], ...] = ()
+        self.last_control_value: float | None = None
+        self.last_control_at = 0.0
+        self.pointer_revision = 0
+        self._last_controller_values: tuple[tuple[str, float], ...] = ()
+        self._last_paddle_x = 0.0
+        self._last_canvas_width = 1.0
 
     @property
     def keyboard_enabled(self):
@@ -892,6 +972,7 @@ class InputDeviceSession:
             self.pointers.clear_source("mouse")
         self.pointers.update(event)
         self._last_native_pointer_at = time.monotonic()
+        self._refresh_pointer_snapshot(self._last_native_pointer_at)
 
     def record_shared_pointer(self, x: float, y: float):
         if not self.active or SOURCE_SHARED_POINTER not in self.enabled_sources:
@@ -900,6 +981,7 @@ class InputDeviceSession:
         if time.monotonic() - self._last_native_pointer_at < 0.35:
             return
         self.pointers.update(PointerInput("mouse", 0, float(x), float(y), True))
+        self._refresh_pointer_snapshot(time.monotonic())
 
     def clear_pointer(self):
         self.pointers.clear()
@@ -909,6 +991,13 @@ class InputDeviceSession:
         if not focused:
             self.stop()
             return None
+        contributors = []
+        controller_values = []
+        self.last_control_sources = frozenset()
+        self.last_control_values = ()
+        self.last_control_value = None
+        self._last_paddle_x = paddle_x
+        self._last_canvas_width = canvas_width
         self.unavailable_sources = self._pointer_unavailable_sources
         if not self.active:
             self.active = True
@@ -942,7 +1031,10 @@ class InputDeviceSession:
                 slot_labels[binding.slot] = slot_state
                 reading = readings.get(binding.slot)
                 if reading is not None:
-                    controls.append(map_joystick_reading(binding, reading))
+                    value = map_joystick_reading(binding, reading)
+                    controls.append(value)
+                    contributors.append((source, value))
+                    controller_values.append((source, value))
                 else:
                     unavailable_sources.add(source)
             self.unavailable_sources = self.unavailable_sources.union(unavailable_sources)
@@ -957,13 +1049,51 @@ class InputDeviceSession:
             self.status.setdefault("touchscreen", "Touchscreen is canvas-scoped; no contact is active.")
         if SOURCE_STYLUS in self.enabled_sources:
             self.status.setdefault("stylus", "Stylus is canvas-scoped; no contact is active.")
-        pointer_value = self.pointers.control(paddle_x, canvas_width)
-        if self.pointers.active_count:
-            controls.append(pointer_value)
+        pointer_controls = self.pointers.controls_by_source(paddle_x, canvas_width)
+        if pointer_controls:
+            controls.append(self.pointers.control(paddle_x, canvas_width))
+            contributors.extend(
+                (_POINTER_SOURCE_NAMES[source], value)
+                for source, value in pointer_controls.items()
+            )
+        self.last_control_values = tuple(contributors)
+        self.last_control_sources = frozenset(source for source, _value in contributors)
+        self._last_controller_values = tuple(controller_values)
         if not joystick_sources and not self.enabled_sources.intersection(
                 (SOURCE_SHARED_POINTER, SOURCE_TOUCHSCREEN, SOURCE_STYLUS)):
+            self.last_control_at = time.monotonic()
             return None
-        return combine_controls(controls)
+        self.last_control_value = combine_controls(controls)
+        self.last_control_at = time.monotonic()
+        return self.last_control_value
+
+    def _refresh_pointer_snapshot(self, timestamp):
+        if not self.active:
+            return
+        self.pointer_revision += 1
+        pointer_controls = self.pointers.controls_by_source(
+            self._last_paddle_x, self._last_canvas_width,
+        )
+        pointer_values = tuple(
+            (_POINTER_SOURCE_NAMES[source], value)
+            for source, value in pointer_controls.items()
+        )
+        self.last_control_values = self._last_controller_values + pointer_values
+        self.last_control_sources = frozenset(
+            source for source, _value in self.last_control_values
+        )
+        controls = [value for _source, value in self._last_controller_values]
+        if self.pointers.active_count:
+            controls.append(self.pointers.control(
+                self._last_paddle_x, self._last_canvas_width,
+            ))
+        if (self.enabled_sources.intersection(JOYSTICK_SOURCES)
+                or self.enabled_sources.intersection(
+                    (SOURCE_SHARED_POINTER, SOURCE_TOUCHSCREEN, SOURCE_STYLUS))):
+            self.last_control_value = combine_controls(controls)
+        else:
+            self.last_control_value = None
+        self.last_control_at = timestamp
 
     def stop(self):
         cleanup_pending = False
@@ -975,6 +1105,10 @@ class InputDeviceSession:
                 cleanup_pending = True
         self.pointers.clear()
         self.active = False
+        self.last_control_sources = frozenset()
+        self.last_control_values = ()
+        self.last_control_value = None
+        self._last_controller_values = ()
         self.unavailable_sources = frozenset()
         self._pointer_unavailable_sources = frozenset()
         self._last_native_pointer_at = 0.0
