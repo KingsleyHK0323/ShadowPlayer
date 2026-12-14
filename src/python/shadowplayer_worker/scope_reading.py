@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from io import BytesIO
 import math
+import re
 import unicodedata
 from typing import Literal, Sequence
 
@@ -43,6 +44,8 @@ class RegionChange:
     y1: int
     changed_ratio: float
     mean_intensity: float
+    changed_pixels: int = 0
+    visible_pixels: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,6 +60,10 @@ class FrameSummary:
     changed_ratio: float | None
     mean_intensity: float | None
     regions: tuple[RegionChange, ...]
+    visible_pixels: int = 0
+    changed_pixels: int | None = None
+    masked_pixels: int = 0
+    threshold: int = 12
 
 
 @dataclass(frozen=True, slots=True)
@@ -327,6 +334,156 @@ def _decimal_value(value) -> Decimal | None:
     return decimal_value if decimal_value.is_finite() else None
 
 
+_EMBEDDED_NUMBER = re.compile(
+    r"(?<![\w.])(?P<number>[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)(?![\w.])"
+)
+_UNIT_ALIASES = {
+    "%": "%", "percent": "%", "percentage": "%",
+    "point": "point", "points": "point", "pt": "point", "pts": "point",
+    "pixel": "px", "pixels": "px", "px": "px",
+    "millisecond": "ms", "milliseconds": "ms", "ms": "ms",
+    "second": "s", "seconds": "s", "sec": "s", "secs": "s", "s": "s",
+    "minute": "min", "minutes": "min", "min": "min", "mins": "min",
+    "hour": "h", "hours": "h", "h": "h",
+    "hp": "hp", "life": "life", "lives": "life",
+    "coin": "coin", "coins": "coin", "item": "item", "items": "item",
+    "meter": "m", "meters": "m", "m": "m",
+    "kilometer": "km", "kilometers": "km", "km": "km",
+    "frame": "frame", "frames": "frame", "fps": "fps",
+}
+
+
+def _numeric_field_name(value: str) -> str:
+    normalized = unicodedata.normalize("NFKC", value)
+    return "".join(
+        character.casefold() for character in normalized
+        if unicodedata.category(character)[0] in "LN"
+    )
+
+
+def _numeric_field_descriptor(value: str) -> tuple[str, str | None]:
+    normalized = unicodedata.normalize("NFKC", value).translate(
+        str.maketrans({"−": "-", "﹣": "-", "＋": "+"}),
+    ).strip()
+    default_unit = None
+    unit_annotation = re.search(r"\(\s*([^()]*)\s*\)\s*$", normalized)
+    if unit_annotation is not None:
+        candidate_unit = _numeric_unit(unit_annotation.group(1))
+        if candidate_unit is not None:
+            default_unit = candidate_unit
+            normalized = normalized[:unit_annotation.start()].rstrip()
+    return _numeric_field_name(normalized), default_unit
+
+
+def _numeric_unit(value: str) -> str | None:
+    normalized = unicodedata.normalize("NFKC", value).strip().casefold()
+    normalized = normalized.strip(" \t\r\n.,;:：，；。%") if normalized != "%" else "%"
+    if not normalized:
+        return None
+    return _UNIT_ALIASES.get(normalized)
+
+
+def _numeric_literal(value) -> tuple[Decimal, str | None] | None:
+    if type(value) in (int, float):
+        number = _decimal_value(value)
+        return (number, None) if number is not None else None
+    if not isinstance(value, str) or len(value) > 100:
+        return None
+    normalized = unicodedata.normalize("NFKC", value).translate(
+        str.maketrans({"−": "-", "﹣": "-", "＋": "+"}),
+    ).strip()
+    match = re.fullmatch(
+        r"([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)(.*?)",
+        normalized,
+    )
+    if match is None:
+        return None
+    number = _decimal_value(match.group(1))
+    suffix = match.group(2).strip()
+    unit = _numeric_unit(suffix)
+    if number is None or suffix and unit is None:
+        return None
+    return number, unit
+
+
+def _embedded_numeric_claim(text: str):
+    normalized = unicodedata.normalize("NFKC", text).translate(
+        str.maketrans({"−": "-", "﹣": "-", "＋": "+"}),
+    )
+    matches = tuple(_EMBEDDED_NUMBER.finditer(normalized))
+    if not matches:
+        return None, False
+    if len(matches) != 1:
+        return None, True
+    match = matches[0]
+    field, prefix_unit = _numeric_field_descriptor(normalized[:match.start()])
+    if not field:
+        return None, True
+    suffix = normalized[match.end():].strip()
+    unit = _numeric_unit(suffix)
+    number = _decimal_value(match.group("number"))
+    if number is None or suffix and unit is None:
+        return None, True
+    return (field, number, unit or prefix_unit), True
+
+
+def _structured_numeric_claim(value, *, field: str, default_unit: str | None):
+    structured = _numeric_literal(value)
+    if structured is None or not field:
+        return None
+    number, unit = structured
+    return field, number, unit or default_unit
+
+
+def _row_numeric_claims(text: str, value) -> tuple[tuple[str, Decimal, str | None], ...]:
+    embedded, contains_number = _embedded_numeric_claim(text)
+    normalized = unicodedata.normalize("NFKC", text).translate(
+        str.maketrans({"−": "-", "﹣": "-", "＋": "+"}),
+    )
+    structured_field, default_unit = _numeric_field_descriptor(normalized)
+    full_label_claim = _structured_numeric_claim(
+        value, field=structured_field, default_unit=default_unit,
+    )
+    if contains_number and embedded is None:
+        # Ambiguous text is not parsed, but a separately supplied value remains
+        # comparable under the complete visible field name.
+        return (full_label_claim,) if full_label_claim is not None else ()
+    if embedded is not None:
+        match = next(_EMBEDDED_NUMBER.finditer(normalized))
+        explicit_value = bool(re.search(r"[:=]\s*$", normalized[:match.start()]))
+        structured = _structured_numeric_claim(
+            value, field=embedded[0], default_unit=embedded[2],
+        )
+        if explicit_value:
+            return tuple(dict.fromkeys((embedded, structured) if structured else (embedded,)))
+        if structured is not None:
+            if structured[1:] == embedded[1:]:
+                # Keep the complete structured label as well as its explicitly
+                # confirmed numeric suffix. The complete label preserves rows
+                # where recognition omitted a trailing identifier digit.
+                return tuple(dict.fromkeys(
+                    claim for claim in (embedded, full_label_claim) if claim is not None
+                ))
+            # Without self-confirmation, retain the complete label so a number
+            # such as "1" in "Player 1" is not guessed to be the observed value.
+            return (full_label_claim,) if full_label_claim is not None else ()
+        return (embedded,)
+    if full_label_claim is None:
+        return ()
+    return (full_label_claim,)
+
+
+def _same_numeric_field(first: str, second: str) -> bool:
+    if first == second:
+        return True
+    for shorter, longer in ((first, second), (second, first)):
+        if (shorter and not shorter[-1].isdigit() and longer.startswith(shorter)
+                and longer[len(shorter):].isascii()
+                and longer[len(shorter):].isdigit()):
+            return True
+    return False
+
+
 def _validate_confidence(value) -> float:
     if type(value) not in (int, float):
         raise ValueError("An observation has invalid confidence")
@@ -358,34 +515,40 @@ def _validate_rows(rows, maximum: int, name: str) -> tuple:
 
 def _numeric_conflicts(text_rows: Sequence[tuple], source_boxes: Sequence[PixelBox]
                        ) -> tuple[NumericConflict, ...]:
-    conflicts = []
-    for first_index, first in enumerate(text_rows):
-        first_text, first_value = first
-        first_field = _normalized_field(first_text)
-        first_number = _decimal_value(first_value)
-        if not first_field or first_number is None:
-            continue
+    claims = tuple(
+        _row_numeric_claims(text, value) for text, value in text_rows
+    )
+    conflicts = set()
+    for first_index, first_claims in enumerate(claims):
         first_box = source_boxes[first_index]
         first_area = (first_box[2] - first_box[0]) * (first_box[3] - first_box[1])
-        for second_index in range(first_index + 1, len(text_rows)):
-            second_text, second_value = text_rows[second_index]
-            if _normalized_field(second_text) != first_field:
-                continue
-            second_number = _decimal_value(second_value)
-            if second_number is None or second_number == first_number:
-                continue
-            second_box = source_boxes[second_index]
-            intersection_width = max(0, min(first_box[2], second_box[2])
-                                     - max(first_box[0], second_box[0]))
-            intersection_height = max(0, min(first_box[3], second_box[3])
-                                      - max(first_box[1], second_box[1]))
-            intersection = intersection_width * intersection_height
-            second_area = ((second_box[2] - second_box[0])
-                           * (second_box[3] - second_box[1]))
-            union = first_area + second_area - intersection
-            if intersection and intersection * 10 >= union * 9:
-                conflicts.append(NumericConflict(first_index, second_index))
-    return tuple(conflicts)
+        for second_index in range(first_index, len(claims)):
+            if second_index != first_index:
+                second_box = source_boxes[second_index]
+                intersection_width = max(0, min(first_box[2], second_box[2])
+                                         - max(first_box[0], second_box[0]))
+                intersection_height = max(0, min(first_box[3], second_box[3])
+                                          - max(first_box[1], second_box[1]))
+                intersection = intersection_width * intersection_height
+                second_area = ((second_box[2] - second_box[0])
+                               * (second_box[3] - second_box[1]))
+                union = first_area + second_area - intersection
+                if not intersection or intersection * 10 < union * 9:
+                    continue
+            else:
+                intersection = first_area
+            for second_claim in claims[second_index]:
+                for first_claim in first_claims:
+                    if (not _same_numeric_field(first_claim[0], second_claim[0])
+                            or first_claim[2] != second_claim[2]
+                            or first_claim[1] == second_claim[1]):
+                        continue
+                    if first_index == second_index or intersection:
+                        conflicts.add((first_index, second_index))
+                        break
+                if (first_index, second_index) in conflicts:
+                    break
+    return tuple(NumericConflict(first, second) for first, second in sorted(conflicts))
 
 
 def verify_scope_reading(
@@ -593,10 +756,13 @@ def _visible_rgb(image):
     Image = _pillow_image_module()
     rgba = image.convert("RGBA")
     background = Image.new("RGBA", rgba.size, (0, 0, 0, 255))
-    composited = Image.alpha_composite(background, rgba).convert("RGB")
-    rgba.close()
-    background.close()
-    return composited
+    composited = Image.alpha_composite(background, rgba)
+    try:
+        return composited.convert("RGB")
+    finally:
+        rgba.close()
+        background.close()
+        composited.close()
 
 
 def _validate_grid(value, name: str) -> int:
@@ -612,8 +778,9 @@ def summarize_frame_changes(
     grid_rows: int = 8,
     grid_columns: int = 8,
     threshold: int = 12,
+    masks: Sequence[PixelBox] = (),
 ) -> FrameSummary:
-    """Summarize visible changes between same-sized local frames, without pixels."""
+    """Summarize changes only over visible pixels in same-sized local frames."""
     from PIL import ImageChops, ImageStat
 
     width, height = _validate_image(
@@ -623,8 +790,16 @@ def summarize_frame_changes(
     columns = min(_validate_grid(grid_columns, "grid_columns"), width)
     if type(threshold) is not int or threshold < 0 or threshold > 254:
         raise ValueError("threshold must be an integer from 0 through 254")
+    masks = _validate_masks(masks, width, height)
+    mask_area = _rect_union_area(masks)
+    visible_pixels = width * height - mask_area
+    if visible_pixels <= 0:
+        raise ValueError("The compared frame is fully masked")
     if previous is None:
-        return FrameSummary(width, height, False, rows, columns, None, None, ())
+        return FrameSummary(
+            width, height, False, rows, columns, None, None, (),
+            visible_pixels, None, mask_area, threshold,
+        )
 
     previous_width, previous_height = _validate_image(
         previous, max_dimension=MAX_IMAGE_DIMENSION, max_pixels=MAX_IMAGE_PIXELS,
@@ -632,50 +807,85 @@ def summarize_frame_changes(
     if (previous_width, previous_height) != (width, height):
         raise ValueError("The previous and current frame dimensions must match")
 
-    before = _visible_rgb(previous)
-    after = _visible_rgb(current)
-    difference = ImageChops.difference(before, after)
-    before.close()
-    after.close()
-    red, green, blue = difference.split()
-    max_channel_difference = ImageChops.lighter(ImageChops.lighter(red, green), blue)
-    red.close()
-    green.close()
-    blue.close()
-    difference.close()
+    before_source = _pixel_only_rgba(previous)
+    after_source = _pixel_only_rgba(current)
+    before = after = difference = max_channel_difference = visible_mask = None
+    try:
+        _apply_black_masks(before_source, masks, (width, height))
+        _apply_black_masks(after_source, masks, (width, height))
+        before = _visible_rgb(before_source)
+        after = _visible_rgb(after_source)
+        difference = ImageChops.difference(before, after)
+        red, green, blue = difference.split()
+        red_green = None
+        try:
+            red_green = ImageChops.lighter(red, green)
+            max_channel_difference = ImageChops.lighter(red_green, blue)
+        finally:
+            red.close()
+            green.close()
+            blue.close()
+            if red_green is not None:
+                red_green.close()
+        visible_mask = _pillow_image_module().new("L", (width, height), 255)
+        if masks:
+            from PIL import ImageDraw
 
-    regions = []
-    changed_pixels = 0
-    intensity_total = 0.0
-    for row in range(rows):
-        y0 = row * height // rows
-        y1 = (row + 1) * height // rows
-        for column in range(columns):
-            x0 = column * width // columns
-            x1 = (column + 1) * width // columns
-            cell = max_channel_difference.crop((x0, y0, x1, y1))
-            area = (x1 - x0) * (y1 - y0)
-            mean_intensity = ImageStat.Stat(cell).mean[0] / 255.0
-            changed_mask = cell.point(lambda value: 255 if value > threshold else 0)
-            cell_changed = changed_mask.histogram()[255]
-            intensity_total += mean_intensity * area
-            changed_mask.close()
-            cell.close()
-            if cell_changed:
-                ratio = cell_changed / area
-                changed_pixels += cell_changed
-                regions.append(RegionChange(
-                    row, column, x0, y0, x1, y1, ratio, mean_intensity,
-                ))
+            draw = ImageDraw.Draw(visible_mask)
+            for x0, y0, x1, y1 in masks:
+                draw.rectangle((x0, y0, x1 - 1, y1 - 1), fill=0)
 
-    max_channel_difference.close()
-    changed_ratio = changed_pixels / (width * height)
-    mean_intensity = intensity_total / (width * height)
-    return FrameSummary(
-        width, height, True, rows, columns, changed_ratio, mean_intensity,
-        tuple(regions),
-    )
+        regions = []
+        changed_pixels = 0
+        intensity_total = 0.0
+        for row in range(rows):
+            y0 = row * height // rows
+            y1 = (row + 1) * height // rows
+            for column in range(columns):
+                x0 = column * width // columns
+                x1 = (column + 1) * width // columns
+                bounds = (x0, y0, x1, y1)
+                cell_visible = visible_mask.crop(bounds)
+                visible_count = cell_visible.histogram()[255]
+                if not visible_count:
+                    cell_visible.close()
+                    continue
+                cell = max_channel_difference.crop(bounds)
+                changed_mask = cell.point(
+                    lambda value: 255 if value > threshold else 0,
+                )
+                try:
+                    cell_changed = changed_mask.histogram(mask=cell_visible)[255]
+                    mean_intensity = (
+                        ImageStat.Stat(cell, mask=cell_visible).mean[0] / 255.0
+                    )
+                finally:
+                    changed_mask.close()
+                    cell_visible.close()
+                    cell.close()
+                intensity_total += mean_intensity * visible_count
+                if cell_changed:
+                    changed_pixels += cell_changed
+                    regions.append(RegionChange(
+                        row, column, x0, y0, x1, y1,
+                        cell_changed / visible_count, mean_intensity,
+                        cell_changed, visible_count,
+                    ))
+
+        return FrameSummary(
+            width, height, True, rows, columns,
+            changed_pixels / visible_pixels,
+            intensity_total / visible_pixels,
+            tuple(regions), visible_pixels, changed_pixels, mask_area, threshold,
+        )
+    finally:
+        before_source.close()
+        after_source.close()
+        for image in (before, after, difference, max_channel_difference, visible_mask):
+            if image is not None:
+                image.close()
 
 
 # Signature: OpenAI-Codex_beta_reading
 # Signature: OpenAI-Codex_beta_vision_bounds
+# Signature: OpenAI-Codex

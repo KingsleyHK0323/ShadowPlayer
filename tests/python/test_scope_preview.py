@@ -1,10 +1,13 @@
 """Scope isolation and monitor-selection tests. OpenAI-Codex."""
 
+import base64
 from contextlib import redirect_stderr
 import ast
-from dataclasses import replace
+from dataclasses import asdict, replace
 import hashlib
+import importlib
 import inspect
+from io import BytesIO
 from io import StringIO
 import json
 from pathlib import Path
@@ -18,7 +21,8 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src" / "python"))
 from shadowplayer_worker.ai_assist import (
-    ActionSuggestion, InspectionResult, ReviewRecord, TextObservation, UIEvent,
+    ActionSuggestion, InspectionResult, MultimodalClient, ProviderConfig,
+    ReviewRecord, TextObservation, UIEvent,
 )
 from shadowplayer_worker import scope_preview as scope_module, verified_storage
 from shadowplayer_worker.scope_preview import (
@@ -30,6 +34,7 @@ from shadowplayer_worker.scope_preview import (
     format_visual_example_action, learning_io_preflight_actions,
     format_teach_round_outcome, format_teach_append_preview,
     format_visual_observation_review, visible_vision_pixel_count,
+    format_frame_change_summary, format_local_frame_comparison,
     format_teach_comparison_direction, format_teach_comparison_headline,
     format_teach_comparison_prediction, format_teach_comparison_reason,
     format_teach_comparison_summary,
@@ -57,6 +62,8 @@ from shadowplayer_worker.scope_preview import (
     _practice_model_digest,
     _practice_poll_owner_is_current, _practice_poll_ticket_is_current,
     _practice_close_callback_is_current,
+    _ai_reading_baseline_for_request,
+    _ai_reading_baseline_update_is_current,
     run_region_selection_ui_transaction, close_region_delivery_image_once,
     release_region_delivery_image,
 )
@@ -69,6 +76,7 @@ from shadowplayer_worker.learning_package import (
     load_learning_project_bytes,
 )
 from shadowplayer_worker.play_style import PlayStyle
+from shadowplayer_worker.scope_reading import FrameSummary, RegionChange
 from shadowplayer_worker.teach_comparison import (
     StrategyResult, compare_teach_round,
 )
@@ -78,8 +86,312 @@ from shadowplayer_worker.learning_review import (
     append_reviewed_ai_example, examples_from_rows, rebuild_after_removal,
 )
 
+try:
+    from PIL import Image
+except ImportError:
+    Image = None
+
 
 class ScopeTests(unittest.TestCase):
+    def test_ai_reading_baseline_requires_newer_same_scope_frame_and_no_manual_reference(self):
+        baseline = object()
+        common = dict(
+            previous_image=baseline,
+            previous_scope=(1, "window", (0, 0, 16, 16)),
+            current_scope=(1, "window", (0, 0, 16, 16)),
+            previous_frame_id=10,
+            current_frame_id=11,
+            previous_captured_at_ms=250,
+            current_captured_at_ms=500,
+        )
+        self.assertIs(_ai_reading_baseline_for_request(**common), baseline)
+        for overrides in (
+            {"current_frame_id": 10},
+            {"current_frame_id": 9},
+            {"current_captured_at_ms": 250},
+            {"current_captured_at_ms": 249},
+            {"current_frame_id": True},
+            {"previous_captured_at_ms": True},
+            {"current_scope": (2, "window", (0, 0, 16, 16))},
+            {"manual_reference_present": True},
+            {"previous_image": None},
+        ):
+            values = dict(common)
+            values.update(overrides)
+            with self.subTest(overrides=overrides):
+                self.assertIsNone(_ai_reading_baseline_for_request(**values))
+
+        update = dict(
+            request_scope=common["previous_scope"],
+            current_scope=common["previous_scope"],
+            request_frame_id=11,
+            current_frame_id=11,
+            request_captured_at_ms=500,
+            current_captured_at_ms=500,
+            request_revision=4,
+            current_revision=4,
+            request_had_manual_reference=False,
+            manual_reference_present=False,
+        )
+        self.assertTrue(_ai_reading_baseline_update_is_current(**update))
+        for overrides in (
+            {"current_scope": (2, "window", (0, 0, 16, 16))},
+            {"current_frame_id": 12},
+            {"current_captured_at_ms": 499},
+            {"current_revision": 5},
+            {"request_had_manual_reference": True},
+            {"manual_reference_present": True},
+            {"request_frame_id": True},
+        ):
+            values = dict(update)
+            values.update(overrides)
+            with self.subTest(update_overrides=overrides):
+                self.assertFalse(_ai_reading_baseline_update_is_current(**values))
+
+        # Saving then clearing a manual reference cannot recover a discarded AI frame.
+        self.assertIsNone(_ai_reading_baseline_for_request(
+            None, common["previous_scope"], common["previous_scope"],
+            10, 11, 250, 500,
+        ))
+
+    @unittest.skipIf(Image is None, "Image checks require Pillow")
+    def test_ai_scope_reading_fake_transport_contains_only_current_frame(self):
+        def encode(color):
+            output = BytesIO()
+            Image.new("RGB", (16, 16), color).save(output, format="PNG")
+            return output.getvalue()
+
+        previous_png = encode((240, 10, 20))
+        current_png = encode((10, 20, 230))
+        baseline = object()
+        self.assertIs(
+            _ai_reading_baseline_for_request(
+                baseline, "same-authorized-scope", "same-authorized-scope",
+                20, 21, 1000, 1250,
+            ),
+            baseline,
+        )
+        self.assertIsNone(_ai_reading_baseline_for_request(
+            baseline, "same-authorized-scope", "same-authorized-scope",
+            21, 21, 1250, 1250,
+        ))
+
+        captured = []
+        response = json.dumps({
+            "choices": [{"message": {"content": json.dumps({"text": [], "events": []})}}],
+        }).encode("utf-8")
+
+        class FakeResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self, limit):
+                return response[:limit]
+
+        def fake_transport(request, *, timeout):
+            self.assertGreater(timeout, 0)
+            captured.append(request.data)
+            return FakeResponse()
+
+        config = ProviderConfig(
+            "local", "http://127.0.0.1:11434/v1/chat/completions", "synthetic-vision",
+            provider="custom", modality="vision",
+        )
+        client = MultimodalClient(config, fake_transport)
+        prepared = client.prepare_request(current_png, {}, purpose="scope_reading")
+        client.inspect(
+            current_png, {}, confirmed=True, purpose="scope_reading",
+            prepared_request=prepared, authorize_send=lambda: True,
+        )
+
+        self.assertEqual(captured, [prepared.body])
+        sent_json = json.dumps(json.loads(captured[0]))
+        self.assertIn(base64.b64encode(current_png).decode("ascii"), sent_json)
+        self.assertNotIn(base64.b64encode(previous_png).decode("ascii"), sent_json)
+        self.assertNotIn("device-only synthetic comparison summary", sent_json)
+
+    def test_change_percent_format_preserves_tiny_and_near_complete_counts(self):
+        tiny = FrameSummary(
+            1000, 1000, True, 8, 8, 1 / 1_000_000, 1 / 255,
+            (RegionChange(
+                0, 0, 0, 0, 1000, 1000, 1 / 1_000_000, 1 / 255, 1, 1_000_000,
+            ),),
+            1_000_000, 1, 0, 12,
+        )
+        tiny_text = format_frame_change_summary(tiny)
+        self.assertIn("Less than 0.1% of visible pixels changed", tiny_text)
+        self.assertIn("1 of 1,000,000 visible pixels", tiny_text)
+        self.assertIn("1 of 1,000,000 visible pixels changed (<0.1%)", tiny_text)
+
+        almost_all = FrameSummary(
+            1000, 1000, True, 8, 8, 999_999 / 1_000_000, 1.0,
+            (RegionChange(
+                0, 0, 0, 0, 1000, 1000, 999_999 / 1_000_000, 1.0,
+                999_999, 1_000_000,
+            ),),
+            1_000_000, 999_999, 0, 12,
+        )
+        near_full_text = format_frame_change_summary(almost_all)
+        self.assertIn("99.9999% of visible pixels changed", near_full_text)
+        self.assertIn("999,999 of 1,000,000 visible pixels", near_full_text)
+        self.assertNotIn("100.0%", near_full_text)
+        self.assertNotIn("100% of visible pixels changed", near_full_text)
+
+    def test_local_frame_comparison_reports_exact_counts_and_relative_capture_times(self):
+        summary = FrameSummary(
+            480, 300, True, 8, 8, 1 / 144_000, 1 / 144_000,
+            (RegionChange(0, 0, 0, 0, 60, 37, 1 / 2_220, 1 / 255, 1, 2_220),),
+            144_000, 1, 0, 12,
+        )
+        formatted = format_local_frame_comparison(
+            summary, previous_frame_id=10, current_frame_id=11,
+            previous_captured_at_ms=250, current_captured_at_ms=500,
+        )
+        self.assertTrue(formatted.startswith(
+            "Less than 0.1% of visible pixels changed above channel threshold 12 (1 of 144,000)."
+        ))
+        self.assertIn("frame 10 at +250 ms to frame 11 at +500 ms (250 ms apart", formatted)
+        self.assertIn("Only these two explicitly captured frames were compared on this device", formatted)
+        self.assertIn("1 of 2,220 visible pixels changed", formatted)
+        self.assertNotIn("identical", formatted)
+
+        unchanged = FrameSummary(
+            10, 10, True, 8, 8, 0.0, 0.0, (), 90, 0, 10, 12,
+        )
+        unchanged_text = format_frame_change_summary(unchanged)
+        self.assertIn("0 of 90 visible pixels changed", unchanged_text)
+        self.assertIn("does not prove the frames were identical", unchanged_text)
+
+        first = FrameSummary(10, 10, False, 8, 8, None, None, (), 75, None, 25, 12)
+        first_text = format_frame_change_summary(first)
+        self.assertIn("75 visible pixels are eligible", first_text)
+        self.assertIn("changes are unknown", first_text)
+
+        for frame_id, captured_at in ((10, 500), (11, 250), (11, 500.0), (True, 500)):
+            with self.subTest(frame_id=frame_id, captured_at=captured_at):
+                with self.assertRaises(ValueError):
+                    format_local_frame_comparison(
+                        summary, previous_frame_id=10, current_frame_id=frame_id,
+                        previous_captured_at_ms=250, current_captured_at_ms=captured_at,
+                    )
+
+    def test_local_frame_comparison_callbacks_bind_authorization_without_auto_capture(self):
+        source_path = (
+            Path(__file__).resolve().parents[2]
+            / "src" / "python" / "shadowplayer_worker" / "scope_preview.py"
+        )
+        module = ast.parse(source_path.read_text(encoding="utf-8"))
+        main = next(node for node in module.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        nested = {node.name: node for node in ast.walk(main)
+                  if isinstance(node, ast.FunctionDef)}
+        scope_key = ast.unparse(nested["current_reading_scope_key"])
+        self.assertIn("visual_scope_generation", scope_key)
+        self.assertIn("target.geometry", scope_key)
+        self.assertIn("tuple(vision_masks)", scope_key)
+        self.assertNotIn("preview_generation", scope_key)
+        self.assertNotIn("visual_frame_id", scope_key)
+
+        compare = ast.unparse(nested["compare_local_change_reference"])
+        self.assertIn("_validate_local_frame_pair_order", compare)
+        self.assertIn("local_change_scope_is_current", compare)
+        self.assertIn("Thread", compare)
+        self.assertNotIn("snapshot(", compare)
+        self.assertNotIn("send", compare.lower())
+        self.assertIn("summarize_frame_changes", ast.unparse(nested["work"]))
+        poll = ast.unparse(nested["poll_local_change_result"])
+        self.assertIn("ticket[0] != local_change_generation", poll)
+        self.assertIn("local_change_scope_is_current", poll)
+        self.assertIn("local_change_busy = False", poll)
+        self.assertIn("local_change_job_ticket = None", poll)
+        self.assertIn("local_change_result = None", poll)
+        poll_function = nested["poll_local_change_result"]
+        result_publish = next(
+            node for node in ast.walk(poll_function)
+            if isinstance(node, ast.Assign)
+            and any(isinstance(target, ast.Name)
+                    and target.id == "local_change_result" for target in node.targets)
+            and isinstance(node.value, ast.Dict)
+        )
+        scope_check = next(
+            node for node in ast.walk(poll_function)
+            if isinstance(node, ast.If)
+            and any(isinstance(call, ast.Call)
+                    and isinstance(call.func, ast.Name)
+                    and call.func.id == "local_change_scope_is_current"
+                    for call in ast.walk(node.test))
+        )
+        self.assertLess(scope_check.lineno, result_publish.lineno)
+        preview_poll = ast.unparse(nested["poll_preview"])
+        self.assertIn("note_local_change_frame_arrived", preview_poll)
+        note_frame = ast.unparse(nested["note_local_change_frame_arrived"])
+        self.assertIn("local_change_result['previous_frame_id']", note_frame)
+        self.assertIn("local_change_result['current_frame_id']", note_frame)
+        self.assertIn("local_change_busy", note_frame)
+        self.assertNotIn("local_change_reference = None", note_frame)
+
+        work = nested["compare_local_change_reference"]
+        worker = next(node for node in ast.walk(work)
+                      if isinstance(node, ast.FunctionDef) and node.name == "work")
+        worker_tree = ast.unparse(worker)
+        self.assertIn("summarize_frame_changes", worker_tree)
+        self.assertFalse(any(isinstance(node, (ast.Import, ast.ImportFrom))
+                             for node in ast.walk(worker)))
+        entrypoint_branches = next(
+            node for node in ast.walk(main)
+            if isinstance(node, ast.If) and isinstance(node.test, ast.Name)
+            and node.test.id == "__package__"
+        )
+        for branch in (entrypoint_branches.body, entrypoint_branches.orelse):
+            self.assertTrue(any(
+                isinstance(node, ast.ImportFrom)
+                and node.module == "scope_reading"
+                and any(alias.name == "summarize_frame_changes" for alias in node.names)
+                for statement in branch for node in ast.walk(statement)
+            ))
+
+        clear = ast.unparse(nested["clear"])
+        self.assertIn("invalidate_local_change_comparison", clear)
+        for callback_name in ("select_crop_at", "finish"):
+            self.assertIn(
+                "invalidate_local_change_comparison",
+                ast.unparse(nested[callback_name]),
+            )
+
+    def test_scope_summary_runs_in_package_and_direct_import_modes(self):
+        source_path = (
+            Path(__file__).resolve().parents[2]
+            / "src" / "python" / "shadowplayer_worker" / "scope_reading.py"
+        )
+        package_summary = importlib.import_module(
+            "shadowplayer_worker.scope_reading",
+        ).summarize_frame_changes
+        worker_path = str(source_path.parent)
+        sys.path.insert(0, worker_path)
+        try:
+            direct_summary = importlib.import_module(
+                "scope_reading",
+            ).summarize_frame_changes
+        finally:
+            sys.path.remove(worker_path)
+
+        from PIL import Image
+
+        before = Image.new("RGB", (8, 8), "black")
+        after = before.copy()
+        after.putpixel((7, 7), (255, 255, 255))
+        try:
+            package_result = package_summary(before, after, threshold=0)
+            direct_result = direct_summary(before, after, threshold=0)
+            self.assertEqual(asdict(package_result), asdict(direct_result))
+            self.assertEqual(package_result.changed_pixels, 1)
+        finally:
+            before.close()
+            after.close()
+
     def test_synchronous_policy_quality_mirrors_do_not_invalidate_rounds(self):
         sync_state = [False]
         revision = [8]
@@ -983,8 +1295,10 @@ class ScopeTests(unittest.TestCase):
         )
         summary = SimpleNamespace(
             baseline_available=True,
-            changed_ratio=0.2,
+            changed_ratio=1 / 4900,
             mean_intensity=0.1,
+            changed_pixels=1,
+            visible_pixels=4900,
             regions=(SimpleNamespace(x0=80, y0=0, x1=100, y1=50),),
         )
 
@@ -1008,6 +1322,24 @@ class ScopeTests(unittest.TestCase):
         self.assertIn("value 12", text)
         self.assertIn("manualreview", text)
         self.assertNotIn("\u202e", text)
+        self.assertIn("<0.1% of visible pixels changed (1 of 4,900)", text)
+        self.assertNotIn("0.0%", text)
+
+        near_full = SimpleNamespace(
+            baseline_available=True,
+            changed_ratio=4899 / 4900,
+            mean_intensity=0.99,
+            changed_pixels=4899,
+            visible_pixels=4900,
+            regions=summary.regions,
+        )
+        near_full_text = format_ai_result(
+            result, visual_verification=verification,
+            source_size=(100, 50), png_size=(100, 50),
+            frame_change_summary=near_full,
+        )
+        self.assertIn("99.98% of visible pixels changed (4,899 of 4,900)", near_full_text)
+        self.assertNotIn("100.0%", near_full_text)
 
     def test_visual_action_acceptance_requires_unconflicted_evidence(self):
         vision = InspectionResult((), (), ActionSuggestion("left", "review", 0.9), "vision")
@@ -3300,6 +3632,57 @@ class ScopeTests(unittest.TestCase):
         self.assertNotIn("payload_preview", inspect_text)
         self.assertNotIn(":.1f", inspect_text)
 
+    def test_ai_reading_frame_identity_and_single_reference_lifecycle_are_bound(self):
+        source_path = (
+            Path(__file__).resolve().parents[2]
+            / "src" / "python" / "shadowplayer_worker" / "scope_preview.py"
+        )
+        module = ast.parse(source_path.read_text(encoding="utf-8"))
+        main = next(node for node in module.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        nested = {node.name: node for node in ast.walk(main)
+                  if isinstance(node, ast.FunctionDef)}
+        inspect = ast.unparse(nested["inspect_with_ai"])
+        self.assertIn("_ai_reading_baseline_for_request", inspect)
+        self.assertIn("_ai_reading_baseline_update_is_current", inspect)
+        self.assertIn("request_reading_reference_is_current", inspect)
+        self.assertIn("visual_frame_id == request_frame_id", inspect)
+        self.assertIn("visual_frame_captured_at_ms == request_frame_captured_at_ms", inspect)
+        self.assertIn("request_baseline_revision == reading_baseline_revision", inspect)
+        self.assertIn("local_change_reference is None", inspect)
+        self.assertIn("Any earlier masked image and its comparison summary remain on this device", inspect)
+        self.assertIn("are not included in the request body", inspect)
+
+        preparation = next(
+            node for node in ast.walk(nested["inspect_with_ai"])
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "prepare_request"
+        )
+        self.assertNotIn("request_change_summary", ast.unparse(preparation))
+        request_once = next(
+            node for node in ast.walk(nested["inspect_with_ai"])
+            if isinstance(node, ast.FunctionDef) and node.name == "request_once"
+        )
+        inspect_call = next(
+            node for node in ast.walk(request_once)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "inspect"
+        )
+        self.assertNotIn("request_change_summary", ast.unparse(inspect_call))
+
+        poll = ast.unparse(nested["poll_ai"])
+        self.assertIn("request_frame_id", poll)
+        self.assertIn("request_frame_captured_at_ms", poll)
+        self.assertIn("request_baseline_revision != reading_baseline_revision", poll)
+        self.assertNotIn("reading_baseline =", poll)
+
+        save_reference = ast.unparse(nested["save_local_change_reference"])
+        clear_line = save_reference.index("clear_reading_baseline()")
+        publish_line = save_reference.index("local_change_reference = {")
+        self.assertLess(clear_line, publish_line)
+        invalidate_reference = ast.unparse(nested["invalidate_local_change_comparison"])
+        self.assertIn("clear_reading_baseline()", invalidate_reference)
+
 
 class PracticeModelFingerprintTests(unittest.TestCase):
     @staticmethod
@@ -3407,3 +3790,6 @@ class PracticeCallbackOwnershipTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# Signature: OpenAI-Codex

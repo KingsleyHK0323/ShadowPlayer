@@ -1,5 +1,13 @@
 # Change Log
 
+## 2026-12-15 — Mask-aware local visual review (#35 B16, development code only)
+
+- Report local visual changes with exact changed-pixel counts over visible, unmasked pixel unions. Show nonzero changes below 0.1% as `<0.1%` and prevent a partial change from rounding to 100%.
+- Bind read-only AI frame comparison to the same authorized scope and strictly increasing frame IDs and monotonic capture times. Invalid ordering yields an unknown comparison while preserving explicit single-frame review.
+- Share one retained reference slot between manual local comparison and AI reading. Saving a manual reference clears the AI baseline; AI reading while that reference exists neither consumes nor creates an AI baseline. Clearing the manual reference does not restore old AI data.
+- Keep prior masked images and comparison summaries on-device and outside the prepared request body. State this boundary in the confirmation. Keep same-field numeric conflict checks conservative and limited to manual review.
+- Run `python3.14 -B -I tests/python/test_scope_preview.py -q` (113 tests) and `python3.14 -B -I tests/python/test_scope_reading.py -q` (26 tests). All 139 focused offline tests passed with synthetic images, values, and an in-memory fake transport. No GUI, real screen, external AI service, runner, or workflow was used. <!-- OpenAI-Codex -->
+
 ## 2026-12-14 — First-party offline Practice integration (batch 15, development code only)
 
 - Add a Game Monitor entry for the fixed, first-party Practice child window. Require a clean Monitor scope, explicit process opening, target review, and separate one-round image authorization. Do not reuse ordinary window or display-capture permission.

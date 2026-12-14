@@ -723,10 +723,20 @@ def format_visual_observation_review(result, verification, *, source_size,
                 and not (item.kind == "text" and item.index in conflicted)
             )
             unlocated = 0
-            lines.append(
-                f"Local masked-frame change: {frame_change_summary.changed_ratio:.1%} of pixels "
-                f"changed; mean channel difference {frame_change_summary.mean_intensity:.3f} (0–1)."
-            )
+            changed_pixels = getattr(frame_change_summary, "changed_pixels", None)
+            visible_pixels = getattr(frame_change_summary, "visible_pixels", None)
+            percentage = _format_visible_change_percentage(changed_pixels, visible_pixels)
+            if percentage is None:
+                lines.append(
+                    "Local masked-frame change: the exact visible-pixel percentage is unavailable "
+                    "because exact pixel counts were not supplied."
+                )
+            else:
+                lines.append(
+                    f"Local masked-frame change: {percentage} of visible pixels changed "
+                    f"({changed_pixels:,} of {visible_pixels:,}); mean channel difference "
+                    f"{frame_change_summary.mean_intensity:.3f} (0–1)."
+                )
             for region in regions:
                 region_box = (region.x0, region.y0, region.x1, region.y1)
                 overlaps = any(
@@ -1021,26 +1031,162 @@ def apply_exclusion_masks(frame, masks):
     return masked
 
 
+def _format_visible_change_percentage(changed_pixels, visible_pixels):
+    """Format a pixel-count ratio without rounding nonzero changes to zero or all pixels."""
+    if (type(changed_pixels) is not int or type(visible_pixels) is not int
+            or visible_pixels <= 0 or not 0 <= changed_pixels <= visible_pixels):
+        return None
+    if changed_pixels == 0:
+        return "0%"
+    if changed_pixels == visible_pixels:
+        return "100%"
+    ratio = changed_pixels / visible_pixels
+    if ratio < 0.001:
+        return "<0.1%"
+    percentage = ratio * 100
+    decimals = 1
+    while decimals <= 9:
+        text = f"{percentage:.{decimals}f}"
+        if float(text) < 100:
+            return text + "%"
+        decimals += 1
+    return "<100%"
+
+
 def format_frame_change_summary(summary):
     """Format bounded local image-change statistics without storing image content."""
     if not getattr(summary, "baseline_available", False):
         return (
             f"Local baseline: none for this {summary.width}×{summary.height} selected image. "
-            "The first reviewed frame becomes the in-memory comparison baseline."
+            f"{getattr(summary, 'visible_pixels', 0):,} visible pixels are eligible; "
+            "changes are unknown until two distinct authorized frames are compared."
+        )
+    changed_pixels = getattr(summary, "changed_pixels", None)
+    visible_pixels = getattr(summary, "visible_pixels", None)
+    threshold = getattr(summary, "threshold", None)
+    if (type(changed_pixels) is not int or type(visible_pixels) is not int
+            or visible_pixels <= 0 or not 0 <= changed_pixels <= visible_pixels
+            or type(threshold) is not int or not 0 <= threshold <= 254
+            or type(summary.changed_ratio) not in (int, float)
+            or not isfinite(summary.changed_ratio)
+            or abs(summary.changed_ratio - changed_pixels / visible_pixels) > 1e-12):
+        raise ValueError("The local frame-change counts are inconsistent")
+    percentage = _format_visible_change_percentage(changed_pixels, visible_pixels)
+    if percentage is None:
+        raise ValueError("The local frame-change counts are inconsistent")
+    if changed_pixels == 0:
+        headline = (
+            f"0 of {visible_pixels:,} visible pixels changed above channel threshold {threshold}; "
+            "this does not prove the frames were identical."
+        )
+    elif percentage == "<0.1%":
+        headline = (
+            f"Less than 0.1% of visible pixels changed above channel threshold {threshold} "
+            f"({changed_pixels:,} of {visible_pixels:,})."
+        )
+    else:
+        headline = (
+            f"{percentage} of visible pixels changed above channel threshold "
+            f"{threshold} ({changed_pixels:,} of {visible_pixels:,})."
         )
     lines = [
-        f"Local masked-frame change: {summary.changed_ratio:.1%} of pixels changed; "
-        f"mean channel difference {summary.mean_intensity:.3f} (0–1).",
+        headline,
+        f"Mean channel difference across visible pixels: {summary.mean_intensity:.3f} (0–1).",
+        f"Excluded by mask union: {getattr(summary, 'masked_pixels', 0):,} pixels.",
     ]
     for region in sorted(summary.regions, key=lambda item: (-item.changed_ratio, item.row, item.column))[:8]:
+        region_percentage = _format_visible_change_percentage(
+            getattr(region, "changed_pixels", None),
+            getattr(region, "visible_pixels", None),
+        )
+        if region_percentage is None:
+            raise ValueError("The local region-change counts are inconsistent")
         lines.append(
             f"Region row {region.row + 1}, column {region.column + 1} "
-            f"({region.x0},{region.y0})–({region.x1},{region.y1}): "
-            f"{region.changed_ratio:.1%} changed; mean {region.mean_intensity:.3f}."
+            f"pixels ({region.x0},{region.y0})–({region.x1},{region.y1}): "
+            f"{region.changed_pixels:,} of {region.visible_pixels:,} visible pixels changed "
+            f"({region_percentage}); mean difference {region.mean_intensity:.3f}."
         )
     if len(summary.regions) > 8:
         lines.append(f"{len(summary.regions) - 8} additional changed region(s) omitted from this summary.")
     return "\n".join(lines)
+
+
+def _validate_local_frame_pair_order(
+    previous_frame_id, current_frame_id,
+    previous_captured_at_ms, current_captured_at_ms,
+):
+    if (type(previous_frame_id) is not int or previous_frame_id <= 0
+            or type(current_frame_id) is not int or current_frame_id <= previous_frame_id
+            or type(previous_captured_at_ms) is not int or previous_captured_at_ms < 0
+            or type(current_captured_at_ms) is not int
+            or current_captured_at_ms <= previous_captured_at_ms):
+        raise ValueError("The local frame pair is not strictly ordered")
+    return current_captured_at_ms - previous_captured_at_ms
+
+
+def _ai_reading_baseline_for_request(
+    previous_image, previous_scope, current_scope,
+    previous_frame_id, current_frame_id,
+    previous_captured_at_ms, current_captured_at_ms,
+    *, manual_reference_present=False,
+):
+    """Return an AI reading baseline only for the same scope and a strictly newer frame."""
+    if (manual_reference_present is not False or previous_image is None
+            or previous_scope != current_scope):
+        return None
+    try:
+        _validate_local_frame_pair_order(
+            previous_frame_id, current_frame_id,
+            previous_captured_at_ms, current_captured_at_ms,
+        )
+    except (TypeError, ValueError):
+        return None
+    return previous_image
+
+
+def _ai_reading_baseline_update_is_current(
+    request_scope, current_scope, request_frame_id, current_frame_id,
+    request_captured_at_ms, current_captured_at_ms,
+    request_revision, current_revision,
+    *, request_had_manual_reference, manual_reference_present,
+):
+    """Allow one AI baseline update only while its confirmed source state still owns it."""
+    return bool(
+        request_scope == current_scope
+        and type(request_frame_id) is int and request_frame_id > 0
+        and type(current_frame_id) is int and current_frame_id == request_frame_id
+        and type(request_captured_at_ms) is int and request_captured_at_ms >= 0
+        and type(current_captured_at_ms) is int
+        and current_captured_at_ms == request_captured_at_ms
+        and type(request_revision) is int and request_revision >= 0
+        and type(current_revision) is int and current_revision == request_revision
+        and request_had_manual_reference is False
+        and manual_reference_present is False
+    )
+
+
+def format_local_frame_comparison(
+    summary, *, previous_frame_id, current_frame_id,
+    previous_captured_at_ms, current_captured_at_ms,
+):
+    """Format one explicit local frame pair with its authorized capture times."""
+    spacing = _validate_local_frame_pair_order(
+        previous_frame_id, current_frame_id,
+        previous_captured_at_ms, current_captured_at_ms,
+    )
+    if getattr(summary, "baseline_available", None) is not True:
+        raise ValueError("Two distinct captured frames are required for comparison")
+    lines = format_frame_change_summary(summary).splitlines()
+    return "\n".join((
+        lines[0],
+        f"Local-only pair: frame {previous_frame_id} at +{previous_captured_at_ms:,} ms "
+        f"to frame {current_frame_id} at +{current_captured_at_ms:,} ms "
+        f"({spacing:,} ms apart; relative to this authorization).",
+        "Only these two explicitly captured frames were compared on this device; "
+        "masked pixels were excluded and no event order or action is inferred.",
+        *lines[1:],
+    ))
 
 
 def format_package_preview(plan, *, maximum_rows=3):
@@ -3592,6 +3738,60 @@ def main(argv=None, *, _dpi_context_active=False):
     preview_pause_button.pack(side="left", padx=5)
     preview_stop_button = ttk.Button(preview_toolbar, text="Stop and revoke", command=lambda: clear())
     preview_stop_button.pack(side="left", padx=5)
+    local_change_panel = ttk.LabelFrame(
+        center, text="Local-only frame comparison", padding=7,
+    )
+    local_change_panel.pack(fill="x", pady=(0, 8))
+    local_change_intro = ttk.Label(
+        local_change_panel,
+        text=("Compare two frames already captured under this same selected-window authorization. "
+              "This uses no new capture, sends nothing, and infers no action."),
+        wraplength=620, justify="left", style="Muted.TLabel",
+    )
+    local_change_intro.pack(anchor="w", fill="x", pady=(0, 5))
+    local_change_actions = ttk.Frame(local_change_panel)
+    local_change_actions.pack(fill="x")
+    local_change_save_button = ttk.Button(
+        local_change_actions, text="Use current frame as reference",
+        command=lambda: save_local_change_reference(), state="disabled",
+    )
+    local_change_save_button.pack(side="left", padx=(0, 4))
+    local_change_compare_button = ttk.Button(
+        local_change_actions, text="Compare current with reference",
+        command=lambda: compare_local_change_reference(), state="disabled",
+    )
+    local_change_compare_button.pack(side="left", padx=4)
+    local_change_clear_button = ttk.Button(
+        local_change_actions, text="Clear", command=lambda: clear_local_change_reference(),
+        state="disabled",
+    )
+    local_change_clear_button.pack(side="left", padx=4)
+    local_change_details_button = ttk.Button(
+        local_change_actions, text="Show comparison details",
+        command=lambda: toggle_local_change_details(), state="disabled",
+    )
+    local_change_details_button.pack(side="right", padx=(4, 0))
+    local_change_status = tk.StringVar(
+        master=root,
+        value=("No local reference. Save an already captured frame, then compare a later frame "
+               "from the same authorized window."),
+    )
+    ttk.Label(
+        local_change_panel, textvariable=local_change_status,
+        wraplength=620, justify="left",
+    ).pack(anchor="w", fill="x", pady=(5, 2))
+    local_change_details_frame = ttk.Frame(local_change_panel)
+    local_change_details_text = tk.Text(
+        local_change_details_frame, height=4, wrap="word", state="disabled",
+    )
+    local_change_details_scroll = ttk.Scrollbar(
+        local_change_details_frame, orient="vertical",
+        command=local_change_details_text.yview,
+    )
+    local_change_details_text.configure(yscrollcommand=local_change_details_scroll.set)
+    local_change_details_text.pack(side="left", fill="both", expand=True)
+    local_change_details_scroll.pack(side="right", fill="y")
+    local_change_details_frame.pack_forget()
     learning_toolbar = ttk.Frame(center, style="Raised.TFrame", padding=(8, 7))
     learning_toolbar.pack(fill="x", pady=(0, 8))
     visual_toolbar_top = ttk.Frame(learning_toolbar, style="Raised.TFrame")
@@ -3948,6 +4148,18 @@ def main(argv=None, *, _dpi_context_active=False):
     vision_masks = []
     reading_baseline = None
     reading_baseline_scope = None
+    reading_baseline_frame_id = None
+    reading_baseline_captured_at_ms = None
+    reading_baseline_revision = 0
+    local_change_reference = None
+    local_change_result = None
+    local_change_generation = 0
+    local_change_request_serial = 0
+    local_change_busy = False
+    local_change_job_ticket = None
+    local_change_poll_after = None
+    local_change_results = Queue(maxsize=1)
+    local_change_worker_slot = BoundedSemaphore(1)
     model = PlayStyle()
     practice_window = None
     practice_run = None
@@ -5630,6 +5842,7 @@ def main(argv=None, *, _dpi_context_active=False):
         else:
             live_badge.set("●  PREVIEW STOPPED")
         update_screen_review_controls()
+        update_local_change_controls()
 
     def update_export_button():
         wants_package = export_training.get() or export_model.get()
@@ -7575,6 +7788,7 @@ def main(argv=None, *, _dpi_context_active=False):
             if previous is not None:
                 previous.close()
             show()
+            note_local_change_frame_arrived()
         update_monitor_buttons()
         if preview_running and expected_generation == preview_generation:
             preview_poll_loop.schedule(lambda: poll_preview(expected_generation))
@@ -7666,6 +7880,9 @@ def main(argv=None, *, _dpi_context_active=False):
         nonlocal visual_scope_generation, visual_scope_mode, visual_region_mode
         nonlocal visual_scope_time_origin, visual_frame_captured_at_ms, visual_keyboard_focus
         stop_active_practice("page", close_window=True)
+        invalidate_local_change_comparison(
+            "The selected source or authorization was cleared. Local comparison data was discarded."
+        )
         cancel_pending_region_selection()
         invalidate_screen_review(
             "The source or page changed. Select current visual projects and review bounds again.",
@@ -8883,20 +9100,420 @@ def main(argv=None, *, _dpi_context_active=False):
                 "Preview remains paused and visual teaching consent must be granted again."
             )
 
-    def clear_reading_baseline():
+    def clear_reading_baseline(*, invalidate_pending=True):
         nonlocal reading_baseline, reading_baseline_scope
+        nonlocal reading_baseline_frame_id, reading_baseline_captured_at_ms
+        nonlocal reading_baseline_revision
         if reading_baseline is not None:
             reading_baseline.close()
         reading_baseline = None
         reading_baseline_scope = None
+        reading_baseline_frame_id = None
+        reading_baseline_captured_at_ms = None
+        if invalidate_pending:
+            reading_baseline_revision += 1
 
     def current_reading_scope_key():
+        target_key = None
+        if target is not None:
+            target_key = (
+                id(target), target.handle, target.pid, target.thread,
+                target.title, target.kind, tuple(target.size), target.geometry,
+            )
         return (
-            target.handle if target is not None else None,
+            visual_scope_generation,
+            target_key,
+            source_label,
             tuple(source_rect) if source_rect is not None else None,
             tuple(source_size) if source_size is not None else None,
             tuple(frame.size) if frame is not None else None,
+            tuple(vision_masks),
         )
+
+    def set_local_change_details(value):
+        try:
+            local_change_details_text.configure(state="normal")
+            local_change_details_text.delete("1.0", "end")
+            if value:
+                local_change_details_text.insert("1.0", value)
+            local_change_details_text.configure(state="disabled")
+        except Exception:
+            pass
+
+    def update_local_change_controls():
+        available = bool(
+            active_page == "monitor" and target is not None and frame is not None
+            and visual_scope_mode == "selected_window"
+            and source_rect is not None and source_size is not None
+            and type(visual_frame_id) is int and visual_frame_id > 0
+            and type(visual_frame_captured_at_ms) is int
+            and visual_frame_captured_at_ms >= 0
+        )
+        reference_matches = bool(
+            local_change_reference is not None
+            and local_change_reference["scope_key"] == current_reading_scope_key()
+        )
+        frame_is_newer = bool(
+            reference_matches and visual_frame_id > local_change_reference["frame_id"]
+            and visual_frame_id > local_change_reference["last_attempted_frame_id"]
+            and visual_frame_captured_at_ms > local_change_reference["captured_at_ms"]
+        )
+        local_change_save_button.configure(
+            state="normal" if available and not local_change_busy else "disabled",
+        )
+        local_change_compare_button.configure(
+            state="normal" if available and frame_is_newer and not local_change_busy else "disabled",
+        )
+        local_change_clear_button.configure(
+            state="normal" if (local_change_reference is not None
+                               or local_change_result is not None
+                               or local_change_busy) else "disabled",
+        )
+        local_change_details_button.configure(
+            state="normal" if local_change_result is not None else "disabled",
+            text=("Hide comparison details" if local_change_details_frame.winfo_manager()
+                  else "Show comparison details"),
+        )
+
+    def local_change_scope_is_current(expected_scope_key, *, allow_ai_page=False):
+        allowed_pages = ("monitor", "ai_assist") if allow_ai_page else ("monitor",)
+        return bool(
+            active_page in allowed_pages and target is not None and frame is not None
+            and visual_scope_mode == "selected_window"
+            and current_reading_scope_key() == expected_scope_key
+            and foreground_scope_is_current(api, target)
+        )
+
+    def note_local_change_frame_arrived():
+        reference = local_change_reference
+        if reference is None:
+            return
+        if reference["scope_key"] != current_reading_scope_key():
+            invalidate_local_change_comparison(
+                "The authorized source changed. The saved local reference was discarded."
+            )
+            return
+        frame_id = visual_frame_id
+        captured_at_ms = visual_frame_captured_at_ms
+        if (type(frame_id) is not int or frame_id <= reference["frame_id"]
+                or type(captured_at_ms) is not int
+                or captured_at_ms <= reference["captured_at_ms"]):
+            return
+        if local_change_busy:
+            local_change_status.set(
+                f"Comparison remains tied to its chosen frame pair; newer frame {frame_id} "
+                "was not added to that comparison. Wait for its result or clear the reference."
+            )
+        elif local_change_result is not None:
+            local_change_status.set(
+                f"The visible result covers frames {local_change_result['previous_frame_id']} "
+                f"and {local_change_result['current_frame_id']}. New frame {frame_id} is ready "
+                "for a separate explicit comparison."
+            )
+        elif frame_id > reference["last_attempted_frame_id"]:
+            local_change_status.set(
+                f"Reference frame {reference['frame_id']} remains saved. New authorized frame "
+                f"{frame_id} at +{captured_at_ms:,} ms is ready; compare explicitly."
+            )
+        update_local_change_controls()
+
+    def invalidate_local_change_comparison(message):
+        nonlocal local_change_reference, local_change_result, local_change_generation
+        local_change_generation += 1
+        previous = local_change_reference
+        local_change_reference = None
+        local_change_result = None
+        if previous is not None:
+            try:
+                previous["image"].close()
+            except Exception:
+                pass
+            clear_reading_baseline()
+        local_change_status.set(message)
+        set_local_change_details("")
+        update_local_change_controls()
+
+    def clear_local_change_reference():
+        invalidate_local_change_comparison(
+            "Local reference and comparison were cleared. No image was captured or sent.",
+        )
+
+    def save_local_change_reference():
+        nonlocal local_change_reference, local_change_result, local_change_generation
+        if (target is None or frame is None or visual_scope_mode != "selected_window"
+                or source_rect is None or source_size is None):
+            local_change_status.set(
+                "Select and authorize one window, then capture a later preview frame before saving a reference."
+            )
+            return
+        scope_key = current_reading_scope_key()
+        if not local_change_scope_is_current(scope_key):
+            clear("Selected-window authorization or foreground focus changed; the scope was cleared.")
+            return
+        frame_identity = frame
+        frame_id = visual_frame_id
+        captured_at_ms = visual_frame_captured_at_ms
+        try:
+            reference_image = apply_exclusion_masks(frame_identity, tuple(vision_masks))
+        except (OSError, ValueError, RuntimeError, MemoryError):
+            local_change_status.set(
+                "The current authorized frame could not be retained safely; no comparison reference was saved."
+            )
+            return
+        if (frame is not frame_identity or visual_frame_id != frame_id
+                or visual_frame_captured_at_ms != captured_at_ms
+                or current_reading_scope_key() != scope_key
+                or not local_change_scope_is_current(scope_key)):
+            reference_image.close()
+            if target is not None and not foreground_scope_is_current(api, target):
+                clear("Selected-window authorization or foreground focus changed; the scope was cleared.")
+            else:
+                local_change_status.set(
+                    "The preview changed while saving. No reference was retained; review the latest frame."
+                )
+            return
+        previous = local_change_reference
+        clear_reading_baseline()
+        if previous is not None:
+            previous["image"].close()
+        local_change_generation += 1
+        local_change_reference = {
+            "image": reference_image,
+            "scope_key": scope_key,
+            "frame_id": frame_id,
+            "captured_at_ms": captured_at_ms,
+            "last_attempted_frame_id": frame_id,
+        }
+        local_change_result = None
+        set_local_change_details("")
+        local_change_status.set(
+            f"Reference saved from authorized frame {frame_id} at +{captured_at_ms:,} ms. "
+            "Wait for a distinct later frame, then compare explicitly."
+        )
+        update_local_change_controls()
+
+    def poll_local_change_result(ticket):
+        nonlocal local_change_busy, local_change_job_ticket, local_change_poll_after
+        nonlocal local_change_result
+        if ticket != local_change_job_ticket:
+            return
+        local_change_poll_after = None
+        try:
+            entry = local_change_results.get_nowait()
+        except Empty:
+            if local_change_busy:
+                try:
+                    local_change_poll_after = root.after(
+                        40, lambda: poll_local_change_result(ticket),
+                    )
+                except Exception:
+                    local_change_busy = False
+                    local_change_job_ticket = None
+                    local_change_result = None
+                    set_local_change_details("")
+                    while True:
+                        try:
+                            local_change_results.get_nowait()
+                        except Empty:
+                            break
+                    local_change_status.set(
+                        "The comparison result could not be delivered to the window. "
+                        "No result was kept. Keep the reference and wait for a later frame to retry, "
+                        "or clear it."
+                    )
+                    update_local_change_controls()
+            return
+        local_change_busy = False
+        local_change_job_ticket = None
+        try:
+            (result_ticket, scope_key, previous_frame_id, current_frame_id,
+             previous_captured_at_ms, current_captured_at_ms, summary, error_type) = entry
+        except (TypeError, ValueError):
+            local_change_status.set("The local comparison result was invalid and was discarded.")
+            update_local_change_controls()
+            return
+        if (result_ticket != ticket or ticket[0] != local_change_generation
+                or local_change_reference is None
+                or local_change_reference["scope_key"] != scope_key):
+            update_local_change_controls()
+            return
+        if not local_change_scope_is_current(scope_key, allow_ai_page=True):
+            if target is not None and not foreground_scope_is_current(api, target):
+                clear("Selected-window authorization or foreground focus changed; the scope was cleared.")
+            else:
+                invalidate_local_change_comparison(
+                    "The authorized source changed before comparison completed; the result was discarded."
+                )
+            return
+        if error_type is not None or summary is None:
+            local_change_status.set(
+                "Local comparison failed safely. No frame result was kept; wait for a new captured frame before retrying."
+            )
+            update_local_change_controls()
+            return
+        try:
+            formatted = format_local_frame_comparison(
+                summary,
+                previous_frame_id=previous_frame_id,
+                current_frame_id=current_frame_id,
+                previous_captured_at_ms=previous_captured_at_ms,
+                current_captured_at_ms=current_captured_at_ms,
+            )
+        except ValueError:
+            local_change_status.set(
+                "The frame order could not be verified; comparison details were discarded."
+            )
+            update_local_change_controls()
+            return
+        lines = formatted.splitlines()
+        local_change_result = {
+            "scope_key": scope_key,
+            "previous_frame_id": previous_frame_id,
+            "current_frame_id": current_frame_id,
+            "summary": summary,
+        }
+        local_change_status.set(lines[0])
+        set_local_change_details("\n".join(lines[1:]))
+        update_local_change_controls()
+
+    def compare_local_change_reference():
+        nonlocal local_change_busy, local_change_job_ticket, local_change_poll_after
+        nonlocal local_change_request_serial
+        reference = local_change_reference
+        if reference is None:
+            local_change_status.set("Save one authorized frame as the local reference first.")
+            return
+        scope_key = reference["scope_key"]
+        if not local_change_scope_is_current(scope_key):
+            if target is not None and not foreground_scope_is_current(api, target):
+                clear("Selected-window authorization or foreground focus changed; the scope was cleared.")
+            else:
+                invalidate_local_change_comparison(
+                    "The current scope differs from the saved reference. Save a new reference for this scope."
+                )
+            return
+        current_frame_id = visual_frame_id
+        current_captured_at_ms = visual_frame_captured_at_ms
+        try:
+            _validate_local_frame_pair_order(
+                reference["frame_id"], current_frame_id,
+                reference["captured_at_ms"], current_captured_at_ms,
+            )
+        except ValueError:
+            local_change_status.set(
+                "A distinct later captured frame is required. No new frame was captured."
+            )
+            update_local_change_controls()
+            return
+        if (current_frame_id <= reference["last_attempted_frame_id"]
+                or local_change_busy or not local_change_worker_slot.acquire(blocking=False)):
+            local_change_status.set(
+                "This frame was already used or a comparison is still running. Wait for a new frame."
+            )
+            update_local_change_controls()
+            return
+        while True:
+            try:
+                local_change_results.get_nowait()
+            except Empty:
+                break
+        frame_identity = frame
+        try:
+            previous_image = reference["image"].copy()
+            current_image = frame_identity.copy()
+        except Exception:
+            local_change_worker_slot.release()
+            local_change_status.set(
+                "The authorized frames could not be copied for local comparison. No result was produced."
+            )
+            return
+        masks = tuple(vision_masks)
+        if (not local_change_scope_is_current(scope_key)
+                or frame is not frame_identity
+                or visual_frame_id != current_frame_id
+                or visual_frame_captured_at_ms != current_captured_at_ms):
+            previous_image.close()
+            current_image.close()
+            local_change_worker_slot.release()
+            local_change_status.set(
+                "The selected source changed before comparison started. No comparison was run."
+            )
+            return
+        reference["last_attempted_frame_id"] = current_frame_id
+        local_change_request_serial += 1
+        ticket = (local_change_generation, local_change_request_serial)
+        local_change_busy = True
+        local_change_job_ticket = ticket
+        local_change_result = None
+        set_local_change_details("")
+        local_change_status.set(
+            f"Comparing frames {reference['frame_id']} and {current_frame_id} locally. "
+            "No image is sent or retained by the comparison worker."
+        )
+        update_local_change_controls()
+
+        def work():
+            summary = None
+            error_type = None
+            try:
+                summary = summarize_frame_changes(
+                    previous_image, current_image, masks=masks,
+                )
+            except Exception as error:
+                error_type = type(error).__name__
+            finally:
+                previous_image.close()
+                current_image.close()
+            entry = (
+                ticket, scope_key, reference["frame_id"], current_frame_id,
+                reference["captured_at_ms"], current_captured_at_ms,
+                summary, error_type,
+            )
+            try:
+                local_change_results.put_nowait(entry)
+            except Exception:
+                try:
+                    local_change_results.get_nowait()
+                except Empty:
+                    pass
+                try:
+                    local_change_results.put_nowait(entry)
+                except Exception:
+                    pass
+            finally:
+                local_change_worker_slot.release()
+
+        try:
+            local_change_poll_after = root.after(
+                40, lambda: poll_local_change_result(ticket),
+            )
+            worker = Thread(target=work, name="local-frame-comparison", daemon=True)
+            worker.start()
+        except Exception:
+            if local_change_poll_after is not None:
+                try:
+                    root.after_cancel(local_change_poll_after)
+                except Exception:
+                    pass
+                local_change_poll_after = None
+            previous_image.close()
+            current_image.close()
+            local_change_worker_slot.release()
+            local_change_busy = False
+            local_change_job_ticket = None
+            local_change_status.set(
+                "Local comparison could not start safely. No image was sent or result applied."
+            )
+            update_local_change_controls()
+
+    def toggle_local_change_details():
+        if local_change_result is None:
+            return
+        if local_change_details_frame.winfo_manager():
+            local_change_details_frame.pack_forget()
+        else:
+            local_change_details_frame.pack(fill="both", expand=True, pady=(4, 0))
+        update_local_change_controls()
 
     def show():
         nonlocal photo
@@ -8935,6 +9552,7 @@ def main(argv=None, *, _dpi_context_active=False):
             offset_x.set("0")
             offset_y.set("0")
         update_ai_buttons()
+        update_local_change_controls()
 
     def allow():
         nonlocal frame, target, source_label, source_rect, source_size, frame_timestamp
@@ -8991,6 +9609,9 @@ def main(argv=None, *, _dpi_context_active=False):
                 clear("Window changed. Select it again.")
                 return
             invalidate_analysis()
+            invalidate_local_change_comparison(
+                "The selected crop changed. Save a new local reference in this scope."
+            )
             stop_visual_teaching(clear_all_projects=True)
             vision_masks.clear()
             mask_mode = False
@@ -9100,6 +9721,9 @@ def main(argv=None, *, _dpi_context_active=False):
             if mask_mode:
                 if len(vision_masks) >= 64:
                     raise ValueError("No more than 64 exclusion masks can be applied to one selected image")
+                invalidate_local_change_comparison(
+                    "The exclusion masks changed. Save a new local reference after reviewing this scope."
+                )
                 stop_visual_teaching("An exclusion mask changed the visible pixels. Select the visual region and consent again.")
                 masked = apply_exclusion_masks(frame, (area,))
                 previous = frame
@@ -9125,6 +9749,9 @@ def main(argv=None, *, _dpi_context_active=False):
                 status.set("A masked image cannot be cropped again. Stop and re-select the source before creating a new crop.")
                 return
             stop_visual_teaching("The retained crop changed. Select the visual region and consent again.")
+            invalidate_local_change_comparison(
+                "The selected crop changed. Save a new local reference in this scope."
+            )
             cropped = frame.crop(area)
             if target is not None and not target_identity_matches(
                     api, target, api.identify(target.handle)):
@@ -9534,7 +10161,9 @@ def main(argv=None, *, _dpi_context_active=False):
         (request_target, request_source, request_frame, request_rect,
          request_source_size, request_frame_size, request_masks, request_config,
          request_purpose, request_png_size, request_frame_timestamp,
-         request_change_summary) = request_scope
+         request_change_summary, request_frame_id, request_frame_captured_at_ms,
+         request_baseline_revision, _request_baseline_frame_id,
+         _request_baseline_captured_at_ms, _request_had_manual_reference) = request_scope
         if not ai_result_scope_is_current(
                 session, scope_generation, api, request_target, target,
                 request_source, source_label, frame, request_frame,
@@ -9543,6 +10172,13 @@ def main(argv=None, *, _dpi_context_active=False):
                 tuple(vision_masks), request_masks, ai_config, request_config):
             clear("AI result discarded because foreground, source, or request scope changed.")
             return
+        if (visual_frame_id != request_frame_id
+                or visual_frame_captured_at_ms != request_frame_captured_at_ms):
+            clear("AI result discarded because its captured frame is no longer current.")
+            return
+        if (request_purpose == "scope_reading"
+                and request_baseline_revision != reading_baseline_revision):
+            request_change_summary = None
         if error_text:
             ai_result_request_token = None
             ai_visual_verification = None
@@ -9668,6 +10304,7 @@ def main(argv=None, *, _dpi_context_active=False):
         nonlocal ai_worker_busy, ai_worker_token, ai_worker_after, ai_inspection, ai_observation, ai_reviewed
         nonlocal ai_worker_scope, ai_active_mailbox, ai_request_serial, ai_result_request_token
         nonlocal reading_baseline, reading_baseline_scope
+        nonlocal reading_baseline_frame_id, reading_baseline_captured_at_ms
         if ai_worker_busy or ai_review_busy:
             status.set("An AI request or review decision is already being prepared. Wait for it to finish.")
             return
@@ -9715,9 +10352,29 @@ def main(argv=None, *, _dpi_context_active=False):
         request_rect = tuple(source_rect)
         request_source_size = tuple(source_size)
         request_frame_timestamp = frame_timestamp
+        request_frame_id = visual_frame_id
+        request_frame_captured_at_ms = visual_frame_captured_at_ms
         request_png_size = None
         request_change_summary = None
         scope_key = current_reading_scope_key()
+        if purpose == "scope_reading":
+            if (local_change_reference is not None
+                    or (reading_baseline is not None and reading_baseline_scope != scope_key)):
+                clear_reading_baseline()
+        request_baseline_revision = reading_baseline_revision
+        request_had_manual_reference = local_change_reference is not None
+        request_baseline_frame_id = None
+        request_baseline_captured_at_ms = None
+        request_reading_baseline = None
+        if purpose == "scope_reading" and not request_had_manual_reference:
+            request_reading_baseline = _ai_reading_baseline_for_request(
+                reading_baseline, reading_baseline_scope, scope_key,
+                reading_baseline_frame_id, request_frame_id,
+                reading_baseline_captured_at_ms, request_frame_captured_at_ms,
+            )
+            if request_reading_baseline is not None:
+                request_baseline_frame_id = reading_baseline_frame_id
+                request_baseline_captured_at_ms = reading_baseline_captured_at_ms
         ai_request_serial += 1
         request_token = ai_request_serial
         mailbox = AIRequestMailbox(request_token)
@@ -9728,6 +10385,9 @@ def main(argv=None, *, _dpi_context_active=False):
             request_target, request_source, request_frame, request_rect,
             request_source_size, request_frame_size, request_masks, request_config,
             purpose, request_png_size, request_frame_timestamp, request_change_summary,
+            request_frame_id, request_frame_captured_at_ms, request_baseline_revision,
+            request_baseline_frame_id, request_baseline_captured_at_ms,
+            request_had_manual_reference,
         )
         try:
             update_ai_buttons()
@@ -9757,6 +10417,27 @@ def main(argv=None, *, _dpi_context_active=False):
                     tuple(source_size) if source_size is not None else None, request_source_size,
                     tuple(vision_masks), request_masks, ai_config, request_config,
                 )
+                and visual_frame_id == request_frame_id
+                and visual_frame_captured_at_ms == request_frame_captured_at_ms
+            )
+
+        def request_reading_reference_is_current():
+            return (
+                purpose != "scope_reading"
+                or request_baseline_revision == reading_baseline_revision
+            )
+
+        def request_reading_baseline_update_is_current():
+            return (
+                _ai_reading_baseline_update_is_current(
+                    scope_key, current_reading_scope_key(),
+                    request_frame_id, visual_frame_id,
+                    request_frame_captured_at_ms, visual_frame_captured_at_ms,
+                    request_baseline_revision, reading_baseline_revision,
+                    request_had_manual_reference=request_had_manual_reference,
+                    manual_reference_present=local_change_reference is not None,
+                )
+                and request_scope_is_current()
             )
 
         try:
@@ -9767,11 +10448,10 @@ def main(argv=None, *, _dpi_context_active=False):
                 if request_config.modality == "vision":
                     visible_vision_pixel_count(tuple(masked_frame.size), request_masks)
                 if purpose == "scope_reading":
-                    if reading_baseline_scope != scope_key:
-                        clear_reading_baseline()
                     request_change_summary = summarize_frame_changes(
-                        reading_baseline, masked_frame,
+                        request_reading_baseline, masked_frame, masks=request_masks,
                     )
+                    request_reading_baseline = None
                     local_summary = format_frame_change_summary(request_change_summary)
                     prepared = prepare_masked_png(
                         masked_frame, mask_applied=True, masks=request_masks,
@@ -9824,6 +10504,9 @@ def main(argv=None, *, _dpi_context_active=False):
             request_target, request_source, request_frame, request_rect,
             request_source_size, request_frame_size, request_masks, request_config,
             purpose, request_png_size, request_frame_timestamp, request_change_summary,
+            request_frame_id, request_frame_captured_at_ms, request_baseline_revision,
+            request_baseline_frame_id, request_baseline_captured_at_ms,
+            request_had_manual_reference,
         )
 
         target_summary = (
@@ -9855,6 +10538,23 @@ def main(argv=None, *, _dpi_context_active=False):
                 "The model may miss, misread, or omit visible information; it is not guaranteed to read everything. "
                 "No action suggestion is requested or applied. A cloud key is sent only in the authentication "
                 "header and is not saved to a file, log, or ZIP. There is no automatic fallback."
+            )
+            if request_baseline_frame_id is None:
+                details += (
+                    "\n\nNo earlier strictly ordered AI reading frame is available; frame changes are unknown. "
+                    if not request_had_manual_reference else
+                    "\n\nNo earlier AI reading frame is compared. The local-only comparison reference "
+                    "is not used or changed by this request. "
+                )
+            else:
+                details += (
+                    f"\n\nLocal-only AI reading comparison: frame {request_baseline_frame_id} "
+                    f"at +{request_baseline_captured_at_ms:,} ms to current frame {request_frame_id} "
+                    f"at +{request_frame_captured_at_ms:,} ms. "
+                )
+            details += (
+                "Any earlier masked image and its comparison summary remain on this device and "
+                "are not included in the request body."
             )
         elif request_config.modality == "vision":
             details = (
@@ -9898,6 +10598,15 @@ def main(argv=None, *, _dpi_context_active=False):
             return
         if confirmed is not True:
             status.set("AI request cancelled. No model request was sent.")
+            if finish_ai_request(mailbox):
+                update_ai_buttons()
+            return
+
+        if not request_reading_reference_is_current():
+            status.set(
+                "The local comparison reference changed during confirmation. "
+                "No request was sent; confirm the current single-frame read again."
+            )
             if finish_ai_request(mailbox):
                 update_ai_buttons()
             return
@@ -9953,13 +10662,18 @@ def main(argv=None, *, _dpi_context_active=False):
             try:
                 if not request_scope_is_current():
                     raise PermissionError("Foreground or selected source authorization changed before sending")
+                if not request_reading_reference_is_current():
+                    raise PermissionError("The local comparison reference changed before sending")
                 result = request_client.inspect(
                     image_png, context, confirmed=True,
                     purpose=purpose,
                     prepared_request=prepared_request,
                     authorize_send=lambda: mailbox.authorize_send(
-                        lambda: authorize_ai_transport(
-                            ai_send_gate, request_token, api, request_target, request_source,
+                        lambda: (
+                            request_reading_reference_is_current() is True
+                            and authorize_ai_transport(
+                                ai_send_gate, request_token, api, request_target, request_source,
+                            )
                         ),
                     ),
                 )
@@ -10034,15 +10748,26 @@ def main(argv=None, *, _dpi_context_active=False):
                     pass
             return
         if purpose == "scope_reading":
-            try:
-                next_baseline = apply_exclusion_masks(request_frame, request_masks)
-            except Exception:
-                clear_reading_baseline()
-            else:
-                if reading_baseline is not None:
-                    reading_baseline.close()
-                reading_baseline = next_baseline
-                reading_baseline_scope = scope_key
+            if request_reading_baseline_update_is_current():
+                try:
+                    next_baseline = apply_exclusion_masks(request_frame, request_masks)
+                except Exception:
+                    clear_reading_baseline(invalidate_pending=False)
+                else:
+                    if request_reading_baseline_update_is_current():
+                        if reading_baseline is not None:
+                            reading_baseline.close()
+                        reading_baseline = next_baseline
+                        reading_baseline_scope = scope_key
+                        reading_baseline_frame_id = request_frame_id
+                        reading_baseline_captured_at_ms = request_frame_captured_at_ms
+                    else:
+                        next_baseline.close()
+            elif (not request_had_manual_reference and local_change_reference is None
+                    and request_baseline_revision == reading_baseline_revision
+                    and request_scope_is_current()
+                    and current_reading_scope_key() == scope_key):
+                clear_reading_baseline(invalidate_pending=False)
         if request_config.modality == "vision":
             try:
                 vision_scope_reviewed.set(False)
@@ -11148,3 +11873,6 @@ def main(argv=None, *, _dpi_context_active=False):
 
 if __name__ == "__main__":
     main()
+
+
+# Signature: OpenAI-Codex
