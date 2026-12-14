@@ -72,6 +72,27 @@ def append_bounded_log(lines, entry, maximum=MAX_MONITOR_LOG_LINES):
     del lines[:-maximum]
 
 
+def refresh_visual_review_safely(render):
+    """Return whether the visual review list could be refreshed without raising."""
+    try:
+        render()
+    except Exception:
+        return False
+    return True
+
+
+def run_recent_project_update_safely(action, on_failure):
+    """Keep Recent-link UI or preference failures separate from file operations."""
+    try:
+        return True, action()
+    except Exception:
+        try:
+            on_failure()
+        except Exception:
+            pass
+        return False, None
+
+
 def parse_startup_options(argv=None):
     """Parse the hidden, isolated UI placement option without changing normal launch behavior."""
     parser = argparse.ArgumentParser(prog="shadowplayer-scope-preview")
@@ -304,8 +325,59 @@ def format_visual_example_action(action, input_source):
     return f"{direction} · strength {abs(value):.3f} · {input_source}"
 
 
-def format_visual_bundle_preview(plan, examples=None):
-    """Summarize validated v6 rows from the exact plan without exposing feature grids."""
+def visual_project_export_snapshot(projects, selected_names):
+    """Freeze the exact reviewed rows selected for one general learning export."""
+    if not isinstance(projects, dict):
+        raise ValueError("Visual projects are unavailable for export")
+    try:
+        names = tuple(selected_names)
+    except TypeError as error:
+        raise ValueError("Visual project selection is invalid") from error
+    if (any(type(name) is not str or not name for name in names)
+            or len(set(names)) != len(names)):
+        raise ValueError("Visual project selection is invalid")
+    snapshot = []
+    for name in names:
+        project = projects.get(name)
+        if project is None:
+            raise ValueError("A selected visual project is no longer available")
+        rows = tuple(getattr(project, "examples", ()))
+        if not rows:
+            raise ValueError("Only reviewed visual projects with examples can be included")
+        snapshot.append((name, rows))
+    return tuple(snapshot)
+
+
+def visual_project_export_snapshot_is_current(projects, snapshot):
+    """Detect changes to selected project rows while the export preview is open."""
+    try:
+        if not isinstance(projects, dict):
+            return False
+        for name, rows in tuple(snapshot):
+            project = projects.get(name)
+            if project is None or tuple(getattr(project, "examples", ())) != tuple(rows):
+                return False
+        return True
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+
+def visual_bundle_project_groups(candidate):
+    """Return validated visual datasets without merging independent v7 projects."""
+    if hasattr(candidate, "visual_projects"):
+        groups = tuple(tuple(rows) for rows in candidate.visual_projects)
+        if (len(groups) < 2 or any(not rows for rows in groups)
+                or sum(len(rows) for rows in groups) > 512):
+            raise ValueError("The multi-project visual bundle has invalid project boundaries")
+        return groups
+    if hasattr(candidate, "visual_examples"):
+        rows = tuple(candidate.visual_examples)
+        return (rows,) if rows else ()
+    return ()
+
+
+def format_visual_bundle_preview(plan, examples=None, *, configured_secrets=()):
+    """Summarize validated v6 or v7 rows without exposing feature grids."""
     import io
     import hashlib
     from zipfile import ZipFile
@@ -324,7 +396,8 @@ def format_visual_bundle_preview(plan, examples=None):
         counts = manifest["counts"]
     except (AttributeError, KeyError, TypeError, ValueError) as error:
         raise ValueError("The visual bundle preview is incomplete") from error
-    if (type(data) is not bytes or manifest.get("version") != 6
+    version = manifest.get("version")
+    if (type(data) is not bytes or type(version) is not int or version not in (6, 7)
             or type(plan.size_bytes) is not int
             or plan.size_bytes <= 0 or type(plan.sha256) is not str
             or hashlib.sha256(data).hexdigest() != plan.sha256
@@ -342,7 +415,8 @@ def format_visual_bundle_preview(plan, examples=None):
         loaded = load_learning_project_bytes(data)
     except (OSError, ValueError, TypeError, RuntimeError, KeyError) as error:
         raise ValueError("The visual bundle snapshot failed package validation") from error
-    rows = tuple(getattr(loaded, "visual_examples", ()))
+    project_rows = visual_bundle_project_groups(loaded)
+    rows = tuple(row for project in project_rows for row in project)
     play_style = getattr(loaded, "play_style", None)
     temporal_indices = tuple(getattr(loaded, "temporal_indices", ()))
     actual_counts = {
@@ -350,16 +424,29 @@ def format_visual_bundle_preview(plan, examples=None):
         "temporal": len(temporal_indices),
         "visual": len(rows),
     }
+    if version == 7:
+        actual_counts["visual_projects"] = len(project_rows)
     loaded_provenance = getattr(loaded, "provenance", None)
     actual_provenance = {
         "source_category": getattr(loaded_provenance, "source_category", None),
         "consent_scope": getattr(loaded_provenance, "consent_scope", None),
     }
+    expected_examples = None
+    if examples is not None:
+        expected_examples = tuple(examples)
+        if version == 7:
+            expected_examples = tuple(tuple(project) for project in expected_examples)
+    actual_examples = project_rows if version == 7 else rows
     if (not rows or counts != actual_counts or provenance != actual_provenance
-            or (examples is not None and tuple(examples) != rows)):
+            or (expected_examples is not None and expected_examples != actual_examples)):
         raise ValueError("The displayed visual examples do not match the validated ZIP rows")
+    if _contains_configured_secret(
+            [row.confirmed_label for row in rows], configured_secrets):
+        raise ValueError(
+            "A reviewed visual label matches a currently configured secret; remove or relabel it before export."
+        )
     lines = [
-        "Review this exact v6 local ZIP snapshot. It is not saved until you confirm.",
+        f"Review this exact v{version} local ZIP snapshot. It is not saved until you confirm.",
         f"Archive: {plan.size_bytes:,} bytes · SHA-256 {plan.sha256}",
         "Entries:",
     ]
@@ -374,15 +461,44 @@ def format_visual_bundle_preview(plan, examples=None):
         lines.append(f"- {name}: {entry.size_bytes:,} bytes · SHA-256 {entry.sha256}")
     labels = sorted({row.confirmed_label for row in rows})
     actions = sorted({format_visual_example_action(row.action, row.input_source) for row in rows})
-    groups = group_visual_examples(rows)
+    if version == 6:
+        groups = group_visual_examples(rows)
+        lines.extend((
+            f"Format: v6 · {actual_counts['play_style']} PlayStyle row(s) · "
+            f"{actual_counts['temporal']} temporal row(s) · {len(rows)} visual example(s) · "
+            f"{len(groups)} region group(s).",
+            "Fields: reduced brightness and colour grids, aspect/contrast summaries, confirmed label, "
+            "normalized selected-region bounds, per-segment relative milliseconds, segment, action and input source.",
+            "Labels: " + ", ".join(labels[:12]) + (f"; and {len(labels) - 12} more" if len(labels) > 12 else "."),
+            "Action labels: " + "; ".join(actions[:8]) + (f"; and {len(actions) - 8} more" if len(actions) > 8 else "."),
+        ))
+    else:
+        lines.extend((
+            f"Format: v7 · {actual_counts['play_style']} PlayStyle row(s) · "
+            f"{actual_counts['temporal']} temporal row(s) · {len(project_rows)} independent visual project(s) · "
+            f"{len(rows)} visual example(s).",
+            "Each project keeps its own region, labels, actions, relative times, segments and input sources.",
+            "Fields: reduced brightness and colour grids, aspect/contrast summaries, confirmed label, "
+            "normalized selected-region bounds, per-segment relative milliseconds, segment, action and input source.",
+        ))
+        for index, project in enumerate(project_rows, 1):
+            project_labels = sorted({row.confirmed_label for row in project})
+            project_actions = sorted({format_visual_example_action(row.action, row.input_source) for row in project})
+            source_counts = {}
+            for row in project:
+                source_counts[row.input_source] = source_counts.get(row.input_source, 0) + 1
+            label_text = ", ".join(project_labels[:8])
+            if len(project_labels) > 8:
+                label_text += f", and {len(project_labels) - 8} more"
+            action_text = "; ".join(project_actions[:6])
+            if len(project_actions) > 6:
+                action_text += f"; and {len(project_actions) - 6} more"
+            source_text = ", ".join(f"{name} {count}" for name, count in sorted(source_counts.items()))
+            lines.append(
+                f"Visual project {index}: {len(project)} example(s) · {len(project_labels)} label(s) · "
+                f"labels {label_text} · actions {action_text} · sources {source_text}."
+            )
     lines.extend((
-        f"Format: v6 · {actual_counts['play_style']} PlayStyle row(s) · "
-        f"{actual_counts['temporal']} temporal row(s) · {len(rows)} visual example(s) · "
-        f"{len(groups)} region group(s).",
-        "Fields: reduced brightness and colour grids, aspect/contrast summaries, confirmed label, "
-        "normalized selected-region bounds, per-segment relative milliseconds, segment, action and input source.",
-        "Labels: " + ", ".join(labels[:12]) + (f"; and {len(labels) - 12} more" if len(labels) > 12 else "."),
-        "Action labels: " + "; ".join(actions[:8]) + (f"; and {len(actions) - 8} more" if len(actions) > 8 else "."),
         f"Source category: {actual_provenance['source_category']} (describes PlayStyle rows only); "
         f"consent scope: {actual_provenance['consent_scope']}.",
         "The selected region's reduced numeric values and labels may reveal visible details. "
@@ -393,9 +509,44 @@ def format_visual_bundle_preview(plan, examples=None):
     return "\n".join(lines)
 
 
-def format_learning_candidate_preview(candidate, filename, selected_strategy):
-    """Describe a validated v1-v6 package before any active model or scope changes."""
+def format_learning_candidate_preview(
+        candidate, filename, selected_strategy, *, configured_secrets=()):
+    """Describe a validated v1-v7 package before active model or scope changes."""
     name = Path(filename).name
+    if (hasattr(candidate, "visual_projects")
+            and hasattr(candidate, "play_style")
+            and hasattr(candidate, "temporal_policy")
+            and hasattr(candidate, "provenance")):
+        projects = visual_bundle_project_groups(candidate)
+        if _contains_configured_secret(
+                [row.confirmed_label for rows in projects for row in rows],
+                configured_secrets):
+            raise ValueError(
+                "A loaded visual label matches a currently configured secret; the bundle was not displayed."
+            )
+        play_style = candidate.play_style
+        temporal_rows = tuple(candidate.temporal_indices)
+        algorithms = tuple(getattr(candidate.provenance, "algorithms", ()))
+        project_lines = []
+        for index, rows in enumerate(projects, 1):
+            labels = len({row.confirmed_label for row in rows})
+            project_lines.append(
+                f"Visual project {index}: {len(rows)} reviewed row(s), {labels} confirmed label(s)."
+            )
+        return "\n".join((
+            f"Review validated v7 multi-project learning bundle: {name}",
+            f"PlayStyle: {play_style.sample_count if play_style is not None else 0} row(s).",
+            f"Temporal mapping: {len(temporal_rows)} row(s); temporal policy: "
+            f"{'included' if candidate.temporal_policy is not None else 'not included'}.",
+            f"Visual projects: {len(projects)} independent project(s) · "
+            f"{sum(len(rows) for rows in projects)} reviewed row(s).",
+            *project_lines,
+            "Algorithms: " + (", ".join(algorithms) if algorithms else "not recorded"),
+            f"PlayStyle source category: {candidate.provenance.source_category}; "
+            f"export scope: {candidate.provenance.consent_scope}.",
+            f"Current selected imitation strategy remains {selected_strategy}; loading will not switch it.",
+            "Loading does not restore capture, input or AI permission. Existing files are not changed.",
+        ))
     if (hasattr(candidate, "play_style")
             and hasattr(candidate, "temporal_policy")
             and hasattr(candidate, "visual_examples")
@@ -406,6 +557,11 @@ def format_learning_candidate_preview(candidate, filename, selected_strategy):
             from visual_teaching_session import group_visual_examples
         play_style = candidate.play_style
         visual_rows = tuple(candidate.visual_examples)
+        if _contains_configured_secret(
+                [row.confirmed_label for row in visual_rows], configured_secrets):
+            raise ValueError(
+                "A loaded visual label matches a currently configured secret; the bundle was not displayed."
+            )
         temporal_rows = tuple(candidate.temporal_indices)
         provenance = candidate.provenance
         groups = group_visual_examples(visual_rows) if visual_rows else ()
@@ -437,6 +593,47 @@ def format_learning_candidate_preview(candidate, filename, selected_strategy):
         f"Current selected imitation strategy remains {selected_strategy}; loading will not switch it.",
         "Loading does not restore capture, input or AI permission. Existing files are not changed.",
     ))
+
+
+def confirm_scrolled_preview(tk, ttk, parent, title, text):
+    """Ask for explicit confirmation in a bounded, scrollable local preview."""
+    dialog = tk.Toplevel(parent)
+    dialog.title(title)
+    dialog.transient(parent)
+    dialog.geometry("760x620")
+    dialog.minsize(520, 360)
+    dialog.columnconfigure(0, weight=1)
+    dialog.rowconfigure(0, weight=1)
+    body = ttk.Frame(dialog, padding=10)
+    body.grid(row=0, column=0, sticky="nsew")
+    body.columnconfigure(0, weight=1)
+    body.rowconfigure(0, weight=1)
+    preview = tk.Text(body, wrap="word", width=88, height=30, takefocus=True)
+    scrollbar = ttk.Scrollbar(body, orient="vertical", command=preview.yview)
+    preview.configure(yscrollcommand=scrollbar.set)
+    preview.grid(row=0, column=0, sticky="nsew")
+    scrollbar.grid(row=0, column=1, sticky="ns")
+    preview.insert("1.0", text)
+    preview.configure(state="disabled")
+    answer = [False]
+
+    def cancel():
+        dialog.destroy()
+
+    def accept():
+        answer[0] = True
+        dialog.destroy()
+
+    buttons = ttk.Frame(body)
+    buttons.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(8, 0))
+    ttk.Button(buttons, text="Cancel", command=cancel).pack(side="right")
+    ttk.Button(buttons, text="Confirm", command=accept).pack(side="right", padx=(0, 6))
+    dialog.protocol("WM_DELETE_WINDOW", cancel)
+    dialog.bind("<Escape>", lambda _event: cancel())
+    dialog.grab_set()
+    preview.focus_set()
+    dialog.wait_window()
+    return answer[0]
 
 
 def preview_point(point, displayed_size, source_size):
@@ -1236,8 +1433,8 @@ def _replace_verified_bytes(target: Path, data: bytes, prefix: str) -> None:
                 pass
 
 
-def save_monitor_log(path, entries, reviews, *, configured_secrets=()):
-    """Save bounded status events and reviewed AI decisions to a new local JSON file."""
+def prepare_monitor_log_bytes(entries, reviews, *, configured_secrets=()):
+    """Validate and freeze bounded status events and reviewed AI decisions as JSON bytes."""
     if (not isinstance(entries, (tuple, list)) or len(entries) > 200
             or any(not isinstance(item, str) or len(item) > 2000 for item in entries)):
         raise ValueError("Invalid monitor log entries")
@@ -1269,6 +1466,14 @@ def save_monitor_log(path, entries, reviews, *, configured_secrets=()):
         "events": list(entries),
         "ai_reviews": decisions,
     }, ensure_ascii=False, allow_nan=False, indent=2).encode("utf-8")
+    return payload
+
+
+def save_monitor_log(path, entries, reviews, *, configured_secrets=()):
+    """Save bounded status events and reviewed AI decisions to a new local JSON file."""
+    payload = prepare_monitor_log_bytes(
+        entries, reviews, configured_secrets=configured_secrets,
+    )
     write_verified_exclusive(Path(path), payload)
 
 
@@ -1364,7 +1569,8 @@ def main(argv=None):
         from .play_style import PlayStyle
         from .learning_package import (
             SOURCE_CATEGORIES, load_learning_project,
-            prepare_learning_bundle_preview, prepare_package_preview,
+            prepare_learning_bundle_preview, prepare_multi_visual_bundle_preview,
+            prepare_package_preview,
             save_package_preview,
         )
         from .learning_review import (
@@ -1390,6 +1596,7 @@ def main(argv=None):
             VisualTeachingFrameLedger, VisualTeachingProject,
             format_visual_prediction, resolve_visual_action,
         )
+        from .visual_teaching import visual_examples_to_dict
         from .visual_teaching_session import group_visual_examples
         from .visual_teaching_session import validate_confirmed_label
         from .visual_play import main as create_embedded_play
@@ -1409,7 +1616,8 @@ def main(argv=None):
         from play_style import PlayStyle
         from learning_package import (
             SOURCE_CATEGORIES, load_learning_project,
-            prepare_learning_bundle_preview, prepare_package_preview,
+            prepare_learning_bundle_preview, prepare_multi_visual_bundle_preview,
+            prepare_package_preview,
             save_package_preview,
         )
         from learning_review import (
@@ -1435,6 +1643,7 @@ def main(argv=None):
             VisualTeachingFrameLedger, VisualTeachingProject,
             format_visual_prediction, resolve_visual_action,
         )
+        from visual_teaching import visual_examples_to_dict
         from visual_teaching_session import group_visual_examples
         from visual_teaching_session import validate_confirmed_label
         from visual_play import main as create_embedded_play
@@ -1769,6 +1978,10 @@ def main(argv=None):
     visual_controller_after = None
     visual_projects = {"Visual project 1": VisualTeachingProject()}
     visual_project_number = 1
+    visual_export_tree = None
+    visual_export_selection_status = tk.StringVar(
+        master=root, value="No visual projects selected for the next general ZIP export.",
+    )
     visual_project = visual_projects[visual_project_var.get()]
     visual_frame_ledger = VisualTeachingFrameLedger()
 
@@ -2229,7 +2442,7 @@ def main(argv=None):
                command=lambda: create_visual_project()).grid(
         row=0, column=2, sticky="w", padx=4, pady=(5, 2),
     )
-    ttk.Button(visual_projects_row, text="Load v6 visual rows…",
+    ttk.Button(visual_projects_row, text="Load visual rows…",
                command=lambda: load_visual_project()).grid(
         row=0, column=3, sticky="w", padx=4, pady=(5, 2),
     )
@@ -2289,6 +2502,58 @@ def main(argv=None):
         lambda _event: visual_remove_button.configure(
             state="normal" if visual_review_tree.selection() else "disabled"
         ),
+    )
+    visual_export_selection = ttk.Frame(visual_projects_row, style="Raised.TFrame", padding=6)
+    visual_export_selection.grid(
+        row=4, column=0, columnspan=4, sticky="nsew", padx=6, pady=(2, 8),
+    )
+    visual_export_selection.columnconfigure(0, weight=1)
+    visual_export_selection.rowconfigure(1, weight=1)
+    ttk.Label(
+        visual_export_selection,
+        text=("Optional projects for the next general learning ZIP. Select one or more reviewed projects. "
+              "Nothing is selected by default, and project names are not stored in the bundle."),
+        wraplength=1040, justify="left",
+    ).grid(row=0, column=0, columnspan=3, sticky="ew", padx=4, pady=(2, 6))
+    visual_export_tree = ttk.Treeview(
+        visual_export_selection,
+        columns=("examples", "labels", "actions", "sources"),
+        show="tree headings", height=6, selectmode="extended",
+    )
+    visual_export_tree.heading("#0", text="Reviewed visual project")
+    visual_export_tree.column("#0", width=250, anchor="w", stretch=True)
+    for name, title, width in (
+        ("examples", "Examples", 90),
+        ("labels", "Labels", 90),
+        ("actions", "Action labels", 280),
+        ("sources", "Input sources", 220),
+    ):
+        visual_export_tree.heading(name, text=title)
+        visual_export_tree.column(name, width=width, anchor="w", stretch=name in ("actions", "sources"))
+    visual_export_scroll = ttk.Scrollbar(
+        visual_export_selection, orient="vertical", command=visual_export_tree.yview,
+    )
+    visual_export_horizontal_scroll = ttk.Scrollbar(
+        visual_export_selection, orient="horizontal", command=visual_export_tree.xview,
+    )
+    visual_export_tree.configure(
+        yscrollcommand=visual_export_scroll.set,
+        xscrollcommand=visual_export_horizontal_scroll.set,
+    )
+    visual_export_tree.grid(row=1, column=0, sticky="nsew")
+    visual_export_scroll.grid(row=1, column=1, sticky="ns")
+    visual_export_horizontal_scroll.grid(row=2, column=0, sticky="ew")
+    ttk.Label(
+        visual_export_selection, textvariable=visual_export_selection_status,
+        wraplength=780, justify="left",
+    ).grid(row=3, column=0, sticky="ew", padx=4, pady=(5, 2))
+    ttk.Button(
+        visual_export_selection, text="Clear selection",
+        command=lambda: visual_export_tree.selection_set(()),
+    ).grid(row=3, column=2, sticky="e", padx=4, pady=(5, 2))
+    visual_export_tree.bind(
+        "<<TreeviewSelect>>",
+        lambda _event: update_visual_export_selection_status(),
     )
     imitate_strategy_panel = ttk.Frame(feature_page_content["imitate"], style="Panel.TFrame")
     imitate_strategy_panel.pack(fill="x", pady=(0, 8))
@@ -2404,7 +2669,14 @@ def main(argv=None):
         wants_package = export_training.get() or export_model.get()
         package_ready = model is not None and model.ready
         log_ready = bool(log_lines or ai_reviews.records)
-        requested_ready = (wants_package and package_ready) or (export_log.get() and log_ready)
+        visual_ready = bool(
+            visual_export_tree is not None and visual_export_tree.selection()
+        )
+        requested_ready = (
+            (wants_package and package_ready)
+            or visual_ready
+            or (export_log.get() and log_ready)
+        )
         export_button.configure(state="normal" if requested_ready else "disabled")
         learning_export_button.configure(state="normal" if requested_ready else "disabled")
         refresh_learning_summary()
@@ -2858,7 +3130,8 @@ def main(argv=None):
         nonlocal review_examples
         if (hasattr(candidate, "play_style")
                 and hasattr(candidate, "temporal_policy")
-                and hasattr(candidate, "visual_examples")):
+                and (hasattr(candidate, "visual_examples")
+                     or hasattr(candidate, "visual_projects"))):
             play_style = candidate.play_style
             rows = play_style.recorded_samples() if play_style is not None else ()
             source = candidate.sample_sources
@@ -2991,15 +3264,63 @@ def main(argv=None):
             ))
         )
 
+    def update_visual_export_selection_status():
+        if visual_export_tree is None:
+            return
+        selected = tuple(visual_export_tree.selection())
+        if selected:
+            visual_export_selection_status.set(
+                f"{len(selected)} reviewed visual project(s) selected for the next general ZIP export."
+            )
+        else:
+            visual_export_selection_status.set(
+                "No visual projects selected for the next general ZIP export."
+            )
+        update_export_button()
+
+    def render_visual_project_export_choices():
+        if visual_export_tree is None:
+            return
+        selected = set(visual_export_tree.selection())
+        for item in visual_export_tree.get_children(""):
+            visual_export_tree.delete(item)
+        available = set()
+        for name, project in visual_projects.items():
+            rows = tuple(project.examples)
+            if not rows:
+                continue
+            available.add(name)
+            labels = len({row.label_id for row in rows})
+            actions = sorted({format_visual_example_action(row.action, row.input_source) for row in rows})
+            sources = {}
+            for row in rows:
+                sources[row.input_source] = sources.get(row.input_source, 0) + 1
+            visual_export_tree.insert(
+                "", "end", iid=name,
+                text=name,
+                values=(
+                    len(rows), labels,
+                    "; ".join(actions[:4]) + (f"; +{len(actions) - 4}" if len(actions) > 4 else ""),
+                    ", ".join(f"{source} {count}" for source, count in sorted(sources.items())),
+                ),
+            )
+        retained = tuple(name for name in selected if name in available)
+        if retained:
+            visual_export_tree.selection_set(retained)
+        update_visual_export_selection_status()
+
     def render_visual_examples():
         for item_id in visual_review_tree.get_children(""):
             visual_review_tree.delete(item_id)
         for row in visual_project.examples:
             region = ", ".join(f"{value:.3f}" for value in row.normalized_region)
+            label = row.confirmed_label
+            if _contains_configured_secret(label, current_configured_secrets()):
+                label = "[hidden: configured sensitive value]"
             visual_review_tree.insert(
                 "", "end", iid=str(row.example_id),
                 values=(
-                    row.confirmed_label, row.input_source,
+                    label, row.input_source,
                     str(row.relative_time_ms),
                     format_visual_example_action(row.action, row.input_source),
                     region, str(row.segment_id),
@@ -3021,6 +3342,7 @@ def main(argv=None):
             )
         visual_remove_button.configure(state="disabled")
         visual_export_button.configure(state="normal" if count else "disabled")
+        render_visual_project_export_choices()
 
     def _visual_action_source_token():
         return {
@@ -3313,6 +3635,12 @@ def main(argv=None):
             status.set("The selected one-shot image is no longer current; no example was recorded.")
             return
         label = visual_label_text.get()
+        if _contains_configured_secret(label, current_configured_secrets()):
+            status.set(
+                "Visual teaching label rejected because it matches configured sensitive data; "
+                "no example was recorded."
+            )
+            return
         existing_ids = {
             row.confirmed_label: row.label_id for row in visual_project.examples
         }
@@ -3391,22 +3719,63 @@ def main(argv=None):
             projects.append(project)
         return tuple(projects)
 
+    def _prepare_visual_project_import(project_groups):
+        groups = tuple(tuple(rows) for rows in project_groups)
+        if (len(groups) < 2 or any(not rows for rows in groups)
+                or sum(len(rows) for rows in groups) > 512):
+            raise ValueError("The v7 visual project boundaries are invalid")
+        projects = []
+        for rows in groups:
+            project = VisualTeachingProject()
+            project.replace_examples(rows)
+            projects.append(project)
+        return tuple(projects)
+
     def _install_visual_import(projects):
         nonlocal visual_project, visual_project_number
         if not projects:
             return ()
-        names = []
-        for project in projects:
-            visual_project_number += 1
-            name = f"Visual project {visual_project_number}"
-            visual_projects[name] = project
-            names.append(name)
+        previous_number = visual_project_number
+        previous_name = visual_project_var.get()
+        previous_project = visual_project
+        names = tuple(
+            f"Visual project {previous_number + index}"
+            for index in range(1, len(projects) + 1)
+        )
+        if any(name in visual_projects for name in names):
+            raise RuntimeError("A visual project name is already in use")
+        planned_values = tuple(visual_projects) + names
+        try:
+            visual_project_combo.configure(values=planned_values)
+            visual_projects.update(zip(names, projects))
+            visual_project_number += len(projects)
+            visual_project_var.set(names[0])
+            visual_project = visual_projects[names[0]]
+            visual_teach_consent.set(False)
+            render_visual_examples()
+            return names
+        except Exception:
+            for name in names:
+                visual_projects.pop(name, None)
+            visual_project_number = previous_number
+            visual_project = previous_project
+            visual_project_var.set(previous_name)
+            try:
+                visual_project_combo.configure(values=tuple(visual_projects))
+                render_visual_examples()
+            except Exception:
+                pass
+            raise
+
+    def _rollback_visual_import(names, previous_name, previous_project, previous_number):
+        nonlocal visual_project, visual_project_number
+        for name in names:
+            visual_projects.pop(name, None)
+        visual_project_number = previous_number
+        visual_project = previous_project
+        visual_project_var.set(previous_name)
         visual_project_combo.configure(values=tuple(visual_projects))
-        visual_project_var.set(names[0])
-        visual_project = visual_projects[names[0]]
-        visual_teach_consent.set(False)
         render_visual_examples()
-        return tuple(names)
 
     def visual_project_changed(_event=None):
         nonlocal visual_project
@@ -3494,11 +3863,18 @@ def main(argv=None):
             status.set("Visual bundle export cancelled; no file was written. Preview remains paused.")
             return
         try:
+            if _contains_configured_secret(
+                    [row.confirmed_label for row in rows], current_configured_secrets()):
+                raise ValueError(
+                    "A reviewed visual label matches a currently configured secret; remove or relabel it before export."
+                )
             plan = prepare_learning_bundle_preview(
                 None, source_category="unknown", consent_scope="this_local_export_only",
                 sample_sources=(), visual_examples=rows,
             )
-            preview = format_visual_bundle_preview(plan, rows)
+            preview = format_visual_bundle_preview(
+                plan, rows, configured_secrets=current_configured_secrets(),
+            )
         except (OSError, ValueError, TypeError, MemoryError) as error:
             status.set("Visual bundle preview failed; no file was written. " + str(error))
             return
@@ -3508,6 +3884,11 @@ def main(argv=None):
         ):
             status.set("Visual bundle export declined; no file was written.")
             return
+        if (tuple(visual_project.examples) != rows
+                or _contains_configured_secret(
+                    [row.confirmed_label for row in rows], current_configured_secrets())):
+            status.set("Visual project data or configured privacy values changed after preview; no file was written.")
+            return
         try:
             save_package_preview(plan, path)
         except FileExistsError:
@@ -3516,14 +3897,14 @@ def main(argv=None):
         except (OSError, ValueError, TypeError, MemoryError) as error:
             status.set("Visual bundle export failed; the source project was preserved. " + str(error))
             return
-        record_recent_project(path, len(rows))
+        record_recent_project(path, 0)
         status.set(f"Exported the confirmed v6 visual bundle ({plan.size_bytes:,} bytes). Existing files were not overwritten.")
 
     def load_visual_project(selected_path=None, loaded_candidate=None, *, confirmed=False):
         if not prepare_learning_file_dialog():
             return False
         path = selected_path or filedialog.askopenfilename(
-            parent=root, title="Load v6 visual examples",
+            parent=root, title="Load visual learning bundle",
             filetypes=[("ShadowPlayer learning ZIP", "*.zip")],
         )
         if not path:
@@ -3534,32 +3915,73 @@ def main(argv=None):
             return False
         try:
             candidate = loaded_candidate or load_local_learning_package(path)
-            rows = tuple(getattr(candidate, "visual_examples", ()))
-            if not rows:
-                raise ValueError("This ZIP contains no v6 visual examples")
-            prepared = _prepare_visual_import(rows)
-            labels = sorted({row.confirmed_label for row in rows})
-            preview_text = (
-                f"Import {len(rows)} validated visual example(s) into {len(prepared)} review project(s)?\n"
-                f"Labels: {', '.join(labels[:12])}{' …' if len(labels) > 12 else ''}\n"
-                "The visual rows are review data only. No PlayStyle or temporal model is activated by this action. "
-                "No capture, input or AI permission is restored."
-            )
+            project_rows = visual_bundle_project_groups(candidate)
+            if not project_rows:
+                raise ValueError("This ZIP contains no visual teaching projects")
+            is_v7 = getattr(getattr(candidate, "provenance", None), "package_version", None) == 7
+            rows_count = sum(len(rows) for rows in project_rows)
+            if is_v7:
+                prepared = _prepare_visual_project_import(project_rows)
+                preview_text = format_learning_candidate_preview(
+                    candidate, path, imitation_strategy.get(),
+                    configured_secrets=current_configured_secrets(),
+                )
+            else:
+                rows = project_rows[0]
+                if not rows:
+                    raise ValueError("This ZIP contains no visual examples")
+                if _contains_configured_secret(
+                        [row.confirmed_label for row in rows], current_configured_secrets()):
+                    raise ValueError(
+                        "A loaded visual label matches a currently configured secret; the bundle was not displayed."
+                    )
+                prepared = _prepare_visual_import(rows)
+                labels = sorted({row.confirmed_label for row in rows})
+                preview_text = (
+                    f"Import {len(rows)} validated visual example(s) into {len(prepared)} review project(s)?\n"
+                    f"Labels: {', '.join(labels[:12])}{' …' if len(labels) > 12 else ''}\n"
+                    "The visual rows are review data only. No PlayStyle or temporal model is activated by this action. "
+                    "No capture, input or AI permission is restored."
+                )
         except (OSError, ValueError, TypeError, RuntimeError, MemoryError) as error:
             status.set(
                 "Visual examples were rejected; existing projects were kept. "
                 "Teaching consent was revoked and preview remains paused. " + str(error)
             )
             return False
-        if not confirmed and not messagebox.askokcancel(
-                "Review v6 visual examples", preview_text, parent=root,
-        ):
-            status.set("Visual example import cancelled; existing projects and permissions were unchanged.")
+        if not confirmed:
+            accepted = (
+                confirm_scrolled_preview(tk, ttk, root, "Review v7 visual projects", preview_text)
+                if is_v7 else messagebox.askokcancel(
+                    "Review visual learning bundle", preview_text, parent=root,
+                )
+            )
+        else:
+            accepted = True
+        if not accepted:
+            status.set(
+                "Visual example import cancelled; existing projects and models were kept. "
+                "Teaching consent was revoked before file access; preview remains paused."
+            )
             return False
-        clear("Visual data import confirmed. Select and authorize a region before any new capture.")
-        names = _install_visual_import(prepared)
+        if _contains_configured_secret(
+                [row.confirmed_label for rows in project_rows for row in rows],
+                current_configured_secrets()):
+            status.set("Visual import stopped because a label matches configured sensitive data; no project was added.")
+            return False
+        try:
+            if not clear(
+                    "Visual data import confirmed. Select and authorize the region before any new capture."):
+                raise RuntimeError("The visual review list could not be refreshed")
+            names = _install_visual_import(prepared)
+        except Exception as error:
+            status.set(
+                "Visual projects could not be installed; existing projects and models were kept. "
+                + _safe_configured_text(str(error), current_configured_secrets())
+            )
+            return False
         status.set(
-            f"Imported {len(rows)} reviewed visual example(s) into {len(names)} project(s). "
+            f"Imported {rows_count} reviewed visual example(s) into {len(names)} project(s). "
             "No capture, input, or AI permission was restored."
         )
         return True
@@ -3593,13 +4015,18 @@ def main(argv=None):
         visual_region_generation = None
         visual_prediction_text.set("No visual prediction. Select and authorize a region again.")
         visual_region_status.set("No visual region selected.")
-        render_visual_examples()
         if message:
             visual_project_status.set(message)
         elif visual_project.examples:
             visual_project_status.set(
                 f"{len(visual_project.examples)} reviewed example(s) retained; teaching is stopped and permission was cleared."
             )
+        if not refresh_visual_review_safely(render_visual_examples):
+            visual_project_status.set(
+                "Visual teaching permission was cleared, but the review list could not be refreshed."
+            )
+            return False
+        return True
 
     def pause_visual_teaching():
         if visual_project.recorder.state != "recording":
@@ -3764,7 +4191,7 @@ def main(argv=None):
         nonlocal target, frame, photo, start, source_label, source_rect, source_size, crop_mode, mask_mode, frame_timestamp
         nonlocal visual_scope_generation, visual_scope_mode, visual_region_mode
         nonlocal visual_frame_timestamp_ms, visual_keyboard_focus
-        stop_visual_teaching(clear_all_projects=True)
+        visual_cleanup_ok = stop_visual_teaching(clear_all_projects=True)
         stop_monitoring()
         canvas.delete("all")
         if frame is not None:
@@ -3784,6 +4211,7 @@ def main(argv=None):
         invalidate_analysis()
         status.set(message)
         update_monitor_buttons()
+        return visual_cleanup_ok
 
     def refresh():
         clear("Choose a window to begin.")
@@ -3925,32 +4353,55 @@ def main(argv=None):
         nonlocal recent_learning_projects
         try:
             resolved = str(Path(path).resolve())
-        except (OSError, RuntimeError) as error:
-            home_feedback.set(f"The learning ZIP was saved or loaded, but its recent link was not recorded: {error}")
-            return
+        except (OSError, RuntimeError):
+            home_feedback.set("The learning file was saved or loaded, but its Recent link could not be recorded.")
+            return False
         if resolved.startswith(("\\\\", "//")):
-            home_feedback.set("Network paths are excluded from Recent learning projects.")
-            return
-        row = {
-            "path": resolved,
-            "name": Path(resolved).name[:128],
-            "sample_count": int(sample_count),
-            "updated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
-        }
-        recent_learning_projects = _valid_recent_projects(
-            [row] + [item for item in recent_learning_projects if item["path"] != resolved]
+            home_feedback.set("Network locations are excluded from Recent learning projects.")
+            return False
+        try:
+            row = {
+                "path": resolved,
+                "name": Path(resolved).name[:128],
+                "sample_count": int(sample_count),
+                "updated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+            }
+            recent_learning_projects = _valid_recent_projects(
+                [row] + [item for item in recent_learning_projects if item["path"] != resolved]
+            )
+        except Exception:
+            home_feedback.set("The learning file was saved or loaded, but its Recent link could not be recorded.")
+            return False
+        refreshed, _result = run_recent_project_update_safely(
+            render_recent_projects,
+            lambda: home_feedback.set(
+                "The learning file was saved or loaded, but its Recent list could not be refreshed."
+            ),
         )
-        render_recent_projects()
-        if home_storage_consent.get():
-            try:
-                saved = save_app_preferences(
-                    preferences_file, home_panel_mode.get(), True, recent_learning_projects,
-                )
-            except (OSError, ValueError, TypeError) as error:
-                home_feedback.set(f"Recent project is session-only; local preference save failed: {error}")
-            else:
-                if not saved:
-                    home_feedback.set("Recent project is session-only; a local preferences folder is unavailable.")
+        if not refreshed:
+            return False
+
+        def persist_recent_preferences():
+            if not home_storage_consent.get():
+                return None
+            return save_app_preferences(
+                preferences_file, home_panel_mode.get(), True, recent_learning_projects,
+            )
+
+        persisted, result = run_recent_project_update_safely(
+            persist_recent_preferences,
+            lambda: home_feedback.set(
+                "The learning file was saved or loaded, but its Recent link could not be saved locally."
+            ),
+        )
+        if not persisted:
+            return False
+        if result is False:
+            home_feedback.set(
+                "The learning file was saved or loaded, but its Recent link remains session-only."
+            )
+            return False
+        return True
 
     def revoke_notice_acceptance():
         confirmed = messagebox.askyesno(
@@ -4138,10 +4589,11 @@ def main(argv=None):
 
         if (hasattr(candidate, "play_style")
                 and hasattr(candidate, "temporal_policy")
-                and hasattr(candidate, "visual_examples")):
+                and (hasattr(candidate, "visual_examples")
+                     or hasattr(candidate, "visual_projects"))):
             replacement_model = candidate.play_style
             if replacement_model is None:
-                raise ValueError("A visual-only v6 bundle cannot replace the active PlayStyle model")
+                raise ValueError("A visual-only bundle cannot replace the active PlayStyle model")
             replacement_temporal = candidate.temporal_policy
             replacement_category = candidate.provenance.source_category
         elif hasattr(candidate, "model") and hasattr(candidate, "temporal_model"):
@@ -4180,43 +4632,112 @@ def main(argv=None):
         update_ai_buttons()
 
     def apply_learning_candidate(candidate, path):
-        """Confirm and route a validated v1-v6 load without treating a bundle as a model."""
-        is_v6_bundle = (
+        """Confirm a validated v1-v7 project without flattening visual project boundaries."""
+        nonlocal model, temporal_policy, temporal_runtime_policy
+        nonlocal model_source, model_source_category, review_examples
+        nonlocal visual_project, visual_project_number
+        is_visual_bundle = (
             hasattr(candidate, "play_style")
             and hasattr(candidate, "temporal_policy")
-            and hasattr(candidate, "visual_examples")
+            and (hasattr(candidate, "visual_examples")
+                 or hasattr(candidate, "visual_projects"))
             and hasattr(candidate, "provenance")
         )
-        prepared_visual = ()
-        if is_v6_bundle:
-            visual_rows = tuple(candidate.visual_examples)
-            prepared_visual = _prepare_visual_import(visual_rows) if visual_rows else ()
+        if is_visual_bundle:
+            project_rows = visual_bundle_project_groups(candidate)
+            is_v7_bundle = hasattr(candidate, "visual_projects")
+            prepared_visual = (
+                _prepare_visual_project_import(project_rows) if is_v7_bundle
+                else _prepare_visual_import(project_rows[0]) if project_rows else ()
+            )
+            visual_count = sum(len(rows) for rows in project_rows)
             has_play_style = candidate.play_style is not None
             if not has_play_style and not prepared_visual:
-                status.set("The v6 bundle contains no importable PlayStyle or visual rows; current data was kept.")
+                status.set("The visual bundle contains no importable PlayStyle or visual rows; current data was kept.")
                 return False
             preview = format_learning_candidate_preview(
                 candidate, path, imitation_strategy.get(),
+                configured_secrets=current_configured_secrets(),
             )
-            if not messagebox.askokcancel(
+            if is_v7_bundle:
+                confirmed = confirm_scrolled_preview(
+                    tk, ttk, root, "Review validated v7 learning bundle", preview,
+                )
+            else:
+                confirmed = messagebox.askokcancel(
                     "Review validated v6 learning bundle", preview, parent=root,
-            ):
+                )
+            if not confirmed:
                 status.set(
                     "Learning bundle import cancelled; models and examples were unchanged. "
                     "Teaching consent was revoked before file access and preview remains paused."
                 )
                 return False
-            if has_play_style:
-                replace_learning_model(candidate, path)
-            else:
-                clear("Visual-only bundle confirmed. The current PlayStyle and selected strategy were preserved; scope was revoked.")
-            imported_names = _install_visual_import(prepared_visual) if prepared_visual else ()
+            if _contains_configured_secret(
+                    [row.confirmed_label for rows in project_rows for row in rows],
+                    current_configured_secrets()):
+                status.set(
+                    "Learning bundle import stopped because a label matches configured sensitive data; "
+                    "current models and projects were kept."
+                )
+                return False
+
+            old_model = model
+            old_temporal_policy = temporal_policy
+            old_temporal_runtime = temporal_runtime_policy
+            old_model_source = model_source
+            old_model_category = model_source_category
+            old_review_examples = review_examples
+            old_project_name = visual_project_var.get()
+            old_project = visual_project
+            old_project_number = visual_project_number
+            imported_names = ()
+            try:
+                if prepared_visual:
+                    imported_names = _install_visual_import(prepared_visual)
+                if has_play_style:
+                    replace_learning_model(candidate, path)
+                else:
+                    clear(
+                        "Visual-only bundle confirmed. The current PlayStyle and selected strategy were preserved; scope was revoked."
+                    )
+            except Exception as error:
+                if imported_names:
+                    try:
+                        _rollback_visual_import(
+                            imported_names, old_project_name, old_project, old_project_number,
+                        )
+                    except Exception:
+                        pass
+                model = old_model
+                temporal_policy = old_temporal_policy
+                temporal_runtime_policy = old_temporal_runtime
+                model_source = old_model_source
+                model_source_category = old_model_category
+                review_examples = old_review_examples
+                try:
+                    if teach_controller is not None:
+                        teach_controller.set_policy(model)
+                    render_review_examples()
+                    apply_selected_imitation_policy()
+                    update_imitation_strategy_controls()
+                    refresh_learning_summary()
+                    update_ai_buttons()
+                except Exception:
+                    pass
+                status.set(
+                    "Learning bundle was not installed; prior model and visual projects were kept. "
+                    "Capture and teaching remain stopped. "
+                    + _safe_configured_text(str(error), current_configured_secrets())
+                )
+                return False
             row_count = candidate.sample_count
             record_recent_project(path, row_count)
+            project_count = len(imported_names)
             status.set(
-                f"Loaded v6 bundle: {row_count} PlayStyle row(s), "
+                f"Loaded v{candidate.provenance.package_version} bundle: {row_count} PlayStyle row(s), "
                 f"{len(candidate.temporal_indices)} temporal row(s), "
-                f"{len(visual_rows)} visual example(s) across {len(imported_names)} region project(s). "
+                f"{visual_count} visual example(s) across {project_count} independent project(s). "
                 "The selected imitation strategy was not changed; no permissions were restored."
             )
             return True
@@ -4444,7 +4965,7 @@ def main(argv=None):
                 visual_region_mode = False
                 if not _visual_scope_or_clear(require_region=False):
                     return
-                area = selection_outward(
+                area = selection(
                     first, (event.x, event.y),
                     (photo.width(), photo.height()), frame.size,
                 )
@@ -5189,16 +5710,30 @@ def main(argv=None):
 
     def export_selected():
         nonlocal model_source
+        import hashlib
         from pathlib import Path
-        wants_package = export_training.get() or export_model.get()
+        try:
+            selected_visual_snapshot = visual_project_export_snapshot(
+                visual_projects,
+                visual_export_tree.selection() if visual_export_tree is not None else (),
+            )
+        except ValueError as error:
+            status.set("Visual project selection is invalid; no files were saved. " + str(error))
+            return
+        selected_visual_names = tuple(name for name, _rows in selected_visual_snapshot)
+        visual_groups = tuple(rows for _name, rows in selected_visual_snapshot)
+        wants_play_style = export_training.get() or export_model.get()
+        include_play_style = bool(wants_play_style and model is not None and model.ready)
+        wants_package = bool(wants_play_style or selected_visual_snapshot)
         wants_log = export_log.get()
         if not wants_package and not wants_log:
             status.set("Select at least one export type.")
             return
-        if wants_package and (model is None or not model.ready):
+        if wants_package and not include_play_style and not selected_visual_snapshot:
             status.set("Learning data and the KNN model share one ZIP; load a model or accept enough varied labels first.")
             return
-        if wants_package and imitation_strategy.get() == "Temporal" and temporal_policy is None:
+        if (include_play_style and imitation_strategy.get() == "Temporal"
+                and temporal_policy is None):
             status.set("Temporal remains selected but unavailable. No KNN fallback package was prepared.")
             return
         if wants_log and not (log_lines or ai_reviews.records):
@@ -5207,12 +5742,36 @@ def main(argv=None):
 
         if not prepare_learning_file_dialog():
             return
+        log_entries_snapshot = tuple(log_lines) if wants_log else ()
+        log_reviews_snapshot = tuple(ai_reviews.records) if wants_log else ()
+        log_secret_snapshot = tuple(current_configured_secrets()) if wants_log else ()
+        log_bytes = None
+        log_preview = ""
+        if wants_log:
+            try:
+                log_bytes = prepare_monitor_log_bytes(
+                    log_entries_snapshot, log_reviews_snapshot,
+                    configured_secrets=log_secret_snapshot,
+                )
+                log_preview = (
+                    f"Separate JSON operation/review log: {len(log_entries_snapshot)} status event(s), "
+                    f"{len(log_reviews_snapshot)} reviewed AI decision(s). "
+                    f"{len(log_bytes):,} bytes · SHA-256 {hashlib.sha256(log_bytes).hexdigest()}.\n"
+                    "It contains only the frozen status events and reviewed AI decisions shown by those counts. "
+                    "It is separate from the learning ZIP."
+                )
+            except (OSError, ValueError, TypeError, RuntimeError) as error:
+                status.set(
+                    "Operation log preview failed; no files were saved. "
+                    + _safe_configured_text(str(error), log_secret_snapshot)
+                )
+                return
         package_path = None
         log_path = None
         if wants_package:
             selected = filedialog.asksaveasfilename(
-                parent=root, title="Export Signal Catch learning data and model",
-                filetypes=[("Signal Catch learning ZIP", "*.zip")],
+                parent=root, title="Export selected learning data",
+                filetypes=[("ShadowPlayer learning ZIP", "*.zip")],
                 defaultextension=".zip", confirmoverwrite=False,
             )
             if not selected:
@@ -5238,33 +5797,90 @@ def main(argv=None):
         package_plan = None
         if package_path is not None:
             try:
-                sample_sources = tuple(item.source_category for item in review_examples)
-                if len(sample_sources) != model.sample_count:
-                    raise ValueError("Reviewed sample provenance no longer matches the model rows")
-                category = aggregate_source_categories(sample_sources)
-                if imitation_strategy.get() == "Temporal":
-                    temporal_indices = tuple(
-                        index for index, item in enumerate(review_examples)
-                        if item.temporal_order is not None
+                if visual_groups:
+                    if (not visual_project_export_snapshot_is_current(
+                            visual_projects, selected_visual_snapshot)
+                            or set(visual_export_tree.selection()) != set(selected_visual_names)):
+                        raise ValueError("Selected visual projects changed before package preparation")
+                    if include_play_style:
+                        sample_sources = tuple(item.source_category for item in review_examples)
+                        if len(sample_sources) != model.sample_count:
+                            raise ValueError("Reviewed sample provenance no longer matches the model rows")
+                        category = aggregate_source_categories(sample_sources)
+                        if imitation_strategy.get() == "Temporal":
+                            temporal_indices = tuple(
+                                index for index, item in enumerate(review_examples)
+                                if item.temporal_order is not None
+                            )
+                            selected_temporal_policy = temporal_policy
+                        else:
+                            temporal_indices = ()
+                            selected_temporal_policy = None
+                        selected_model = model
+                    else:
+                        sample_sources = ()
+                        category = "unknown"
+                        temporal_indices = ()
+                        selected_temporal_policy = None
+                        selected_model = None
+                    if len(visual_groups) == 1:
+                        package_plan = prepare_learning_bundle_preview(
+                            selected_model, source_category=category,
+                            consent_scope="this_local_export_only",
+                            sample_sources=sample_sources,
+                            temporal_policy=selected_temporal_policy,
+                            temporal_indices=temporal_indices,
+                            visual_examples=visual_groups[0],
+                        )
+                    else:
+                        package_plan = prepare_multi_visual_bundle_preview(
+                            selected_model, source_category=category,
+                            consent_scope="this_local_export_only",
+                            sample_sources=sample_sources,
+                            temporal_policy=selected_temporal_policy,
+                            temporal_indices=temporal_indices,
+                            visual_projects=tuple(
+                                visual_examples_to_dict(rows) for rows in visual_groups
+                            ),
+                        )
+                    review_text = format_visual_bundle_preview(
+                        package_plan,
+                        visual_groups if len(visual_groups) > 1 else visual_groups[0],
+                        configured_secrets=current_configured_secrets(),
                     )
-                    package_plan = prepare_package_preview(
-                        model, source_category=category,
-                        consent_scope="this_local_export_only",
-                        temporal_policy=temporal_policy, sample_sources=sample_sources,
-                        temporal_indices=temporal_indices,
-                    )
-                elif any(source == "reviewed_ai_annotation" for source in sample_sources):
-                    package_plan = prepare_package_preview(
-                        model, source_category=category,
-                        consent_scope="this_local_export_only",
-                        sample_sources=sample_sources, temporal_indices=(),
-                    )
+                    if not include_play_style and wants_play_style:
+                        review_text += (
+                            "\n\nNo trained PlayStyle model was available, so this selected bundle "
+                            "contains only the reviewed visual projects."
+                        )
                 else:
-                    package_plan = prepare_package_preview(
-                        model, source_category=category,
-                        consent_scope="this_local_export_only",
-                    )
-                review_text = format_package_preview(package_plan)
+                    sample_sources = tuple(item.source_category for item in review_examples)
+                    if len(sample_sources) != model.sample_count:
+                        raise ValueError("Reviewed sample provenance no longer matches the model rows")
+                    category = aggregate_source_categories(sample_sources)
+                    if imitation_strategy.get() == "Temporal":
+                        temporal_indices = tuple(
+                            index for index, item in enumerate(review_examples)
+                            if item.temporal_order is not None
+                        )
+                        package_plan = prepare_package_preview(
+                            model, source_category=category,
+                            consent_scope="this_local_export_only",
+                            temporal_policy=temporal_policy, sample_sources=sample_sources,
+                            temporal_indices=temporal_indices,
+                        )
+                    elif any(source == "reviewed_ai_annotation" for source in sample_sources):
+                        package_plan = prepare_package_preview(
+                            model, source_category=category,
+                            consent_scope="this_local_export_only",
+                            sample_sources=sample_sources, temporal_indices=(),
+                        )
+                    else:
+                        package_plan = prepare_package_preview(
+                            model, source_category=category,
+                            consent_scope="this_local_export_only",
+                        )
+                    review_text = format_package_preview(package_plan)
             except (OSError, ValueError, RuntimeError) as error:
                 status.set("Learning ZIP preview failed; no files were saved: " + str(error))
                 return
@@ -5272,38 +5888,87 @@ def main(argv=None):
                 review_text += (
                     "\n\nA separate JSON log is also selected. It may contain timestamps, "
                     "status, selected rectangle coordinates, model names, and user or AI review "
-                    "reasons. Inspect it before sharing; it is not part of the learning ZIP."
+                    "reasons. Inspect it before sharing; it is not part of the learning ZIP.\n"
+                    + log_preview
                 )
         elif log_path is not None:
             review_text = (
                 "Save a separate local JSON operation/review log? It may contain timestamps, "
                 "status, selected rectangle coordinates, model names, and user or AI review "
-                "reasons. Inspect it before sharing. No screenshot or API key is included."
+                "reasons. Inspect it before sharing.\n\n"
+                + log_preview
             )
-        if not messagebox.askokcancel(
-                "Review local export", review_text, parent=root):
+        if (package_plan is not None
+                and package_plan.manifest.get("version") == 7):
+            confirmed = confirm_scrolled_preview(
+                tk, ttk, root, "Review multi-project learning export", review_text,
+            )
+        else:
+            confirmed = messagebox.askokcancel(
+                "Review local export", review_text, parent=root,
+            )
+        if not confirmed:
             status.set("Export cancelled. No files were saved.")
             return
+
+        if selected_visual_snapshot and (
+                not visual_project_export_snapshot_is_current(
+                    visual_projects, selected_visual_snapshot,
+                )
+                or set(visual_export_tree.selection()) != set(selected_visual_names)):
+            status.set("Selected visual project data changed after preview; no files were saved.")
+            return
+        if selected_visual_snapshot and _contains_configured_secret(
+                [row.confirmed_label for rows in visual_groups for row in rows],
+                current_configured_secrets()):
+            status.set("A visual label matches configured sensitive data; no files were saved.")
+            return
+        if log_bytes is not None:
+            try:
+                current_log_bytes = prepare_monitor_log_bytes(
+                    log_entries_snapshot, log_reviews_snapshot,
+                    configured_secrets=current_configured_secrets(),
+                )
+            except (OSError, ValueError, TypeError, RuntimeError):
+                status.set("The operation log now matches configured sensitive data; no files were saved.")
+                return
+            if current_log_bytes != log_bytes:
+                status.set("The operation log snapshot changed after preview; no files were saved.")
+                return
 
         saved = []
         try:
             if package_path is not None:
                 save_package_preview(package_plan, package_path)
-                model_source = str(package_path.resolve())
-                record_recent_project(model_source, model.sample_count)
                 saved.append("learning ZIP")
-            if log_path is not None:
-                save_monitor_log(
-                    log_path, log_lines, ai_reviews.records,
-                    configured_secrets=current_configured_secrets(),
+                if include_play_style:
+                    model_source = str(package_path)
+                package_counts = package_plan.manifest.get("counts", {})
+                package_sample_count = package_counts.get(
+                    "play_style", model.sample_count if include_play_style else 0,
                 )
+                record_recent_project(package_path, package_sample_count)
+            if log_path is not None:
+                write_verified_exclusive(log_path, log_bytes)
                 saved.append("operation log")
-            status.set("Saved new " + " and ".join(saved) + "; no screenshots or credentials were included.")
+            status.set("Saved new " + " and ".join(saved) + ". The learning ZIP and operation log are separate files.")
         except FileExistsError:
-            status.set("An export path already exists; existing files were preserved.")
-        except (OSError, ValueError, RuntimeError):
-            detail = " Previously saved: " + ", ".join(saved) + "." if saved else ""
-            status.set("Export failed; in-memory data remains available." + detail)
+            if "learning ZIP" in saved and log_path is not None:
+                status.set(
+                    "The learning ZIP was saved. The JSON log was not added because its destination "
+                    "already exists; existing files were preserved."
+                )
+            else:
+                status.set("An export path already exists; existing files were preserved.")
+        except (OSError, ValueError, TypeError, RuntimeError):
+            if "learning ZIP" in saved and log_path is not None:
+                status.set(
+                    "The learning ZIP was saved. The JSON log was not added because verified writing "
+                    "failed; existing files and in-memory data were preserved."
+                )
+            else:
+                detail = " Previously saved: " + ", ".join(saved) + "." if saved else ""
+                status.set("Export failed; in-memory data remains available." + detail)
         update_ai_buttons()
 
     def check():

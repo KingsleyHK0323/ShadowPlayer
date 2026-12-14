@@ -347,6 +347,20 @@ class PackageTests(unittest.TestCase):
             ))
         return tuple(result)
 
+    def _separate_visual_projects(self):
+        from shadowplayer_worker import visual_teaching
+
+        example = self._visual_examples(1, input_sources=("keyboard",))[0]
+        negative = replace(example, action=-0.5)
+        positive = replace(
+            example, action=0.5,
+            feature=replace(example.feature, pillow_version="12.0.0"),
+        )
+        return (
+            visual_teaching.visual_examples_to_dict((negative,)),
+            visual_teaching.visual_examples_to_dict((positive,)),
+        )
+
     def _temporal_demonstrations(self):
         rows = []
         segments = []
@@ -1036,6 +1050,292 @@ class PackageTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     package.load_learning_project(self.path)
 
+    def test_v7_visual_projects_round_trip_without_merging_projects(self):
+        projects = self._separate_visual_projects()
+        preview = package.prepare_multi_visual_bundle_preview(
+            None, source_category="unknown", consent_scope="this_local_export_only",
+            sample_sources=(), visual_projects=projects,
+        )
+        from shadowplayer_worker import visual_teaching
+        example_groups = tuple(
+            tuple(visual_teaching.visual_examples_from_dict(dataset))
+            for dataset in projects
+        )
+        preview_from_rows = package.prepare_multi_visual_bundle_preview(
+            None, source_category="unknown", consent_scope="this_local_export_only",
+            sample_sources=(), visual_projects=example_groups,
+        )
+        self.assertEqual(preview_from_rows.data, preview.data)
+        manifest = preview.manifest
+        self.assertEqual(manifest["version"], package.PACKAGE_V7)
+        self.assertEqual(manifest["package_schema"], package.LEARNING_BUNDLE_SCHEMA_V7)
+        self.assertEqual(manifest["counts"], {
+            "play_style": 0, "temporal": 0, "visual": 2, "visual_projects": 2,
+        })
+        self.assertEqual(manifest["visual_project_counts"], [
+            {"examples": 1, "labels": 1}, {"examples": 1, "labels": 1},
+        ])
+        self.assertTrue(all(set(count) == {"examples", "labels"}
+                            for count in manifest["visual_project_counts"]))
+        manifest_text = json.dumps(manifest)
+        for forbidden in ("project_id", "project_name", "file_name", "confirmed_label"):
+            self.assertNotIn(forbidden, manifest_text)
+        self.assertEqual([entry.name for entry in preview.entries], list(package.FILES))
+        self.assertEqual(preview.size_bytes, len(preview.data))
+        self.assertEqual(preview.sha256, hashlib.sha256(preview.data).hexdigest())
+        for entry in preview.entries:
+            content = entry.content_preview.encode("ascii")
+            self.assertEqual(len(content), entry.size_bytes)
+            self.assertEqual(hashlib.sha256(content).hexdigest(), entry.sha256)
+
+        expected_projects = tuple(
+            tuple(visual_teaching.visual_examples_from_dict(dataset))
+            for dataset in projects
+        )
+        loaded_from_bytes = package.load_learning_project_bytes(preview.data)
+        self.assertIsInstance(loaded_from_bytes, package.MultiVisualBundle)
+        self.assertIsNone(loaded_from_bytes.play_style)
+        self.assertIsNone(loaded_from_bytes.temporal_policy)
+        self.assertEqual(loaded_from_bytes.sample_sources, ())
+        self.assertEqual(loaded_from_bytes.temporal_indices, ())
+        self.assertEqual(loaded_from_bytes.visual_projects, expected_projects)
+        self.assertEqual(loaded_from_bytes.visual_projects[0][0].action, -0.5)
+        self.assertEqual(loaded_from_bytes.visual_projects[1][0].action, 0.5)
+        self.assertEqual(loaded_from_bytes.sample_count, 0)
+        self.assertFalse(loaded_from_bytes.ready)
+        self.assertEqual(loaded_from_bytes.provenance.source_category, "unknown")
+        self.assertEqual(loaded_from_bytes.provenance.package_version, 7)
+        self.assertEqual(loaded_from_bytes.provenance.third_party_dependencies, (
+            package.DependencyProvenance("Pillow", ("12.0.0",), 1),
+        ))
+
+        tampered_previews = (
+            replace(preview, data=b"unverified bytes"),
+            replace(preview, size_bytes=preview.size_bytes + 1),
+            replace(preview, entries=()),
+            replace(preview, _manifest_json="{}"),
+        )
+        for tampered in tampered_previews:
+            with self.assertRaises(ValueError):
+                package.save_package_preview(tampered, self.path)
+            self.assertFalse(self.path.exists())
+        package.save_package_preview(preview, self.path)
+        self.assertEqual(self.path.read_bytes(), preview.data)
+        loaded_from_path = package.load_learning_project(self.path)
+        self.assertIsInstance(loaded_from_path, package.MultiVisualBundle)
+        self.assertEqual(loaded_from_path.visual_projects, expected_projects)
+        with self.assertRaises(ValueError):
+            package.load_learning_bundle(self.path)
+        with self.assertRaises(FileExistsError):
+            package.save_package_preview(preview, self.path)
+        self.assertEqual(self.path.read_bytes(), preview.data)
+
+    def test_v7_mixed_bundle_rebuilds_play_style_temporal_and_preserves_visual_split(self):
+        rows, segments = self._temporal_demonstrations()
+        policy = package.PlayStyle()
+        for row in rows:
+            policy.record(*row)
+        self.assertTrue(policy.train())
+        quality = {
+            "schema": "shadowplayer-teach-quality/1",
+            "observations": len(rows),
+            "direction_labels": 16,
+            "merged_short_press_intervals": 0,
+            "merged_short_press_extra_taps": 0,
+            "ambiguous_skipped_intervals": 0,
+        }
+        policy.teach_quality = quality
+        temporal = TemporalImitation.fit(rows, segments)
+        sources = ("manual_keyboard",) * len(rows)
+        projects = self._separate_visual_projects()
+        preview = package.prepare_multi_visual_bundle_preview(
+            policy, source_category="manual_keyboard",
+            consent_scope="this_local_export_only", sample_sources=sources,
+            temporal_policy=temporal, temporal_indices=tuple(range(len(rows))),
+            visual_projects=projects,
+        )
+        self.assertEqual(preview.manifest["counts"], {
+            "play_style": len(rows), "temporal": len(rows),
+            "visual": 2, "visual_projects": 2,
+        })
+        self.assertEqual(preview.manifest["algorithms"]["visual_rebuild"], "visual-knn-v2")
+        self.assertEqual(preview.manifest["evaluation"],
+                         package._chronological_evaluation(list(policy.trained_samples())))
+        loaded = package.load_learning_project_bytes(preview.data)
+        self.assertIsInstance(loaded, package.MultiVisualBundle)
+        self.assertEqual(loaded.provenance.package_version, 7)
+        self.assertEqual(loaded.sample_count, policy.sample_count)
+        self.assertEqual(loaded.sample_sources, sources)
+        self.assertEqual(loaded.temporal_indices, tuple(range(len(rows))))
+        self.assertEqual(loaded.play_style.trained_samples(), policy.trained_samples())
+        self.assertEqual(loaded.teach_quality, quality)
+        self.assertEqual(loaded.visual_projects, tuple(
+            tuple(package._visual_dataset_functions()[1](dataset)) for dataset in projects
+        ))
+        self.assertEqual(loaded.temporal_policy.to_dict(), temporal.to_dict())
+
+    def test_v7_requires_two_nonempty_projects_and_caps_total_visual_rows(self):
+        from shadowplayer_worker import visual_teaching
+
+        projects = self._separate_visual_projects()
+        empty_project = visual_teaching.visual_examples_to_dict(())
+        for invalid in ((), projects[:1], (empty_project, projects[1])):
+            with self.subTest(project_count=len(invalid)):
+                with self.assertRaises(ValueError):
+                    package.prepare_multi_visual_bundle_preview(
+                        None, source_category="unknown", consent_scope="unknown",
+                        sample_sources=(), visual_projects=invalid,
+                    )
+        with self.assertRaisesRegex(ValueError, "consistent input form"):
+            package.prepare_multi_visual_bundle_preview(
+                None, source_category="unknown", consent_scope="unknown",
+                sample_sources=(),
+                visual_projects=(projects[0],
+                                 tuple(visual_teaching.visual_examples_from_dict(projects[1]))),
+            )
+
+        distant_rows = list(self._visual_examples(
+            2, input_sources=("keyboard", "keyboard")
+        ))
+        distant_rows[1] = replace(
+            distant_rows[1], normalized_region=(0.2, 0.2, 0.8, 0.8)
+        )
+        with self.assertRaisesRegex(ValueError, "region anchor"):
+            package.prepare_multi_visual_bundle_preview(
+                None, source_category="unknown", consent_scope="unknown",
+                sample_sources=(), visual_projects=(
+                    tuple(distant_rows),
+                    tuple(visual_teaching.visual_examples_from_dict(projects[1])),
+                ),
+            )
+
+        maximum_projects = (
+            visual_teaching.visual_examples_to_dict(self._visual_examples(256)),
+            visual_teaching.visual_examples_to_dict(self._visual_examples(256)),
+        )
+        maximum_preview = package.prepare_multi_visual_bundle_preview(
+            None, source_category="unknown", consent_scope="unknown",
+            sample_sources=(), visual_projects=maximum_projects,
+        )
+        self.assertLessEqual(maximum_preview.size_bytes, package.LEARNING_BUNDLE_LIMIT)
+        loaded = package.load_learning_project_bytes(maximum_preview.data)
+        self.assertEqual(tuple(len(project) for project in loaded.visual_projects), (256, 256))
+        self.assertEqual(maximum_preview.manifest["counts"]["visual"], 512)
+
+        over_limit_projects = (
+            maximum_projects[0],
+            visual_teaching.visual_examples_to_dict(self._visual_examples(257)),
+        )
+        with self.assertRaisesRegex(ValueError, "512 example limit"):
+            package.prepare_multi_visual_bundle_preview(
+                None, source_category="unknown", consent_scope="unknown",
+                sample_sources=(), visual_projects=over_limit_projects,
+            )
+        with self.assertRaisesRegex(ValueError, "Package too large"):
+            package._archive_bytes(b"{}", b"x" * package.LEARNING_BUNDLE_LIMIT,
+                                   limit=package.LEARNING_BUNDLE_LIMIT)
+
+    def test_v7_rejects_project_corruption_and_manifest_count_tampering(self):
+        projects = self._separate_visual_projects()
+        preview = package.prepare_multi_visual_bundle_preview(
+            None, source_category="unknown", consent_scope="this_local_export_only",
+            sample_sources=(), visual_projects=projects,
+        )
+        manifest_bytes, payload_bytes = package._read_archive(
+            preview.data, limit=package.LEARNING_BUNDLE_LIMIT
+        )
+        cases = []
+
+        payload = json.loads(payload_bytes.decode("ascii"))
+        payload["visual_projects"][0]["examples"][0]["feature"]["luma_grid"][0] = 999
+        cases.append(("feature-bounds", package._archive_bytes(
+            manifest_bytes, package._encode(payload), limit=package.LEARNING_BUNDLE_LIMIT
+        )))
+
+        payload = json.loads(payload_bytes.decode("ascii"))
+        del payload["visual_projects"][1]["example_schema"]
+        cases.append(("missing-project-schema", package._archive_bytes(
+            manifest_bytes, package._encode(payload), limit=package.LEARNING_BUNDLE_LIMIT
+        )))
+
+        payload = json.loads(payload_bytes.decode("ascii"))
+        payload["visual_projects"][0]["private_name"] = "must-not-be-accepted"
+        cases.append(("project-extra-field", package._archive_bytes(
+            manifest_bytes, package._encode(payload), limit=package.LEARNING_BUNDLE_LIMIT
+        )))
+
+        payload = json.loads(payload_bytes.decode("ascii"))
+        payload["visual_projects"][0] = payload["visual_projects"][0]["examples"]
+        cases.append(("wire-raw-rows", package._archive_bytes(
+            manifest_bytes, package._encode(payload), limit=package.LEARNING_BUNDLE_LIMIT
+        )))
+
+        payload = json.loads(payload_bytes.decode("ascii"))
+        payload["unexpected"] = "not-allowed"
+        cases.append(("payload-extra-field", package._archive_bytes(
+            manifest_bytes, package._encode(payload), limit=package.LEARNING_BUNDLE_LIMIT
+        )))
+
+        manifest = json.loads(manifest_bytes.decode("ascii"))
+        manifest["counts"]["visual_projects"] = True
+        cases.append(("strict-integer-count", package._archive_bytes(
+            package._encode(manifest), payload_bytes, limit=package.LEARNING_BUNDLE_LIMIT
+        )))
+
+        manifest = json.loads(manifest_bytes.decode("ascii"))
+        manifest["visual_project_counts"][0]["project_id"] = "not-allowed"
+        cases.append(("no-project-identifiers", package._archive_bytes(
+            package._encode(manifest), payload_bytes, limit=package.LEARNING_BUNDLE_LIMIT
+        )))
+
+        for name, data in cases:
+            with self.subTest(name=name):
+                with self.assertRaises(ValueError):
+                    package.load_learning_project_bytes(data)
+
+        from shadowplayer_worker import visual_teaching
+        rows = self._visual_examples(2, input_sources=("keyboard", "keyboard"))
+        one_multi_row_project = visual_teaching.visual_examples_to_dict(rows)
+        anchor_preview = package.prepare_multi_visual_bundle_preview(
+            None, source_category="unknown", consent_scope="unknown",
+            sample_sources=(), visual_projects=(one_multi_row_project, projects[1]),
+        )
+        anchor_manifest, anchor_payload_bytes = package._read_archive(
+            anchor_preview.data, limit=package.LEARNING_BUNDLE_LIMIT
+        )
+        anchor_payload = json.loads(anchor_payload_bytes.decode("ascii"))
+        anchor_payload["visual_projects"][0]["examples"][1][
+            "normalized_region"
+        ] = [0.2, 0.2, 0.8, 0.8]
+        damaged_anchor = package._archive_bytes(
+            anchor_manifest, package._encode(anchor_payload),
+            limit=package.LEARNING_BUNDLE_LIMIT,
+        )
+        with self.assertRaisesRegex(ValueError, "region anchor"):
+            package.load_learning_project_bytes(damaged_anchor)
+
+        document = json.loads(manifest_bytes.decode("ascii"))
+        document["version"] = 8
+        incompatible = package._archive_bytes(
+            package._encode(document), payload_bytes, limit=package.LEARNING_BUNDLE_LIMIT
+        )
+        with self.assertRaises(ValueError):
+            package.load_learning_project_bytes(incompatible)
+
+    def test_v7_visual_import_does_not_fit_or_activate_a_model(self):
+        from shadowplayer_worker.visual_teaching import VisualTeachingModel
+
+        preview = package.prepare_multi_visual_bundle_preview(
+            None, source_category="unknown", consent_scope="unknown",
+            sample_sources=(), visual_projects=self._separate_visual_projects(),
+        )
+        with patch.object(VisualTeachingModel, "fit", side_effect=AssertionError("fit called")):
+            loaded = package.load_learning_project_bytes(preview.data)
+        self.assertIsInstance(loaded, package.MultiVisualBundle)
+        self.assertFalse(loaded.ready)
+        self.assertIsNone(loaded.play_style)
+        self.assertIsNone(loaded.temporal_policy)
+
     def test_learning_project_malformed_archives_normalize_to_value_error(self):
         preview = package.prepare_learning_bundle_preview(
             None, source_category="unknown", consent_scope="this_local_export_only",
@@ -1068,3 +1368,5 @@ class PackageTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+# Signature: OpenAI-Codex_beta_package

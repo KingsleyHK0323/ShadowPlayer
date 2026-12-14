@@ -34,13 +34,16 @@ from shadowplayer_worker.scope_preview import (
     load_app_preferences, monitor_snapshot,
     page_transition_actions, parse_startup_options, save_app_preferences,
     save_monitor_log, selection, snapshot, window_presentation, accepted_label_not_added,
+    refresh_visual_review_safely, run_recent_project_update_safely,
     review_context_is_current, AnalysisSession, OneShotSendGate, ScopeCheckLoop,
     selection_outward, format_package_preview, analyze_retained_scope,
+    prepare_monitor_log_bytes,
     format_analysis, format_model_action,
 )
 from shadowplayer_worker.learning_package import (
     load_package, save_package, prepare_package_preview, save_package_preview,
-    prepare_learning_bundle_preview, load_learning_project_bytes,
+    prepare_learning_bundle_preview, prepare_multi_visual_bundle_preview,
+    load_learning_project_bytes,
 )
 from shadowplayer_worker.play_style import PlayStyle
 from shadowplayer_worker.visual_teaching import VisualExample, VisualFeature
@@ -126,6 +129,47 @@ class ScopeTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(ValueError, "non-empty"):
             selection_outward((10, 10), (10, 91), (333, 187), (640, 360))
+
+    def test_visual_teaching_region_uses_inward_pixels_while_masks_use_outward_pixels(self):
+        preview_size = (420, 157)
+        source_size = (684, 256)
+        start, end = (31, 17), (142, 88)
+        self.assertEqual(selection(start, end, preview_size, source_size), (51, 28, 231, 143))
+        self.assertEqual(
+            selection((142, 88), (31, 17), preview_size, source_size),
+            (51, 28, 231, 143),
+        )
+        self.assertEqual(
+            selection_outward(start, end, preview_size, source_size),
+            (50, 27, 232, 144),
+        )
+        self.assertEqual(
+            selection_outward(end, start, preview_size, source_size),
+            (50, 27, 232, 144),
+        )
+        source = Path(__file__).resolve().parents[2] / "src" / "python" / "shadowplayer_worker" / "scope_preview.py"
+        module = ast.parse(source.read_text(encoding="utf-8"))
+        main = next(node for node in module.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        nested = {node.name: node for node in ast.walk(main)
+                  if isinstance(node, ast.FunctionDef)}
+        finish = nested["finish"]
+        visual_branch = next(node for node in ast.walk(finish)
+                             if isinstance(node, ast.If)
+                             and isinstance(node.test, ast.Name)
+                             and node.test.id == "visual_region_mode")
+        self.assertTrue(any(
+            isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+            and node.func.id == "selection"
+            for node in ast.walk(visual_branch)
+        ))
+        mapper = next(node for node in ast.walk(finish)
+                      if isinstance(node, ast.Assign)
+                      and any(isinstance(target, ast.Name) and target.id == "mapper"
+                              for target in node.targets))
+        self.assertIsInstance(mapper.value, ast.IfExp)
+        self.assertEqual(mapper.value.body.id, "selection_outward")
+        self.assertEqual(mapper.value.orelse.id, "selection")
 
     def test_drag_clamped_to_source(self):
         self.assertEqual(selection((-1, -2), (300, 300), (200, 100), (400, 200)), (0, 0, 400, 200))
@@ -479,6 +523,44 @@ class ScopeTests(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 save_monitor_log(path, ["replacement"], ())
             self.assertEqual(path.read_bytes(), before)
+
+    def test_monitor_log_preview_uses_frozen_bytes_and_reports_exact_digest(self):
+        review = ReviewRecord(
+            "left", True, "accepted", 0.9, "align", "local", "ollama_local",
+            "synthetic-model", False,
+        )
+        live_events = ["preview started"]
+        frozen_events = tuple(live_events)
+        frozen_reviews = (review,)
+        payload = prepare_monitor_log_bytes(frozen_events, frozen_reviews)
+        digest = hashlib.sha256(payload).hexdigest()
+        self.assertEqual(len(payload), len(prepare_monitor_log_bytes(frozen_events, frozen_reviews)))
+        self.assertEqual(digest, hashlib.sha256(payload).hexdigest())
+        self.assertEqual(len(json.loads(payload.decode("utf-8"))["events"]), 1)
+        self.assertEqual(len(json.loads(payload.decode("utf-8"))["ai_reviews"]), 1)
+
+        live_events.append("changed during preview")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "monitor.json"
+            verified_storage.write_verified_exclusive(path, payload)
+            self.assertEqual(path.read_bytes(), payload)
+            self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), digest)
+        self.assertEqual(json.loads(payload.decode("utf-8"))["events"], ["preview started"])
+
+        source = Path(__file__).resolve().parents[2] / "src" / "python" / "shadowplayer_worker" / "scope_preview.py"
+        module = ast.parse(source.read_text(encoding="utf-8"))
+        main = next(node for node in module.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        nested = {node.name: node for node in ast.walk(main)
+                  if isinstance(node, ast.FunctionDef)}
+        exporter = nested["export_selected"]
+        exporter_source = ast.unparse(exporter)
+        self.assertIn("prepare_monitor_log_bytes", exporter_source)
+        self.assertIn("hashlib.sha256(log_bytes).hexdigest()", exporter_source)
+        self.assertIn("write_verified_exclusive(log_path, log_bytes)", exporter_source)
+        self.assertNotIn("save_monitor_log(", exporter_source)
+        self.assertIn("The learning ZIP was saved. The JSON log was not added", exporter_source)
+        self.assertIn("current_configured_secrets()", exporter_source)
 
     def test_monitor_log_rejects_unbounded_entries(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1421,6 +1503,192 @@ class ScopeTests(unittest.TestCase):
             format_visual_bundle_preview(plan, changed)
         self.assertEqual(format_visual_example_action(None, "no_action"), "No action label")
         self.assertIn("Explicit neutral 0.000", format_visual_example_action(0.0, "keyboard"))
+
+    def test_visual_v6_v7_previews_accept_unrelated_labels_with_configured_secrets(self):
+        feature = VisualFeature(
+            luma_grid=(100,) * 384,
+            chroma_grid=(60, 60) * 24,
+            aspect_ratio_milli=1000,
+            mean_luminance_q255=100,
+            contrast_q255=20,
+        )
+        bounds = (0.1, 0.2, 0.3, 0.4)
+        rows = tuple(
+            VisualExample(
+                example_id=index,
+                feature=feature,
+                label_id=1 if index < 3 else 2,
+                confirmed_label="Menu" if index < 3 else "Play",
+                relative_time_ms=0,
+                segment_id=index,
+                action=None,
+                normalized_region=bounds,
+                input_source="no_action",
+            )
+            for index in range(1, 5)
+        )
+        marker = "synthetic_configured_key_91"
+        v6_plan = prepare_learning_bundle_preview(
+            None, source_category="unknown", consent_scope="this_local_export_only",
+            sample_sources=(), visual_examples=rows,
+        )
+        self.assertIn(
+            "Labels: Menu, Play",
+            format_visual_bundle_preview(
+                v6_plan, rows, configured_secrets=(marker,),
+            ),
+        )
+        v6_loaded = load_learning_project_bytes(v6_plan.data)
+        self.assertIn(
+            "Visual labels: Menu, Play",
+            format_learning_candidate_preview(
+                v6_loaded, "safe-v6.zip", "PlayStyle",
+                configured_secrets=(marker,),
+            ),
+        )
+
+        v7_projects = (rows, rows)
+        v7_plan = prepare_multi_visual_bundle_preview(
+            None, source_category="unknown", consent_scope="this_local_export_only",
+            sample_sources=(), visual_projects=v7_projects,
+        )
+        v7_preview = format_visual_bundle_preview(
+            v7_plan, v7_projects, configured_secrets=(marker,),
+        )
+        self.assertIn("Visual project 1:", v7_preview)
+        self.assertIn("labels Menu, Play", v7_preview)
+        v7_loaded = load_learning_project_bytes(v7_plan.data)
+        self.assertIn(
+            "Visual project 1: 4 reviewed row(s), 2 confirmed label(s)",
+            format_learning_candidate_preview(
+                v7_loaded, "safe-v7.zip", "PlayStyle",
+                configured_secrets=(marker,),
+            ),
+        )
+
+    def test_visual_import_aborts_if_scope_clear_cannot_refresh_review_rows(self):
+        calls = []
+
+        def failing_review_insert():
+            calls.append("insert")
+            raise RuntimeError("synthetic widget failure")
+
+        self.assertFalse(refresh_visual_review_safely(failing_review_insert))
+        self.assertEqual(calls, ["insert"])
+        self.assertTrue(refresh_visual_review_safely(lambda: calls.append("refreshed")))
+        self.assertEqual(calls[-1], "refreshed")
+
+        source = Path(__file__).resolve().parents[2] / "src" / "python" / "shadowplayer_worker" / "scope_preview.py"
+        module = ast.parse(source.read_text(encoding="utf-8"))
+        main = next(node for node in module.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        nested = {node.name: node for node in ast.walk(main)
+                  if isinstance(node, ast.FunctionDef)}
+
+        stop = nested["stop_visual_teaching"]
+        stop_source = ast.unparse(stop)
+        self.assertIn("refresh_visual_review_safely(render_visual_examples)", stop_source)
+        guarded_render_line = next(
+            node.lineno for node in ast.walk(stop)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+            and node.func.id == "refresh_visual_review_safely"
+        )
+        for required in ("clear_region_selection", "_release_visual_inputs"):
+            self.assertLess(
+                max(node.lineno for node in ast.walk(stop)
+                    if isinstance(node, ast.Call)
+                    and ((isinstance(node.func, ast.Attribute) and node.func.attr == required)
+                         or (isinstance(node.func, ast.Name) and node.func.id == required))),
+                guarded_render_line,
+            )
+        consent_lines = [node.lineno for node in ast.walk(stop)
+                         if isinstance(node, ast.Call)
+                         and isinstance(node.func, ast.Attribute)
+                         and node.func.attr == "set"
+                         and isinstance(node.func.value, ast.Name)
+                         and node.func.value.id == "visual_teach_consent"]
+        self.assertTrue(consent_lines)
+        self.assertLess(max(consent_lines), guarded_render_line)
+
+        clear = nested["clear"]
+        self.assertIn("return visual_cleanup_ok", ast.unparse(clear))
+        clear_calls = [node for node in ast.walk(clear) if isinstance(node, ast.Call)]
+        for name in ("stop_visual_teaching", "stop_monitoring", "invalidate_analysis"):
+            self.assertTrue(any(
+                isinstance(node.func, ast.Name) and node.func.id == name
+                for node in clear_calls
+            ))
+
+        loader = nested["load_visual_project"]
+        loader_calls = [node for node in ast.walk(loader) if isinstance(node, ast.Call)]
+        clear_calls = [node for node in loader_calls
+                       if isinstance(node.func, ast.Name) and node.func.id == "clear"]
+        install = next(node for node in loader_calls
+                       if isinstance(node.func, ast.Name)
+                       and node.func.id == "_install_visual_import")
+        self.assertEqual(len(clear_calls), 1)
+        self.assertLess(clear_calls[0].lineno, install.lineno)
+        self.assertTrue(any(
+            isinstance(node, ast.If)
+            and any(isinstance(child, ast.Call) and isinstance(child.func, ast.Name)
+                    and child.func.id == "clear" for child in ast.walk(node.test))
+            and any(isinstance(child, ast.Raise) for child in ast.walk(node))
+            for node in ast.walk(loader)
+        ))
+        self.assertIn("Load visual rows", ast.unparse(main))
+        self.assertIn("Load visual learning bundle", ast.unparse(loader))
+        self.assertIn("Teaching consent was revoked before file access", ast.unparse(loader))
+
+    def test_recent_project_ui_and_preference_failures_do_not_abort_exports(self):
+        feedback = Mock()
+        ok, result = run_recent_project_update_safely(
+            lambda: (_ for _ in ()).throw(RuntimeError("synthetic path failure")),
+            lambda: feedback.set("Recent link warning without a path."),
+        )
+        self.assertFalse(ok)
+        self.assertIsNone(result)
+        feedback.set.assert_called_once_with("Recent link warning without a path.")
+        self.assertNotIn("synthetic path failure", repr(feedback.set.call_args))
+        self.assertEqual(run_recent_project_update_safely(lambda: 7, lambda: None), (True, 7))
+
+        source = Path(__file__).resolve().parents[2] / "src" / "python" / "shadowplayer_worker" / "scope_preview.py"
+        module = ast.parse(source.read_text(encoding="utf-8"))
+        main = next(node for node in module.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        nested = {node.name: node for node in ast.walk(main)
+                  if isinstance(node, ast.FunctionDef)}
+        recorder = nested["record_recent_project"]
+        recorder_source = ast.unparse(recorder)
+        self.assertEqual(recorder_source.count("run_recent_project_update_safely"), 2)
+        self.assertIn("render_recent_projects", recorder_source)
+        self.assertIn("save_app_preferences", recorder_source)
+        self.assertNotIn("str(error)", recorder_source)
+        feedback_text = [arg.value for call in ast.walk(recorder)
+                         if isinstance(call, ast.Call)
+                         and isinstance(call.func, ast.Attribute)
+                         and call.func.attr == "set"
+                         for arg in call.args
+                         if isinstance(arg, ast.Constant) and isinstance(arg.value, str)]
+        self.assertTrue(feedback_text)
+        self.assertTrue(all("path" not in text.casefold() for text in feedback_text))
+
+        exporter = nested["export_selected"]
+        calls = [node for node in ast.walk(exporter) if isinstance(node, ast.Call)]
+        append_zip = next(node for node in calls
+                          if isinstance(node.func, ast.Attribute)
+                          and node.func.attr == "append"
+                          and len(node.args) == 1
+                          and isinstance(node.args[0], ast.Constant)
+                          and node.args[0].value == "learning ZIP")
+        record = next(node for node in calls
+                      if isinstance(node.func, ast.Name)
+                      and node.func.id == "record_recent_project")
+        log_write = next(node for node in calls
+                         if isinstance(node.func, ast.Name)
+                         and node.func.id == "write_verified_exclusive")
+        self.assertLess(append_zip.lineno, record.lineno)
+        self.assertLess(record.lineno, log_write.lineno)
+        self.assertIn("The learning ZIP was saved. The JSON log was not added", ast.unparse(exporter))
 
     def test_monitor_scroll_container_and_ttk_checkbox_options_are_static_safe(self):
         source = Path(__file__).resolve().parents[2] / "src" / "python" / "shadowplayer_worker" / "scope_preview.py"

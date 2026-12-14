@@ -1,7 +1,8 @@
-"""Offline tests for bounded local learning-workspace operations. OpenAI-Codex."""
+"""Offline tests for bounded local learning-workspace operations. OpenAI-Codex_beta_workspace."""
 
 import hashlib
 import ast
+import io
 import json
 import os
 from pathlib import Path
@@ -52,6 +53,7 @@ from shadowplayer_worker import learning_workspace_drop as drop_api
 from shadowplayer_worker import verified_storage
 from shadowplayer_worker.learning_workspace_ui import LearningWorkspacePanel
 from shadowplayer_worker.scope_preview import append_bounded_log
+from shadowplayer_worker.visual_teaching import VisualExample, VisualFeature
 
 
 class LearningWorkspaceTests(unittest.TestCase):
@@ -61,6 +63,43 @@ class LearningWorkspaceTests(unittest.TestCase):
         self.base = Path(self.temp.name)
         self.root = self.base / "game-data"
         self.root.mkdir()
+
+    def _visual_feature(self):
+        return VisualFeature(
+            (80,) * 384, (80, 40) * 24, 1000, 100, 20, None,
+        )
+
+    def _visual_projects(self):
+        feature = self._visual_feature()
+        region = (0.1, 0.1, 0.2, 0.2)
+        return (
+            (
+                VisualExample(1, feature, 1, "occupied", 0, 1, -1.0, region, "keyboard"),
+                VisualExample(2, feature, 2, "empty", 50, 1, 0.0, region, "keyboard"),
+            ),
+            (
+                VisualExample(1, feature, 1, "open", 0, 1, 1.0, region, "keyboard"),
+                VisualExample(2, feature, 1, "open", 50, 1, 1.0, region, "keyboard"),
+            ),
+        )
+
+    def _trained_workspace_policy(self):
+        policy = package.PlayStyle()
+        for index in range(20):
+            action = -1 if index < 10 else 1
+            policy.record(index / 20, (index % 4) * 20, (index % 3) * 15, action)
+        self.assertTrue(policy.train())
+        return policy
+
+    def _v7_preview(self):
+        sources = ("manual_keyboard",) * 20
+        return package.prepare_multi_visual_bundle_preview(
+            self._trained_workspace_policy(),
+            source_category="manual_keyboard",
+            consent_scope="this_local_export_only",
+            sample_sources=sources,
+            visual_projects=self._visual_projects(),
+        )
 
     def test_root_and_path_boundary_checks(self):
         self.assertEqual(normalize_root(self.root), self.root.resolve())
@@ -1034,6 +1073,210 @@ class LearningWorkspaceTests(unittest.TestCase):
         self.assertIn("continuous action range -0.750 to +0.400", description)
         self.assertIn("relative elapsed seconds", description)
         self.assertNotIn("no timestamp is recorded", description)
+
+    def test_v7_multi_visual_integrity_counts_and_inspection_keep_projects_separate(self):
+        preview = self._v7_preview()
+        self.assertEqual(preview.manifest["package_schema"], "shadowplayer-learning-bundle/7")
+        self.assertEqual(preview.manifest["counts"]["play_style"], 20)
+        self.assertEqual(preview.manifest["counts"]["visual"], 4)
+        self.assertEqual(preview.manifest["counts"]["visual_projects"], 2)
+        self.assertEqual(
+            preview.manifest["visual_project_counts"],
+            [{"examples": 2, "labels": 2}, {"examples": 2, "labels": 1}],
+        )
+        self.assertEqual(len(preview.entries), 2)
+        path = self.root / "multi-visual-v7.zip"
+        path.write_bytes(preview.data)
+
+        loader = workspace_api._load_learning_package
+        with patch.object(workspace_api, "_load_learning_package", wraps=loader) as load_once:
+            report = check_file_integrity(self.root, path)
+        load_once.assert_called_once()
+        self.assertEqual(load_once.call_args.args[1], preview.data)
+        self.assertEqual(path.read_bytes(), preview.data)
+        self.assertTrue(report["valid"], report["issues"])
+        self.assertEqual(report["record_count"], 20)
+        model = report["model"]
+        self.assertEqual(model["package_version"], 7)
+        self.assertEqual(model["sample_count"], 20)
+        self.assertEqual(model["visual_example_count"], 4)
+        self.assertEqual(model["visual_project_count"], 2)
+        self.assertEqual(model["visual_label_count"], 3)
+        self.assertEqual(
+            model["visual_project_counts"], preview.manifest["visual_project_counts"],
+        )
+        self.assertEqual(
+            model["visual_action_counts"],
+            {"unlabeled": 0, "left": 1, "neutral": 1, "right": 2},
+        )
+        self.assertEqual(model["temporal_sample_count"], 0)
+        summary = summarize_workspace(self.root)
+        self.assertEqual(summary["model_samples"], 20)
+        self.assertEqual(summary["visual_examples"], 4)
+        self.assertEqual(summary["visual_datasets"], 0)
+        self.assertEqual(summary["visual_projects"], 2)
+        self.assertEqual(summary["visual_labels"], 3)
+
+        class Value:
+            def set(self, value):
+                self.value = value
+
+        panel = object.__new__(LearningWorkspacePanel)
+        panel._selected_view = lambda: (self.root, path, False)
+        panel._key = lambda candidate: str(candidate)
+        panel.documents = {}
+        panel.details_var = Value()
+        statuses = []
+        panel._set_status = statuses.append
+        with patch.object(workspace_api, "check_file_integrity", return_value=report):
+            panel.inspect_selected()
+        details = panel.details_var.value
+        self.assertIn("Visual project 1: 2 example(s), 2 confirmed label(s).", details)
+        self.assertIn("Visual project 2: 2 example(s), 1 confirmed label(s).", details)
+        self.assertIn("without replacing the active in-memory model", details)
+        self.assertEqual(statuses, [f"Inspected {path.name} without changing it."])
+
+    def test_v6_visual_bundle_is_one_packaged_dataset_not_one_region_project(self):
+        examples = (
+            VisualExample(1, self._visual_feature(), 1, "target", 0, 1, None,
+                          (0.1, 0.1, 0.2, 0.2), "no_action"),
+            VisualExample(2, self._visual_feature(), 1, "target", 50, 1, None,
+                          (0.1, 0.1, 0.2, 0.2), "no_action"),
+        )
+        preview = package.prepare_learning_bundle_preview(
+            None, source_category="unknown", consent_scope="this_local_export_only",
+            sample_sources=(), visual_examples=examples,
+        )
+        path = self.root / "visual-v6.zip"
+        path.write_bytes(preview.data)
+        report = check_file_integrity(self.root, path)
+        self.assertTrue(report["valid"], report["issues"])
+        model = report["model"]
+        self.assertEqual(model["package_version"], 6)
+        self.assertEqual(model["visual_project_count"], 1)
+        self.assertEqual(model["visual_project_counts"], [{"examples": 2, "labels": 1}])
+
+        multi_anchor_rows = (
+            VisualExample(1, self._visual_feature(), 1, "target", 0, 1, None,
+                          (0.1, 0.1, 0.2, 0.2), "no_action"),
+            VisualExample(2, self._visual_feature(), 1, "target", 50, 1, None,
+                          (0.7, 0.7, 0.9, 0.9), "no_action"),
+        )
+        legacy_v6 = SimpleNamespace(
+            play_style=None, visual_examples=multi_anchor_rows, temporal_policy=None,
+            sample_sources=(), temporal_indices=(),
+            provenance=SimpleNamespace(
+                source_category="unknown", consent_scope="this_local_export_only",
+                algorithms=(), package_version=6,
+            ),
+        )
+        legacy_path = self.root / "legacy-multi-anchor-v6.zip"
+        legacy_path.write_bytes(b"synthetic legacy v6 bytes")
+        with patch.object(workspace_api, "_load_learning_package", return_value=legacy_v6):
+            legacy_report = check_file_integrity(self.root, legacy_path)
+        self.assertTrue(legacy_report["valid"], legacy_report["issues"])
+        self.assertEqual(legacy_report["model"]["visual_project_count"], 1)
+        self.assertEqual(
+            legacy_report["model"]["visual_project_counts"],
+            [{"examples": 2, "labels": 1}],
+        )
+
+        class Value:
+            def set(self, value):
+                self.value = value
+
+        panel = object.__new__(LearningWorkspacePanel)
+        panel._selected_view = lambda: (self.root, legacy_path, False)
+        panel._key = lambda candidate: str(candidate)
+        panel.documents = {}
+        panel.details_var = Value()
+        panel._set_status = lambda _value: None
+        with patch.object(workspace_api, "check_file_integrity", return_value=legacy_report):
+            panel.inspect_selected()
+        self.assertIn("Packaged visual dataset 1: 2 example(s), 1 confirmed label(s).",
+                      panel.details_var.value)
+        self.assertIn("Import may separate a v6 dataset into region projects by normalized region.",
+                      panel.details_var.value)
+        self.assertNotIn("1 region project(s)", panel.details_var.value)
+
+        loader = workspace_api._load_learning_package
+        def load_with_legacy_fixture(candidate, data=None):
+            if Path(candidate).name == legacy_path.name:
+                return legacy_v6
+            return loader(candidate, data)
+
+        with patch.object(workspace_api, "_load_learning_package", side_effect=load_with_legacy_fixture):
+            summary = summarize_workspace(self.root)
+        self.assertEqual(summary["visual_datasets"], 2)
+        self.assertEqual(summary["visual_projects"], 0)
+        self.assertEqual(summary["visual_labels"], 2)
+
+    def test_rejected_v7_project_keeps_zip_bytes_and_invalidates_the_whole_report(self):
+        preview = self._v7_preview()
+        with package.ZipFile(io.BytesIO(preview.data)) as archive:
+            manifest = archive.read("manifest.json")
+            payload = json.loads(archive.read("samples.json").decode("ascii"))
+        payload["visual_projects"][1]["examples"].clear()
+        damaged_payload = package._encode(payload)
+        damaged = package._archive_bytes(
+            manifest, damaged_payload, limit=package.LEARNING_BUNDLE_LIMIT,
+        )
+        path = self.root / "corrupt-second-visual-project.zip"
+        path.write_bytes(damaged)
+        original = path.read_bytes()
+        report = check_file_integrity(self.root, path)
+        self.assertFalse(report["valid"])
+        self.assertIsNone(report["model"])
+        self.assertTrue(any("Visual projects cannot be empty" in issue for issue in report["issues"]))
+        self.assertEqual(path.read_bytes(), original)
+
+    def test_details_report_is_bounded_readonly_scrollable_and_project_scoped(self):
+        source = (Path(__file__).resolve().parents[2] / "src" / "python" / "shadowplayer_worker" / "learning_workspace_ui.py").read_text(encoding="utf-8")
+        self.assertIn("height=7, wrap=\"word\", state=\"disabled\", takefocus=True", source)
+        self.assertIn("details_scroll = ttk.Scrollbar", source)
+        self.assertIn('bind("<KeyPress>", self._details_keypress)', source)
+        self.assertIn('bind("<MouseWheel>", self._details_mousewheel)', source)
+        self.assertIn('"Packaged visual dataset"', source)
+        self.assertIn('"Visual project"', source)
+        self.assertIn("Import may separate a v6 dataset into region projects by normalized region.", source)
+
+        class View:
+            def __init__(self):
+                self.scrolls = []
+                self.positions = []
+                self.focus_moves = []
+
+            def tk_focusNext(self):
+                return FocusTarget(self, "next")
+
+            def tk_focusPrev(self):
+                return FocusTarget(self, "previous")
+
+            def yview_scroll(self, units, _kind):
+                self.scrolls.append(units)
+
+            def yview_moveto(self, fraction):
+                self.positions.append(fraction)
+
+        class FocusTarget:
+            def __init__(self, owner, direction):
+                self.owner = owner
+                self.direction = direction
+
+            def focus_set(self):
+                self.owner.focus_moves.append(self.direction)
+
+        panel = object.__new__(LearningWorkspacePanel)
+        panel.details_text = View()
+        self.assertEqual(panel._details_keypress(SimpleNamespace(keysym="Down", state=0)), "break")
+        self.assertEqual(panel._details_keypress(SimpleNamespace(keysym="Prior", state=0)), "break")
+        self.assertEqual(panel._details_keypress(SimpleNamespace(keysym="Home", state=0)), "break")
+        self.assertEqual(panel._details_keypress(SimpleNamespace(keysym="End", state=0)), "break")
+        self.assertEqual(panel._details_keypress(SimpleNamespace(keysym="Tab", state=0)), "break")
+        self.assertEqual(panel._details_keypress(SimpleNamespace(keysym="Tab", state=1)), "break")
+        self.assertEqual(panel.details_text.scrolls, [1, -6])
+        self.assertEqual(panel.details_text.positions, [0, 1])
+        self.assertEqual(panel.details_text.focus_moves, ["next", "previous"])
 
     def test_monitor_log_auxiliary_entries_obey_the_same_200_line_cap(self):
         lines = [f"existing {index}" for index in range(200)]

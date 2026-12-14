@@ -1,4 +1,4 @@
-"""Safe local file operations for explicitly selected learning workspaces. OpenAI-Codex."""
+"""Safe local file operations for explicitly selected learning workspaces. OpenAI-Codex_beta_workspace."""
 
 from __future__ import annotations
 
@@ -1510,35 +1510,35 @@ def model_algorithm(model, samples=None, temporal_model=_TEMPORAL_UNSET):
     return algorithm
 
 
-def _visual_example_summary(examples):
-    """Summarize data-only visual rows without fitting or activating a model."""
-    rows = tuple(examples)
-    if not rows:
-        return {
-            "example_count": 0,
-            "project_count": 0,
-            "label_count": 0,
-            "action_counts": {"unlabeled": 0, "left": 0, "neutral": 0, "right": 0},
-        }
-    if __package__:
-        from .visual_teaching_session import group_visual_examples
-    else:
-        from visual_teaching_session import group_visual_examples
+def _visual_projects_summary(projects):
+    """Summarize each independent visual dataset without fitting or flattening it."""
     action_counts = {"unlabeled": 0, "left": 0, "neutral": 0, "right": 0}
-    for row in rows:
-        action = row.action
-        if action is None:
-            action_counts["unlabeled"] += 1
-        elif action < 0:
-            action_counts["left"] += 1
-        elif action > 0:
-            action_counts["right"] += 1
-        else:
-            action_counts["neutral"] += 1
+    project_counts = []
+    example_count = 0
+    label_count = 0
+    for project in projects:
+        rows = tuple(project)
+        if not rows:
+            raise WorkspaceError("A visual project in the learning ZIP is empty")
+        labels = {row.label_id for row in rows}
+        project_counts.append({"examples": len(rows), "labels": len(labels)})
+        example_count += len(rows)
+        label_count += len(labels)
+        for row in rows:
+            action = row.action
+            if action is None:
+                action_counts["unlabeled"] += 1
+            elif action < 0:
+                action_counts["left"] += 1
+            elif action > 0:
+                action_counts["right"] += 1
+            else:
+                action_counts["neutral"] += 1
     return {
-        "example_count": len(rows),
-        "project_count": len(group_visual_examples(rows)),
-        "label_count": len({row.label_id for row in rows}),
+        "example_count": example_count,
+        "project_count": len(project_counts),
+        "label_count": label_count,
+        "project_counts": project_counts,
         "action_counts": action_counts,
     }
 
@@ -1595,9 +1595,13 @@ def check_file_integrity(
         model, "package_version",
         getattr(getattr(model, "provenance", None), "package_version", None),
     )
-    if package_version == 6:
+    if package_version in (6, 7):
         policy = model.play_style
-        visual_examples = tuple(model.visual_examples)
+        if package_version == 6:
+            visual_examples = tuple(model.visual_examples)
+            visual_projects = (visual_examples,) if visual_examples else ()
+        else:
+            visual_projects = tuple(tuple(project) for project in model.visual_projects)
         temporal_model = model.temporal_policy
         provenance = model.provenance
         source_category = provenance.source_category
@@ -1608,7 +1612,7 @@ def check_file_integrity(
         teach_quality = getattr(policy, "teach_quality", None) if policy is not None else None
     else:
         policy = model.model if hasattr(model, "model") else model
-        visual_examples = ()
+        visual_projects = ()
         temporal_model = getattr(model, "temporal_model", None)
         source_category = getattr(model, "source_category", "unknown")
         consent_scope = getattr(model, "consent_scope", "unknown")
@@ -1621,8 +1625,8 @@ def check_file_integrity(
     source_counts = None
     if isinstance(sample_sources, tuple):
         source_counts = {category: sample_sources.count(category) for category in sorted(set(sample_sources))}
-    visual_summary = _visual_example_summary(visual_examples)
-    if package_version != 6:
+    visual_summary = _visual_projects_summary(visual_projects)
+    if package_version not in (6, 7):
         algorithm = model_algorithm(policy, samples, temporal_model)
     result["valid"] = True
     result["record_count"] = len(samples)
@@ -1632,7 +1636,7 @@ def check_file_integrity(
         "time_basis": {
             "signal_catch": "elapsed_seconds_relative_to_first_row",
             "visual": "relative_milliseconds_within_segment",
-        } if package_version == 6 else "elapsed_seconds_relative_to_first_row",
+        } if package_version in (6, 7) else "elapsed_seconds_relative_to_first_row",
         "ready": bool(policy is not None and policy.ready),
         "sample_count": policy.sample_count if policy is not None else 0,
         **action_summary,
@@ -1644,14 +1648,15 @@ def check_file_integrity(
         "visual_example_count": visual_summary["example_count"],
         "visual_project_count": visual_summary["project_count"],
         "visual_label_count": visual_summary["label_count"],
+        "visual_project_counts": visual_summary["project_counts"],
         "visual_action_counts": visual_summary["action_counts"],
         "visual_model_status": (
-            "data_only_not_activated" if visual_examples else "not_included"
+            "data_only_not_activated" if visual_summary["example_count"] else "not_included"
         ),
         "temporal_status": (
             "included" if temporal_model is not None else
             "not_included" if package_version == 5 else
-            "not_included" if package_version == 6 else
+            "not_included" if package_version in (6, 7) else
             "not_available_in_legacy_format"
         ),
         "temporal_sample_count": len(getattr(model, "temporal_indices", ())),
@@ -1690,7 +1695,9 @@ def summarize_workspace(
         "model_continuous_action_min": None,
         "model_continuous_action_max": None,
         "visual_examples": 0,
+        "visual_datasets": 0,
         "visual_projects": 0,
+        "visual_labels": 0,
         "bytes_scanned": 0,
         "skipped_files": 0,
         "truncated": listing.truncated,
@@ -1726,7 +1733,11 @@ def summarize_workspace(
             result["valid_models"] += 1
             result["model_samples"] += report["record_count"]
             result["visual_examples"] += report["model"]["visual_example_count"]
-            result["visual_projects"] += report["model"]["visual_project_count"]
+            result["visual_labels"] += report["model"]["visual_label_count"]
+            if report["model"]["package_version"] == 6:
+                result["visual_datasets"] += report["model"]["visual_project_count"]
+            elif report["model"]["package_version"] == 7:
+                result["visual_projects"] += report["model"]["visual_project_count"]
             for action, count in report["model"]["action_counts"].items():
                 result["model_action_counts"][action] += count
             minimum = report["model"]["continuous_action_min"]

@@ -1,4 +1,4 @@
-"""Tk views for the local learning-data workspace. OpenAI-Codex."""
+"""Tk views for the local learning-data workspace. OpenAI-Codex_beta_workspace."""
 
 from __future__ import annotations
 
@@ -217,10 +217,24 @@ class LearningWorkspacePanel:
                   justify="left", style="Muted.TLabel").grid(
             row=2, column=0, columnspan=2, sticky="ew", pady=(0, 5),
         )
-        ttk.Label(tree_frame, textvariable=self.details_var, wraplength=320,
-                  justify="left").grid(
-            row=3, column=0, columnspan=2, sticky="ew", pady=(0, 3),
+        details_frame = ttk.Frame(tree_frame, style="Panel.TFrame")
+        details_frame.grid(row=3, column=0, columnspan=2, sticky="nsew", pady=(0, 3))
+        details_frame.rowconfigure(0, weight=1)
+        details_frame.columnconfigure(0, weight=1)
+        self.details_text = tk.Text(
+            details_frame, height=7, wrap="word", state="disabled", takefocus=True,
         )
+        details_scroll = ttk.Scrollbar(
+            details_frame, orient="vertical", command=self.details_text.yview,
+        )
+        self.details_text.configure(yscrollcommand=details_scroll.set)
+        self.details_text.grid(row=0, column=0, sticky="nsew")
+        details_scroll.grid(row=0, column=1, sticky="ns")
+        self.details_text.bind("<KeyPress>", self._details_keypress)
+        self.details_text.bind("<MouseWheel>", self._details_mousewheel)
+        self.details_text.bind("<Button-4>", lambda _event: self._details_scroll(-1))
+        self.details_text.bind("<Button-5>", lambda _event: self._details_scroll(1))
+        self._set_details(self.details_var.get())
         ttk.Label(
             tree_frame,
             text="Drop local JSON, JSONL, validated learning ZIP files, or folders here to copy. Import file/folder remains available as a manual alternative.",
@@ -253,6 +267,53 @@ class LearningWorkspacePanel:
         ).pack(anchor="w")
         self.editor_tabs.add(frame, text="No file open")
         self.empty_tab_id = str(frame)
+
+    def _set_details(self, text):
+        """Update the bounded read-only details view without changing workspace data."""
+        self.details_var.set(text)
+        view = getattr(self, "details_text", None)
+        if view is not None:
+            view.configure(state="normal")
+            view.delete("1.0", "end")
+            view.insert("1.0", text)
+            view.configure(state="disabled")
+
+    def _details_scroll(self, units):
+        """Scroll the read-only details view by one line or page."""
+        view = getattr(self, "details_text", None)
+        if view is not None:
+            view.yview_scroll(units, "units")
+        return "break"
+
+    def _details_mousewheel(self, event):
+        """Translate platform mouse-wheel events to bounded text scrolling."""
+        delta = getattr(event, "delta", 0)
+        if delta:
+            self._details_scroll(-1 if delta > 0 else 1)
+        return "break"
+
+    def _details_keypress(self, event):
+        """Keep the report read-only while supporting keyboard navigation."""
+        view = getattr(self, "details_text", None)
+        if view is None:
+            return "break"
+        keysym = event.keysym
+        if keysym in ("Up", "Down"):
+            self._details_scroll(-1 if keysym == "Up" else 1)
+        elif keysym in ("Prior", "Next"):
+            self._details_scroll(-6 if keysym == "Prior" else 6)
+        elif keysym == "Home":
+            view.yview_moveto(0)
+        elif keysym == "End":
+            view.yview_moveto(1)
+        elif event.state & 0x4 and keysym.lower() in ("c", "a"):
+            return None
+        elif keysym == "Tab":
+            focus_target = view.tk_focusPrev() if event.state & 0x1 else view.tk_focusNext()
+            if focus_target is not view:
+                focus_target.focus_set()
+            return "break"
+        return "break"
 
     def _remove_empty_editor(self):
         empty = getattr(self, "empty_tab_id", None)
@@ -376,7 +437,7 @@ class LearningWorkspacePanel:
         views = self._selected_views()
         selected = views[0] if views else None
         if selected is None:
-            self.details_var.set("Select Analyze data to summarize this root, or Inspect / verify to check a selected file or model ZIP.")
+            self._set_details("Select Analyze data to summarize this root, or Inspect / verify to check a selected file or model ZIP.")
             self._update_controls()
             return
         selected_root = selected[0]
@@ -385,15 +446,15 @@ class LearningWorkspacePanel:
         if root_changed and self.scope_var.get() == "Current root":
             self.refresh_tree(select_root=selected_root)
         if len(views) > 1:
-            self.details_var.set(f"{len(views)} items selected. Batch actions require one root and do not allow selecting a folder together with its children.")
+            self._set_details(f"{len(views)} items selected. Batch actions require one root and do not allow selecting a folder together with its children.")
         elif selected[1] == selected_root:
-            self.details_var.set("Workspace root selected. Choose Analyze data for bounded read-only statistics.")
+            self._set_details("Workspace root selected. Choose Analyze data for bounded read-only statistics.")
         elif selected[2]:
-            self.details_var.set(f"Folder selected: {selected[1].name}. Folder transfers validate every nested path and refuse links, secrets, unsupported files, and overwrites.")
+            self._set_details(f"Folder selected: {selected[1].name}. Folder transfers validate every nested path and refuse links, secrets, unsupported files, and overwrites.")
         elif selected[1].suffix.casefold() == ".zip":
-            self.details_var.set("Learning ZIP selected. Choose Inspect / verify to validate its contents and view the model metadata without loading it.")
+            self._set_details("Learning ZIP selected. Choose Inspect / verify to validate its contents and view the model metadata without loading it.")
         else:
-            self.details_var.set(f"{selected[1].suffix.lstrip('.').upper()} selected. Choose Inspect / verify to check its current bytes and syntax.")
+            self._set_details(f"{selected[1].suffix.lstrip('.').upper()} selected. Choose Inspect / verify to check its current bytes and syntax.")
 
     def _show_context_menu(self, event):
         if self.selection_mode_var.get():
@@ -1033,18 +1094,35 @@ class LearningWorkspacePanel:
                 "Teach quality: " + workspace.format_quality_summary(model.get("teach_quality")),
                 "The ZIP was inspected without replacing the active in-memory model.",
             ))
+            version = model.get("package_version")
             if model.get("visual_example_count", 0):
                 visual_actions = model["visual_action_counts"]
+                if version == 7:
+                    visual_unit_name = "independent visual project(s)"
+                else:
+                    visual_unit_name = "packaged visual dataset(s)"
                 lines.append(
                     "Visual teaching data only: "
                     f"{model['visual_example_count']:,} example(s) across "
-                    f"{model['visual_project_count']:,} region project(s), "
+                    f"{model['visual_project_count']:,} {visual_unit_name}, "
                     f"{model['visual_label_count']:,} confirmed label(s); actions "
                     f"left/neutral/right/unlabeled: "
                     f"{visual_actions['left']}/{visual_actions['neutral']}/"
                     f"{visual_actions['right']}/{visual_actions['unlabeled']}. "
                     "Inspection did not fit or activate a visual model."
                 )
+                for project_index, project in enumerate(
+                        model.get("visual_project_counts", ()), start=1):
+                    unit_name = "Visual project" if version == 7 else "Packaged visual dataset"
+                    lines.append(
+                        f"{unit_name} {project_index}: "
+                        f"{project['examples']:,} example(s), "
+                        f"{project['labels']:,} confirmed label(s)."
+                    )
+                if version == 6:
+                    lines.append(
+                        "Import may separate a v6 dataset into region projects by normalized region."
+                    )
             if model.get("continuous_action_min") is not None:
                 lines.append(
                     "Continuous action range retained: "
@@ -1054,9 +1132,8 @@ class LearningWorkspacePanel:
                 f"Temporal policy: {model['temporal_status']} · "
                 f"{model['temporal_sample_count']:,} mapped demonstration row(s)."
             )
-            version = model.get("package_version")
             visual_count = model.get("visual_example_count", 0)
-            if version == 6:
+            if version in (6, 7):
                 source_counts = model.get("sample_source_counts") or {}
                 if model.get("sample_count", 0) and source_counts:
                     ai_rows = source_counts.get("reviewed_ai_annotation", 0)
@@ -1093,7 +1170,7 @@ class LearningWorkspacePanel:
             lines.append("Issues: " + "; ".join(report["issues"][:8]))
         else:
             lines.append("Content hash and supported data format checks completed; SHA-256 does not prove authorship.")
-        self.details_var.set("\n".join(lines))
+        self._set_details("\n".join(lines))
         self._set_status(f"Inspected {path.name} without changing it.")
 
     def analyze_workspace(self):
@@ -1112,7 +1189,7 @@ class LearningWorkspacePanel:
             f"JSONL: {summary['jsonl_records']} nonblank rows / {summary['jsonl_invalid_lines']} invalid rows",
             f"Learning ZIPs: {summary['valid_models']} valid / {summary['invalid_models']} invalid · {summary['model_samples']} model samples",
             f"ZIP action rows left/neutral/right: {counts[-1]}/{counts[0]}/{counts[1]}",
-            f"Visual teaching data: {summary['visual_examples']} example(s) across {summary['visual_projects']} region project(s); counted separately from Signal Catch samples.",
+            f"Visual teaching data: {summary['visual_examples']} example(s), {summary['visual_labels']} dataset/project-scoped confirmed label entries across {summary['visual_datasets']} packaged v6 dataset(s) and {summary['visual_projects']} v7 project(s); counted separately from Signal Catch samples.",
             f"Skipped: {summary['skipped_files']} by analysis bounds · {summary['skipped_sensitive']} sensitive paths · {summary['skipped_links']} links",
         ]
         if summary["model_continuous_action_min"] is not None:
@@ -1124,7 +1201,7 @@ class LearningWorkspacePanel:
         if summary["truncated"]:
             lines.append("Statistics reached a file, byte, or tree-scan limit; displayed totals are partial.")
         lines.append(self._active_model_description())
-        self.details_var.set("\n".join(lines))
+        self._set_details("\n".join(lines))
         self._set_status("Read-only workspace statistics calculated; files and model state were not changed.")
 
     def _active_model_description(self):

@@ -1,5 +1,14 @@
 # Change Log
 
+## 2026-12-14 — v1.0.0 Public Beta independent visual bundles and verified log export (batch 7, development code only)
+
+- Add an explicit visual-project selection to the general export. No project is selected by default. One selected project uses v6, while two or more independent projects use v7. The dedicated visual export remains a visual-only v6 ZIP.
+- Treat v6 as one visual dataset that may split into review projects by normalized region on import. Keep v7 datasets independent. Import does not change the selected imitation strategy. The dedicated visual import preserves PlayStyle, while the general import replaces it only when a reviewed package includes it and the user confirms.
+- Preview exact ZIP contents, sizes and SHA-256 values. A separately selected operation log is frozen before confirmation and shows event and review counts, byte size and SHA-256. The log is saved as a separate file. If it fails after the ZIP succeeds, the UI reports the partial success and preserves existing files.
+- Keep v7 project labels, actions, sources and time segments separate. Refuse sensitive configured-key labels. Use inward rounding for visual teaching regions and outward rounding only for exclusion masks.
+- If the visual review list cannot refresh after confirmation, clear the current scope and stop before importing. Recent-list or preference-save failures are reported in Home feedback without turning a saved learning ZIP or completed model load into a failed operation.
+- Run `python3.14 -B -I tests/python/test_scope_preview.py`. All 66 tests passed. The run used offline code and synthetic data only. No GUI, capture, external service, full discovery, runner or workflow was used. <!-- OpenAI-Codex -->
+
 ## 2026-12-14 — v1.0.0 Public Beta verified storage and secret boundaries (batch 6; development code only)
 
 - Verify learning ZIP previews, legacy ZIP exports, AI review logs, monitor logs, application preferences and learning-workspace replacements before publishing new bytes. Preserve existing package formats and require exact integer size metadata.

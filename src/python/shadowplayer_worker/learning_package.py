@@ -37,9 +37,11 @@ FILES = ("manifest.json", "samples.json")
 PACKAGE_V4 = 4
 PACKAGE_V5 = 5
 PACKAGE_V6 = 6
+PACKAGE_V7 = 7
 PACKAGE_SCHEMA_V4 = "shadowplayer-learning-package/4"
 PACKAGE_SCHEMA_V5 = "shadowplayer-learning-package/5"
 LEARNING_BUNDLE_SCHEMA_V6 = "shadowplayer-learning-bundle/6"
+LEARNING_BUNDLE_SCHEMA_V7 = "shadowplayer-learning-bundle/7"
 LEARNING_BUNDLE_SCHEMA_V5 = "shadowplayer-learning-bundle/5"
 EVALUATION_SCHEMA = "shadowplayer-chronological-evaluation/1"
 EVALUATION_METHOD = "chronological-holdout-80-20"
@@ -145,6 +147,31 @@ class LearningBundle:
     sample_sources: tuple[str, ...]
     temporal_indices: tuple[int, ...]
     visual_examples: tuple[object, ...]
+    provenance: BundleProvenance
+
+    @property
+    def ready(self):
+        return bool((self.play_style and self.play_style.ready)
+                    or self.temporal_policy is not None)
+
+    @property
+    def teach_quality(self):
+        return self.play_style.teach_quality if self.play_style is not None else None
+
+    @property
+    def sample_count(self):
+        return self.play_style.sample_count if self.play_style is not None else 0
+
+
+@dataclass(frozen=True, slots=True)
+class MultiVisualBundle:
+    """Validated, data-only v7 bundle with independent visual projects."""
+
+    play_style: PlayStyle | None
+    temporal_policy: object | None
+    sample_sources: tuple[str, ...]
+    temporal_indices: tuple[int, ...]
+    visual_projects: tuple[tuple[object, ...], ...]
     provenance: BundleProvenance
 
     @property
@@ -453,6 +480,162 @@ def _manifest_v6(payload, rows, source_category, consent_scope, temporal_count,
     return _encode(document)
 
 
+def _validate_visual_projects(visual_projects):
+    """Validate independent visual datasets without merging their label spaces."""
+    if type(visual_projects) not in (tuple, list) or len(visual_projects) < 2:
+        raise ValueError("At least two visual projects are required")
+    declared_total = 0
+    for dataset in visual_projects:
+        if type(dataset) is not dict:
+            raise ValueError("Each visual project must be a dataset object")
+        examples = dataset.get("examples")
+        if type(examples) is not list or not examples:
+            raise ValueError("Visual projects cannot be empty")
+        declared_total += len(examples)
+        if declared_total > 512 or len(examples) > 512:
+            raise ValueError("Visual projects exceed the 512 example limit")
+    visual_examples_to_dict, visual_examples_from_dict = _visual_dataset_functions()
+    projects = []
+    datasets = []
+    total_examples = 0
+    for dataset in visual_projects:
+        dataset_bytes = _encode(dataset)
+        if len(dataset_bytes) > VISUAL_DATASET_LIMIT:
+            raise ValueError("Visual project dataset is too large")
+        examples = tuple(visual_examples_from_dict(dataset))
+        if not examples:
+            raise ValueError("Visual projects cannot be empty")
+        canonical_dataset = visual_examples_to_dict(examples)
+        if _encode(canonical_dataset) != dataset_bytes:
+            raise ValueError("Visual project dataset is not canonical")
+        total_examples += len(examples)
+        if total_examples > 512:
+            raise ValueError("Visual projects exceed the 512 example limit")
+        projects.append(examples)
+        datasets.append(canonical_dataset)
+    return tuple(projects), tuple(datasets)
+
+
+def _normalize_visual_projects_for_export(visual_projects):
+    """Accept either uniform v6 datasets or uniform in-memory example groups."""
+    if type(visual_projects) not in (tuple, list) or len(visual_projects) < 2:
+        raise ValueError("At least two visual projects are required")
+    kinds = tuple("dataset" if type(project) is dict else
+                  "examples" if type(project) in (tuple, list) else "invalid"
+                  for project in visual_projects)
+    if len(set(kinds)) != 1 or kinds[0] == "invalid":
+        raise ValueError("Visual projects must use one consistent input form")
+    if kinds[0] == "dataset":
+        return _validate_visual_projects(visual_projects)
+
+    if __package__:
+        from . import visual_teaching
+    else:
+        import visual_teaching
+    total_examples = 0
+    for project in visual_projects:
+        if not project:
+            raise ValueError("Visual projects cannot be empty")
+        total_examples += len(project)
+        if total_examples > 512 or len(project) > 512:
+            raise ValueError("Visual projects exceed the 512 example limit")
+        if any(type(example) is not visual_teaching.VisualExample for example in project):
+            raise ValueError("Visual project rows must be VisualExample values")
+    datasets = tuple(
+        visual_teaching.visual_examples_to_dict(tuple(project))
+        for project in visual_projects
+    )
+    return _validate_visual_projects(datasets)
+
+
+def _manifest_v7(payload, rows, source_category, consent_scope, temporal_count,
+                 visual_projects, quality=None, python_version=None):
+    if type(source_category) is not str or source_category not in SOURCE_CATEGORIES:
+        raise ValueError("Invalid source category")
+    if type(consent_scope) is not str or consent_scope not in CONSENT_SCOPES:
+        raise ValueError("Invalid consent scope")
+    if type(temporal_count) is not int or not 0 <= temporal_count <= 2048:
+        raise ValueError("Temporal sample count is invalid")
+    if type(visual_projects) is not tuple or len(visual_projects) < 2:
+        raise ValueError("At least two visual projects are required")
+    visual_examples = tuple(example for project in visual_projects for example in project)
+    if not visual_examples or len(visual_examples) > 512 or any(not project for project in visual_projects):
+        raise ValueError("Visual project sample count is invalid")
+    python_version = _python_version(python_version)
+    knn_algorithm = (
+        "signal-catch-knn-v2-continuous"
+        if any(type(row[3]) is float for row in rows)
+        else "signal-catch-knn-v1" if rows else None
+    )
+    if __package__:
+        from . import visual_teaching
+    else:
+        import visual_teaching
+    pillow_versions = set()
+    unknown_pillow_versions = 0
+    for example in visual_examples:
+        version = getattr(example.feature, "pillow_version", None)
+        if version is None:
+            unknown_pillow_versions += 1
+        else:
+            pillow_versions.add(version)
+    visual_schema = {
+        "dataset": visual_teaching.DATASET_SCHEMA,
+        "feature": visual_teaching.FEATURE_SCHEMA,
+        "example": visual_teaching.EXAMPLE_SCHEMA,
+    }
+    project_counts = [
+        {"examples": len(project), "labels": len({row.label_id for row in project})}
+        for project in visual_projects
+    ]
+    document = {
+        "version": PACKAGE_V7,
+        "package_schema": LEARNING_BUNDLE_SCHEMA_V7,
+        "dependencies": {
+            "python": python_version,
+            "third_party": [{
+                "name": "Pillow",
+                "versions": sorted(pillow_versions),
+                "unknown_version_examples": unknown_pillow_versions,
+            }],
+        },
+        "algorithms": {
+            "play_style": knn_algorithm,
+            "temporal": TEMPORAL_ALGORITHM if temporal_count else None,
+            "visual_rebuild": visual_teaching.MODEL_ALGORITHM,
+        },
+        "counts": {
+            "play_style": len(rows),
+            "temporal": temporal_count,
+            "visual": len(visual_examples),
+            "visual_projects": len(visual_projects),
+        },
+        "evaluation_algorithm": knn_algorithm,
+        "evaluation": (_chronological_evaluation(rows) if rows else
+                       _unavailable_evaluation("no_play_style_samples")),
+        "temporal_evaluation": (_unavailable_evaluation("not_separately_evaluated")
+                                if temporal_count else
+                                _unavailable_evaluation("no_temporal_policy")),
+        "visual_schema": visual_schema,
+        "visual_model_status": "not_included",
+        "visual_evaluation": {
+            "schema": "shadowplayer-visual-evaluation/1",
+            "scope": "internal",
+            "status": "not_evaluated",
+            "reason": "confirmed_examples_only",
+        },
+        "visual_project_counts": project_counts,
+        "file_sha256": {"samples.json": hashlib.sha256(payload).hexdigest()},
+        "provenance": {
+            "source_category": source_category,
+            "consent_scope": consent_scope,
+        },
+    }
+    if quality is not None:
+        document["teach_quality"] = _quality(quality)
+    return _encode(document)
+
+
 def _archive_bytes(manifest, samples, *, limit=LIMIT):
     stream = io.BytesIO()
     with ZipFile(stream, "w", compression=ZIP_STORED) as archive:
@@ -661,6 +844,69 @@ def prepare_learning_bundle_preview(play_style, *, source_category: str,
         visual_dataset, visual_rows, quality,
     )
     return _preview_from_learning_bundle_bytes(
+        _archive_bytes(manifest, payload, limit=LEARNING_BUNDLE_LIMIT),
+        validate=False,
+    )
+
+
+def prepare_multi_visual_bundle_preview(play_style, *, source_category: str,
+                                        consent_scope: str, sample_sources,
+                                        temporal_policy=None, temporal_indices=(),
+                                        visual_projects) -> PackagePreview:
+    """Prepare a v7 bundle whose independently validated visual datasets stay separate."""
+    if type(source_category) is not str or source_category not in SOURCE_CATEGORIES:
+        raise ValueError("Invalid source category")
+    if type(consent_scope) is not str or consent_scope not in CONSENT_SCOPES:
+        raise ValueError("Invalid consent scope")
+    if type(sample_sources) not in (list, tuple):
+        raise ValueError("Sample provenance must be a list or tuple")
+    if play_style is None:
+        rows = []
+        quality = None
+    else:
+        if not isinstance(play_style, PlayStyle) or not play_style.ready:
+            raise ValueError("A supplied PlayStyle must be trained")
+        rows = list(play_style.trained_samples())
+        _restore(rows)
+        quality = getattr(play_style, "teach_quality", None)
+        quality = _quality(quality) if quality is not None else None
+
+    sources = tuple(sample_sources)
+    if (len(sources) != len(rows)
+            or any(type(value) is not str or value not in SOURCE_CATEGORIES
+                   for value in sources)):
+        raise ValueError("Sample provenance must match the PlayStyle rows")
+    expected_source = aggregate_source_categories(sources) if rows else "unknown"
+    if source_category != expected_source:
+        raise ValueError("source_category describes PlayStyle rows only")
+
+    checkpoint = None
+    if temporal_policy is not None:
+        if not hasattr(temporal_policy, "to_dict"):
+            raise ValueError("Temporal policy is invalid")
+        checkpoint = temporal_policy.to_dict()
+    if type(temporal_indices) not in (list, tuple):
+        raise ValueError("Temporal indices must be a list or tuple")
+    indices = tuple(temporal_indices)
+    _temporal_model, temporal_rows = _validate_temporal_rows(
+        rows, sources, checkpoint, indices
+    )
+    projects, datasets = _normalize_visual_projects_for_export(visual_projects)
+
+    payload_document = {
+        "schema": LEARNING_BUNDLE_SCHEMA_V7,
+        "play_style": rows if rows else None,
+        "sample_sources": list(sources),
+        "temporal": checkpoint,
+        "temporal_indices": list(indices),
+        "visual_projects": list(datasets),
+    }
+    payload = _encode(payload_document)
+    manifest = _manifest_v7(
+        payload, rows, source_category, consent_scope, len(temporal_rows),
+        projects, quality,
+    )
+    return _preview_from_multi_visual_bundle_bytes(
         _archive_bytes(manifest, payload, limit=LEARNING_BUNDLE_LIMIT),
         validate=False,
     )
@@ -933,6 +1179,112 @@ def _load_learning_bundle_bytes(data):
         raise ValueError("Invalid ShadowPlayer learning bundle") from exc
 
 
+def _load_multi_visual_bundle_bytes(data):
+    try:
+        if type(data) is not bytes:
+            raise ValueError("Learning project data must be bytes")
+        manifest, payload = _read_archive(data, limit=LEARNING_BUNDLE_LIMIT)
+        document = json.loads(manifest.decode("ascii"))
+        bundle = json.loads(payload.decode("ascii"))
+        if (type(document) is not dict or type(document.get("version")) is not int
+                or document["version"] != PACKAGE_V7):
+            raise ValueError("A v7 multi-visual bundle is required")
+        if (type(bundle) is not dict
+                or set(bundle) != {
+                    "schema", "play_style", "sample_sources", "temporal",
+                    "temporal_indices", "visual_projects",
+                }
+                or bundle.get("schema") != LEARNING_BUNDLE_SCHEMA_V7
+                or _encode(bundle) != payload):
+            raise ValueError("Invalid v7 multi-visual bundle")
+
+        raw_rows = bundle["play_style"]
+        if raw_rows is None:
+            rows = []
+            policy = None
+        else:
+            if type(raw_rows) is not list:
+                raise ValueError("Invalid PlayStyle sample rows")
+            rows = raw_rows
+            policy = _restore(rows)
+
+        sources = bundle["sample_sources"]
+        if (type(sources) is not list or len(sources) != len(rows)
+                or any(type(value) is not str or value not in SOURCE_CATEGORIES
+                       for value in sources)):
+            raise ValueError("Invalid per-sample provenance")
+
+        provenance = document.get("provenance")
+        if (type(provenance) is not dict
+                or set(provenance) != {"source_category", "consent_scope"}
+                or type(provenance.get("source_category")) is not str
+                or provenance.get("source_category") not in SOURCE_CATEGORIES
+                or type(provenance.get("consent_scope")) is not str
+                or provenance.get("consent_scope") not in CONSENT_SCOPES):
+            raise ValueError("Invalid package provenance")
+        expected_source = aggregate_source_categories(sources) if rows else "unknown"
+        if provenance["source_category"] != expected_source:
+            raise ValueError("source_category does not match PlayStyle sample provenance")
+
+        if policy is not None:
+            quality = (_quality(document["teach_quality"])
+                       if "teach_quality" in document else None)
+            policy.teach_quality = quality
+            policy.package_version = PACKAGE_V7
+            policy.source_category = provenance["source_category"]
+            policy.consent_scope = provenance["consent_scope"]
+        elif "teach_quality" in document:
+            raise ValueError("Teach quality requires PlayStyle samples")
+        else:
+            quality = None
+
+        indices = bundle["temporal_indices"]
+        if type(indices) is not list:
+            raise ValueError("Temporal indices must be a list")
+        temporal_policy, temporal_rows = _validate_temporal_rows(
+            rows, sources, bundle["temporal"], tuple(indices)
+        )
+        projects, datasets = _validate_visual_projects(bundle["visual_projects"])
+        if tuple(datasets) != tuple(bundle["visual_projects"]):
+            raise ValueError("Visual projects are not canonical")
+
+        dependencies = document.get("dependencies")
+        if type(dependencies) is not dict or set(dependencies) != {"python", "third_party"}:
+            raise ValueError("Unsupported bundle dependencies")
+        expected = _manifest_v7(
+            payload, rows, provenance["source_category"], provenance["consent_scope"],
+            len(temporal_rows), projects, quality,
+            python_version=dependencies.get("python"),
+        )
+        if manifest != expected:
+            raise ValueError("Bundle manifest or data hash mismatch")
+        if data != _archive_bytes(manifest, payload, limit=LEARNING_BUNDLE_LIMIT):
+            raise ValueError("Learning bundle ZIP is not canonical")
+
+        algorithms = tuple(
+            value for value in json.loads(manifest.decode("ascii"))["algorithms"].values()
+            if value is not None
+        )
+        third_party_dependencies = tuple(
+            DependencyProvenance(
+                dependency["name"], tuple(dependency["versions"]),
+                dependency["unknown_version_examples"],
+            )
+            for dependency in dependencies["third_party"]
+        )
+        provenance_info = BundleProvenance(
+            provenance["source_category"], provenance["consent_scope"],
+            dependencies["python"], algorithms, third_party_dependencies,
+            package_version=PACKAGE_V7,
+        )
+        return MultiVisualBundle(
+            policy, temporal_policy, tuple(sources), tuple(indices),
+            projects, provenance_info,
+        )
+    except _ARCHIVE_DECODE_ERRORS as exc:
+        raise ValueError("Invalid ShadowPlayer multi-visual bundle") from exc
+
+
 def _learning_project_manifest(data):
     try:
         if type(data) is not bytes or len(data) > LEARNING_BUNDLE_LIMIT:
@@ -942,7 +1294,9 @@ def _learning_project_manifest(data):
         manifest, _payload = _read_archive(data, limit=LEARNING_BUNDLE_LIMIT)
         document = json.loads(manifest.decode("ascii"))
         if (type(document) is not dict or type(document.get("version")) is not int
-                or document["version"] not in (1, 2, 3, PACKAGE_V4, PACKAGE_V5, PACKAGE_V6)):
+                or document["version"] not in (
+                    1, 2, 3, PACKAGE_V4, PACKAGE_V5, PACKAGE_V6, PACKAGE_V7,
+                )):
             raise ValueError("Unsupported learning project version")
         return document
     except _ARCHIVE_DECODE_ERRORS as exc:
@@ -951,17 +1305,19 @@ def _learning_project_manifest(data):
 
 def _load_learning_project_bytes(data):
     document = _learning_project_manifest(data)
+    if document["version"] == PACKAGE_V7:
+        return _load_multi_visual_bundle_bytes(data)
     if document["version"] == PACKAGE_V6:
         return _load_learning_bundle_bytes(data)
     return _load_package_bytes(data)
 
 
-def load_learning_project_bytes(data: bytes) -> PlayStyle | LearningPackage | LearningBundle:
+def load_learning_project_bytes(data: bytes) -> PlayStyle | LearningPackage | LearningBundle | MultiVisualBundle:
     """Validate and route one already-read archive snapshot without reopening a path."""
     return _load_learning_project_bytes(data)
 
 
-def load_learning_project(path: str | Path) -> PlayStyle | LearningPackage | LearningBundle:
+def load_learning_project(path: str | Path) -> PlayStyle | LearningPackage | LearningBundle | MultiVisualBundle:
     """Read a project archive once, then route strictly by ZIP magic and manifest version."""
     with Path(path).open("rb") as stream:
         data = stream.read(LEARNING_BUNDLE_LIMIT + 1)
@@ -1020,6 +1376,24 @@ def _preview_from_learning_bundle_bytes(data, *, validate=True):
                           entries, manifest.decode("ascii"))
 
 
+def _preview_from_multi_visual_bundle_bytes(data, *, validate=True):
+    if validate:
+        _load_multi_visual_bundle_bytes(data)
+    manifest, payload = _read_archive(data, limit=LEARNING_BUNDLE_LIMIT)
+    document = json.loads(manifest.decode("ascii"))
+    if document.get("version") != PACKAGE_V7:
+        raise ValueError("A v7 multi-visual bundle is required for this preview")
+    if data != _archive_bytes(manifest, payload, limit=LEARNING_BUNDLE_LIMIT):
+        raise ValueError("Learning bundle ZIP is not canonical")
+    entries = tuple(
+        PackageEntryPreview(name, len(content), hashlib.sha256(content).hexdigest(),
+                             content.decode("ascii"))
+        for name, content in zip(FILES, (manifest, payload))
+    )
+    return PackagePreview(data, len(data), hashlib.sha256(data).hexdigest(),
+                          entries, manifest.decode("ascii"))
+
+
 def _preview_from_package_bytes(data, *, validate=True):
     if validate:
         _load_learning_project_bytes(data)
@@ -1029,8 +1403,10 @@ def _preview_from_package_bytes(data, *, validate=True):
         return _preview_from_v4_bytes(data, validate=False)
     if document.get("version") == PACKAGE_V6:
         return _preview_from_learning_bundle_bytes(data, validate=False)
+    if document.get("version") == PACKAGE_V7:
+        return _preview_from_multi_visual_bundle_bytes(data, validate=False)
     if document.get("version") != PACKAGE_V5 or data != _archive_bytes(manifest, payload):
-        raise ValueError("A canonical v4, v5 or v6 package is required for export preview")
+        raise ValueError("A canonical v4, v5, v6 or v7 package is required for export preview")
     entries = tuple(
         PackageEntryPreview(name, len(content), hashlib.sha256(content).hexdigest(),
                              content.decode("ascii"))
@@ -1041,7 +1417,7 @@ def _preview_from_package_bytes(data, *, validate=True):
 
 
 def save_package_preview(preview: PackagePreview, path: str | Path) -> None:
-    """Validate an immutable v4-v6 preview again and publish its exact bytes exclusively."""
+    """Validate an immutable v4-v7 preview again and publish its exact bytes exclusively."""
     if (type(preview) is not PackagePreview or type(preview.data) is not bytes
             or type(preview.size_bytes) is not int or type(preview.entries) is not tuple
             or any(type(entry) is not PackageEntryPreview
