@@ -1,6 +1,8 @@
 """Offline contract tests for local/cloud multimodal assistance. OpenAI-Codex integration."""
 
 import json
+import hashlib
+from dataclasses import replace
 from pathlib import Path
 import sys
 import tempfile
@@ -43,11 +45,11 @@ class FakeResponse:
         return self._body[:limit]
 
 
-def png(size=(480, 300)):
+def png(size=(480, 300), color="#102030"):
     from io import BytesIO
 
     output = BytesIO()
-    Image.new("RGB", size, "#102030").save(output, format="PNG")
+    Image.new("RGB", size, color).save(output, format="PNG")
     return output.getvalue()
 
 
@@ -88,12 +90,22 @@ class ProviderTests(unittest.TestCase):
                     response_body = {"choices": [{"message": {"content": json.dumps(suggestion)}}]}
                 transport = Mock(return_value=FakeResponse(json.dumps(response_body).encode("utf-8")))
                 image = png() if modality == "vision" else None
-                result = MultimodalClient(config, transport).inspect(
-                    image, {"dx": 14, "dy": 72}, confirmed=True,
+                client = MultimodalClient(config, transport)
+                context = {"dx": 14.125, "dy": 72.0625}
+                prepared = client.prepare_request(image, context)
+                preview = prepared.preview()
+                result = client.inspect(
+                    image, context, confirmed=True, prepared_request=prepared,
                 )
                 request = transport.call_args.args[0]
                 body = json.loads(request.data)
                 self.assertEqual(request.full_url, endpoint)
+                self.assertEqual(request.data, prepared.body)
+                self.assertEqual(len(request.data), preview["body_bytes"])
+                self.assertEqual(hashlib.sha256(request.data).hexdigest(), preview["body_sha256"])
+                self.assertEqual(preview["context_json"], '{"dx":14.125,"dy":72.0625}')
+                self.assertEqual(preview["endpoint"], endpoint)
+                self.assertEqual(preview["model"], model)
                 self.assertEqual(body["model"], model)
                 self.assertEqual(result.suggestion.action, "right")
                 self.assertEqual(result.modality, modality)
@@ -488,7 +500,7 @@ class ProviderTests(unittest.TestCase):
                 "offline-test-key", provider="deepseek", modality="vision",
             ).validate()
         for model in ("qwen3:8b-cloud", "gpt-oss:120b-cloud", "model:cloud"):
-            with self.subTest(model=model), self.assertRaisesRegex(ProviderError, "cloud-tagged"):
+            with self.subTest(model=model), self.assertRaisesRegex(ProviderError, "(?i)cloud-tagged"):
                 ProviderConfig(
                     "local", "http://127.0.0.1:11434/api/chat", model,
                     provider="ollama_local", modality="text",
@@ -497,6 +509,84 @@ class ProviderTests(unittest.TestCase):
             "local", "http://127.0.0.1:11434/api/chat", "llava:7b",
             provider="ollama_local", modality="vision",
         ).validate()
+
+    def test_deepseek_vision_requires_exact_user_selected_model(self):
+        for model in ("deepseek-chat", "DeepSeek-Flash", "deepseek-flash:cloud"):
+            with self.subTest(model=model), self.assertRaisesRegex(
+                    ProviderError, "does not support image"):
+                ProviderConfig(
+                    "cloud", "https://api.deepseek.com/chat/completions", model,
+                    "offline-synthetic-key", provider="deepseek", modality="vision",
+                ).validate()
+        text_config = ProviderConfig(
+            "cloud", "https://api.deepseek.com/chat/completions", "deepseek-flash",
+            "offline-synthetic-key", provider="deepseek", modality="text",
+        )
+        text_config.validate()
+        transport = Mock(return_value=FakeResponse(envelope({"text": [], "events": []})))
+        image = png()
+        client = MultimodalClient(ProviderConfig(
+            "cloud", "https://api.deepseek.com/chat/completions", "deepseek-flash",
+            "offline-synthetic-key", provider="deepseek", modality="vision",
+        ), transport)
+        prepared = client.prepare_request(image, {"dx": -18.125, "dy": 91.0625})
+        preview = prepared.preview()
+        self.assertEqual(preview["provider"], "deepseek")
+        self.assertEqual(preview["model"], "deepseek-flash")
+        self.assertEqual(preview["image_size"], "480x300")
+        self.assertEqual(preview["image_sha256"], hashlib.sha256(image).hexdigest())
+        self.assertNotIn("offline-synthetic-key", repr(preview))
+        self.assertNotIn(b"offline-synthetic-key", prepared.body)
+        client.inspect(image, {"dx": -18.125, "dy": 91.0625}, confirmed=True,
+                       prepared_request=prepared)
+        self.assertEqual(transport.call_args.args[0].data, prepared.body)
+
+    def test_local_custom_endpoints_reject_explicit_cloud_tags_only(self):
+        for provider, endpoint in (
+                ("ollama_local", "http://127.0.0.1:11434/api/chat"),
+                ("custom", "http://127.0.0.1:11434/v1/chat/completions")):
+            for model in ("model:cloud", "model-CLOUD", "  qwen3:8b-cloud  "):
+                with self.subTest(provider=provider, model=model), self.assertRaisesRegex(
+                        ProviderError, "(?i)cloud-tagged"):
+                    ProviderConfig("local", endpoint, model, provider=provider).validate()
+            for model in ("cloud", "mycloud:local", "cloud.example:5b", "local:cloudy"):
+                with self.subTest(provider=provider, model=model):
+                    ProviderConfig("local", endpoint, model, provider=provider).validate()
+
+    def test_endpoint_url_boundaries_fail_closed_and_keep_valid_prefixes(self):
+        invalid = (
+            "http://127.0.0.1/v1/chat/completions?",
+            "http://127.0.0.1/v1/chat/completions#",
+            "http://127.0.0.1:/v1/chat/completions",
+            "http://127.0.0.1/foo%broken/v1/chat/completions",
+            "http://127.0.0.1/foo%2/v1/chat/completions",
+            "http://127.0.0.1/foo\\bar/v1/chat/completions",
+            "http://@127.0.0.1/v1/chat/completions",
+            "http://:@127.0.0.1/v1/chat/completions",
+        )
+        for endpoint in invalid:
+            with self.subTest(endpoint=endpoint), self.assertRaises(ProviderError):
+                ProviderConfig("local", endpoint, "model", provider="custom").validate()
+        for endpoint in (
+                "http://[::1]:11434/foo%20cloud/v1/chat/completions",
+                "http://127.0.0.1:8080/foo%20cloud/v1/chat/completions"):
+            with self.subTest(endpoint=endpoint):
+                ProviderConfig("local", endpoint, "model", provider="custom").validate()
+        ProviderConfig(
+            "cloud", "https://custom.example:443/foo%20cloud/v1/chat/completions",
+            "model", "offline-synthetic-key", provider="custom",
+        ).validate()
+        unsafe = ("\x01", "\u202e", chr(0xD800), "\u2028", "\u2029")
+        valid_local_endpoint = "http://127.0.0.1/v1/chat/completions"
+        for character in unsafe:
+            with self.subTest(character=repr(character)), self.assertRaises(ProviderError):
+                ProviderConfig(
+                    "local", valid_local_endpoint, "model" + character, provider="custom",
+                ).validate()
+            with self.subTest(endpoint_character=repr(character)), self.assertRaises(ProviderError):
+                ProviderConfig(
+                    "local", valid_local_endpoint + character, "model", provider="custom",
+                ).validate()
 
     def test_loopback_model_request_and_multilingual_numeric_output(self):
         body = {
@@ -700,6 +790,63 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(ledger.records[0].provider, "openai")
         with self.assertRaisesRegex(ValueError, "Invalid review"):
             ledger.record(suggestion, True, "   ")
+
+    def test_prepared_request_identity_binds_body_image_context_and_one_send(self):
+        transport = Mock(return_value=FakeResponse(envelope({"text": [], "events": []})))
+        client = MultimodalClient(ProviderConfig(
+            "local", "http://127.0.0.1:11434/v1/chat/completions", "synthetic-vision",
+            provider="custom", modality="vision",
+        ), transport)
+        image_a = png()
+        image_b = png(color="#304050")
+        context_a = {"dx": 12.125, "dy": 47.875}
+        context_b = {"dx": -12.25, "dy": 48.5}
+        prepared_a = client.prepare_request(image_a, context_a)
+        prepared_b = client.prepare_request(image_b, context_b)
+        self.assertFalse(hasattr(prepared_a, "config"))
+        substituted = replace(
+            prepared_a, body=prepared_b.body, body_sha256=prepared_b.body_sha256,
+        )
+        with self.assertRaisesRegex(ProviderError, "already used|not issued"):
+            client.inspect(image_a, context_a, confirmed=True, prepared_request=substituted)
+        transport.assert_not_called()
+        with self.assertRaisesRegex(ProviderError, "changed after its preview"):
+            client.inspect(image_a, context_b, confirmed=True, prepared_request=prepared_a)
+        with self.assertRaisesRegex(ProviderError, "changed after its preview"):
+            client.inspect(image_b, context_a, confirmed=True, prepared_request=prepared_a)
+        transport.assert_not_called()
+        with self.assertRaises(PermissionError):
+            client.inspect(image_a, context_a, confirmed=False, prepared_request=prepared_a)
+        transport.assert_not_called()
+        client.inspect(image_a, context_a, confirmed=True, prepared_request=prepared_a)
+        self.assertEqual(transport.call_count, 1)
+        self.assertEqual(transport.call_args.args[0].data, prepared_a.body)
+        with self.assertRaisesRegex(ProviderError, "already used|not issued"):
+            client.inspect(image_a, context_a, confirmed=True, prepared_request=prepared_a)
+        self.assertEqual(transport.call_count, 1)
+
+    def test_prepared_request_preview_does_not_retain_or_display_api_key(self):
+        key = "synthetic-key-b14"
+        client = MultimodalClient(ProviderConfig(
+            "cloud", "https://api.openai.com/v1/chat/completions",
+            "synthetic-text-model", key, provider="openai", modality="text",
+        ), Mock())
+        prepared = client.prepare_request(None, {"dx": 12.125, "dy": 40.875})
+        self.assertFalse(hasattr(prepared, "config"))
+        self.assertNotIn(key, repr(prepared))
+        self.assertNotIn(key, repr(prepared.preview()))
+
+    def test_prepared_request_is_rejected_if_client_configuration_identity_changes(self):
+        client = MultimodalClient(ProviderConfig(
+            "local", "http://127.0.0.1:11434/v1/chat/completions", "synthetic-model",
+            provider="custom", modality="text",
+        ), Mock())
+        prepared = client.prepare_request(None, {"dx": 12, "dy": 40})
+        client.config = replace(client.config)
+        with self.assertRaisesRegex(ProviderError, "configuration"):
+            client.inspect(None, {"dx": 12, "dy": 40}, confirmed=True,
+                           prepared_request=prepared)
+        client._transport.assert_not_called()
 
     def test_configured_secrets_in_model_or_endpoint_are_rejected(self):
         marker = "q7"

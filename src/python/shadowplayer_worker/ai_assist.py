@@ -4,11 +4,16 @@ from __future__ import annotations
 
 import base64
 from dataclasses import dataclass, field
+import hashlib
 from ipaddress import ip_address
 from io import BytesIO
 import json
 import math
 from pathlib import Path
+import re
+from threading import Lock
+import unicodedata
+import weakref
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
@@ -61,6 +66,7 @@ PROVIDER_PROTOCOLS = {
     "custom": "openai-chat",
 }
 VISION_PROVIDERS = {"anthropic", "openai", "openrouter", "moonshot", "ollama_cloud", "ollama_local", "custom"}
+UNSAFE_DISPLAY_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
 
 
 class ProviderError(ValueError):
@@ -82,8 +88,36 @@ def _reject_configured_secret(values, configured_secrets, message: str) -> None:
 
 
 def _has_cloud_model_marker(model: str) -> bool:
+    if not isinstance(model, str):
+        return False
     lowered = model.strip().casefold()
     return lowered.endswith(":cloud") or lowered.endswith("-cloud")
+
+
+def _has_unsafe_display_characters(value: str) -> bool:
+    return any(unicodedata.category(character) in UNSAFE_DISPLAY_CATEGORIES
+               for character in value)
+
+
+def _has_ambiguous_url_syntax(value: str) -> bool:
+    if "?" in value or "#" in value or "\\" in value:
+        return True
+    return re.search(r"%(?![0-9A-Fa-f]{2})", value) is not None
+
+
+def _has_empty_explicit_port(netloc: str) -> bool:
+    if netloc.startswith("["):
+        closing_bracket = netloc.find("]")
+        return closing_bracket < 0 or netloc[closing_bracket + 1:] == ":"
+    return netloc.endswith(":")
+
+
+def provider_supports_vision(provider: str, model: str) -> bool:
+    if not isinstance(provider, str) or not isinstance(model, str):
+        return False
+    if provider in VISION_PROVIDERS:
+        return True
+    return provider == "deepseek" and model == "deepseek-flash"
 
 
 def provider_defaults(provider: str) -> tuple[str, str]:
@@ -105,25 +139,30 @@ class ProviderConfig:
     modality: str = "text"
 
     def validate(self) -> None:
-        if self.mode not in ("local", "cloud"):
+        if not isinstance(self.mode, str) or self.mode not in ("local", "cloud"):
             raise ProviderError("Choose local or cloud mode")
-        if self.provider not in PROVIDER_DEFAULTS:
+        if not isinstance(self.provider, str) or self.provider not in PROVIDER_DEFAULTS:
             raise ProviderError("Choose a supported model provider")
-        if self.modality not in ("text", "vision"):
+        if not isinstance(self.modality, str) or self.modality not in ("text", "vision"):
             raise ProviderError("Choose text-only or vision mode")
         expected_mode = PROVIDER_DEFAULTS[self.provider][0]
         if self.provider != "custom" and self.mode != expected_mode:
             raise ProviderError("The connection mode does not match the selected provider")
-        if self.modality == "vision" and self.provider not in VISION_PROVIDERS:
+        if self.modality == "vision" and not provider_supports_vision(
+                self.provider, self.model if isinstance(self.model, str) else ""):
             raise ProviderError("This provider does not support image requests")
         if not isinstance(self.model, str) or not self.model.strip() or len(self.model) > 128:
             raise ProviderError("Enter a model name up to 128 characters")
-        if any(ord(character) < 32 for character in self.model):
-            raise ProviderError("The model name contains control characters")
+        if _has_unsafe_display_characters(self.model):
+            raise ProviderError("The model name contains characters that cannot be displayed safely")
         if (not isinstance(self.endpoint, str) or len(self.endpoint) > 2048
                 or self.endpoint != self.endpoint.strip()
                 or any(character.isspace() for character in self.endpoint)):
             raise ProviderError("Enter a valid model endpoint")
+        if _has_unsafe_display_characters(self.endpoint):
+            raise ProviderError("The model endpoint contains characters that cannot be displayed safely")
+        if _has_ambiguous_url_syntax(self.endpoint):
+            raise ProviderError("Use a complete endpoint without query, fragment, backslash, or invalid percent encoding")
         if (isinstance(self.api_key, str) and self.api_key
                 and _contains_configured_secret(
                     [self.model, self.endpoint], (self.api_key,),
@@ -142,8 +181,9 @@ class ProviderConfig:
             "ollama_local": "/api/chat",
         }.get(self.provider, "/v1/chat/completions")
         path_matches = parsed.path.rstrip("/").endswith(expected_path)
-        if (not host or parsed.username or parsed.password or parsed.query
-                or parsed.fragment or not path_matches):
+        if (not host or "@" in parsed.netloc or parsed.username is not None
+                or parsed.password is not None or parsed.query or parsed.fragment
+                or _has_empty_explicit_port(parsed.netloc) or not path_matches):
             raise ProviderError(f"Use a complete {expected_path} endpoint without URL credentials")
         if self.mode == "local":
             try:
@@ -152,8 +192,8 @@ class ProviderConfig:
                 loopback = False
             if parsed.scheme != "http" or not loopback:
                 raise ProviderError("Local mode accepts HTTP loopback endpoints only")
-            if self.provider == "ollama_local" and _has_cloud_model_marker(self.model):
-                raise ProviderError("Ollama cloud-tagged models are not allowed in offline local mode")
+            if self.provider in ("ollama_local", "custom") and _has_cloud_model_marker(self.model):
+                raise ProviderError("Cloud-tagged models are not allowed through local endpoints")
         else:
             if parsed.scheme != "https":
                 raise ProviderError("Cloud mode requires HTTPS")
@@ -163,6 +203,53 @@ class ProviderConfig:
                 raise ProviderError("Cloud mode requires an API key for this session")
         if port is not None and not 1 <= port <= 65535:
             raise ProviderError("Invalid endpoint port")
+
+
+@dataclass(frozen=True)
+class PreparedAIRequest:
+    """An in-memory, immutable request body and non-secret confirmation facts."""
+
+    provider: str
+    mode: str
+    endpoint: str
+    model: str
+    modality: str
+    purpose: str
+    protocol: str
+    context_json: str
+    image_size: str | None
+    image_bytes: int
+    image_sha256: str | None
+    body: bytes = field(repr=False, compare=False)
+    body_sha256: str
+    _owner_token: object = field(repr=False, compare=False)
+
+    def preview(self) -> dict:
+        default_endpoint = PROVIDER_DEFAULTS[self.provider][1]
+        endpoint_is_user_configured = (
+            self.provider == "custom" or self.endpoint != default_endpoint
+        )
+        return {
+            "provider": self.provider,
+            "provider_label": PROVIDER_LABELS[self.provider],
+            "mode": self.mode,
+            "endpoint": self.endpoint,
+            "endpoint_description": (
+                "User-configured endpoint; provider ownership is not verified"
+                if endpoint_is_user_configured else "Provider default endpoint"
+            ),
+            "protocol": self.protocol,
+            "model": self.model,
+            "modality": self.modality,
+            "purpose": self.purpose,
+            "context_json": self.context_json,
+            "image_sent": self.image_sha256 is not None,
+            "image_size": self.image_size,
+            "image_bytes": self.image_bytes,
+            "image_sha256": self.image_sha256,
+            "body_bytes": len(self.body),
+            "body_sha256": self.body_sha256,
+        }
 
 
 @dataclass(frozen=True)
@@ -473,6 +560,10 @@ class MultimodalClient:
     def __init__(self, config: ProviderConfig, transport=None):
         config.validate()
         self.config = config
+        self._config_identity = config
+        self._prepare_token = object()
+        self._prepared_requests: dict[int, weakref.ReferenceType] = {}
+        self._prepared_lock = Lock()
         if transport is not None:
             self._transport = transport
         elif config.mode == "local":
@@ -614,10 +705,7 @@ class MultimodalClient:
         except (KeyError, IndexError, TypeError) as error:
             raise ProviderError("The endpoint returned an unsupported chat response") from error
 
-    def inspect(self, image_png: bytes | None, context: dict, *, confirmed: bool = False,
-                purpose: str = "signal_review", authorize_send=None) -> InspectionResult:
-        if confirmed is not True:
-            raise PermissionError("Confirm each model request before sending its payload")
+    def _request_facts(self, image_png, context, purpose):
         if purpose not in ("signal_review", "scope_reading"):
             raise ProviderError("Choose a supported vision task")
         if purpose == "scope_reading" and self.config.modality != "vision":
@@ -627,16 +715,25 @@ class MultimodalClient:
             self._validate_image(
                 image_png, exact_size=None if purpose == "scope_reading" else (480, 300),
             )
-        elif image_png is not None:
-            raise ProviderError("Text-only mode must not receive image bytes")
+            from PIL import Image
+            with Image.open(BytesIO(image_png)) as image:
+                image_size = f"{image.width}x{image.height}"
+        else:
+            if image_png is not None:
+                raise ProviderError("Text-only mode must not receive image bytes")
+            image_size = None
         if purpose == "scope_reading" and context != {}:
             raise ProviderError("General scope reading does not accept game or app metadata")
-        minimal_context = self._context(
+        normalized_context = self._context(
             context, allow_events=self.config.modality == "vision" and purpose == "signal_review",
         )
-        context_text = "Current bounded observation JSON: " + json.dumps(
-            minimal_context, ensure_ascii=False, separators=(",", ":"), allow_nan=False,
+        context_json = json.dumps(
+            normalized_context, ensure_ascii=False, separators=(",", ":"), allow_nan=False,
         )
+        return context_json, image_size
+
+    def _request_body(self, image_png, context_json, purpose):
+        context_text = "Current bounded observation JSON: " + context_json
         protocol = PROVIDER_PROTOCOLS[self.config.provider]
         system_prompt = (
             self.SCOPE_READING_SYSTEM_PROMPT if purpose == "scope_reading"
@@ -653,13 +750,13 @@ class MultimodalClient:
                         "data": base64.b64encode(image_png).decode("ascii"),
                     }},
                 ]
-            body = {
+            return {
                 "model": self.config.model,
                 "max_tokens": 1200,
                 "system": system_prompt,
                 "messages": [{"role": "user", "content": user_content}],
             }
-        elif protocol == "ollama-chat":
+        if protocol == "ollama-chat":
             user_message = {"role": "user", "content": context_text}
             if self.config.modality == "vision":
                 user_message["images"] = [base64.b64encode(image_png).decode("ascii")]
@@ -673,26 +770,118 @@ class MultimodalClient:
             }
             if self.config.provider == "ollama_local":
                 body["format"] = "json"
+            return body
+        user_content = context_text
+        if self.config.modality == "vision":
+            image_url = "data:image/png;base64," + base64.b64encode(image_png).decode("ascii")
+            user_content = [
+                {"type": "text", "text": context_text},
+                {"type": "image_url", "image_url": {"url": image_url, "detail": "high"}},
+            ]
+        body = {
+            "model": self.config.model,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_content},
+            ],
+        }
+        if self.config.provider == "openai":
+            body["max_completion_tokens"] = 1200
         else:
-            user_content = context_text
-            if self.config.modality == "vision":
-                image_url = "data:image/png;base64," + base64.b64encode(image_png).decode("ascii")
-                user_content = [
-                    {"type": "text", "text": context_text},
-                    {"type": "image_url", "image_url": {"url": image_url, "detail": "high"}},
-                ]
-            body = {
-                "model": self.config.model,
-                "messages": [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_content},
-                ],
-            }
-            if self.config.provider == "openai":
-                body["max_completion_tokens"] = 1200
-            else:
-                body["max_tokens"] = 1200
-        payload = json.dumps(body, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+            body["max_tokens"] = 1200
+        return body
+
+    def prepare_request(self, image_png: bytes | None, context: dict, *,
+                        purpose: str = "signal_review") -> PreparedAIRequest:
+        """Freeze one exact JSON body for preview and a later confirmed send."""
+        context_json, image_size = self._request_facts(
+            image_png, context, purpose,
+        )
+        body = self._request_body(image_png, context_json, purpose)
+        payload = json.dumps(
+            body, ensure_ascii=False, separators=(",", ":"), allow_nan=False,
+        ).encode("utf-8")
+        image_sent = self.config.modality == "vision"
+        return self._register_prepared_request(
+            PreparedAIRequest(
+                provider=self.config.provider,
+                mode=self.config.mode,
+                endpoint=self.config.endpoint,
+                model=self.config.model,
+                modality=self.config.modality,
+                purpose=purpose,
+                protocol=PROVIDER_PROTOCOLS[self.config.provider],
+                context_json=context_json,
+                image_size=image_size,
+                image_bytes=len(image_png) if image_sent else 0,
+                image_sha256=hashlib.sha256(image_png).hexdigest() if image_sent else None,
+                body=payload,
+                body_sha256=hashlib.sha256(payload).hexdigest(),
+                _owner_token=self._prepare_token,
+            )
+        )
+
+    def _register_prepared_request(self, prepared):
+        request_id = id(prepared)
+        with self._prepared_lock:
+            expired = [key for key, reference in self._prepared_requests.items()
+                       if reference() is None]
+            for key in expired:
+                self._prepared_requests.pop(key, None)
+            if len(self._prepared_requests) >= 16:
+                raise ProviderError("Too many unreviewed request previews are in memory")
+            self._prepared_requests[request_id] = weakref.ref(prepared)
+        return prepared
+
+    def _claim_prepared_request(self, prepared):
+        request_id = id(prepared)
+        with self._prepared_lock:
+            reference = self._prepared_requests.pop(request_id, None)
+        if reference is None or reference() is not prepared:
+            raise ProviderError("The prepared request was already used or was not issued by this client")
+
+    def _validate_prepared_request(self, prepared, image_png, context, purpose):
+        if (not isinstance(prepared, PreparedAIRequest)
+                or prepared._owner_token is not self._prepare_token
+                or self.config is not self._config_identity
+                or prepared.provider != self.config.provider
+                or prepared.mode != self.config.mode
+                or prepared.endpoint != self.config.endpoint
+                or prepared.model != self.config.model
+                or prepared.modality != self.config.modality):
+            raise ProviderError("The prepared request does not belong to this model configuration")
+        if (prepared.purpose != purpose
+                or prepared.protocol != PROVIDER_PROTOCOLS[self.config.provider]):
+            raise ProviderError("The prepared request no longer matches the requested task")
+        context_json, image_size = self._request_facts(
+            image_png, context, purpose,
+        )
+        image_sent = self.config.modality == "vision"
+        expected_image_digest = hashlib.sha256(image_png).hexdigest() if image_sent else None
+        if (prepared.context_json != context_json
+                or prepared.image_size != image_size
+                or prepared.image_bytes != (len(image_png) if image_sent else 0)
+                or prepared.image_sha256 != expected_image_digest
+                or not isinstance(prepared.body, bytes)
+                or hashlib.sha256(prepared.body).hexdigest() != prepared.body_sha256):
+            raise ProviderError("The prepared request changed after its preview")
+        try:
+            body = json.loads(prepared.body.decode("utf-8"), object_pairs_hook=_unique_object)
+        except (UnicodeError, json.JSONDecodeError, ProviderError, RecursionError):
+            raise ProviderError("The prepared request body is invalid") from None
+        if not isinstance(body, dict) or body.get("model") != self.config.model:
+            raise ProviderError("The prepared request no longer matches the selected model")
+        return prepared
+
+    def inspect(self, image_png: bytes | None, context: dict, *, confirmed: bool = False,
+                purpose: str = "signal_review", authorize_send=None,
+                prepared_request: PreparedAIRequest | None = None) -> InspectionResult:
+        if confirmed is not True:
+            raise PermissionError("Confirm each model request before sending its payload")
+        prepared = (self.prepare_request(image_png, context, purpose=purpose)
+                    if prepared_request is None else
+                    self._validate_prepared_request(prepared_request, image_png, context, purpose))
+        protocol = PROVIDER_PROTOCOLS[self.config.provider]
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
         if self.config.mode == "cloud":
             if self.config.provider == "anthropic":
@@ -700,7 +889,8 @@ class MultimodalClient:
                 headers["anthropic-version"] = "2023-06-01"
             else:
                 headers["Authorization"] = "Bearer " + self.config.api_key
-        request = Request(self.config.endpoint, data=payload, headers=headers, method="POST")
+        request = Request(self.config.endpoint, data=prepared.body, headers=headers, method="POST")
+        self._claim_prepared_request(prepared)
         if authorize_send is not None and authorize_send() is not True:
             raise PermissionError("The selected scope was revoked before the request was sent")
         try:

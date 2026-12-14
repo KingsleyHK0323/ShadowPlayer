@@ -3024,7 +3024,8 @@ def main(argv=None, *, _dpi_context_active=False):
     if __package__:
         from .ai_assist import (
             MultimodalClient, ProviderConfig, ProviderError, ReviewLedger,
-            PROVIDER_LABELS, add_accepted_action_label, payload_preview, provider_defaults,
+            PROVIDER_LABELS, add_accepted_action_label, provider_defaults,
+            provider_supports_vision,
         )
         from .play_style import PlayStyle
         from .learning_package import (
@@ -3081,7 +3082,8 @@ def main(argv=None, *, _dpi_context_active=False):
     else:
         from ai_assist import (
             MultimodalClient, ProviderConfig, ProviderError, ReviewLedger,
-            PROVIDER_LABELS, add_accepted_action_label, payload_preview, provider_defaults,
+            PROVIDER_LABELS, add_accepted_action_label, provider_defaults,
+            provider_supports_vision,
         )
         from play_style import PlayStyle
         from learning_package import (
@@ -8585,7 +8587,12 @@ def main(argv=None, *, _dpi_context_active=False):
         panel.pack(fill="both", expand=True)
         ttk.Label(
             panel,
-            text="Text sends numeric dx/dy only. Vision sends the selected crop after per-request consent. Model support varies.",
+            text=(
+                "Text is the default and sends numeric observations only. Vision requires an explicit "
+                "per-request review. DeepSeek vision is available only for the exact model name "
+                "deepseek-flash after you select Vision. A local endpoint can still forward data, "
+                "which this app cannot verify."
+            ),
             wraplength=540,
         ).grid(row=0, column=0, columnspan=2, sticky="w")
         initial_provider = ai_config.provider if ai_config else "ollama_local"
@@ -8627,76 +8634,124 @@ def main(argv=None, *, _dpi_context_active=False):
         last_mode = [mode.get()]
         last_modality = [modality.get()]
         last_endpoint = [endpoint.get()]
+        last_model = [model_name.get()]
+        last_api_key = [api_key.get()]
+        suppress_config_traces = [False]
+
+        def invalidate_config_edit(message, *, clear_key=False):
+            nonlocal ai_config
+            if clear_key:
+                last_api_key[0] = ""
+                api_key.set("")
+            ai_config = None
+            ai_config_label.set("AI model: not configured (offline by default)")
+            invalidate_analysis()
+            status.set(message)
 
         def endpoint_changed(*_args):
-            nonlocal ai_config
             selected = endpoint.get()
+            if suppress_config_traces[0]:
+                last_endpoint[0] = selected
+                return
             if selected != last_endpoint[0]:
                 last_endpoint[0] = selected
-                api_key.set("")
-                ai_config = None
-                ai_config_label.set("AI model: not configured (offline by default)")
-                invalidate_analysis()
-                ai_text.set("")
-                status.set("Endpoint changed. The previous API key and AI result were cleared.")
+                invalidate_config_edit(
+                    "Endpoint changed. The previous API key, request consent, and AI result were cleared.",
+                    clear_key=True,
+                )
+
+        def model_changed(*_args):
+            selected = model_name.get()
+            if suppress_config_traces[0]:
+                last_model[0] = selected
+                return
+            if selected != last_model[0]:
+                last_model[0] = selected
+                invalidate_config_edit(
+                    "Model changed. The previous API key, request consent, and AI result were cleared.",
+                    clear_key=True,
+                )
+                update_fields()
+
+        def api_key_changed(*_args):
+            selected = api_key.get()
+            if suppress_config_traces[0]:
+                last_api_key[0] = selected
+                return
+            if selected != last_api_key[0]:
+                last_api_key[0] = selected
+                invalidate_config_edit(
+                    "API key changed. Previous request consent and AI results were cleared."
+                )
 
         def update_fields(_event=None):
             provider_id = selected_provider()
             if provider_id != "custom":
                 mode.set(provider_defaults(provider_id)[0])
             mode_box.configure(state="readonly" if provider_id == "custom" else "disabled")
-            vision_allowed = provider_id != "deepseek"
+            vision_allowed = provider_supports_vision(provider_id, model_name.get())
             modality_box.configure(values=("text", "vision") if vision_allowed else ("text",))
             if not vision_allowed:
                 modality.set("text")
             cloud = mode.get() == "cloud"
             key_entry.configure(state="normal" if cloud else "disabled")
 
-        def provider_changed(_event=None):
-            nonlocal ai_config
+        def provider_changed(*_args):
             selected = selected_provider()
+            if suppress_config_traces[0]:
+                last_provider[0] = selected
+                return
             if selected != last_provider[0]:
                 last_provider[0] = selected
                 new_mode, default_url = provider_defaults(selected)
-                mode.set(new_mode)
-                endpoint.set(default_url)
-                model_name.set("")
-                api_key.set("")
-                modality.set("text")
-                last_mode[0] = new_mode
-                last_modality[0] = "text"
-                ai_config = None
-                ai_config_label.set("AI model: not configured (offline by default)")
-                invalidate_analysis()
-                ai_text.set("")
-                status.set("Provider changed. The previous API key and AI result were cleared.")
+                suppress_config_traces[0] = True
+                try:
+                    mode.set(new_mode)
+                    endpoint.set(default_url)
+                    model_name.set("")
+                    api_key.set("")
+                    modality.set("text")
+                finally:
+                    suppress_config_traces[0] = False
+                last_mode[0] = mode.get()
+                last_endpoint[0] = endpoint.get()
+                last_model[0] = model_name.get()
+                last_api_key[0] = api_key.get()
+                last_modality[0] = modality.get()
+                invalidate_config_edit(
+                    "Provider changed. The previous API key, request consent, and AI result were cleared.",
+                    clear_key=True,
+                )
             update_fields()
 
-        def mode_changed(_event=None):
-            nonlocal ai_config
+        def mode_changed(*_args):
             selected = mode.get()
-            if selected_provider() == "custom" and selected != last_mode[0]:
+            if suppress_config_traces[0]:
                 last_mode[0] = selected
-                api_key.set("")
-                ai_config = None
-                ai_config_label.set("AI model: not configured (offline by default)")
-                invalidate_analysis()
-                ai_text.set("")
-                status.set("Connection mode changed. The previous key and AI result were cleared.")
+                return
+            if selected != last_mode[0]:
+                last_mode[0] = selected
+                invalidate_config_edit(
+                    "Connection mode changed. The previous API key, request consent, and AI result were cleared.",
+                    clear_key=True,
+                )
             update_fields()
 
-        def modality_changed(_event=None):
+        def modality_changed(*_args):
             selected = modality.get()
+            if suppress_config_traces[0]:
+                last_modality[0] = selected
+                return
             if selected != last_modality[0]:
                 last_modality[0] = selected
-                invalidate_analysis()
-                ai_text.set("")
-                status.set("Request mode changed. The previous AI result was cleared.")
+                invalidate_config_edit(
+                    "Request mode changed. Previous image consent, confirmations, and AI results were cleared."
+                )
 
         def save_config():
             nonlocal ai_config
             candidate = ProviderConfig(
-                mode.get(), endpoint.get().strip(), model_name.get().strip(),
+                mode.get(), endpoint.get(), model_name.get(),
                 api_key.get() if mode.get() == "cloud" else "",
                 selected_provider(), modality.get(),
             )
@@ -8714,10 +8769,12 @@ def main(argv=None, *, _dpi_context_active=False):
             status.set("AI endpoint configured in memory. No model request has been sent.")
             dialog.destroy()
 
-        provider_box.bind("<<ComboboxSelected>>", provider_changed)
-        mode_box.bind("<<ComboboxSelected>>", mode_changed)
-        modality_box.bind("<<ComboboxSelected>>", modality_changed)
+        provider.trace_add("write", provider_changed)
+        mode.trace_add("write", mode_changed)
+        modality.trace_add("write", modality_changed)
         endpoint.trace_add("write", endpoint_changed)
+        model_name.trace_add("write", model_changed)
+        api_key.trace_add("write", api_key_changed)
         update_fields()
         ttk.Button(panel, text="Privacy & data use…",
                    command=lambda: open_about(dialog)).grid(row=7, column=0, sticky="w", pady=(10, 0))
@@ -8999,6 +9056,8 @@ def main(argv=None, *, _dpi_context_active=False):
         context = {}
         observation = None
         preview = None
+        request_client = None
+        prepared_request = None
 
         def request_scope_is_current():
             return (
@@ -9031,9 +9090,6 @@ def main(argv=None, *, _dpi_context_active=False):
                     )
                     image_png = prepared.png_bytes
                     request_png_size = (prepared.width, prepared.height)
-                    preview = payload_preview(
-                        image_png, {}, "vision", purpose="scope_reading",
-                    )
                     analysis_text.set(local_summary)
                 else:
                     observation = analyze_retained_scope(
@@ -9051,9 +9107,11 @@ def main(argv=None, *, _dpi_context_active=False):
                             raise ValueError(
                                 "Signal Catch vision requires the exact 480×300 PNG."
                             )
-                    preview = payload_preview(
-                        image_png, context, request_config.modality,
-                    )
+                request_client = MultimodalClient(request_config)
+                prepared_request = request_client.prepare_request(
+                    image_png, context, purpose=purpose,
+                )
+                preview = prepared_request.preview()
         except Exception as error:
             if not request_scope_is_current():
                 if ai_active_mailbox is mailbox:
@@ -9080,12 +9138,28 @@ def main(argv=None, *, _dpi_context_active=False):
             purpose, request_png_size, request_frame_timestamp, request_change_summary,
         )
 
-        provider_label = PROVIDER_LABELS[request_config.provider]
+        target_summary = (
+            f"Target: {preview['provider_label']} ({preview['mode']} mode; "
+            f"{preview['protocol']})\n"
+            f"Endpoint: {preview['endpoint']}\n"
+            f"Endpoint status: {preview['endpoint_description']}\n"
+            f"Model: {preview['model']}\n"
+            f"Request mode: {preview['modality']}; task: {preview['purpose']}\n"
+            f"Exact numeric context JSON: {preview['context_json']}\n"
+            f"JSON request body: {preview['body_bytes']} bytes; "
+            f"SHA-256 {preview['body_sha256']}."
+        )
+        if preview["image_sent"]:
+            target_summary += (
+                f"\nImage: {preview['image_size']} PNG; {preview['image_bytes']} bytes; "
+                f"SHA-256 {preview['image_sha256']}."
+            )
+        else:
+            target_summary += "\nImage: none."
+        target_summary += "\nThe API key is never included in the JSON body or this preview."
         if purpose == "scope_reading":
             details = (
-                f"Send one masked {preview['image_size']} PNG ({preview['image_bytes']} bytes, "
-                f"SHA-256 {preview['image_sha256']}) to {provider_label} at {request_config.endpoint} "
-                f"using model {request_config.model}?\n\n"
+                f"Send this one prepared request?\n\n{target_summary}\n\n"
                 f"Source: {source_label}; selected rectangle: {request_rect}; "
                 f"black exclusion masks: {len(request_masks)}.\n\n"
                 "This is read-only general image interpretation. The request contains only the selected, "
@@ -9096,12 +9170,9 @@ def main(argv=None, *, _dpi_context_active=False):
             )
         elif request_config.modality == "vision":
             details = (
-                f"Send one masked {preview['image_size']} PNG ({preview['image_bytes']} bytes, "
-                f"SHA-256 {preview['image_sha256']}) to {provider_label} at {request_config.endpoint} "
-                f"using model {request_config.model}?\n\n"
+                f"Send this one prepared request?\n\n{target_summary}\n\n"
                 f"Source: {source_label}; selected rectangle: {request_rect}; "
-                f"black exclusion masks: {len(request_masks)}; numeric context: "
-                f"dx={observation.dx:.1f}, dy={observation.dy:.1f}.\n\n"
+                f"black exclusion masks: {len(request_masks)}.\n\n"
                 "The request includes exactly the selected image after masks and numeric dx/dy offsets. "
                 "No full desktop or input history is included. The provider/model must support image input. "
                 "A cloud key is sent only in the provider's authentication header; it is not saved to a "
@@ -9109,9 +9180,7 @@ def main(argv=None, *, _dpi_context_active=False):
             )
         else:
             details = (
-                f"Send only this numeric JSON to {provider_label} at {request_config.endpoint} "
-                f"using model {request_config.model}?\n\n"
-                f"{{\"dx\": {observation.dx:.1f}, \"dy\": {observation.dy:.1f}}}\n\n"
+                f"Send this one prepared request?\n\n{target_summary}\n\n"
                 "No image, pixels, OCR text, UI events, or input history will be sent. "
                 "This text-only request does not perform OCR or visual game-UI recognition. "
                 "A cloud key is sent only in the provider's authentication header; it is not saved to a "
@@ -9119,6 +9188,12 @@ def main(argv=None, *, _dpi_context_active=False):
             )
         if request_config.mode == "cloud":
             details += "\n\nThis cloud request may incur provider charges; verify the provider's current pricing before sending."
+        else:
+            details += (
+                "\n\nThe app connects only to the local endpoint shown above. It cannot verify whether "
+                "that service forwards data. Ollama users can review or disable cloud features in Ollama's "
+                "own settings; this app does not change that setting."
+            )
         try:
             confirmed = messagebox.askokcancel("Confirm one AI request", details, parent=root)
         except Exception as error:
@@ -9190,9 +9265,10 @@ def main(argv=None, *, _dpi_context_active=False):
             try:
                 if not request_scope_is_current():
                     raise PermissionError("Foreground or selected source authorization changed before sending")
-                result = MultimodalClient(configuration).inspect(
+                result = request_client.inspect(
                     image_png, context, confirmed=True,
                     purpose=purpose,
+                    prepared_request=prepared_request,
                     authorize_send=lambda: mailbox.authorize_send(
                         lambda: authorize_ai_transport(
                             ai_send_gate, request_token, api, request_target, request_source,

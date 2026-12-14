@@ -3234,6 +3234,69 @@ class ScopeTests(unittest.TestCase):
         self.assertIn("close_teach_round_dialog()", show_page)
         self.assertIn("close_teach_round_dialog()", close_app)
 
+    def test_ai_configuration_edits_revoke_prior_consent_and_bind_exact_preview(self):
+        source_path = (
+            Path(__file__).resolve().parents[2]
+            / "src" / "python" / "shadowplayer_worker" / "scope_preview.py"
+        )
+        source = source_path.read_text(encoding="utf-8")
+        module = ast.parse(source)
+        main = next(node for node in module.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        functions = {node.name: node for node in ast.walk(main)
+                     if isinstance(node, ast.FunctionDef)}
+        configure = functions["configure_ai"]
+        configure_functions = {node.name: node for node in ast.walk(configure)
+                               if isinstance(node, ast.FunctionDef)}
+        configure_text = ast.unparse(configure)
+        for name in ("provider", "mode", "modality", "endpoint", "model_name", "api_key"):
+            self.assertIn(f"{name}.trace_add('write'", configure_text)
+        for name in ("provider_changed", "mode_changed", "modality_changed",
+                     "endpoint_changed", "model_changed", "api_key_changed"):
+            self.assertIn("invalidate_config_edit", ast.unparse(configure_functions[name]))
+        self.assertNotIn("api_key.set", ast.unparse(configure_functions["api_key_changed"]))
+        self.assertNotIn("clear_key=True", ast.unparse(configure_functions["api_key_changed"]))
+        self.assertIn(
+            "provider_supports_vision(provider_id, model_name.get())",
+            ast.unparse(configure_functions["update_fields"]),
+        )
+        self.assertIn("deepseek-flash", configure_text)
+
+        inspect = functions["inspect_with_ai"]
+        inspect_text = ast.unparse(inspect)
+        calls = [node for node in ast.walk(inspect) if isinstance(node, ast.Call)]
+        prepare_line = min(node.lineno for node in calls
+                           if isinstance(node.func, ast.Attribute)
+                           and node.func.attr == "prepare_request")
+        confirm_line = min(node.lineno for node in calls
+                           if isinstance(node.func, ast.Attribute)
+                           and node.func.attr == "askokcancel")
+        arm_line = min(node.lineno for node in calls
+                       if isinstance(node.func, ast.Attribute)
+                       and node.func.attr == "arm"
+                       and isinstance(node.func.value, ast.Name)
+                       and node.func.value.id == "ai_send_gate")
+        self.assertLess(prepare_line, confirm_line)
+        self.assertLess(confirm_line, arm_line)
+        request_once = next(node for node in ast.walk(inspect)
+                            if isinstance(node, ast.FunctionDef)
+                            and node.name == "request_once")
+        send = next(node for node in ast.walk(request_once)
+                    if isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "inspect")
+        self.assertTrue(any(keyword.arg == "prepared_request"
+                            and isinstance(keyword.value, ast.Name)
+                            and keyword.value.id == "prepared_request"
+                            for keyword in send.keywords))
+        for label in ("Exact numeric context JSON:", "JSON request body:",
+                      "SHA-256", "Endpoint status:", "Image:"):
+            self.assertIn(label, inspect_text)
+        self.assertIn("cannot verify whether that service forwards data", inspect_text)
+        self.assertIn("this app does not change that setting", inspect_text)
+        self.assertNotIn("payload_preview", inspect_text)
+        self.assertNotIn(":.1f", inspect_text)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,5 +1,14 @@
 # Change Log
 
+## 2026-12-14 — Explicit AI request previews and provider gates (batch 14, development code only)
+
+- Freeze one request body in memory before confirmation. Show the selected provider, connection mode, protocol, endpoint and model, exact numeric context JSON, request-body byte size and SHA-256, plus image dimensions, byte size and SHA-256 when an image is included. Send the same body bytes only after the one-request confirmation and current-scope checks. API keys remain in authentication headers and are excluded from the preview and JSON body.
+- Keep text as the default. Offer DeepSeek vision only for the exact `deepseek-flash` model after an explicit Vision selection. Refuse explicit cloud model tags on local Ollama and custom loopback endpoints without rejecting ordinary names that merely contain “cloud”.
+- Reject unsafe display characters, URL user information, ambiguous query or fragment markers, empty ports, invalid percent escapes and backslashes. Preserve valid IPv6 endpoints, explicit numeric ports and valid encoded path prefixes.
+- Invalidate the active configuration, consent and AI result immediately when provider, mode, model, endpoint, API key or modality changes. Clear the old key on provider, mode, model or endpoint changes. Key typing does not clear its own field, and changing modality keeps the draft key. Returning fields to earlier values does not restore a revoked configuration or consent.
+- Identify custom endpoints as user-configured and unverified. State that the app cannot verify forwarding by a local service and does not change Ollama's cloud setting. Keep transport protocols, confirmation gates, cancellation and no-retry behavior intact. <!-- OpenAI-Codex -->
+- Run `python3.14 -B -I tests/python/test_ai_assist.py -q` (41 tests) and `python3.14 -B -I tests/python/test_scope_preview.py -q` (101 tests). All 142 selected offline tests passed with synthetic values and fake transports. No GUI, live provider, network request, real screen, game, runner or workflow was used. <!-- OpenAI-Codex -->
+
 ## 2026-12-14 — v1.0.0 Public Beta read-only supplementary Teach comparison (batch 13, development code only)
 
 - Compare a completed pending Signal Catch round against a frozen pre-round model snapshot. Score predictions before examining the demonstrated labels. Keep the fixed-`dx` rule as a reference only, and make the calculation cancellable without changing learning data or strategy.
