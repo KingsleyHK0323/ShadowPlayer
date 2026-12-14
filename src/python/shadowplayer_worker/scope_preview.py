@@ -22,6 +22,7 @@ from pathlib import Path
 from queue import Empty, Queue
 import stat
 import sys
+import unicodedata
 from threading import BoundedSemaphore, Event, Lock, Thread
 from time import monotonic
 import uuid
@@ -521,6 +522,235 @@ def _pixel_union_area(rectangles):
             covered += end - start
         area += (right - left) * covered
     return area
+
+
+def visible_vision_pixel_count(frame_size, masks):
+    """Validate a bounded mask set and reject requests with no visible pixels."""
+    if (not isinstance(frame_size, (tuple, list)) or len(frame_size) != 2
+            or any(type(value) is not int for value in frame_size)
+            or not (1 <= frame_size[0] <= 8192 and 1 <= frame_size[1] <= 8192)
+            or frame_size[0] * frame_size[1] > 16_000_000):
+        raise ValueError("The selected image dimensions are invalid")
+    if not isinstance(masks, (tuple, list)) or len(masks) > 64:
+        raise ValueError("The exclusion mask list is invalid")
+    checked = []
+    width, height = frame_size
+    for rect in masks:
+        if (not isinstance(rect, (tuple, list)) or len(rect) != 4
+                or any(type(value) is not int for value in rect)):
+            raise ValueError("An exclusion mask has invalid bounds")
+        left, top, right, bottom = rect
+        if not (0 <= left < right <= width and 0 <= top < bottom <= height):
+            raise ValueError("An exclusion mask is outside the selected image")
+        checked.append(tuple(rect))
+    visible = width * height - _pixel_union_area(checked)
+    if visible <= 0:
+        raise ValueError("The selected image is fully covered by exclusion masks")
+    return visible
+
+
+def _safe_visual_display_text(value):
+    """Hide invisible-only text and remove format/control characters from display."""
+    if not isinstance(value, str):
+        return "[Invalid text omitted]"
+    visible = "".join(
+        character for character in value
+        if unicodedata.category(character) not in ("Cf", "Cs")
+        and unicodedata.category(character) not in ("Cc", "Zl", "Zp")
+    )
+    if not any(not character.isspace() for character in visible):
+        return "[No visible text]"
+    return visible
+
+
+def _safe_visual_value(value):
+    """Format only bounded JSON scalar values and sanitize untrusted strings."""
+    if isinstance(value, str):
+        return _safe_visual_display_text(value)
+    if type(value) is int:
+        return str(value)
+    if type(value) is float and isfinite(value):
+        return repr(value)
+    return "[Invalid value omitted]"
+
+
+def _model_confidence_text(value):
+    """Keep the model's reported confidence distinct from the app evidence threshold."""
+    if (type(value) not in (int, float) or not isfinite(value)
+            or not 0.0 <= value <= 1.0):
+        return "unavailable"
+    return repr(value)
+
+
+def visual_action_review_is_allowed(result, verification):
+    """Require visible, located evidence before a vision suggestion can be accepted."""
+    modality = getattr(result, "modality", None)
+    if modality == "text":
+        return True
+    if modality != "vision":
+        return False
+    return getattr(verification, "evidence_sufficient", None) is True
+
+
+def _format_verified_area(label, *, size, mask_area, visible_area,
+                          observation_area, unobserved_area):
+    if (not isinstance(size, (tuple, list)) or len(size) != 2
+            or any(type(value) is not int or value <= 0 for value in size)
+            or any(type(value) is not int or value < 0 for value in (
+                mask_area, visible_area, observation_area, unobserved_area,
+            ))
+            or mask_area + visible_area != size[0] * size[1]
+            or observation_area + unobserved_area != visible_area
+            or observation_area > visible_area):
+        raise ValueError("The verified pixel-area summary is inconsistent")
+    percentage = observation_area / visible_area if visible_area else 0.0
+    return (
+        f"{label} {size[0]}×{size[1]:,}: {mask_area:,} masked pixels; "
+        f"{visible_area:,} unmasked pixels; {observation_area:,} px of "
+        f"model-provided observation-box union ({percentage:.1%} of unmasked pixels); "
+        f"{unobserved_area:,} unobserved unmasked pixels remain unknown."
+    )
+
+
+def format_visual_observation_review(result, verification, *, source_size,
+                                     png_size, frame_change_summary=None):
+    """Format verified pixel bounds and unknown areas without claiming full understanding."""
+    if verification is None:
+        raise ValueError("A verified visual response is required")
+    observations = tuple(getattr(verification, "observations", ()))
+    by_key = {}
+    for item in observations:
+        kind = getattr(item, "kind", None)
+        index = getattr(item, "index", None)
+        if kind not in ("text", "event") or type(index) is not int or index < 0:
+            raise ValueError("A verified visual observation is invalid")
+        key = (kind, index)
+        if key in by_key:
+            raise ValueError("A verified visual observation is duplicated")
+        by_key[key] = item
+
+    lines = [
+        "Half-open pixel boxes are checked against the request's original crop and exact mask set.",
+        _format_verified_area(
+            "Original selected crop", size=source_size,
+            mask_area=verification.mask_union_area_px,
+            visible_area=verification.visible_area_px,
+            observation_area=verification.observation_union_area_px,
+            unobserved_area=verification.unobserved_visible_area_px,
+        ),
+        _format_verified_area(
+            "PNG sent to the provider", size=png_size,
+            mask_area=verification.png_mask_union_area_px,
+            visible_area=verification.png_visible_area_px,
+            observation_area=verification.png_observation_union_area_px,
+            unobserved_area=verification.png_unobserved_visible_area_px,
+        ),
+        "Observation-box area is a geometric coverage measure, not an understanding or accuracy score.",
+    ]
+
+    conflicts = tuple(getattr(verification, "conflicts", ()))
+    conflict_text_indices = set()
+    for conflict in conflicts:
+        first = getattr(conflict, "first_text_index", None)
+        second = getattr(conflict, "second_text_index", None)
+        if type(first) is not int or type(second) is not int or first < 0 or second < 0:
+            raise ValueError("A verified numeric conflict is invalid")
+        conflict_text_indices.update((first, second))
+        lines.append(
+            f"Possible same-field numeric conflict between text rows {first + 1} and "
+            f"{second + 1}. Compare the visible pixels manually before using this result."
+        )
+    threshold = getattr(verification, "evidence_threshold", None)
+    threshold_text = _model_confidence_text(threshold)
+    lines.append(
+        f"App evidence threshold: {threshold_text} inclusive. Confidence values are model-reported."
+    )
+    if conflicts:
+        lines.append(
+            "A same-field numeric conflict blocks acceptance of the entire response, "
+            "even if another observation meets the evidence threshold. Compare the visible pixels manually."
+        )
+    elif getattr(verification, "evidence_sufficient", None) is True:
+        lines.append(
+            f"At least one visible text or event observation met the app's {threshold_text} "
+            "evidence threshold. This supports human review only."
+        )
+    else:
+        lines.append(
+            f"No unconflicted visible text or event observation met the app's {threshold_text} "
+            "evidence threshold. Manual review is required, "
+            "and a vision suggestion cannot be accepted as a training label."
+        )
+
+    for index, row in enumerate(tuple(getattr(result, "text", ()) or ())):
+        item = by_key.get(("text", index))
+        if item is None:
+            raise ValueError("A text observation has no verified pixel box")
+        state = "located evidence" if item.adoptable else "manual review; not training evidence"
+        if index in conflict_text_indices:
+            state = "numeric conflict; manual review required"
+        value = getattr(row, "value", None)
+        value_text = ""
+        if value is not None:
+            value_text = f"; value {_safe_visual_value(value)}"
+        lines.append(
+            f"Text row {index + 1}: source pixels {item.source_box}; sent-PNG pixels "
+            f"{item.png_box}; model-reported confidence {_model_confidence_text(item.confidence)}; "
+            f"{state}{value_text}."
+        )
+    for index, row in enumerate(tuple(getattr(result, "events", ()) or ())):
+        item = by_key.get(("event", index))
+        if item is None:
+            raise ValueError("A UI event has no verified pixel box")
+        state = "located evidence" if item.adoptable else "manual review; not training evidence"
+        lines.append(
+            f"Event {index + 1} ({_safe_visual_display_text(row.name)}): source pixels "
+            f"{item.source_box}; sent-PNG pixels {item.png_box}; model-reported confidence "
+            f"{_model_confidence_text(item.confidence)}; {state}."
+        )
+
+    if frame_change_summary is not None:
+        if not getattr(frame_change_summary, "baseline_available", False):
+            lines.append(
+                "No prior masked-frame baseline is available. Changes between frames are unknown."
+            )
+        else:
+            regions = tuple(getattr(frame_change_summary, "regions", ()))
+            conflicted = conflict_text_indices
+            usable_boxes = tuple(
+                item.source_box for item in observations
+                if item.adoptable is True
+                and not (item.kind == "text" and item.index in conflicted)
+            )
+            unlocated = 0
+            lines.append(
+                f"Local masked-frame change: {frame_change_summary.changed_ratio:.1%} of pixels "
+                f"changed; mean channel difference {frame_change_summary.mean_intensity:.3f} (0–1)."
+            )
+            for region in regions:
+                region_box = (region.x0, region.y0, region.x1, region.y1)
+                overlaps = any(
+                    region_box[0] < box[2] and box[0] < region_box[2]
+                    and region_box[1] < box[3] and box[1] < region_box[3]
+                    for box in usable_boxes
+                )
+                if not overlaps:
+                    unlocated += 1
+                lines.append(
+                    f"Changed grid cell pixels {region_box}: "
+                    + ("a qualifying observation box overlaps this cell; the change's meaning is not confirmed."
+                       if overlaps else "no qualifying observation box overlaps this cell; manual confirmation is pending.")
+                )
+            if unlocated:
+                lines.append(
+                    f"{unlocated} changed grid cell(s) have no qualifying observation-box overlap. "
+                    "No event order or action is inferred from these changes."
+                )
+            else:
+                lines.append(
+                    "Grid-cell overlap does not establish what changed. No event order or action is inferred."
+                )
+    return "\n".join(lines)
 
 
 def format_screen_review_item(item):
@@ -2308,11 +2538,22 @@ def publish_preview_failure(results, lock, token, stop_event, reason, generation
         return True
 
 
-def format_ai_result(result, frame_timestamp=None):
+def format_ai_result(result, frame_timestamp=None, *, visual_verification=None,
+                     source_size=None, png_size=None, frame_change_summary=None,
+                     authorized_source_rect=None):
     """Format all returned visual text and events without implying image data in text-only mode."""
-    lines = [f"Source frame captured around {frame_timestamp or 'unknown local time'}."]
+    lines = [f"Captured source-frame time: {frame_timestamp or 'unknown local time'}."]
     modality = getattr(result, "modality", "vision")
     visual = modality in ("vision", "scope_reading")
+    if visual and authorized_source_rect is not None:
+        rect = authorized_source_rect
+        if (not isinstance(rect, (tuple, list)) or len(rect) != 4
+                or any(type(value) is not int for value in rect)
+                or rect[0] >= rect[2] or rect[1] >= rect[3]):
+            raise ValueError("The authorized source rectangle is invalid")
+        lines.append(
+            f"Authorized source pixels: {tuple(rect)}. Observation boxes below are relative to this crop."
+        )
     if modality == "scope_reading":
         lines.append(
             "Read-only general image interpretation. It may miss, misread, or omit visible information; "
@@ -2331,17 +2572,22 @@ def format_ai_result(result, frame_timestamp=None):
         if rows:
             lines.append("OCR / visible text:")
             for row in rows:
-                value = f" = {row.value}" if row.value is not None else ""
+                value = f" = {_safe_visual_value(row.value)}" if row.value is not None else ""
                 bounds = f" @ {row.bounds}" if row.bounds is not None else ""
-                lines.append(f"• {row.text} [{row.language}, {row.confidence:.2f}]{value}{bounds}")
+                lines.append(
+                    f"• {_safe_visual_display_text(row.text)} "
+                    f"[{_safe_visual_display_text(row.language)}, model-reported confidence "
+                    f"{_model_confidence_text(row.confidence)}]{value}{bounds}"
+                )
         else:
             lines.append("OCR / visible text: no text returned.")
         events = tuple(getattr(result, "events", ()) or ())
         if events:
             for event in events:
                 lines.append(
-                    f"UI event #{event.order + 1}: {event.name} — {event.meaning} "
-                    f"({event.confidence:.2f}, {event.bounds})"
+                    f"UI event #{event.order + 1}: {_safe_visual_display_text(event.name)} — "
+                    f"{_safe_visual_display_text(event.meaning)} "
+                    f"(model-reported confidence {_model_confidence_text(event.confidence)}, {event.bounds})"
                 )
         else:
             lines.append("UI events: none returned.")
@@ -2351,23 +2597,43 @@ def format_ai_result(result, frame_timestamp=None):
         if suggestion is None:
             lines.append("Numeric action suggestion: none.")
         elif suggestion.action is None:
-            lines.append(f"Numeric action suggestion: unknown ({suggestion.confidence:.2f}).")
+            lines.append(f"Numeric action suggestion: unknown ({_model_confidence_text(suggestion.confidence)}).")
         else:
             lines.append(
                 f"Numeric action suggestion: {suggestion.action.title()} "
-                f"({suggestion.confidence:.2f}) — {suggestion.reason}"
+                f"({_model_confidence_text(suggestion.confidence)}) — "
+                f"{_safe_visual_display_text(suggestion.reason)}"
             )
     elif visual and modality != "scope_reading":
         if suggestion is None:
             lines.append("Action suggestion: none.")
         elif suggestion.action is None:
-            lines.append(f"Action suggestion: unknown ({suggestion.confidence:.2f}).")
+            lines.append(f"Action suggestion: unknown ({_model_confidence_text(suggestion.confidence)}).")
         else:
             lines.append(
                 f"Action suggestion: {suggestion.action.title()} "
-                f"({suggestion.confidence:.2f}) — {suggestion.reason}"
+                f"({_model_confidence_text(suggestion.confidence)}) — "
+                f"{_safe_visual_display_text(suggestion.reason)}"
             )
         lines.append("No suggested action was executed. Review or reject it below.")
+        if visual_verification is not None and not visual_action_review_is_allowed(
+                result, visual_verification):
+            if tuple(getattr(visual_verification, "conflicts", ())):
+                lines.append(
+                    "A same-field numeric conflict blocks acceptance of the entire vision response. "
+                    "The suggestion cannot be accepted as a training label."
+                )
+            else:
+                lines.append(
+                    "The vision result lacks sufficient, unmasked text or event evidence. "
+                    "The suggestion cannot be accepted as a training label."
+                )
+    if visual and visual_verification is not None:
+        lines.append("\nPIXEL-BOUNDARY REVIEW")
+        lines.extend(format_visual_observation_review(
+            result, visual_verification, source_size=source_size,
+            png_size=png_size, frame_change_summary=frame_change_summary,
+        ).splitlines())
     return "\n".join(lines)
 
 
@@ -2386,6 +2652,32 @@ def _contains_configured_secret(values, configured_secrets) -> bool:
     try:
         return redact_configured_secrets(values, configured_secrets) != values
     except (TypeError, ValueError):
+        return True
+
+
+def visual_response_contains_configured_secret(result, configured_secrets) -> bool:
+    """Reject configured secrets both before and after visual display sanitization."""
+    if not configured_secrets:
+        return False
+    values = []
+
+    def add_text(value):
+        if isinstance(value, str):
+            values.extend((value, _safe_visual_display_text(value)))
+
+    try:
+        for row in getattr(result, "text", ()):
+            add_text(getattr(row, "text", ""))
+            add_text(getattr(row, "language", ""))
+            add_text(getattr(row, "value", None))
+        for row in getattr(result, "events", ()):
+            add_text(getattr(row, "name", ""))
+            add_text(getattr(row, "meaning", ""))
+        suggestion = getattr(result, "suggestion", None)
+        if suggestion is not None:
+            add_text(getattr(suggestion, "reason", ""))
+        return _contains_configured_secret(values, configured_secrets)
+    except Exception:
         return True
 
 
@@ -2587,7 +2879,10 @@ def main(argv=None, *, _dpi_context_active=False):
             summarize_comparison_dataset,
         )
         from .temporal_imitation import TemporalImitation
-        from .scope_reading import prepare_masked_png, summarize_frame_changes
+        from .scope_reading import (
+            ScopeMaskIntersectionError, prepare_masked_png,
+            summarize_frame_changes, verify_scope_reading,
+        )
         from .human_input import format_quality_summary
         from .input_devices import InputDeviceSession, JOYSTICK_SOURCES
         from .learning_workspace_ui import LearningWorkspacePanel
@@ -2638,7 +2933,10 @@ def main(argv=None, *, _dpi_context_active=False):
             summarize_comparison_dataset,
         )
         from temporal_imitation import TemporalImitation
-        from scope_reading import prepare_masked_png, summarize_frame_changes
+        from scope_reading import (
+            ScopeMaskIntersectionError, prepare_masked_png,
+            summarize_frame_changes, verify_scope_reading,
+        )
         from human_input import format_quality_summary
         from input_devices import InputDeviceSession, JOYSTICK_SOURCES
         from learning_workspace_ui import LearningWorkspacePanel
@@ -3736,6 +4034,7 @@ def main(argv=None, *, _dpi_context_active=False):
     ai_send_gate = OneShotSendGate()
     ai_config = None
     ai_inspection = ai_observation = None
+    ai_visual_verification = None
     ai_reviewed = False
     ai_result_request_token = None
     ai_review_busy = False
@@ -5018,15 +5317,21 @@ def main(argv=None, *, _dpi_context_active=False):
             suggestion is not None and suggestion.action is not None
             and not ai_reviewed and not busy
         )
-        for button in (ai_accept_button, ai_reject_button):
-            button.configure(state="normal" if actionable else "disabled")
-        for button in (ai_page_accept_button, ai_page_reject_button):
-            button.configure(state="normal" if actionable else "disabled")
+        accept_state = (
+            "normal" if actionable and visual_action_review_is_allowed(
+                ai_inspection, ai_visual_verification,
+            ) else "disabled"
+        )
+        reject_state = "normal" if actionable else "disabled"
+        ai_accept_button.configure(state=accept_state)
+        ai_page_accept_button.configure(state=accept_state)
+        ai_reject_button.configure(state=reject_state)
+        ai_page_reject_button.configure(state=reject_state)
         update_ai_scope_summary()
         update_export_button()
 
     def invalidate_analysis():
-        nonlocal ai_inspection, ai_observation, ai_reviewed, ai_worker_scope
+        nonlocal ai_inspection, ai_observation, ai_visual_verification, ai_reviewed, ai_worker_scope
         nonlocal ai_result_request_token, ai_active_mailbox, ai_worker_busy
         nonlocal ai_worker_token, ai_worker_after, ai_review_token
         active_mailbox = ai_active_mailbox
@@ -5053,6 +5358,7 @@ def main(argv=None, *, _dpi_context_active=False):
         vision_scope_reviewed.set(False)
         analysis_text.set("")
         ai_inspection = ai_observation = None
+        ai_visual_verification = None
         ai_reviewed = False
         if request_was_sent:
             ai_text.set("Scope or model configuration changed. A request was authorized for sending and may have reached the provider; any late response will be discarded.")
@@ -7642,8 +7948,16 @@ def main(argv=None, *, _dpi_context_active=False):
         ttk.Button(panel, text="Keep in memory", command=save_config).grid(row=7, column=1, sticky="e", pady=(10, 0))
         dialog.bind("<Escape>", lambda _event: dialog.destroy())
 
-    def render_ai_result(result):
-        ai_text.set(format_ai_result(result, frame_timestamp))
+    def render_ai_result(result, *, visual_verification=None, source_size=None,
+                         png_size=None, frame_change_summary=None,
+                         captured_timestamp=None, authorized_source_rect=None):
+        ai_text.set(format_ai_result(
+            result, captured_timestamp or frame_timestamp,
+            visual_verification=visual_verification,
+            source_size=source_size, png_size=png_size,
+            frame_change_summary=frame_change_summary,
+            authorized_source_rect=authorized_source_rect,
+        ))
         update_ai_buttons()
 
     def finish_ai_request(mailbox):
@@ -7667,6 +7981,7 @@ def main(argv=None, *, _dpi_context_active=False):
     def poll_ai(mailbox, scope_generation):
         nonlocal ai_worker_busy, ai_worker_after, ai_inspection, ai_observation, ai_reviewed
         nonlocal ai_worker_scope, ai_active_mailbox, ai_worker_token, ai_result_request_token
+        nonlocal ai_visual_verification
         request_token = mailbox.request_token
         if (ai_active_mailbox is not mailbox or ai_worker_token != request_token
                 or not session.accepts_result(scope_generation)):
@@ -7695,7 +8010,10 @@ def main(argv=None, *, _dpi_context_active=False):
         if request_scope is None:
             clear("AI result discarded because its authorized source snapshot expired.")
             return
-        request_target, request_source, request_frame, request_rect, request_source_size, request_masks, request_config = request_scope
+        (request_target, request_source, request_frame, request_rect,
+         request_source_size, request_frame_size, request_masks, request_config,
+         request_purpose, request_png_size, request_frame_timestamp,
+         request_change_summary) = request_scope
         if not ai_result_scope_is_current(
                 session, scope_generation, api, request_target, target,
                 request_source, source_label, frame, request_frame,
@@ -7706,6 +8024,7 @@ def main(argv=None, *, _dpi_context_active=False):
             return
         if error_text:
             ai_result_request_token = None
+            ai_visual_verification = None
             safe_error = _safe_configured_text(error_text, (request_config.api_key,)
                                                if request_config.api_key else ())
             ai_text.set("AI request failed closed: " + safe_error)
@@ -7713,35 +8032,85 @@ def main(argv=None, *, _dpi_context_active=False):
             update_ai_buttons()
             return
         if result is not None:
-            result_text = []
-            for row in getattr(result, "text", ()):
-                result_text.extend((getattr(row, "text", ""), getattr(row, "language", "")))
-                value = getattr(row, "value", None)
-                if isinstance(value, str):
-                    result_text.append(value)
-            for row in getattr(result, "events", ()):
-                result_text.extend((getattr(row, "name", ""), getattr(row, "meaning", "")))
-            suggestion = getattr(result, "suggestion", None)
-            if suggestion is not None:
-                result_text.append(getattr(suggestion, "reason", ""))
             configured_secrets = (request_config.api_key,) if request_config.api_key else ()
-            if _contains_configured_secret(result_text, configured_secrets):
+            if visual_response_contains_configured_secret(result, configured_secrets):
                 ai_inspection = ai_observation = None
+                ai_visual_verification = None
                 ai_reviewed = False
                 ai_result_request_token = None
                 ai_text.set("AI response contained configured sensitive data; no result was shown or applied.")
                 status.set("The response was rejected before it could be displayed or reviewed.")
                 update_ai_buttons()
                 return
+        verification = None
+        if result is not None:
+            try:
+                result_modality = getattr(result, "modality", None)
+                if request_config.modality == "vision":
+                    expected_modality = (
+                        "scope_reading" if request_purpose == "scope_reading" else "vision"
+                    )
+                    if result_modality != expected_modality:
+                        raise ValueError("The response mode did not match the confirmed request")
+                    verification = verify_scope_reading(
+                        tuple(getattr(result, "text", ()) or ()),
+                        tuple(getattr(result, "events", ()) or ()),
+                        source_size=request_frame_size,
+                        png_size=request_png_size,
+                        masks=request_masks,
+                    )
+                elif result_modality != "text":
+                    raise ValueError("The response mode did not match the confirmed request")
+            except ScopeMaskIntersectionError:
+                ai_inspection = ai_observation = None
+                ai_visual_verification = None
+                ai_reviewed = False
+                ai_result_request_token = None
+                ai_text.set(
+                    "The entire vision response was discarded because an observation box "
+                    "overlapped masked pixels. Manually review the visible image before a new request."
+                )
+                status.set("No masked or mixed-boundary model text was displayed or saved. No automatic retry occurred.")
+                update_ai_buttons()
+                return
+            except Exception:
+                ai_inspection = ai_observation = None
+                ai_visual_verification = None
+                ai_reviewed = False
+                ai_result_request_token = None
+                ai_text.set(
+                    "The vision response could not be tied to verified visible pixel bounds. "
+                    "The entire response was discarded. Manually review the image."
+                )
+                status.set("No unverified visual content was displayed or saved. No automatic retry occurred.")
+                update_ai_buttons()
+                return
+        elif request_config.modality == "vision":
+            ai_inspection = ai_observation = None
+            ai_visual_verification = None
+            ai_reviewed = False
+            ai_result_request_token = None
+            ai_text.set("No visual result was returned. The selected area remains unknown and requires manual review.")
+            status.set("No result was applied or retried.")
+            update_ai_buttons()
+            return
         ai_inspection, ai_observation = result, observation
+        ai_visual_verification = verification
         ai_reviewed = False
         ai_result_request_token = request_token
         try:
-            render_ai_result(result)
+            render_ai_result(
+                result, visual_verification=verification,
+                source_size=request_frame_size, png_size=request_png_size,
+                frame_change_summary=request_change_summary,
+                captured_timestamp=request_frame_timestamp,
+                authorized_source_rect=request_rect,
+            )
         except Exception as error:
             if (ai_result_request_token == request_token
                     and ai_inspection is result):
                 ai_inspection = ai_observation = None
+                ai_visual_verification = None
                 ai_reviewed = False
                 ai_result_request_token = None
                 try:
@@ -7790,12 +8159,27 @@ def main(argv=None, *, _dpi_context_active=False):
         if frame is None or source_rect is None or source_size is None or source_label is None:
             status.set("Retain and select one authorized image region first.")
             return
+        if purpose == "signal_review" and tuple(frame.size) != ANALYSIS_SIZE:
+            status.set("Signal Catch review requires the exact 480×300 selected crop. No request was prepared.")
+            return
         if purpose == "scope_reading" and ai_config.modality != "vision":
             status.set("Read-only general scope analysis requires explicitly configured vision mode. No provider setting was changed.")
             return
         if ai_config.modality == "vision" and not vision_scope_reviewed.get():
             status.set("Review the selected image and blacked-out exclusions, then check the one-request vision consent box.")
             return
+        request_frame_size = tuple(frame.size)
+        request_masks = tuple(vision_masks)
+        if ai_config.modality == "vision":
+            try:
+                visible_vision_pixel_count(request_frame_size, request_masks)
+            except (TypeError, ValueError, OverflowError):
+                try:
+                    vision_scope_reviewed.set(False)
+                except Exception:
+                    pass
+                status.set("No vision request was prepared because the selected crop has no valid unmasked pixels.")
+                return
         previous_inspection = ai_inspection
         previous_observation = ai_observation
         previous_reviewed = ai_reviewed
@@ -7809,7 +8193,9 @@ def main(argv=None, *, _dpi_context_active=False):
         request_source = source_label
         request_rect = tuple(source_rect)
         request_source_size = tuple(source_size)
-        request_masks = tuple(vision_masks)
+        request_frame_timestamp = frame_timestamp
+        request_png_size = None
+        request_change_summary = None
         scope_key = current_reading_scope_key()
         ai_request_serial += 1
         request_token = ai_request_serial
@@ -7819,7 +8205,8 @@ def main(argv=None, *, _dpi_context_active=False):
         ai_worker_token = request_token
         ai_worker_scope = (
             request_target, request_source, request_frame, request_rect,
-            request_source_size, request_masks, request_config,
+            request_source_size, request_frame_size, request_masks, request_config,
+            purpose, request_png_size, request_frame_timestamp, request_change_summary,
         )
         try:
             update_ai_buttons()
@@ -7854,14 +8241,20 @@ def main(argv=None, *, _dpi_context_active=False):
             if not request_scope_is_current():
                 raise ValueError("Foreground or selected source authorization changed")
             with apply_exclusion_masks(request_frame, request_masks) as masked_frame:
+                if request_config.modality == "vision":
+                    visible_vision_pixel_count(tuple(masked_frame.size), request_masks)
                 if purpose == "scope_reading":
                     if reading_baseline_scope != scope_key:
                         clear_reading_baseline()
-                    local_summary = format_frame_change_summary(
-                        summarize_frame_changes(reading_baseline, masked_frame),
+                    request_change_summary = summarize_frame_changes(
+                        reading_baseline, masked_frame,
                     )
-                    prepared = prepare_masked_png(masked_frame, mask_applied=True)
+                    local_summary = format_frame_change_summary(request_change_summary)
+                    prepared = prepare_masked_png(
+                        masked_frame, mask_applied=True, masks=request_masks,
+                    )
                     image_png = prepared.png_bytes
+                    request_png_size = (prepared.width, prepared.height)
                     preview = payload_preview(
                         image_png, {}, "vision", purpose="scope_reading",
                     )
@@ -7873,8 +8266,15 @@ def main(argv=None, *, _dpi_context_active=False):
                     )
                     context = {"dx": observation.dx, "dy": observation.dy}
                     if request_config.modality == "vision":
-                        prepared = prepare_masked_png(masked_frame, mask_applied=True)
+                        prepared = prepare_masked_png(
+                            masked_frame, mask_applied=True, masks=request_masks,
+                        )
                         image_png = prepared.png_bytes
+                        request_png_size = (prepared.width, prepared.height)
+                        if request_png_size != ANALYSIS_SIZE:
+                            raise ValueError(
+                                "Signal Catch vision requires the exact 480×300 PNG."
+                            )
                     preview = payload_preview(
                         image_png, context, request_config.modality,
                     )
@@ -7897,6 +8297,12 @@ def main(argv=None, *, _dpi_context_active=False):
             if ai_active_mailbox is mailbox:
                 clear("Foreground or selected source authorization changed; scope was cleared.")
             return
+
+        ai_worker_scope = (
+            request_target, request_source, request_frame, request_rect,
+            request_source_size, request_frame_size, request_masks, request_config,
+            purpose, request_png_size, request_frame_timestamp, request_change_summary,
+        )
 
         provider_label = PROVIDER_LABELS[request_config.provider]
         if purpose == "scope_reading":
@@ -8088,10 +8494,15 @@ def main(argv=None, *, _dpi_context_active=False):
                     pass
             return
         if purpose == "scope_reading":
-            if reading_baseline is not None:
-                reading_baseline.close()
-            reading_baseline = request_frame.copy()
-            reading_baseline_scope = scope_key
+            try:
+                next_baseline = apply_exclusion_masks(request_frame, request_masks)
+            except Exception:
+                clear_reading_baseline()
+            else:
+                if reading_baseline is not None:
+                    reading_baseline.close()
+                reading_baseline = next_baseline
+                reading_baseline_scope = scope_key
         if request_config.modality == "vision":
             try:
                 vision_scope_reviewed.set(False)
@@ -8121,6 +8532,13 @@ def main(argv=None, *, _dpi_context_active=False):
         if (review_suggestion is None or review_suggestion.action is None
                 or type(review_request_token) is not int):
             status.set("There is no current confident action suggestion to review.")
+            return
+        review_visual_verification = ai_visual_verification
+        if accepted and not visual_action_review_is_allowed(
+                review_inspection, review_visual_verification):
+            status.set(
+                "This vision suggestion has insufficient or conflicting visible evidence and cannot be accepted as a training label."
+            )
             return
 
         review_generation = session.generation
@@ -8172,6 +8590,7 @@ def main(argv=None, *, _dpi_context_active=False):
                 ai_review_busy and ai_review_token is review_token
                 and ai_result_request_token == review_request_token
                 and not ai_reviewed and ai_inspection is review_inspection
+                and ai_visual_verification is review_visual_verification
                 and ai_observation == review_observation
                 and review_context_is_current(
                     session, review_generation, review_inspection, review_suggestion,
@@ -8301,7 +8720,11 @@ def main(argv=None, *, _dpi_context_active=False):
             if accepted and not reason:
                 status.set("Enter a reason before accepting the suggestion.")
                 return
-            sensitive_values = [reason, review_suggestion.reason]
+            sensitive_values = [
+                reason, _safe_visual_display_text(reason),
+                review_suggestion.reason,
+                _safe_visual_display_text(review_suggestion.reason),
+            ]
             if review_config is not None:
                 sensitive_values.extend((review_config.model, review_config.endpoint))
             if _contains_configured_secret(sensitive_values, current_configured_secrets()):
@@ -8368,7 +8791,11 @@ def main(argv=None, *, _dpi_context_active=False):
                 source_authorized = authorized_source_is_current(
                     api, review_target, review_source,
                 )
-                post_stop_secrets = [reason, review_suggestion.reason]
+                post_stop_secrets = [
+                    reason, _safe_visual_display_text(reason),
+                    review_suggestion.reason,
+                    _safe_visual_display_text(review_suggestion.reason),
+                ]
                 if review_config is not None:
                     post_stop_secrets.extend((review_config.model, review_config.endpoint))
                 if (not review_scope_is_current() or not source_authorized
@@ -8429,7 +8856,11 @@ def main(argv=None, *, _dpi_context_active=False):
                 source_authorized_after_sync = authorized_source_is_current(
                     api, review_target, review_source,
                 )
-                post_sync_values = [reason, review_suggestion.reason]
+                post_sync_values = [
+                    reason, _safe_visual_display_text(reason),
+                    review_suggestion.reason,
+                    _safe_visual_display_text(review_suggestion.reason),
+                ]
                 if review_config is not None:
                     post_sync_values.extend((review_config.model, review_config.endpoint))
                 secret_free_after_sync = not _contains_configured_secret(

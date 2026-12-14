@@ -1,5 +1,14 @@
 # Change Log
 
+## 2026-12-14 — v1.0.0 Public Beta verified visual-response boundaries (batch 12, development code only)
+
+- Reapply exclusion masks to the prepared PNG after each resize. Reject fully masked requests before confirmation and use the same prepared bytes for preview and transmission. Keep Signal Catch vision at exactly 480 × 300 pixels.
+- Verify every returned text and event box against the request crop and mask set before display. Reject the whole visual response when any box overlaps a mask or the returned geometry is invalid. Keep text-only numeric review on its existing path.
+- Check configured secrets in provider text both before and after display sanitization.
+- Show capture time, authorized source pixels, source and PNG observation bounds, mask and visible areas, observation-box union and unobserved pixels. Describe box coverage as geometry rather than understanding. Keep model-reported confidence separate from the app's inclusive 0.75 evidence threshold. A same-field numeric conflict blocks acceptance of the entire response.
+- Disable visual acceptance when evidence is insufficient and recheck the same verification snapshot in the review handler. Mark changed grid cells without a qualifying observation overlap for manual follow-up. Do not infer an action or event order from pixel changes.
+- Run `python3.14 -B -I tests/python/test_scope_preview.py` directly. All 98 targeted offline tests passed with synthetic data and fake components. No GUI, live provider, real screen, external service, game, runner or workflow was used. <!-- OpenAI-Codex -->
+
 ## 2026-12-14 — v1.0.0 Public Beta atomic AI review and request isolation (batch 11, development code only)
 
 - Stage an accepted AI label, its row source, model copy and review record before publishing learning state. A failed review or controller update keeps the active model, examples, ledger and review decision unchanged.

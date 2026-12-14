@@ -3,14 +3,20 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from io import BytesIO
 import math
-from typing import Literal
+import unicodedata
+from typing import Literal, Sequence
 
 
 MAX_IMAGE_BYTES = 2 * 1024 * 1024
 MAX_IMAGE_DIMENSION = 8192
 MAX_IMAGE_PIXELS = 16_000_000
+MAX_SCOPE_MASKS = 64
+SCOPE_EVIDENCE_THRESHOLD = 0.75
+
+PixelBox = tuple[int, int, int, int]
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,6 +57,49 @@ class FrameSummary:
     changed_ratio: float | None
     mean_intensity: float | None
     regions: tuple[RegionChange, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class VerifiedObservation:
+    """A bounded localization result without recognized text or numeric values."""
+
+    kind: Literal["text", "event"]
+    index: int
+    source_box: PixelBox
+    png_box: PixelBox
+    confidence: float
+    adoptable: bool
+    reasons: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class NumericConflict:
+    """Indices of same-field numeric observations that disagree at one location."""
+
+    first_text_index: int
+    second_text_index: int
+
+
+@dataclass(frozen=True, slots=True)
+class ScopeReadingVerification:
+    """Immutable geometry, confidence, and evidence facts for a parsed response."""
+
+    observations: tuple[VerifiedObservation, ...]
+    conflicts: tuple[NumericConflict, ...]
+    mask_union_area_px: int
+    visible_area_px: int
+    observation_union_area_px: int
+    unobserved_visible_area_px: int
+    png_mask_union_area_px: int
+    png_visible_area_px: int
+    png_observation_union_area_px: int
+    png_unobserved_visible_area_px: int
+    evidence_threshold: float
+    evidence_sufficient: bool
+
+
+class ScopeMaskIntersectionError(PermissionError):
+    """Raised when any response box intersects a masked pixel."""
 
 
 def _pillow_image_module():
@@ -110,9 +159,366 @@ def _pixel_only_rgba(image):
 
 
 def _encode_png(image) -> bytes:
-    output = BytesIO()
-    image.save(output, format="PNG", optimize=True)
-    return output.getvalue()
+    with BytesIO() as output:
+        image.save(output, format="PNG", optimize=True)
+        return output.getvalue()
+
+
+def _validate_dimensions(size, name: str) -> tuple[int, int]:
+    if (not isinstance(size, (tuple, list)) or len(size) != 2
+            or type(size[0]) is not int or type(size[1]) is not int
+            or size[0] <= 0 or size[1] <= 0):
+        raise ValueError(f"{name} must contain positive integer dimensions")
+    width, height = size
+    if width > MAX_IMAGE_DIMENSION or height > MAX_IMAGE_DIMENSION:
+        raise ValueError(f"{name} exceeds the maximum dimension")
+    if width * height > MAX_IMAGE_PIXELS:
+        raise ValueError(f"{name} exceeds the maximum pixel count")
+    return width, height
+
+
+def _validate_masks(masks, width: int, height: int) -> tuple[PixelBox, ...]:
+    if not isinstance(masks, Sequence) or isinstance(masks, (str, bytes)):
+        raise ValueError("Masks must be a bounded sequence of half-open pixel boxes")
+    if len(masks) > MAX_SCOPE_MASKS:
+        raise ValueError("Too many masks were supplied")
+    validated = []
+    for mask in masks:
+        if (not isinstance(mask, (tuple, list)) or len(mask) != 4
+                or any(type(value) is not int for value in mask)):
+            raise ValueError("A mask has invalid pixel bounds")
+        x0, y0, x1, y1 = mask
+        if not (0 <= x0 < x1 <= width and 0 <= y0 < y1 <= height):
+            raise ValueError("A mask lies outside the source image")
+        validated.append((x0, y0, x1, y1))
+    return tuple(validated)
+
+
+def _rect_union_area(boxes: Sequence[PixelBox]) -> int:
+    """Return the exact integer-pixel union area of half-open rectangles."""
+    if not boxes:
+        return 0
+    y_edges = sorted({edge for _, y0, _, y1 in boxes for edge in (y0, y1)})
+    area = 0
+    for y0, y1 in zip(y_edges, y_edges[1:]):
+        intervals = sorted(
+            (x0, x1) for x0, box_y0, x1, box_y1 in boxes
+            if box_y0 < y1 and box_y1 > y0
+        )
+        if not intervals:
+            continue
+        covered = 0
+        run_start, run_end = intervals[0]
+        for start, end in intervals[1:]:
+            if start <= run_end:
+                run_end = max(run_end, end)
+            else:
+                covered += run_end - run_start
+                run_start, run_end = start, end
+        covered += run_end - run_start
+        area += covered * (y1 - y0)
+    return area
+
+
+def _project_mask(mask: PixelBox, source_size: tuple[int, int],
+                  target_size: tuple[int, int]) -> PixelBox:
+    source_width, source_height = source_size
+    target_width, target_height = target_size
+    x0, y0, x1, y1 = mask
+    projected_x0 = x0 * target_width // source_width
+    projected_y0 = y0 * target_height // source_height
+    projected_x1 = (x1 * target_width + source_width - 1) // source_width
+    projected_y1 = (y1 * target_height + source_height - 1) // source_height
+    return (
+        max(0, projected_x0), max(0, projected_y0),
+        min(target_width, projected_x1), min(target_height, projected_y1),
+    )
+
+
+def _project_masks(masks: Sequence[PixelBox], source_size: tuple[int, int],
+                   target_size: tuple[int, int]) -> tuple[PixelBox, ...]:
+    return tuple(_project_mask(mask, source_size, target_size) for mask in masks)
+
+
+def _apply_black_masks(image, masks: Sequence[PixelBox], source_size: tuple[int, int]) -> None:
+    if not masks:
+        return
+    from PIL import ImageDraw
+
+    target_size = image.size
+    projected_masks = _project_masks(masks, source_size, target_size)
+    if _rect_union_area(projected_masks) >= target_size[0] * target_size[1]:
+        raise ValueError("The prepared image is fully masked")
+    draw = ImageDraw.Draw(image)
+    for x0, y0, x1, y1 in projected_masks:
+        draw.rectangle((x0, y0, x1 - 1, y1 - 1), fill=(0, 0, 0, 255))
+
+
+def _snap_scaled_edge(value: float) -> float:
+    """Remove tiny binary-float error without erasing subpixel intersections."""
+    nearest = round(value)
+    tolerance = max(1e-10, math.ulp(value) * 4)
+    return float(nearest) if abs(value - nearest) <= tolerance else value
+
+
+def _normalized_box_to_pixels(bounds, size: tuple[int, int]) -> PixelBox:
+    if (not isinstance(bounds, (tuple, list)) or len(bounds) != 4
+            or any(type(value) not in (int, float) for value in bounds)):
+        raise ValueError("An observation has invalid normalized bounds")
+    try:
+        x, y, width, height = (float(value) for value in bounds)
+    except OverflowError as error:
+        raise ValueError("An observation has invalid normalized bounds") from error
+    if (not all(math.isfinite(value) for value in (x, y, width, height))
+            or x < 0 or y < 0 or width <= 0 or height <= 0
+            or x + width > 1 or y + height > 1):
+        raise ValueError("An observation has invalid normalized bounds")
+    image_width, image_height = size
+    left = _snap_scaled_edge(x * image_width)
+    top = _snap_scaled_edge(y * image_height)
+    right = _snap_scaled_edge((x + width) * image_width)
+    bottom = _snap_scaled_edge((y + height) * image_height)
+    x0 = max(0, min(image_width, math.floor(left)))
+    y0 = max(0, min(image_height, math.floor(top)))
+    x1 = max(0, min(image_width, math.ceil(right)))
+    y1 = max(0, min(image_height, math.ceil(bottom)))
+    if x0 >= x1 or y0 >= y1:
+        raise ValueError("An observation has empty pixel bounds")
+    return x0, y0, x1, y1
+
+
+def _boxes_intersect(first: PixelBox, second: PixelBox) -> bool:
+    return (max(first[0], second[0]) < min(first[2], second[2])
+            and max(first[1], second[1]) < min(first[3], second[3]))
+
+
+def _has_visible_text(value: str) -> bool:
+    for character in value:
+        category = unicodedata.category(character)
+        name = unicodedata.name(character, "")
+        if (category[0] in "LNPS" and name != "BRAILLE PATTERN BLANK"
+                and not name.endswith(" FILLER")):
+            return True
+    return False
+
+
+def _normalized_field(value: str) -> str:
+    normalized = unicodedata.normalize("NFKC", value)
+    whitespace_normalized = " ".join(normalized.split())
+    normalized_characters = []
+    for character in whitespace_normalized:
+        category = unicodedata.category(character)
+        if category == "Cf":
+            continue
+        normalized_characters.append(" " if category.startswith("C") else character)
+    separated_controls = "".join(normalized_characters)
+    return " ".join(separated_controls.split()).casefold()
+
+
+def _decimal_value(value) -> Decimal | None:
+    if type(value) not in (str, int, float):
+        return None
+    try:
+        if type(value) is float and not math.isfinite(value):
+            return None
+        decimal_value = Decimal(str(value).strip())
+    except (InvalidOperation, ValueError, OverflowError):
+        return None
+    return decimal_value if decimal_value.is_finite() else None
+
+
+def _validate_confidence(value) -> float:
+    if type(value) not in (int, float):
+        raise ValueError("An observation has invalid confidence")
+    try:
+        confidence = float(value)
+    except OverflowError as error:
+        raise ValueError("An observation has invalid confidence") from error
+    if not math.isfinite(confidence) or not 0 <= confidence <= 1:
+        raise ValueError("An observation has invalid confidence")
+    return confidence
+
+
+def _validate_response_text(value, *, maximum_length: int, message: str) -> str:
+    if not isinstance(value, str) or not 1 <= len(value) <= maximum_length:
+        raise ValueError(message)
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as error:
+        raise ValueError(message) from error
+    return value
+
+
+def _validate_rows(rows, maximum: int, name: str) -> tuple:
+    if (not isinstance(rows, Sequence) or isinstance(rows, (str, bytes))
+            or len(rows) > maximum):
+        raise ValueError(f"The {name} observations are invalid or exceed their limit")
+    return tuple(rows)
+
+
+def _numeric_conflicts(text_rows: Sequence[tuple], source_boxes: Sequence[PixelBox]
+                       ) -> tuple[NumericConflict, ...]:
+    conflicts = []
+    for first_index, first in enumerate(text_rows):
+        first_text, first_value = first
+        first_field = _normalized_field(first_text)
+        first_number = _decimal_value(first_value)
+        if not first_field or first_number is None:
+            continue
+        first_box = source_boxes[first_index]
+        first_area = (first_box[2] - first_box[0]) * (first_box[3] - first_box[1])
+        for second_index in range(first_index + 1, len(text_rows)):
+            second_text, second_value = text_rows[second_index]
+            if _normalized_field(second_text) != first_field:
+                continue
+            second_number = _decimal_value(second_value)
+            if second_number is None or second_number == first_number:
+                continue
+            second_box = source_boxes[second_index]
+            intersection_width = max(0, min(first_box[2], second_box[2])
+                                     - max(first_box[0], second_box[0]))
+            intersection_height = max(0, min(first_box[3], second_box[3])
+                                      - max(first_box[1], second_box[1]))
+            intersection = intersection_width * intersection_height
+            second_area = ((second_box[2] - second_box[0])
+                           * (second_box[3] - second_box[1]))
+            union = first_area + second_area - intersection
+            if intersection and intersection * 10 >= union * 9:
+                conflicts.append(NumericConflict(first_index, second_index))
+    return tuple(conflicts)
+
+
+def verify_scope_reading(
+    text_rows,
+    event_rows,
+    *,
+    source_size: tuple[int, int],
+    png_size: tuple[int, int],
+    masks: Sequence[PixelBox] = (),
+) -> ScopeReadingVerification:
+    """Verify parsed text/event bounds against the exact masked request geometry.
+
+    Normalized boxes are projected independently to source and encoded PNG sizes
+    using outward half-open rounding. Any mask intersection rejects the response.
+    Returned observations contain no recognized strings or numeric values.
+    """
+    source_size = _validate_dimensions(source_size, "source_size")
+    png_size = _validate_dimensions(png_size, "png_size")
+    source_width, source_height = source_size
+    masks = _validate_masks(masks, source_width, source_height)
+    png_masks = _project_masks(masks, source_size, png_size)
+    source_area = source_width * source_height
+    png_area = png_size[0] * png_size[1]
+    mask_area = _rect_union_area(masks)
+    png_mask_area = _rect_union_area(png_masks)
+    if mask_area >= source_area or png_mask_area >= png_area:
+        raise ValueError("The selected image is fully masked")
+
+    text_rows = _validate_rows(text_rows, 32, "text")
+    event_rows = _validate_rows(event_rows, 24, "event")
+    verified_parts = []
+    source_boxes = []
+    png_boxes = []
+    raw_text = []
+    for index, row in enumerate(text_rows):
+        recognized = _validate_response_text(
+            getattr(row, "text", None), maximum_length=500,
+            message="A text observation is invalid",
+        )
+        language = _validate_response_text(
+            getattr(row, "language", None), maximum_length=24,
+            message="A text observation is invalid",
+        )
+        if len(language) < 2:
+            raise ValueError("A text observation is invalid")
+        confidence = _validate_confidence(getattr(row, "confidence", None))
+        value = getattr(row, "value", None)
+        if (value is not None
+                and (type(value) not in (str, int, float)
+                     or isinstance(value, str) and len(value) > 100
+                     or type(value) is int and value.bit_length() > 333
+                     or type(value) is float and not math.isfinite(value))):
+            raise ValueError("A text observation is invalid")
+        if isinstance(value, str):
+            try:
+                value.encode("utf-8")
+            except UnicodeEncodeError as error:
+                raise ValueError("A text observation is invalid") from error
+        bounds = getattr(row, "bounds", None)
+        source_box = _normalized_box_to_pixels(bounds, source_size)
+        png_box = _normalized_box_to_pixels(bounds, png_size)
+        if any(_boxes_intersect(source_box, mask) for mask in masks) or any(
+                _boxes_intersect(png_box, mask) for mask in png_masks):
+            raise ScopeMaskIntersectionError("An observation intersects a masked region")
+        reasons = []
+        if not _has_visible_text(recognized):
+            reasons.append("blank-content")
+        if confidence < SCOPE_EVIDENCE_THRESHOLD:
+            reasons.append("low-confidence")
+        verified_parts.append(("text", index, source_box, png_box, confidence, reasons))
+        source_boxes.append(source_box)
+        png_boxes.append(png_box)
+        raw_text.append((recognized, value))
+
+    source_event_boxes = []
+    png_event_boxes = []
+    for index, row in enumerate(event_rows):
+        name = _validate_response_text(
+            getattr(row, "name", None), maximum_length=100,
+            message="A UI event is invalid",
+        )
+        meaning = _validate_response_text(
+            getattr(row, "meaning", None), maximum_length=500,
+            message="A UI event is invalid",
+        )
+        order = getattr(row, "order", None)
+        if type(order) is not int or order != index:
+            raise ValueError("A UI event is invalid")
+        confidence = _validate_confidence(getattr(row, "confidence", None))
+        bounds = getattr(row, "bounds", None)
+        source_box = _normalized_box_to_pixels(bounds, source_size)
+        png_box = _normalized_box_to_pixels(bounds, png_size)
+        if any(_boxes_intersect(source_box, mask) for mask in masks) or any(
+                _boxes_intersect(png_box, mask) for mask in png_masks):
+            raise ScopeMaskIntersectionError("An observation intersects a masked region")
+        reasons = []
+        if not _has_visible_text(name) or not _has_visible_text(meaning):
+            reasons.append("blank-content")
+        if confidence < SCOPE_EVIDENCE_THRESHOLD:
+            reasons.append("low-confidence")
+        verified_parts.append(("event", index, source_box, png_box, confidence, reasons))
+        source_event_boxes.append(source_box)
+        png_event_boxes.append(png_box)
+
+    conflicts = _numeric_conflicts(raw_text, source_boxes[:len(text_rows)])
+    conflicted_indices = {
+        index for conflict in conflicts
+        for index in (conflict.first_text_index, conflict.second_text_index)
+    }
+    observations = []
+    for kind, index, source_box, png_box, confidence, reasons in verified_parts:
+        if kind == "text" and index in conflicted_indices:
+            reasons.append("numeric-conflict")
+        observations.append(VerifiedObservation(
+            kind, index, source_box, png_box, confidence, not reasons, tuple(reasons),
+        ))
+
+    all_source_boxes = tuple(source_boxes + source_event_boxes)
+    all_png_boxes = tuple(png_boxes + png_event_boxes)
+    observed_area = _rect_union_area(all_source_boxes)
+    png_observed_area = _rect_union_area(all_png_boxes)
+    visible_area = source_area - mask_area
+    png_visible_area = png_area - png_mask_area
+    evidence_sufficient = not conflicts and any(
+        observation.adoptable for observation in observations
+    )
+    return ScopeReadingVerification(
+        tuple(observations), conflicts, mask_area, visible_area,
+        observed_area, visible_area - observed_area,
+        png_mask_area, png_visible_area, png_observed_area,
+        png_visible_area - png_observed_area,
+        SCOPE_EVIDENCE_THRESHOLD, evidence_sufficient,
+    )
 
 
 def _resized_dimensions(width: int, height: int, factor: float) -> tuple[int, int]:
@@ -129,6 +535,7 @@ def prepare_masked_png(
     masked_image,
     *,
     mask_applied: Literal[True],
+    masks: Sequence[PixelBox] = (),
     max_bytes: int = MAX_IMAGE_BYTES,
     max_dimension: int = MAX_IMAGE_DIMENSION,
     max_pixels: int = MAX_IMAGE_PIXELS,
@@ -147,10 +554,14 @@ def prepare_masked_png(
     width, height = _validate_image(
         masked_image, max_dimension=max_dimension, max_pixels=max_pixels,
     )
+    masks = _validate_masks(masks, width, height)
+    if masks and _rect_union_area(masks) >= width * height:
+        raise ValueError("The prepared image is fully masked")
     current = _pixel_only_rgba(masked_image)
-    png_bytes = _encode_png(current)
-    resized = False
     try:
+        _apply_black_masks(current, masks, (width, height))
+        png_bytes = _encode_png(current)
+        resized = False
         while len(png_bytes) > max_bytes:
             current_width, current_height = current.size
             if current_width == 1 and current_height == 1:
@@ -160,9 +571,13 @@ def prepare_masked_png(
             if new_size == current.size:
                 raise ValueError("The sanitized PNG cannot fit within max_bytes")
             reduced = current.resize(new_size, _pillow_image_module().Resampling.LANCZOS)
+            try:
+                reduced_clean = _pixel_only_rgba(reduced)
+            finally:
+                reduced.close()
             current.close()
-            current = _pixel_only_rgba(reduced)
-            reduced.close()
+            current = reduced_clean
+            _apply_black_masks(current, masks, (width, height))
             png_bytes = _encode_png(current)
             resized = True
         output_width, output_height = current.size
@@ -263,3 +678,4 @@ def summarize_frame_changes(
 
 
 # Signature: OpenAI-Codex_beta_reading
+# Signature: OpenAI-Codex_beta_vision_bounds

@@ -28,6 +28,8 @@ from shadowplayer_worker.scope_preview import (
     format_learning_candidate_preview, format_visual_bundle_preview,
     format_visual_example_action, learning_io_preflight_actions,
     format_teach_round_outcome, format_teach_append_preview,
+    format_visual_observation_review, visible_vision_pixel_count,
+    visual_action_review_is_allowed,
     run_teach_round_ui_update, sample_sources_require_v5,
     run_teach_policy_state_sync, is_teach_policy_quality_mirror,
     learning_model_row_snapshot,
@@ -43,6 +45,7 @@ from shadowplayer_worker.scope_preview import (
     save_monitor_log, selection, snapshot, window_presentation, accepted_label_not_added,
     refresh_visual_review_safely, run_recent_project_update_safely,
     review_context_is_current, AnalysisSession, OneShotSendGate, ScopeCheckLoop,
+    visual_response_contains_configured_secret,
     selection_outward, format_package_preview, analyze_retained_scope,
     prepare_monitor_log_bytes,
     format_analysis, format_model_action,
@@ -928,6 +931,185 @@ class ScopeTests(unittest.TestCase):
         text_only = format_ai_result(InspectionResult((), (), None, "text"))
         self.assertIn("no image was sent", text_only)
         self.assertIn("OCR", text_only)
+
+    def test_visual_review_reports_exact_confidence_conflicts_and_sanitized_text(self):
+        result = InspectionResult(
+            (
+                TextObservation("SCORE\u202e", "en\u202e", 0.7499,
+                                (0.0, 0.0, 0.2, 0.2), "12\u202e"),
+                TextObservation("SCORE", "en", 0.99,
+                                (0.22, 0.0, 0.42, 0.2), 13),
+                TextObservation("HEALTH", "en", 0.95,
+                                (0.45, 0.0, 0.65, 0.2), 100),
+            ),
+            (),
+            ActionSuggestion("right", "manual\u202ereview", 0.8),
+            "vision",
+        )
+        verification = SimpleNamespace(
+            observations=(
+                SimpleNamespace(kind="text", index=0, source_box=(0, 0, 20, 10),
+                                png_box=(0, 0, 20, 10), confidence=0.7499,
+                                adoptable=False, reasons=("low-confidence", "numeric-conflict")),
+                SimpleNamespace(kind="text", index=1, source_box=(22, 0, 42, 10),
+                                png_box=(22, 0, 42, 10), confidence=0.99,
+                                adoptable=False, reasons=("numeric-conflict",)),
+                SimpleNamespace(kind="text", index=2, source_box=(45, 0, 65, 10),
+                                png_box=(45, 0, 65, 10), confidence=0.95,
+                                adoptable=True, reasons=()),
+            ),
+            conflicts=(SimpleNamespace(first_text_index=0, second_text_index=1),),
+            mask_union_area_px=100,
+            visible_area_px=4900,
+            observation_union_area_px=600,
+            unobserved_visible_area_px=4300,
+            png_mask_union_area_px=100,
+            png_visible_area_px=4900,
+            png_observation_union_area_px=600,
+            png_unobserved_visible_area_px=4300,
+            evidence_threshold=0.75,
+            evidence_sufficient=False,
+        )
+        summary = SimpleNamespace(
+            baseline_available=True,
+            changed_ratio=0.2,
+            mean_intensity=0.1,
+            regions=(SimpleNamespace(x0=80, y0=0, x1=100, y1=50),),
+        )
+
+        text = format_ai_result(
+            result, "2026-12-14T12:00:00+08:00",
+            visual_verification=verification,
+            source_size=(100, 50), png_size=(100, 50),
+            frame_change_summary=summary,
+            authorized_source_rect=(100, 200, 200, 250),
+        )
+
+        self.assertIn("Captured source-frame time: 2026-12-14T12:00:00+08:00", text)
+        self.assertIn("Authorized source pixels: (100, 200, 200, 250)", text)
+        self.assertIn("App evidence threshold: 0.75 inclusive", text)
+        self.assertIn("model-reported confidence 0.7499", text)
+        self.assertNotIn("model-reported confidence 0.75]", text)
+        self.assertIn("A same-field numeric conflict blocks acceptance of the entire response", text)
+        self.assertNotIn("lacks sufficient, unmasked text or event evidence", text)
+        self.assertNotIn("No unconflicted visible text or event observation met", text)
+        self.assertIn("manual confirmation is pending", text)
+        self.assertIn("value 12", text)
+        self.assertIn("manualreview", text)
+        self.assertNotIn("\u202e", text)
+
+    def test_visual_action_acceptance_requires_unconflicted_evidence(self):
+        vision = InspectionResult((), (), ActionSuggestion("left", "review", 0.9), "vision")
+        text_only = InspectionResult((), (), ActionSuggestion("left", "review", 0.9), "text")
+        scope_reading = InspectionResult(
+            (), (), ActionSuggestion("left", "review", 0.9), "scope_reading",
+        )
+        self.assertFalse(visual_action_review_is_allowed(vision, None))
+        self.assertFalse(visual_action_review_is_allowed(
+            vision, SimpleNamespace(evidence_sufficient=False),
+        ))
+        self.assertTrue(visual_action_review_is_allowed(
+            vision, SimpleNamespace(evidence_sufficient=True),
+        ))
+        self.assertTrue(visual_action_review_is_allowed(text_only, None))
+        self.assertFalse(visual_action_review_is_allowed(scope_reading, None))
+
+    def test_visual_response_secret_check_covers_display_sanitization(self):
+        secret = "synthetic-B12-secret-marker"
+        result = InspectionResult(
+            (TextObservation(
+                f"value {secret[:12]}\u202e{secret[12:]}", "en", 0.99,
+                (0.1, 0.1, 0.4, 0.3), None,
+            ),),
+            (),
+            ActionSuggestion("right", f"review {secret}", 0.9),
+            "vision",
+        )
+        normal = InspectionResult(
+            (TextObservation("score", "en", 0.99, (0.1, 0.1, 0.4, 0.3), 12),),
+            (), None, "scope_reading",
+        )
+        self.assertTrue(visual_response_contains_configured_secret(result, (secret,)))
+        self.assertFalse(visual_response_contains_configured_secret(normal, (secret,)))
+        self.assertFalse(visual_response_contains_configured_secret(result, ()))
+
+    def test_visible_vision_pixel_count_uses_mask_union_and_rejects_full_coverage(self):
+        self.assertEqual(
+            visible_vision_pixel_count((10, 10), ((0, 0, 5, 10), (0, 0, 5, 10))),
+            50,
+        )
+        self.assertEqual(
+            visible_vision_pixel_count((10, 10), ((0, 0, 5, 10), (6, 0, 10, 10))),
+            10,
+        )
+        with self.assertRaises(ValueError):
+            visible_vision_pixel_count((10, 10), ((0, 0, 5, 10), (5, 0, 10, 10)))
+        with self.assertRaises(ValueError):
+            visible_vision_pixel_count((10, 10), ((0, 0, 10, 10),))
+        with self.assertRaises(ValueError):
+            visible_vision_pixel_count((True, 10), ())
+
+    def test_visual_result_validation_masked_preparation_and_accept_gate_are_wired(self):
+        source = (
+            Path(__file__).resolve().parents[2]
+            / "src" / "python" / "shadowplayer_worker" / "scope_preview.py"
+        )
+        module = ast.parse(source.read_text(encoding="utf-8"))
+        main = next(node for node in module.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        nested = {node.name: node for node in ast.walk(main)
+                  if isinstance(node, ast.FunctionDef)}
+        inspect = nested["inspect_with_ai"]
+        poll = nested["poll_ai"]
+        review = nested["review_ai"]
+
+        prepare_calls = [node for node in ast.walk(inspect)
+                         if isinstance(node, ast.Call)
+                         and isinstance(node.func, ast.Name)
+                         and node.func.id == "prepare_masked_png"]
+        self.assertEqual(len(prepare_calls), 2)
+        for call in prepare_calls:
+            mask_argument = next(keyword.value for keyword in call.keywords
+                                  if keyword.arg == "masks")
+            self.assertEqual(ast.unparse(mask_argument), "request_masks")
+        self.assertTrue(any(
+            isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+            and node.func.id == "visible_vision_pixel_count"
+            for node in ast.walk(inspect)
+        ))
+        self.assertIn("request_png_size != ANALYSIS_SIZE", ast.unparse(inspect))
+        self.assertIn("tuple(frame.size) != ANALYSIS_SIZE", ast.unparse(inspect))
+
+        verify_line = min(node.lineno for node in ast.walk(poll)
+                          if isinstance(node, ast.Call)
+                          and isinstance(node.func, ast.Name)
+                          and node.func.id == "verify_scope_reading")
+        publish_line = min(node.lineno for node in ast.walk(poll)
+                           if isinstance(node, ast.Assign)
+                           and any(any(isinstance(child, ast.Name)
+                                       and child.id == "ai_inspection"
+                                       for child in ast.walk(target))
+                                   for target in node.targets)
+                           and any(isinstance(child, ast.Name)
+                                   and child.id == "result"
+                                   for child in ast.walk(node.value)))
+        self.assertLess(verify_line, publish_line)
+
+        review_text = ast.unparse(review)
+        self.assertIn("visual_action_review_is_allowed", review_text)
+        self.assertIn("ai_visual_verification is review_visual_verification", review_text)
+        self.assertIn("visual_response_contains_configured_secret", ast.unparse(poll))
+        self.assertIn("_safe_visual_display_text(reason)", review_text)
+        self.assertLess(
+            min(node.lineno for node in ast.walk(review)
+                if isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "visual_action_review_is_allowed"),
+            min(node.lineno for node in ast.walk(review)
+                if isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "askstring"),
+        )
 
     def test_read_only_text_widget_replaces_and_retains_long_content(self):
         class FakeText:
