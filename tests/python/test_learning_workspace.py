@@ -1,4 +1,4 @@
-"""Offline tests for bounded local learning-workspace operations. OpenAI-Codex_beta_workspace."""
+"""Offline tests for bounded local learning-workspace operations. OpenAI-Codex_beta_workspace; OpenAI-Codex."""
 
 import hashlib
 import ast
@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import sqlite3
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -50,6 +51,7 @@ from shadowplayer_worker.learning_workspace import (
 from shadowplayer_worker import learning_package as package
 from shadowplayer_worker import learning_workspace as workspace_api
 from shadowplayer_worker import learning_workspace_drop as drop_api
+from shadowplayer_worker import learning_workspace_store as store_api
 from shadowplayer_worker import verified_storage
 from shadowplayer_worker.learning_workspace_ui import LearningWorkspacePanel
 from shadowplayer_worker.scope_preview import append_bounded_log
@@ -68,6 +70,16 @@ class LearningWorkspaceTests(unittest.TestCase):
         return VisualFeature(
             (80,) * 384, (80, 40) * 24, 1000, 100, 20, None,
         )
+
+    def _sqlite_database(self, name):
+        connection = sqlite3.connect(":memory:")
+        try:
+            if (not callable(getattr(connection, "serialize", None))
+                    or not callable(getattr(connection, "deserialize", None))):
+                self.skipTest("This Python sqlite3 build lacks serialize/deserialize support")
+        finally:
+            connection.close()
+        return store_api.create_database(self.root, self.root / name)
 
     def _visual_projects(self):
         feature = self._visual_feature()
@@ -195,6 +207,88 @@ class LearningWorkspaceTests(unittest.TestCase):
         self.assertEqual(saved.backup_path.read_bytes(), original)
         self.assertEqual(hashlib.sha256(saved.backup_path.read_bytes()).hexdigest(),
                          hashlib.sha256(original).hexdigest())
+
+    def test_noop_save_preserves_all_json_and_jsonl_byte_formats(self):
+        endings = ("\n", "\r", "\r\n")
+        cases = 0
+        for suffix in (".json", ".jsonl"):
+            for newline in endings:
+                for bom in (False, True):
+                    for trailing_newline in (False, True):
+                        with self.subTest(suffix=suffix, newline=repr(newline), bom=bom,
+                                          trailing_newline=trailing_newline):
+                            content = ('{"value":1}' if suffix == ".json"
+                                       else '{"value":1}' + newline + '{"value":2}')
+                            if trailing_newline:
+                                content += newline
+                            original = (b"\xef\xbb\xbf" if bom else b"") + content.encode("utf-8")
+                            path = self.root / f"format-{cases}{suffix}"
+                            path.write_bytes(original)
+                            document = open_document(self.root, path)
+                            editor_text = workspace_api.normalize_newlines(document.text)
+                            saved = save_document(self.root, document, editor_text)
+                            self.assertEqual(path.read_bytes(), original)
+                            self.assertEqual(saved.snapshot, document.snapshot)
+                            self.assertIsNone(saved.backup_path)
+                            self.assertFalse((self.root / ".shadowplayer-backups").exists())
+                            cases += 1
+        self.assertEqual(cases, 24)
+
+    def test_noop_save_preserves_the_previous_recovery_path(self):
+        path = self.root / "recoverable.jsonl"
+        original = b'{"value":1}\r\n'
+        path.write_bytes(original)
+        opened = open_document(self.root, path)
+        saved = save_document(self.root, opened, '{"value":2}\n')
+        backup = saved.backup_path
+        self.assertIsNotNone(backup)
+        unchanged = save_document(
+            self.root, saved, workspace_api.normalize_newlines(saved.text),
+        )
+        self.assertEqual(unchanged.backup_path, backup)
+        self.assertTrue(backup.is_file())
+        self.assertEqual(backup.read_bytes(), original)
+        self.assertEqual(path.read_bytes(), b'{"value":2}\r\n')
+
+    def test_noop_save_does_not_reopen_or_adopt_a_replacement_after_snapshot_check(self):
+        path = self.root / "raced.jsonl"
+        original = b'{"value":"reviewed"}\r\n'
+        replacement = b'{"value":"external"}\n'
+        path.write_bytes(original)
+        document = open_document(self.root, path)
+        original_read = workspace_api._read_stable
+        calls = [0]
+
+        def read_then_replace(candidate):
+            payload, snapshot = original_read(candidate)
+            if Path(candidate) == path and calls[0] == 0:
+                calls[0] += 1
+                path.write_bytes(replacement)
+            return payload, snapshot
+
+        with patch.object(workspace_api, "_read_stable", side_effect=read_then_replace):
+            saved = save_document(self.root, document, workspace_api.normalize_newlines(document.text))
+
+        self.assertIs(saved, document)
+        self.assertEqual(saved.snapshot.sha256, hashlib.sha256(original).hexdigest())
+        self.assertEqual(path.read_bytes(), replacement)
+        self.assertFalse((self.root / ".shadowplayer-backups").exists())
+
+    def test_noop_save_keeps_mixed_line_endings_and_mtime_after_snapshot_check(self):
+        path = self.root / "mixed.jsonl"
+        original = b'{"one":1}\r\n{"two":2}\n{"three":3}\r'
+        path.write_bytes(original)
+        opened = open_document(self.root, path)
+        original_mtime = path.stat().st_mtime_ns
+
+        saved = save_document(
+            self.root, opened, workspace_api.normalize_newlines(opened.text),
+        )
+
+        self.assertIs(saved, opened)
+        self.assertEqual(path.read_bytes(), original)
+        self.assertEqual(path.stat().st_mtime_ns, original_mtime)
+        self.assertFalse((self.root / ".shadowplayer-backups").exists())
 
     def test_exclusive_workspace_write_never_replaces_or_deletes_a_collision(self):
         target = self.root / "existing.json"
@@ -334,6 +428,199 @@ class LearningWorkspaceTests(unittest.TestCase):
             export_folder(self.root, imported, child_destination)
         self.assertFalse(any(path.name.startswith(".shadowplayer-transfer-")
                              for path in child_destination.iterdir()))
+
+    def test_single_and_batch_export_reject_sqlite_sidecar_targets_and_allow_clean_database(self):
+        document = self._sqlite_database("training.sqlite3")
+        external = self.base / "external"
+        external.mkdir()
+        original = document.path.read_bytes()
+        for suffix in ("-wal", "-shm", "-journal"):
+            with self.subTest(sidecar=suffix):
+                sidecar = external / f"training.sqlite3{suffix}"
+                marker = b"pre-existing synthetic sidecar"
+                sidecar.write_bytes(marker)
+                with self.assertRaises(WorkspaceConflict):
+                    export_file(self.root, document.path, external / "training.sqlite3")
+                with self.assertRaises(WorkspaceConflict):
+                    export_entries(self.root, (document.path,), external)
+                self.assertEqual(sidecar.read_bytes(), marker)
+                self.assertFalse((external / "training.sqlite3").exists())
+                sidecar.unlink()
+        self.assertEqual(document.path.read_bytes(), original)
+
+        exported = export_file(self.root, document.path, external / "clean-copy.sqlite3")
+        copied = store_api.open_database(external, exported)
+        self.assertEqual(copied.rows, document.rows)
+        self.assertEqual(exported.read_bytes(), original)
+
+    def test_single_file_export_rejects_destination_inside_selected_game_root(self):
+        source = self.root / "events.json"
+        source.write_bytes(b'{"safe":true}')
+        with self.assertRaises(WorkspaceError):
+            export_file(self.root, source, self.root / "copy.json")
+        self.assertFalse((self.root / "copy.json").exists())
+        self.assertEqual(source.read_bytes(), b'{"safe":true}')
+
+    def test_sqlite_sidecars_block_rename_move_and_orphan_sidecar_operations(self):
+        database = self.root / "source.sqlite3"
+        database.write_bytes(b"synthetic database bytes")
+        wal = self.root / "source.sqlite3-wal"
+        wal_bytes = b"orphan-safe marker"
+        wal.write_bytes(wal_bytes)
+        destination = self.root / "destination"
+        destination.mkdir()
+
+        with self.assertRaises(WorkspaceConflict):
+            rename_entry(self.root, database, "renamed.sqlite3")
+        with self.assertRaises(WorkspaceConflict):
+            move_entry(self.root, database, destination)
+        with self.assertRaises(WorkspaceConflict):
+            trash_entry(self.root, database)
+        self.assertEqual(database.read_bytes(), b"synthetic database bytes")
+        self.assertEqual(wal.read_bytes(), wal_bytes)
+        self.assertFalse((destination / database.name).exists())
+        self.assertEqual(list_recoverable_deletions(self.root), ())
+
+        orphan = self.root / "orphan.sqlite3-journal"
+        orphan.write_bytes(b"orphan journal")
+        with self.assertRaises(WorkspaceConflict):
+            trash_entry(self.root, orphan)
+        self.assertEqual(orphan.read_bytes(), b"orphan journal")
+
+    def test_recovery_refuses_sqlite_sidecars_beside_restore_destinations(self):
+        first = self.root / "restore-one.sqlite3"
+        first.write_bytes(b"first synthetic database")
+        trash_entry(self.root, first)
+        first_item = next(item for item in list_recoverable_deletions(self.root)
+                          if item["relative_path"] == first.name)
+        first_sidecar = self.root / f"{first.name}-wal"
+        first_sidecar.write_bytes(b"first orphan wal")
+        with self.assertRaises(WorkspaceConflict):
+            restore_recoverable_item(self.root, first_item["bucket_id"], first_item["relative_path"])
+        self.assertFalse(first.exists())
+        self.assertEqual(first_sidecar.read_bytes(), b"first orphan wal")
+        self.assertTrue(any(item["relative_path"] == first.name
+                            for item in list_recoverable_deletions(self.root)))
+
+        second = self.root / "restore-two.sqlite3"
+        second.write_bytes(b"second synthetic database")
+        trash_entry(self.root, second)
+        second_sidecar = self.root / f"{second.name}-shm"
+        second_sidecar.write_bytes(b"second orphan shm")
+        with self.assertRaises(WorkspaceConflict):
+            undo_last_delete(self.root)
+        self.assertFalse(second.exists())
+        self.assertEqual(second_sidecar.read_bytes(), b"second orphan shm")
+        self.assertTrue(any(item["relative_path"] == second.name
+                            for item in list_recoverable_deletions(self.root)))
+
+    def test_sqlite_rename_move_and_recovery_work_without_sidecars(self):
+        document = self._sqlite_database("clean.sqlite3")
+        renamed = rename_entry(self.root, document.path, "renamed.sqlite3")
+        self.assertEqual(store_api.open_database(self.root, renamed).rows, document.rows)
+
+        destination = self.root / "destination"
+        destination.mkdir()
+        moved = move_entry(self.root, renamed, destination)
+        self.assertEqual(store_api.open_database(self.root, moved).rows, document.rows)
+        trash_entry(self.root, moved)
+        item = next(item for item in list_recoverable_deletions(self.root)
+                    if item["relative_path"] == "destination/renamed.sqlite3")
+        restored = restore_recoverable_item(
+            self.root, item["bucket_id"], item["relative_path"],
+        )
+        self.assertEqual(store_api.open_database(self.root, restored).rows, document.rows)
+
+    def test_renaming_folder_with_open_json_draft_rebases_tab_and_records_one_path_step(self):
+        source_folder = self.root / "JSON folder"
+        source_folder.mkdir()
+        source_file = source_folder / "child.json"
+        source_file.write_text('{"saved":true}\n', encoding="utf-8")
+        document = open_document(self.root, source_file)
+        draft = '{"draft":"kept"}\n'
+
+        class FakeTabs:
+            def __init__(self):
+                self.labels = {}
+
+            def tab(self, tab, **kwargs):
+                self.labels[tab] = kwargs.get("text", self.labels.get(tab, ""))
+
+        steps = []
+        statuses = []
+        editor_path = SimpleNamespace(set=lambda value: setattr(editor_path, "value", value))
+        editor_path.value = ""
+        owner = SimpleNamespace(
+            active_root=self.root,
+            documents={},
+            editor_tabs=FakeTabs(),
+            editor_path_var=editor_path,
+            _parent=lambda: None,
+            _editor_text=lambda current: current["editor"].get(),
+            simpledialog=SimpleNamespace(askstring=lambda *_args, **_kwargs: "Renamed JSON folder"),
+            messagebox=SimpleNamespace(askyesno=lambda *_args, **_kwargs: True),
+            _selected_path=lambda: (self.root, source_folder, True),
+            _ensure_database_tabs_closed=lambda *_args: None,
+            _affected_states=lambda *_args: [state],
+            _check_relocation_states=lambda _states: True,
+            _register_current_root=lambda _root: None,
+            _root_display_label=lambda root: Path(root).name,
+            _key=lambda path: os.path.normcase(str(Path(path))),
+            _record_paths_step=lambda *args, **kwargs: steps.append((args, kwargs)),
+            refresh_tree=lambda **_kwargs: None,
+            _set_status=statuses.append,
+            _update_controls=lambda: None,
+        )
+        owner._rebase_states = lambda source, destination, states: LearningWorkspacePanel._rebase_states(
+            owner, source, destination, states,
+        )
+        owner._sync_dirty = lambda current: LearningWorkspacePanel._sync_dirty(owner, current)
+        state = {
+            "document": document,
+            "editor": SimpleNamespace(get=lambda *_args: draft),
+            "tab": "child-tab",
+        }
+        owner.documents[owner._key(document.path)] = state
+
+        LearningWorkspacePanel.rename_selected(owner)
+
+        renamed_folder = self.root / "Renamed JSON folder"
+        renamed_file = renamed_folder / "child.json"
+        self.assertFalse(source_folder.exists())
+        self.assertEqual(renamed_file.read_text(encoding="utf-8"), '{"saved":true}\n')
+        self.assertEqual(state["document"].path, renamed_file)
+        self.assertEqual(workspace_api.normalize_newlines(state["document"].text), '{"saved":true}\n')
+        self.assertEqual(state["editor"].get(), draft)
+        self.assertTrue(state["dirty"])
+        self.assertEqual(set(owner.documents), {owner._key(renamed_file)})
+        self.assertIs(owner.documents[owner._key(renamed_file)], state)
+        self.assertEqual(editor_path.value, "game-data · Renamed JSON folder/child.json")
+        self.assertIn("* Unsaved", owner.editor_tabs.labels["child-tab"])
+        self.assertEqual(len(steps), 1)
+        self.assertEqual(steps[0][0][0], "rename_item")
+        self.assertEqual(steps[0][0][2], (("JSON folder", "Renamed JSON folder"),))
+
+    def test_single_sqlite_import_revalidates_the_committed_destination(self):
+        source_root = self.base / "external-source"
+        source_root.mkdir()
+        source_document = store_api.create_database(
+            source_root, source_root / "reviewed.sqlite3",
+        )
+        source_document = store_api.insert_record(
+            source_document, label="sample", kind="manual", payload={"value": 1},
+        )
+        original_validate = store_api.validate_database_path
+        validations = []
+
+        def capture_validation(path, **kwargs):
+            validations.append((Path(path), dict(kwargs)))
+            return original_validate(path, **kwargs)
+
+        with patch.object(store_api, "validate_database_path", side_effect=capture_validation):
+            imported = import_file(self.root, source_document.path, self.root)
+
+        self.assertEqual(store_api.open_database(self.root, imported).rows, source_document.rows)
+        self.assertIn((imported, {}), validations)
 
     def test_delete_moves_to_recoverable_trash_and_undo_restores(self):
         path = self.root / "record.jsonl"
@@ -655,6 +942,10 @@ class LearningWorkspaceTests(unittest.TestCase):
         class FakeEditor:
             def __init__(self):
                 self.calls = []
+                self.text = "unchanged draft"
+
+            def get(self, _start, _end):
+                return self.text
 
             def edit_undo(self):
                 self.calls.append("undo")
@@ -664,7 +955,7 @@ class LearningWorkspaceTests(unittest.TestCase):
 
         editor = FakeEditor()
         panel = object.__new__(LearningWorkspacePanel)
-        state = {"editor": editor}
+        state = {"editor": editor, "draft_step_before": editor.text}
         panel._current_state = lambda: state
         panel._sync_dirty = lambda current: self.assertIs(current, state)
         panel._set_status = lambda _message: None
@@ -700,6 +991,7 @@ class LearningWorkspaceTests(unittest.TestCase):
         events = []
         panel = object.__new__(LearningWorkspacePanel)
         panel.active_root = self.root
+        panel.roots = []
         panel._target_folder = lambda: self.root
         panel.before_file_dialog = lambda: events.append("pause")
         panel.filedialog = SimpleNamespace(
@@ -768,6 +1060,7 @@ class LearningWorkspaceTests(unittest.TestCase):
         messages = []
         panel = object.__new__(LearningWorkspacePanel)
         panel.active_root = self.root
+        panel.roots = []
         panel._target_folder = lambda: self.root
         panel.messagebox = SimpleNamespace(askyesno=lambda *args, **kwargs: False)
         panel._parent = lambda: None

@@ -29,7 +29,7 @@ MAX_STATS_BYTES = 16 * 1024 * 1024
 MAX_PACKAGE_BYTES = 2 * 1024 * 1024
 INTERNAL_DIRECTORIES = {".shadowplayer-backups", ".shadowplayer-trash"}
 EDITABLE_SUFFIXES = {".json", ".jsonl"}
-TRANSFER_SUFFIXES = EDITABLE_SUFFIXES | {".zip"}
+TRANSFER_SUFFIXES = EDITABLE_SUFFIXES | {".zip", ".sqlite3"}
 TRASH_SCHEMA = "shadowplayer-workspace-trash/1"
 TRASH_BATCH_SCHEMA = "shadowplayer-workspace-trash/2"
 _SENSITIVE_SUFFIXES = {".env", ".pem", ".key", ".p12", ".pfx", ".pkcs8"}
@@ -247,8 +247,9 @@ def _load_learning_package(path: Path, data: bytes | None = None):
 def _validate_transfer_file(path: Path, data: bytes | None = None) -> tuple[bytes, DocumentSnapshot]:
     """Read one allowlisted learning file and reject secrets or unsupported payloads."""
     _reject_sensitive_name(path.name)
+    _assert_not_sqlite_sidecar(path)
     if path.suffix.casefold() not in TRANSFER_SUFFIXES:
-        raise WorkspaceError("Only JSON, JSONL, and validated Signal Catch ZIP files can be transferred")
+        raise WorkspaceError("Only JSON, JSONL, SQLite, and validated Signal Catch ZIP files can be transferred")
     payload, snapshot = _read_stable(path)
     if data is not None and payload != data:
         raise WorkspaceConflict("The source file changed while the transfer was being prepared")
@@ -257,6 +258,15 @@ def _validate_transfer_file(path: Path, data: bytes | None = None) -> tuple[byte
         _current, after = _read_stable(path)
         if after != snapshot:
             raise WorkspaceConflict("The learning ZIP changed while it was being checked")
+    elif path.suffix.casefold() == ".sqlite3":
+        if __package__:
+            from . import learning_workspace_store as store
+        else:
+            import learning_workspace_store as store
+        store.validate_database_path(path)
+        current, after = _read_stable(path)
+        if current != payload or after != snapshot:
+            raise WorkspaceConflict("The SQLite database changed while the transfer was being checked")
     else:
         try:
             payload.decode("utf-8-sig")
@@ -314,7 +324,7 @@ def open_document(root: str | os.PathLike[str], path: str | os.PathLike[str]) ->
 
 
 def _encode_document(text: str, newline: str, bom: bool) -> bytes:
-    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    normalized = normalize_newlines(text)
     if newline != "\n":
         normalized = normalized.replace("\n", newline)
     prefix = b"\xef\xbb\xbf" if bom else b""
@@ -322,6 +332,11 @@ def _encode_document(text: str, newline: str, bom: bool) -> bytes:
     if len(data) > MAX_DATA_BYTES:
         raise WorkspaceError(f"Files larger than {MAX_DATA_BYTES // (1024 * 1024)} MiB cannot be saved")
     return data
+
+
+def normalize_newlines(text: str) -> str:
+    """Compare editor text without treating platform newline normalization as an edit."""
+    return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
 def _write_exclusive(path: Path, data: bytes) -> None:
@@ -374,9 +389,11 @@ def save_document(
     current, snapshot = _read_stable(target)
     if snapshot != document.snapshot:
         raise WorkspaceConflict("The file changed outside ShadowPlayer; reload it before saving")
+    if normalize_newlines(text) == normalize_newlines(document.text):
+        return document
     replacement = _encode_document(text, document.newline, document.utf8_bom)
     if replacement == current:
-        return open_document(canonical_root, target)
+        return document
 
     backup_dir = _internal_directory(canonical_root, ".shadowplayer-backups")
     backup_path = backup_dir / f"{time.time_ns()}-{uuid.uuid4().hex}-{target.name}.bak"
@@ -491,10 +508,31 @@ def _safe_entry(root: Path, path: str | os.PathLike[str]) -> Path:
     return candidate
 
 
+def _store_api():
+    if __package__:
+        from . import learning_workspace_store as store
+    else:
+        import learning_workspace_store as store
+    return store
+
+
+def _assert_no_sqlite_sidecars(database_path: Path) -> None:
+    _store_api()._assert_no_sidecars(Path(database_path))
+
+
+def _assert_not_sqlite_sidecar(path: Path) -> None:
+    folded = Path(path).name.casefold()
+    if any(folded.endswith(f".sqlite3{suffix}") for suffix in ("-wal", "-shm", "-journal")):
+        raise WorkspaceConflict("SQLite WAL, shared-memory, and journal sidecar files cannot be moved or transferred alone")
+    if Path(path).suffix.casefold() == ".sqlite3":
+        _assert_no_sqlite_sidecars(Path(path))
+
+
 def _assert_tree_has_no_links(path: Path) -> None:
     if _is_reparse_point(path):
         raise WorkspaceError("Folders containing symbolic links or junctions cannot be moved")
     _reject_sensitive_name(path.name)
+    _assert_not_sqlite_sidecar(path)
     if path.is_dir():
         with os.scandir(path) as entries:
             for entry in entries:
@@ -502,6 +540,7 @@ def _assert_tree_has_no_links(path: Path) -> None:
                 if _is_reparse_point(child):
                     raise WorkspaceError("Folders containing symbolic links or junctions cannot be moved")
                 _reject_sensitive_name(child.name)
+                _assert_not_sqlite_sidecar(child)
                 if entry.is_dir(follow_symlinks=False):
                     _assert_tree_has_no_links(child)
 
@@ -539,6 +578,7 @@ def plan_move_entries(
         relative = target.relative_to(canonical_root)
         _reject_internal(relative)
         _reject_sensitive_relative(relative)
+        _assert_not_sqlite_sidecar(target)
         targets.append(target)
     normalized_targets = [os.path.normcase(str(target)) for target in targets]
     if len(set(normalized_targets)) != len(normalized_targets):
@@ -562,10 +602,13 @@ def move_entries(
     committed = []
     try:
         for index, (source, target) in enumerate(plan):
+            _assert_tree_has_no_links(source)
+            _assert_not_sqlite_sidecar(target)
             slot = stage / f"item-{index:05d}"
             os.rename(source, slot)
             staged.append((source, slot, target))
         for source, slot, target in staged:
+            _assert_not_sqlite_sidecar(target)
             if target.exists() and target != source:
                 raise FileExistsError(target)
             os.rename(slot, target)
@@ -605,6 +648,7 @@ def rename_entry(root: str | os.PathLike[str], path: str | os.PathLike[str], new
     _assert_tree_has_no_links(source)
     target = resolve_in_root(canonical_root, source.parent / _validate_name(new_name), allow_missing=True)
     _reject_internal(target.relative_to(canonical_root))
+    _assert_not_sqlite_sidecar(target)
     if target == source:
         return source
     if target.exists():
@@ -686,6 +730,7 @@ def _capture_transfer_tree(source: Path) -> tuple[tuple[TransferFileSnapshot, ..
                 raise WorkspaceError("Folders containing symbolic links or junctions cannot be transferred")
             name = _validate_name(child.name)
             _reject_sensitive_name(name)
+            _assert_not_sqlite_sidecar(child)
             child_relative = relative / name
             totals[0] += 1
             if totals[0] > MAX_SCAN_ENTRIES:
@@ -755,6 +800,12 @@ def plan_import_entries(
         target = resolve_in_root(canonical_root, destination / name, allow_missing=True)
         _reject_internal(target.relative_to(canonical_root))
         _reject_sensitive_relative(target.relative_to(canonical_root))
+        if target.suffix.casefold() == ".sqlite3":
+            if __package__:
+                from . import learning_workspace_store as store
+            else:
+                import learning_workspace_store as store
+            store.validate_database_path(target, allow_missing=True)
         if target.exists():
             raise FileExistsError(target)
         items.append(TransferItemPlan(source, name, source.is_dir(), files))
@@ -799,6 +850,12 @@ def execute_import_plan(plan: WorkspaceTransferPlan) -> tuple[Path, ...]:
     for target in targets:
         target = resolve_in_root(root, target, allow_missing=True)
         _reject_internal(target.relative_to(root))
+        if target.suffix.casefold() == ".sqlite3":
+            if __package__:
+                from . import learning_workspace_store as store
+            else:
+                import learning_workspace_store as store
+            store.validate_database_path(target, allow_missing=True)
         if target.exists():
             raise FileExistsError(target)
 
@@ -819,6 +876,19 @@ def execute_import_plan(plan: WorkspaceTransferPlan) -> tuple[Path, ...]:
                 raise FileExistsError(target)
             os.rename(slot, target)
             committed.append((slot, target))
+        for item, target in zip(plan.items, targets):
+            for node in item.files:
+                relative = PurePosixPath(node.relative)
+                database_path = (
+                    target if not item.is_directory
+                    else target.joinpath(*relative.parts)
+                )
+                if not node.is_directory and database_path.suffix.casefold() == ".sqlite3":
+                    if __package__:
+                        from . import learning_workspace_store as store
+                    else:
+                        import learning_workspace_store as store
+                    store.validate_database_path(database_path)
     except Exception as error:
         rollback_errors = []
         for slot, target in reversed(committed):
@@ -888,6 +958,7 @@ def plan_export_entries(
         if files_total > MAX_SCAN_ENTRIES or bytes_total > MAX_FOLDER_BYTES:
             raise WorkspaceError("The combined export exceeds the learning-data transfer limits")
         target = destination / item.name
+        _assert_not_sqlite_sidecar(target)
         if target.exists():
             raise FileExistsError(target)
         items.append(item)
@@ -902,6 +973,7 @@ def execute_export_plan(plan: WorkspaceExportPlan) -> tuple[Path, ...]:
     if destination != plan.destination:
         raise WorkspaceConflict("The export destination changed after preflight")
     for item in plan.items:
+        _assert_not_sqlite_sidecar(destination / item.name)
         if (destination / item.name).exists():
             raise FileExistsError(destination / item.name)
 
@@ -918,6 +990,7 @@ def execute_export_plan(plan: WorkspaceExportPlan) -> tuple[Path, ...]:
             if not _same_transfer_tree(item.source, item.files):
                 raise WorkspaceConflict(f"The workspace source changed before export commit: {item.source}")
         for slot, target in staged:
+            _assert_not_sqlite_sidecar(target)
             if target.exists():
                 raise FileExistsError(target)
             os.rename(slot, target)
@@ -957,12 +1030,15 @@ def export_file(
     payload, _snapshot = _validate_transfer_file(source_path)
     target = _external_file(destination)
     _reject_sensitive_name(target.name)
+    _assert_not_sqlite_sidecar(target)
     if target.suffix.casefold() != source_path.suffix.casefold():
         raise WorkspaceError("Export must keep the source learning-data file extension")
     if target.exists():
         raise FileExistsError(target)
     parent = _external_directory(target.parent)
     target = parent / target.name
+    target = _store_api().validate_transfer_path(target, (canonical_root,))
+    _assert_not_sqlite_sidecar(target)
     _write_exclusive(target, payload)
     return target
 
@@ -1032,6 +1108,7 @@ def trash_entries(root: str | os.PathLike[str], paths) -> tuple[Path, ...]:
     moved = []
     try:
         for source, entry in zip(sources, entries):
+            _assert_tree_has_no_links(source)
             stored = bucket / entry["stored_name"]
             os.rename(source, stored)
             moved.append((source, stored, entry))
@@ -1220,12 +1297,15 @@ def restore_recoverable_item(
         canonical_root, canonical_root.joinpath(*relative.parts), allow_missing=True,
     )
     _reject_internal(destination.relative_to(canonical_root))
+    _assert_not_sqlite_sidecar(destination)
     if destination.exists():
         raise FileExistsError(destination)
     if not destination.parent.is_dir():
         raise WorkspaceError(f"The original parent folder no longer exists: {destination.parent}")
     stored = resolve_in_root(canonical_root, bucket / stored_name.name)
     _assert_tree_has_no_links(stored)
+    if destination.suffix.casefold() == ".sqlite3":
+        _assert_no_sqlite_sidecars(stored)
 
     if _is_reparse_point(manifest) or manifest.read_bytes() != manifest_bytes:
         raise WorkspaceConflict("Recovery metadata changed before restore; the item remains recoverable")
@@ -1295,6 +1375,7 @@ def undo_last_delete(root: str | os.PathLike[str]) -> Path:
             canonical_root, canonical_root.joinpath(*relative.parts), allow_missing=True,
         )
         _reject_internal(destination.relative_to(canonical_root))
+        _assert_not_sqlite_sidecar(destination)
         if destination.exists():
             raise FileExistsError(destination)
         target_key = os.path.normcase(str(destination))
@@ -1304,6 +1385,8 @@ def undo_last_delete(root: str | os.PathLike[str]) -> Path:
         stored_name = _validate_name(stored_name_path.name)
         stored = resolve_in_root(canonical_root, bucket / stored_name)
         _assert_tree_has_no_links(stored)
+        if destination.suffix.casefold() == ".sqlite3":
+            _assert_no_sqlite_sidecars(stored)
         restore_plan.append((stored, destination))
     destinations = tuple(destination for _stored, destination in restore_plan)
     for destination in destinations:
@@ -1347,6 +1430,8 @@ def _matches_filter(path: Path, is_directory: bool, filter_kind: str) -> bool:
         return path.suffix.casefold() == ".jsonl"
     if filter_kind == "zip":
         return path.suffix.casefold() == ".zip"
+    if filter_kind == "sqlite":
+        return path.suffix.casefold() == ".sqlite3"
     if filter_kind == "all":
         return True
     if filter_kind == "folders":
@@ -1364,7 +1449,7 @@ def scan_workspace(
 ) -> WorkspaceListing:
     """List regular files and folders without following links, bounded by an entry cap."""
     canonical_root = normalize_root(root)
-    if filter_kind not in {"all", "json", "jsonl", "zip", "folders"}:
+    if filter_kind not in {"all", "json", "jsonl", "zip", "sqlite", "folders"}:
         raise WorkspaceError("Choose a supported workspace filter")
     if sort_by not in {"name", "type", "size", "modified"}:
         raise WorkspaceError("Choose a supported workspace sort")
@@ -1675,9 +1760,11 @@ def summarize_workspace(
     if type(max_bytes) is not int or not 1 <= max_bytes <= MAX_FOLDER_BYTES:
         raise WorkspaceError("The statistics byte limit is out of range")
     listing = scan_workspace(canonical_root, limit=MAX_SCAN_ENTRIES)
+    sqlite_suffixes = {".sqlite3"}
     candidates = [
         entry for entry in sort_entries(listing.entries, "name")
-        if not entry.is_directory and entry.path.suffix.casefold() in TRANSFER_SUFFIXES
+        if not entry.is_directory
+        and entry.path.suffix.casefold() in (TRANSFER_SUFFIXES | sqlite_suffixes)
     ]
     result = {
         "root": canonical_root,
@@ -1690,6 +1777,10 @@ def summarize_workspace(
         "jsonl_invalid_lines": 0,
         "valid_models": 0,
         "invalid_models": 0,
+        "sqlite_files": 0,
+        "valid_sqlite_databases": 0,
+        "invalid_sqlite_databases": 0,
+        "sqlite_rows": 0,
         "model_samples": 0,
         "model_action_counts": {-1: 0, 0: 0, 1: 0},
         "model_continuous_action_min": None,
@@ -1712,6 +1803,20 @@ def summarize_workspace(
         result["files_scanned"] += 1
         result["bytes_scanned"] += entry.size
         suffix = entry.path.suffix.casefold()
+        if suffix == ".sqlite3":
+            result["sqlite_files"] += 1
+            try:
+                if __package__:
+                    from . import learning_workspace_store as store
+                else:
+                    import learning_workspace_store as store
+                database = store.open_database(canonical_root, entry.path)
+            except (OSError, ValueError):
+                result["invalid_sqlite_databases"] += 1
+                continue
+            result["valid_sqlite_databases"] += 1
+            result["sqlite_rows"] += len(database.rows)
+            continue
         if suffix == ".json":
             result["json_files"] += 1
         elif suffix == ".jsonl":

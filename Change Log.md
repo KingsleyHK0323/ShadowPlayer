@@ -7,6 +7,14 @@
 - Clear the visible reading before preview startup and keep it cleared if the preview worker cannot start. Guard calibration and measurement callbacks against reentrant source changes before publishing results. Keep only the two confirmed RGB values and numeric summaries; do not retain an additional image.
 - Run `python3.14 -B -I tests/python/test_scope_preview.py -q` (126 tests) and the frozen `python3.14 -B -I -m unittest discover -s tests/python -p test_bar_measurement.py -q` (22 tests). All 148 selected offline tests passed; AST parsing and `git diff --check` also passed. No rendered GUI, real screen, window, capture, game, device, runner, workflow, or AI service was used. <!-- OpenAI-Codex -->
 
+## 2026-12-14 — Game-specific learning data and Steps (development code only)
+
+- Add explicit creation and connection of separate game-data roots. Disambiguate same-named roots with the shortest parent-path suffix and keep file tabs, database tabs, and Steps attached to their game.
+- Preserve JSON and JSONL workflows and add an app-owned, paged SQLite table with form-based row editing, validated JSON/JSONL transfer, and recoverable writes. SQLite is available only when the Python `sqlite3` build supports both `serialize()` and `deserialize()`.
+- Show a bounded in-memory Steps history with ordered before/after summaries for successful draft and saved operations. Clear one game's history when its root closes. Do not create history for cancelled, failed, or unchanged operations.
+- Refuse cross-game transfers, overwrite attempts, open-database relocation, and SQLite sidecars. Keep external backup exports available and do not expose arbitrary SQL. <!-- OpenAI-Codex -->
+- Run the four focused suites directly with Python 3.14 isolated mode. All 118 selected tests completed with 116 passing and two symlink-permission cases skipped. No GUI, external service, runner, or workflow was used. <!-- OpenAI-Codex -->
+
 ## 2026-12-15 — Mask-aware local visual review (#35 B16, development code only)
 
 - Report local visual changes with exact changed-pixel counts over visible, unmasked pixel unions. Show nonzero changes below 0.1% as `<0.1%` and prevent a partial change from rounding to 100%.

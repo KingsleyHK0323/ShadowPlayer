@@ -1,4 +1,4 @@
-"""Tk views for the local learning-data workspace. OpenAI-Codex_beta_workspace."""
+"""Tk views for the local learning-data workspace. OpenAI-Codex_beta_workspace; OpenAI-Codex."""
 
 from __future__ import annotations
 
@@ -35,8 +35,13 @@ class LearningWorkspacePanel:
         self.get_temporal_model = get_temporal_model
         self.get_active_strategy = get_active_strategy
         self.roots = []
+        self.game_ids_by_root = {}
         self.active_root = None
         self.documents = {}
+        self.database_panels = {}
+        self.step_views = {}
+        self.step_history = None
+        self._pending_step_warning = None
         self.states_by_tab = {}
         self.path_by_iid = {}
         self.kind_by_iid = {}
@@ -81,8 +86,9 @@ class LearningWorkspacePanel:
         self.path_entry = ttk.Entry(header, textvariable=self.path_var, state="readonly")
         self.path_entry.grid(row=0, column=1, sticky="ew", padx=(0, 8))
         ttk.Button(header, text="Add game folder…", command=self.add_root_dialog).grid(row=0, column=2, padx=3)
-        ttk.Button(header, text="Close selected root", command=self.close_root).grid(row=0, column=3, padx=3)
-        ttk.Button(header, text="Refresh", command=self.refresh_tree).grid(row=0, column=4, padx=3)
+        ttk.Button(header, text="Create game folder…", command=self.create_game_root_dialog).grid(row=0, column=3, padx=3)
+        ttk.Button(header, text="Close selected root", command=self.close_root).grid(row=0, column=4, padx=3)
+        ttk.Button(header, text="Refresh", command=self.refresh_tree).grid(row=0, column=5, padx=3)
 
         search = ttk.Frame(shell, style="Panel.TFrame")
         search.grid(row=1, column=0, sticky="ew", pady=(0, 6))
@@ -98,7 +104,7 @@ class LearningWorkspacePanel:
         ttk.Label(search, text="Type").pack(side="left", padx=(4, 4))
         self.filter_box = ttk.Combobox(
             search, textvariable=self.filter_var,
-            values=("All files", "JSON", "JSONL", "Learning ZIP", "Folders"),
+            values=("All files", "JSON", "JSONL", "Learning ZIP", "SQLite database", "Folders"),
             width=15, state="readonly",
         )
         self.filter_box.pack(side="left", padx=(0, 6))
@@ -179,9 +185,21 @@ class LearningWorkspacePanel:
         self.batch_button.pack(side="left", padx=(0, 4), pady=2)
         ttk.Label(toolbar_three, textvariable=self.action_hint_var, style="Muted.TLabel").pack(side="right", padx=(8, 0))
 
+        toolbar_four = ttk.Frame(shell, style="Panel.TFrame")
+        toolbar_four.grid(row=5, column=0, sticky="ew", pady=(0, 6))
+        for text, command, ready in (
+            ("Create SQLite database…", self.create_database_dialog, lambda root, doc, selected: root is not None),
+            ("Open selected database", self.open_selected_database, lambda root, doc, selected: bool(selected and not selected[2] and selected[1].suffix.casefold() == ".sqlite3")),
+            ("Steps", self.open_steps, lambda root, doc, selected: root is not None),
+        ):
+            button = ttk.Button(toolbar_four, text=text, command=command)
+            button.pack(side="left", padx=(0, 4), pady=2)
+            self.buttons[button] = ready
+            self.action_buttons[text] = button
+
         self.panes = ttk.Panedwindow(shell, orient="horizontal")
-        self.panes.grid(row=5, column=0, sticky="nsew", pady=(0, 6))
-        shell.rowconfigure(5, weight=1)
+        self.panes.grid(row=6, column=0, sticky="nsew", pady=(0, 6))
+        shell.rowconfigure(6, weight=1)
         tree_frame = ttk.Frame(self.panes, style="Raised.TFrame", padding=6)
         editor_frame = ttk.Frame(self.panes, style="Raised.TFrame", padding=6)
         tree_frame.rowconfigure(0, weight=1)
@@ -203,22 +221,24 @@ class LearningWorkspacePanel:
         self.tree.column("size", width=90, minwidth=65, stretch=False, anchor="e")
         self.tree.column("modified", width=150, minwidth=110, stretch=False)
         tree_scroll = ttk.Scrollbar(tree_frame, orient="vertical", command=self.tree.yview)
-        self.tree.configure(yscrollcommand=tree_scroll.set)
+        tree_hscroll = ttk.Scrollbar(tree_frame, orient="horizontal", command=self.tree.xview)
+        self.tree.configure(yscrollcommand=tree_scroll.set, xscrollcommand=tree_hscroll.set)
         self.tree.grid(row=0, column=0, sticky="nsew")
         tree_scroll.grid(row=0, column=1, sticky="ns")
+        tree_hscroll.grid(row=1, column=0, sticky="ew")
         self.tree.bind("<<TreeviewSelect>>", self._tree_selection_changed)
         self.tree.bind("<Double-1>", lambda _event: self.open_selected())
         self.tree.bind("<Button-3>", self._show_context_menu)
         self.tree.bind("<Button-1>", self._toggle_tree_checkbox, add="+")
         ttk.Label(tree_frame, text="ACTIVE MODEL", style="Section.TLabel").grid(
-            row=1, column=0, columnspan=2, sticky="w", pady=(7, 1),
+            row=2, column=0, columnspan=2, sticky="w", pady=(7, 1),
         )
         ttk.Label(tree_frame, textvariable=self.active_model_var, wraplength=320,
                   justify="left", style="Muted.TLabel").grid(
-            row=2, column=0, columnspan=2, sticky="ew", pady=(0, 5),
+            row=3, column=0, columnspan=2, sticky="ew", pady=(0, 5),
         )
         details_frame = ttk.Frame(tree_frame, style="Panel.TFrame")
-        details_frame.grid(row=3, column=0, columnspan=2, sticky="nsew", pady=(0, 3))
+        details_frame.grid(row=4, column=0, columnspan=2, sticky="nsew", pady=(0, 3))
         details_frame.rowconfigure(0, weight=1)
         details_frame.columnconfigure(0, weight=1)
         self.details_text = tk.Text(
@@ -237,9 +257,9 @@ class LearningWorkspacePanel:
         self._set_details(self.details_var.get())
         ttk.Label(
             tree_frame,
-            text="Drop local JSON, JSONL, validated learning ZIP files, or folders here to copy. Import file/folder remains available as a manual alternative.",
+            text="Drop local JSON, JSONL, validated SQLite databases, learning ZIPs, or folders here to copy. Import file/folder remains available as a manual alternative.",
             wraplength=320, justify="left", style="Muted.TLabel",
-        ).grid(row=4, column=0, columnspan=2, sticky="ew", pady=(2, 2))
+        ).grid(row=5, column=0, columnspan=2, sticky="ew", pady=(2, 2))
         self.panes.add(tree_frame, weight=1)
         self.panes.add(editor_frame, weight=4)
 
@@ -253,7 +273,7 @@ class LearningWorkspacePanel:
         self._show_empty_editor()
 
         ttk.Label(shell, textvariable=self.status_var, wraplength=1120, justify="left").grid(
-            row=6, column=0, sticky="ew", pady=(0, 2),
+            row=7, column=0, sticky="ew", pady=(0, 2),
         )
 
     def _show_empty_editor(self):
@@ -262,7 +282,7 @@ class LearningWorkspacePanel:
         frame = self.ttk.Frame(self.editor_tabs, style="Panel.TFrame", padding=16)
         self.ttk.Label(
             frame,
-            text="Select a JSON or JSONL file to edit. Malformed text stays visible and can be saved after review. Learning ZIP files use the validated package loader.",
+            text="Select a JSON or JSONL file to edit, or open a validated SQLite database as a table. Malformed text stays visible and can be saved after review. Learning ZIP files use the validated package loader.",
             wraplength=800, justify="left",
         ).pack(anchor="w")
         self.editor_tabs.add(frame, text="No file open")
@@ -433,6 +453,180 @@ class LearningWorkspacePanel:
         self.path_var.set(str(root) if root else "No workspace selected")
         self._update_controls()
 
+    @staticmethod
+    def _paths_overlap(left, right):
+        return workspace._inside(left, right) or workspace._inside(right, left)
+
+    def _root_display_label(self, root):
+        """Show the shortest parent suffix that distinguishes same-named games."""
+        name = root.name or "Workspace"
+        same_name = [candidate for candidate in self.roots
+                     if (candidate.name or "Workspace").casefold() == name.casefold()]
+        if len(same_name) <= 1:
+            return name
+        parent_parts = tuple(part.casefold() for part in root.parent.parts)
+        for depth in range(1, len(parent_parts) + 1):
+            suffix = parent_parts[-depth:]
+            label = " / ".join(suffix)
+            matches = 0
+            for candidate in same_name:
+                candidate_parts = tuple(part.casefold() for part in candidate.parent.parts)
+                candidate_suffix = candidate_parts[-depth:]
+                if candidate_suffix == suffix:
+                    matches += 1
+            if matches == 1:
+                return f"{name} — {label}"
+        anchor = root.anchor.rstrip("\\/")
+        return f"{name} — {anchor}"
+
+    def _refresh_root_labels(self):
+        for panel in tuple(self.database_panels.values()):
+            panel.refresh_game_label()
+        for view in tuple(self.step_views.values()):
+            view.refresh_game_label()
+
+    def _remember_game_id(self, root):
+        store = self._workspace_store()
+        canonical = workspace.normalize_root(root)
+        game_id = store.game_identity(canonical)
+        self.game_ids_by_root[self._key(canonical)] = game_id
+        return game_id
+
+    def _workspace_store(self):
+        if __package__:
+            from . import learning_workspace_store
+        else:
+            import learning_workspace_store
+        return learning_workspace_store
+
+    def _register_current_root(self, root):
+        canonical = workspace.normalize_root(root)
+        if canonical not in self.roots:
+            raise workspace.WorkspaceConflict("The selected game folder is no longer connected")
+        other_roots = tuple(item for item in self.roots if item != canonical)
+        store = self._workspace_store()
+        registered = store.register_game_root(canonical, registered=other_roots)
+        self.game_ids_by_root[self._key(canonical)] = store.game_identity(canonical)
+        return registered
+
+    def _steps_api(self):
+        if __package__:
+            from . import learning_workspace_steps
+        else:
+            import learning_workspace_steps
+        if self.step_history is None:
+            self.step_history = learning_workspace_steps.StepHistory()
+        return learning_workspace_steps
+
+    def _record_step(self, action, root, target, before, after, scope="saved", count=None):
+        try:
+            self._register_current_root(root)
+            steps = self._steps_api()
+            game_id = self._workspace_store().game_identity(root)
+            result = self.step_history.record(
+                game_id, action, target, before=before, after=after,
+                scope=scope, count=count,
+            )
+            if result is not None and game_id in self.step_views:
+                self.step_views[game_id].refresh()
+            return result
+        except Exception as error:
+            # History is optional in-memory feedback and cannot invalidate a completed file operation.
+            self._pending_step_warning = (
+                "The data operation completed, but its in-memory Step could not be recorded. "
+                f"{error}"
+            )
+            self.status_var.set(self._pending_step_warning)
+            return None
+
+    def _record_paths_step(self, action, root, changes, *, count=None, target="."):
+        steps = self._steps_api()
+        before, after = steps.path_snapshots(tuple(changes))
+        return self._record_step(
+            action, root, target, before, after, scope="saved", count=count,
+        )
+
+    def _database_panel_for_tab(self, tab):
+        return next((panel for panel in self.database_panels.values() if panel.tab == tab), None)
+
+    def _steps_view_for_tab(self, tab):
+        return next((view for view in self.step_views.values() if view.tab == tab), None)
+
+    def _assert_root_can_be_connected(self, root):
+        for existing in self.roots:
+            if self._paths_overlap(existing, root):
+                raise workspace.WorkspaceError(
+                    "Game folders cannot be the same folder or parent and child folders. "
+                    "Close the overlapping workspace first."
+                )
+
+    def _assert_import_sources_are_not_other_games(self, root, sources):
+        if isinstance(sources, (str, os.PathLike)):
+            sources = (sources,)
+        canonical_root = workspace.normalize_root(root)
+        for raw_source in sources:
+            source = workspace._external_source(raw_source)
+            for other in self.roots:
+                if other == canonical_root:
+                    continue
+                if (workspace._inside(other, source)
+                        or (source.is_dir() and workspace._inside(source, other))):
+                    raise workspace.WorkspaceError(
+                        "Transfers from or containing another open game folder are blocked. "
+                        "Choose a file outside all other open games or close that game first."
+                    )
+
+    def _assert_transfer_context(self, root, folder, selected=None):
+        canonical = workspace.normalize_root(root)
+        if canonical not in self.roots or self.active_root != canonical:
+            raise workspace.WorkspaceConflict(
+                "The selected game folder changed during transfer confirmation."
+            )
+        target = workspace.resolve_in_root(canonical, folder)
+        if target != Path(folder):
+            raise workspace.WorkspaceConflict("The selected transfer folder changed")
+        if self._target_folder() != target:
+            raise workspace.WorkspaceConflict("The selected destination folder changed during confirmation")
+        if selected is not None and self._selected_views() != selected:
+            raise workspace.WorkspaceConflict("The selected items changed during transfer confirmation")
+        self._register_current_root(canonical)
+        return canonical, target
+
+    def _assert_source_selection_context(self, root, selected):
+        canonical = workspace.normalize_root(root)
+        if canonical not in self.roots or self.active_root != canonical:
+            raise workspace.WorkspaceConflict("The selected game folder changed during confirmation")
+        if self._selected_views() != selected:
+            raise workspace.WorkspaceConflict("The selected export items changed during confirmation")
+        self._register_current_root(canonical)
+        return canonical
+
+    @staticmethod
+    def _step_path(root, path):
+        candidate = Path(path)
+        try:
+            return candidate.relative_to(root).as_posix()
+        except ValueError:
+            return str(candidate)
+
+    def _assert_export_destination_is_not_other_game(self, root, destination, *, directory=False):
+        if directory:
+            candidate = workspace._external_directory(destination)
+        else:
+            workspace._reject_nonlocal_path(destination)
+            raw = Path(destination).expanduser()
+            if not raw.is_absolute() or not raw.name:
+                raise workspace.WorkspaceError("Choose an absolute local export file path")
+            parent = workspace._external_directory(raw.parent)
+            candidate = parent / raw.name
+        canonical_root = workspace.normalize_root(root)
+        for other in self.roots:
+            if other != canonical_root and workspace._inside(other, candidate):
+                raise workspace.WorkspaceError(
+                    "Exports cannot be written inside another open game folder. "
+                    "Choose a separate external backup location."
+                )
+
     def _tree_selection_changed(self, _event=None):
         views = self._selected_views()
         selected = views[0] if views else None
@@ -453,6 +647,8 @@ class LearningWorkspacePanel:
             self._set_details(f"Folder selected: {selected[1].name}. Folder transfers validate every nested path and refuse links, secrets, unsupported files, and overwrites.")
         elif selected[1].suffix.casefold() == ".zip":
             self._set_details("Learning ZIP selected. Choose Inspect / verify to validate its contents and view the model metadata without loading it.")
+        elif selected[1].suffix.casefold() == ".sqlite3":
+            self._set_details("SQLite learning database selected. Open it for a validated paginated table, or Inspect / verify for a read-only integrity summary.")
         else:
             self._set_details(f"{selected[1].suffix.lstrip('.').upper()} selected. Choose Inspect / verify to check its current bytes and syntax.")
 
@@ -520,8 +716,14 @@ class LearningWorkspacePanel:
                 return
         self._last_editor_tab = selected_tab
         state = self._current_state()
+        database_panel = self._database_panel_for_tab(selected_tab)
+        steps_view = self._steps_view_for_tab(selected_tab)
         if state:
-            self.editor_path_var.set(str(state["document"].path))
+            document = state["document"]
+            self.editor_path_var.set(
+                f"{self._root_display_label(document.root)} · "
+                f"{document.path.relative_to(document.root).as_posix()}"
+            )
             root_changed = state["document"].root != self.active_root
             self._set_active_root(state["document"].root)
             if root_changed and self.scope_var.get() == "Current root":
@@ -531,8 +733,17 @@ class LearningWorkspacePanel:
                         self.tree.selection_set(iid)
                         self.tree.see(iid)
                         break
+        elif database_panel is not None:
+            self.editor_path_var.set(
+                f"{self._root_display_label(database_panel.root)} · "
+                f"{database_panel.path.relative_to(database_panel.root).as_posix()}"
+            )
+            self._set_active_root(database_panel.root)
+        elif steps_view is not None:
+            self.editor_path_var.set(f"Steps · {self._root_display_label(steps_view.root)}")
+            self._set_active_root(steps_view.root)
         elif not self.documents:
-            self.editor_path_var.set("Open a JSON or JSONL file from a selected root.")
+            self.editor_path_var.set("Open JSON, JSONL, or SQLite data from a selected game folder.")
         self._update_controls()
 
     def _restore_editor_tab(self, tab):
@@ -575,7 +786,22 @@ class LearningWorkspacePanel:
                 state=enabled if self.selection_mode_var.get() and bool(self.tree.selection()) else disabled,
             )
         if has_doc:
-            self.editor_path_var.set(str(state["document"].path))
+            document = state["document"]
+            self.editor_path_var.set(
+                f"{self._root_display_label(document.root)} · "
+                f"{document.path.relative_to(document.root).as_posix()}"
+            )
+        else:
+            selected_tab = self.editor_tabs.select()
+            database_panel = self._database_panel_for_tab(selected_tab)
+            steps_view = self._steps_view_for_tab(selected_tab)
+            if database_panel is not None:
+                self.editor_path_var.set(
+                    f"{self._root_display_label(database_panel.root)} · "
+                    f"{database_panel.path.relative_to(database_panel.root).as_posix()}"
+                )
+            elif steps_view is not None:
+                self.editor_path_var.set(f"Steps · {self._root_display_label(steps_view.root)}")
         if root_path is None:
             self.action_hint_var.set("Add or select an explicitly chosen workspace root.")
         elif len(selected_views) > 1:
@@ -584,7 +810,7 @@ class LearningWorkspacePanel:
             )
         elif selected is None:
             self.action_hint_var.set(
-                "New/Import apply to this root; select a JSON/JSONL/ZIP or folder for other file actions."
+                "New/Import apply to this root; select JSON, JSONL, SQLite, ZIP, or a folder for other file actions."
             )
         elif selected[1] == root_path:
             self.action_hint_var.set(
@@ -623,14 +849,56 @@ class LearningWorkspacePanel:
             return
         try:
             root = workspace.normalize_root(path)
+            if root in self.roots:
+                self._set_active_root(root)
+                self.refresh_tree(select_root=root)
+                self._set_status("This game folder is already connected for this session; no change was made.")
+                return
+            self._assert_root_can_be_connected(root)
+            root = self._workspace_store().register_game_root(
+                root, registered=tuple(self.roots),
+            )
         except (OSError, ValueError) as error:
             self._set_status(str(error))
             return
-        if root not in self.roots:
-            self.roots.append(root)
+        self.roots.append(root)
+        self._remember_game_id(root)
+        self._refresh_root_labels()
         self._set_active_root(root)
         self.refresh_tree(select_root=root)
-        self._set_status(f"Workspace added for this session only: {root}")
+        self._set_status(f"Connected {self._root_display_label(root)} for this session only.")
+
+    def create_game_root_dialog(self):
+        if not self._before_file_dialog():
+            return
+        parent = self.filedialog.askdirectory(
+            title="Choose a parent folder for the new game-data folder", mustexist=True,
+        )
+        if not parent:
+            return
+        name = self.simpledialog.askstring(
+            "Create game folder", "Enter a short game-data folder name:",
+            parent=self._parent(),
+        )
+        if name is None:
+            self._set_status("Game-folder creation cancelled; no folder was created.")
+            return
+        try:
+            root = self._workspace_store().create_game_root(
+                parent, name, registered=tuple(self.roots),
+            )
+        except (OSError, ValueError) as error:
+            self._set_status(f"Game folder was not created. {error}")
+            return
+        self.roots.append(root)
+        self._remember_game_id(root)
+        self._refresh_root_labels()
+        self._set_active_root(root)
+        self.refresh_tree(select_root=root)
+        steps = self._steps_api()
+        before, after = steps.path_snapshots(((None, "."),))
+        self._record_step("create_game_folder", root, ".", before, after, scope="saved", count=1)
+        self._set_status(f"Created and connected {self._root_display_label(root)} for this session.")
 
     def close_root(self):
         if self.active_root is None:
@@ -641,7 +909,26 @@ class LearningWorkspacePanel:
             return
         for state in tuple(states):
             self._close_state_now(state)
+        for panel in tuple(self.database_panels.values()):
+            if panel.root == root:
+                panel.close()
+        root_key = self._key(root)
+        game_id = self.game_ids_by_root.get(root_key)
+        if game_id is None:
+            game_id = next(
+                (view.game_id for view in self.step_views.values() if view.root == root),
+                None,
+            )
+        if game_id is None and root.is_dir():
+            game_id = self._remember_game_id(root)
+        view = self.step_views.get(game_id)
+        if view is not None:
+            view.close()
+        if self.step_history is not None and game_id is not None:
+            self.step_history.close_game(game_id)
         self.roots.remove(root)
+        self.game_ids_by_root.pop(root_key, None)
+        self._refresh_root_labels()
         root_key = os.path.normcase(str(root))
         self.checked_paths = {key for key in self.checked_paths if key[0] != root_key}
         self._set_active_root(self.roots[-1] if self.roots else None)
@@ -660,7 +947,7 @@ class LearningWorkspacePanel:
         query = self.query_var.get()
         filter_kind = {
             "All files": "all", "JSON": "json", "JSONL": "jsonl",
-            "Learning ZIP": "zip", "Folders": "folders",
+            "Learning ZIP": "zip", "SQLite database": "sqlite", "Folders": "folders",
         }.get(self.filter_var.get(), "all")
         sort_by = self.sort_var.get().casefold()
         roots_to_scan = self.roots
@@ -675,8 +962,8 @@ class LearningWorkspacePanel:
             self.root_iid_by_path[self._key(root)] = root_iid
             self.path_by_iid[root_iid] = (root, root, True)
             self.kind_by_iid[root_iid] = "root"
-            root_label = root.name or "Workspace"
-            self.tree.insert("", "end", iid=root_iid, text=f"{root_label} — {root}",
+            root_label = self._root_display_label(root)
+            self.tree.insert("", "end", iid=root_iid, text=root_label,
                              values=("", "Selected root", "", ""), open=True)
             if root not in roots_to_scan:
                 continue
@@ -761,8 +1048,13 @@ class LearningWorkspacePanel:
             if suffix == ".zip":
                 self.on_load_package(path)
                 return
+            if suffix == ".sqlite3":
+                self._open_database(root, path)
+                return
             if suffix not in workspace.EDITABLE_SUFFIXES:
-                raise workspace.WorkspaceError("Open is available for JSON/JSONL and validated learning ZIP files")
+                raise workspace.WorkspaceError(
+                    "Open JSON/JSONL text, a validated SQLite database table, or a learning ZIP."
+                )
             key = self._key(path)
             if key in self.documents:
                 state = self.documents[key]
@@ -803,8 +1095,11 @@ class LearningWorkspacePanel:
                   justify="left").grid(row=2, column=0, columnspan=3, sticky="ew", pady=(5, 0))
         editor.insert("1.0", document.text)
         editor.edit_modified(False)
-        state = {"document": document, "editor": editor, "numbers": numbers,
-                 "frame": frame, "validation": validation_var, "dirty": False, "tab": str(frame)}
+        state = {
+            "document": document, "editor": editor, "numbers": numbers,
+            "frame": frame, "validation": validation_var, "dirty": False, "tab": str(frame),
+            "draft_step_before": document.text, "draft_step_after_id": None,
+        }
         self.states_by_tab[state["tab"]] = state
         self.documents[self._key(document.path)] = state
 
@@ -820,13 +1115,14 @@ class LearningWorkspacePanel:
             editor.edit_modified(False)
             self._sync_dirty(state)
             update_numbers()
+            self._schedule_draft_step(state)
 
         editor.bind("<<Modified>>", changed)
         editor.bind("<KeyRelease>", update_numbers)
         editor.bind("<ButtonRelease-1>", update_numbers)
         update_numbers()
         relative_name = document.path.relative_to(document.root).as_posix()
-        tab_title = f"{document.root} · {relative_name}"
+        tab_title = f"{self._root_display_label(document.root)} · {relative_name}"
         self.editor_tabs.add(frame, text=tab_title)
         self.editor_tabs.select(frame)
         self._sync_dirty(state)
@@ -835,36 +1131,101 @@ class LearningWorkspacePanel:
     def _editor_text(self, state):
         return state["editor"].get("1.0", "end-1c")
 
+    def _cancel_draft_step_timer(self, state):
+        after_id = state.get("draft_step_after_id")
+        if after_id is not None:
+            try:
+                self.shell.after_cancel(after_id)
+            except Exception:
+                pass
+            state["draft_step_after_id"] = None
+
+    def _record_draft_step(self, state, *, action="edit_draft", before_text=None, after_text=None):
+        self._cancel_draft_step_timer(state)
+        before_text = state.get("draft_step_before", "") if before_text is None else before_text
+        after_text = self._editor_text(state) if after_text is None else after_text
+        state["draft_step_before"] = after_text
+        if workspace.normalize_newlines(before_text) == workspace.normalize_newlines(after_text):
+            return False
+        steps = self._steps_api()
+        before, after = steps.text_snapshots(
+            before_text, after_text,
+            jsonl=state["document"].path.suffix.casefold() == ".jsonl",
+        )
+        self._record_step(
+            action, state["document"].root,
+            state["document"].path.relative_to(state["document"].root).as_posix(),
+            before, after, scope="draft", count=1,
+        )
+        return True
+
+    def _schedule_draft_step(self, state):
+        if workspace.normalize_newlines(self._editor_text(state)) == workspace.normalize_newlines(
+                state.get("draft_step_before", state["document"].text)):
+            self._cancel_draft_step_timer(state)
+            return
+        self._cancel_draft_step_timer(state)
+
+        def record_group():
+            state["draft_step_after_id"] = None
+            if state["tab"] not in self.states_by_tab:
+                return
+            self._record_draft_step(state)
+
+        state["draft_step_after_id"] = self.shell.after(650, record_group)
+
     def _sync_dirty(self, state):
-        state["dirty"] = self._editor_text(state) != state["document"].text
+        state["dirty"] = (
+            workspace.normalize_newlines(self._editor_text(state))
+            != workspace.normalize_newlines(state["document"].text)
+        )
         doc = state["document"]
         relative_name = doc.path.relative_to(doc.root).as_posix()
-        title = f"{doc.root} · {relative_name}" + ("  * Unsaved" if state["dirty"] else "")
+        title = f"{self._root_display_label(doc.root)} · {relative_name}" + ("  * Unsaved" if state["dirty"] else "")
         self.editor_tabs.tab(state["tab"], text=title)
         self._update_controls()
 
     def _replace_editor_text(self, state, value):
+        self._record_draft_step(state)
         editor = state["editor"]
         editor.delete("1.0", "end")
         editor.insert("1.0", value)
         editor.edit_modified(False)
+        state["draft_step_before"] = value
         self._sync_dirty(state)
 
     def _save_state(self, state):
+        previous = state["document"]
+        self._record_draft_step(state)
         try:
             saved = workspace.save_document(
-                state["document"].root, state["document"], self._editor_text(state),
+                previous.root, previous, self._editor_text(state),
             )
         except (OSError, ValueError) as error:
             self._set_status(f"Save failed; your editor text is still open. {error}")
             return False
         state["document"] = saved
         self._sync_dirty(state)
-        state["validation"].set(
-            f"Saved with a recoverable backup: {saved.backup_path}" if saved.backup_path
-            else "No file change was needed."
-        )
-        self._set_status(f"Saved {saved.path}; previous bytes are in the selected root's recovery folder.")
+        if saved.snapshot == previous.snapshot:
+            state["validation"].set(
+                "No changes to save. The file bytes and existing recovery history were preserved."
+            )
+            self._set_status(f"No changes to save for {saved.path}; no new recovery copy was created.")
+        else:
+            state["validation"].set(
+                f"Saved with a recoverable backup: {saved.backup_path}"
+                if saved.backup_path else "Saved; no previous bytes were available to recover."
+            )
+            self._set_status(f"Saved {saved.path}; previous bytes are in the selected root's recovery folder.")
+            steps = self._steps_api()
+            before, after = steps.text_snapshots(
+                previous.text, saved.text,
+                jsonl=saved.path.suffix.casefold() == ".jsonl",
+            )
+            self._record_step(
+                "save_text", saved.root, saved.path.relative_to(saved.root).as_posix(),
+                before, after, scope="saved", count=1,
+            )
         return True
 
     def save_current(self):
@@ -882,12 +1243,28 @@ class LearningWorkspacePanel:
         state = self._current_state()
         if state is None:
             return
+        self._record_draft_step(state)
+        before_text = self._editor_text(state)
         try:
             getattr(state["editor"], method)()
         except (AttributeError, getattr(self.tk, "TclError", Exception)):
             self._set_status(f"No {label.lower()} edit is available in this tab.")
             return
         self._sync_dirty(state)
+        after_text = self._editor_text(state)
+        action = "undo_draft" if label == "Undo" else "redo_draft"
+        if workspace.normalize_newlines(before_text) != workspace.normalize_newlines(after_text):
+            steps = self._steps_api()
+            before, after = steps.text_snapshots(
+                before_text, after_text,
+                jsonl=state["document"].path.suffix.casefold() == ".jsonl",
+            )
+            self._record_step(
+                action, state["document"].root,
+                state["document"].path.relative_to(state["document"].root).as_posix(),
+                before, after, scope="draft", count=1,
+            )
+        state["draft_step_before"] = after_text
         self._set_status(f"{label} applied to the current editor buffer; use Save to write it.")
 
     def _resolve_unsaved(self, states, message):
@@ -929,7 +1306,10 @@ class LearningWorkspacePanel:
         return True
 
     def _is_dirty(self, state):
-        return self._editor_text(state) != state["document"].text
+        return (
+            workspace.normalize_newlines(self._editor_text(state))
+            != workspace.normalize_newlines(state["document"].text)
+        )
 
     def confirm_pending_changes(self):
         return self._resolve_unsaved(tuple(self.documents.values()), "Leave the Learning data page or close ShadowPlayer?")
@@ -946,6 +1326,7 @@ class LearningWorkspacePanel:
         return True
 
     def _close_state_now(self, state):
+        self._cancel_draft_step_timer(state)
         self.documents.pop(self._key(state["document"].path), None)
         self.states_by_tab.pop(state["tab"], None)
         if state["tab"] in self.editor_tabs.tabs():
@@ -956,6 +1337,19 @@ class LearningWorkspacePanel:
     def close_current_tab(self):
         state = self._current_state()
         if not state:
+            selected_tab = self.editor_tabs.select()
+            panel = self._database_panel_for_tab(selected_tab)
+            view = self._steps_view_for_tab(selected_tab)
+            if panel is not None:
+                panel.close()
+                self._show_empty_editor()
+                self._set_status("Database tab closed; the database file and other game tabs were unchanged.")
+                return
+            if view is not None:
+                view.close()
+                self._show_empty_editor()
+                self._set_status("Steps tab closed; in-memory history remains until this game folder closes.")
+                return
             return
         if not self._resolve_unsaved((state,), "Close this editor tab?"):
             return
@@ -1012,6 +1406,7 @@ class LearningWorkspacePanel:
         state = self._current_state()
         if not state:
             return
+        self._record_draft_step(state)
         try:
             original = self._editor_text(state)
             formatted = workspace.format_document_text(original, state["document"].path.suffix)
@@ -1019,6 +1414,17 @@ class LearningWorkspacePanel:
             self._set_status(f"Format was not applied; the editor text is unchanged. {error}")
             return
         self._replace_editor_text(state, formatted)
+        if workspace.normalize_newlines(original) != workspace.normalize_newlines(formatted):
+            steps = self._steps_api()
+            before, after = steps.text_snapshots(
+                original, formatted,
+                jsonl=state["document"].path.suffix.casefold() == ".jsonl",
+            )
+            self._record_step(
+                "format_draft", state["document"].root,
+                state["document"].path.relative_to(state["document"].root).as_posix(),
+                before, after, scope="draft", count=1,
+            )
         issues = workspace.validate_document_text(formatted, state["document"].path.suffix)
         state["validation"].set(
             f"Formatted valid rows; kept {len(issues)} malformed line(s) unchanged."
@@ -1063,9 +1469,25 @@ class LearningWorkspacePanel:
     def inspect_selected(self):
         selected = self._selected_view()
         if selected is None or selected[2]:
-            self._set_status("Select a JSON, JSONL, or learning ZIP file to inspect.")
+            self._set_status("Select a JSON, JSONL, SQLite database, or learning ZIP to inspect.")
             return
         root, path, _is_directory = selected
+        if path.suffix.casefold() == ".sqlite3":
+            try:
+                self._register_current_root(root)
+                database = self._workspace_store().open_database(root, path)
+                lines = [
+                    f"SQLite learning database · {database.snapshot.size:,} bytes",
+                    f"SHA-256: {database.snapshot.sha256}",
+                    f"Validated rows: {len(database.rows):,}",
+                    "Schema, application identity, sidecars, file type, and stable bytes were checked.",
+                    "Row payloads were not displayed or changed by this integrity inspection.",
+                ]
+                self._set_details("\n".join(lines))
+                self._set_status(f"Inspected {path.name} without changing it.")
+            except (OSError, ValueError) as error:
+                self._set_status(f"Database integrity inspection failed without changing the file. {error}")
+            return
         try:
             report = workspace.check_file_integrity(root, path)
         except (OSError, ValueError, UnicodeError) as error:
@@ -1188,6 +1610,7 @@ class LearningWorkspacePanel:
             f"JSON: {summary['valid_json_files']} valid / {summary['invalid_json_files']} invalid",
             f"JSONL: {summary['jsonl_records']} nonblank rows / {summary['jsonl_invalid_lines']} invalid rows",
             f"Learning ZIPs: {summary['valid_models']} valid / {summary['invalid_models']} invalid · {summary['model_samples']} model samples",
+            f"SQLite databases: {summary['valid_sqlite_databases']} valid / {summary['invalid_sqlite_databases']} invalid · {summary['sqlite_rows']:,} rows",
             f"ZIP action rows left/neutral/right: {counts[-1]}/{counts[0]}/{counts[1]}",
             f"Visual teaching data: {summary['visual_examples']} example(s), {summary['visual_labels']} dataset/project-scoped confirmed label entries across {summary['visual_datasets']} packaged v6 dataset(s) and {summary['visual_projects']} v7 project(s); counted separately from Signal Catch samples.",
             f"Skipped: {summary['skipped_files']} by analysis bounds · {summary['skipped_sensitive']} sensitive paths · {summary['skipped_links']} links",
@@ -1253,9 +1676,15 @@ class LearningWorkspacePanel:
         if name is None:
             return
         try:
-            path = workspace.create_file(self.active_root, folder, name, "")
-            self.refresh_tree(select_root=self.active_root)
-            self._open_path(self.active_root, path)
+            root = self.active_root
+            self._register_current_root(root)
+            path = workspace.create_file(root, folder, name, "")
+            relative = path.relative_to(root).as_posix()
+            self._record_paths_step(
+                "create_file", root, ((None, relative),), target=relative, count=1,
+            )
+            self.refresh_tree(select_root=root)
+            self._open_path(root, path)
             self._set_status(f"Created {path} without replacing existing files.")
         except (OSError, ValueError) as error:
             self._set_status(str(error))
@@ -1268,19 +1697,135 @@ class LearningWorkspacePanel:
         if name is None:
             return
         try:
-            path = workspace.create_folder(self.active_root, folder, name)
-            self.refresh_tree()
+            root = self.active_root
+            self._register_current_root(root)
+            path = workspace.create_folder(root, folder, name)
+            relative = path.relative_to(root).as_posix()
+            self._record_paths_step(
+                "create_folder", root, ((None, relative),), target=relative, count=1,
+            )
+            self.refresh_tree(select_root=root)
             self._set_status(f"Created folder {path}.")
         except (OSError, ValueError) as error:
             self._set_status(str(error))
 
     def _open_path(self, root, path):
+        if Path(path).suffix.casefold() == ".sqlite3":
+            self._open_database(root, path)
+            return
         key = self._key(path)
         if key in self.documents:
             self.editor_tabs.select(self.documents[key]["tab"])
             return
         document = workspace.open_document(root, path)
         self._create_editor(document)
+
+    def _open_database(self, root, path):
+        self._register_current_root(root)
+        store = self._workspace_store()
+        document = store.open_database(root, path)
+        key = self._key(document.path)
+        existing = self.database_panels.get(key)
+        if existing is not None:
+            self.editor_tabs.select(existing.tab)
+            return existing
+        self._remove_empty_editor()
+        if __package__:
+            from .learning_database_ui import LearningDatabaseEditor
+        else:
+            from learning_database_ui import LearningDatabaseEditor
+        panel = LearningDatabaseEditor(
+            self, root, document.path, document,
+            lambda action, target, before, after, scope, count: self._record_step(
+                action, root, target, before, after, scope=scope, count=count,
+            ),
+        )
+        self.database_panels[key] = panel
+        self.editor_tabs.select(panel.tab)
+        self._last_editor_tab = panel.tab
+        self._editor_tab_changed()
+        self._set_status(f"Opened {document.path.name} with database validation; payload values remain in the selected database.")
+        return panel
+
+    def open_selected_database(self):
+        try:
+            root, path, is_directory = self._selected_path()
+            if is_directory or path.suffix.casefold() != ".sqlite3":
+                raise workspace.WorkspaceError("Select one .sqlite3 file to open its validated database table.")
+            self._open_database(root, path)
+        except (OSError, ValueError) as error:
+            self._set_status(f"Database open failed without changing the file. {error}")
+
+    def create_database_dialog(self):
+        if self.active_root is None:
+            self._set_status("Select a game-data folder before creating a SQLite database.")
+            return
+        if not self._before_file_dialog():
+            return
+        folder = self._target_folder()
+        if folder is None:
+            return
+        root = self.active_root
+        name = self.simpledialog.askstring(
+            "Create SQLite database", "Enter a new .sqlite3 file name:", parent=self._parent(),
+        )
+        if name is None:
+            self._set_status("Database creation cancelled; no file or Step was created.")
+            return
+        try:
+            name = workspace._validate_name(name)
+            if Path(name).suffix.casefold() != ".sqlite3":
+                raise workspace.WorkspaceError("Use a .sqlite3 file name for a learning database")
+            self._assert_transfer_context(root, folder)
+            candidate = workspace.resolve_in_root(root, folder / name, allow_missing=True)
+            steps = self._steps_api()
+            relative = candidate.relative_to(root).as_posix()
+            before = steps.file_snapshot(relative, present=False, size_bytes=None)
+            document = self._workspace_store().create_database(root, candidate)
+            after = steps.file_snapshot(relative, present=True, size_bytes=document.snapshot.size)
+            self._record_step(
+                "create_database", root, relative, before, after, scope="saved", count=1,
+            )
+            self.refresh_tree(select_root=root)
+        except (OSError, ValueError) as error:
+            self._set_status(f"Database was not created. {error}")
+            return
+        try:
+            self._open_database(root, document.path)
+        except (OSError, ValueError) as error:
+            self._set_status(
+                f"Created {relative}, but the database table could not be opened. "
+                f"The file remains in the selected game folder. {error}"
+            )
+            return
+        self._set_status(f"Created and opened {relative} in the selected game folder.")
+
+    def open_steps(self):
+        root = self.active_root
+        if root is None:
+            self._set_status("Select a game-data folder before opening its Steps.")
+            return
+        try:
+            self._register_current_root(root)
+            store = self._workspace_store()
+            game_id = store.game_identity(root)
+            history_module = self._steps_api()
+            existing = self.step_views.get(game_id)
+            if existing is not None:
+                self.editor_tabs.select(existing.tab)
+                return
+            self._remove_empty_editor()
+            if __package__:
+                from .learning_steps_ui import LearningStepsView
+            else:
+                from learning_steps_ui import LearningStepsView
+            view = LearningStepsView(self, root, game_id, self.step_history)
+            self.step_views[game_id] = view
+            self.editor_tabs.select(view.tab)
+            self._last_editor_tab = view.tab
+            self._editor_tab_changed()
+        except (OSError, ValueError) as error:
+            self._set_status(f"Steps could not be opened. {error}")
 
     def _open_selected_for_action(self):
         try:
@@ -1297,6 +1842,26 @@ class LearningWorkspacePanel:
                 if state["document"].root == root
                 and (state["document"].path == path or path in state["document"].path.parents)]
 
+    def _ensure_database_tabs_closed(self, root, paths):
+        if isinstance(paths, (str, os.PathLike)):
+            paths = (paths,)
+        selected = tuple(Path(path) for path in paths)
+        affected = tuple(
+            panel for panel in self.database_panels.values()
+            if panel.root == root
+            and any(panel.path == path or path in panel.path.parents for path in selected)
+        )
+        if affected:
+            targets = ", ".join(
+                panel.path.relative_to(root).as_posix() for panel in affected[:4]
+            )
+            if len(affected) > 4:
+                targets += f", and {len(affected) - 4} more"
+            raise workspace.WorkspaceConflict(
+                "Close the open SQLite tab(s) before renaming, moving, or recovering "
+                f"the selected database path(s): {targets}."
+            )
+
     def open_file_from_tree(self):
         opened = self._open_selected_for_action()
         if opened:
@@ -1312,7 +1877,10 @@ class LearningWorkspacePanel:
             self.documents.pop(self._key(old_path), None)
             state["document"] = new_document
             self.documents[self._key(new_path)] = state
-            self.editor_path_var.set(str(new_path))
+            self.editor_path_var.set(
+                f"{self._root_display_label(state['document'].root)} · "
+                f"{new_path.relative_to(state['document'].root).as_posix()}"
+            )
             self._sync_dirty(state)
 
     def _check_relocation_states(self, states):
@@ -1340,8 +1908,10 @@ class LearningWorkspacePanel:
                                                    parent=self._parent())
             if new_name is None:
                 return
+            self._ensure_database_tabs_closed(root, (source,))
             states = self._affected_states(root, source)
-            if states and Path(new_name).suffix.casefold() not in workspace.EDITABLE_SUFFIXES:
+            if (states and not is_directory
+                    and Path(new_name).suffix.casefold() not in workspace.EDITABLE_SUFFIXES):
                 raise workspace.WorkspaceError("An open editor tab can only be renamed to .json or .jsonl")
             if not self._check_relocation_states(states):
                 return
@@ -1351,8 +1921,17 @@ class LearningWorkspacePanel:
                 parent=self._parent(),
             ):
                 return
+            if self.active_root != root or self._selected_path()[:2] != (root, source):
+                raise workspace.WorkspaceConflict("The selected game or item changed during rename confirmation")
+            self._ensure_database_tabs_closed(root, (source,))
+            self._register_current_root(root)
             target = workspace.rename_entry(root, source, new_name)
             self._rebase_states(source, target, states)
+            self._record_paths_step(
+                "rename_item", root,
+                ((source.relative_to(root).as_posix(), target.relative_to(root).as_posix()),),
+                target=target.relative_to(root).as_posix(), count=1,
+            )
             self.refresh_tree()
             self._set_status(f"Renamed to {target}.")
         except (OSError, ValueError) as error:
@@ -1367,6 +1946,7 @@ class LearningWorkspacePanel:
             paths = tuple(view[1] for view in views)
             if any(view[0] != root for view in views) or any(path == root for path in paths):
                 raise workspace.WorkspaceError("Move selected items from one workspace root; roots cannot be moved")
+            self._ensure_database_tabs_closed(root, paths)
             if not self._before_file_dialog():
                 return
             destination = self.filedialog.askdirectory(
@@ -1389,9 +1969,23 @@ class LearningWorkspacePanel:
                 parent=self._parent(),
             ):
                 return
+            if self.active_root != root or self._selected_views() != views:
+                raise workspace.WorkspaceConflict("The selected game or items changed during move confirmation")
+            self._ensure_database_tabs_closed(root, paths)
+            self._register_current_root(root)
+            if workspace.plan_move_entries(root, paths, destination) != plan:
+                raise workspace.WorkspaceConflict("The move preview changed; review the current items again")
             moved = workspace.move_entries(root, paths, destination)
             for source, target, affected in zip(paths, moved, (item[1] for item in states_by_source)):
                 self._rebase_states(source, target, affected)
+            changes = tuple(
+                (source.relative_to(root).as_posix(), target.relative_to(root).as_posix())
+                for source, target in zip(paths, moved)
+            )
+            self._record_paths_step(
+                "move_items", root, changes, target=destination.relative_to(root).as_posix(),
+                count=len(moved),
+            )
             self.checked_paths.clear()
             self.refresh_tree(select_root=root)
             self._set_status(f"Moved {len(moved)} item(s). Existing paths were not overwritten.")
@@ -1407,6 +2001,7 @@ class LearningWorkspacePanel:
             paths = workspace.plan_trash_entries(root, tuple(view[1] for view in views))
             if any(view[0] != root or view[1] == root for view in views):
                 raise workspace.WorkspaceError("Delete selected items from one workspace root; roots cannot be deleted")
+            self._ensure_database_tabs_closed(root, paths)
             states = list({
                 id(state): state
                 for path in paths
@@ -1430,7 +2025,18 @@ class LearningWorkspacePanel:
                 return
             if not all(self._current_path_for_state(state) for state in states):
                 return
+            if self.active_root != root or self._selected_views() != views:
+                raise workspace.WorkspaceConflict("The selected game or items changed during recovery confirmation")
+            self._ensure_database_tabs_closed(root, paths)
+            self._register_current_root(root)
+            if workspace.plan_trash_entries(root, tuple(view[1] for view in views)) != paths:
+                raise workspace.WorkspaceConflict("The recovery preview changed; review the current items again")
             trashed = workspace.trash_entries(root, paths)
+            changes = tuple((path.relative_to(root).as_posix(), None) for path in paths)
+            self._record_paths_step(
+                "move_to_recovery", root, changes, target="recoverable workspace trash",
+                count=len(trashed),
+            )
             self.checked_paths.clear()
             for state in tuple(states):
                 self._close_state_now(state)
@@ -1443,8 +2049,28 @@ class LearningWorkspacePanel:
         if self.active_root is None:
             return
         try:
-            restored = workspace.undo_last_delete(self.active_root)
-            self.refresh_tree(select_root=self.active_root)
+            root = self.active_root
+            self._register_current_root(root)
+            before_items = workspace.list_recoverable_deletions(root)
+            restored = workspace.undo_last_delete(root)
+            after_items = workspace.list_recoverable_deletions(root)
+            remaining = {
+                (item["bucket_id"], item["relative_path"])
+                for item in after_items
+            }
+            restored_items = tuple(
+                item for item in before_items
+                if (item["bucket_id"], item["relative_path"]) not in remaining
+            )
+            relative_paths = tuple(item["relative_path"] for item in restored_items)
+            if not relative_paths:
+                relative_paths = (restored.relative_to(root).as_posix(),)
+            changes = tuple((None, Path(relative).as_posix()) for relative in relative_paths)
+            self._record_paths_step(
+                "undo_recovery_batch", root, changes,
+                target=Path(relative_paths[0]).as_posix(), count=len(relative_paths),
+            )
+            self.refresh_tree(select_root=root)
             self._set_status(f"Restored {restored}; no existing path was overwritten.")
         except (OSError, ValueError) as error:
             self._set_status(str(error))
@@ -1504,6 +2130,7 @@ class LearningWorkspacePanel:
                 return
             item = items_by_id[selected[0]]
             try:
+                before_relative = item["relative_path"]
                 restored = workspace.restore_recoverable_item(
                     root, item["bucket_id"], item["relative_path"],
                 )
@@ -1512,6 +2139,11 @@ class LearningWorkspacePanel:
                 return
             refresh_items()
             self.refresh_tree(select_root=root)
+            self._record_paths_step(
+                "restore_recovery_item", root,
+                ((None, Path(before_relative).as_posix()),),
+                target=Path(before_relative).as_posix(), count=1,
+            )
             feedback.set(f"Restored {restored}; no existing path was overwritten.")
 
         actions = self.ttk.Frame(dialog, style="Panel.TFrame")
@@ -1547,7 +2179,20 @@ class LearningWorkspacePanel:
                 parent=self._parent(),
             ):
                 return
+            self._assert_source_selection_context(root, views)
+            self._assert_export_destination_is_not_other_game(
+                root, plan.destination, directory=True,
+            )
+            if workspace.plan_export_entries(root, paths, plan.destination) != plan:
+                raise workspace.WorkspaceConflict("The export preview changed; review the current items again")
             exported = workspace.execute_export_plan(plan)
+            changes = tuple(
+                (source.relative_to(root).as_posix(), str(result))
+                for source, result in zip(paths, exported)
+            )
+            self._record_paths_step(
+                "export_items", root, changes, target="external backup copy", count=len(exported),
+            )
             self._set_status(f"Exported {len(exported)} item(s) as copies. Workspace originals were unchanged.")
         except (OSError, ValueError) as error:
             self._set_status(str(error))
@@ -1561,19 +2206,35 @@ class LearningWorkspacePanel:
                 return
             source = self.filedialog.askopenfilename(
                 parent=self._parent(), title="Import a copy into the selected workspace",
-                filetypes=(("Learning data and package files", "*.json *.jsonl *.zip"), ("All files", "*.*")),
+                filetypes=(
+                    ("Learning data and package files", "*.json *.jsonl *.sqlite3 *.zip"),
+                    ("All files", "*.*"),
+                ),
             )
             if not source:
                 return
+            self._assert_import_sources_are_not_other_games(root, (source,))
             plan = workspace.plan_import_entries(root, (source,), folder)
             target_preview = plan.destination / plan.items[0].name
             if not self.messagebox.askyesno(
-                "Confirm import", f"Copy from:\n{source}\n\nInto:\n{target_preview}\n\nExisting files are never overwritten.",
+                "Confirm import",
+                f"Copy a JSON, JSONL, validated SQLite database, or learning ZIP from:\n{source}\n\n"
+                f"Into:\n{target_preview}\n\nExisting files are never overwritten.",
                 parent=self._parent(),
             ):
                 self._set_status("Import cancelled; the source and workspace were unchanged.")
                 return
+            self._assert_transfer_context(root, folder)
+            self._assert_import_sources_are_not_other_games(root, (source,))
+            if workspace.plan_import_entries(root, (source,), folder) != plan:
+                raise workspace.WorkspaceConflict("The import preview changed; review the current item again")
             target = workspace.execute_import_plan(plan)[0]
+            source_path = plan.items[0].source
+            self._record_paths_step(
+                "import_items", root,
+                ((self._step_path(root, source_path), target.relative_to(root).as_posix()),),
+                target=target.relative_to(root).as_posix(), count=1,
+            )
             self.refresh_tree()
             self._set_status(f"Imported a copy to {target}.")
         except (OSError, ValueError) as error:
@@ -1589,6 +2250,7 @@ class LearningWorkspacePanel:
             source = self.filedialog.askdirectory(parent=self._parent(), title="Choose a folder to copy", mustexist=True)
             if not source:
                 return
+            self._assert_import_sources_are_not_other_games(root, (source,))
             plan = workspace.plan_import_entries(root, (source,), folder)
             target_preview = plan.destination / plan.items[0].name
             if not self.messagebox.askyesno(
@@ -1597,7 +2259,16 @@ class LearningWorkspacePanel:
             ):
                 self._set_status("Folder import cancelled; the source and workspace were unchanged.")
                 return
+            self._assert_transfer_context(root, folder)
+            self._assert_import_sources_are_not_other_games(root, (source,))
+            if workspace.plan_import_entries(root, (source,), folder) != plan:
+                raise workspace.WorkspaceConflict("The folder import preview changed; review it again")
             target = workspace.execute_import_plan(plan)[0]
+            self._record_paths_step(
+                "import_items", root,
+                ((self._step_path(root, plan.items[0].source), target.relative_to(root).as_posix()),),
+                target=target.relative_to(root).as_posix(), count=1,
+            )
             self.refresh_tree()
             self._set_status(f"Imported folder copy to {target}.")
         except (OSError, ValueError) as error:
@@ -1610,6 +2281,7 @@ class LearningWorkspacePanel:
             folder = self._target_folder()
             if root is None or folder is None:
                 raise workspace.WorkspaceError("Select an explicitly chosen workspace root before dropping files")
+            self._assert_import_sources_are_not_other_games(root, paths)
             plan = workspace.plan_import_entries(root, paths, folder)
             targets = "\n".join(str(plan.destination / item.name) for item in plan.items[:8])
             if len(plan.items) > 8:
@@ -1622,7 +2294,19 @@ class LearningWorkspacePanel:
             if not approved:
                 self._set_status("Drop cancelled; sources and workspace files were unchanged.")
                 return False
+            self._assert_transfer_context(root, folder)
+            self._assert_import_sources_are_not_other_games(root, paths)
+            if workspace.plan_import_entries(root, paths, folder) != plan:
+                raise workspace.WorkspaceConflict("The drop preview changed; review the current items again")
             imported = workspace.execute_import_plan(plan)
+            changes = tuple(
+                (self._step_path(root, item.source), target.relative_to(root).as_posix())
+                for item, target in zip(plan.items, imported)
+            )
+            self._record_paths_step(
+                "import_items", root, changes,
+                target=folder.relative_to(root).as_posix(), count=len(imported),
+            )
             self.refresh_tree(select_root=root)
             self._set_status(f"Copied {len(imported)} dropped item(s) into {plan.destination}; source files remain in place.")
             return True
@@ -1648,7 +2332,16 @@ class LearningWorkspacePanel:
                 parent=self._parent(),
             ):
                 return
+            if self.active_root != root or self._selected_path()[:2] != (root, source):
+                raise workspace.WorkspaceConflict("The selected game or file changed during export confirmation")
+            self._register_current_root(root)
+            self._assert_export_destination_is_not_other_game(root, destination, directory=False)
             result = workspace.export_file(root, source, destination)
+            self._record_paths_step(
+                "export_items", root,
+                ((source.relative_to(root).as_posix(), str(result)),),
+                target=source.relative_to(root).as_posix(), count=1,
+            )
             self._set_status(f"Exported a copy to {result}.")
         except (OSError, ValueError) as error:
             self._set_status(str(error))
@@ -1670,10 +2363,23 @@ class LearningWorkspacePanel:
                 parent=self._parent(),
             ):
                 return
+            if self.active_root != root or self._selected_path()[:2] != (root, source):
+                raise workspace.WorkspaceConflict("The selected game or folder changed during export confirmation")
+            self._register_current_root(root)
+            self._assert_export_destination_is_not_other_game(root, destination, directory=True)
             result = workspace.export_folder(root, source, destination)
+            self._record_paths_step(
+                "export_items", root,
+                ((source.relative_to(root).as_posix(), str(result)),),
+                target=source.relative_to(root).as_posix(), count=1,
+            )
             self._set_status(f"Exported a folder copy to {result}.")
         except (OSError, ValueError) as error:
             self._set_status(str(error))
 
     def _set_status(self, message):
+        warning = getattr(self, "_pending_step_warning", None)
+        if warning:
+            message = f"{message} {warning}"
+            self._pending_step_warning = None
         self.status_var.set(message)
