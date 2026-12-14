@@ -2839,6 +2839,178 @@ def save_app_preferences(path, sidebar_mode, storage_consent, recent_projects=()
     return True
 
 
+def format_teach_comparison_prediction(result):
+    """Format one comparison result without treating an abstention as neutral."""
+    prediction = getattr(result, "prediction", None)
+    status = getattr(result, "model_status", "unavailable")
+    reason = getattr(result, "reason_code", "unknown")
+    if status == "unavailable":
+        return "Unavailable", reason
+    if prediction is None:
+        return "Unknown", reason
+    direction = getattr(result, "predicted_direction", None)
+    if direction == 0:
+        action = f"{prediction:g} (pause/release)" if type(prediction) is float else "0 (pause/release)"
+    else:
+        direction_text = "left" if direction == -1 else "right" if direction == 1 else "unknown direction"
+        action = f"{prediction:g} ({direction_text})" if type(prediction) is float else f"{prediction} ({direction_text})"
+    return action, reason
+
+
+def format_teach_comparison_reason(reason):
+    """Use clear labels for model support, uncertainty, and temporal boundaries."""
+    return {
+        "supported": "Supported prediction",
+        "untrained": "PlayStyle not trained",
+        "insufficient_support": "Nearby demonstrations insufficient",
+        "conflicting_actions": "Nearby demonstrations conflict",
+        "unknown": "No temporal prediction",
+        "unavailable_model": "No trained temporal model",
+        "time_gap": "Temporal gap reset",
+        "fixed_rule": "Fixed reference rule",
+    }.get(reason, reason)
+
+
+def format_teach_comparison_direction(direction):
+    """Display a discrete direction without conflating zero and unknown."""
+    return {-1: "-1 (left)", 0: "0 (pause/release)", 1: "+1 (right)"}.get(
+        direction, "unknown",
+    )
+
+
+def format_teach_comparison_summary(comparison):
+    """Build a bounded, denominator-explicit summary for the read-only Teach view."""
+    lines = [
+        "Read-only comparison against the frozen model from before this Teach round.",
+        "Predictions use each position before its demonstrated action is compared. This is not gameplay or a win rate. It is not an independent holdout.",
+        "Seen means the exact dx/dy pose occurred in prior training rows. Repeated poses in this round are not independent test cases.",
+        "Coverage is predicted rows / the full group. Direction agreement is matching directions / that same full group. Unknown is not zero; zero is an explicit pause/release.",
+        "The fixed dx rule is a named reference only. It is not a model fallback or ground truth. Temporal predictions are unavailable when no pre-round temporal model exists.",
+        "Float magnitude error is reported separately only when both prediction and demonstration are continuous values. Matching direction does not imply matching magnitude.",
+        "Demonstrated turns count only adjacent non-zero directions in the same source and continuous segment. Gaps, unknown states, pauses, and source changes break a turn.",
+        "",
+    ]
+    strategy_labels = {
+        "play_style": "PlayStyle model",
+        "temporal_imitation": "Temporal model",
+        "fixed_dx_rule": "Fixed dx rule reference",
+    }
+    partition_labels = {"all": "All rows", "seen": "Seen poses", "unseen": "Previously unseen poses"}
+    for strategy in ("play_style", "temporal_imitation", "fixed_dx_rule"):
+        group = [item for item in comparison.summaries if item.strategy == strategy]
+        status = next((item.model_status for item in group if item.partition == "all"), "unavailable")
+        lines.append(f"{strategy_labels.get(strategy, strategy)} — {status}.")
+        for summary in group:
+            if summary.partition == "source":
+                label = f"Source: {summary.source_category}"
+            else:
+                label = partition_labels.get(summary.partition, summary.partition)
+            denom = summary.denominator
+            if not denom:
+                counts = "No rows in this group."
+            elif summary.model_status == "unavailable":
+                counts = f"{denom} rows; unavailable {summary.unavailable_count}; no predictions."
+            else:
+                coverage = "n/a" if summary.coverage is None else f"{summary.coverage:.1%}"
+                agreement = "n/a" if summary.direction_accuracy is None else f"{summary.direction_accuracy:.1%}"
+                counts = (
+                    f"{denom} rows; predicted {summary.predicted_count}; "
+                    f"direction match {summary.direction_match_count}; mismatch {summary.direction_mismatch_count}; "
+                    f"unknown {summary.unknown_count}; unavailable {summary.unavailable_count}; "
+                    f"coverage {coverage}; direction agreement {agreement} (both rates use {denom} as denominator)."
+                )
+            reasons = ", ".join(
+                f"{format_teach_comparison_reason(name)} {count}"
+                for name, count in summary.reason_counts
+            ) or "none"
+            magnitude = (
+                f"{summary.float_magnitude_error_count} float pairs, MAE {summary.float_magnitude_mae:.6g}"
+                if summary.float_magnitude_mae is not None
+                else f"{summary.float_magnitude_error_count} float pairs, MAE unavailable"
+            )
+            lines.append(
+                f"  {label}: {counts} Reasons: {reasons}. "
+                f"Demonstrated pauses {summary.demonstrated_pause_count}, turns {summary.demonstrated_turn_count}; "
+                f"predicted pauses {summary.predicted_pause_count}, turns {summary.predicted_turn_count}. "
+                f"Magnitude error: {magnitude}."
+            )
+        strategy_rows = tuple(
+            row for row in comparison.rows
+            if getattr(row, strategy if strategy != "temporal_imitation" else "temporal") is not None
+        )
+        def first_row(match):
+            for row in strategy_rows:
+                result = getattr(row, strategy if strategy != "temporal_imitation" else "temporal")
+                if match(result):
+                    return f"row {row.row_number} at {row.timestamp:.3f}s ({row.source_category})"
+            return "none"
+        mismatch = first_row(lambda result: result.direction_match is False)
+        refusal = first_row(lambda result: result.prediction is None and result.model_status != "unavailable")
+        lines.append(f"  First direction mismatch: {mismatch}. First refusal/unknown: {refusal}.")
+    return "\n".join(lines)
+
+
+def format_teach_comparison_headline(comparison):
+    """Show the primary result and first PlayStyle difference before long details."""
+    summary = next(
+        (item for item in comparison.summaries
+         if item.strategy == "play_style" and item.partition == "all"),
+        None,
+    )
+    if summary is None:
+        first = "PlayStyle summary unavailable."
+    elif summary.model_status == "unavailable":
+        first = (
+            f"PlayStyle is untrained. {summary.denominator} rows were observed, "
+            "but no model predictions or accuracy rate are available."
+        )
+    else:
+        coverage = "n/a" if summary.coverage is None else f"{summary.coverage:.1%}"
+        agreement = "n/a" if summary.direction_accuracy is None else f"{summary.direction_accuracy:.1%}"
+        first = (
+            f"PlayStyle: predicted {summary.predicted_count}/{summary.denominator}; "
+            f"direction match {summary.direction_match_count}, mismatch {summary.direction_mismatch_count}, "
+            f"unknown {summary.unknown_count}; coverage {coverage}, "
+            f"direction agreement {agreement} using all {summary.denominator} rows."
+        )
+    first_mismatch = next(
+        (row for row in comparison.rows if row.play_style.direction_match is False), None,
+    )
+    first_unknown = next(
+        (row for row in comparison.rows
+         if row.play_style.prediction is None and row.play_style.model_status != "unavailable"),
+        None,
+    )
+    if first_mismatch is None:
+        difference = "First PlayStyle direction mismatch: none."
+    else:
+        predicted, reason = format_teach_comparison_prediction(first_mismatch.play_style)
+        demonstrated = (
+            f"{first_mismatch.demonstrated_action} (pause/release)"
+            if first_mismatch.is_zero_action else str(first_mismatch.demonstrated_action)
+        )
+        difference = (
+            f"First PlayStyle mismatch: row {first_mismatch.row_number} at "
+            f"{first_mismatch.timestamp:.3f}s, {first_mismatch.source_category}; "
+            f"demonstrated {demonstrated}, predicted {predicted} "
+            f"({format_teach_comparison_reason(reason)})."
+        )
+    if first_unknown is None:
+        refusal = "First PlayStyle refusal: none."
+    else:
+        refusal = (
+            f"First PlayStyle unknown: row {first_unknown.row_number} at "
+            f"{first_unknown.timestamp:.3f}s, {first_unknown.source_category}; "
+            f"reason {format_teach_comparison_reason(first_unknown.play_style.reason_code)}."
+        )
+    temporal_status = comparison.temporal_status
+    if temporal_status == "unavailable":
+        state = "Temporal model unavailable because no pre-round temporal model was trained."
+    else:
+        state = "Temporal model ready; time gaps and source changes reset its observer."
+    return "\n".join((first, difference + " " + refusal, state + " Zero is an explicit pause/release; unknown is not zero."))
+
+
 @_thread_dpi_scoped_main
 def main(argv=None, *, _dpi_context_active=False):
     startup_options = parse_startup_options(argv)
@@ -2868,6 +3040,9 @@ def main(argv=None, *, _dpi_context_active=False):
         from .teach_rounds import (
             MAX_REVISION as MAX_TEACH_ROUND_REVISION, RoundState,
             commit_round_append, prepare_round_append, undo_round_append,
+        )
+        from .teach_comparison import (
+            TeachComparisonCancelled, compare_teach_round,
         )
         from .learning_comparison import compare_learning_data
         from .learning_comparison_package import (
@@ -2923,6 +3098,7 @@ def main(argv=None, *, _dpi_context_active=False):
             MAX_REVISION as MAX_TEACH_ROUND_REVISION, RoundState,
             commit_round_append, prepare_round_append, undo_round_append,
         )
+        from teach_comparison import TeachComparisonCancelled, compare_teach_round
         from learning_comparison import compare_learning_data
         from learning_comparison_package import (
             load_comparison, prepare_comparison_preview, save_comparison_preview,
@@ -3715,6 +3891,12 @@ def main(argv=None, *, _dpi_context_active=False):
     teach_round_commit_button = None
     teach_round_busy = False
     teach_round_temporal_selected = False
+    teach_round_comparison_baseline = None
+    teach_round_comparison_generation = 0
+    teach_round_comparison_job = None
+    teach_round_comparison_button = None
+    teach_round_comparison_window = None
+    teach_round_comparison_tree = None
     teach_round_policy_sync = [False]
     ai_controller_sync_quality = [None]
     ai_controller_sync_active = [False]
@@ -4115,8 +4297,481 @@ def main(argv=None, *, _dpi_context_active=False):
             teach_round_revision, model, temporal_policy, tuple(review_examples),
         )
 
-    def close_teach_round_dialog():
+    def make_teach_round_comparison_baseline():
+        """Freeze the pre-round state and its live identity for read-only comparison."""
+        return {
+            "state": deepcopy(current_teach_round_state()),
+            "revision": teach_round_revision,
+            "live_model": model,
+            "model_rows": learning_model_row_snapshot(model),
+            "live_temporal": temporal_policy,
+            "temporal_snapshot": (
+                deepcopy(temporal_policy.to_dict())
+                if temporal_policy is not None else None
+            ),
+            "live_examples": review_examples,
+            "examples_snapshot": tuple(review_examples),
+            "model_source": model_source,
+            "model_source_category": model_source_category,
+            "strategy": imitation_strategy.get(),
+        }
+
+    def invalidate_teach_round_comparison(_reason="The comparison is no longer current."):
+        """Cancel the current read-only job and close its view without changing the pending round."""
+        nonlocal teach_round_comparison_generation, teach_round_comparison_job
+        nonlocal teach_round_comparison_window, teach_round_comparison_tree
+        teach_round_comparison_generation += 1
+        job = teach_round_comparison_job
+        if job is not None:
+            job["invalidated"] = True
+            job["cancel"].set()
+            if job["done"].is_set():
+                teach_round_comparison_job = None
+        if teach_round_comparison_window is not None:
+            try:
+                if teach_round_comparison_window.winfo_exists():
+                    teach_round_comparison_window.destroy()
+            except Exception:
+                pass
+        teach_round_comparison_window = None
+        teach_round_comparison_tree = None
+        update_teach_supplement_controls()
+        return True
+
+    def teach_round_comparison_job_is_current(job):
+        """Check the result token, pending round, view owner and pre-round state together."""
+        if not (
+            job is teach_round_comparison_job
+            and not job["invalidated"]
+            and not job["cancel"].is_set()
+            and job["generation"] == teach_round_comparison_generation
+            and job["window"] is teach_round_comparison_window
+            and teach_round_comparison_baseline_is_current(
+                job["baseline"], job["outcome"], job["parent"],
+            )
+        ):
+            return False
+        try:
+            return bool(job["window"].winfo_exists())
+        except Exception:
+            return False
+
+    def teach_round_comparison_baseline_is_current(baseline, outcome, parent=None):
+        """Reject late results unless the exact pre-round learning state is still current."""
+        if (baseline is None or baseline is not teach_round_comparison_baseline
+                or outcome is not pending_teach_outcome or pending_teach_stale
+                or teach_round_active or active_page != "teach"
+                or teach_round_revision != baseline["revision"]
+                or teach_round_base_revision != baseline["revision"]
+                or getattr(outcome, "base_revision", None) != baseline["revision"]
+                or model is not baseline["live_model"]
+                or temporal_policy is not baseline["live_temporal"]
+                or review_examples is not baseline["live_examples"]
+                or tuple(review_examples) != baseline["examples_snapshot"]
+                or model_source != baseline["model_source"]
+                or model_source_category != baseline["model_source_category"]):
+            return False
+        if parent is not None and teach_round_dialog is not parent:
+            return False
+        try:
+            if imitation_strategy.get() != baseline["strategy"]:
+                return False
+            if learning_model_row_snapshot(model) != baseline["model_rows"]:
+                return False
+            temporal_snapshot = (
+                deepcopy(temporal_policy.to_dict())
+                if temporal_policy is not None else None
+            )
+            if temporal_snapshot != baseline["temporal_snapshot"]:
+                return False
+            if parent is not None and not parent.winfo_exists():
+                return False
+        except Exception:
+            return False
+        return True
+
+    def teach_comparison_action(result, row=None, *, outcome=False):
+        if outcome:
+            value = row.demonstrated_action
+            if type(value) is int:
+                return {-1: "-1 (left)", 0: "0 (pause/release)", 1: "1 (right)"}[value]
+            direction = "left" if value < 0 else "right" if value > 0 else "pause/release"
+            return f"{value:.6g} ({direction})"
+        return format_teach_comparison_prediction(result)[0]
+
+    def teach_comparison_match(result):
+        if result.model_status == "unavailable":
+            return "unavailable"
+        if result.direction_match is None:
+            return "not scored"
+        return "match" if result.direction_match else "mismatch"
+
+    def close_teach_round_comparison(expected_window=None):
+        if (expected_window is not None
+                and expected_window is not teach_round_comparison_window):
+            return "break"
+        if pending_teach_outcome is not None and not pending_teach_stale:
+            run_teach_round_ui_update(lambda: teach_round_status.set(
+                "The comparison was closed or cancelled. The pending round remains reviewable and no learning data changed."
+            ))
+        invalidate_teach_round_comparison("Teach comparison was closed or cancelled.")
+        return "break"
+
+    def render_teach_round_comparison_rows(job, start=0):
+        if not teach_round_comparison_job_is_current(job):
+            if teach_round_comparison_job is job:
+                invalidate_teach_round_comparison("The comparison became stale before display.")
+            return
+        comparison = job.get("comparison")
+        tree = job.get("tree")
+        if comparison is None or tree is None:
+            invalidate_teach_round_comparison("The comparison view is no longer available.")
+            return
+        try:
+            pose_counts = job["pose_counts"]
+            batch_end = min(start + 48, len(comparison.rows))
+            for row in comparison.rows[start:batch_end]:
+                play = row.play_style
+                temporal = row.temporal
+                fixed = row.fixed_dx_rule
+                if row.is_zero_action:
+                    action_text = "0 (pause/release)"
+                elif type(row.demonstrated_action) is int:
+                    action_text = format_teach_comparison_direction(row.demonstrated_action)
+                else:
+                    action_text = teach_comparison_action(None, row, outcome=True)
+                magnitudes = tuple(
+                    f"{result.absolute_magnitude_error:.6g}"
+                    if result.absolute_magnitude_error is not None else "—"
+                    for result in (play, temporal, fixed)
+                )
+                tree.insert("", "end", iid=f"teach-comparison-{row.row_number}", values=(
+                    row.row_number, f"{row.timestamp:.3f}s", row.source_category,
+                    f"{row.dx:g}, {row.dy:g}",
+                    "Seen before" if row.seen_in_prior_state else "Unseen before",
+                    pose_counts[(row.dx, row.dy)],
+                    action_text,
+                    format_teach_comparison_direction(row.demonstrated_direction),
+                    format_teach_comparison_direction(row.last_nonzero_demonstrated_direction),
+                    "yes" if row.is_zero_action else "no",
+                    "yes" if row.demonstrated_turn else "no",
+                    teach_comparison_action(play), format_teach_comparison_reason(play.reason_code),
+                    teach_comparison_match(play), magnitudes[0],
+                    teach_comparison_action(temporal), format_teach_comparison_reason(temporal.reason_code),
+                    temporal.temporal_context or "—", teach_comparison_match(temporal), magnitudes[1],
+                    teach_comparison_action(fixed), format_teach_comparison_reason(fixed.reason_code),
+                    teach_comparison_match(fixed), magnitudes[2],
+                ))
+            if batch_end < len(comparison.rows):
+                root.after(1, render_teach_round_comparison_rows, job, batch_end)
+            elif teach_round_comparison_job_is_current(job):
+                job["phase"] = "ready"
+                job["status"].configure(text=(
+                    f"Comparison complete: {len(comparison.rows)} pending rows. "
+                    "The frozen model and pending round remain unchanged."
+                ))
+                update_teach_supplement_controls()
+        except Exception:
+            if teach_round_comparison_job is job:
+                invalidate_teach_round_comparison(
+                    "The comparison could not be displayed completely."
+                )
+                run_teach_round_ui_update(lambda: teach_round_status.set(
+                    "The comparison could not be displayed completely. The pending round and active model remain unchanged."
+                ))
+
+    def finish_teach_round_comparison(job, result):
+        if teach_round_comparison_job is not job:
+            return
+        if not teach_round_comparison_job_is_current(job):
+            invalidate_teach_round_comparison("A stale comparison result was discarded.")
+            return
+        result_state, comparison = result
+        if result_state != "complete":
+            invalidate_teach_round_comparison("The read-only comparison did not complete.")
+            message = (
+                "The comparison was cancelled. The pending round remains unchanged."
+                if result_state == "cancelled"
+                else "The comparison could not be calculated. The pending round and active model remain unchanged."
+            )
+            run_teach_round_ui_update(lambda: teach_round_status.set(message))
+            return
+        try:
+            job["comparison"] = comparison
+            job["phase"] = "rendering"
+            pose_counts = {}
+            for row in comparison.rows:
+                key = (row.dx, row.dy)
+                pose_counts[key] = pose_counts.get(key, 0) + 1
+            job["pose_counts"] = pose_counts
+            job["headline"].configure(text=format_teach_comparison_headline(comparison))
+            job["summary"].configure(state="normal")
+            job["summary"].delete("1.0", "end")
+            job["summary"].insert("1.0", format_teach_comparison_summary(comparison))
+            job["summary"].configure(state="disabled")
+            render_teach_round_comparison_rows(job)
+        except Exception:
+            if teach_round_comparison_job is job:
+                invalidate_teach_round_comparison(
+                    "The comparison could not be displayed completely."
+                )
+                run_teach_round_ui_update(lambda: teach_round_status.set(
+                    "The comparison could not be displayed completely. The pending round and active model remain unchanged."
+                ))
+
+    def poll_teach_round_comparison(job):
+        nonlocal teach_round_comparison_job
+        if teach_round_comparison_job is not job:
+            return
+        if (not job.get("invalidated")
+                and not teach_round_comparison_job_is_current(job)):
+            invalidate_teach_round_comparison("The frozen comparison state changed while calculating.")
+            if teach_round_comparison_job is not job:
+                return
+        if not job["done"].is_set():
+            try:
+                root.after(40, poll_teach_round_comparison, job)
+            except Exception:
+                invalidate_teach_round_comparison("The comparison could not be polled safely.")
+                run_teach_round_ui_update(lambda: teach_round_status.set(
+                    "The comparison view could not be updated. The pending round remains reviewable and unchanged."
+                ))
+            return
+        if job.get("invalidated"):
+            teach_round_comparison_job = None
+            update_teach_supplement_controls()
+            return
+        try:
+            result = job["results"].get_nowait()
+        except Empty:
+            result = ("error", None)
+        finish_teach_round_comparison(job, result)
+
+    def compare_pending_teach_round(expected_outcome, expected_parent):
+        nonlocal teach_round_comparison_generation, teach_round_comparison_job
+        nonlocal teach_round_comparison_window, teach_round_comparison_tree
+        outcome = pending_teach_outcome
+        parent = teach_round_dialog
+        if outcome is not expected_outcome or parent is not expected_parent:
+            return False
+        job = teach_round_comparison_job
+        if job is not None:
+            if not job.get("invalidated"):
+                try:
+                    if (teach_round_comparison_job_is_current(job)
+                            and job["window"].winfo_exists()):
+                        job["window"].lift()
+                        return True
+                except Exception:
+                    pass
+                invalidate_teach_round_comparison("The comparison window is no longer available.")
+                job = teach_round_comparison_job
+            if job is not None and not job["done"].is_set():
+                run_teach_round_ui_update(lambda: teach_round_status.set(
+                    "The cancelled comparison is stopping. The pending round remains unchanged."
+                ))
+                return False
+            if teach_round_comparison_job is job:
+                teach_round_comparison_job = None
+        baseline = teach_round_comparison_baseline
+        if (outcome is None or getattr(outcome, "completed", False) is not True
+                or teach_round_active or teach_round_busy or pending_teach_stale
+                or parent is None or active_page != "teach"
+                or not teach_round_comparison_baseline_is_current(baseline, outcome, parent)):
+            run_teach_round_ui_update(lambda: teach_round_status.set(
+                "This round cannot be compared because its frozen pre-round state is no longer current. "
+                "The pending round remains reviewable; discard it if its state changed."
+            ))
+            update_teach_supplement_controls()
+            return False
+        teach_round_comparison_generation += 1
+        generation = teach_round_comparison_generation
+        window = None
+        worker = None
+        try:
+            window = tk.Toplevel(parent)
+            window.title("Compare pending Teach round")
+            window.geometry("1180x760")
+            window.minsize(760, 500)
+            window.transient(parent)
+            shell = ttk.Frame(window, padding=10)
+            shell.pack(fill="both", expand=True)
+            shell.columnconfigure(0, weight=1)
+            shell.rowconfigure(3, weight=1)
+            shell.rowconfigure(4, weight=3)
+            ttk.Label(
+                shell,
+                text=("Read-only comparison with the frozen model from before this round. "
+                      "Predictions are compared with your demonstrated actions only after calculation."),
+                wraplength=1120, justify="left",
+            ).grid(row=0, column=0, sticky="ew", pady=(0, 5))
+            status_label = ttk.Label(shell, text="Preparing a local comparison…")
+            status_label.grid(row=1, column=0, sticky="ew", pady=(0, 5))
+            headline = ttk.Label(
+                shell,
+                text="Predictions are being calculated from the frozen pre-round state.",
+                wraplength=1120, justify="left",
+            )
+            headline.grid(row=2, column=0, sticky="ew", pady=(0, 5))
+            summary_frame = ttk.Frame(shell)
+            summary_frame.grid(row=3, column=0, sticky="nsew")
+            summary_frame.columnconfigure(0, weight=1)
+            summary_frame.rowconfigure(0, weight=1)
+            summary = tk.Text(summary_frame, height=8, wrap="word", state="disabled")
+            summary_scroll = ttk.Scrollbar(
+                summary_frame, orient="vertical", command=summary.yview,
+            )
+            summary.configure(yscrollcommand=summary_scroll.set)
+            summary.grid(row=0, column=0, sticky="nsew")
+            summary_scroll.grid(row=0, column=1, sticky="ns")
+            detail_frame = ttk.Frame(shell)
+            detail_frame.grid(row=4, column=0, sticky="nsew", pady=(6, 0))
+            detail_frame.columnconfigure(0, weight=1)
+            detail_frame.rowconfigure(0, weight=1)
+            columns = (
+                "row", "time", "source", "pose", "prior", "round_count",
+                "demonstrated", "direction", "last_direction", "pause", "turn",
+                "play_prediction", "play_reason", "play_match", "play_magnitude",
+                "temporal_prediction", "temporal_reason", "temporal_context",
+                "temporal_match", "temporal_magnitude", "rule_prediction",
+                "rule_reason", "rule_match", "rule_magnitude",
+            )
+            tree = ttk.Treeview(detail_frame, columns=columns, show="headings", height=12)
+            titles = (
+                ("row", "Row", 55), ("time", "Round time", 90),
+                ("source", "Input source", 145), ("pose", "dx, dy", 105),
+                ("prior", "Prior pose", 125), ("round_count", "Same pose in round", 130),
+                ("demonstrated", "Demonstrated action", 145), ("direction", "Direction", 80),
+                ("last_direction", "Last non-zero", 100), ("pause", "Pause", 65),
+                ("turn", "Turn", 65), ("play_prediction", "PlayStyle prediction", 145),
+                ("play_reason", "PlayStyle reason", 150), ("play_match", "PlayStyle direction", 125),
+                ("play_magnitude", "PlayStyle magnitude error", 155),
+                ("temporal_prediction", "Temporal prediction", 145),
+                ("temporal_reason", "Temporal reason", 145),
+                ("temporal_context", "Temporal context", 115),
+                ("temporal_match", "Temporal direction", 125),
+                ("temporal_magnitude", "Temporal magnitude error", 155),
+                ("rule_prediction", "Fixed dx reference", 140),
+                ("rule_reason", "Reference reason", 115),
+                ("rule_match", "Reference direction", 125),
+                ("rule_magnitude", "Reference magnitude error", 155),
+            )
+            for name, title, width in titles:
+                tree.heading(name, text=title)
+                tree.column(name, width=width, minwidth=45, stretch=False, anchor="w")
+            vertical = ttk.Scrollbar(detail_frame, orient="vertical", command=tree.yview)
+            horizontal = ttk.Scrollbar(detail_frame, orient="horizontal", command=tree.xview)
+            tree.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
+            tree.grid(row=0, column=0, sticky="nsew")
+            vertical.grid(row=0, column=1, sticky="ns")
+            horizontal.grid(row=1, column=0, sticky="ew")
+            actions = ttk.Frame(shell)
+            actions.grid(row=5, column=0, sticky="ew", pady=(7, 0))
+            ttk.Button(
+                actions, text="Cancel comparison",
+                command=lambda owner=window: close_teach_round_comparison(owner),
+            ).pack(side="left")
+            ttk.Label(
+                actions,
+                text="Closing or cancelling keeps the pending round. No data is saved or appended.",
+                wraplength=900, justify="left",
+            ).pack(side="left", padx=(8, 0))
+            window.bind(
+                "<Escape>",
+                lambda _event, owner=window: close_teach_round_comparison(owner),
+            )
+            window.protocol(
+                "WM_DELETE_WINDOW", lambda owner=window: close_teach_round_comparison(owner),
+            )
+            job = {
+                "generation": generation,
+                "cancel": Event(),
+                "done": Event(),
+                "results": Queue(maxsize=1),
+                "baseline": baseline,
+                "outcome": outcome,
+                "parent": parent,
+                "window": window,
+                "tree": tree,
+                "headline": headline,
+                "summary": summary,
+                "status": status_label,
+                "phase": "starting",
+                "invalidated": False,
+            }
+            teach_round_comparison_window = window
+            teach_round_comparison_tree = tree
+            teach_round_comparison_job = job
+
+            def calculate_teach_round_comparison():
+                try:
+                    value = compare_teach_round(
+                        baseline["state"], outcome,
+                        cancelled=job["cancel"].is_set,
+                    )
+                    result = ("complete", value)
+                except TeachComparisonCancelled:
+                    result = ("cancelled", None)
+                except Exception:
+                    result = ("error", None)
+                try:
+                    job["results"].put_nowait(result)
+                except Exception:
+                    pass
+                finally:
+                    job["done"].set()
+
+            worker = Thread(target=calculate_teach_round_comparison, daemon=True)
+            job["thread"] = worker
+            try:
+                root.after(40, poll_teach_round_comparison, job)
+                worker.start()
+            except Exception:
+                job["invalidated"] = True
+                job["cancel"].set()
+                started = getattr(worker, "ident", None) is not None
+                if not started:
+                    job["done"].set()
+                try:
+                    if not started:
+                        job["results"].put_nowait(("error", None))
+                except Exception:
+                    pass
+                invalidate_teach_round_comparison("The local comparison could not be started.")
+                run_teach_round_ui_update(lambda: teach_round_status.set(
+                    "The comparison could not be started. The pending round and active model remain unchanged."
+                ))
+                return False
+            update_teach_supplement_controls()
+            return True
+        except Exception:
+            failed_job = teach_round_comparison_job
+            if failed_job is not None and failed_job.get("generation") == generation:
+                failed_job["invalidated"] = True
+                failed_job["cancel"].set()
+                worker = failed_job.get("thread")
+                if worker is None or getattr(worker, "ident", None) is None:
+                    failed_job["done"].set()
+                    teach_round_comparison_job = None
+            if window is not None:
+                try:
+                    window.destroy()
+                except Exception:
+                    pass
+            teach_round_comparison_window = None
+            teach_round_comparison_tree = None
+            run_teach_round_ui_update(lambda: teach_round_status.set(
+                "The comparison view could not be opened. The pending round and active model remain unchanged."
+            ))
+            update_teach_supplement_controls()
+            return False
+
+    def close_teach_round_dialog(expected_dialog=None):
         nonlocal teach_round_dialog, teach_round_commit_button
+        nonlocal teach_round_comparison_button
+        if expected_dialog is not None and expected_dialog is not teach_round_dialog:
+            return False
+        invalidate_teach_round_comparison("The Teach review window was closed.")
         if teach_round_dialog is not None:
             try:
                 if teach_round_dialog.winfo_exists():
@@ -4125,6 +4780,8 @@ def main(argv=None, *, _dpi_context_active=False):
                 pass
             teach_round_dialog = None
         teach_round_commit_button = None
+        teach_round_comparison_button = None
+        return True
 
     def stop_active_teach_supplement(reason):
         """Stop an active supplement before changing any learning data or policy."""
@@ -4213,6 +4870,21 @@ def main(argv=None, *, _dpi_context_active=False):
                 and not teach_round_active and not pending and not teach_round_busy
             )
             teach_supplement_undo_button.configure(state="normal" if can_undo else "disabled")
+            comparison_ready = (
+                pending_teach_outcome is not None
+                and getattr(pending_teach_outcome, "completed", False) is True
+                and not pending_teach_stale
+                and not teach_round_active
+                and not teach_round_busy
+                and active_page == "teach"
+                and teach_round_comparison_baseline is not None
+                and teach_round_comparison_baseline["revision"] == teach_round_revision
+                and getattr(pending_teach_outcome, "base_revision", None) == teach_round_revision
+            )
+            if teach_round_comparison_button is not None:
+                teach_round_comparison_button.configure(
+                    state=("normal" if comparison_ready else "disabled"),
+                )
         except Exception:
             return
 
@@ -4221,6 +4893,8 @@ def main(argv=None, *, _dpi_context_active=False):
         nonlocal teach_round_revision, pending_teach_plan, pending_teach_stale
         nonlocal teach_round_undo_token, teach_round_undo_revision, teach_round_undo_metadata
         nonlocal teach_round_temporal_selected
+        nonlocal teach_round_comparison_baseline
+        teach_round_comparison_baseline = None
         if teach_round_revision < MAX_TEACH_ROUND_REVISION:
             teach_round_revision += 1
         pending_teach_plan = None
@@ -4282,6 +4956,7 @@ def main(argv=None, *, _dpi_context_active=False):
         nonlocal teach_round_active, teach_round_active_id, teach_round_base_revision
         nonlocal pending_teach_outcome, pending_teach_plan, pending_teach_stale
         nonlocal teach_round_temporal_selected
+        nonlocal teach_round_comparison_baseline
         if (not teach_round_active or teach_round_active_id is None
                 or getattr(outcome, "round_id", None) != teach_round_active_id
                 or getattr(outcome, "base_revision", None) != teach_round_base_revision):
@@ -4296,6 +4971,7 @@ def main(argv=None, *, _dpi_context_active=False):
         pending_teach_plan = None
         pending_teach_stale = outcome.base_revision != teach_round_revision
         teach_round_temporal_selected = False
+        invalidate_teach_round_comparison("A new Teach round result replaced the previous comparison.")
         run_teach_round_ui_update(lambda: teach_round_temporal_choice.set(False))
         try:
             outcome_text = format_teach_round_outcome(outcome)
@@ -4311,6 +4987,7 @@ def main(argv=None, *, _dpi_context_active=False):
             update_teach_supplement_controls()
             return False
         if pending_teach_stale:
+            teach_round_comparison_baseline = None
             run_teach_round_ui_update(lambda: teach_round_status.set(
                 "The active learning data changed during this round. Review the rows, then discard them."
             ))
@@ -4318,6 +4995,18 @@ def main(argv=None, *, _dpi_context_active=False):
                 outcome_text + "\nThis result was captured against an older revision and cannot be appended."
             ))
         elif outcome.completed:
+            if not teach_round_comparison_baseline_is_current(
+                    teach_round_comparison_baseline, outcome):
+                pending_teach_stale = True
+                teach_round_comparison_baseline = None
+                run_teach_round_ui_update(lambda: teach_round_status.set(
+                    "The pre-round model or learning rows changed. This result is review-only and cannot be compared or appended."
+                ))
+                run_teach_round_ui_update(lambda: teach_round_preview.set(
+                    outcome_text + "\nThe original comparison baseline is no longer current."
+                ))
+                update_teach_supplement_controls()
+                return False
             plan = prepare_teach_round_candidate()
             if plan is None or not plan.committable:
                 run_teach_round_ui_update(lambda: teach_round_status.set(
@@ -4328,6 +5017,7 @@ def main(argv=None, *, _dpi_context_active=False):
                     "The completed supplement is pending explicit review and confirmation."
                 ))
         else:
+            teach_round_comparison_baseline = None
             run_teach_round_ui_update(lambda: teach_round_status.set(
                 "The supplement was interrupted. Its rows are review-only and will not be added automatically."
             ))
@@ -4342,6 +5032,7 @@ def main(argv=None, *, _dpi_context_active=False):
         nonlocal teach_round_serial, teach_round_active, teach_round_active_id
         nonlocal teach_round_base_revision, teach_round_busy
         nonlocal teach_round_temporal_selected
+        nonlocal teach_round_comparison_baseline
         if teach_round_busy or teach_round_active or pending_teach_outcome is not None:
             return False
         start_supplement = getattr(teach_controller, "start_supplement", None)
@@ -4383,7 +5074,22 @@ def main(argv=None, *, _dpi_context_active=False):
                 "The session round identifier limit was reached. Restart the app to begin another round."
             ))
             return False
+        try:
+            comparison_baseline = make_teach_round_comparison_baseline()
+        except Exception as error:
+            safe_detail = _safe_configured_text(str(error), current_configured_secrets())
+            run_teach_round_ui_update(lambda: teach_round_status.set(
+                "A safe pre-round comparison snapshot could not be prepared. No supplement was started. "
+                + safe_detail
+            ), lambda: status.set("A pre-round comparison snapshot could not be prepared; no supplement was started."))
+            return False
+        if comparison_baseline["revision"] != base_revision:
+            run_teach_round_ui_update(lambda: teach_round_status.set(
+                "Learning data changed while preparing the pre-round snapshot. No supplement was started."
+            ))
+            return False
         teach_round_serial += 1
+        teach_round_comparison_baseline = comparison_baseline
         teach_round_active = True
         teach_round_active_id = teach_round_serial
         teach_round_base_revision = base_revision
@@ -4399,6 +5105,7 @@ def main(argv=None, *, _dpi_context_active=False):
             teach_round_active = False
             teach_round_active_id = None
             teach_round_base_revision = None
+            teach_round_comparison_baseline = None
             safe_detail = _safe_configured_text(str(error), current_configured_secrets())
             run_teach_round_ui_update(lambda: teach_round_status.set(
                 "Supplementary Teach did not start. The current model and rows were kept. " + safe_detail
@@ -4413,28 +5120,51 @@ def main(argv=None, *, _dpi_context_active=False):
         ), lambda: status.set("Supplementary Teach is recording; the current model remains active."))
         return True
 
-    def discard_teach_supplement():
+    def discard_teach_supplement(expected_outcome=None, expected_dialog=None):
         nonlocal pending_teach_outcome, pending_teach_plan, pending_teach_stale
         nonlocal teach_round_base_revision
         nonlocal teach_round_temporal_selected
+        nonlocal teach_round_comparison_baseline
+        if (expected_outcome is not None
+                and (pending_teach_outcome is not expected_outcome
+                     or teach_round_dialog is not expected_dialog)):
+            return False
         if pending_teach_outcome is None or teach_round_busy:
             return False
-        if not messagebox.askyesno(
+        outcome = pending_teach_outcome
+        dialog = teach_round_dialog
+        revision = teach_round_revision
+        confirmed = messagebox.askyesno(
                 "Discard pending Teach round",
                 "Discard only the pending supplementary rows? The active model, existing examples, "
                 "selected strategy, and any saved files will remain unchanged.",
                 parent=root,
-        ):
+        )
+        if (pending_teach_outcome is not outcome
+                or teach_round_dialog is not dialog
+                or teach_round_revision != revision
+                or teach_round_busy
+                or (dialog is not None and active_page != "teach")):
+            return False
+        if dialog is not None:
+            try:
+                if not dialog.winfo_exists():
+                    return False
+            except Exception:
+                return False
+        if confirmed is not True:
             run_teach_round_ui_update(lambda: teach_round_status.set(
                 "Pending Teach rows were kept for review; no model data changed."
             ))
             return False
+        invalidate_teach_round_comparison("The pending Teach round was discarded.")
         close_teach_round_dialog()
         pending_teach_outcome = None
         pending_teach_plan = None
         pending_teach_stale = False
         teach_round_base_revision = None
         teach_round_temporal_selected = False
+        teach_round_comparison_baseline = None
         run_teach_round_ui_update(lambda: teach_round_temporal_choice.set(False))
         run_teach_round_ui_update(lambda: teach_round_preview.set(""))
         run_teach_round_ui_update(lambda: teach_round_status.set(
@@ -4445,6 +5175,7 @@ def main(argv=None, *, _dpi_context_active=False):
 
     def show_teach_supplement_review():
         nonlocal teach_round_dialog, teach_round_commit_button
+        nonlocal teach_round_comparison_button
         outcome = pending_teach_outcome
         if outcome is None or teach_round_active or teach_round_busy:
             return
@@ -4516,22 +5247,32 @@ def main(argv=None, *, _dpi_context_active=False):
             body,
             text="Explicitly add this round as a new temporal segment (discrete actions only)",
             variable=teach_round_temporal_choice,
-            command=lambda: refresh_teach_supplement_candidate(),
+            command=lambda item=outcome, owner=dialog:
+                refresh_teach_supplement_candidate(item, owner),
         )
         temporal_checkbox.grid(row=4, column=0, sticky="w", pady=(4, 2))
         controls = ttk.Frame(body)
         controls.grid(row=5, column=0, sticky="ew", pady=(8, 0))
+        teach_round_comparison_button = ttk.Button(
+            controls, text="Compare with existing model…",
+            command=lambda item=outcome, owner=dialog:
+                compare_pending_teach_round(item, owner), state="disabled",
+        )
+        teach_round_comparison_button.pack(side="left", padx=(0, 6))
         teach_round_commit_button = ttk.Button(
             controls, text="Confirm append", style="Accent.TButton",
-            command=lambda: confirm_teach_supplement_append(), state="disabled",
+            command=lambda item=outcome, owner=dialog:
+                confirm_teach_supplement_append(item, owner), state="disabled",
         )
         teach_round_commit_button.pack(side="left", padx=(0, 6))
         ttk.Button(
             controls, text="Discard pending round…",
-            command=lambda: discard_teach_supplement(),
+            command=lambda item=outcome, owner=dialog:
+                discard_teach_supplement(item, owner),
         ).pack(side="left", padx=6)
         ttk.Button(
-            controls, text="Close", command=lambda: close_teach_round_dialog(),
+            controls, text="Close",
+            command=lambda owner=dialog: close_teach_round_dialog(owner),
         ).pack(side="right")
 
         if not outcome.completed or pending_teach_stale or not temporal_choice_displayed:
@@ -4540,10 +5281,17 @@ def main(argv=None, *, _dpi_context_active=False):
             plan = prepare_teach_round_candidate()
             if plan is not None and plan.committable and not pending_teach_stale:
                 teach_round_commit_button.configure(state="normal")
-        dialog.protocol("WM_DELETE_WINDOW", close_teach_round_dialog)
+        dialog.protocol(
+            "WM_DELETE_WINDOW", lambda owner=dialog: close_teach_round_dialog(owner),
+        )
+        update_teach_supplement_controls()
 
-    def refresh_teach_supplement_candidate():
+    def refresh_teach_supplement_candidate(expected_outcome=None, expected_dialog=None):
         nonlocal teach_round_temporal_selected
+        if (expected_outcome is not None
+                and (pending_teach_outcome is not expected_outcome
+                     or teach_round_dialog is not expected_dialog)):
+            return None
         try:
             teach_round_temporal_selected = bool(teach_round_temporal_choice.get())
         except Exception:
@@ -4618,17 +5366,31 @@ def main(argv=None, *, _dpi_context_active=False):
                 pass
             raise
 
-    def confirm_teach_supplement_append():
+    def confirm_teach_supplement_append(expected_outcome=None, expected_dialog=None):
         nonlocal teach_round_busy, teach_round_revision
         nonlocal pending_teach_outcome, pending_teach_plan, pending_teach_stale
         nonlocal teach_round_base_revision, teach_round_undo_token
         nonlocal teach_round_undo_revision, teach_round_undo_metadata
         nonlocal teach_round_temporal_selected
+        nonlocal teach_round_comparison_baseline
         plan = pending_teach_plan
         outcome = pending_teach_outcome
+        dialog = teach_round_dialog
+        revision = teach_round_revision
+        comparison_baseline = teach_round_comparison_baseline
+        if (expected_outcome is not None
+                and (outcome is not expected_outcome
+                     or dialog is not expected_dialog)):
+            return False
         if (teach_round_busy or teach_round_active or outcome is None or plan is None
                 or pending_teach_stale or not plan.committable):
             return False
+        if dialog is not None:
+            try:
+                if active_page != "teach" or not dialog.winfo_exists():
+                    return False
+            except Exception:
+                return False
         teach_round_busy = True
         update_teach_supplement_controls()
         try:
@@ -4640,14 +5402,23 @@ def main(argv=None, *, _dpi_context_active=False):
                 "The selected imitation strategy will not change. The new temporal segment is included only if you explicitly selected it.",
                 parent=root,
             )
-            if not confirmed:
+            if (pending_teach_outcome is not outcome
+                    or teach_round_dialog is not dialog
+                    or teach_round_revision != revision
+                    or teach_round_busy is not True
+                    or pending_teach_plan is not plan
+                    or pending_teach_stale
+                    or teach_round_comparison_baseline is not comparison_baseline
+                    or (dialog is not None and active_page != "teach")
+                    or not teach_round_comparison_baseline_is_current(
+                        comparison_baseline, outcome, dialog,
+                    )):
+                return False
+            if confirmed is not True:
                 run_teach_round_ui_update(lambda: teach_round_status.set(
                     "Teach append was cancelled. The pending round remains reviewable; active learning data was unchanged."
                 ))
                 return False
-            if (pending_teach_outcome is not outcome or pending_teach_plan is not plan
-                    or pending_teach_stale or outcome.base_revision != teach_round_revision):
-                raise ValueError("The pending round changed during confirmation")
             current = current_teach_round_state()
             committed = commit_round_append(current, plan)
             old_metadata = (model_source, model_source_category)
@@ -4666,6 +5437,7 @@ def main(argv=None, *, _dpi_context_active=False):
             pending_teach_stale = False
             teach_round_base_revision = None
             teach_round_temporal_selected = False
+            teach_round_comparison_baseline = None
             success_message = (
                 f"Added {committed.added_count} reviewed row(s). "
                 f"PlayStyle now has {model.sample_count} row(s), with "
@@ -4698,6 +5470,7 @@ def main(argv=None, *, _dpi_context_active=False):
         nonlocal teach_round_busy, teach_round_revision
         nonlocal teach_round_undo_token, teach_round_undo_revision, teach_round_undo_metadata
         nonlocal teach_round_temporal_selected
+        nonlocal teach_round_comparison_baseline
         if (teach_round_busy or teach_round_active or pending_teach_outcome is not None
                 or teach_round_undo_token is None
                 or teach_round_undo_revision != teach_round_revision):
@@ -4730,6 +5503,7 @@ def main(argv=None, *, _dpi_context_active=False):
             teach_round_undo_revision = None
             teach_round_undo_metadata = None
             teach_round_temporal_selected = False
+            teach_round_comparison_baseline = None
             success_message = (
                 f"The latest supplement was undone. {model.sample_count} prior row(s) and their reviewed sources were restored. "
                 "No session permission was restored."
@@ -6916,6 +7690,8 @@ def main(argv=None, *, _dpi_context_active=False):
         if active_page == "learning_data" and not workspace_panel.confirm_pending_changes():
             return
         previous_page = active_page
+        if previous_page == "teach" and page != "teach":
+            close_teach_round_dialog()
         if previous_page == "monitor" and page != "monitor":
             cancel_pending_region_selection()
         if previous_page == "monitor" and page != "monitor":
@@ -9572,6 +10348,7 @@ def main(argv=None, *, _dpi_context_active=False):
         nonlocal comparison_poll_after
         if not skip_unsaved and not workspace_panel.confirm_pending_changes():
             return
+        close_teach_round_dialog()
         invalidate_comparison_view()
         if comparison_poll_after is not None:
             cancel_preview_poll(comparison_poll_after)

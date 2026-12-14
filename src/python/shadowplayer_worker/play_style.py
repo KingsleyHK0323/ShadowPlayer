@@ -1,4 +1,8 @@
-"""Catch-game imitation. OpenAI-Codex_pixel_learning, OpenAI-Codex_learning_package."""
+"""Catch-game imitation.
+
+OpenAI-Codex_pixel_learning, OpenAI-Codex_learning_package,
+OpenAI-Codex_beta_pose_policy.
+"""
 
 from __future__ import annotations
 
@@ -125,11 +129,10 @@ class PlayStyle:
             self.teach_quality = previous_quality
         return trained
 
-    def predict(self, dx: float, dy: float) -> int | float | None:
-        """Return a discrete int or continuous float prediction, or None without support."""
-        dx, dy = _position(dx, dy)
+    def _predict_with_reason(self, dx: float, dy: float) -> tuple[int | float | None, str]:
+        """Compute one prediction and its support reason without changing policy state."""
         if not self.ready:
-            return None
+            return None, "untrained"
 
         # Horizontal alignment matters more than altitude in this fixed canvas.
         # Require three observations inside the 48 x 120 pixel support ellipse.
@@ -143,7 +146,7 @@ class PlayStyle:
 
         nearby = list(neighbors())
         if len(nearby) < 3:
-            return None
+            return None, "insufficient_support"
         # Include all ties at the boundary so repeated poses do not favor
         # the first demonstration when later attempts contradict it.
         cutoff = nsmallest(7, (distance for distance, _ in nearby))[-1]
@@ -154,22 +157,31 @@ class PlayStyle:
             ]
             denominator = sum(weight for weight, _ in weighted)
             if denominator <= 0:
-                return None
-            return max(-1.0, min(1.0,
-                                 sum(weight * action for weight, action in weighted) / denominator))
+                return None, "insufficient_support"
+            prediction = max(-1.0, min(1.0,
+                                      sum(weight * action for weight, action in weighted)
+                                      / denominator))
+            return prediction, "supported"
         votes = {-1: 0.0, 0: 0.0, 1: 0.0}
         for distance, action in nearby:
             if distance <= cutoff:
                 votes[action] += 1 / (0.04 + distance)
         winner = max(votes, key=votes.get)
-        return winner if votes[winner] >= 0.6 * sum(votes.values()) else None
+        if votes[winner] >= 0.6 * sum(votes.values()):
+            return winner, "supported"
+        return None, "conflicting_actions"
 
-    def predict_supported(self, dx: float, dy: float) -> int | float | None:
-        """Abstain only when repeated labels conflict at the exact same pose."""
-        dx, dy = _position(dx, dy)
-        prediction = self.predict(dx, dy)
+    def _uses_predict_override(self) -> bool:
+        """Preserve subclasses and instance replacements of the public predictor."""
+        return ("predict" in self.__dict__
+                or type(self).predict is not _BASE_PLAYSTYLE_PREDICT)
+
+    def _check_supported_conflict(self, dx: float, dy: float,
+                                  prediction: int | float | None
+                                  ) -> tuple[int | float | None, str | None]:
+        """Apply the legacy exact-pose continuous-action abstention rule."""
         if prediction is None or type(prediction) is int or not self.ready:
-            return prediction
+            return prediction, None
 
         same_pose = [
             float(tick.action) for tick in self._model
@@ -186,5 +198,39 @@ class PlayStyle:
             directional_strength = negative_strength + positive_strength
             majority = max(negative_strength, positive_strength) / directional_strength
             if majority < 0.8:
-                return None
+                return None, "conflicting_actions"
+        return prediction, None
+
+    def predict(self, dx: float, dy: float) -> int | float | None:
+        """Return a discrete int or continuous float prediction, or None without support."""
+        dx, dy = _position(dx, dy)
+        return self._predict_with_reason(dx, dy)[0]
+
+    def predict_supported_with_reason(self, dx: float, dy: float) -> tuple[int | float | None, str]:
+        """Return a prediction and one of the four support reason codes.
+
+        Codes are supported, untrained, insufficient_support, and conflicting_actions.
+        """
+        dx, dy = _position(dx, dy)
+        if self._uses_predict_override():
+            prediction = self.predict(dx, dy)
+            if prediction is None:
+                return None, "untrained" if not self.ready else "insufficient_support"
+            reason = "supported"
+        else:
+            prediction, reason = self._predict_with_reason(dx, dy)
+            if reason != "supported":
+                return prediction, reason
+
+        prediction, conflict_reason = self._check_supported_conflict(dx, dy, prediction)
+        return prediction, conflict_reason or reason
+
+    def predict_supported(self, dx: float, dy: float) -> int | float | None:
+        """Abstain only when repeated labels conflict at the exact same pose."""
+        dx, dy = _position(dx, dy)
+        prediction = self.predict(dx, dy)
+        prediction, _ = self._check_supported_conflict(dx, dy, prediction)
         return prediction
+
+
+_BASE_PLAYSTYLE_PREDICT = PlayStyle.predict

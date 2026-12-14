@@ -1,5 +1,12 @@
 # Change Log
 
+## 2026-12-14 — v1.0.0 Public Beta read-only supplementary Teach comparison (batch 13, development code only)
+
+- Compare a completed pending Signal Catch round against a frozen pre-round model snapshot. Score predictions before examining the demonstrated labels. Keep the fixed-`dx` rule as a reference only, and make the calculation cancellable without changing learning data or strategy.
+- Show a concise result summary before the scrollable group totals and row details. Distinguish previously seen and unseen positions, input sources, zero actions, unknown predictions, insufficient support, conflicting actions, unavailable models and temporal gap or source resets.
+- Recheck the round, baseline, dialog, page and revision after confirmation prompts. A stale callback cannot append or discard a newer pending round. Release comparison-only model and temporal snapshots after a successful append or undo while preserving the append undo token.
+- Run `python3.14 -B -I tests/python/test_scope_preview.py -q` (100 tests), `python3.14 -B -I tests/python/test_play_style.py -q` (18 tests), and `python3.14 -B -I tests/python/test_teach_comparison.py -q` (9 tests). All 127 selected tests passed with offline synthetic data. No GUI, real game, real input device, provider, runner or workflow was used. <!-- OpenAI-Codex -->
+
 ## 2026-12-14 — v1.0.0 Public Beta verified visual-response boundaries (batch 12, development code only)
 
 - Reapply exclusion masks to the prepared PNG after each resize. Reject fully masked requests before confirmation and use the same prepared bytes for preview and transmission. Keep Signal Catch vision at exactly 480 × 300 pixels.

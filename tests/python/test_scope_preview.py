@@ -4,6 +4,7 @@ from contextlib import redirect_stderr
 import ast
 from dataclasses import replace
 import hashlib
+import inspect
 from io import StringIO
 import json
 from pathlib import Path
@@ -29,6 +30,9 @@ from shadowplayer_worker.scope_preview import (
     format_visual_example_action, learning_io_preflight_actions,
     format_teach_round_outcome, format_teach_append_preview,
     format_visual_observation_review, visible_vision_pixel_count,
+    format_teach_comparison_direction, format_teach_comparison_headline,
+    format_teach_comparison_prediction, format_teach_comparison_reason,
+    format_teach_comparison_summary,
     visual_action_review_is_allowed,
     run_teach_round_ui_update, sample_sources_require_v5,
     run_teach_policy_state_sync, is_teach_policy_quality_mirror,
@@ -62,6 +66,10 @@ from shadowplayer_worker.learning_package import (
     load_learning_project_bytes,
 )
 from shadowplayer_worker.play_style import PlayStyle
+from shadowplayer_worker.teach_comparison import (
+    StrategyResult, compare_teach_round,
+)
+from shadowplayer_worker.teach_rounds import RoundState, TeachRoundOutcome
 from shadowplayer_worker.visual_teaching import VisualExample, VisualFeature
 from shadowplayer_worker.learning_review import (
     append_reviewed_ai_example, examples_from_rows, rebuild_after_removal,
@@ -3037,6 +3045,194 @@ class ScopeTests(unittest.TestCase):
         self.assertIn("screen_review_confirmed.set(False)", bounds)
         self.assertIn("pixel_region", bounds)
         self.assertIn("normalized_region", bounds)
+
+    def test_teach_comparison_headline_distinguishes_zero_unknown_and_untrained(self):
+        state = RoundState(0, PlayStyle(), None, ())
+        outcome = TeachRoundOutcome(
+            1, 0, ((0.0, 0.0, 1.0, 0),),
+            ("manual_keyboard",), True, "complete", (),
+        )
+        comparison = compare_teach_round(state, outcome)
+        headline = format_teach_comparison_headline(comparison)
+        details = format_teach_comparison_summary(comparison)
+
+        self.assertIn("PlayStyle is untrained", headline)
+        self.assertIn("no model predictions", headline)
+        self.assertIn("Temporal model unavailable", headline)
+        self.assertIn("Zero is an explicit pause/release", headline)
+        self.assertIn("unknown is not zero", headline)
+        self.assertEqual(len(headline.splitlines()), 3)
+        self.assertIn("not an independent holdout", details)
+        self.assertIn("manual_keyboard", details)
+        self.assertIn("unavailable", details)
+        self.assertEqual(format_teach_comparison_direction(0), "0 (pause/release)")
+        self.assertEqual(format_teach_comparison_direction(None), "unknown")
+        self.assertEqual(
+            format_teach_comparison_reason("insufficient_support"),
+            "Nearby demonstrations insufficient",
+        )
+        self.assertEqual(
+            format_teach_comparison_reason("conflicting_actions"),
+            "Nearby demonstrations conflict",
+        )
+        self.assertEqual(
+            format_teach_comparison_prediction(StrategyResult(
+                "play_style", "ready", None, "insufficient_support",
+                None, None, None, None,
+            )),
+            ("Unknown", "insufficient_support"),
+        )
+        self.assertEqual(
+            format_teach_comparison_prediction(StrategyResult(
+                "play_style", "ready", 0, "supported", 0, True, None, None,
+            )),
+            ("0 (pause/release)", "supported"),
+        )
+        self.assertEqual(
+            format_teach_comparison_prediction(StrategyResult(
+                "temporal_imitation", "unavailable", None,
+                "unavailable_model", None, None, None, None,
+            )),
+            ("Unavailable", "unavailable_model"),
+        )
+
+        trained = PlayStyle()
+        for index, (dx, action) in enumerate(((-40, -1), (0, 0), (40, 1)) * 4):
+            trained.record(index / 30, dx, 50, action)
+        self.assertTrue(trained.train())
+        prior_rows = trained.recorded_samples()
+        prior_examples = examples_from_rows(
+            prior_rows, "manual_keyboard", round_completed=True,
+        )
+        ready_comparison = compare_teach_round(
+            RoundState(3, trained, None, prior_examples),
+            TeachRoundOutcome(
+                2, 3,
+                ((0.0, -40.0, 50.0, -1), (0.04, -20.0, 50.0, -1),
+                 (0.08, 20.0, 50.0, 1), (0.12, 40.0, 50.0, 1)),
+                ("manual_keyboard",) * 4, True, "complete", (),
+            ),
+        )
+        play_summary = next(
+            item for item in ready_comparison.summaries
+            if item.strategy == "play_style" and item.partition == "all"
+        )
+        ready_headline = format_teach_comparison_headline(ready_comparison)
+        self.assertIn(
+            f"predicted {play_summary.predicted_count}/{play_summary.denominator}",
+            ready_headline,
+        )
+        self.assertIn(f"direction match {play_summary.direction_match_count}", ready_headline)
+        self.assertIn(f"unknown {play_summary.unknown_count}", ready_headline)
+
+    def test_teach_comparison_ui_uses_current_closure_fields_and_invalidates_stale_callbacks(self):
+        source = (
+            Path(__file__).resolve().parents[2]
+            / "src" / "python" / "shadowplayer_worker" / "scope_preview.py"
+        )
+        module = ast.parse(source.read_text(encoding="utf-8"))
+        main = next(node for node in module.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        nested = {node.name: node for node in ast.walk(main)
+                  if isinstance(node, ast.FunctionDef)}
+
+        def declared_nonlocals(function):
+            return {
+                name for node in ast.walk(function)
+                if isinstance(node, ast.Nonlocal)
+                for name in node.names
+            }
+
+        self.assertTrue({
+            "teach_round_comparison_window", "teach_round_comparison_tree",
+            "teach_round_comparison_generation", "teach_round_comparison_job",
+        }.issubset(declared_nonlocals(nested["compare_pending_teach_round"])))
+        self.assertIn(
+            "teach_round_comparison_button",
+            declared_nonlocals(nested["show_teach_supplement_review"]),
+        )
+        self.assertTrue({
+            "teach_round_dialog", "teach_round_comparison_button",
+        }.issubset(declared_nonlocals(nested["close_teach_round_dialog"])))
+        cells = set(inspect.unwrap(scope_module.main).__code__.co_cellvars)
+        self.assertTrue({
+            "teach_round_comparison_window", "teach_round_comparison_tree",
+            "teach_round_comparison_button",
+        }.issubset(cells))
+
+        compare = ast.unparse(nested["compare_pending_teach_round"])
+        self.assertIn("outcome is not expected_outcome", compare)
+        self.assertIn("parent is not expected_parent", compare)
+        self.assertIn("teach_round_comparison_job_is_current(job)", compare)
+        self.assertIn("Queue(maxsize=1)", compare)
+        self.assertIn("Event()", compare)
+        self.assertIn("compare_teach_round", compare)
+
+        render = ast.unparse(nested["render_teach_round_comparison_rows"])
+        self.assertIn("start + 48", render)
+        self.assertIn("root.after(1", render)
+        self.assertIn("teach_round_comparison_job_is_current(job)", render)
+
+        invalidate = ast.unparse(nested["invalidate_teach_round_comparison"])
+        self.assertIn("job['cancel'].set()", invalidate)
+        self.assertIn("teach_round_comparison_window.destroy()", invalidate)
+        self.assertNotIn("pending_teach_outcome = None", invalidate)
+        self.assertNotIn("teach_round_comparison_baseline = None", invalidate)
+
+        review = ast.unparse(nested["show_teach_supplement_review"])
+        self.assertIn("compare_pending_teach_round(item, owner)", review)
+        self.assertIn("confirm_teach_supplement_append(item, owner)", review)
+        self.assertIn("discard_teach_supplement(item, owner)", review)
+        discard = ast.unparse(nested["discard_teach_supplement"])
+        discard_prompt = discard.index("messagebox.askyesno")
+        discard_owner_check = discard.index("pending_teach_outcome is not outcome")
+        discard_mutation = discard.index("pending_teach_outcome = None")
+        self.assertLess(discard_prompt, discard_owner_check)
+        self.assertLess(discard_owner_check, discard_mutation)
+        self.assertIn("teach_round_dialog is not dialog", discard[discard_owner_check:])
+        confirm = ast.unparse(nested["confirm_teach_supplement_append"])
+        confirm_nonlocals = declared_nonlocals(nested["confirm_teach_supplement_append"])
+        self.assertIn("teach_round_comparison_baseline", confirm_nonlocals)
+        confirm_prompt = confirm.index("messagebox.askokcancel")
+        confirm_owner_check = confirm.index("pending_teach_outcome is not outcome", confirm_prompt)
+        confirm_commit = confirm.index("commit_round_append", confirm_prompt)
+        self.assertLess(confirm_prompt, confirm_owner_check)
+        self.assertLess(confirm_owner_check, confirm_commit)
+        self.assertIn("teach_round_dialog is not dialog", confirm[confirm_owner_check:])
+        self.assertIn("teach_round_revision != revision", confirm[confirm_owner_check:])
+        self.assertIn("teach_round_comparison_baseline is not comparison_baseline", confirm[confirm_owner_check:])
+        confirm_pending_clear = confirm.index("pending_teach_outcome = None", confirm_commit)
+        confirm_baseline_clear = confirm.index(
+            "teach_round_comparison_baseline = None", confirm_pending_clear,
+        )
+        self.assertLess(confirm_pending_clear, confirm_baseline_clear)
+        self.assertLess(confirm_baseline_clear, confirm.index("return True", confirm_baseline_clear))
+        self.assertLess(
+            confirm.index("teach_round_undo_token = committed.undo_token"),
+            confirm_baseline_clear,
+        )
+        confirm_cancel = confirm[confirm.index("if confirmed is not True", confirm_prompt):confirm_commit]
+        self.assertNotIn("teach_round_comparison_baseline = None", confirm_cancel)
+
+        undo = ast.unparse(nested["undo_last_teach_supplement"])
+        self.assertIn("teach_round_comparison_baseline", declared_nonlocals(
+            nested["undo_last_teach_supplement"],
+        ))
+        undo_success = undo.index("undo_round_append")
+        undo_baseline_clear = undo.index(
+            "teach_round_comparison_baseline = None", undo_success,
+        )
+        self.assertLess(undo_success, undo_baseline_clear)
+        undo_cancel = undo[undo.index("messagebox.askyesno"):undo_success]
+        self.assertNotIn("teach_round_comparison_baseline = None", undo_cancel)
+        dialog_close = ast.unparse(nested["close_teach_round_dialog"])
+        self.assertNotIn("teach_round_comparison_baseline = None", dialog_close)
+        self.assertNotIn("pending_teach_outcome = None", dialog_close)
+        show_page = ast.unparse(nested["show_page"])
+        close_app = ast.unparse(nested["close_app"])
+        self.assertIn("previous_page == 'teach'", show_page)
+        self.assertIn("close_teach_round_dialog()", show_page)
+        self.assertIn("close_teach_round_dialog()", close_app)
 
 
 if __name__ == "__main__":
