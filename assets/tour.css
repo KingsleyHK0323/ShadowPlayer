@@ -1,4 +1,5 @@
 /* Full-frame, silent product player. OpenAI-Codex. */
+html:has(.tour-dialog[open]), body:has(.tour-dialog[open]) { overflow: hidden; }
 .tour-entry {
   display: inline-flex;
   align-items: center;
@@ -71,6 +72,7 @@
 }
 .tour-stage {
   position: relative;
+  isolation: isolate;
   min-block-size: 0;
   min-inline-size: 0;
   overflow: hidden;
@@ -81,6 +83,34 @@
   inset: 0;
   overflow: hidden;
   pointer-events: none;
+  z-index: 0;
+}
+.tour-stage::after {
+  content: "";
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  inline-size: 160px;
+  block-size: 120px;
+  max-inline-size: 45%;
+  max-block-size: 55%;
+  z-index: 1;
+  background: radial-gradient(ellipse at bottom right, rgb(2 8 12 / .68), transparent 72%);
+  pointer-events: none;
+}
+.tour-watermark {
+  position: absolute;
+  right: .5rem;
+  bottom: .5rem;
+  z-index: 2;
+  inline-size: clamp(48px, 7vw, 96px);
+  aspect-ratio: 1;
+  object-fit: contain;
+  mix-blend-mode: screen;
+  opacity: .76;
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-drag: none;
 }
 .tour-screen { opacity: 1; }
 .tour-artwork { opacity: 0; }
@@ -103,20 +133,20 @@
   block-size: 100%;
   border: 0;
   pointer-events: none;
-  transform: scale(var(--film-zoom, 1));
-  transform-origin: center;
+  transform: none;
 }
 .tour-frame--pending { visibility: hidden; }
 .tour-dialog .tour-stage-toggle {
   position: absolute;
   inset: 0;
-  z-index: 2;
+  z-index: 3;
   display: grid;
-  place-items: center;
+  justify-items: end;
+  align-items: start;
   inline-size: 100%;
   block-size: 100%;
   max-inline-size: none;
-  padding: 0;
+  padding: .5rem;
   border: 0;
   border-radius: 0;
   background: transparent;
@@ -208,7 +238,7 @@
 }
 .tour-caption {
   grid-column: 1;
-  min-block-size: 0;
+  min-block-size: 40px;
   max-block-size: 25dvh;
   margin: 0;
   overflow: auto;
@@ -293,6 +323,7 @@
   .tour-select { inline-size: 100%; min-inline-size: 0; }
 }
 @media (max-height: 500px) and (min-width: 520px) {
+  .tour-watermark { inline-size: 44px; right: .35rem; bottom: .35rem; }
   .tour-shell { padding: .4rem .5rem; gap: .35rem; }
   .tour-title { font-size: 1rem; }
   .tour-body {
@@ -305,7 +336,8 @@
     grid-template-columns: minmax(0, 1fr);
     grid-template-rows: minmax(36px, .8fr) minmax(44px, 1.7fr) minmax(44px, .65fr);
     padding: .3rem;
-    overflow: hidden;
+    align-items: stretch;
+    overflow: auto;
   }
   .tour-chapter, .tour-caption, .tour-open {
     grid-column: 1;
@@ -314,8 +346,8 @@
     overflow: auto;
     scrollbar-width: thin;
   }
-  .tour-caption { max-block-size: none; margin: 0; font-size: 1rem; }
-  .tour-open { display: block; min-block-size: 44px; padding-block: .3rem; }
+  .tour-caption { min-block-size: 40px; max-block-size: none; margin: 0; font-size: 1rem; }
+  .tour-open { display: flex; align-items: center; min-block-size: 44px; padding-block: .3rem; }
   .tour-controls {
     grid-template-columns: minmax(0, .9fr) minmax(0, 1fr) auto;
     gap: .35rem;

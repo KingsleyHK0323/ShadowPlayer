@@ -1,7 +1,7 @@
 // Deterministic film timing and original route artwork. OpenAI-Codex.
 import { scenes, sceneDuration, sceneAt } from "./tour-scenes.mjs?v=20261215-1";
 
-export const filmVersion = "20261215-1";
+export const filmVersion = "20261215-2";
 const clamp = (n, a, b) => Math.min(b, Math.max(a, n));
 const ease = (n) => n * n * (3 - 2 * n);
 const beats = {
@@ -30,13 +30,40 @@ export function filmAt(position, reduced = false) {
   return {
     index, kind, shot, cue, time: local, fraction, still: reduced, motion: reduced ? 1 : ease(fraction),
     key: "s" + String(index + 1).padStart(2, "0") + "abc"[cue],
-    art: (index === 0 && shot < 2) || (index === scenes.length - 1 && shot === 2)
+    art: index === 0 || (index === scenes.length - 1 && shot === 2)
   };
 }
 // The first Teach shot introduces the workspace before the scene and sequence.
 export function filmFocus(state) {
   if (state.index === 9) return ["#teach-title", ".teach-scene", "[data-teach-list]"][state.shot];
   return null;
+}
+
+// Each frame uses real source nodes. Additional nodes provide context without
+// exposing the surrounding navigation or compressing an entire page.
+export function framingPlan(index, shot) {
+  const docs = (id) => ["#" + id + " > h2", "#" + id + " > p:not(.topic-label)"];
+  const plans = {
+    1: [["#home-title", ".home-tabs"], [".home-tabs", "#home-panel-overview"], [".home-global-actions"]],
+    2: [["#session-controls-title", ".sample-view-field", "[data-view-allow]"],
+      ["#observation-title", "[data-scene-frame]"], ["[data-scene-frame]", "[data-session-stop]"]],
+    9: [["#teach-title", "[data-teach-list]"], [".teach-scene", "[data-teach-list]"],
+      ["[data-teach-list]", "#teach-title"]],
+    13: [[".imitate-stage svg", "#imitate-title", ".imitate-legend"], [".imitate-stage svg", ".imitate-legend"],
+      [".imitate-stage svg", "#imitate-title", ".imitate-legend"]],
+    17: [["#ai-title", "[data-ai-provider]", "[data-ai-preview]"], ["[data-ai-output]", ".ai-review-actions"],
+      ["[data-ai-output]", ".ai-review-actions"]],
+    20: [["#ld-tree-heading", "[data-tree]"], ["#ld-editor-heading", "[data-editor-content]"],
+      ["#ld-export-heading", ".ld-export-options", "[data-export-result]"]],
+    24: [docs("current-status"), docs("compatibility"), docs("licenses")],
+    25: [docs("overview"), docs("python-worker"), docs("action-comparison")],
+    26: [[".health-flow-lanes", "#process-architecture > h2"],
+      [".health-flow-lanes", ".health-flow-response", "#process-architecture > h2"], docs("game-adapter-framework")],
+    27: [docs("worker-cli"), docs("export-cli"), docs("game-adapter-api")],
+    28: [docs("app-terms"), docs("app-privacy"), docs("app-accessibility")]
+  };
+  return plans[index]?.[Math.min(2, shot)] ||
+    ["[data-sim-visual]", "#feature-title"];
 }
 
 // Quadratic route shared by the stroke and both actors.
@@ -51,14 +78,15 @@ export function filmSegment(progress) {
   return "M179 354 Q" + control.x + " " + control.y + " " + end.x + " " + end.y;
 }
 export function filmPose(state) {
-  const progress = state.kind === "hero" ? ease(clamp((state.time - 160) / 3140, 0, 1)) :
+  const progress = state.kind === "hero" ? ease(clamp((state.time - 160) / 4640, 0, 1)) :
     state.index === scenes.length - 1 ? 1 : clamp((state.shot + state.motion) / 3, 0, 1);
-  const shadowProgress = state.kind === "hero" ? ease(clamp((state.time - 810) / 3140, 0, 1)) :
+  const shadowProgress = state.kind === "hero" ? ease(clamp((state.time - 1350) / 7050, 0, 1)) :
     state.index === scenes.length - 1 ? 1 : Math.max(0, progress - .14);
   const depth = { home: .045, boundary: .08, teach: .04, imitate: .025, ai: .055, data: .035, docs: .015, rule: .05, safety: .025 };
-  const stillProgress = state.kind === "hero" && state.shot === 0 ? .35 : 1;
+  const stillProgress = state.kind === "hero" ? [.35, .8, 1, 1][state.shot] : 1;
   const p = state.still ? stillProgress : progress;
-  const s = state.still ? (state.index === scenes.length - 1 ? 1 : Math.max(0, p - .14)) : shadowProgress;
+  const s = state.still ? (state.kind === "hero" ? [0, .45, 1, 1][state.shot] :
+    state.index === scenes.length - 1 ? 1 : Math.max(0, p - .14)) : shadowProgress;
   return { progress: p, shadowProgress: s, player: filmPoint(p), shadow: filmPoint(s),
     zoom: state.still ? 1 : 1 + (depth[state.kind] || 0) * Math.sin(Math.PI * state.time / sceneDuration) ** 2,
     matte: state.still ? 0 : Math.max(0, .52 * (1 - state.fraction / .075)) };
@@ -89,7 +117,7 @@ export function paintFilm(art, state) {
     const point = filmPoint(progress);
     // Contact deformation starts at touchdown and settles within 220 ms.
     const launch = state.kind === "hero" ? Math.max(0, 1 - Math.abs(state.time - delay - 80) / 80) : 0;
-    const touchdown = delay ? 3950 : 3300;
+    const touchdown = delay ? 8400 : 4800;
     const elapsed = state.time - touchdown;
     const contact = state.kind === "hero" && elapsed >= 0 && elapsed < 220
       ? Math.sin(Math.PI * elapsed / 220) * Math.exp(-elapsed / 180) : 0;
@@ -98,13 +126,20 @@ export function paintFilm(art, state) {
       ") scale(" + (1 + squash) + " " + (1 - squash) + ")");
   };
   actor("[data-film-player]", pose.progress, 0);
-  actor("[data-film-shadow]", pose.shadowProgress, 900);
+  actor("[data-film-shadow]", pose.shadowProgress, 1350);
   const shadow = art.querySelector("[data-film-shadow]");
   shadow.setAttribute("opacity", String(state.kind === "hero" && !state.still ? ease(clamp((state.time - 600) / 200, 0, 1)) : 1));
   const brand = art.querySelector("[data-film-brand]");
   brand.setAttribute("transform", "translate(" + viewport.left + " 0)");
   brand.setAttribute("opacity", String(state.kind === "hero" && !state.still ? ease(clamp(state.time / 500, 0, 1)) : 1));
-  art.querySelector("[data-film-landing]")?.setAttribute("opacity", String(Math.max(0, (pose.shadowProgress - .88) / .12)));
+  const landing = art.querySelector("[data-film-landing]");
+  if (landing) {
+    const elapsed = state.time - 8400;
+    const ripple = state.kind === "hero" && !state.still && elapsed >= 0 && elapsed < 500
+      ? Math.sin(Math.PI * elapsed / 500) : 0;
+    landing.setAttribute("opacity", String(Math.max(0, (pose.shadowProgress - .88) / .12)));
+    landing.setAttribute("transform", "translate(821 314) scale(" + (1 + .18 * ripple) + ")");
+  }
   art.querySelector("[data-film-depth]")?.setAttribute("transform", "translate(" + (state.still ? 0 : -8 * pose.progress) + " 0)");
   return pose;
 }

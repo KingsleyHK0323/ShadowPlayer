@@ -1,6 +1,6 @@
 // Read-only product tour. Updated by OpenAI-Codex.
 import { scenes, sceneDuration, cameraTargets, chapterStarts, sceneAt, advancePosition, policyParts, createTourRequests, isLocalGuideJump } from "./tour-scenes.mjs?v=20261215-1";
-import { filmAt, filmArtwork, filmFocus, paintFilm } from "./tour-film.mjs?v=20261215-1";
+import { filmAt, filmArtwork, framingPlan, paintFilm } from "./tour-film.mjs?v=20261215-2";
 
 // Only the published project may supply preview resources or CSP sources.
 const projectUrl = "https://kingsleyhk0323.github.io/ShadowPlayer/";
@@ -75,6 +75,65 @@ const fallback = {
   story6: "Learning data can be inspected and organized. The learning ZIP pairs samples with the model; logs are separate.",
   story7: "Use the guides to check the current boundaries. The website is a simulation, the development app is a prototype, and 0.0.1 is UI only."
 };
+
+// Mark only the selected source nodes and their ancestor paths. The preview
+// stylesheet removes unrelated siblings from layout without changing the page.
+export function framePreview(doc, selectors) {
+  doc.querySelectorAll("[data-tour-focus], [data-tour-keep], [data-tour-branch]").forEach((node) => {
+    for (const attr of ["data-tour-focus", "data-tour-keep", "data-tour-branch"]) node.removeAttribute(attr);
+  });
+  const nodes = [...new Set(selectors.map((selector) => doc.querySelector(selector)).filter(Boolean))];
+  const selected = nodes.filter((node) => !nodes.some((other) => other !== node && other.contains(node)));
+  if (!selected.length) return null;
+  selected.forEach((node, index) => {
+    node.setAttribute(index === 0 ? "data-tour-focus" : "data-tour-keep", "");
+    for (let parent = node.parentElement; parent; parent = parent.parentElement) {
+      parent.setAttribute("data-tour-branch", "");
+      if (parent === doc.body) break;
+    }
+  });
+  return selected[0];
+}
+
+const framingStyles = `
+html,body{box-sizing:border-box!important;width:100%!important;height:100%!important;min-width:0!important;min-height:0!important;overflow:hidden!important;scrollbar-width:none!important}
+body[data-tour-branch]{display:flex!important;flex-direction:column!important;justify-content:center!important;align-items:stretch!important;margin:0!important;padding:clamp(8px,2vw,24px)!important}
+[data-tour-branch][data-tour-branch]:not(body){display:block!important;position:static!important;inset:auto!important;box-sizing:border-box!important;width:100%!important;max-width:none!important;min-width:0!important;height:auto!important;min-height:0!important;max-height:none!important;margin:0!important;padding:0!important;overflow:visible!important;transform:none!important;border:0!important}
+[data-tour-branch]>:not([data-tour-branch]):not([data-tour-focus]):not([data-tour-keep]){display:none!important}
+[data-tour-focus],[data-tour-keep]{box-sizing:border-box!important;min-width:0!important;max-width:100%!important;margin:0!important;overflow-wrap:anywhere}
+[data-tour-focus]{outline:1px solid #50e3e688!important;outline-offset:2px!important}
+[data-tour-focus] h2,[data-tour-keep] h2,[data-tour-focus] h3,[data-tour-keep] h3{margin:0 0 .35em!important}
+[data-tour-focus] svg,[data-tour-keep] svg{display:block;max-width:100%!important;max-height:calc(100vh - 32px)!important}
+.sim-visual[data-tour-focus]{display:block!important;padding:0!important;border:0!important;background:transparent!important}
+.sim-visual[data-tour-focus]>figcaption{display:none!important}
+.sim-visual[data-tour-focus]>svg,.imitate-stage svg{width:100%!important;height:auto!important;max-height:calc(100vh - 32px)!important}
+.sim-visual[data-tour-focus]:has([data-tour-example])>svg{max-height:calc(100vh - 108px)!important}
+.sim-visual[data-tour-focus]>[data-tour-example]{display:flex!important;flex-wrap:wrap;gap:4px;padding:4px!important}
+.sim-visual[data-tour-focus]>[data-tour-example]>div{padding:3px 6px!important;font-size:14px!important}
+.scene-frame[data-tour-focus],.scene-frame[data-tour-keep]{width:min(100%,calc((100vh - 32px) * 16 / 9))!important;aspect-ratio:16/9!important;max-height:calc(100vh - 32px)!important;align-self:center!important}
+.teach-scene[data-tour-focus]{width:min(100%,calc((100vh - 90px) * 16 / 9))!important;min-height:0!important;max-height:calc(100vh - 90px)!important;aspect-ratio:16/9!important;align-self:center!important}
+.imitate-stage[data-tour-focus]{width:min(100%,calc((100vh - 40px) * 2))!important;align-self:center!important}
+.imitate-stage[data-tour-focus] svg{max-height:calc(100vh - 62px)!important}
+.imitate-legend[data-tour-keep]{position:static!important;display:flex!important;flex-wrap:wrap!important;font-size:14px!important;padding:3px 6px!important}
+.feature-controls[data-tour-keep],.teach-action-buttons[data-tour-keep],.ai-review-actions[data-tour-keep],.imitate-controls[data-tour-keep]{display:flex!important;flex-wrap:wrap!important;gap:6px!important}
+.ai-config-controls[data-tour-focus],.ld-export-options[data-tour-keep],.sample-view-field[data-tour-keep]{display:grid!important;gap:4px!important;min-width:0!important}
+.tour-example-choice{outline:2px solid #50e3e6!important;opacity:1!important}
+[data-tour-focus] :is(button,select,input),[data-tour-keep]:is(button,select,input){max-width:100%!important;white-space:normal!important}
+[data-tour-focus]:is(h1,h2,h3),[data-tour-keep]:is(h1,h2,h3,p){font-size:clamp(14px,2.4vw,26px)!important;line-height:1.2!important}
+[data-tour-keep]:is(p){font-size:clamp(13px,1.7vw,18px)!important}
+.home-brand-banner[data-tour-keep] img{display:block!important;width:100%!important;height:35vh!important;object-fit:contain!important}
+.nav__logo[data-tour-keep]{display:flex!important;align-items:center!important}
+.ld-tree[data-tour-keep]>:nth-child(n+5){display:none!important}
+[data-teach-list][data-tour-keep]{display:flex!important;flex-wrap:wrap!important;gap:4px 12px!important;padding:4px 16px!important;font-size:14px!important}
+.sim-visual[data-tour-focus]>svg{max-height:calc(100vh - 90px)!important}
+.sim-visual[data-tour-focus]:has([data-tour-example])>svg{max-height:calc(100vh - 126px)!important}
+[data-editor-content][data-tour-keep] pre{margin:0!important;padding:4px!important;font-size:13px!important;line-height:1.3!important}
+.health-flow-lanes[data-tour-focus]{display:grid!important;grid-template-columns:minmax(0,1fr) minmax(24px,.25fr) minmax(0,1fr)!important;gap:6px!important;align-items:center!important}
+.health-flow-lanes[data-tour-focus] :is(h3,p){font-size:clamp(13px,1.8vw,18px)!important;margin:0!important}
+.health-flow-lanes[data-tour-focus] .health-flow-node{padding:6px!important}
+.health-flow-lanes[data-tour-focus] .health-flow-node p{display:none!important}
+.health-flow-response[data-tour-keep]{white-space:pre-wrap!important;overflow-wrap:anywhere!important;font-size:13px!important}
+`;
 
 function seedPreview(doc, messages) {
   const t = (key) => messages?.[key] || key;
@@ -215,6 +274,7 @@ export function preparePreview(html, pageUrl, messages, policies, locale) {
   doc.head.prepend(csp, base);
   style.textContent += "[data-tour-example]{display:grid;gap:4px;padding:8px;border:1px solid #40656c;border-radius:8px;background:#102326;color:#e8f1f2;font:600 14px/1.4 system-ui;overflow-wrap:anywhere}[data-tour-example] div{padding:5px 8px;border-inline-start:3px solid #47636a}[data-tour-example] .is-current,.tour-example-choice{border-color:#69edf1!important;color:#baf8f8!important;background:#173c44!important}[data-tour-example] [hidden]{display:none!important}";
   style.textContent += "body>header.nav,body>header.detail-header,.window-bar,.feature-sidebar,.app-statusbar,.detail-footer,body>footer{display:none!important}.app-window,.feature-window{display:block!important;min-height:100vh!important;height:auto!important}.feature-main{width:100%!important;max-width:none!important;overflow:visible!important}[data-tour-focus]{outline:1px solid #50e3e655!important;outline-offset:2px!important}";
+  style.textContent += framingStyles;
   doc.head.append(style);
   return doc;
 }
@@ -312,6 +372,7 @@ function installTour() {
   }
   function play() {
     if (scrub) return;
+    if (!ready && sceneIndex === 0 && position >= 9000) return;
     if (failed) void renderScene();
     if (position >= total) {
       position = 0;
@@ -327,10 +388,16 @@ function installTour() {
   function tick(now) {
     if (!playing || !dialog?.open) return;
     if (document.hidden) { pause(); return; }
-    const canAdvance = ready || (activeIndex === -1 && sceneIndex === 0 && position < 5000);
+    const canAdvance = ready || (sceneIndex === 0 && !failed && position < 9000);
     if (lastTick && canAdvance) {
       position = advancePosition(position, now - lastTick, true, playing, document.hidden);
-      if (activeIndex === -1) position = Math.min(position, 4999);
+      if (!ready && sceneIndex === 0 && position >= 9000) {
+        position = 9000;
+        updateCamera();
+        pause();
+        status.hidden = false;
+        return;
+      }
     }
     lastTick = canAdvance ? now : 0;
     const index = sceneAt(position);
@@ -456,6 +523,7 @@ function installTour() {
       monitor.classList.add("has-preview-cursor");
       monitor.style.setProperty("--preview-x", [30, 46, 58][step] + "%");
       monitor.style.setProperty("--preview-y", [68, 55, 40][step] + "%");
+      doc.querySelector(".scope-overlay")?.classList.toggle("is-visible", step === 1);
     }
     const grid = doc.querySelector("[data-route-grid]");
     if (grid) {
@@ -541,7 +609,7 @@ function installTour() {
       }
     }
     if (state.kind === "data") {
-      const anchor = visual || doc.querySelector(".ld-export");
+      const anchor = visual || doc.querySelector("[data-export-result]") || doc.querySelector(".ld-export");
       if (anchor) {
         const panel = examplePanel(doc, anchor, [
           tr("Learning ZIP (samples + KNN model)"), tr("Operation log JSON (separate)")
@@ -660,18 +728,19 @@ function installTour() {
   function updateCamera(force = false, immediate = false) {
     const state = filmAt(position, reduced.matches);
     if (failed) return;
-    const opening = activeIndex === -1 && state.index === 0 && state.art;
+    const opening = state.index === 0 && state.art;
     if (!opening && (!ready || !frame?.contentDocument || state.index !== activeIndex)) return;
     const pose = paintFilm(art, state);
     stage.style.setProperty("--film-matte", String(reduced.matches ? 0 : pose.matte));
     stage.classList.toggle("is-art", state.art);
-    screen.style.setProperty("--film-zoom", String(reduced.matches ? 1 : pose.zoom));
-    reticle.hidden = state.kind !== "boundary" || state.art || reduced.matches;
+    // The source nodes carry their own focus outline, so it follows reflow.
+    reticle.hidden = true;
     if (opening) {
-      const line = filmCopy[locale]?.[state.key] || filmCopy.en?.[state.key] || t("story1");
+      const shortOpening = ["Your move leaves a trail.", "The shadow follows your route.", "This is an illustrated preview."];
+      const line = filmCopy[locale]?.[state.key] || filmCopy.en?.[state.key] || shortOpening[state.cue];
       if (caption.textContent !== line) caption.textContent = line;
-      return;
     }
+    if (!ready || !frame?.contentDocument || state.index !== activeIndex) return;
     const step = state.kind === "teach" ?
       Math.min(2, Math.max(0, Math.floor((state.time - 2000) / (7000 / 3)))) : Math.min(2, state.shot);
     const targetKey = state.shot * 10 + step;
@@ -682,37 +751,30 @@ function installTour() {
     updateArt(doc, step);
     updatePageArt(doc, step);
     annotateExample(doc, state, step);
+    if (state.index === 0) {
+      // Keep the actual logo and banner in the compact underlying homepage.
+      framePreview(doc, ["#hero-h", ".nav__logo", ".home-brand-banner"]);
+    } else {
+      const plan = framingPlan(state.index, state.index === 9 ? state.shot : step);
+      const focus = framePreview(doc, plan);
+      // Long documentation paragraphs can exceed a short landscape stage.
+      // Use the real section label and page heading as the compact composition.
+      if (state.index >= 24 && focus) {
+        const height = doc.documentElement.clientHeight;
+        const clipped = [...doc.querySelectorAll("[data-tour-focus], [data-tour-keep]")].some((node) => {
+          const box = node.getBoundingClientRect();
+          return box.top < 0 || box.bottom > height;
+        });
+        if (clipped) {
+          const section = focus.parentElement;
+          const sectionId = section?.id;
+          if (sectionId) framePreview(doc, ["#" + sectionId + " > h2", "#" + sectionId + " > .topic-label", "main h1"]);
+        }
+      }
+    }
     animateExample(doc, state, step);
-    const targets = cameraTargets(scenes[state.index]);
-    const targetIndex = state.kind === "hero" ? [0, 0, 2, 1][state.shot] : step;
-    const focusSelector = doc.querySelector("[data-sim-visual]") && ["teach", "imitate", "ai", "data", "boundary", "rule", "safety"].includes(state.kind)
-      ? "[data-sim-visual]" : filmFocus(state) ?? (state.index === 26
-        ? ["#process-architecture", "#process-architecture", "#game-adapter-framework"][step]
-        : state.index === 2 ? ["#session-controls", "#observation", "#session-controls"][step]
-        : state.index === 13 ? ".imitate-stage svg" : state.index === 17
-        ? ["#ai-provider", "[data-ai-output]", ".ai-review-actions"][step] : targets[targetIndex] || targets[0]);
-    const candidate = doc.querySelector(focusSelector);
-    let target = candidate?.getClientRects().length ? candidate : doc.querySelector("main h1");
-    if (target?.getBoundingClientRect().height > frame.clientHeight * .7) {
-      const heading = target.querySelector("h1, h2, h3, [role='heading']");
-      if (heading?.getClientRects().length) target = heading;
-    }
-    doc.querySelectorAll("[data-tour-focus]").forEach((node) => node.removeAttribute("data-tour-focus"));
-    if (target) {
-      target.setAttribute("data-tour-focus", "");
-      const bounds = target.getBoundingClientRect();
-      const top = bounds.top + frame.contentWindow.scrollY;
-      frame.contentWindow.scrollTo({ top: Math.max(0, bounds.height > frame.clientHeight * .7 ?
-        top - 16 : top - (frame.clientHeight - bounds.height) / 2), behavior: "auto" });
-      const box = target.getBoundingClientRect();
-      const viewport = frame.getBoundingClientRect(), stageBox = stage.getBoundingClientRect();
-      reticle.style.left = Math.max(0, viewport.left - stageBox.left + box.left) + "px";
-      reticle.style.top = Math.max(0, viewport.top - stageBox.top + box.top) + "px";
-      reticle.style.width = Math.min(box.width, viewport.width) + "px";
-      reticle.style.height = Math.min(box.height, viewport.height) + "px";
-    }
     const key = state.key;
-    const line = filmCopy[locale]?.[key] || filmCopy.en?.[key] || lastSummary;
+    const line = filmCopy[locale]?.[key] || filmCopy.en?.[key] || (opening ? caption.textContent : lastSummary);
     if (caption.textContent !== line) caption.textContent = line;
     resetStoryScroll();
   }
@@ -726,9 +788,11 @@ function installTour() {
     const chapter = scenes[index].chapter;
     openLink.href = tourPageLink(scenes[index].path, locale, root, location.href);
     openLink.textContent = t("open");
-    sceneTitle.textContent = t("chapter") + " " + chapter + " · " + t(chapterKeys[chapter - 1]) +
-      " · " + (index + 1) + "/" + scenes.length;
-    caption.textContent = "";
+    if (activeIndex < 0) {
+      sceneTitle.textContent = t("chapter") + " " + chapter + " · " + t(chapterKeys[chapter - 1]) +
+        " · " + (index + 1) + "/" + scenes.length;
+      caption.textContent = "";
+    }
     status.textContent = t("loading");
     feedback.classList.remove("is-failed");
     feedback.removeAttribute("tabindex");
@@ -745,8 +809,10 @@ function installTour() {
     const token = generation;
     pendingNoticeTimer = setTimeout(() => {
       if (token !== generation || !dialog?.open) return;
+      if (index === 0) return;
       status.hidden = false;
-      if (activeIndex >= 0) stage.classList.add("is-delayed");
+      // Keep the previous complete frame and its caption while loading.
+      // The status identifies the pending transition without exposing the page.
     }, 350);
     resetStoryScroll();
   }
@@ -797,6 +863,7 @@ function installTour() {
     const token = ++generation;
     discardPending();
     beginPending(index);
+    if (index === 0) updateCamera(true, true);
     requests.retain("pages", [scene, scenes[index + 1]].filter(Boolean).map((item) => localUrl(item.path).href));
     ready = false;
     failed = false;
@@ -890,6 +957,11 @@ function installTour() {
     screen = element("div", "tour-screen");
     art = element("div", "tour-artwork");
     art.innerHTML = filmArtwork;
+    const watermark = element("img", "tour-watermark");
+    watermark.src = new URL("./brand/kingsley-watermark.webp", import.meta.url).href;
+    watermark.alt = "";
+    watermark.setAttribute("aria-hidden", "true");
+    watermark.draggable = false;
     reticle = element("div", "tour-reticle");
     reticle.setAttribute("aria-hidden", "true");
     stageToggle = control(t("Play replay"), "play", () => playing ? pause() : play());
@@ -908,7 +980,7 @@ function installTour() {
     retry.hidden = true;
     feedback = element("div", "tour-feedback");
     feedback.append(status, retry);
-    stage.append(screen, art, reticle, stageToggle, feedback);
+    stage.append(screen, art, reticle, watermark, stageToggle, feedback);
     // The artwork is painted after the dialog is attached.
     const story = element("section", "tour-story");
     sceneTitle = element("h3", "tour-chapter");
