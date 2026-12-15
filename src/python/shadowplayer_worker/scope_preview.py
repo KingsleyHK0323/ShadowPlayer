@@ -4181,6 +4181,9 @@ def main(argv=None, *, _dpi_context_active=False):
     from tkinter import font as tkfont
     from PIL import ImageTk, Image
     if __package__:
+        from .ai_request_preview import (
+            REVIEW_ERROR, RequestReviewError, ReviewEpoch, build_request_review, review_ai_request,
+        )
         from .ai_assist import (
             MultimodalClient, ProviderConfig, ProviderError, ReviewLedger,
             PROVIDER_LABELS, add_accepted_action_label, provider_defaults,
@@ -4243,6 +4246,9 @@ def main(argv=None, *, _dpi_context_active=False):
             build_settings_data_summary, open_about_dialog, run_startup_notice,
         )
     else:
+        from ai_request_preview import (
+            REVIEW_ERROR, RequestReviewError, ReviewEpoch, build_request_review, review_ai_request,
+        )
         from ai_assist import (
             MultimodalClient, ProviderConfig, ProviderError, ReviewLedger,
             PROVIDER_LABELS, add_accepted_action_label, provider_defaults,
@@ -5588,6 +5594,10 @@ def main(argv=None, *, _dpi_context_active=False):
               justify="left").pack(anchor="w", pady=(8, 0))
     session = AnalysisSession()
     ai_send_gate = OneShotSendGate()
+    ai_review_epoch = ReviewEpoch()
+    vision_review_trace = vision_scope_reviewed.trace_add(
+        "write", lambda *_args: ai_review_epoch.invalidate(),
+    )
     ai_config = None
     ai_inspection = ai_observation = None
     ai_visual_verification = None
@@ -7888,6 +7898,7 @@ def main(argv=None, *, _dpi_context_active=False):
         update_export_button()
 
     def invalidate_analysis():
+        ai_review_epoch.invalidate()
         nonlocal ai_inspection, ai_observation, ai_visual_verification, ai_reviewed, ai_worker_scope
         nonlocal ai_result_request_token, ai_active_mailbox, ai_worker_busy
         nonlocal ai_worker_token, ai_worker_after, ai_review_token
@@ -10336,6 +10347,7 @@ def main(argv=None, *, _dpi_context_active=False):
         if active_page == "learning_data" and not workspace_panel.confirm_pending_changes():
             return
         previous_page = active_page
+        ai_review_epoch.invalidate()
         if previous_page == "monitor" and page != "monitor":
             stop_active_practice("page", close_window=True)
             clear_bar_measurement(
@@ -12604,6 +12616,7 @@ def main(argv=None, *, _dpi_context_active=False):
         nonlocal ai_worker_after, ai_worker_scope
         if ai_active_mailbox is not mailbox:
             return False
+        ai_review_epoch.invalidate()
         mailbox.cancel()
         ai_active_mailbox = None
         ai_worker_busy = False
@@ -12617,7 +12630,7 @@ def main(argv=None, *, _dpi_context_active=False):
         ai_worker_after = None
         return True
 
-    def poll_ai(mailbox, scope_generation):
+    def poll_ai(mailbox, scope_generation, review_ticket):
         nonlocal ai_worker_busy, ai_worker_after, ai_inspection, ai_observation, ai_reviewed
         nonlocal ai_worker_scope, ai_active_mailbox, ai_worker_token, ai_result_request_token
         nonlocal ai_visual_verification
@@ -12626,13 +12639,20 @@ def main(argv=None, *, _dpi_context_active=False):
                 or not session.accepts_result(scope_generation)):
             return
         ai_worker_after = None
+        if not ai_review_epoch.current(review_ticket):
+            mailbox.cancel()
+            ai_send_gate.revoke(request_token)
+            if finish_ai_request(mailbox):
+                ai_text.set("The request permission changed. Any late response was discarded.")
+                update_ai_buttons()
+            return
         try:
             token, result, observation, error_text = mailbox.take()
         except Empty:
             try:
                 ai_worker_after = root.after(
                     100, lambda current=mailbox, generation=scope_generation:
-                    poll_ai(current, generation),
+                    poll_ai(current, generation, review_ticket),
                 )
             except Exception:
                 if finish_ai_request(mailbox):
@@ -12796,6 +12816,9 @@ def main(argv=None, *, _dpi_context_active=False):
         nonlocal ai_worker_scope, ai_active_mailbox, ai_request_serial, ai_result_request_token
         nonlocal reading_baseline, reading_baseline_scope
         nonlocal reading_baseline_frame_id, reading_baseline_captured_at_ms
+        if active_page not in ("monitor", "ai_assist"):
+            status.set("Open Game Monitor or AI assist to review a request.")
+            return
         if ai_worker_busy or ai_review_busy:
             status.set("An AI request or review decision is already being prepared. Wait for it to finish.")
             return
@@ -12837,6 +12860,8 @@ def main(argv=None, *, _dpi_context_active=False):
             pause_monitoring()
         scope_generation = session.generation
         request_config = ai_config
+        request_page = active_page
+        request_scope_generation = visual_scope_generation
         request_frame = frame
         request_target = target
         request_source = source_label
@@ -12870,6 +12895,12 @@ def main(argv=None, *, _dpi_context_active=False):
         request_token = ai_request_serial
         mailbox = AIRequestMailbox(request_token)
         ai_active_mailbox = mailbox
+        review_ticket = ai_review_epoch.begin()
+        if review_ticket is None:
+            mailbox.cancel()
+            finish_ai_request(mailbox)
+            status.set("A request review is already active. No request was sent.")
+            return
         ai_worker_busy = True
         ai_worker_token = request_token
         ai_worker_scope = (
@@ -12894,13 +12925,14 @@ def main(argv=None, *, _dpi_context_active=False):
         image_png = None
         context = {}
         observation = None
-        preview = None
         request_client = None
         prepared_request = None
 
         def request_scope_is_current():
             return (
-                ai_active_mailbox is mailbox and ai_worker_token == request_token
+                ai_review_epoch.current(review_ticket)
+                and active_page == request_page and visual_scope_generation == request_scope_generation
+                and ai_active_mailbox is mailbox and ai_worker_token == request_token
                 and ai_worker_busy and ai_result_scope_is_current(
                     session, scope_generation, api, request_target, target,
                     request_source, source_label, frame, request_frame,
@@ -12970,15 +13002,12 @@ def main(argv=None, *, _dpi_context_active=False):
                 prepared_request = request_client.prepare_request(
                     image_png, context, purpose=purpose,
                 )
-                preview = prepared_request.preview()
-        except Exception as error:
+        except Exception:
             if not request_scope_is_current():
                 if ai_active_mailbox is mailbox:
                     clear("Foreground or selected source authorization changed; scope was cleared.")
                 return
-            status.set(_safe_configured_text(
-                str(error), (request_config.api_key,) if request_config.api_key else (),
-            ))
+            status.set(REVIEW_ERROR)
             if finish_ai_request(mailbox):
                 try:
                     update_ai_buttons()
@@ -13000,92 +13029,34 @@ def main(argv=None, *, _dpi_context_active=False):
             request_had_manual_reference,
         )
 
-        target_summary = (
-            f"Target: {preview['provider_label']} ({preview['mode']} mode; "
-            f"{preview['protocol']})\n"
-            f"Endpoint: {preview['endpoint']}\n"
-            f"Endpoint status: {preview['endpoint_description']}\n"
-            f"Model: {preview['model']}\n"
-            f"Request mode: {preview['modality']}; task: {preview['purpose']}\n"
-            f"Exact numeric context JSON: {preview['context_json']}\n"
-            f"JSON request body: {preview['body_bytes']} bytes; "
-            f"SHA-256 {preview['body_sha256']}."
-        )
-        if preview["image_sent"]:
-            target_summary += (
-                f"\nImage: {preview['image_size']} PNG; {preview['image_bytes']} bytes; "
-                f"SHA-256 {preview['image_sha256']}."
-            )
-        else:
-            target_summary += "\nImage: none."
-        target_summary += "\nThe API key is never included in the JSON body or this preview."
-        if purpose == "scope_reading":
-            details = (
-                f"Send this one prepared request?\n\n{target_summary}\n\n"
-                f"Source: {source_label}; selected rectangle: {request_rect}; "
-                f"black exclusion masks: {len(request_masks)}.\n\n"
-                "This is read-only general image interpretation. The request contains only the selected, "
-                "masked image; no game offsets, filenames, window titles, app events, or input history are sent. "
-                "The model may miss, misread, or omit visible information; it is not guaranteed to read everything. "
-                "No action suggestion is requested or applied. A cloud key is sent only in the authentication "
-                "header and is not saved to a file, log, or ZIP. There is no automatic fallback."
-            )
-            if request_baseline_frame_id is None:
-                details += (
-                    "\n\nNo earlier strictly ordered AI reading frame is available; frame changes are unknown. "
-                    if not request_had_manual_reference else
-                    "\n\nNo earlier AI reading frame is compared. The local-only comparison reference "
-                    "is not used or changed by this request. "
-                )
-            else:
-                details += (
-                    f"\n\nLocal-only AI reading comparison: frame {request_baseline_frame_id} "
-                    f"at +{request_baseline_captured_at_ms:,} ms to current frame {request_frame_id} "
-                    f"at +{request_frame_captured_at_ms:,} ms. "
-                )
-            details += (
-                "Any earlier masked image and its comparison summary remain on this device and "
-                "are not included in the request body."
-            )
-        elif request_config.modality == "vision":
-            details = (
-                f"Send this one prepared request?\n\n{target_summary}\n\n"
-                f"Source: {source_label}; selected rectangle: {request_rect}; "
-                f"black exclusion masks: {len(request_masks)}.\n\n"
-                "The request includes exactly the selected image after masks and numeric dx/dy offsets. "
-                "No full desktop or input history is included. The provider/model must support image input. "
-                "A cloud key is sent only in the provider's authentication header; it is not saved to a "
-                "file, log, or ZIP. There is no automatic fallback."
-            )
-        else:
-            details = (
-                f"Send this one prepared request?\n\n{target_summary}\n\n"
-                "No image, pixels, OCR text, UI events, or input history will be sent. "
-                "This text-only request does not perform OCR or visual game-UI recognition. "
-                "A cloud key is sent only in the provider's authentication header; it is not saved to a "
-                "file, log, or ZIP. There is no automatic fallback."
-            )
-        if request_config.mode == "cloud":
-            details += "\n\nThis cloud request may incur provider charges; verify the provider's current pricing before sending."
-        else:
-            details += (
-                "\n\nThe app connects only to the local endpoint shown above. It cannot verify whether "
-                "that service forwards data. Ollama users can review or disable cloud features in Ollama's "
-                "own settings; this app does not change that setting."
-            )
         try:
-            confirmed = messagebox.askokcancel("Confirm one AI request", details, parent=root)
-        except Exception as error:
-            safe_detail = _safe_configured_text(
-                str(error), (request_config.api_key,) if request_config.api_key else (),
+            request_review = build_request_review(
+                prepared_request, image_png, config=request_config, context=context, purpose=purpose,
+                source_size=request_source_size, source_rect=request_rect,
+                source_label=request_source, mask_count=len(request_masks),
             )
+        except RequestReviewError:
+            mailbox.cancel()
             if finish_ai_request(mailbox):
-                status.set("AI request confirmation failed. No request was sent. " + safe_detail)
+                status.set(REVIEW_ERROR)
                 update_ai_buttons()
             return
+
+        def review_is_current():
+            return (
+                request_scope_is_current() and request_reading_reference_is_current()
+                and (request_config.modality != "vision" or vision_scope_reviewed.get() is True)
+            )
+
+        confirmed = review_ai_request(root, request_review, is_current=review_is_current)
+
         if not request_scope_is_current():
             if ai_active_mailbox is mailbox:
-                clear("Foreground, source, or request scope changed during confirmation; scope was cleared.")
+                if not authorized_source_is_current(api, target, source_label):
+                    clear("Foreground or selected source authorization changed; scope was cleared.")
+                elif finish_ai_request(mailbox):
+                    status.set("Review closed. The selection or settings changed. No request was sent.")
+                    update_ai_buttons()
             return
         if confirmed is not True:
             status.set("AI request cancelled. No model request was sent.")
@@ -13120,7 +13091,7 @@ def main(argv=None, *, _dpi_context_active=False):
             ai_text.set("One explicitly confirmed model request is in progress…")
             ai_send_gate.arm(request_token)
             update_ai_buttons()
-        except Exception as error:
+        except Exception:
             ai_send_gate.revoke(request_token)
             mailbox.cancel()
             ai_inspection = previous_inspection
@@ -13130,11 +13101,7 @@ def main(argv=None, *, _dpi_context_active=False):
             if finish_ai_request(mailbox):
                 try:
                     ai_text.set("The confirmed request could not be prepared. No request was sent; the previous review remains available.")
-                    status.set("AI request preparation failed before sending. " +
-                               _safe_configured_text(
-                                   str(error),
-                                   (request_config.api_key,) if request_config.api_key else (),
-                               ))
+                    status.set(REVIEW_ERROR)
                     update_ai_buttons()
                 except Exception:
                     pass
@@ -13161,7 +13128,8 @@ def main(argv=None, *, _dpi_context_active=False):
                     prepared_request=prepared_request,
                     authorize_send=lambda: mailbox.authorize_send(
                         lambda: (
-                            request_reading_reference_is_current() is True
+                            request_scope_is_current() is True
+                            and request_reading_reference_is_current() is True
                             and authorize_ai_transport(
                                 ai_send_gate, request_token, api, request_target, request_source,
                             )
@@ -13196,12 +13164,12 @@ def main(argv=None, *, _dpi_context_active=False):
         request_thread = None
         try:
             ai_worker_after = root.after(
-                100, lambda current=mailbox, generation=scope_generation:
-                poll_ai(current, generation),
+                100, lambda current=mailbox, generation=scope_generation, ticket=review_ticket:
+                poll_ai(current, generation, ticket),
             )
             request_thread = Thread(target=request_once, daemon=True)
             request_thread.start()
-        except Exception as error:
+        except Exception:
             request_was_sent = mailbox.cancel()
             ai_send_gate.revoke(request_token)
             if ai_worker_after is not None:
@@ -13223,13 +13191,9 @@ def main(argv=None, *, _dpi_context_active=False):
                         "A request was authorized for sending and may have reached the provider; any late result was discarded."
                     )
                     status.set(
-                        ("AI request did not start safely. No request was sent. "
-                         if not request_was_sent else
-                         "AI request startup failed after send authorization. Its response was discarded. ")
-                        + _safe_configured_text(
-                            str(error),
-                            (request_config.api_key,) if request_config.api_key else (),
-                        )
+                        "AI request did not start safely. No request was sent."
+                        if not request_was_sent else
+                        "AI request startup failed after send authorization. Its response was discarded."
                     )
                 except Exception:
                     pass
@@ -14500,6 +14464,10 @@ def main(argv=None, *, _dpi_context_active=False):
         if imitate_controller is not None:
             imitate_controller.stop("Application closed; Imitate session stopped.")
         clear("Application closed.")
+        try:
+            vision_scope_reviewed.trace_remove("write", vision_review_trace)
+        except tk.TclError:
+            pass
         root.destroy()
 
     root.bind("<Escape>", handle_escape)

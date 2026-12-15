@@ -4085,6 +4085,122 @@ class ScopeTests(unittest.TestCase):
         self.assertIn("close_teach_round_dialog()", show_page)
         self.assertIn("close_teach_round_dialog()", close_app)
 
+    def test_ai_request_review_callbacks_fail_closed_and_send_once(self):
+        # Exercise the real callback with an in-memory scheduler and transport.
+        from threading import BoundedSemaphore
+        from shadowplayer_worker.ai_assist import ProviderError
+        from shadowplayer_worker.ai_request_preview import (
+            REVIEW_ERROR, RequestReviewError, ReviewEpoch, build_request_review,
+        )
+        from shadowplayer_worker.scope_reading import prepare_masked_png, summarize_frame_changes
+
+        path = Path(__file__).resolve().parents[2] / "src/python/shadowplayer_worker/scope_preview.py"
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        main = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "main")
+
+        def standalone(name):
+            node = next(n for n in main.body if isinstance(n, ast.FunctionDef) and n.name == name)
+            node.body = [ast.copy_location(ast.Global(names=n.names), n)
+                         if isinstance(n, ast.Nonlocal) else n for n in node.body]
+            return node
+
+        class Response:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self, _limit):
+                content = {"text": [], "events": []} if purpose == "scope_reading" else {"suggestion": None}
+                return json.dumps({"choices": [{"message": {"content": json.dumps(content)}}]}).encode()
+
+        cases = (("text", "signal_review"), ("vision", "signal_review"),
+                 ("vision", "scope_reading"))
+        for modality, purpose in cases:
+            if modality == "vision" and Image is None:
+                continue
+            for decision in ("cancel", "stale", "reenter", "late", "send"):
+                with self.subTest(modality=modality, purpose=purpose, decision=decision):
+                    cfg = ProviderConfig(mode="local", provider="custom", modality=modality,
+                                         endpoint="http://127.0.0.1:9000/v1/chat/completions",
+                                         model="sample-model")
+                    sent, tasks = [], []
+
+                    def transport(request, **_kwargs):
+                        sent.append(request.data)
+                        return Response()
+
+                    class Scheduled:
+                        def __init__(self, *, target, daemon):
+                            tasks.append(target)
+
+                        def start(self):
+                            pass
+
+                    image = Image.new("RGB", (480, 300), (12, 34, 56)) if Image else object()
+                    env = dict(vars(scope_module))
+                    env.update(
+                                                ProviderError=ProviderError, REVIEW_ERROR=REVIEW_ERROR, RequestReviewError=RequestReviewError,
+                        build_request_review=build_request_review, prepare_masked_png=prepare_masked_png,
+                        summarize_frame_changes=summarize_frame_changes,
+                        active_page="monitor", ai_worker_busy=False, ai_review_busy=False,
+                        ai_worker_token=None, ai_worker_after=None, ai_worker_scope=None,
+                        ai_active_mailbox=None, ai_request_serial=0, ai_result_request_token=None,
+                        ai_inspection=None, ai_observation=None, ai_reviewed=False,
+                        ai_review_epoch=ReviewEpoch(), ai_send_gate=OneShotSendGate(),
+                        ai_transport_slots=BoundedSemaphore(1), session=SimpleNamespace(
+                            generation=1, accepts_result=lambda token: token == 1),
+                        api=object(), target=None, source_label="Primary display selection",
+                        frame=image, source_rect=(0, 0, 480, 300), source_size=(480, 300),
+                        vision_masks=[], ai_config=cfg, visual_scope_generation=1,
+                        visual_frame_id=1, visual_frame_captured_at_ms=10, frame_timestamp=10,
+                        vision_scope_reviewed=SimpleNamespace(get=lambda: True),
+                        local_change_reference=None, reading_baseline=None, reading_baseline_scope=None,
+                        reading_baseline_revision=0, reading_baseline_frame_id=None,
+                        reading_baseline_captured_at_ms=None, preview_running=False,
+                        current_reading_scope_key=lambda: ("synthetic",),
+                        status=Mock(), ai_text=Mock(), analysis_text=Mock(), update_ai_buttons=Mock(),
+                        root=SimpleNamespace(after=lambda *_a: "timer", after_cancel=lambda *_a: None),
+                        authorized_source_is_current=lambda *_a: True, clear=Mock(),
+                        Thread=Scheduled, MultimodalClient=lambda config: MultimodalClient(config, transport),
+                        analyze_retained_scope=lambda *_a: SimpleNamespace(dx=2, dy=8),
+                    )
+                    module = ast.fix_missing_locations(ast.Module(
+                        body=[standalone("finish_ai_request"), standalone("inspect_with_ai")],
+                        type_ignores=[],
+                    ))
+                    exec(compile(module, str(path), "exec"), env)
+
+                    def review(_root, facts, *, is_current):
+                        self.assertTrue(is_current())
+                        self.assertEqual(facts.purpose, purpose)
+                        env["reviewed_digest"] = facts.body_sha256
+                        if modality == "text":
+                            self.assertIsNone(facts.image_png)
+                        else:
+                            self.assertEqual(hashlib.sha256(facts.image_png).hexdigest(),
+                                             facts.image_sha256)
+                        if decision == "stale":
+                            env["ai_review_epoch"].invalidate()
+                        if decision == "reenter":
+                            env["inspect_with_ai"](purpose)
+                        return decision != "cancel"
+
+                    env["review_ai_request"] = review
+                    with patch.object(scope_module, "authorized_source_is_current", return_value=True):
+                        env["inspect_with_ai"](purpose)
+                        if decision == "late":
+                            env["ai_review_epoch"].invalidate()
+                        if tasks:
+                            tasks[0]()
+                            tasks[0]()
+                    self.assertEqual(len(sent), int(decision in ("send", "reenter")))
+                    if sent:
+                        self.assertEqual(hashlib.sha256(sent[0]).hexdigest(), env["reviewed_digest"])
+                    if Image:
+                        image.close()
+
     def test_ai_configuration_edits_revoke_prior_consent_and_bind_exact_preview(self):
         source_path = (
             Path(__file__).resolve().parents[2]
@@ -4120,8 +4236,13 @@ class ScopeTests(unittest.TestCase):
                            if isinstance(node.func, ast.Attribute)
                            and node.func.attr == "prepare_request")
         confirm_line = min(node.lineno for node in calls
-                           if isinstance(node.func, ast.Attribute)
-                           and node.func.attr == "askokcancel")
+                           if isinstance(node.func, ast.Name)
+                           and node.func.id == "review_ai_request")
+        review_line = min(node.lineno for node in calls
+                          if isinstance(node.func, ast.Name)
+                          and node.func.id == "build_request_review")
+        self.assertLess(prepare_line, review_line)
+        self.assertLess(review_line, confirm_line)
         arm_line = min(node.lineno for node in calls
                        if isinstance(node.func, ast.Attribute)
                        and node.func.attr == "arm"
@@ -4140,11 +4261,10 @@ class ScopeTests(unittest.TestCase):
                             and isinstance(keyword.value, ast.Name)
                             and keyword.value.id == "prepared_request"
                             for keyword in send.keywords))
-        for label in ("Exact numeric context JSON:", "JSON request body:",
-                      "SHA-256", "Endpoint status:", "Image:"):
-            self.assertIn(label, inspect_text)
-        self.assertIn("cannot verify whether that service forwards data", inspect_text)
-        self.assertIn("this app does not change that setting", inspect_text)
+        self.assertIn("is_current=review_is_current", inspect_text)
+        self.assertIn("ai_review_epoch.current(review_ticket)", inspect_text)
+        self.assertIn("request_scope_is_current() is True", ast.unparse(request_once))
+        self.assertNotIn("askokcancel", inspect_text)
         self.assertNotIn("payload_preview", inspect_text)
         self.assertNotIn(":.1f", inspect_text)
 
@@ -4166,8 +4286,9 @@ class ScopeTests(unittest.TestCase):
         self.assertIn("visual_frame_captured_at_ms == request_frame_captured_at_ms", inspect)
         self.assertIn("request_baseline_revision == reading_baseline_revision", inspect)
         self.assertIn("local_change_reference is None", inspect)
-        self.assertIn("Any earlier masked image and its comparison summary remain on this device", inspect)
-        self.assertIn("are not included in the request body", inspect)
+        review_source = (source_path.parent / "ai_request_preview.py").read_text(encoding="utf-8")
+        self.assertIn("earlier references and comparison summaries", review_source)
+        self.assertIn("stay local. Only the current prepared image is shown here.", review_source)
 
         preparation = next(
             node for node in ast.walk(nested["inspect_with_ai"])

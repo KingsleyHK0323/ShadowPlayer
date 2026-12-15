@@ -1,5 +1,12 @@
 # Change Log
 
+## 2026-12-15 — One-request AI review (#35 B25, development code only)
+
+- Show the recipient, endpoint, model, bounded context and prepared request hashes in a local review. For vision, show the exact prepared masked PNG with fit and 1:1 views. Keep earlier images and comparison summaries local.
+- Require the dedicated send button and recheck the current scope and consent before the single send. Cancel on close, Escape, changed settings or expired authorization. Discard late responses and keep credentials out of the review.
+- Explain local forwarding, cloud charges and authentication in the review. Explain the limits of text, Signal Catch vision and read-only region requests.
+- Run the two focused offline suites with synthetic images, fake widgets and in-memory transports. All 16 request review tests and 137 scope preview tests passed. Windows rendering, real devices and live providers remain unverified. <!-- OpenAI-Codex -->
+
 ## 2026-12-15 — Learning update transactions (#35 B24, development code only)
 
 - Prepare removal and ZIP import candidates before changing active learning data. Recheck the workspace, selection, model and controller state after confirmation and after stopping the previous round.
