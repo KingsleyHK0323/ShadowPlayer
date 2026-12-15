@@ -188,6 +188,8 @@ In **Game Monitor**, preview and confirm the selected project bounds for one pau
 
 The comparison covers only the two explicitly reviewed regions on matching authorized frames. Masks block intersecting regions. Changing the source, projects, selection or masks, clearing the review, or losing authorization discards the local baseline. The app keeps a short-lived keyed summary in memory for comparison. It does not save or send the summary. The review cannot identify arbitrary screen content or events between frames. <!-- OpenAI-Codex -->
 
+When you select one project, the bounds preview explains the optional local patch comparison. Confirm each paused frame separately. The app compares the central 16×16 px patch within the selected region and searches up to 8 px on each axis. The region must be at least 32×32 px and clear of exclusions. A unique detailed match can report a shift, including zero. The first usable review needs a later confirmed frame. Repeated patterns, changed pixels or insufficient detail can leave the shift unknown. The result describes the visible patch in two frames and cannot establish object identity, speed or events between them. <!-- OpenAI-Codex -->
+
 #### Locate a reviewed result
 
 In **Game Monitor**, select one row under the local screen review results and choose **Locate on frame**. For a verified vision response, select a Text or Event observation beside the AI result and use the same button. The AI assist page also provides this preview. Choose **Close preview** when finished. The outline appears only on a temporary, read-only copy of the current paused, authorized frame. Small regions may use a closer view. The pixel coordinates refer to the original selected frame.

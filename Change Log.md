@@ -1,5 +1,11 @@
 # Change Log
 
+## 2026-12-15 — Local patch shift review (#35 B35C, development code only)
+
+- Compare the central 16×16 px patch for one explicitly confirmed project across two authorized reviews. Limit the search to 8 px on each axis within the selected region.
+- Show a shift only for a unique detailed match. Explain when another frame is needed or comparison is unavailable. Keep label and visible-pixel comparisons separate.
+- Clear the temporary keyed baseline when review authorization or scope changes. The review does not save images or identify objects. <!-- OpenAI-Codex -->
+
 ## 2026-12-15 — Request consent regression (#35 B35B, tests only)
 
 - Update the privacy wiring test to check the one-request review, current authorization and explicit confirmation. Add in-memory mutations that the test must reject.

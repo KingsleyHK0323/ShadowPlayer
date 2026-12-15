@@ -669,6 +669,64 @@ def _appearance_digest(frame, region: Rect, key: bytes) -> bytes:
     return digest.digest()
 
 
+def _patch_digest(pixels, x, y, key):
+    """Hash one 16-pixel square within the temporary 32-pixel search area."""
+    data = b"".join(pixels[((y + row) * 32 + x) * 3:
+                           ((y + row) * 32 + x + 16) * 3] for row in range(16))
+    return hmac.digest(key, b"screen-review-local-shift-v1\0" + data, "sha256")
+
+
+def _patch_has_detail(pixels):
+    colors = [tuple(pixels[index:index + 3]) for index in range(0, len(pixels), 3)]
+    if len(set(colors)) < 3:
+        return False
+    luma = [(77 * r + 150 * g + 29 * b) >> 8 for r, g, b in colors]
+    edges = sum(abs(luma[y * 16 + x] - luma[y * 16 + x - 1]) >= 24
+                for y in range(16) for x in range(1, 16))
+    edges += sum(abs(luma[y * 16 + x] - luma[(y - 1) * 16 + x]) >= 24
+                 for y in range(1, 16) for x in range(16))
+    return max(luma) - min(luma) >= 32 and edges >= 32
+
+
+def _local_patch_shift(frame, region, key, previous_digest):
+    """Compare a central visible patch inside one disjoint authorized region."""
+    left, top, right, bottom = region
+    if right - left < 32 or bottom - top < 32:
+        return None, None
+    x = left + (right - left - 32) // 2
+    y = top + (bottom - top - 32) // 2
+    from PIL import Image
+
+    with ExitStack() as stack:
+        crop = frame.crop((x, y, x + 32, y + 32))
+        stack.callback(crop.close)
+        rgba = crop.convert("RGBA")
+        stack.callback(rgba.close)
+        black = Image.new("RGBA", rgba.size, (0, 0, 0, 255))
+        stack.callback(black.close)
+        composite = Image.alpha_composite(black, rgba)
+        stack.callback(composite.close)
+        visible = composite.convert("RGB")
+        stack.callback(visible.close)
+        pixels = visible.tobytes()
+
+    center = b"".join(pixels[((8 + row) * 32 + 8) * 3:
+                             ((8 + row) * 32 + 24) * 3] for row in range(16))
+    center_digest = _patch_digest(pixels, 8, 8, key) if _patch_has_detail(center) else None
+    center_matches = 0
+    previous_matches = []
+    for dy in range(-8, 9):
+        for dx in range(-8, 9):
+            digest = _patch_digest(pixels, 8 + dx, 8 + dy, key)
+            if center_digest is not None and hmac.compare_digest(digest, center_digest):
+                center_matches += 1
+            if previous_digest is not None and hmac.compare_digest(digest, previous_digest):
+                previous_matches.append((dx, dy))
+    baseline = center_digest if center_matches == 1 else None
+    shift = previous_matches[0] if len(previous_matches) == 1 else None
+    return baseline, shift
+
+
 class ScreenAppearanceSession:
     """Keep one private, keyed appearance baseline for explicit local reviews.
 
@@ -678,7 +736,7 @@ class ScreenAppearanceSession:
     current frame and scope. No image or digest is returned.
     """
 
-    __slots__ = ("_key", "_previous", "_scope_token")
+    __slots__ = ("_key", "_previous", "_scope_token", "_shift_baseline", "_shift_result", "_shift_status")
 
     def __init__(self):
         self.clear()
@@ -690,6 +748,21 @@ class ScreenAppearanceSession:
         self._key = None
         self._previous = None
         self._scope_token = None
+        self._shift_baseline = None
+        self._shift_result = None
+        self._shift_status = None
+
+    def displacement_status_for_review(self, snapshot):
+        """Return the availability of the current local patch comparison."""
+        if self._previous is None or snapshot is not self._previous[0]:
+            return None
+        return self._shift_status
+
+    def displacement_for_review(self, snapshot):
+        """Return the local displacement only for the current review."""
+        if self._previous is None or snapshot is not self._previous[0]:
+            return None
+        return self._shift_result
 
     def _check_previous_scope(self, frame, masks, selections, source_generation,
                               frame_id, captured_at_ms):
@@ -718,9 +791,11 @@ class ScreenAppearanceSession:
             raise ValueError("The reviewed project selection changed")
 
     def review(self, masked_frame, masks, selections, *, source_generation,
-               frame_id, captured_at_ms, scope_token, is_current):
+               frame_id, captured_at_ms, scope_token, is_current, include_displacement=False):
         """Review one confirmed frame and return labels and per-slot appearance changes."""
         try:
+            if type(include_displacement) is not bool:
+                raise ValueError("The local displacement option must be a boolean")
             if type(scope_token) is not object or is_current() is not True:
                 raise PermissionError("The confirmed screen review is no longer current")
             if self._scope_token is not scope_token:
@@ -759,9 +834,31 @@ class ScreenAppearanceSession:
                     strict=True,
                 )
             )
+            baseline = shift = shift_status = None
+            if include_displacement and len(snapshot.items) == 1:
+                item = snapshot.items[0]
+                left, top, right, bottom = item.pixel_region
+                if item.review_status == "blocked":
+                    shift_status = "blocked"
+                elif right - left < 32 or bottom - top < 32:
+                    shift_status = "too_small"
+                else:
+                    if is_current() is not True:
+                        raise PermissionError("The confirmed screen review changed before patch comparison")
+                    baseline, shift = _local_patch_shift(
+                        masked_frame, item.pixel_region, key, self._shift_baseline,
+                    )
+                    if is_current() is not True:
+                        raise PermissionError("The confirmed screen review changed during patch comparison")
+                    shift_status = ("matched" if shift is not None else
+                                    "needs_second" if self._shift_baseline is None and baseline is not None
+                                    else "unavailable")
             self._key = key
             self._previous = (snapshot, digests)
             self._scope_token = scope_token
+            self._shift_baseline = baseline
+            self._shift_result = shift
+            self._shift_status = shift_status
             return snapshot, changes
         except Exception:
             self.clear()

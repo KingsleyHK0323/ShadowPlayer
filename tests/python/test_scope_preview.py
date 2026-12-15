@@ -3936,6 +3936,7 @@ class ScopeTests(unittest.TestCase):
             def __init__(self):
                 self.previous = False
                 self.cleared = False
+                self.calls = 0
                 sessions.append(self)
 
             def clear(self):
@@ -3951,7 +3952,14 @@ class ScopeTests(unittest.TestCase):
                 ),))
                 changes = ((1, True if self.previous else None),)
                 self.previous = True
+                self.calls += 1
                 return result, changes
+
+            def displacement_for_review(self, _snapshot):
+                return (2, -1) if self.previous and self.calls > 1 else None
+
+            def displacement_status_for_review(self, _snapshot):
+                return "matched" if self.calls > 1 else "needs_second"
 
         def context(number, revision=1):
             return scope_module.ScreenReviewContext(
@@ -3996,6 +4004,7 @@ class ScopeTests(unittest.TestCase):
         self.assertEqual(render.call_args.args[2], ((1, None),))
         self.assertTrue(run(2))
         self.assertEqual(render.call_args.args[2], ((1, True),))
+        self.assertEqual(render.call_args.args[3], (2, -1))
         env["revoke_during_review"] = True
         self.assertFalse(run(3))
         self.assertTrue(sessions[0].cleared)
@@ -4014,6 +4023,79 @@ class ScopeTests(unittest.TestCase):
         self.assertFalse(run(6, revision=2))
         env["invalidate_screen_review"].assert_called_once()
         self.assertEqual(render.call_count, 4)
+
+    def test_screen_review_bounds_and_shift_messages_explain_local_scope(self):
+        # OpenAI-Codex
+        path = Path(__file__).resolve().parents[2] / "src/python/shadowplayer_worker/scope_preview.py"
+        main = next(n for n in ast.parse(path.read_text(encoding="utf-8")).body
+                    if isinstance(n, ast.FunctionDef) and n.name == "main")
+
+        def standalone(name):
+            node = next(n for n in main.body if isinstance(n, ast.FunctionDef) and n.name == name)
+            node.body = [ast.copy_location(ast.Global(names=n.names), n)
+                         if isinstance(n, ast.Nonlocal) else n for n in node.body]
+            return node
+
+        selected = (SimpleNamespace(slot=1, pixel_region=(32, 32, 96, 96),
+                                    normalized_region=(0.125, 0.25, 0.375, 0.75)),)
+        context = SimpleNamespace(frame_id=1, captured_at_ms=10, frame_size=(256, 128), masks=())
+        bounds, status = Mock(), Mock()
+        tree = Mock()
+        tree.get_children.return_value = ()
+        env = dict(vars(scope_module))
+        env.update(preview_running=False, _screen_review_is_authorized=lambda: True,
+                   _screen_review_api=lambda: object(), _selected_screen_review_projects=lambda _: selected,
+                   _current_screen_review_context=lambda _: context,
+                   screen_review_context_is_current=lambda *_: True, screen_review_confirmed=Mock(),
+                   screen_review_bounds_text=bounds, screen_review_status=status,
+                   screen_review_result_tree=tree, update_screen_review_controls=Mock())
+        module = ast.fix_missing_locations(ast.Module(
+            body=[standalone("preview_screen_review_regions"), standalone("_render_screen_review_snapshot")],
+            type_ignores=[]))
+        exec(compile(module, str(path), "exec"), env)
+        self.assertTrue(env["preview_screen_review_regions"]())
+        self.assertIn("16×16 px square at the center", bounds.set.call_args.args[0])
+        self.assertIn("leaves the frame unchanged", bounds.set.call_args.args[0])
+        self.assertIn("8 px in each direction", bounds.set.call_args.args[0])
+        context.masks = ((32, 32, 33, 33),)
+        self.assertTrue(env["preview_screen_review_regions"]())
+        self.assertIn("overlaps an exclusion", bounds.set.call_args.args[0])
+
+        item = SimpleNamespace(slot=1, pixel_region=(32, 32, 96, 96), review_status="supported",
+                               changed=False, distance=0.1, support_count=2, confirmed_label="Example",
+                               review_reason=None)
+        snapshot = SimpleNamespace(frame_id=1, frame_size=(256, 128), visible_pixels=100,
+                                   masked_pixels=0, reviewed_pixels=64, supported_pixels=64,
+                                   unreviewed_pixels=36, items=(item,))
+        for state, shift, phrase in (
+            ("needs_second", None, "Review a later frame"),
+            ("blocked", None, "overlaps an exclusion"),
+            ("too_small", None, "at least 32×32"),
+            ("unavailable", None, "shift is unknown"),
+            ("matched", (0, 0), "shift (+0, +0) px"),
+        ):
+            env["_render_screen_review_snapshot"](snapshot, state == "matched", ((1, False),), shift, state)
+            message = status.set.call_args.args[0]
+            self.assertIn(phrase, message)
+            self.assertIn("Same label", message)
+            self.assertIn("same visible pixels", message)
+
+    def test_screen_review_shift_validation_is_bounded_and_single_region(self):
+        # OpenAI-Codex
+        snapshot = SimpleNamespace(items=(SimpleNamespace(review_status="supported"),))
+        scope_module.validate_screen_review_shift((0, 0), snapshot, True, "matched")
+        scope_module.validate_screen_review_shift((-8, 8), snapshot, True, "matched")
+        scope_module.validate_screen_review_shift(None, snapshot, False)
+        for shift, available in (((9, 0), True), ((0, -9), True), ((True, 0), True),
+                                 ((1.0, 0), True), ((1, 0), False), ([1, 0], True)):
+            with self.subTest(shift=shift, available=available), self.assertRaises(ValueError):
+                scope_module.validate_screen_review_shift(shift, snapshot, available, "matched")
+        snapshot.items = (SimpleNamespace(review_status="blocked"),)
+        with self.assertRaises(ValueError):
+            scope_module.validate_screen_review_shift((0, 0), snapshot, True)
+        snapshot.items = (SimpleNamespace(review_status="supported"),) * 2
+        with self.assertRaises(ValueError):
+            scope_module.validate_screen_review_shift((0, 0), snapshot, True)
 
     def test_screen_review_comparison_keeps_labels_and_pixels_separate(self):
         # OpenAI-Codex

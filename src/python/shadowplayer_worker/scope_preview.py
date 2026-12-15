@@ -1387,6 +1387,29 @@ def validate_screen_review_appearance(changes, snapshot, comparison_available):
             raise ValueError("The local appearance comparison does not match the review")
 
 
+def validate_screen_review_shift(shift, snapshot, comparison_available, status=None):
+    """Accept only a bounded local shift for one comparable, unmasked selection."""
+    if status not in (None, "needs_second", "blocked", "too_small", "unavailable", "matched"):
+        raise ValueError("The local patch comparison status is invalid")
+    if status is not None and len(snapshot.items) != 1:
+        raise ValueError("The local patch comparison requires one selection")
+    if status == "blocked" and snapshot.items[0].review_status != "blocked":
+        raise ValueError("The local patch exclusion does not match the review")
+    if (status in ("needs_second", "too_small", "unavailable", "matched")
+            and snapshot.items[0].review_status == "blocked"):
+        raise ValueError("The local patch comparison requires an unmasked region")
+    if (status == "matched" and shift is None
+            or status != "matched" and shift is not None):
+        raise ValueError("The local patch comparison status does not match the shift")
+    if shift is None:
+        return
+    if (not comparison_available or len(snapshot.items) != 1
+            or snapshot.items[0].review_status == "blocked"
+            or type(shift) is not tuple or len(shift) != 2
+            or any(type(value) is not int or not -8 <= value <= 8 for value in shift)):
+        raise ValueError("The local patch shift does not match the review")
+
+
 def _screen_review_model_revision(model):
     """Identify the fitted model and its immutable example rows without copying them."""
     if model is None:
@@ -5410,7 +5433,7 @@ def main(argv=None, *, _dpi_context_active=False):
     ).grid(row=3, column=0, columnspan=3, sticky="ew", padx=3, pady=(4, 2))
     screen_review_consent_check = ttk.Checkbutton(
         screen_review_panel,
-        text="I reviewed these exact pixel bounds and allow one local inspection of this retained frame.",
+        text="I allow one local review of this retained frame and its exact pixel bounds.",
         variable=screen_review_confirmed,
     )
     screen_review_consent_check.grid(row=4, column=0, columnspan=3, sticky="w", padx=3, pady=2)
@@ -8998,7 +9021,8 @@ def main(argv=None, *, _dpi_context_active=False):
         ]
         return _contains_configured_secret(labels, current_configured_secrets())
 
-    def _render_screen_review_snapshot(snapshot, comparison_available, appearance_changes=()):
+    def _render_screen_review_snapshot(snapshot, comparison_available, appearance_changes=(),
+                                       local_shift=None, shift_status=None):
         for item_id in screen_review_result_tree.get_children(""):
             screen_review_result_tree.delete(item_id)
         counts = (
@@ -9038,6 +9062,21 @@ def main(argv=None, *, _dpi_context_active=False):
             elif status_text == "Manual review required":
                 lines.append(
                     f"Project {item.slot}: pause and check the important content manually before relying on it."
+                )
+        if len(snapshot.items) == 1:
+            if shift_status == "needs_second":
+                lines.append("Review a later frame to compare this central 16×16 px area.")
+            elif shift_status == "blocked":
+                lines.append("Central patch comparison is unavailable because the region overlaps an exclusion.")
+            elif shift_status == "too_small":
+                lines.append("Central patch comparison needs a region at least 32×32 px.")
+            elif local_shift is None:
+                lines.append("Central patch shift is unknown. A unique, detailed match within 8 px is required.")
+            else:
+                dx, dy = local_shift
+                lines.append(
+                    f"Central patch shift ({dx:+d}, {dy:+d}) px. Positive values mean right and down. "
+                    "This compares visible patterns in two reviews. Object identity and motion between frames are unknown."
                 )
         comparison = (
             "These two explicit reviews compare only the selected regions. Label and appearance are checked separately."
@@ -9079,9 +9118,24 @@ def main(argv=None, *, _dpi_context_active=False):
             f"Project {item.slot}: pixel region {item.pixel_region}, normalized {item.normalized_region}"
             for item in selections
         )
+        shift_note = ""
+        if len(selections) == 1:
+            left, top, right, bottom = selections[0].pixel_region
+            blocked = any(left < x1 and x0 < right and top < y1 and y0 < bottom
+                          for x0, y0, x1, y1 in context.masks)
+            if blocked:
+                shift_note = "\nThe region overlaps an exclusion. Central patch comparison is unavailable."
+            elif right - left < 32 or bottom - top < 32:
+                shift_note = "\nCentral patch comparison needs a region at least 32×32 px."
+            else:
+                shift_note = (
+                    "\nFor this project, compare the 16×16 px square at the center of two confirmed frames. "
+                    "The search is limited to 8 px in each direction. Confirm each frame separately. "
+                    "The review leaves the frame unchanged."
+                )
         screen_review_bounds_text.set(
             f"Current retained frame {context.frame_id} · captured at {context.captured_at_ms} ms "
-            f"within this authorized source · {context.frame_size[0]}×{context.frame_size[1]} px.\n{bounds}"
+            f"within this authorized source · {context.frame_size[0]}×{context.frame_size[1]} px.\n{bounds}{shift_note}"
         )
         screen_review_status.set(
             "Bounds only. No pixels have been inspected. Confirm the exact regions to run one local review."
@@ -9139,6 +9193,7 @@ def main(argv=None, *, _dpi_context_active=False):
             appearance_session = screen_review_appearance_session
             appearance_scope = screen_review_appearance_scope
             appearance_changes = ()
+            local_shift = shift_status = None
 
             def appearance_is_current():
                 return (
@@ -9151,11 +9206,13 @@ def main(argv=None, *, _dpi_context_active=False):
                 )
 
             def analyze_with_appearance(image, masks, selected, **metadata):
-                nonlocal appearance_changes
+                nonlocal appearance_changes, local_shift, shift_status
                 result, appearance_changes = appearance_session.review(
                     image, masks, selected, **metadata, scope_token=appearance_scope,
-                    is_current=appearance_is_current,
+                    is_current=appearance_is_current, include_displacement=len(selected) == 1,
                 )
+                local_shift = appearance_session.displacement_for_review(result)
+                shift_status = appearance_session.displacement_status_for_review(result)
                 return result
 
             snapshot_result = analyze_authorized_frame_checked(
@@ -9188,9 +9245,12 @@ def main(argv=None, *, _dpi_context_active=False):
                         context, _live_screen_review_context(review_api))):
                 raise PermissionError("The current source changed before review results could be shown")
             validate_screen_review_appearance(appearance_changes, snapshot_result, comparison_available)
+            validate_screen_review_shift(local_shift, snapshot_result, comparison_available, shift_status)
             screen_review_snapshots.append((snapshot_result, context))
             del screen_review_snapshots[:-2]
-            _render_screen_review_snapshot(snapshot_result, comparison_available, appearance_changes)
+            _render_screen_review_snapshot(
+                snapshot_result, comparison_available, appearance_changes, local_shift, shift_status,
+            )
             if not appearance_is_current():
                 raise PermissionError("The current source changed while showing the review")
         except Exception as error:

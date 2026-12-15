@@ -1,6 +1,7 @@
 """Offline synthetic tests for bounded visual screen review. OpenAI-Codex_beta_ml_eval."""
 
 from pathlib import Path
+import random
 import sys
 from types import SimpleNamespace
 import unittest
@@ -421,6 +422,158 @@ class VisualScreenReviewTests(unittest.TestCase):
                         compare_authorized_frames(base, candidate)
         finally:
             frame.close()
+
+    def test_local_patch_shift_bounds_texture_and_crop(self):
+        # OpenAI-Codex
+        region = (32, 32, 96, 96)
+        rng = random.Random(35)
+        tile = Image.frombytes("RGB", (64, 64), rng.randbytes(64 * 64 * 3))
+        key = b"k" * 32
+
+        def frame(dx=0, dy=0):
+            result = Image.new("RGB", self.FRAME_SIZE, (9, 9, 9))
+            local = Image.new("RGB", (64, 64))
+            try:
+                local.paste(tile, (dx, dy))
+                result.paste(local, region[:2])
+            finally:
+                local.close()
+            return result
+
+        first = frame()
+        try:
+            crop = Image.Image.crop
+            with patch.object(Image.Image, "crop", autospec=True, side_effect=crop) as crops:
+                baseline, shift = screen_review._local_patch_shift(first, region, key, None)
+            self.assertIsNotNone(baseline)
+            self.assertIsNone(shift)
+            self.assertEqual([call.args[1] for call in crops.call_args_list], [(48, 48, 80, 80)])
+            for dx, dy in ((0, 0), (8, 0), (-8, 0), (0, 8), (0, -8), (8, -8), (-8, 8),
+                           (9, 0), (-9, 0), (0, 9), (0, -9)):
+                with self.subTest(dx=dx, dy=dy), frame(dx, dy) as current:
+                    _baseline, actual = screen_review._local_patch_shift(current, region, key, baseline)
+                    self.assertEqual(actual, (dx, dy) if max(abs(dx), abs(dy)) <= 8 else None)
+            with Image.new("RGB", self.FRAME_SIZE, (80, 80, 80)) as flat:
+                self.assertEqual(screen_review._local_patch_shift(flat, region, key, baseline), (None, None))
+            with Image.new("RGB", self.FRAME_SIZE) as repeat:
+                for y in range(128):
+                    for x in range(256):
+                        value = (0, 90, 180, 255)[(x + y) % 4]
+                        repeat.putpixel((x, y), (value, value, value))
+                self.assertEqual(screen_review._local_patch_shift(repeat, region, key, baseline), (None, None))
+            self.assertEqual(screen_review._local_patch_shift(first, (32, 32, 63, 96), key, baseline),
+                             (None, None))
+            with frame() as occluded:
+                occluded.putpixel((64, 64), (0, 0, 0))
+                self.assertIsNone(screen_review._local_patch_shift(occluded, region, key, baseline)[1])
+        finally:
+            first.close()
+            tile.close()
+
+    def test_local_patch_shift_session_clears_if_authorization_changes(self):
+        # OpenAI-Codex
+        region = (32, 32, 96, 96)
+        selection = self.selection(1, region)
+        rng = random.Random(81)
+        tile = Image.frombytes("RGB", (64, 64), rng.randbytes(64 * 64 * 3))
+        first = Image.new("RGB", self.FRAME_SIZE)
+        second = Image.new("RGB", self.FRAME_SIZE)
+        first.paste(tile, region[:2])
+        second.paste(tile, (region[0] + 4, region[1] - 3))
+        session, token = screen_review.ScreenAppearanceSession(), object()
+        authorized = [True]
+
+        def review(frame, number):
+            return session.review(
+                frame, (), (selection,), source_generation=1, frame_id=number,
+                captured_at_ms=number, scope_token=token, is_current=lambda: authorized[0],
+                include_displacement=True,
+            )[0]
+
+        original_shift = screen_review._local_patch_shift
+
+        def revoke(*args):
+            result = original_shift(*args)
+            authorized[0] = False
+            return result
+
+        try:
+            review(first, 1)
+            shifted = review(second, 2)
+            self.assertEqual(session.displacement_for_review(shifted), (4, -3))
+            with patch.object(screen_review, "_local_patch_shift", side_effect=revoke):
+                with self.assertRaises(PermissionError):
+                    review(first, 3)
+            self.assertIsNone(session.displacement_for_review(shifted))
+            authorized[0] = True
+            fresh = review(first, 4)
+            self.assertIsNone(session.displacement_for_review(fresh))
+        finally:
+            session.clear()
+            first.close()
+            second.close()
+            tile.close()
+
+    def test_local_patch_shift_ignores_hidden_rgb_and_requires_fresh_consent(self):
+        # OpenAI-Codex
+        region = (32, 32, 96, 96)
+        selection = self.selection(1, region)
+        rng = random.Random(17)
+        first = Image.frombytes("RGBA", self.FRAME_SIZE,
+                                rng.randbytes(self.FRAME_SIZE[0] * self.FRAME_SIZE[1] * 4))
+        second = first.copy()
+        for y in range(48, 80):
+            for x in range(48, 80):
+                if (x + y) % 5 == 0:
+                    first.putpixel((x, y), (255, 0, 0, 0))
+                    second.putpixel((x, y), (0, 255, 0, 0))
+                else:
+                    r, g, b, _a = first.getpixel((x, y))
+                    first.putpixel((x, y), (r, g, b, 255))
+                    second.putpixel((x, y), (r, g, b, 255))
+        session, scope = screen_review.ScreenAppearanceSession(), object()
+
+        def review(image, number, *, token=scope, masks=(), enabled=True, current=lambda: True):
+            return session.review(
+                image, masks, (selection,), source_generation=1, frame_id=number,
+                captured_at_ms=number, scope_token=token, is_current=current,
+                include_displacement=enabled,
+            )
+
+        try:
+            initial, _ = review(first, 1)
+            self.assertIsNone(session.displacement_for_review(initial))
+            self.assertEqual(session.displacement_status_for_review(initial), "needs_second")
+            current, changes = review(second, 2)
+            self.assertEqual(session.displacement_for_review(current), (0, 0))
+            self.assertEqual(session.displacement_status_for_review(current), "matched")
+            self.assertIsNone(session.displacement_for_review(initial))
+            self.assertEqual(changes, ((1, False),))
+            review(first, 3, enabled=False)
+            current, _ = review(second, 4)
+            self.assertIsNone(session.displacement_for_review(current))
+            current, _ = review(first, 5, token=object())
+            self.assertIsNone(session.displacement_for_review(current))
+            with patch.object(screen_review, "_local_patch_shift") as patch_shift:
+                current, _ = review(second, 6, token=object(), masks=((32, 32, 34, 34),))
+                patch_shift.assert_not_called()
+                self.assertIsNone(session.displacement_for_review(current))
+                self.assertEqual(session.displacement_status_for_review(current), "blocked")
+            with self.assertRaises(PermissionError):
+                review(first, 7, current=lambda: False)
+            current, _ = review(first, 8)
+            self.assertIsNone(session.displacement_for_review(current))
+            selection = self.selection(1, (32, 32, 60, 96))
+            current, _ = review(first, 9, token=object())
+            self.assertEqual(session.displacement_status_for_review(current), "too_small")
+            selection = self.selection(1, region)
+            with Image.new("RGBA", self.FRAME_SIZE, (70, 70, 70, 255)) as flat:
+                current, _ = review(flat, 10, token=object())
+                self.assertEqual(session.displacement_status_for_review(current), "unavailable")
+        finally:
+            session.clear()
+            first.close()
+            second.close()
 
     def test_appearance_session_separates_label_and_visible_pixels(self):
         # OpenAI-Codex
