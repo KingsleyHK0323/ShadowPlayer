@@ -36,10 +36,12 @@ if __name__ == "__main__" and not __package__:
 
 if __package__:
     from .secret_redaction import redact_configured_secrets
+    from .scope_reading import SignalReviewEvidence
     from .teach_review import filter_teach_review, navigate_teach_review, review_teach_rows
     from .verified_storage import write_verified_exclusive
 else:
     from secret_redaction import redact_configured_secrets
+    from scope_reading import SignalReviewEvidence
     from teach_review import filter_teach_review, navigate_teach_review, review_teach_rows
     from verified_storage import write_verified_exclusive
 
@@ -1074,14 +1076,31 @@ def _model_confidence_text(value):
     return repr(value)
 
 
-def visual_action_review_is_allowed(result, verification):
-    """Require visible, located evidence before a vision suggestion can be accepted."""
+def visual_action_review_is_allowed(result, verification, signal_evidence=None):
+    """Require both measured marker roles before accepting a vision suggestion."""
     modality = getattr(result, "modality", None)
     if modality == "text":
         return True
     if modality != "vision":
         return False
-    return getattr(verification, "evidence_sufficient", None) is True
+    return (type(signal_evidence) is SignalReviewEvidence
+            and signal_evidence.verification is verification and signal_evidence.sufficient is True)
+
+
+def signal_review_context(frame, frame_id, captured_ms, generation, config, target,
+                          source, rect, masks, page):
+    """Bind evidence to the current request scope without retaining another image."""
+    return (id(frame), frame_id, captured_ms, generation, id(config), id(target), id(source),
+            tuple(rect) if rect is not None else None, tuple(masks), page)
+
+
+def current_signal_review_evidence(binding, token, result, verification, context):
+    """Return evidence only for the exact published result and current scope."""
+    if (not isinstance(binding, tuple) or len(binding) != 5
+            or type(token) is not int or binding[0] != token or binding[1] is not result
+            or binding[2] is not verification or binding[4] != context):
+        return None
+    return binding[3]
 
 
 def _format_verified_area(label, *, size, mask_area, visible_area,
@@ -3925,7 +3944,7 @@ def publish_preview_failure(results, lock, token, stop_event, reason, generation
 
 def format_ai_result(result, frame_timestamp=None, *, visual_verification=None,
                      source_size=None, png_size=None, frame_change_summary=None,
-                     authorized_source_rect=None):
+                     authorized_source_rect=None, signal_evidence=None):
     """Format all returned visual text and events without implying image data in text-only mode."""
     lines = [f"Captured source-frame time: {frame_timestamp or 'unknown local time'}."]
     modality = getattr(result, "modality", "vision")
@@ -4002,7 +4021,7 @@ def format_ai_result(result, frame_timestamp=None, *, visual_verification=None,
             )
         lines.append("No suggested action was executed. Review or reject it below.")
         if visual_verification is not None and not visual_action_review_is_allowed(
-                result, visual_verification):
+                result, visual_verification, signal_evidence):
             if tuple(getattr(visual_verification, "conflicts", ())):
                 lines.append(
                     "A same-field numeric conflict blocks acceptance of the entire vision response. "
@@ -4010,9 +4029,12 @@ def format_ai_result(result, frame_timestamp=None, *, visual_verification=None,
                 )
             else:
                 lines.append(
-                    "The vision result lacks sufficient, unmasked text or event evidence. "
+                    "Signal and paddle must each have one clear, correctly located event. "
                     "The suggestion cannot be accepted as a training label."
                 )
+        if signal_evidence is not None:
+            lines.append("Signal located." if signal_evidence.signal_located else "Signal needs manual review.")
+            lines.append("Paddle located." if signal_evidence.paddle_located else "Paddle needs manual review.")
     if visual and visual_verification is not None:
         lines.append("\nPIXEL-BOUNDARY REVIEW")
         lines.extend(format_visual_observation_review(
@@ -4445,7 +4467,7 @@ def main(argv=None, *, _dpi_context_active=False):
         from .temporal_imitation import TemporalImitation
         from .scope_reading import (
             ScopeMaskIntersectionError, prepare_masked_png,
-            summarize_frame_changes, verify_scope_reading,
+            summarize_frame_changes, verify_scope_reading, verify_signal_review_evidence,
         )
         from .bar_measurement import (
             BarRefusal, calibrate as calibrate_bar,
@@ -4509,7 +4531,7 @@ def main(argv=None, *, _dpi_context_active=False):
         from temporal_imitation import TemporalImitation
         from scope_reading import (
             ScopeMaskIntersectionError, prepare_masked_png,
-            summarize_frame_changes, verify_scope_reading,
+            summarize_frame_changes, verify_scope_reading, verify_signal_review_evidence,
         )
         from bar_measurement import (
             BarRefusal, calibrate as calibrate_bar,
@@ -5887,6 +5909,7 @@ def main(argv=None, *, _dpi_context_active=False):
     ai_config = None
     ai_inspection = ai_observation = None
     ai_visual_verification = None
+    ai_signal_binding = None
     ai_reviewed = False
     ai_result_request_token = None
     ai_review_busy = False
@@ -8296,6 +8319,15 @@ def main(argv=None, *, _dpi_context_active=False):
             "Signal Catch review uses one 480×300 crop; read-only vision can read this bounded selected region (up to 8192 px per side, 16 million pixels, 2 MiB PNG). Each request requires a fresh review and confirmation."
         )
 
+    def current_signal_evidence():
+        context = signal_review_context(
+            frame, visual_frame_id, visual_frame_captured_at_ms, visual_scope_generation,
+            ai_config, target, source_label, source_rect, vision_masks, active_page,
+        )
+        return current_signal_review_evidence(
+            ai_signal_binding, ai_result_request_token, ai_inspection, ai_visual_verification, context,
+        )
+
     def update_ai_buttons():
         inspect_state = (
             "normal" if frame is not None and not ai_worker_busy and not ai_review_busy
@@ -8319,7 +8351,7 @@ def main(argv=None, *, _dpi_context_active=False):
         )
         accept_state = (
             "normal" if actionable and visual_action_review_is_allowed(
-                ai_inspection, ai_visual_verification,
+                ai_inspection, ai_visual_verification, current_signal_evidence(),
             ) else "disabled"
         )
         reject_state = "normal" if actionable else "disabled"
@@ -8337,6 +8369,7 @@ def main(argv=None, *, _dpi_context_active=False):
         ai_location_context = None
         refresh_ai_location_choices()
         nonlocal ai_inspection, ai_observation, ai_visual_verification, ai_reviewed, ai_worker_scope
+        nonlocal ai_signal_binding
         nonlocal ai_result_request_token, ai_active_mailbox, ai_worker_busy
         nonlocal ai_worker_token, ai_worker_after, ai_review_token
         active_mailbox = ai_active_mailbox
@@ -8364,6 +8397,7 @@ def main(argv=None, *, _dpi_context_active=False):
         analysis_text.set("")
         ai_inspection = ai_observation = None
         ai_visual_verification = None
+        ai_signal_binding = None
         ai_reviewed = False
         if request_was_sent:
             ai_text.set("Scope or model configuration changed. A request was authorized for sending and may have reached the provider; any late response will be discarded.")
@@ -10929,7 +10963,7 @@ def main(argv=None, *, _dpi_context_active=False):
             button.configure(style="Accent.TButton" if key == section else "TButton")
 
     def show_page(page):
-        nonlocal active_page
+        nonlocal active_page, ai_signal_binding
         if page not in page_frames or page == active_page:
             return
         if active_page == "learning_data" and not workspace_panel.confirm_pending_changes():
@@ -10973,6 +11007,9 @@ def main(argv=None, *, _dpi_context_active=False):
             elif action == "clear_scope":
                 clear("Page changed; the selected external scope and retained frame were cleared.")
         active_page = page
+        if ai_signal_binding is not None:
+            ai_signal_binding = None
+            update_ai_buttons()
         update_teach_supplement_controls()
         if page in ("monitor", "ai_assist"):
             scope_check_loop.start()
@@ -13203,6 +13240,7 @@ def main(argv=None, *, _dpi_context_active=False):
             source_size=source_size, png_size=png_size,
             frame_change_summary=frame_change_summary,
             authorized_source_rect=authorized_source_rect,
+            signal_evidence=current_signal_evidence(),
         ))
         update_ai_buttons()
 
@@ -13229,6 +13267,7 @@ def main(argv=None, *, _dpi_context_active=False):
         nonlocal ai_worker_busy, ai_worker_after, ai_inspection, ai_observation, ai_reviewed
         nonlocal ai_worker_scope, ai_active_mailbox, ai_worker_token, ai_result_request_token
         nonlocal ai_visual_verification, ai_location_context
+        nonlocal ai_signal_binding
         request_token = mailbox.request_token
         if (ai_active_mailbox is not mailbox or ai_worker_token != request_token
                 or not session.accepts_result(scope_generation)):
@@ -13269,7 +13308,8 @@ def main(argv=None, *, _dpi_context_active=False):
          request_purpose, request_png_size, request_frame_timestamp,
          request_change_summary, request_frame_id, request_frame_captured_at_ms,
          request_baseline_revision, _request_baseline_frame_id,
-         _request_baseline_captured_at_ms, _request_had_manual_reference) = request_scope
+         _request_baseline_captured_at_ms, _request_had_manual_reference,
+         request_marker_boxes, request_signal_context) = request_scope
         if not ai_result_scope_is_current(
                 session, scope_generation, api, request_target, target,
                 request_source, source_label, frame, request_frame,
@@ -13306,6 +13346,7 @@ def main(argv=None, *, _dpi_context_active=False):
                 update_ai_buttons()
                 return
         verification = None
+        signal_evidence = None
         if result is not None:
             try:
                 result_modality = getattr(result, "modality", None)
@@ -13315,13 +13356,20 @@ def main(argv=None, *, _dpi_context_active=False):
                     )
                     if result_modality != expected_modality:
                         raise ValueError("The response mode did not match the confirmed request")
-                    verification = verify_scope_reading(
-                        tuple(getattr(result, "text", ()) or ()),
-                        tuple(getattr(result, "events", ()) or ()),
-                        source_size=request_frame_size,
-                        png_size=request_png_size,
-                        masks=request_masks,
-                    )
+                    text_rows = tuple(getattr(result, "text", ()) or ())
+                    event_rows = tuple(getattr(result, "events", ()) or ())
+                    if request_purpose == "signal_review" and request_marker_boxes is not None:
+                        signal_evidence = verify_signal_review_evidence(
+                            text_rows, event_rows, signal_box=request_marker_boxes[0],
+                            paddle_box=request_marker_boxes[1], source_size=request_frame_size,
+                            png_size=request_png_size, masks=request_masks,
+                        )
+                        verification = signal_evidence.verification
+                    else:
+                        verification = verify_scope_reading(
+                            text_rows, event_rows, source_size=request_frame_size,
+                            png_size=request_png_size, masks=request_masks,
+                        )
                 elif result_modality != "text":
                     raise ValueError("The response mode did not match the confirmed request")
             except ScopeMaskIntersectionError:
@@ -13361,6 +13409,10 @@ def main(argv=None, *, _dpi_context_active=False):
         ai_visual_verification = verification
         ai_reviewed = False
         ai_result_request_token = request_token
+        ai_signal_binding = (
+            (request_token, result, verification, signal_evidence, request_signal_context)
+            if signal_evidence is not None else None
+        )
         result_page = active_page
         try:
             render_ai_result(
@@ -13375,6 +13427,7 @@ def main(argv=None, *, _dpi_context_active=False):
                     and ai_inspection is result):
                 ai_inspection = ai_observation = None
                 ai_visual_verification = None
+                ai_signal_binding = None
                 ai_reviewed = False
                 ai_result_request_token = None
                 try:
@@ -13426,7 +13479,7 @@ def main(argv=None, *, _dpi_context_active=False):
         nonlocal ai_worker_scope, ai_active_mailbox, ai_request_serial, ai_result_request_token
         nonlocal reading_baseline, reading_baseline_scope
         nonlocal reading_baseline_frame_id, reading_baseline_captured_at_ms
-        nonlocal ai_location_context
+        nonlocal ai_location_context, ai_signal_binding
         if active_page not in ("monitor", "ai_assist"):
             status.set("Open Game Monitor or AI assist to review a request.")
             return
@@ -13465,6 +13518,7 @@ def main(argv=None, *, _dpi_context_active=False):
                 return
         clear_location_preview()
         ai_location_context = None
+        ai_signal_binding = None
         refresh_ai_location_choices()
         previous_inspection = ai_inspection
         previous_observation = ai_observation
@@ -13484,6 +13538,11 @@ def main(argv=None, *, _dpi_context_active=False):
         request_frame_timestamp = frame_timestamp
         request_frame_id = visual_frame_id
         request_frame_captured_at_ms = visual_frame_captured_at_ms
+        request_signal_context = signal_review_context(
+            request_frame, request_frame_id, request_frame_captured_at_ms, request_scope_generation,
+            request_config, request_target, request_source, request_rect, request_masks, request_page,
+        )
+        request_marker_boxes = None
         request_png_size = None
         request_change_summary = None
         scope_key = current_reading_scope_key()
@@ -13523,7 +13582,7 @@ def main(argv=None, *, _dpi_context_active=False):
             purpose, request_png_size, request_frame_timestamp, request_change_summary,
             request_frame_id, request_frame_captured_at_ms, request_baseline_revision,
             request_baseline_frame_id, request_baseline_captured_at_ms,
-            request_had_manual_reference,
+            request_had_manual_reference, request_marker_boxes, request_signal_context,
         )
         try:
             update_ai_buttons()
@@ -13612,6 +13671,16 @@ def main(argv=None, *, _dpi_context_active=False):
                             raise ValueError(
                                 "Signal Catch vision requires the exact 480×300 PNG."
                             )
+                        if __package__:
+                            from .visual_play import marker_bounds
+                        else:
+                            from visual_play import marker_bounds
+                        from io import BytesIO
+                        try:
+                            with Image.open(BytesIO(image_png)) as request_image:
+                                request_marker_boxes = marker_bounds(request_image)
+                        except (ValueError, OSError):
+                            request_marker_boxes = None
                 request_client = MultimodalClient(request_config)
                 prepared_request = request_client.prepare_request(
                     image_png, context, purpose=purpose,
@@ -13640,7 +13709,7 @@ def main(argv=None, *, _dpi_context_active=False):
             purpose, request_png_size, request_frame_timestamp, request_change_summary,
             request_frame_id, request_frame_captured_at_ms, request_baseline_revision,
             request_baseline_frame_id, request_baseline_captured_at_ms,
-            request_had_manual_reference,
+            request_had_manual_reference, request_marker_boxes, request_signal_context,
         )
 
         try:
@@ -13868,8 +13937,10 @@ def main(argv=None, *, _dpi_context_active=False):
             status.set("There is no current confident action suggestion to review.")
             return
         review_visual_verification = ai_visual_verification
+        review_signal_binding = ai_signal_binding
+        review_signal_evidence = current_signal_evidence()
         if accepted and not visual_action_review_is_allowed(
-                review_inspection, review_visual_verification):
+                review_inspection, review_visual_verification, review_signal_evidence):
             status.set(
                 "This vision suggestion has insufficient or conflicting visible evidence and cannot be accepted as a training label."
             )
@@ -13925,6 +13996,9 @@ def main(argv=None, *, _dpi_context_active=False):
                 and ai_result_request_token == review_request_token
                 and not ai_reviewed and ai_inspection is review_inspection
                 and ai_visual_verification is review_visual_verification
+                and ai_signal_binding is review_signal_binding
+                and (not accepted or getattr(review_inspection, "modality", None) != "vision"
+                     or current_signal_evidence() is review_signal_evidence)
                 and ai_observation == review_observation
                 and review_context_is_current(
                     session, review_generation, review_inspection, review_suggestion,

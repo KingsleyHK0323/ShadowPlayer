@@ -569,6 +569,9 @@ class MultimodalClient:
         "their position, meaning, visual sequence order and likely next-step impact. "
         "If asked, suggest left, stay, right, "
         "or unknown with a short reason and confidence. Never claim certainty when unclear. "
+        "For Signal Catch, limit events to separate tight bounds for the visible signal and paddle. "
+        "Use the exact event names signal and paddle. Include each only once when visible. "
+        "Omit an event you cannot locate and use unknown for an unclear suggestion. "
         "Return only JSON with keys text, events, suggestion. Text rows use text, language, "
         "confidence, normalized bounds, and optional value; event rows use name, meaning, "
         "confidence, normalized bounds and order; "
@@ -829,7 +832,7 @@ class MultimodalClient:
                 {"role": "user", "content": user_content},
             ],
         }
-        if self.config.provider == "openai":
+        if self.config.provider in ("openai", "moonshot"):
             body["max_completion_tokens"] = 1200
         else:
             body["max_tokens"] = 1200

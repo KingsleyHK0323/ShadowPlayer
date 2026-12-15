@@ -1023,6 +1023,29 @@ class PixelTests(unittest.TestCase):
             self.assertEqual(play.choose_action(dx), expected)
             self.assertAlmostEqual(dy, 173, delta=1)
 
+    def test_marker_bounds_match_observation_and_signal_review(self):
+        # OpenAI-Codex
+        from shadowplayer_worker.scope_reading import verify_signal_review_evidence
+        from types import SimpleNamespace
+
+        with self.frame(120, 100, 240) as image:
+            signal, paddle = play.marker_bounds(image)
+            self.assertEqual(signal, (111, 91, 130, 110))
+            self.assertEqual(paddle, (208, 268, 272, 279))
+            self.assertEqual(play.observe(image),
+                             ((111 + 130 - 208 - 272) / 2, (268 + 279 - 91 - 110) / 2))
+            def event(name, box, order):
+                x0, y0, x1, y1 = box
+                return SimpleNamespace(name=name, meaning="Visible marker", confidence=.75,
+                                       bounds=(x0 / 480, y0 / 300, (x1 - x0) / 480,
+                                               (y1 - y0) / 300), order=order)
+            evidence = verify_signal_review_evidence(
+                (), (event("signal", signal, 0), event("paddle", paddle, 1)),
+                signal_box=signal, paddle_box=paddle,
+                source_size=(480, 300), png_size=(480, 300),
+            )
+            self.assertTrue(evidence.sufficient)
+
     def test_session_requires_explicit_activation_and_clears_on_stop(self):
         session = play.SignalCatchSession()
         frame = self.frame(240, 100, 240)

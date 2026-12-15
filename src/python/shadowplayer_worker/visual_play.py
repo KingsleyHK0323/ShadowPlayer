@@ -442,8 +442,8 @@ def _cleanup_then_notify(cleanup, notify):
     return True
 
 
-def _marker_centers(frame):
-    """Return marker centers from one canvas image without retaining its pixels."""
+def marker_bounds(frame):
+    """Return the same half-open marker bounds used by the canvas observer."""
     from PIL import Image, ImageChops
 
     if frame.size != (WIDTH, HEIGHT):
@@ -494,12 +494,17 @@ def _marker_centers(frame):
         coverage = component_size / (width * height)
         if not min_coverage <= coverage <= max_coverage:
             raise ValueError("Malformed marker")
-        box = (left, top, right, bottom)
-        return (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
+        return left, top, right, bottom
 
-    signal_x, signal_y = center(SIGNAL, 14, 22, 14, 22, 0.5, 0.9)
-    paddle_x, paddle_y = center(PAD, 60, 68, 8, 14, 0.75, 1.0)
-    return signal_x, signal_y, paddle_x, paddle_y
+    return (center(SIGNAL, 14, 22, 14, 22, 0.5, 0.9),
+            center(PAD, 60, 68, 8, 14, 0.75, 1.0))
+
+
+def _marker_centers(frame):
+    """Return marker centers from one canvas image without retaining its pixels."""
+    signal, paddle = marker_bounds(frame)
+    return ((signal[0] + signal[2]) / 2, (signal[1] + signal[3]) / 2,
+            (paddle[0] + paddle[2]) / 2, (paddle[1] + paddle[3]) / 2)
 
 
 def observe(frame):

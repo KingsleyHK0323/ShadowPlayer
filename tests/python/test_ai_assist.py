@@ -128,10 +128,12 @@ class ProviderTests(unittest.TestCase):
                     self.assertIs(body["stream"], False)
                     self.assertEqual(body.get("format"), "json" if provider == "ollama_local" else None)
                     self.assertEqual(bool(body["messages"][1].get("images")), modality == "vision")
-                elif provider == "openai":
+                elif provider in ("openai", "moonshot"):
                     self.assertEqual(body["max_completion_tokens"], 1200)
                     self.assertNotIn("max_tokens", body)
                     self.assertNotIn("temperature", body)
+                    if modality == "vision":
+                        self.assertIn("data:image/png;base64,", body["messages"][1]["content"][1]["image_url"]["url"])
                 elif modality == "vision":
                     self.assertEqual(body["max_tokens"], 1200)
                     self.assertNotIn("temperature", body)
@@ -772,6 +774,34 @@ class ProviderTests(unittest.TestCase):
         )
         with self.assertRaises(ProviderError):
             client.inspect(png(), {}, confirmed=True)
+
+    def test_kimi_completion_limit_and_truncation_for_text_and_vision(self):
+        # OpenAI-Codex
+        mode, endpoint = provider_defaults("moonshot")
+        for modality, image in (("text", None), ("vision", png())):
+            with self.subTest(modality=modality):
+                response = {"choices": [{"finish_reason": "length", "message": {"content": "{}"}}]}
+                transport = Mock(return_value=FakeResponse(json.dumps(response).encode()))
+                client = MultimodalClient(ProviderConfig(
+                    mode, endpoint, "offline-kimi", "offline-test-key", provider="moonshot",
+                    modality=modality,
+                ), transport)
+                prepared = client.prepare_request(image, {"dx": 1, "dy": 2})
+                body = json.loads(prepared.body)
+                self.assertEqual(body["max_completion_tokens"], 1200)
+                self.assertNotIn("max_tokens", body)
+                self.assertEqual(hashlib.sha256(prepared.body).hexdigest(),
+                                 prepared.preview()["body_sha256"])
+                prompt = body["messages"][0]["content"]
+                if modality == "vision":
+                    self.assertIn("event names signal and paddle", prompt)
+                else:
+                    self.assertNotIn("event names signal and paddle", prompt)
+                with self.assertRaisesRegex(ProviderError, "incomplete or refused"):
+                    client.inspect(image, {"dx": 1, "dy": 2}, confirmed=True,
+                                   prepared_request=prepared, authorize_send=lambda: True)
+                self.assertEqual(transport.call_args.args[0].data, prepared.body)
+                transport.assert_called_once()
 
     def test_offline_provider_task_matrix_keeps_prepared_bytes_and_gates(self):
         # OpenAI-Codex

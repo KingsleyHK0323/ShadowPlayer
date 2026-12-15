@@ -105,6 +105,17 @@ class ScopeReadingVerification:
     evidence_sufficient: bool
 
 
+@dataclass(frozen=True, slots=True)
+class SignalReviewEvidence:
+    """Geometric evidence for one Signal Catch review, without image or text data."""
+
+    verification: ScopeReadingVerification
+    signal_located: bool
+    paddle_located: bool
+    sufficient: bool
+    reasons: tuple[str, ...]
+
+
 class ScopeMaskIntersectionError(PermissionError):
     """Raised when any response box intersects a masked pixel."""
 
@@ -682,6 +693,65 @@ def verify_scope_reading(
         png_visible_area - png_observed_area,
         SCOPE_EVIDENCE_THRESHOLD, evidence_sufficient,
     )
+
+
+def verify_signal_review_evidence(
+    text_rows, event_rows, *, signal_box: PixelBox, paddle_box: PixelBox,
+    source_size: tuple[int, int], png_size: tuple[int, int], masks: Sequence[PixelBox] = (),
+) -> SignalReviewEvidence:
+    """Check named events against marker bounds measured on the same authorized frame.
+
+    The caller must establish request and frame identity before using this result.
+    Geometry can establish overlap with visible markers, not the correctness of advice.
+    """
+    if (_validate_dimensions(source_size, "source_size") != (480, 300)
+            or _validate_dimensions(png_size, "png_size") != (480, 300)):
+        raise ValueError("Signal review requires the original 480 by 300 canvas")
+    markers = _validate_masks((signal_box, paddle_box), 480, 300)
+    masks = _validate_masks(masks, 480, 300)
+    if any(_boxes_intersect(marker, mask) for marker in markers for mask in masks):
+        raise ScopeMaskIntersectionError("A marker intersects a masked region")
+    events = _validate_rows(event_rows, 24, "event")
+    verified = verify_scope_reading(
+        text_rows, events, source_size=source_size, png_size=png_size, masks=masks,
+    )
+    event_observations = {item.index: item for item in verified.observations if item.kind == "event"}
+    names = tuple(getattr(event, "name", None) for event in events)
+    reasons = []
+    if any(name not in ("signal", "paddle") for name in names):
+        reasons.append("unknown-event")
+    if verified.conflicts:
+        reasons.append("numeric-conflict")
+
+    def matches(box, marker):
+        x0, y0, x1, y1 = box
+        left, top, right, bottom = marker
+        def contains_center(bounds, marker_bounds):
+            a, b, c, d = bounds
+            l, t, r, s = marker_bounds
+            return 2 * a <= l + r < 2 * c and 2 * b <= t + s < 2 * d
+
+        if not contains_center(box, marker):
+            return False
+        expanded = (max(0, left - 2), max(0, top - 2),
+                    min(480, right + 2), min(300, bottom + 2))
+        a, b, c, d = expanded
+        intersection = max(0, min(x1, c) - max(x0, a)) * max(0, min(y1, d) - max(y0, b))
+        union = (x1 - x0) * (y1 - y0) + (c - a) * (d - b) - intersection
+        return 2 * intersection >= union
+
+    located = []
+    for role, marker in (("signal", markers[0]), ("paddle", markers[1])):
+        indices = [index for index, name in enumerate(names) if name == role]
+        valid = (len(indices) == 1 and event_observations[indices[0]].adoptable
+                 and matches(event_observations[indices[0]].source_box, marker))
+        located.append(valid)
+        if not valid:
+            reasons.append(f"{role}-not-located")
+    if (all(located) and event_observations[names.index("signal")].source_box
+            == event_observations[names.index("paddle")].source_box):
+        reasons.append("roles-mixed")
+    return SignalReviewEvidence(verified, located[0], located[1], not reasons, tuple(reasons))
 
 
 def _resized_dimensions(width: int, height: int, factor: float) -> tuple[int, int]:

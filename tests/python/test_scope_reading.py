@@ -19,6 +19,7 @@ from shadowplayer_worker.scope_reading import (
     prepare_masked_png,
     summarize_frame_changes,
     verify_scope_reading,
+    verify_signal_review_evidence,
 )
 
 try:
@@ -44,6 +45,54 @@ class ScopeReadingTests(unittest.TestCase):
         return SimpleNamespace(
             name=name, meaning=meaning, confidence=confidence, bounds=bounds, order=order,
         )
+
+    def test_signal_evidence_requires_two_unique_located_visible_roles(self):
+        # OpenAI-Codex
+        signal = (100, 100, 108, 108)
+        paddle = (200, 220, 264, 232)
+
+        def event(name, box, order, confidence=.9):
+            x0, y0, x1, y1 = box
+            return self.event(name, bounds=(x0 / 480, y0 / 300,
+                                            (x1 - x0) / 480, (y1 - y0) / 300),
+                              order=order, confidence=confidence)
+
+        def verify(events, text=(), masks=()):
+            return verify_signal_review_evidence(
+                text, events, signal_box=signal, paddle_box=paddle,
+                source_size=(480, 300), png_size=(480, 300), masks=masks,
+            )
+
+        signal_event = event("signal", (98, 98, 110, 110), 0)
+        paddle_event = event("paddle", (198, 218, 266, 234), 1)
+        valid = verify((signal_event, paddle_event))
+        self.assertTrue(valid.sufficient)
+        self.assertTrue(valid.signal_located and valid.paddle_located)
+        self.assertFalse(verify((), (self.text("Score"),)).sufficient)
+        cases = (
+            (signal_event,),
+            (event("signal", paddle, 0), event("paddle", signal, 1)),
+            (event("signal", (0, 0, 480, 300), 0), paddle_event),
+            (event("signal", (98, 98, 110, 110), 0, .749), paddle_event),
+            (signal_event, event("signal", signal, 1), event("paddle", paddle, 2)),
+            (signal_event, paddle_event, event("other", (10, 10, 20, 20), 2)),
+            (event("Signal", signal, 0), paddle_event),
+            (event("signal", (98, 101, 108, 107), 0), paddle_event),
+        )
+        for events in cases:
+            with self.subTest(events=events):
+                self.assertFalse(verify(events).sufficient)
+        self.assertTrue(verify((event("signal", (98, 101, 110, 107), 0),
+                                paddle_event)).sufficient)
+        with self.assertRaises(ScopeMaskIntersectionError):
+            verify((signal_event, paddle_event), masks=((100, 100, 101, 101),))
+        with self.assertRaises(ValueError):
+            verify_signal_review_evidence((), (), signal_box=signal, paddle_box=paddle,
+                                         source_size=(480, 300), png_size=(240, 150))
+        with self.assertRaises(ValueError):
+            verify_signal_review_evidence((), (), signal_box=(False, 0, 1, 1),
+                                         paddle_box=paddle, source_size=(480, 300),
+                                         png_size=(480, 300))
 
     def test_empty_masks_preserve_the_unmasked_png_payload(self):
         image = Image.new("RGB", (11, 7), "#123456")

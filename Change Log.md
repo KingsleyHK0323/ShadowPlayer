@@ -1,5 +1,11 @@
 # Change Log
 
+## 2026-12-15 — Signal Catch vision evidence (#35 B31, development code only)
+
+- Require one located signal event and one located paddle event before accepting a vision suggestion as a training label. Check confidence, marker centers and overlap on the same authorized image.
+- Clear eligibility when the request or scope changes. Keep text suggestions and general read-only region results available under their existing rules.
+- Use `max_completion_tokens` for Kimi chat requests. Synthetic replies cover the request and rejection paths. Live services and Windows interaction remain unverified. <!-- OpenAI-Codex -->
+
 ## 2026-12-15 — First Signal Catch round (#35 B30, development code only)
 
 - Add **Try Signal Catch** to Home. It opens Teach and leaves the round stopped until the user starts it.

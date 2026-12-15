@@ -24,7 +24,7 @@ import weakref
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src" / "python"))
 from shadowplayer_worker.ai_assist import (
-    ActionSuggestion, InspectionResult, MultimodalClient, ProviderConfig,
+    ActionSuggestion, InspectionResult, MultimodalClient, ProviderConfig, UIEvent,
     ReviewRecord, TextObservation, UIEvent,
 )
 from shadowplayer_worker import scope_preview as scope_module, verified_storage
@@ -88,6 +88,7 @@ from shadowplayer_worker.play_style import PlayStyle
 from shadowplayer_worker import practice_session
 from shadowplayer_worker.practice_ui import PracticeRun
 from shadowplayer_worker.scope_reading import FrameSummary, RegionChange
+from shadowplayer_worker.scope_reading import verify_signal_review_evidence
 from shadowplayer_worker.teach_comparison import (
     StrategyResult, compare_teach_round,
 )
@@ -1420,11 +1421,44 @@ class ScopeTests(unittest.TestCase):
         self.assertFalse(visual_action_review_is_allowed(
             vision, SimpleNamespace(evidence_sufficient=False),
         ))
-        self.assertTrue(visual_action_review_is_allowed(
+        self.assertFalse(visual_action_review_is_allowed(
             vision, SimpleNamespace(evidence_sufficient=True),
         ))
+        def event(name, box, order):
+            x0, y0, x1, y1 = box
+            return UIEvent(name, "Visible marker", .9,
+                           (x0 / 480, y0 / 300, (x1 - x0) / 480, (y1 - y0) / 300), order)
+        signal, paddle = (120, 90, 138, 108), (200, 260, 264, 270)
+        events = (event("signal", (118, 88, 140, 110), 0),
+                  event("paddle", (198, 258, 266, 272), 1))
+        evidence = verify_signal_review_evidence(
+            (), events, signal_box=signal, paddle_box=paddle,
+            source_size=(480, 300), png_size=(480, 300),
+        )
+        self.assertTrue(visual_action_review_is_allowed(vision, evidence.verification, evidence))
+        self.assertFalse(visual_action_review_is_allowed(vision, evidence.verification, True))
+        self.assertFalse(visual_action_review_is_allowed(vision, None, evidence))
         self.assertTrue(visual_action_review_is_allowed(text_only, None))
         self.assertFalse(visual_action_review_is_allowed(scope_reading, None))
+
+        frame, config, target, source = object(), object(), object(), object()
+        context = scope_module.signal_review_context(
+            frame, 2, 1000, 3, config, target, source, (0, 0, 480, 300), (), "monitor",
+        )
+        binding = (7, vision, evidence.verification, evidence, context)
+        current = scope_module.current_signal_review_evidence
+        self.assertIs(current(binding, 7, vision, evidence.verification, context), evidence)
+        self.assertIsNone(current(binding, 8, vision, evidence.verification, context))
+        self.assertIsNone(current(binding, 7, replace(vision), evidence.verification, context))
+        for changed in (
+                scope_module.signal_review_context(object(), 2, 1000, 3, config, target, source, (0, 0, 480, 300), (), "monitor"),
+                scope_module.signal_review_context(frame, 3, 1000, 3, config, target, source, (0, 0, 480, 300), (), "monitor"),
+                scope_module.signal_review_context(frame, 2, 1001, 3, config, target, source, (0, 0, 480, 300), (), "monitor"),
+                scope_module.signal_review_context(frame, 2, 1000, 4, config, target, source, (0, 0, 480, 300), (), "monitor"),
+                scope_module.signal_review_context(frame, 2, 1000, 3, object(), target, source, (0, 0, 480, 300), (), "monitor"),
+                scope_module.signal_review_context(frame, 2, 1000, 3, config, target, source, (0, 0, 480, 300), ((0, 0, 1, 1),), "monitor"),
+                scope_module.signal_review_context(frame, 2, 1000, 3, config, target, source, (0, 0, 480, 300), (), "ai_assist")):
+            self.assertIsNone(current(binding, 7, vision, evidence.verification, changed))
 
     def test_visual_response_secret_check_covers_display_sanitization(self):
         secret = "synthetic-B12-secret-marker"
@@ -4179,6 +4213,7 @@ class ScopeTests(unittest.TestCase):
                     env.update(
                                                 ProviderError=ProviderError, REVIEW_ERROR=REVIEW_ERROR, RequestReviewError=RequestReviewError,
                         build_request_review=build_request_review, prepare_masked_png=prepare_masked_png,
+                        Image=Image, ai_signal_binding=None,
                         summarize_frame_changes=summarize_frame_changes,
                         active_page="monitor", ai_worker_busy=False, ai_review_busy=False,
                         ai_worker_token=None, ai_worker_after=None, ai_worker_scope=None,
@@ -4237,6 +4272,95 @@ class ScopeTests(unittest.TestCase):
                         self.assertEqual(hashlib.sha256(sent[0]).hexdigest(), env["reviewed_digest"])
                     if Image:
                         image.close()
+
+    def test_signal_review_publishes_bound_evidence_and_rechecks_acceptance(self):
+        # OpenAI-Codex
+        from shadowplayer_worker.scope_reading import (
+            ScopeMaskIntersectionError, verify_scope_reading, verify_signal_review_evidence,
+        )
+        from shadowplayer_worker.ai_request_preview import ReviewEpoch
+
+        path = Path(__file__).resolve().parents[2] / "src/python/shadowplayer_worker/scope_preview.py"
+        main = next(node for node in ast.parse(path.read_text(encoding="utf-8")).body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+
+        def standalone(name):
+            node = next(n for n in main.body if isinstance(n, ast.FunctionDef) and n.name == name)
+            globals_used = {name for child in node.body if isinstance(child, ast.Nonlocal)
+                            for name in child.names}
+            class GlobalBindings(ast.NodeTransformer):
+                def visit_Nonlocal(self, child):
+                    if set(child.names) <= globals_used:
+                        return ast.copy_location(ast.Global(names=child.names), child)
+                    return child
+            return GlobalBindings().visit(node)
+
+        def event(name, box, order):
+            x0, y0, x1, y1 = box
+            return UIEvent(name, "Visible marker", .9,
+                           (x0 / 480, y0 / 300, (x1 - x0) / 480, (y1 - y0) / 300), order)
+
+        signal, paddle = (120, 90, 138, 108), (200, 260, 264, 270)
+        result = InspectionResult((), (event("signal", signal, 0), event("paddle", paddle, 1)),
+                                  ActionSuggestion("left", "Synthetic review", .9), "vision")
+        frame, config = object(), ProviderConfig("local", "http://127.0.0.1/v1/chat/completions", "sample", modality="vision")
+        source, rect, masks = "Primary display selection", (0, 0, 480, 300), ()
+        context = scope_module.signal_review_context(frame, 1, 10, 2, config, None, source, rect, masks, "monitor")
+        scope = (None, source, frame, rect, (480, 300), (480, 300), masks, config,
+                 "signal_review", (480, 300), 10, None, 1, 10, 0, None, None, False,
+                 (signal, paddle), context)
+        mailbox = scope_module.AIRequestMailbox(7)
+        self.assertTrue(mailbox.claim_worker())
+        self.assertTrue(mailbox.publish((7, result, (1, 2), None)))
+        epoch = ReviewEpoch()
+        ticket = epoch.begin()
+        prompt = Mock(return_value="Reviewed the visible markers")
+        candidate = Mock(return_value=SimpleNamespace(model_changed=False, ledger=object()))
+        env = dict(vars(scope_module))
+        env.update(
+            ScopeMaskIntersectionError=ScopeMaskIntersectionError, verify_scope_reading=verify_scope_reading,
+            verify_signal_review_evidence=verify_signal_review_evidence,
+            ai_active_mailbox=mailbox, ai_worker_token=7, ai_worker_busy=True, ai_worker_after=None,
+            ai_worker_scope=scope, ai_review_epoch=epoch, ai_send_gate=OneShotSendGate(),
+            session=SimpleNamespace(generation=1, accepts_result=lambda n: n == 1),
+            frame=frame, target=None, source_label=source, source_rect=rect, source_size=(480, 300),
+            vision_masks=masks, ai_config=config, api=object(), visual_scope_generation=2,
+            visual_frame_id=1, visual_frame_captured_at_ms=10, active_page="monitor",
+            ai_inspection=None, ai_observation=None, ai_visual_verification=None, ai_signal_binding=None,
+            ai_result_request_token=None, ai_reviewed=False, ai_review_busy=False, ai_review_token=None,
+            ai_location_context=None, root=SimpleNamespace(after_cancel=Mock()),
+            render_ai_result=Mock(), ai_location_fingerprint=Mock(return_value=()),
+            refresh_ai_location_choices=Mock(), update_ai_buttons=Mock(), status=Mock(), ai_text=Mock(),
+            model=None, model_source=None, model_source_category="unknown", review_examples=(),
+            ai_reviews=SimpleNamespace(records=()), teach_round_revision=0, temporal_policy=None,
+            temporal_runtime_policy=None, imitation_strategy=SimpleNamespace(get=lambda: "PlayStyle"),
+            teach_controller=None, imitate_controller=None, current_configured_secrets=lambda: (),
+            simpledialog=SimpleNamespace(askstring=prompt), prepare_ai_review_candidate=candidate,
+            authorized_source_is_current=lambda *_: True,
+            PlayStyle=object, ReviewLedger=object, add_accepted_action_label=object,
+            can_append_reviewed_ai_example=object, append_reviewed_ai_example=object,
+            append_log_event=Mock(),
+        )
+        module = ast.fix_missing_locations(ast.Module(
+            body=[standalone(name) for name in ("finish_ai_request", "current_signal_evidence", "poll_ai", "review_ai")],
+            type_ignores=[],
+        ))
+        exec(compile(module, str(path), "exec"), env)
+        with patch.object(scope_module, "authorized_source_is_current", return_value=True):
+            env["poll_ai"](mailbox, 1, ticket)
+            evidence = env["current_signal_evidence"]()
+            self.assertTrue(evidence.sufficient)
+            env["visual_frame_id"] = 2
+            env["review_ai"](True)
+            prompt.assert_not_called()
+            candidate.assert_not_called()
+            env["visual_frame_id"] = 1
+            env["review_ai"](True)
+            prompt.assert_called_once()
+            candidate.assert_called_once()
+            self.assertTrue(env["ai_reviewed"])
+            env["review_ai"](True)
+            candidate.assert_called_once()
 
     def test_ai_configuration_edits_revoke_prior_consent_and_bind_exact_preview(self):
         source_path = (
