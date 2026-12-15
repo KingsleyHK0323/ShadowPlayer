@@ -227,6 +227,92 @@ class VerifiedStorageTests(unittest.TestCase):
         self._assert_only_names()
 
 
+class StreamStorageTests(unittest.TestCase):
+    """Check the separate streaming helper with synthetic temporary files."""
+
+    setUp = VerifiedStorageTests.setUp
+    _assert_only_names = VerifiedStorageTests._assert_only_names
+    _patch_temporary_writer = VerifiedStorageTests._patch_temporary_writer
+    _replace_stage_path = VerifiedStorageTests._replace_stage_path
+
+    @staticmethod
+    def write_stage(stream):
+        stream.write(b"synthetic stream")
+
+    @staticmethod
+    def verify_stage(path):
+        return path.read_bytes() == b"synthetic stream"
+
+    def test_stream_publishes_only_verified_new_file(self):
+        storage.write_verified_stream_exclusive(self.target, self.write_stage, self.verify_stage)
+        self.assertEqual(self.target.read_bytes(), b"synthetic stream")
+        with self.assertRaises(OSError):
+            storage.write_verified_stream_exclusive(self.target, self.write_stage, self.verify_stage)
+        self.assertEqual(self.target.read_bytes(), b"synthetic stream")
+        self._assert_only_names(self.target.name)
+
+    def test_stream_write_and_verification_failures(self):
+        for mode in ("disk-full", "short-write", "none-write", "under-report",
+                     "false-full", "flush-error", "close-error"):
+            with self.subTest(mode=mode), self._patch_temporary_writer(mode):
+                with self.assertRaises(OSError):
+                    storage.write_verified_stream_exclusive(
+                        self.target, self.write_stage, self.verify_stage)
+            self._assert_only_names()
+        for failure in (False, None):
+            with self.subTest(failure=failure), self.assertRaises(OSError):
+                storage.write_verified_stream_exclusive(
+                    self.target, self.write_stage, lambda stage: failure)
+            self._assert_only_names()
+        with patch.object(storage.os, "fsync", side_effect=OSError("simulated failure")):
+            with self.assertRaises(OSError):
+                storage.write_verified_stream_exclusive(self.target, self.write_stage, self.verify_stage)
+        self._assert_only_names()
+
+    def test_stream_competing_destination_and_stage_are_preserved(self):
+        def competing_target(stage):
+            self.target.write_bytes(b"competing target")
+            return self.verify_stage(stage)
+
+        with self.assertRaises(OSError):
+            storage.write_verified_stream_exclusive(self.target, self.write_stage, competing_target)
+        self.assertEqual(self.target.read_bytes(), b"competing target")
+        self._assert_only_names(self.target.name)
+        replaced = []
+
+        def competing_stage(stage):
+            self.assertTrue(self.verify_stage(stage))
+            replaced.append(stage)
+            self._replace_stage_path(stage, b"competing stage")
+            return True
+
+        other = self.root / "other.bin"
+        with self.assertRaises(OSError):
+            storage.write_verified_stream_exclusive(other, self.write_stage, competing_stage)
+        self.assertFalse(other.exists())
+        self.assertEqual(replaced[0].read_bytes(), b"competing stage")
+        self._assert_only_names(self.target.name, replaced[0].name)
+
+    def test_stream_interruption_cleans_only_its_stage(self):
+        def interrupted(stream):
+            stream.write(b"partial")
+            raise KeyboardInterrupt
+
+        with self.assertRaises(KeyboardInterrupt):
+            storage.write_verified_stream_exclusive(self.target, interrupted, self.verify_stage)
+        self._assert_only_names()
+
+    def test_stream_changed_during_verification_is_not_published(self):
+        def change_stage(stage):
+            self.assertTrue(self.verify_stage(stage))
+            stage.write_bytes(b"changed stage with a different length")
+            return True
+
+        with self.assertRaises(OSError):
+            storage.write_verified_stream_exclusive(self.target, self.write_stage, change_stage)
+        self._assert_only_names()
+
+
 if __name__ == "__main__":
     unittest.main()
 

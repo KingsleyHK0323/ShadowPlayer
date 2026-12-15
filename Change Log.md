@@ -1,5 +1,12 @@
 # Change Log
 
+## 2026-12-15 — Local backup and learning ZIP checks (#35 B26, development code only)
+
+- Create general backups only at new local destinations outside the source folder. Stream ordinary files to a staged ZIP, verify the members and source snapshot, and publish without replacing an existing file.
+- Check learning ZIPs through the existing package loader using one bounded snapshot. Report the version, counts, size and full archive SHA-256. An optional expected hash must match. General ZIP verification checks member CRCs only.
+- Keep backup contents local and redact paths from CLI output. General backups include ordinary files in the selected folder and have no secret detection or encryption.
+- Add synthetic offline coverage for package versions, path and identity checks, write failures and competing files. Windows UI, actual recovery and installation remain unverified. <!-- OpenAI-Codex -->
+
 ## 2026-12-15 — One-request AI review (#35 B25, development code only)
 
 - Show the recipient, endpoint, model, bounded context and prepared request hashes in a local review. For vision, show the exact prepared masked PNG with fit and 1:1 views. Keep earlier images and comparison summaries local.

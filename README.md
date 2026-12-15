@@ -373,14 +373,35 @@ The following commands simulate their respective actions. They do not interact w
 
 ### Data export
 
-Export every file under a local data directory to a ZIP archive, then verify it:
+Use **Learning data** to preview and export a learning ZIP. Loading it requires confirmation and does not restore capture, input or AI permission. The app keeps the ZIP at the location you choose.
+
+To check a learning ZIP offline, run the following commands from the project folder. Compare the full SHA-256 with an independently trusted preview or published digest. A matching hash confirms the bytes match that digest. It does not establish who created the file.
 
 ```powershell
-python src/python/shadowplayer_worker/export_data.py --export .\user-data.zip .\user-data
-python src/python/shadowplayer_worker/export_data.py --verify .\user-data.zip
+Get-FileHash -Algorithm SHA256 -LiteralPath .\learning.zip
+python src/python/shadowplayer_worker/export_data.py --verify-learning-zip .\learning.zip
+$expected = Read-Host 'Enter the independently trusted SHA-256'
+python src/python/shadowplayer_worker/export_data.py --verify-learning-zip .\learning.zip --sha256 $expected
 ```
 
-The export command creates or replaces the ZIP at the specified output path. The archive is not encrypted, and the utility does not upload it.
+The learning check returns exit code 0 for a valid package, 1 when validation or the hash check fails, and 2 for invalid usage. The result reports package counts, version, size and the full archive hash.
+
+For a general local backup, choose a new output ZIP outside the selected folder. The command includes ordinary files in that folder, including unrelated or sensitive files. It does not detect secrets or encrypt the archive. Select a folder containing only the files you intend to back up and keep the result local.
+
+```powershell
+python src/python/shadowplayer_worker/export_data.py --export .\backup.zip .\selected-folder
+python src/python/shadowplayer_worker/export_data.py --verify .\backup.zip
+```
+
+The export refuses existing destinations. The general check reads ZIP members and checks their CRCs without extracting them. It returns exit code 0 with a `valid` result even when the archive fails the check. Use the learning check to validate a learning package.
+
+Windows 10 and 11 are development targets. A complete Windows build has not been verified. The separate 0.0.1 preview provides UI navigation only.
+
+Stop recording and close the app before managing your files. Learning ZIPs, comparison files and operation or review logs remain at the locations you choose. The selected learning workspace keeps edit backups in `.shadowplayer-backups` and recoverable trash in `.shadowplayer-trash`. Preserve these recovery folders when managing workspace files.
+
+**Settings** › **Clear recent project links…** removes the recent links. Turning off preference storage and choosing **Save** writes the storage-off flag to `%LOCALAPPDATA%\ShadowPlayer\app-preferences.json` when local storage is available. These actions leave ZIPs and other files in place. **Settings** › **About / license and privacy…** › **Withdraw notice acceptance and close app** clears the separate `notice-acceptance.json` decision and closes the app. It leaves other data in place.
+
+For an error report, share the version, Windows build, non-private reproduction steps and a redacted error code. Keep keys, screenshots, unredacted logs, full paths and learning files private. <!-- OpenAI-Codex -->
 
 ## Validation
 
