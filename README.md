@@ -155,6 +155,14 @@ In **Game Monitor**, select one already authorized window and choose **Use curre
 
 <!-- OpenAI-Codex -->
 
+#### Export selected numeric examples
+
+In **Learning data**, select rows in **Review local examples** and choose **Export selected examples…**. Review the counts, sources, one reload prediction, ZIP entries, size and SHA-256 before confirming. The copy uses the selected rows in their original order. It requires at least 12 examples and two distinct actions. The latest comparison excludes its holdout positions for the current app session. If the data changes, rows at those positions remain excluded even when their IDs change. Data with no matching positions can be selected. If the positions cannot be checked, select current holdout rows and run the comparison again.
+
+The copy contains a separate PlayStyle model and per-row source categories. It excludes Temporal, visual projects, logs and unselected rows. Round status and AI mode are not stored in this ZIP. A selection may cover only part of a round. The active model and imitation strategy remain unchanged. Choose a new file name. Existing files are preserved.
+
+<!-- OpenAI-Codex -->
+
 #### Optional round status in learning ZIPs
 
 In **Learning data**, select a trained PlayStyle model and choose **Include round status and AI mode in the learning ZIP** if you want to keep these recorded fields. The option starts off. Review the version, counts, size and SHA-256 before confirming the export. The option clears after the export attempt.

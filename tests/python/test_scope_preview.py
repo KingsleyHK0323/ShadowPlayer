@@ -808,6 +808,7 @@ class ScopeTests(unittest.TestCase):
                    update_review_selection_controls=lambda **_: None, comparison_busy=False,
                    active_page="learning_data", learning_content="content",
                    learning_tabs=SimpleNamespace(select=lambda: "content"),
+                   export_operation_active=[False],
                    prepare_learning_file_dialog=lambda: True,
                    capture_export_context=lambda **_: object(),
                    export_context_is_current=lambda *_: True,
@@ -816,7 +817,18 @@ class ScopeTests(unittest.TestCase):
         for name in ("render_review_examples", "compare_selected_examples", "export_comparison_set"):
             node = callbacks[name]
             node.decorator_list = []
-            exec(compile(ast.Module(body=[node], type_ignores=[]), str(source), "exec"), env)
+            if name == "compare_selected_examples":
+                import textwrap
+                from shadowplayer_worker.numeric_selection import make_comparison_holdout
+                env.update(make_comparison_holdout=make_comparison_holdout, numeric_selection_epoch=[0])
+                source_text = ("def make_compare():\n"
+                               "    comparison_holdout_snapshot = None\n"
+                               + textwrap.indent(ast.unparse(node), "    ")
+                               + "\n    return compare_selected_examples\n")
+                exec(compile(source_text, str(source), "exec"), env)
+                env[name] = env["make_compare"]()
+            else:
+                exec(compile(ast.Module(body=[node], type_ignores=[]), str(source), "exec"), env)
         env["render_review_examples"]()
         self.assertIn("Completed", inserted[0][3])
         self.assertIn("Interrupted", inserted[1][3])
@@ -5421,6 +5433,7 @@ class BarMeasurementCallbackSafetyTests(unittest.TestCase):
         })
         declarations = "\n".join(f"    {name} = None" for name in nonlocals)
         setup = """\
+    numeric_selection_epoch = [0]
     target = object()
     frame = object()
     api = object()
@@ -5986,6 +5999,28 @@ class ReviewProvenanceCallbackTests(unittest.TestCase):
                     if isinstance(node, ast.FunctionDef) and node.name == name)
         exec(compile(ast.Module(body=[node], type_ignores=[]), "<scope callback>", "exec"), namespace)
         return namespace[name]
+
+    def test_numeric_export_snapshot_tracks_selection_epoch_and_holdout(self):
+        epoch = [0]
+        namespace = {
+            "root": SimpleNamespace(winfo_exists=lambda: 1),
+            "active_page": "learning_data",
+            "learning_tabs": SimpleNamespace(select=lambda: "learning"),
+            "current_configured_secrets": lambda: (),
+            "typed_export_state_digest": typed_export_state_digest,
+            "numeric_selection_epoch": epoch, "comparison_holdout_snapshot": None,
+            "model": object(), "teach_round_revision": 3,
+            "imitation_strategy": SimpleNamespace(get=lambda: "PlayStyle"),
+        }
+        capture = self.callback("capture_export_context", namespace)
+        original = capture(watch_numeric_selection=True)
+        unrelated = capture()
+        epoch[0] += 2
+        self.assertNotEqual(capture(watch_numeric_selection=True), original)
+        self.assertEqual(capture(), unrelated)
+        current = capture(watch_numeric_selection=True)
+        namespace["comparison_holdout_snapshot"] = (id(namespace["model"]), 3, ("sample-0001",))
+        self.assertNotEqual(capture(watch_numeric_selection=True), current)
 
     def test_loaded_review_and_preview_keep_explicit_status(self):
         from shadowplayer_worker import learning_package as package

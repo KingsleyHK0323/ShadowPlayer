@@ -1,5 +1,11 @@
 # Change Log
 
+## 2026-12-15 — Selected numeric example export (#35 B35A, development code only)
+
+- Add **Export selected examples…** to the numeric review table. Rebuild a separate PlayStyle copy from the selected verified rows in their original order.
+- Reject insufficient selections and comparison holdout overlap. Keep the latest comparison's holdout positions excluded during the app session, including after IDs change. Preview source counts, a reload prediction, ZIP entries, size and SHA-256 before saving a new file.
+- Keep the active model and strategy unchanged. The copy excludes Temporal, visual projects, logs and unselected rows. Round status and AI mode are not stored. <!-- OpenAI-Codex -->
+
 ## 2026-12-15 — Source-specific visual actions (#35 B35, development code only)
 
 - Limit interactive action suggestions to matching examples from the selected source. Clear the previous suggestion when source settings change.

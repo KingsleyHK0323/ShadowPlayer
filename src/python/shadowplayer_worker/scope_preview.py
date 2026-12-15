@@ -4540,6 +4540,10 @@ def main(argv=None, *, _dpi_context_active=False):
             provider_supports_vision,
         )
         from .play_style import PlayStyle
+        from .numeric_selection import (
+            comparison_holdout_for_selection, format_numeric_selection_preview,
+            make_comparison_holdout, prepare_numeric_selection,
+        )
         from .learning_package import (
             SOURCE_CATEGORIES, load_learning_project,
             prepare_learning_bundle_preview, prepare_multi_visual_bundle_preview,
@@ -4606,6 +4610,10 @@ def main(argv=None, *, _dpi_context_active=False):
             provider_supports_vision,
         )
         from play_style import PlayStyle
+        from numeric_selection import (
+            comparison_holdout_for_selection, format_numeric_selection_preview,
+            make_comparison_holdout, prepare_numeric_selection,
+        )
         from learning_package import (
             SOURCE_CATEGORIES, load_learning_project,
             prepare_learning_bundle_preview, prepare_multi_visual_bundle_preview,
@@ -5696,6 +5704,8 @@ def main(argv=None, *, _dpi_context_active=False):
     comparison_results = Queue(maxsize=1)
     comparison_generation = 0
     comparison_busy = False
+    comparison_holdout_snapshot = None
+    numeric_selection_epoch = [0]
     comparison_poll_after = None
     imitation_strategy = tk.StringVar(master=root, value="PlayStyle")
     practice_strategy_value = [imitation_strategy.get()]
@@ -5787,6 +5797,18 @@ def main(argv=None, *, _dpi_context_active=False):
         command=lambda: remove_reviewed_examples(),
     )
     remove_examples_button.pack(anchor="w", pady=(5, 0))
+    export_numeric_button = ttk.Button(
+        review_panel, text="Export selected examples…", state="disabled",
+        command=lambda: export_numeric_selection(),
+    )
+    export_numeric_button.pack(anchor="w", pady=(5, 0))
+    ttk.Label(
+        review_panel,
+        text=("Export builds a separate PlayStyle copy from the selected training rows. "
+              "It excludes Temporal, visual projects, logs, unselected rows and comparison holdout rows. "
+              "The active model and strategy stay unchanged."),
+        wraplength=1120, justify="left",
+    ).pack(anchor="w", pady=(3, 0))
     ttk.Label(
         review_panel,
         text=("Compare selected completed human examples as a retrospective holdout. "
@@ -5830,6 +5852,7 @@ def main(argv=None, *, _dpi_context_active=False):
     review_tree.bind(
         "<<TreeviewSelect>>",
         lambda _event: (
+            numeric_selection_epoch.__setitem__(0, numeric_selection_epoch[0] + 1),
             export_review_epoch.__setitem__(0, export_review_epoch[0] + 1)
             if export_review_provenance.get() else None,
             update_review_selection_controls(),
@@ -7561,7 +7584,7 @@ def main(argv=None, *, _dpi_context_active=False):
             export_operation_active[0] = True
             for button in (
                     export_button, learning_export_button, export_comparison_button,
-                    visual_export_button):
+                    visual_export_button, export_numeric_button):
                 try:
                     button.configure(state="disabled")
                 except Exception:
@@ -7595,7 +7618,7 @@ def main(argv=None, *, _dpi_context_active=False):
                                watch_visual_tree=False, watch_visual_project=False,
                                watch_examples=False, watch_log=False,
                                watch_export_options=False, watch_pending_teach=False,
-                               watch_strategy=False):
+                               watch_strategy=False, watch_numeric_selection=False):
         """Return a digest of the exact live selection without retaining source content."""
         try:
             if root.winfo_exists() != 1:
@@ -7608,6 +7631,11 @@ def main(argv=None, *, _dpi_context_active=False):
                     tuple(current_configured_secrets()),
                 ),
             }
+            if watch_numeric_selection:
+                state["numeric_selection"] = (
+                    numeric_selection_epoch[0], comparison_holdout_snapshot,
+                    id(model), teach_round_revision, imitation_strategy.get(),
+                )
             if watch_export_options:
                 state["export_options"] = (
                     export_training.get(), export_model.get(), export_log.get(),
@@ -7785,6 +7813,12 @@ def main(argv=None, *, _dpi_context_active=False):
         remove_examples_button.configure(
             state="normal" if selected_ids else "disabled",
         )
+        export_numeric_button.configure(
+            state="normal" if (selected_ids and model is not None and model.ready
+                               and not comparison_busy and not teach_round_busy and not teach_round_active
+                               and not learning_change_busy[0] and not export_operation_active[0])
+            else "disabled",
+        )
         reason = comparison_holdout_error(review_examples, selected_ids)
         enabled = reason is None and not comparison_busy
         state = "normal" if enabled else "disabled"
@@ -7881,7 +7915,8 @@ def main(argv=None, *, _dpi_context_active=False):
         return True
 
     def compare_selected_examples():
-        if comparison_busy:
+        nonlocal comparison_holdout_snapshot
+        if comparison_busy or export_operation_active[0]:
             comparison_status_hint.set("A comparison is already running. No second calculation was started.")
             return
         if active_page != "learning_data" or learning_tabs.select() != str(learning_content):
@@ -7896,10 +7931,14 @@ def main(argv=None, *, _dpi_context_active=False):
             comparison_selection_hint.set(str(error))
             comparison_status_hint.set("Comparison was not run. " + str(error))
             return
-        start_comparison_worker(
-            dataset, summary, "current reviewed examples",
-            selected_snapshot=selected_ids,
-        )
+        try:
+            holdout = make_comparison_holdout(review_examples, selected_ids)
+        except (ValueError, TypeError, RuntimeError, MemoryError):
+            holdout = ()
+        if start_comparison_worker(
+                dataset, summary, "current reviewed examples", selected_snapshot=selected_ids):
+            comparison_holdout_snapshot = holdout
+            numeric_selection_epoch[0] += 1
 
     @run_one_export_at_a_time
     def export_comparison_set():
@@ -8571,6 +8610,7 @@ def main(argv=None, *, _dpi_context_active=False):
                     image.close()
 
     def stop_monitoring(paused=False):
+        numeric_selection_epoch[0] += 1
         nonlocal preview_stop_event, preview_generation, preview_running
         with preview_lock:
             if preview_stop_event is not None:
@@ -10442,6 +10482,7 @@ def main(argv=None, *, _dpi_context_active=False):
             preview_poll_loop.schedule(lambda: poll_preview(expected_generation))
 
     def start_monitoring():
+        numeric_selection_epoch[0] += 1
         nonlocal preview_stop_event, preview_generation, preview_running, screen_review_plan
         nonlocal bar_measurement_generation
         if target is None or frame is None:
@@ -10541,6 +10582,7 @@ def main(argv=None, *, _dpi_context_active=False):
         close_region_delivery_image_once(region_delivery_images, image)
 
     def clear(message="Preview cleared"):
+        numeric_selection_epoch[0] += 1
         nonlocal target, frame, photo, start, source_label, source_rect, source_size, crop_mode, mask_mode, frame_timestamp
         nonlocal visual_scope_generation, visual_scope_mode, visual_region_mode
         nonlocal visual_scope_time_origin, visual_frame_captured_at_ms, visual_keyboard_focus
@@ -11474,6 +11516,7 @@ def main(argv=None, *, _dpi_context_active=False):
             return
         if active_page == "learning_data" and not workspace_panel.confirm_pending_changes():
             return
+        numeric_selection_epoch[0] += 1
         if export_review_provenance.get():
             export_review_epoch[0] += 1
         clear_location_preview()
@@ -14895,6 +14938,80 @@ def main(argv=None, *, _dpi_context_active=False):
                     pass
 
     @run_one_export_at_a_time
+    def export_numeric_selection():
+        if (active_page != "learning_data" or learning_tabs.select() != str(learning_content)
+                or comparison_busy or teach_round_busy or teach_round_active or learning_change_busy[0]):
+            status.set("Open the numeric review and wait for other operations to finish.")
+            return
+        selected = tuple(review_tree.selection())
+        watch = dict(
+            watch_model=True, require_model_alignment=True, watch_examples=True,
+            watch_pending_teach=True, watch_strategy=True,
+        )
+        before = capture_export_context(**watch)
+        if before is None:
+            status.set("The current training and review rows do not match. No copy was exported.")
+            return
+        if not prepare_learning_file_dialog() or not export_context_is_current(watch, before):
+            status.set("The learning state changed or could not be paused. No copy was exported.")
+            return
+        watch["watch_numeric_selection"] = True
+        context = capture_export_context(**watch)
+        if context is None:
+            status.set("The current selection could not be verified. No copy was exported.")
+            return
+        try:
+            excluded = comparison_holdout_for_selection(review_examples, comparison_holdout_snapshot)
+            selection = prepare_numeric_selection(
+                model, review_examples, selected, excluded_ids=excluded,
+            )
+            preview_text = format_numeric_selection_preview(selection)
+        except (OSError, ValueError, TypeError, RuntimeError, MemoryError) as error:
+            status.set("The selected examples cannot be exported. " + str(error))
+            return
+        if not export_context_is_current(watch, context):
+            status.set("The selected examples changed during preview. No copy was exported.")
+            return
+        path = filedialog.asksaveasfilename(
+            parent=root, title="Export selected examples",
+            filetypes=[("ShadowPlayer learning ZIP", "*.zip")],
+            defaultextension=".zip", confirmoverwrite=False,
+        )
+        if not export_context_is_current(watch, context):
+            status.set("The selected examples changed during file selection. No copy was exported.")
+            return
+        if not path:
+            status.set("Export cancelled. No copy was saved.")
+            return
+        destination = Path(path)
+        try:
+            if destination.exists():
+                status.set("That file already exists. Choose a new name.")
+                return
+            confirmed = confirm_scrolled_preview(
+                tk, ttk, root, "Review selected numeric examples",
+                f"Destination {destination.name}\n\n" + preview_text,
+            )
+            if confirmed is not True:
+                status.set("Export cancelled. No copy was saved.")
+                return
+            if not export_context_is_current(watch, context) or destination.exists():
+                status.set("The selection or destination changed. No copy was saved.")
+                return
+            save_package_preview(selection.package, destination)
+        except (OSError, ValueError, TypeError, RuntimeError, MemoryError):
+            status.set("The copy could not be confirmed as saved. Check the chosen destination. The active model was preserved.")
+            return
+        verification = verify_exported_bytes(destination, selection.package.data)
+        if verification != "verified":
+            status.set("The writer returned, but the copy could not be verified. The output was left untouched.")
+            return
+        if not export_context_is_current(watch, context):
+            status.set("The reviewed copy was saved and verified, but the current selection changed.")
+            return
+        status.set("The selected PlayStyle copy was saved and verified. The active model and strategy are unchanged.")
+
+    @run_one_export_at_a_time
     def export_selected():
         nonlocal model_source
         import hashlib
@@ -15643,6 +15760,7 @@ def main(argv=None, *, _dpi_context_active=False):
     for selection_var in (export_training, export_model, export_log, export_review_provenance):
         selection_var.trace_add("write", export_selection_changed)
     def export_strategy_changed(*_args):
+        numeric_selection_epoch[0] += 1
         if export_review_provenance.get():
             export_review_epoch[0] += 1
 
@@ -15708,6 +15826,7 @@ def main(argv=None, *, _dpi_context_active=False):
     root.bind("<Escape>", handle_escape)
     root.bind("<FocusOut>", handle_focus_loss)
     def learning_tab_changed(_event):
+        numeric_selection_epoch[0] += 1
         if export_review_provenance.get():
             export_review_epoch[0] += 1
         if learning_tabs.select() != str(visual_data_content):
