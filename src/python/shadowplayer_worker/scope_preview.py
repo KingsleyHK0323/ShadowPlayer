@@ -2835,24 +2835,61 @@ def prepare_ai_review_candidate(current_model, current_examples, current_ledger,
     )
 
 
-def replace_controller_policies_transactionally(updates):
-    """Replace several embedded policies together, restoring earlier controllers on failure."""
-    updates = tuple(updates)
-    seen = set()
-    attempted = []
+def controller_policy_matches(controller, expected):
+    """Verify both the controller and its embedded host reference."""
+    try:
+        getter = getattr(controller, "_get_policy", None)
+        return (getattr(controller, "_policy_transaction_failed", False) is not True
+                and getattr(controller, "policy", None) is expected
+                and (not callable(getter) or getter() is expected))
+    except Exception:
+        return False
 
+
+def rollback_owned_controller_policies(attempted):
+    """Restore only policies still owned by this transaction."""
+    owned = []
+    failures = False
+    for controller, previous, candidate in attempted:
+        current = getattr(controller, "policy", None)
+        if current is previous or current is candidate:
+            owned.append((controller, previous))
+        elif not controller_policy_matches(controller, current):
+            failures = True
+            try:
+                disable_inconsistent_controller(
+                    controller, "The controller could not restore its policy. Reopen it before use.",
+                )
+            except Exception:
+                pass
+    return restore_controller_policies_individually(owned) and not failures
+
+
+def replace_controller_policies_transactionally(updates, *, is_current=lambda: True):
+    """Replace embedded policies and verify each host before returning."""
+    updates = tuple(updates)
+    attempted = []
+    seen = set()
     try:
         for controller, candidate in updates:
             if controller is None:
                 continue
-            identity = id(controller)
-            if identity in seen:
+            if not is_current():
+                raise RuntimeError("The learning data changed during policy replacement.")
+            if id(controller) in seen:
                 raise ValueError("A controller may appear only once in a policy transaction")
-            seen.add(identity)
+            seen.add(id(controller))
             previous = getattr(controller, "policy")
+            if not controller_policy_matches(controller, previous):
+                try:
+                    disable_inconsistent_controller(
+                        controller, "The controller and host disagree. Reopen the controller.",
+                    )
+                finally:
+                    raise ControllerPolicyRollbackError("A controller and its host disagree.")
             if previous is candidate:
                 continue
-            attempted.append((controller, previous))
+            attempted.append((controller, previous, candidate))
             transactional = getattr(controller, "replace_policy_transactionally", None)
             if callable(transactional):
                 result = transactional(candidate)
@@ -2861,19 +2898,56 @@ def replace_controller_policies_transactionally(updates):
                 if not callable(setter):
                     raise RuntimeError("The embedded controller cannot replace its policy")
                 result = setter(candidate)
-            if result is False:
-                raise RuntimeError("An embedded controller rejected the learning policy")
-            if not callable(transactional):
                 refresh = getattr(controller, "refresh_policy_state", None)
-                if callable(refresh):
-                    refresh()
+                if result is not False and callable(refresh) and refresh() is False:
+                    raise RuntimeError("The controller could not refresh its policy.")
+            if result is False or not controller_policy_matches(controller, candidate):
+                raise RuntimeError("An embedded controller rejected the learning policy")
+            if not is_current():
+                raise RuntimeError("The learning data changed during policy replacement.")
+        if not all(controller_policy_matches(c, p) for c, p in updates if c is not None):
+            raise RuntimeError("A controller changed during policy replacement.")
+        if not is_current():
+            raise RuntimeError("The learning data changed during policy replacement.")
     except Exception as error:
-        if not restore_controller_policies_individually(attempted):
+        if not rollback_owned_controller_policies(attempted):
             raise ControllerPolicyRollbackError(
-                "A controller policy update failed and prior controller state could not be restored"
+                "A controller could not restore its prior policy. Reopen the stopped controller."
             ) from error
         raise
-    return tuple(attempted)
+    return tuple((controller, previous) for controller, previous, _ in attempted)
+
+
+def commit_learning_replacement(updates, *, is_current, install=None, rollback=None, publish):
+    """Publish prepared learning state only after controllers and projects are ready."""
+    updates = tuple(updates)
+    if not is_current():
+        raise RuntimeError("The learning data changed. Start the operation again.")
+    previous = tuple((c, c.policy, p) for c, p in updates if c is not None)
+    installed = None
+    controllers_ready = False
+    try:
+        replace_controller_policies_transactionally(updates, is_current=is_current)
+        controllers_ready = True
+        if install is not None:
+            installed = install()
+        if (not is_current()
+                or not all(controller_policy_matches(c, p) for c, _, p in previous)):
+            raise RuntimeError("The learning data changed before publication.")
+        publish()
+    except Exception as error:
+        visual_ok = True
+        if installed is not None and rollback is not None:
+            try:
+                rollback(installed)
+            except Exception:
+                visual_ok = False
+        controllers_ok = not controllers_ready or rollback_owned_controller_policies(previous)
+        if not controllers_ok or not visual_ok:
+            raise ControllerPolicyRollbackError(
+                "The update could not be fully restored. Reopen the affected controller or project."
+            ) from error
+        raise
 
 
 class TemporalPolicyAdapter:
@@ -7454,92 +7528,225 @@ def main(argv=None, *, _dpi_context_active=False):
         update_imitation_strategy_controls()
         status.set(f"{strategy} is selected for the next in-app Imitate round.")
 
-    def remove_reviewed_examples():
+    learning_change_busy = [False]
+
+    def guard_learning_change(callback):
+        def guarded(*args, **kwargs):
+            if learning_change_busy[0] or ai_review_busy or teach_round_busy:
+                status.set("A learning update is already in progress. Finish it before starting another.")
+                return False
+            learning_change_busy[0] = True
+            try:
+                return callback(*args, **kwargs)
+            finally:
+                learning_change_busy[0] = False
+        return guarded
+
+    def learning_replacement_snapshot():
+        controllers = tuple(c for c in (teach_controller, imitate_controller) if c is not None)
+        projects = tuple(visual_projects.items())
+        visual_state = (
+            tuple((name, id(project), tuple(id(row) for row in project.examples))
+                  for name, project in projects),
+            visual_project_var.get(), id(visual_project), visual_project_number,
+        )
+        core = typed_export_state_digest((
+            id(model), learning_model_row_snapshot(model), getattr(model, "teach_quality", None),
+            id(temporal_policy), temporal_policy.to_dict() if temporal_policy is not None else None,
+            id(temporal_runtime_policy), id(review_examples), tuple(review_examples),
+            model_source, model_source_category, id(ai_reviews), tuple(ai_reviews.records),
+            teach_round_revision, id(pending_teach_outcome), pending_teach_outcome,
+            id(pending_teach_plan), getattr(pending_teach_plan, "_candidate_fingerprint", None),
+            getattr(pending_teach_plan, "_seal", None), pending_teach_stale,
+            id(teach_round_undo_token), teach_round_undo_revision, teach_round_undo_metadata,
+            teach_round_temporal_selected, id(teach_round_comparison_baseline),
+            imitation_strategy.get(), active_page,
+            learning_tabs.select(), tuple(review_tree.selection()),
+            tuple(id(controller) for controller in controllers),
+        ))
+        # Retain references only for the lifetime of the operation.
+        refs = (model, temporal_policy, temporal_runtime_policy, review_examples, ai_reviews,
+                pending_teach_outcome, pending_teach_plan, teach_round_undo_token,
+                teach_round_undo_metadata, controllers, projects,
+                tuple(tuple(project.examples) for _name, project in projects))
+        policies = tuple((controller, controller.policy) for controller in controllers)
+        return core, visual_state, refs, policies
+
+    def install_prepared_learning_state(base, *, replacement_model, replacement_temporal,
+                                        replacement_examples, source, category, projects=(),
+                                        clear_scope=False):
         nonlocal model, temporal_policy, temporal_runtime_policy, review_examples
         nonlocal model_source, model_source_category
-        base_revision = teach_round_revision
-        base_model = model
-        base_temporal_policy = temporal_policy
-        base_review_examples = tuple(review_examples)
-        base_model_rows = learning_model_row_snapshot(model)
+        expected_visual = [base[1]]
+        candidate_runtime = (
+            TemporalPolicyAdapter(replacement_temporal)
+            if replacement_temporal is not None else None
+        )
+        strategy = imitation_strategy.get()
+        if strategy not in ("PlayStyle", "Temporal"):
+            raise ValueError("The selected imitation strategy is unavailable.")
+        updates = []
+        if replacement_model is not None:
+            if teach_controller is not None:
+                updates.append((teach_controller, replacement_model))
+            if imitate_controller is not None:
+                selected = (replacement_model if strategy == "PlayStyle" else
+                            candidate_runtime or UnavailableTemporalPolicy())
+                updates.append((imitate_controller, selected))
+
+        def current():
+            try:
+                now = learning_replacement_snapshot()
+                return (now[0] == base[0] and now[1] == expected_visual[0]
+                        and not ai_controller_sync_failed[0])
+            except Exception:
+                return False
+
+        if ai_controller_sync_active[0]:
+            raise RuntimeError("Another controller update is already in progress.")
+        ai_controller_sync_failed[0] = False
+        if not current() or not all(controller_policy_matches(c, p) for c, p in base[3]):
+            raise RuntimeError("The learning data changed. Start the operation again.")
+        if not stop_active_teach_supplement("The learning update stopped the active Teach supplement."):
+            raise RuntimeError("The active Teach supplement could not be stopped.")
+        if not current():
+            raise RuntimeError("The learning data changed while Teach stopped. Start again.")
+        stop_active_practice("invalid")
+        for controller in (teach_controller, imitate_controller):
+            if controller is not None:
+                controller.stop("The learning update stopped the current round.")
+        if clear_scope:
+            if clear("Learning data is being updated. Select and authorize a window again.") is False:
+                raise RuntimeError("The previous scope could not be cleared safely.")
+        if not current() or not all(controller_policy_matches(c, p) for c, p in base[3]):
+            raise RuntimeError("The learning data changed while the previous scope stopped. Start again.")
+
+        def install_projects():
+            old = expected_visual[0]
+            names = _install_visual_import(projects)
+            expected_entries = old[0] + tuple(
+                (name, id(project), tuple(id(row) for row in project.examples))
+                for name, project in zip(names, projects)
+            )
+            expected = (expected_entries, names[0], id(projects[0]), old[3] + len(projects))
+            if learning_replacement_snapshot()[1] != expected:
+                original_project = next(project for _name, project in base[2][10]
+                                        if id(project) == old[2])
+                _rollback_visual_import(names, old[1], original_project, old[3], projects)
+                raise RuntimeError("The visual projects changed during installation.")
+            expected_visual[0] = expected
+            return names
+
+        def undo_projects(names):
+            original_project = next(project for _name, project in base[2][10]
+                                    if id(project) == base[1][2])
+            if any(visual_projects.get(name) is not project
+                   for name, project in zip(names, projects)):
+                raise RuntimeError("A visual project changed before restoration.")
+            _rollback_visual_import(names, base[1][1], original_project, base[1][3], projects)
+
+        def publish():
+            nonlocal model, temporal_policy, temporal_runtime_policy, review_examples
+            nonlocal model_source, model_source_category
+            if replacement_model is not None:
+                model, temporal_policy, temporal_runtime_policy = (
+                    replacement_model, replacement_temporal, candidate_runtime,
+                )
+                review_examples, model_source, model_source_category = (
+                    replacement_examples, source, category,
+                )
+
+        ai_controller_sync_quality[0] = getattr(replacement_model or model, "teach_quality", None)
+        ai_controller_sync_active[0] = True
+        ai_controller_sync_failed[0] = False
+        try:
+            run_teach_policy_state_sync(
+                teach_round_policy_sync,
+                lambda: commit_learning_replacement(
+                    updates, is_current=current,
+                    install=install_projects if projects else None,
+                    rollback=undo_projects, publish=publish,
+                ),
+            )
+        finally:
+            ai_controller_sync_active[0] = False
+            ai_controller_sync_quality[0] = None
+
+    def refresh_committed_learning_state():
+        failed = False
+        try:
+            invalidate_teach_round_state(
+                "Learning data changed. Pending supplement plans and undo were invalidated."
+            )
+        except Exception:
+            failed = True
+        for refresh in (render_review_examples, update_imitation_strategy_controls,
+                        refresh_learning_summary, update_ai_buttons, update_export_button):
+            try:
+                refresh()
+            except Exception:
+                failed = True
+        if failed:
+            status.set("Learning data was updated. Some controls could not refresh. Reopen the page.")
+        return not failed
+
+    @guard_learning_change
+    def remove_reviewed_examples():
         selected_ids = tuple(review_tree.selection())
         if not selected_ids:
             status.set("Select one or more examples to remove.")
-            return
+            return False
         try:
+            base = learning_replacement_snapshot()
             rebuilt = rebuild_after_removal(
                 review_examples, selected_ids, current_play_style=model,
                 current_temporal=temporal_policy,
             )
-        except (ValueError, RuntimeError, MemoryError) as error:
-            status.set(f"Retraining failed; existing models and examples were kept. {error}")
-            return
-        removed = tuple(item for item in review_examples if item.example_id in selected_ids)
-        ai_removed = sum(item.source_category == "reviewed_ai_annotation" for item in removed)
-        if not rebuilt.examples:
-            replacement_description = (
-                "the empty, untrained state; all training rows will be cleared and Imitate will be disabled"
-            )
-        elif not rebuilt.play_style.ready:
-            replacement_description = (
-                "an untrained PlayStyle state; the remaining numeric examples will be kept and "
-                "PlayStyle Imitate will remain disabled"
-            )
-        else:
-            replacement_description = "the validated retrained model"
-        if not messagebox.askokcancel(
+            removed = tuple(item for item in review_examples if item.example_id in selected_ids)
+            ai_removed = sum(item.source_category == "reviewed_ai_annotation" for item in removed)
+            if not rebuilt.examples:
+                description = "the empty, untrained state. Imitate will be disabled."
+            elif not rebuilt.play_style.ready:
+                description = "an untrained PlayStyle. The remaining examples will be kept."
+            else:
+                description = "the retrained model."
+            confirmed = messagebox.askokcancel(
                 "Remove examples and retrain",
-                f"Remove {len(removed)} selected numeric row(s) and replace the local model(s) with "
-                f"{replacement_description}? "
-                f"{ai_removed} reviewed AI label(s) will be retracted. Existing review history remains in the session log.",
+                f"Remove {len(removed)} selected rows and replace the local models with {description} "
+                f"{ai_removed} reviewed AI labels will be retracted. The session review history remains.",
                 parent=root,
-        ):
-            status.set("Example removal cancelled; current models and rows were kept.")
-            return
-        if (teach_round_revision != base_revision or model is not base_model
-                or temporal_policy is not base_temporal_policy
-                or tuple(review_examples) != base_review_examples
-                or learning_model_row_snapshot(model) != base_model_rows):
-            status.set("Learning data changed during confirmation; removal was cancelled and the current rows were kept.")
-            return
-        if not stop_active_teach_supplement(
-                "Reviewed learning rows are changing; the active Teach supplement was stopped first."):
-            return
-        if (teach_round_revision != base_revision or model is not base_model
-                or temporal_policy is not base_temporal_policy
-                or tuple(review_examples) != base_review_examples
-                or learning_model_row_snapshot(model) != base_model_rows):
-            status.set("Learning data changed while Teach was stopping; removal was cancelled and the current rows were kept.")
-            return
-        model = rebuilt.play_style
-        temporal_policy = rebuilt.temporal
-        temporal_runtime_policy = (
-            TemporalPolicyAdapter(temporal_policy) if temporal_policy is not None else None
-        )
-        review_examples = rebuilt.examples
-        model_source = "Retrained from reviewed local examples"
-        model_source_category = aggregate_source_categories(
-            item.source_category for item in review_examples
-        )
-        invalidate_teach_round_state(
-            "Reviewed examples changed. Pending supplement plans and undo were invalidated."
-        )
-        if teach_controller is not None:
-            teach_controller.set_policy(model)
-        apply_selected_imitation_policy()
-        if ai_removed:
-            append_log_event(
-                f"AI review: user retracted {ai_removed} accepted training label(s); "
-                "the historical review record is retained for this session."
             )
-        render_review_examples()
-        refresh_learning_summary()
-        update_imitation_strategy_controls()
-        update_export_button()
-        status.set(format_example_removal_status(
-            len(removed), ai_removed, len(review_examples), model.ready,
-            temporal_policy is not None,
-        ))
+            if confirmed is not True:
+                status.set("Example removal cancelled. The current rows were kept.")
+                return False
+            category = aggregate_source_categories(item.source_category for item in rebuilt.examples)
+            install_prepared_learning_state(
+                base, replacement_model=rebuilt.play_style, replacement_temporal=rebuilt.temporal,
+                replacement_examples=rebuilt.examples, source="Retrained from reviewed local examples",
+                category=category,
+            )
+        except ControllerPolicyRollbackError:
+            status.set("The update could not be fully restored. Reopen the stopped controller or project.")
+            return False
+        except (ValueError, RuntimeError, TypeError, MemoryError) as error:
+            status.set("Example removal was not applied. " +
+                       _safe_configured_text(str(error), current_configured_secrets()))
+            return False
+        refreshed = refresh_committed_learning_state()
+        try:
+            if ai_removed:
+                append_log_event(
+                    f"AI review: user retracted {ai_removed} accepted training label(s). "
+                    "The historical review record remains in the session log."
+                )
+            if refreshed:
+                status.set(format_example_removal_status(
+                    len(removed), ai_removed, len(review_examples), model.ready,
+                    temporal_policy is not None,
+                ))
+        except Exception:
+            status.set("Examples were removed. The status could not refresh. Reopen the page.")
+        return True
 
     def game_demonstration_changed(updated, rows, source_category, *, completed,
                                    sample_sources=(), omitted_count=0, segment_starts=()):
@@ -7604,8 +7811,7 @@ def main(argv=None, *, _dpi_context_active=False):
                 f"Skipped {omitted_count} uncertain intervals."
             )
 
-    def load_review_examples(candidate):
-        nonlocal review_examples
+    def review_examples_for_candidate(candidate):
         if (hasattr(candidate, "play_style")
                 and hasattr(candidate, "temporal_policy")
                 and (hasattr(candidate, "visual_examples")
@@ -7634,10 +7840,7 @@ def main(argv=None, *, _dpi_context_active=False):
             source = (category,) * len(rows)
             temporal_indices = ()
             temporal_segments = ()
-        review_examples = examples_from_rows(
-            rows, source, temporal_indices, temporal_segments,
-        )
-        render_review_examples()
+        return examples_from_rows(rows, source, temporal_indices, temporal_segments)
 
     def update_ai_scope_summary():
         if frame is None or source_rect is None or source_label is None:
@@ -8622,9 +8825,8 @@ def main(argv=None, *, _dpi_context_active=False):
         )
         if any(name in visual_projects for name in names):
             raise RuntimeError("A visual project name is already in use")
-        planned_values = tuple(visual_projects) + names
         try:
-            visual_project_combo.configure(values=planned_values)
+            visual_project_combo.configure(values=tuple(visual_projects) + names)
             visual_projects.update(zip(names, projects))
             visual_project_number += len(projects)
             visual_project_var.set(names[0])
@@ -8632,22 +8834,27 @@ def main(argv=None, *, _dpi_context_active=False):
             visual_teach_consent.set(False)
             render_visual_examples()
             return names
-        except Exception:
-            for name in names:
-                visual_projects.pop(name, None)
-            visual_project_number = previous_number
-            visual_project = previous_project
-            visual_project_var.set(previous_name)
+        except Exception as error:
             try:
-                visual_project_combo.configure(values=tuple(visual_projects))
-                render_visual_examples()
-            except Exception:
-                pass
-            raise
+                _rollback_visual_import(
+                    names, previous_name, previous_project, previous_number, projects,
+                )
+            except Exception as restore_error:
+                raise ControllerPolicyRollbackError(
+                    "The visual project could not be fully restored. Reopen the project."
+                ) from restore_error
+            raise error
 
-    def _rollback_visual_import(names, previous_name, previous_project, previous_number):
+    def _rollback_visual_import(names, previous_name, previous_project, previous_number, projects):
         nonlocal visual_project, visual_project_number
-        for name in names:
+        owned = tuple(zip(names, projects))
+        if (any(name in visual_projects and visual_projects[name] is not project
+                for name, project in owned)
+                or visual_project_var.get() not in (previous_name, *names)
+                or not any(visual_project is project for project in (previous_project, *projects))
+                or visual_project_number not in (previous_number, previous_number + len(projects))):
+            raise RuntimeError("The visual project selection changed before restoration.")
+        for name, _project in owned:
             visual_projects.pop(name, None)
         visual_project_number = previous_number
         visual_project = previous_project
@@ -10419,90 +10626,56 @@ def main(argv=None, *, _dpi_context_active=False):
         dialog.bind("<Escape>", lambda _event: dialog.destroy())
         dialog.after(0, data_text.focus_set)
 
-    def replace_learning_model(candidate, path):
-        nonlocal model, model_source, model_source_category
-        nonlocal temporal_policy, temporal_runtime_policy
-        if not stop_active_teach_supplement(
-                "A learning package is replacing the current model; the active Teach supplement was stopped first."):
-            raise RuntimeError("The active Teach supplement could not be stopped before package replacement")
-        resolved_source = str(Path(path).resolve())
-
+    def replace_learning_model(candidate, path, base, *, projects=()):
         if (hasattr(candidate, "play_style")
                 and hasattr(candidate, "temporal_policy")
                 and (hasattr(candidate, "visual_examples")
                      or hasattr(candidate, "visual_projects"))):
             replacement_model = candidate.play_style
-            if replacement_model is None:
-                raise ValueError("A visual-only bundle cannot replace the active PlayStyle model")
             replacement_temporal = candidate.temporal_policy
-            replacement_category = candidate.provenance.source_category
+            category = candidate.provenance.source_category
         elif hasattr(candidate, "model") and hasattr(candidate, "temporal_model"):
             replacement_model = candidate.model
             replacement_temporal = candidate.temporal_model
-            replacement_category = candidate.source_category
+            category = candidate.source_category
         else:
             replacement_model = candidate
             replacement_temporal = None
-            replacement_category = getattr(candidate, "source_category", "unknown")
-        if type(replacement_category) is not str or replacement_category not in SOURCE_CATEGORIES:
-            replacement_category = "unknown"
-
-        def stop_and_clear_old_scope():
-            if teach_controller is not None:
-                teach_controller.stop("Learning package replaced; the in-app Teach round was stopped.")
-            if imitate_controller is not None:
-                imitate_controller.stop("Learning package replaced; the in-app Imitate round was stopped.")
-            clear("Learning package loaded. Select and allow a window again; preview and analysis stopped.")
-
-        model = confirmed_package_replacement(
-            model, replacement_model, True, stop_and_clear_old_scope,
-        )
-        temporal_policy = replacement_temporal
-        temporal_runtime_policy = (
-            TemporalPolicyAdapter(temporal_policy) if temporal_policy is not None else None
-        )
-        model_source = resolved_source
-        model_source_category = replacement_category
-        if teach_controller is not None:
-            teach_controller.set_policy(model)
-        load_review_examples(candidate)
-        apply_selected_imitation_policy()
-        update_imitation_strategy_controls()
-        refresh_learning_summary()
-        update_ai_buttons()
-        invalidate_teach_round_state(
-            "Learning data was replaced from a package. Pending supplement plans and undo were invalidated."
+            category = getattr(candidate, "source_category", "unknown")
+        if type(category) is not str or category not in SOURCE_CATEGORIES:
+            category = "unknown"
+        source = str(Path(path).resolve()) if replacement_model is not None else None
+        examples = review_examples_for_candidate(candidate) if replacement_model is not None else ()
+        install_prepared_learning_state(
+            base, replacement_model=replacement_model, replacement_temporal=replacement_temporal,
+            replacement_examples=examples, source=source, category=category,
+            projects=projects, clear_scope=True,
         )
 
+    @guard_learning_change
     def apply_learning_candidate(candidate, path):
-        """Confirm a validated v1-v7 project without flattening visual project boundaries."""
-        nonlocal model, temporal_policy, temporal_runtime_policy
-        nonlocal model_source, model_source_category, review_examples
-        nonlocal visual_project, visual_project_number
+        """Confirm and install a validated learning package once."""
+        base = learning_replacement_snapshot()
         is_visual_bundle = (
-            hasattr(candidate, "play_style")
-            and hasattr(candidate, "temporal_policy")
-            and (hasattr(candidate, "visual_examples")
-                 or hasattr(candidate, "visual_projects"))
+            hasattr(candidate, "play_style") and hasattr(candidate, "temporal_policy")
+            and (hasattr(candidate, "visual_examples") or hasattr(candidate, "visual_projects"))
             and hasattr(candidate, "provenance")
         )
+        projects = ()
         if is_visual_bundle:
             project_rows = visual_bundle_project_groups(candidate)
-            is_v7_bundle = hasattr(candidate, "visual_projects")
-            prepared_visual = (
-                _prepare_visual_project_import(project_rows) if is_v7_bundle
+            projects = (
+                _prepare_visual_project_import(project_rows) if hasattr(candidate, "visual_projects")
                 else _prepare_visual_import(project_rows[0]) if project_rows else ()
             )
-            visual_count = sum(len(rows) for rows in project_rows)
-            has_play_style = candidate.play_style is not None
-            if not has_play_style and not prepared_visual:
-                status.set("The visual bundle contains no importable PlayStyle or visual rows; current data was kept.")
+            if candidate.play_style is None and not projects:
+                status.set("The bundle contains no learning data to import.")
                 return False
             preview = format_learning_candidate_preview(
                 candidate, path, imitation_strategy.get(),
                 configured_secrets=current_configured_secrets(),
             )
-            if is_v7_bundle:
+            if hasattr(candidate, "visual_projects"):
                 confirmed = confirm_scrolled_preview(
                     tk, ttk, root, "Review validated v7 learning bundle", preview,
                 )
@@ -10510,112 +10683,42 @@ def main(argv=None, *, _dpi_context_active=False):
                 confirmed = messagebox.askokcancel(
                     "Review validated v6 learning bundle", preview, parent=root,
                 )
-            if not confirmed:
-                status.set(
-                    "Learning bundle import cancelled; models and examples were unchanged. "
-                    "Teaching consent was revoked before file access and preview remains paused."
-                )
-                return False
-            if _contains_configured_secret(
-                    [row.confirmed_label for rows in project_rows for row in rows],
-                    current_configured_secrets()):
-                status.set(
-                    "Learning bundle import stopped because a label matches configured sensitive data; "
-                    "current models and projects were kept."
-                )
-                return False
-            if not stop_active_teach_supplement(
-                    "A learning package is being applied; the active Teach supplement was stopped first."):
-                status.set("Learning bundle was not installed; current models and projects were kept.")
-                return False
-
-            old_model = model
-            old_temporal_policy = temporal_policy
-            old_temporal_runtime = temporal_runtime_policy
-            old_model_source = model_source
-            old_model_category = model_source_category
-            old_review_examples = review_examples
-            old_project_name = visual_project_var.get()
-            old_project = visual_project
-            old_project_number = visual_project_number
-            imported_names = ()
-            try:
-                if prepared_visual:
-                    imported_names = _install_visual_import(prepared_visual)
-                if has_play_style:
-                    replace_learning_model(candidate, path)
-                else:
-                    clear(
-                        "Visual-only bundle confirmed. The current PlayStyle and selected strategy were preserved; scope was revoked."
-                    )
-            except Exception as error:
-                if imported_names:
-                    try:
-                        _rollback_visual_import(
-                            imported_names, old_project_name, old_project, old_project_number,
-                        )
-                    except Exception:
-                        pass
-                model = old_model
-                temporal_policy = old_temporal_policy
-                temporal_runtime_policy = old_temporal_runtime
-                model_source = old_model_source
-                model_source_category = old_model_category
-                review_examples = old_review_examples
-                try:
-                    if teach_controller is not None:
-                        teach_controller.set_policy(model)
-                    render_review_examples()
-                    apply_selected_imitation_policy()
-                    update_imitation_strategy_controls()
-                    refresh_learning_summary()
-                    update_ai_buttons()
-                except Exception:
-                    pass
-                status.set(
-                    "Learning bundle was not installed; prior model and visual projects were kept. "
-                    "Capture and teaching remain stopped. "
-                    + _safe_configured_text(str(error), current_configured_secrets())
-                )
-                return False
-            if not has_play_style:
-                invalidate_teach_round_state(
-                    "Visual learning projects were loaded. Pending supplement plans and undo were invalidated."
-                )
+        else:
+            confirmed = messagebox.askokcancel(
+                "Replace local learning data",
+                format_learning_candidate_preview(candidate, path, imitation_strategy.get()),
+                parent=root,
+            )
+            if confirmed_learning_candidate(model, candidate, confirmed) is model:
+                confirmed = False
+        if confirmed is not True:
+            status.set("Learning ZIP load cancelled. The current learning data was kept.")
+            return False
+        if is_visual_bundle and _contains_configured_secret(
+                [row.confirmed_label for rows in project_rows for row in rows],
+                current_configured_secrets()):
+            status.set("A visual label contains configured sensitive data. The import was stopped.")
+            return False
+        try:
+            replace_learning_model(candidate, path, base, projects=projects)
+        except ControllerPolicyRollbackError:
+            status.set("The update could not be fully restored. Reopen the stopped controller or project.")
+            return False
+        except (OSError, ValueError, TypeError, MemoryError, RuntimeError) as error:
+            status.set("The learning package was not installed. " +
+                       _safe_configured_text(str(error), current_configured_secrets()))
+            return False
+        refreshed = refresh_committed_learning_state()
+        try:
             row_count = candidate.sample_count
             record_recent_project(path, row_count)
-            project_count = len(imported_names)
-            status.set(
-                f"Loaded v{candidate.provenance.package_version} bundle: {row_count} PlayStyle row(s), "
-                f"{len(candidate.temporal_indices)} temporal row(s), "
-                f"{visual_count} visual example(s) across {project_count} independent project(s). "
-                "The selected imitation strategy was not changed; no permissions were restored."
-            )
-            return True
-
-        preview = format_learning_candidate_preview(
-            candidate, path, imitation_strategy.get(),
-        )
-        confirmed = messagebox.askokcancel(
-            "Replace local learning data", preview, parent=root,
-        )
-        selected = confirmed_learning_candidate(model, candidate, confirmed)
-        if selected is model:
-            status.set(
-                "Learning ZIP load cancelled; current models and examples were kept. "
-                "Teaching consent was revoked before file access and preview remains paused."
-            )
-            return False
-        if not stop_active_teach_supplement(
-                "A learning package is being applied; the active Teach supplement was stopped first."):
-            status.set("Learning package was not applied; current models and examples were kept.")
-            return False
-        replace_learning_model(selected, path)
-        record_recent_project(model_source, model.sample_count)
-        status.set(
-            f"Loaded local PlayStyle package ({model.sample_count} samples). "
-            "The selected imitation strategy was not changed."
-        )
+            if refreshed:
+                status.set(
+                    f"Loaded {row_count} PlayStyle row(s) and {len(projects)} visual project(s). "
+                    "The selected strategy was kept. Select and authorize a window again to use it."
+                )
+        except Exception:
+            status.set("The learning data was loaded. The Recent list could not refresh.")
         return True
 
     def load_recent_project(entry):
@@ -10623,21 +10726,19 @@ def main(argv=None, *, _dpi_context_active=False):
             home_feedback.set("The learning project was not opened because capture could not be safely paused.")
             return
         try:
+            base = learning_replacement_snapshot()
             loaded = load_local_learning_package(entry["path"])
+            now = learning_replacement_snapshot()
+            if now[:2] != base[:2]:
+                raise RuntimeError("The learning data changed before the recent project was opened.")
             applied = apply_learning_candidate(loaded, entry["path"])
         except (OSError, ValueError, TypeError, MemoryError, RuntimeError):
-            home_feedback.set(
-                "The selected recent learning ZIP could not be loaded; no package was activated. "
-                "Any running preview remains paused; visual teaching must be selected and authorized again."
-            )
+            home_feedback.set("The recent project could not be loaded. Preview remains paused.")
             return
         if applied:
             home_feedback.set(f"Loaded {Path(entry['path']).name} from Recent learning projects.")
         else:
-            home_feedback.set(
-                "Learning ZIP load cancelled or contained no importable data; existing models were kept. "
-                "Preview remains paused and visual teaching consent must be granted again."
-            )
+            home_feedback.set("The recent project was not loaded. Preview remains paused.")
 
     def clear_reading_baseline(*, invalidate_pending=True):
         nonlocal reading_baseline, reading_baseline_scope
@@ -12254,6 +12355,7 @@ def main(argv=None, *, _dpi_context_active=False):
     def load_model(selected_path=None):
         if not prepare_learning_file_dialog():
             return
+        base = learning_replacement_snapshot()
         path = selected_path or filedialog.askopenfilename(
             parent=root, title="Load local learning ZIP",
             filetypes=[("ShadowPlayer learning ZIP", "*.zip")],
@@ -12266,7 +12368,13 @@ def main(argv=None, *, _dpi_context_active=False):
             )
             return
         try:
+            if learning_replacement_snapshot()[:2] != base[:2]:
+                status.set("The learning data changed while choosing a file. Open it again.")
+                return
             candidate = load_local_learning_package(path)
+            if learning_replacement_snapshot()[:2] != base[:2]:
+                status.set("The learning data changed while reading the file. Open it again.")
+                return
             apply_learning_candidate(candidate, path)
         except (OSError, ValueError, TypeError, MemoryError, RuntimeError):
             status.set(

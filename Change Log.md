@@ -1,5 +1,12 @@
 # Change Log
 
+## 2026-12-15 — Learning update transactions (#35 B24, development code only)
+
+- Prepare removal and ZIP import candidates before changing active learning data. Recheck the workspace, selection, model and controller state after confirmation and after stopping the previous round.
+- Verify controller and host policies before publishing the replacement. Restore affected controllers and visual projects when an update fails. Stop and disable a controller that cannot restore its prior policy.
+- Reindex temporal review rows after removal while preserving original gaps and segment boundaries. Keep the selected strategy and revoked permissions unchanged. Report display and Recent-list failures separately after a successful update.
+- Run the six focused offline test files with synthetic data. All 274 tests passed. Real Windows interaction, devices and games remain unverified. <!-- OpenAI-Codex -->
+
 ## 2026-12-15 — Completed Teach rows for comparisons (#35 B23, development code only)
 
 - Require an explicitly completed manual Teach round for comparison training and human holdout selection. Count interrupted, unrecorded and invalid completion states separately. Keep accepted AI rows in their existing mode groups.

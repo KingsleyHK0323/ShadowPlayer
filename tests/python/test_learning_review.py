@@ -2,6 +2,7 @@
 
 import sys
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src" / "python"))
@@ -232,6 +233,95 @@ class LearningReviewTests(unittest.TestCase):
             current_temporal=temporal,
         )
         self.assertIsNone(rebuilt.play_style.teach_quality)
+
+    def test_removal_reindexes_temporal_ledger_and_round_trips_v5(self):
+        from shadowplayer_worker.learning_package import (
+            load_learning_project_bytes, prepare_package_preview,
+        )
+
+        policy, temporal, original, _rows, _segments = self._models_and_examples()
+        original = tuple(replace(item, round_completed=True) for item in original)
+        original_rows = policy.recorded_samples()
+        original_checkpoint = temporal.to_dict()
+        cases = ((0,), (9,), (0, 1), (3, 4, 5), (1, 2, 3, 4))
+        for removed in cases:
+            with self.subTest(removed=removed):
+                selected = {original[index].example_id for index in removed}
+                rebuilt = rebuild_after_removal(
+                    original, selected, current_play_style=policy,
+                    current_temporal=temporal,
+                )
+                survivors = [item for item in original if item.example_id not in selected]
+                expected_segments = []
+                segment = -1
+                previous = None
+                for item in survivors:
+                    if (previous is None or item.temporal_order != previous.temporal_order + 1
+                            or item.temporal_segment != previous.temporal_segment):
+                        segment += 1
+                    expected_segments.append(segment)
+                    previous = item
+                self.assertEqual([item.temporal_order for item in rebuilt.examples],
+                                 list(range(len(survivors))))
+                self.assertEqual([item.temporal_segment for item in rebuilt.examples],
+                                 expected_segments)
+                self.assertEqual(rebuilt.temporal.to_dict()["segments"], expected_segments)
+                self.assertEqual([item.example_id for item in rebuilt.examples],
+                                 [item.example_id for item in survivors])
+                self.assertTrue(all(item.round_completed is True for item in rebuilt.examples))
+                plan = prepare_package_preview(
+                    rebuilt.play_style, source_category="manual_keyboard",
+                    consent_scope="this_local_export_only", temporal_policy=rebuilt.temporal,
+                    sample_sources=tuple(item.source_category for item in rebuilt.examples),
+                    temporal_indices=tuple(range(len(rebuilt.examples))),
+                )
+                loaded = load_learning_project_bytes(plan.data)
+                self.assertEqual(loaded.temporal_model.to_dict(), rebuilt.temporal.to_dict())
+                self.assertEqual(loaded.model.trained_samples(),
+                                 rebuilt.play_style.trained_samples())
+                trace = ((0.0, 10, 50), (0.05, 0, 50), (0.1, 10, 50))
+                rebuilt.temporal.reset()
+                loaded.temporal_model.reset()
+                self.assertEqual(tuple(rebuilt.temporal.observe(*row) for row in trace),
+                                 tuple(loaded.temporal_model.observe(*row) for row in trace))
+        self.assertEqual(policy.recorded_samples(), original_rows)
+        self.assertEqual(temporal.to_dict(), original_checkpoint)
+
+    def test_removing_non_temporal_row_preserves_temporal_boundaries(self):
+        policy, temporal, examples, _rows, _segments = self._models_and_examples()
+        row = (examples[-1].row[0], 20, 50, 1.0)
+        examples = append_reviewed_ai_example(examples, row, ai_mode="local")
+        rebuilt = rebuild_after_removal(
+            examples, {examples[-1].example_id}, current_play_style=policy,
+            current_temporal=temporal,
+        )
+        self.assertEqual(rebuilt.examples, examples[:-1])
+        self.assertEqual(rebuilt.temporal.to_dict(), temporal.to_dict())
+
+    def test_mixed_rows_and_repeated_removal_keep_original_temporal_gaps(self):
+        policy, temporal, examples, _rows, _segments = self._models_and_examples()
+        ai_row = (examples[-1].row[0] + 0.05, 20, 50, 1.0)
+        policy.record(*ai_row)
+        self.assertTrue(policy.train())
+        examples = append_reviewed_ai_example(examples, policy.recorded_samples()[-1], ai_mode="cloud")
+        first = rebuild_after_removal(
+            examples, {examples[4].example_id}, current_play_style=policy,
+            current_temporal=temporal,
+        )
+        second = rebuild_after_removal(
+            first.examples, {examples[5].example_id}, current_play_style=first.play_style,
+            current_temporal=first.temporal,
+        )
+        ai = second.examples[-1]
+        self.assertEqual(ai.ai_mode, "cloud")
+        self.assertIs(type(ai.row[3]), float)
+        self.assertIsNone(ai.temporal_order)
+        self.assertIsNone(ai.temporal_segment)
+        before, after = second.examples[3:5]
+        self.assertNotEqual(before.temporal_segment, after.temporal_segment)
+        self.assertEqual(after.temporal_order, before.temporal_order + 1)
+        self.assertEqual(second.temporal.to_dict()["segments"],
+                         [item.temporal_segment for item in second.examples[:-1]])
 
 
 if __name__ == "__main__":

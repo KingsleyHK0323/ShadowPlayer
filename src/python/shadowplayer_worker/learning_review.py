@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 if __package__:
     from .play_style import PlayStyle
@@ -170,12 +170,25 @@ def rebuild_after_removal(examples, selected_ids, *, current_play_style,
                 segment += 1
             segment_ids.append(segment)
             previous = item
+        # Derive boundaries from the original orders before publishing new orders.
+        temporal_mapping = {
+            item.example_id: (order, segment_ids[order])
+            for order, item in enumerate(temporal_rows)
+        }
         temporal_origin = temporal_rows[0].row[0]
         captured = [
             (item.row[0] - temporal_origin, item.row[1], item.row[2], item.row[3])
             for item in temporal_rows
         ]
         temporal = TemporalImitation.fit(captured, segment_ids)
+        if len(temporal.to_dict()["samples"]) != len(temporal_rows):
+            raise ValueError("Temporal rows could not be aligned after removal")
+        remaining = tuple(
+            replace(item, temporal_order=temporal_mapping[item.example_id][0],
+                    temporal_segment=temporal_mapping[item.example_id][1])
+            if item.example_id in temporal_mapping else item
+            for item in remaining
+        )
     elif current_temporal is not None:
         # Removing the final temporal example is a valid revocation, not a stale fallback.
         temporal = None

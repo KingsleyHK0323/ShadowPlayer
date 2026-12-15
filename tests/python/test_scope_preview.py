@@ -530,19 +530,14 @@ class ScopeTests(unittest.TestCase):
         self.assertLess(mirror_guard, invalidation)
 
         remove = nested["remove_reviewed_examples"]
-        self.assertGreater(
-            first_call_line(remove, "stop_active_teach_supplement"),
-            first_call_line(remove, "askokcancel"),
-        )
-        remove_text = ast.unparse(remove)
-        self.assertEqual(remove_text.count("teach_round_revision != base_revision"), 2)
-        self.assertEqual(remove_text.count("learning_model_row_snapshot(model)"), 3)
         self.assertLess(
-            first_call_line(remove, "stop_active_teach_supplement"),
-            min(node.lineno for node in ast.walk(remove)
-                if isinstance(node, ast.Assign)
-                and any(isinstance(target, ast.Name) and target.id == "model"
-                        for target in node.targets)),
+            first_call_line(remove, "askokcancel"),
+            first_call_line(remove, "install_prepared_learning_state"),
+        )
+        install = nested["install_prepared_learning_state"]
+        self.assertLess(
+            first_call_line(install, "stop_active_teach_supplement"),
+            first_call_line(install, "commit_learning_replacement"),
         )
 
         review = nested["review_ai"]
@@ -560,20 +555,15 @@ class ScopeTests(unittest.TestCase):
             first_call_line(file_preflight, "learning_io_preflight_actions"),
         )
         replace = nested["replace_learning_model"]
-        self.assertLess(
-            first_call_line(replace, "stop_active_teach_supplement"),
-            first_call_line(replace, "confirmed_package_replacement"),
-        )
+        self.assertIn("install_prepared_learning_state", ast.unparse(replace))
         candidate_apply = nested["apply_learning_candidate"]
         self.assertLess(
             first_call_line(candidate_apply, "askokcancel"),
-            first_call_line(candidate_apply, "stop_active_teach_supplement"),
+            first_call_line(candidate_apply, "replace_learning_model"),
         )
-        self.assertLess(
-            first_call_line(candidate_apply, "stop_active_teach_supplement"),
-            min(first_call_line(candidate_apply, "_install_visual_import"),
-                first_call_line(candidate_apply, "replace_learning_model")),
-        )
+        install = nested["install_prepared_learning_state"]
+        self.assertLess(first_call_line(install, "stop_active_teach_supplement"),
+                        first_call_line(install, "commit_learning_replacement"))
 
     def test_teach_round_ui_update_failure_does_not_escape_or_fake_data_failure(self):
         calls = []
@@ -699,8 +689,8 @@ class ScopeTests(unittest.TestCase):
         nested = {node.name: node for node in ast.walk(main)
                   if isinstance(node, ast.FunctionDef)}
         for name in (
-            "remove_reviewed_examples", "game_policy_changed", "game_quality_changed",
-            "game_demonstration_changed", "replace_learning_model", "load_visual_project",
+            "refresh_committed_learning_state", "game_policy_changed", "game_quality_changed",
+            "game_demonstration_changed", "load_visual_project",
             "capture_visual_example", "remove_visual_examples", "review_ai",
         ):
             self.assertTrue(any(
@@ -2030,58 +2020,32 @@ class ScopeTests(unittest.TestCase):
 
         apply_candidate = nested["apply_learning_candidate"]
         apply_calls = [node for node in ast.walk(apply_candidate) if isinstance(node, ast.Call)]
-        confirm_lines = sorted(
+        confirmations = sorted(
             node.lineno for node in apply_calls
             if isinstance(node.func, ast.Attribute) and node.func.attr == "askokcancel"
         )
-        self.assertEqual(len(confirm_lines), 2)
-        mutation_lines = sorted(
-            node.lineno for node in apply_calls
-            if (isinstance(node.func, ast.Name)
-                and node.func.id in ("replace_learning_model", "_install_visual_import"))
-            or (isinstance(node.func, ast.Name) and node.func.id == "clear")
-        )
-        self.assertEqual(len(mutation_lines), 4)
-        self.assertLess(confirm_lines[0], min(mutation_lines[:3]))
-        self.assertLess(confirm_lines[1], mutation_lines[3])
-        legacy_confirmation = next(
-            node for node in apply_calls
-            if isinstance(node.func, ast.Name)
-            and node.func.id == "confirmed_learning_candidate"
-        )
-        self.assertLess(confirm_lines[1], legacy_confirmation.lineno)
-        legacy_replace = max(
-            node.lineno for node in apply_calls
-            if isinstance(node.func, ast.Name) and node.func.id == "replace_learning_model"
-        )
-        self.assertLess(legacy_confirmation.lineno, legacy_replace)
-
+        self.assertEqual(len(confirmations), 2)
+        replacement = next(node.lineno for node in apply_calls
+                           if isinstance(node.func, ast.Name)
+                           and node.func.id == "replace_learning_model")
+        self.assertLess(max(confirmations), replacement)
+        self.assertTrue(any(isinstance(node.func, ast.Name)
+                            and node.func.id == "confirmed_learning_candidate"
+                            for node in apply_calls))
         replacement_function = nested["replace_learning_model"]
-        replacement_call = next(
-            node for node in ast.walk(replacement_function)
-            if isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Name)
-            and node.func.id == "confirmed_package_replacement"
-        )
-        self.assertEqual(len(replacement_call.args), 4)
-        self.assertIsInstance(replacement_call.args[3], ast.Name)
-        self.assertEqual(replacement_call.args[3].id, "stop_and_clear_old_scope")
-        cleanup = nested["stop_and_clear_old_scope"]
-        cleanup_calls = [node for node in ast.walk(cleanup) if isinstance(node, ast.Call)]
-        stop_lines = [node.lineno for node in cleanup_calls
-                      if isinstance(node.func, ast.Attribute) and node.func.attr == "stop"]
-        clear_lines = [node.lineno for node in cleanup_calls
-                       if isinstance(node.func, ast.Name) and node.func.id == "clear"]
-        self.assertEqual(len(stop_lines), 2)
-        self.assertEqual(len(clear_lines), 1)
-        self.assertLess(max(stop_lines), clear_lines[0])
-        ordered_actions = [
-            node.func.attr if isinstance(node.func, ast.Attribute) else node.func.id
-            for node in sorted(cleanup_calls, key=lambda item: item.lineno)
-            if isinstance(node.func, ast.Name) and node.func.id == "clear"
-            or isinstance(node.func, ast.Attribute) and node.func.attr == "stop"
-        ]
-        self.assertEqual(ordered_actions, ["stop", "stop", "clear"])
+        self.assertIn("install_prepared_learning_state", ast.unparse(replacement_function))
+        install = nested["install_prepared_learning_state"]
+        calls = [node for node in ast.walk(install) if isinstance(node, ast.Call)]
+        stop = next(node.lineno for node in calls
+                    if isinstance(node.func, ast.Attribute) and node.func.attr == "stop")
+        clear = next(node.lineno for node in calls
+                     if isinstance(node.func, ast.Name) and node.func.id == "clear")
+        commit = next(node.lineno for node in calls
+                      if isinstance(node.func, ast.Name)
+                      and node.func.id == "commit_learning_replacement")
+        self.assertLess(stop, clear)
+        self.assertLess(clear, commit)
+
 
     def test_scope_reading_output_panel_is_scrollable_and_has_no_duplicate_label(self):
         source_path = (
@@ -2204,13 +2168,16 @@ class ScopeTests(unittest.TestCase):
                            if isinstance(node, ast.Call)
                            and isinstance(node.func, ast.Attribute)
                            and node.func.attr == "askokcancel")
-        mutation_lines = [node.lineno for node in ast.walk(remove)
-                          if isinstance(node, ast.Assign)
-                          and any(isinstance(target, ast.Name)
-                                  and target.id in {"model", "temporal_policy", "review_examples"}
-                                  for target in node.targets)]
-        self.assertTrue(mutation_lines)
-        self.assertLess(confirm_line, min(mutation_lines))
+        install_line = min(node.lineno for node in ast.walk(remove)
+                           if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                           and node.func.id == "install_prepared_learning_state")
+        self.assertLess(confirm_line, install_line)
+        install = next(node for node in ast.walk(main)
+                       if isinstance(node, ast.FunctionDef)
+                       and node.name == "install_prepared_learning_state")
+        publish = next(node for node in ast.walk(install)
+                       if isinstance(node, ast.FunctionDef) and node.name == "publish")
+        self.assertTrue(any(isinstance(node, ast.Assign) for node in ast.walk(publish)))
         self.assertIn("empty, untrained state", source_path.read_text(encoding="utf-8"))
 
     def test_non_gui_shell_wires_routes_home_sections_and_settings_return(self):
@@ -3017,6 +2984,210 @@ class ScopeTests(unittest.TestCase):
         self.assertIs(record_only.model, model)
         self.assertEqual(record_only.examples, ())
         self.assertEqual(record_only.ledger.records[-1][1]["training_label_added"], False)
+
+    def test_learning_replacement_transaction_faults_and_stale_state(self):
+        from shadowplayer_worker.visual_play import EmbeddedPlayController
+
+        class Host:
+            def __init__(self, old, new, fault=None, restore_fault=False):
+                self.policy = old
+                self.old = old
+                self.new = new
+                self.fault = fault
+                self.restore_fault = restore_fault
+                self.calls = []
+
+            def replace(self, candidate):
+                self.calls.append(candidate)
+                if candidate is self.old and self.restore_fault:
+                    return False
+                if candidate is self.new:
+                    if self.fault == "before_false":
+                        return False
+                    if self.fault == "before_error":
+                        raise RuntimeError("synthetic failure")
+                    self.policy = candidate
+                    if self.fault == "after_false":
+                        return False
+                    if self.fault == "after_error":
+                        raise RuntimeError("synthetic failure")
+                    if self.fault == "wrong_host":
+                        self.policy = object()
+                    return candidate
+                self.policy = candidate
+                return candidate
+
+        def controller(host):
+            return EmbeddedPlayController(
+                None, "Teach", host.old, lambda *_: None, lambda *_: None,
+                host.replace, lambda: None, get_policy=lambda: host.policy,
+            )
+
+        for index in range(2):
+            for fault in ("before_false", "before_error", "after_false", "after_error", "wrong_host"):
+                with self.subTest(controller=index, fault=fault):
+                    hosts = [Host(object(), object()) for _ in range(2)]
+                    hosts[index].fault = fault
+                    controllers = [controller(host) for host in hosts]
+                    published = []
+                    with self.assertRaises(RuntimeError):
+                        scope_module.commit_learning_replacement(
+                            tuple((c, h.new) for c, h in zip(controllers, hosts)),
+                            is_current=lambda: True,
+                            publish=lambda: published.append(True),
+                        )
+                    self.assertEqual(published, [])
+                    for c, h in zip(controllers, hosts):
+                        self.assertIs(c.policy, h.old)
+                        self.assertIs(h.policy, h.old)
+
+        hosts = [Host(object(), object()) for _ in range(2)]
+        controllers = [controller(host) for host in hosts]
+        state = {"current": True, "projects": [], "published": False}
+
+        def install():
+            state["projects"].append("new")
+            state["current"] = False
+            return ("new",)
+
+        def rollback(names):
+            self.assertEqual(names, ("new",))
+            state["projects"].clear()
+
+        with self.assertRaises(RuntimeError):
+            scope_module.commit_learning_replacement(
+                tuple((c, h.new) for c, h in zip(controllers, hosts)),
+                is_current=lambda: state["current"], install=install, rollback=rollback,
+                publish=lambda: state.update(published=True),
+            )
+        self.assertEqual(state["projects"], [])
+        self.assertFalse(state["published"])
+        for c, h in zip(controllers, hosts):
+            self.assertIs(c.policy, h.old)
+            self.assertIs(h.policy, h.old)
+
+        state["current"] = True
+        scope_module.commit_learning_replacement(
+            tuple((c, h.new) for c, h in zip(controllers, hosts)),
+            is_current=lambda: state["current"],
+            install=lambda: ("new",), rollback=rollback,
+            publish=lambda: state.update(published=True),
+        )
+        self.assertTrue(state["published"])
+        for c, h in zip(controllers, hosts):
+            self.assertIs(c.policy, h.new)
+            self.assertIs(h.policy, h.new)
+
+    def test_prepared_learning_install_uses_current_state_and_selected_strategy(self):
+        import textwrap
+        from shadowplayer_worker.play_style import PlayStyle
+        from shadowplayer_worker.visual_play import EmbeddedPlayController
+
+        source = Path(scope_module.__file__).read_text(encoding="utf-8")
+        module = ast.parse(source)
+        main = next(n for n in module.body if isinstance(n, ast.FunctionDef) and n.name == "main")
+        names = ("learning_replacement_snapshot", "install_prepared_learning_state")
+        functions = [
+            next(n for n in ast.walk(main) if isinstance(n, ast.FunctionDef) and n.name == name)
+            for name in names
+        ]
+        wrapper = (
+            "def build():\n"
+            "    model = seed_model\n"
+            "    temporal_policy = temporal_runtime_policy = None\n"
+            "    review_examples = ()\n"
+            "    model_source = None\n"
+            "    model_source_category = 'unknown'\n"
+        )
+        wrapper += textwrap.indent("\n\n".join(ast.unparse(n) for n in functions), "    ")
+        wrapper += "\n    return learning_replacement_snapshot, install_prepared_learning_state, lambda: model\n"
+
+        for fault in (None, "page", "rows", "stop"):
+            with self.subTest(fault=fault):
+                old = PlayStyle()
+                new = PlayStyle()
+                hosts = [[old], [old]]
+                controllers = []
+                for host in hosts:
+                    def replace_policy(candidate, host=host):
+                        host[0] = candidate
+                        return candidate
+
+                    controllers.append(EmbeddedPlayController(
+                        None, "Teach", old, lambda *_: None, lambda *_: None,
+                        replace_policy, lambda: None, get_policy=lambda host=host: host[0],
+                    ))
+                project = SimpleNamespace(examples=())
+                namespace = vars(scope_module).copy()
+                namespace.update(
+                    seed_model=old, teach_controller=controllers[0], imitate_controller=controllers[1],
+                    visual_projects={"Visual project 1": project}, visual_project=project,
+                    visual_project_number=1, visual_project_var=SimpleNamespace(get=lambda: "Visual project 1"),
+                    ai_reviews=SimpleNamespace(records=()), teach_round_revision=2,
+                    pending_teach_outcome=None, pending_teach_plan=None, pending_teach_stale=False,
+                    teach_round_undo_token=None, teach_round_undo_revision=None,
+                    teach_round_undo_metadata=None, teach_round_temporal_selected=False,
+                    teach_round_comparison_baseline=None, active_page="learning_data",
+                    imitation_strategy=SimpleNamespace(get=lambda: "PlayStyle"),
+                    learning_tabs=SimpleNamespace(select=lambda: "learning"),
+                    review_tree=SimpleNamespace(selection=lambda: ()),
+                    ai_controller_sync_active=[False], ai_controller_sync_failed=[False],
+                    ai_controller_sync_quality=[None], teach_round_policy_sync=[False],
+                    stop_active_practice=lambda *_: None, clear=lambda *_: True,
+                )
+
+                def stop_supplement(_reason):
+                    if fault == "stop":
+                        namespace["active_page"] = "monitor"
+                    return True
+
+                namespace["stop_active_teach_supplement"] = stop_supplement
+                exec(compile(wrapper, "<synthetic learning callback>", "exec"), namespace)
+                snapshot, install, current_model = namespace["build"]()
+                base = snapshot()
+                if fault == "page":
+                    namespace["active_page"] = "monitor"
+                if fault == "rows":
+                    old.record(0.0, 1, 50, 1)
+                kwargs = dict(
+                    replacement_model=new, replacement_temporal=None, replacement_examples=(),
+                    source="Synthetic", category="unknown", clear_scope=True,
+                )
+                if fault:
+                    with self.assertRaises(RuntimeError):
+                        install(base, **kwargs)
+                    self.assertIs(current_model(), old)
+                    self.assertTrue(all(host[0] is old for host in hosts))
+                else:
+                    install(base, **kwargs)
+                    self.assertIs(current_model(), new)
+                    self.assertTrue(all(host[0] is new for host in hosts))
+
+    def test_learning_replacement_restore_failure_disables_only_affected_controller(self):
+        from shadowplayer_worker.visual_play import EmbeddedPlayController
+
+        old, new = object(), object()
+        host = [old]
+        stopped = []
+
+        def replace_policy(candidate):
+            if candidate is old:
+                return False
+            host[0] = candidate
+            return candidate
+
+        controller = EmbeddedPlayController(
+            None, "Teach", old, lambda *_: None, stopped.append, replace_policy,
+            lambda: None, get_policy=lambda: host[0],
+        )
+        with self.assertRaises(ControllerPolicyRollbackError):
+            scope_module.commit_learning_replacement(
+                ((controller, new),), is_current=lambda: True,
+                install=lambda: (_ for _ in ()).throw(RuntimeError("synthetic failure")),
+                publish=lambda: self.fail("An uninstalled update was published"),
+            )
+        self.assertTrue(controller._policy_transaction_failed)
+        self.assertTrue(stopped)
 
     def test_controller_policy_rollback_disables_failed_controller_and_restores_others(self):
         class FakeController:
