@@ -4161,6 +4161,7 @@ class ScopeTests(unittest.TestCase):
                         reading_baseline_captured_at_ms=None, preview_running=False,
                         current_reading_scope_key=lambda: ("synthetic",),
                         status=Mock(), ai_text=Mock(), analysis_text=Mock(), update_ai_buttons=Mock(),
+                        clear_location_preview=Mock(), refresh_ai_location_choices=Mock(),
                         root=SimpleNamespace(after=lambda *_a: "timer", after_cancel=lambda *_a: None),
                         authorized_source_is_current=lambda *_a: True, clear=Mock(),
                         Thread=Scheduled, MultimodalClient=lambda config: MultimodalClient(config, transport),
@@ -5165,6 +5166,7 @@ class BarMeasurementCallbackSafetyTests(unittest.TestCase):
     bar_measurement_status = FakeVar("Old reading: 42 px")
     status = FakeVar()
     cancel_bar_measurement_gesture = lambda: None
+    clear_location_preview = lambda: None
     foreground_scope_is_current = lambda *_args: True
     monitor_frames = lambda *_args: None
     update_monitor_buttons = lambda: None
@@ -5344,6 +5346,110 @@ class TeachSamplingStatusTests(unittest.TestCase):
         from shadowplayer_worker.visual_play import format_teach_sampling_status
         self.assertEqual(format_teach_sampling_status(12, 9, 3),
                          "Observed 12 frames. Kept 9 learning rows. Skipped 3 uncertain intervals.")
+
+@unittest.skipIf(Image is None, "Synthetic image checks require Pillow")
+class ObservationLocationCallbackTests(unittest.TestCase):
+    def test_direct_script_uses_package_imports_without_starting_the_app(self):
+        source = Path(scope_module.__file__).read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        bootstrap = next(
+            node for node in tree.body if isinstance(node, ast.If)
+            and "__package__" in ast.unparse(node.test)
+            and "__main__" in ast.unparse(node.test)
+        )
+        paths = []
+        namespace = {
+            "__name__": "__main__", "__package__": None, "__file__": scope_module.__file__,
+            "sys": SimpleNamespace(path=paths), "Path": Path,
+        }
+        exec(compile(ast.Module(body=[bootstrap], type_ignores=[]), "<script bootstrap>", "exec"), namespace)
+        self.assertEqual(namespace["__package__"], "shadowplayer_worker")
+        self.assertEqual(paths, [str(Path(scope_module.__file__).resolve().parents[1])])
+
+    def test_local_and_ai_preview_callbacks_revoke_changed_state(self):
+        import textwrap
+        from shadowplayer_worker import observation_locator as locator
+        from shadowplayer_worker.scope_reading import verify_scope_reading
+
+        source = Path(scope_module.__file__).read_text(encoding="utf-8")
+        module = ast.parse(source)
+        main = next(node for node in module.body if isinstance(node, ast.FunctionDef) and node.name == "main")
+        names = (
+            "clear_location_preview", "ai_location_fingerprint", "current_location_data",
+            "location_live_state", "open_location_preview", "check_location_preview",
+        )
+        callbacks = {node.name: node for node in ast.walk(main)
+                     if isinstance(node, ast.FunctionDef) and node.name in names}
+        self.assertEqual(set(callbacks), set(names))
+        body = "\n".join(textwrap.indent(ast.unparse(callbacks[name]), "    ") for name in names)
+        factory = (
+            "def factory():\n    location_display = None\n    location_revision = 0\n"
+            + body + "\n    return locals()\n"
+        )
+        views = {}
+        for key in ("screen", "monitor_ai", "ai"):
+            choice, picture, message = Mock(), Mock(), Mock()
+            choice.current.return_value = 0
+            views[key] = {"selector": choice, "picture": picture, "message": message, "rows": ()}
+        selected = Mock()
+        selected.selection.return_value = ("1",)
+        item = SimpleNamespace(slot=1, pixel_region=(10, 10, 30, 20),
+                               review_status="supported", model_status="supported",
+                               confirmed_label="ready", support_count=2)
+        snapshot = SimpleNamespace(frame_size=(100, 50), masks=(), items=(item,))
+        verification = verify_scope_reading(
+            (SimpleNamespace(text="Visible", language="en", bounds=(0.1, 0.2, 0.2, 0.2),
+                             confidence=0.95, value=None),), (),
+            source_size=(100, 50), png_size=(20, 10), masks=(),
+        )
+        with Image.new("RGB", (100, 50), "blue") as frame:
+            state = {
+                "locator": locator, "location_session": locator.LocationSession(),
+                "location_views": views, "active_page": "monitor", "preview_running": False,
+                "frame": frame, "visual_frame_id": 1, "visual_frame_captured_at_ms": 10,
+                "visual_scope_generation": 1, "visual_scope_revision": 1,
+                "visual_scope_mode": "selected_window", "vision_masks": (),
+                "api": object(), "target": object(), "source_label": "test",
+                "authorized_source_is_current": lambda *_: True,
+                "screen_review_result_tree": selected, "screen_review_snapshots": [(snapshot, "context")],
+                "_screen_review_api": lambda: SimpleNamespace(FrameReviewSnapshot=type(snapshot)),
+                "_live_screen_review_context": lambda _: "context",
+                "screen_review_context_is_current": lambda a, b: a == b,
+                "validate_screen_review_snapshot": Mock(),
+                "ai_worker_busy": False, "ai_location_context": None,
+                "ai_visual_verification": verification,
+                "ai_inspection": SimpleNamespace(modality="vision"),
+                "ai_result_request_token": 1, "ai_config": object(),
+                "current_reading_scope_key": lambda: ("scope",),
+                "ImageTk": SimpleNamespace(PhotoImage=lambda _image: object()),
+            }
+            exec(compile(factory, "<synthetic location callbacks>", "exec"), state)
+            callbacks = state["factory"]()
+            callbacks["open_location_preview"]("screen")
+            self.assertTrue(views["screen"]["picture"].configure.called)
+            self.assertIn("Project region 1", views["screen"]["message"].set.call_args.args[0])
+            state["preview_running"] = True
+            callbacks["check_location_preview"]()
+            views["screen"]["picture"].configure.assert_called_with(image="")
+            state["preview_running"] = False
+            state["ai_location_context"] = callbacks["ai_location_fingerprint"]()
+            views["monitor_ai"]["rows"] = verification.observations
+            callbacks["open_location_preview"]("monitor_ai")
+            self.assertIn("Model-reported confidence", views["monitor_ai"]["message"].set.call_args.args[0])
+            state["ai_result_request_token"] = 2
+            callbacks["check_location_preview"]()
+            views["monitor_ai"]["picture"].configure.assert_called_with(image="")
+            state["ai_result_request_token"] = 1
+            callbacks["check_location_preview"]()
+            state["active_page"] = "ai_assist"
+            views["ai"]["rows"] = verification.observations
+            callbacks["open_location_preview"]("ai")
+            self.assertIn("Model-reported confidence", views["ai"]["message"].set.call_args.args[0])
+            state["authorized_source_is_current"] = lambda *_: False
+            callbacks["check_location_preview"]()
+            views["ai"]["picture"].configure.assert_called_with(image="")
+            self.assertEqual(frame.getpixel((0, 0)), (0, 0, 255))
+
 
 if __name__ == "__main__":
     unittest.main()

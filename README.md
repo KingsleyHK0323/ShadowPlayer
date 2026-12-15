@@ -135,6 +135,12 @@ In **Game Monitor**, select one already authorized window and choose **Use curre
 
 <!-- OpenAI-Codex -->
 
+#### Locate a reviewed result
+
+In **Game Monitor**, select one row under the local screen review results and choose **Locate on frame**. For a verified vision response, select a Text or Event observation beside the AI result and use the same button. The AI assist page also provides this preview. Choose **Close preview** when finished. The outline appears only on a temporary, read-only copy of the current paused, authorized frame. Small regions may use a closer view. The pixel coordinates refer to the original selected frame.
+
+The local result shows a confirmed label only when the local review supports it. Unknown, conflicting and manual-review results need your attention. AI confidence is reported by the model and may be incomplete or mistaken. Masked regions and text-only responses cannot be located. Changing the frame, selection, scope or page, resuming preview, or losing authorization closes the view. Locating a result does not capture another frame, send an image, save a file or accept a label. <!-- OpenAI-Codex -->
+
 #### Visual response pixel-boundary review
 
 Both read-only image interpretation and Signal Catch vision responses are checked against the exact selected crop and its current exclusion masks before display or review. Masked PNG preparation reapplies projected masks after each resize, and the preview hash and transmitted bytes come from the same prepared image. Any reported text or event box that touches a masked pixel rejects the entire response. Fully masked crops are rejected before confirmation. Signal Catch vision keeps the exact 480 × 300 image size and is rejected before confirmation if preparation changes those dimensions.

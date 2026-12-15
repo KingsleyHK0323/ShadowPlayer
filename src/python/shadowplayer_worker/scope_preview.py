@@ -29,6 +29,11 @@ from time import monotonic
 import uuid
 import webbrowser
 
+if __name__ == "__main__" and not __package__:
+    # Use the same package imports for the documented direct script entry.
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    __package__ = "shadowplayer_worker"
+
 if __package__:
     from .secret_redaction import redact_configured_secrets
     from .verified_storage import write_verified_exclusive
@@ -4225,6 +4230,7 @@ def main(argv=None, *, _dpi_context_active=False):
             BarRefusal, calibrate as calibrate_bar,
             measure as measure_bar, sample_bar,
         )
+        from . import observation_locator as locator
         from .human_input import format_quality_summary
         from .input_devices import InputDeviceSession, JOYSTICK_SOURCES
         from .learning_workspace_ui import LearningWorkspacePanel
@@ -4288,6 +4294,7 @@ def main(argv=None, *, _dpi_context_active=False):
             BarRefusal, calibrate as calibrate_bar,
             measure as measure_bar, sample_bar,
         )
+        import observation_locator as locator
         from human_input import format_quality_summary
         from input_devices import InputDeviceSession, JOYSTICK_SOURCES
         from learning_workspace_ui import LearningWorkspacePanel
@@ -4650,6 +4657,11 @@ def main(argv=None, *, _dpi_context_active=False):
     screen_review_project_signature = None
     screen_review_projects_by_slot = {}
     screen_review_updating_choices = False
+    location_session = locator.LocationSession()
+    location_views = {}
+    location_display = None
+    location_revision = 0
+    ai_location_context = None
     visual_export_tree = None
     visual_export_selection_status = tk.StringVar(
         master=root, value="No visual projects selected for the next general ZIP export.",
@@ -4958,6 +4970,31 @@ def main(argv=None, *, _dpi_context_active=False):
     status = tk.StringVar(value="Choose a window, then allow it to capture.")
     ttk.Label(center, textvariable=status, wraplength=720, justify="left").pack(anchor="w", pady=(5, 0))
 
+    def make_location_panel(parent, key, *, selector=False):
+        panel = ttk.Labelframe(parent, text="Locate a result on the frame", padding=5)
+        panel.columnconfigure(0, weight=1)
+        message = tk.StringVar(master=root, value="Select a reviewed result to locate it.")
+        view = {"panel": panel, "message": message, "rows": (), "selector": None}
+        location_views[key] = view
+        if selector:
+            choice = ttk.Combobox(panel, state="readonly", width=24)
+            choice.grid(row=0, column=0, sticky="ew", pady=2)
+            choice.bind("<<ComboboxSelected>>", lambda _event: clear_location_preview())
+            view["selector"] = choice
+        actions = ttk.Frame(panel, style="Panel.TFrame")
+        actions.grid(row=1, column=0, sticky="ew")
+        ttk.Button(actions, text="Locate on frame",
+                   command=lambda: open_location_preview(key)).pack(side="left", padx=(0, 4))
+        ttk.Button(actions, text="Close preview",
+                   command=lambda: clear_location_preview()).pack(side="left")
+        ttk.Label(panel, textvariable=message, wraplength=440, justify="left").grid(
+            row=2, column=0, sticky="ew", pady=3,
+        )
+        picture = ttk.Label(panel, anchor="center")
+        picture.grid(row=3, column=0, sticky="ew")
+        view["picture"] = picture
+        return panel
+
     screen_review_panel = ttk.Labelframe(
         center, text="Review taught regions in the current frame", padding=6,
     )
@@ -5062,6 +5099,9 @@ def main(argv=None, *, _dpi_context_active=False):
     screen_review_result_tree.grid(row=0, column=0, sticky="nsew")
     screen_review_result_scroll.grid(row=0, column=1, sticky="ns")
     screen_review_result_xscroll.grid(row=1, column=0, sticky="ew")
+    screen_location_panel = make_location_panel(screen_review_panel, "screen")
+    screen_location_panel.grid(row=8, column=0, columnspan=3, sticky="ew", pady=3)
+    screen_review_result_tree.bind("<<TreeviewSelect>>", lambda _event: clear_location_preview())
 
     ttk.Label(right, text="CONTROL / LEARNING LOG", style="Section.TLabel").pack(anchor="w")
     ttk.Label(right, text="Live status and review activity", style="Muted.TLabel").pack(anchor="w", pady=(2, 7))
@@ -5169,6 +5209,8 @@ def main(argv=None, *, _dpi_context_active=False):
     ai_result_text.pack(side="left", fill="both", expand=True)
     ai_result_scroll.configure(command=ai_result_text.yview)
     ai_result_scroll.pack(side="right", fill="y")
+    make_location_panel(right, "monitor_ai", selector=True).pack(fill="x", pady=3)
+    make_location_panel(ai_content, "ai", selector=True).pack(fill="x", pady=3)
     ttk.Label(ai_content, textvariable=status, wraplength=1180,
               justify="left").pack(anchor="w", pady=(8, 0))
 
@@ -7898,7 +7940,11 @@ def main(argv=None, *, _dpi_context_active=False):
         update_export_button()
 
     def invalidate_analysis():
+        nonlocal ai_location_context
         ai_review_epoch.invalidate()
+        clear_location_preview()
+        ai_location_context = None
+        refresh_ai_location_choices()
         nonlocal ai_inspection, ai_observation, ai_visual_verification, ai_reviewed, ai_worker_scope
         nonlocal ai_result_request_token, ai_active_mailbox, ai_worker_busy
         nonlocal ai_worker_token, ai_worker_after, ai_review_token
@@ -8020,6 +8066,7 @@ def main(argv=None, *, _dpi_context_active=False):
     def invalidate_screen_review(message, *, clear_selection=True, clear_history=True):
         nonlocal visual_scope_revision, screen_review_plan
         nonlocal screen_review_updating_choices
+        clear_location_preview()
         screen_review_plan = None
         visual_scope_revision += 1
         screen_review_confirmed.set(False)
@@ -8167,6 +8214,154 @@ def main(argv=None, *, _dpi_context_active=False):
             not preview_running and _visual_scope_is_current(require_region=False)
             and frame is not None and visual_frame_captured_at_ms is not None
         )
+
+    def clear_location_preview():
+        nonlocal location_display, location_revision
+        location_session.clear()
+        location_revision += 1
+        previous, location_display = location_display, None
+        if previous is not None:
+            view = location_views[previous["key"]]
+            try:
+                view["picture"].configure(image="")
+                view["message"].set("Preview closed. Select a reviewed result to locate it.")
+            except Exception:
+                pass
+            previous.pop("photo", None)
+
+    def ai_location_fingerprint():
+        return (
+            current_reading_scope_key(), visual_frame_id, visual_frame_captured_at_ms,
+            id(frame), id(ai_inspection), id(ai_visual_verification),
+            ai_result_request_token, id(ai_config),
+        )
+
+    def refresh_ai_location_choices():
+        rows = (
+            tuple(ai_visual_verification.observations)
+            if ai_location_context is not None and ai_visual_verification is not None else ()
+        )
+        for key in ("monitor_ai", "ai"):
+            view = location_views[key]
+            view["rows"] = rows
+            choice = view["selector"]
+            choice.configure(values=tuple(
+                f"{row.kind.title()} {row.index + 1}" for row in rows
+            ))
+            choice.set("")
+            modality = getattr(ai_inspection, "modality", None)
+            message = (
+                "Select an observation to locate it." if rows else
+                "Text-only requests have no image to locate." if modality == "text" else
+                "No usable image observations are available to locate."
+            )
+            view["message"].set(message)
+
+    def current_location_data(key):
+        if (key not in location_views or active_page not in ("monitor", "ai_assist")
+                or (key in ("screen", "monitor_ai") and active_page != "monitor")
+                or (key == "ai" and active_page != "ai_assist")
+                or preview_running or frame is None or visual_frame_captured_at_ms is None
+                or visual_scope_mode not in ("selected_window", "one_shot_region")
+                or not authorized_source_is_current(api, target, source_label)):
+            raise locator.LocatorError("stale")
+        if key == "screen":
+            selected = tuple(screen_review_result_tree.selection())
+            if len(selected) != 1 or not screen_review_snapshots:
+                raise locator.LocatorError("no_result")
+            snapshot, context = screen_review_snapshots[-1]
+            review_api = _screen_review_api()
+            if not isinstance(snapshot, review_api.FrameReviewSnapshot):
+                raise locator.LocatorError("stale")
+            if not screen_review_context_is_current(
+                    context, _live_screen_review_context(review_api)):
+                raise locator.LocatorError("stale")
+            validate_screen_review_snapshot(snapshot, context)
+            item = next((row for row in snapshot.items if str(row.slot) == selected[0]), None)
+            location = locator.screen_location(
+                snapshot, item, source_size=frame.size, masks=tuple(vision_masks),
+            )
+        else:
+            if getattr(ai_inspection, "modality", None) == "text":
+                raise locator.LocatorError("text_only")
+            if ai_visual_verification is None:
+                raise locator.LocatorError("no_result")
+            if not ai_visual_verification.observations:
+                raise locator.LocatorError("refused")
+            if (ai_worker_busy or ai_location_context is None
+                    or ai_location_context != ai_location_fingerprint()):
+                raise locator.LocatorError("stale")
+            view = location_views[key]
+            index = view["selector"].current()
+            if not 0 <= index < len(view["rows"]):
+                raise locator.LocatorError("no_result")
+            row = view["rows"][index]
+            location = locator.ai_location(
+                ai_visual_verification, row, modality=getattr(ai_inspection, "modality", None),
+                source_size=frame.size, masks=tuple(vision_masks),
+            )
+        binding = locator.LocationBinding(
+            active_page, visual_scope_generation, visual_scope_revision, visual_frame_id,
+            visual_frame_captured_at_ms, id(frame), tuple(frame.size), tuple(vision_masks),
+            location.result_identity, location_revision, location.kind, location.index,
+        )
+        return binding, location
+
+    def location_live_state(key):
+        try:
+            binding, _location = current_location_data(key)
+            return binding, True, True, True
+        except Exception:
+            return None, False, False, False
+
+    def open_location_preview(key):
+        nonlocal location_display
+        clear_location_preview()
+        view = location_views[key]
+        rendered = None
+        try:
+            binding, location = current_location_data(key)
+            ticket = location_session.begin(binding, authorized=True, paused=True, focused=True)
+            rendered = locator.render_current_location(
+                location_session, ticket, binding, frame, location,
+                current_state=lambda: location_live_state(key),
+                renderer=lambda image, item: locator.render_location(
+                    image, item, max_size=(270, 170) if key == "monitor_ai" else (640, 360),
+                ),
+            )
+            photo_copy = ImageTk.PhotoImage(rendered.image)
+            live, authorized, paused, focused = location_live_state(key)
+            if not location_session.current(
+                    ticket, live, authorized=authorized, paused=paused, focused=focused):
+                raise locator.LocatorError("stale")
+            location_display = {"key": key, "ticket": ticket, "binding": binding, "photo": photo_copy}
+            view["picture"].configure(image=photo_copy)
+            view["message"].set(
+                locator.describe_location(location)
+                + (" The view is cropped to show the selected pixels." if rendered.partial else "")
+            )
+            live, authorized, paused, focused = location_live_state(key)
+            if not location_session.current(
+                    ticket, live, authorized=authorized, paused=paused, focused=focused):
+                raise locator.LocatorError("stale")
+        except Exception as error:
+            clear_location_preview()
+            message = str(error) if isinstance(error, locator.LocatorError) else (
+                "The location preview could not be displayed safely."
+            )
+            view["message"].set(message)
+        finally:
+            if rendered is not None:
+                rendered.close()
+
+    def check_location_preview():
+        if location_display is None:
+            return
+        live, authorized, paused, focused = location_live_state(location_display["key"])
+        if not location_session.current(
+                location_display["ticket"], live,
+                authorized=authorized, paused=paused, focused=focused):
+            clear_location_preview()
 
     def _screen_review_snapshot_secrets(snapshot):
         labels = [
@@ -9322,6 +9517,7 @@ def main(argv=None, *, _dpi_context_active=False):
             return
         if preview_running:
             return
+        clear_location_preview()
         cancel_bar_measurement_gesture()
         bar_measurement_generation += 1
         bar_measurement_state.clear_current_values()
@@ -10346,6 +10542,7 @@ def main(argv=None, *, _dpi_context_active=False):
             return
         if active_page == "learning_data" and not workspace_panel.confirm_pending_changes():
             return
+        clear_location_preview()
         previous_page = active_page
         ai_review_epoch.invalidate()
         if previous_page == "monitor" and page != "monitor":
@@ -12633,7 +12830,7 @@ def main(argv=None, *, _dpi_context_active=False):
     def poll_ai(mailbox, scope_generation, review_ticket):
         nonlocal ai_worker_busy, ai_worker_after, ai_inspection, ai_observation, ai_reviewed
         nonlocal ai_worker_scope, ai_active_mailbox, ai_worker_token, ai_result_request_token
-        nonlocal ai_visual_verification
+        nonlocal ai_visual_verification, ai_location_context
         request_token = mailbox.request_token
         if (ai_active_mailbox is not mailbox or ai_worker_token != request_token
                 or not session.accepts_result(scope_generation)):
@@ -12766,6 +12963,7 @@ def main(argv=None, *, _dpi_context_active=False):
         ai_visual_verification = verification
         ai_reviewed = False
         ai_result_request_token = request_token
+        result_page = active_page
         try:
             render_ai_result(
                 result, visual_verification=verification,
@@ -12800,6 +12998,20 @@ def main(argv=None, *, _dpi_context_active=False):
             return
         if ai_result_request_token != request_token:
             return
+        if (verification is not None and active_page == result_page
+                and ai_result_scope_is_current(
+                    session, scope_generation, api, request_target, target,
+                    request_source, source_label, frame, request_frame,
+                    tuple(source_rect) if source_rect is not None else None, request_rect,
+                    tuple(source_size) if source_size is not None else None, request_source_size,
+                    tuple(vision_masks), request_masks, ai_config, request_config,
+                )
+                and visual_frame_id == request_frame_id
+                and visual_frame_captured_at_ms == request_frame_captured_at_ms):
+            ai_location_context = ai_location_fingerprint()
+        else:
+            ai_location_context = None
+        refresh_ai_location_choices()
         if getattr(result, "modality", None) == "scope_reading":
             try:
                 status.set("Read-only vision response received. Check the text and region descriptions; completeness is not guaranteed. No action was proposed or executed.")
@@ -12816,6 +13028,7 @@ def main(argv=None, *, _dpi_context_active=False):
         nonlocal ai_worker_scope, ai_active_mailbox, ai_request_serial, ai_result_request_token
         nonlocal reading_baseline, reading_baseline_scope
         nonlocal reading_baseline_frame_id, reading_baseline_captured_at_ms
+        nonlocal ai_location_context
         if active_page not in ("monitor", "ai_assist"):
             status.set("Open Game Monitor or AI assist to review a request.")
             return
@@ -12852,6 +13065,9 @@ def main(argv=None, *, _dpi_context_active=False):
                     pass
                 status.set("No vision request was prepared because the selected crop has no valid unmasked pixels.")
                 return
+        clear_location_preview()
+        ai_location_context = None
+        refresh_ai_location_choices()
         previous_inspection = ai_inspection
         previous_observation = ai_observation
         previous_reviewed = ai_reviewed
@@ -14125,6 +14341,8 @@ def main(argv=None, *, _dpi_context_active=False):
         if target is not None or frame is not None:
             if not authorized_source_is_current(api, target, source_label):
                 clear("ShadowPlayer lost foreground focus or the selected source changed; scope was cleared.")
+                return
+        check_location_preview()
 
     scope_check_loop = ScopeCheckLoop(
         root.after, root.after_cancel,

@@ -1,5 +1,11 @@
 # Change Log
 
+## 2026-12-15 — Read-only result locations (#35 B27, development code only)
+
+- Add a local location preview for one selected screen review region or verified AI vision observation. Show source pixel bounds and the applicable review status. Use a temporary masked copy with a closer view for small regions.
+- Close the preview when the frame, selection, page or authorization changes. Keep the main canvas, capture, requests and saved files unchanged. Text-only results have no image location.
+- Cover geometry, masks, stale callbacks and preview cleanup with synthetic offline tests. Windows rendering and real game behavior remain unverified. <!-- OpenAI-Codex -->
+
 ## 2026-12-15 — Local backup and learning ZIP checks (#35 B26, development code only)
 
 - Create general backups only at new local destinations outside the source folder. Stream ordinary files to a staged ZIP, verify the members and source snapshot, and publish without replacing an existing file.
