@@ -4410,9 +4410,57 @@ def format_teach_comparison_direction(direction):
     )
 
 
+def format_teach_timing_event(event):
+    """Describe a transition using its original observation rows."""
+    directions = {-1: "left", 0: "zero", 1: "right"}
+    kind = {"enter_zero": "enter zero", "leave_zero": "leave zero", "reverse": "direct reversal"}
+    label = f"{kind[event.kind]} {directions[event.before]} to {directions[event.after]}"
+    details = [f"{event.status} · {label}"]
+    if event.demonstration_row is not None:
+        details.append(f"demo row {event.demonstration_row} at {event.demonstration_time:.3f}s")
+    if event.prediction_row is not None:
+        details.append(f"prediction row {event.prediction_row} at {event.prediction_time:.3f}s")
+    if event.offset_seconds is not None and event.status != "exact":
+        delta = event.offset_seconds
+        timing = "late" if delta > 0 else "early" if delta < 0 else "same time"
+        details.append(f"{abs(delta):.3f}s {timing}")
+    if event.status in ("missed", "extra") and event.offset_seconds is None:
+        details.append("offset unknown")
+    if event.wrong_direction:
+        details.append("opposite direction for the same transition type")
+    if getattr(event, "different_transition", False):
+        details.append("different transition types at this pair")
+    return " · ".join(details)
+
+
+def format_teach_timing_summary(comparison):
+    labels = {
+        "play_style": "PlayStyle",
+        "temporal_imitation": "Temporal",
+        "fixed_dx_rule": "Fixed dx rule reference",
+    }
+    lines = [
+        "Same-round offline timing comparison. Each transition uses two adjacent observations.",
+        "Exact means the same direction change at the same pair. Missed and extra count unmatched transitions.",
+        "Offsets compare observation times only. Repeated matches or unknown gaps can make an offset unavailable.",
+        "Zero is an observed value. These times do not measure key duration, reaction time or cause.",
+    ]
+    for item in comparison.timing:
+        lines.append(
+            f"{labels[item.strategy]} ({item.model_status}) · "
+            f"{item.comparable_pairs} comparable pairs, {item.unknown_pairs} unknown pairs. "
+            f"Demonstrated {item.demonstration_events}, predicted {item.prediction_events}. "
+            f"Exact {item.exact}, missed {item.missed}, extra {item.extra}, "
+            f"undetermined {item.unknown} demonstrated transitions."
+        )
+    return "\n".join(lines)
+
+
 def format_teach_comparison_summary(comparison):
     """Build a bounded, denominator-explicit summary for the read-only Teach view."""
     lines = [
+        format_teach_timing_summary(comparison),
+        "",
         "Read-only comparison against the frozen model from before this Teach round.",
         "Predictions use each position before its demonstrated action is compared. This is not gameplay or a win rate. It is not an independent holdout.",
         "Seen means the exact dx/dy pose occurred in prior training rows. Repeated poses in this round are not independent test cases.",
@@ -6305,6 +6353,43 @@ def main(argv=None, *, _dpi_context_active=False):
             return "not scored"
         return "match" if result.direction_match else "mismatch"
 
+    def locate_teach_timing_deviation(window, strategy_index):
+        job = teach_round_comparison_job
+        if (job is None or job.get("window") is not window or job.get("phase") != "ready"
+                or not teach_round_comparison_job_is_current(job)):
+            return False
+        if strategy_index not in (0, 1, 2):
+            return False
+        item = job["comparison"].timing[strategy_index]
+        event = next((e for e in item.events if e.status in ("missed", "extra")), None)
+        if event is None:
+            event = next((e for e in item.events if e.status == "unknown"), None)
+        if event is None:
+            tree = job["tree"]
+            tree.selection_remove(*tree.selection())
+            if item.model_status == "unavailable":
+                message = "This strategy is unavailable. No timing comparison can be made."
+            elif not item.comparable_pairs:
+                message = "No comparable observation pairs are available for this strategy."
+            else:
+                message = "No timing difference was found in the comparable observation pairs."
+            job["status"].configure(text=message)
+            return False
+        row = event.prediction_row if event.status == "extra" else event.demonstration_row
+        tree = job["tree"]
+        iid = f"teach-comparison-{row}"
+        tree.selection_set(iid)
+        tree.focus(iid)
+        tree.see(iid)
+        tree.focus_set()
+        detail = format_teach_timing_event(event)
+        if item.model_status == "unavailable":
+            detail = f"This strategy is unavailable. {detail}"
+        elif not item.comparable_pairs:
+            detail = f"No comparable observation pairs are available. {detail}"
+        job["status"].configure(text=detail)
+        return True
+
     def close_teach_round_comparison(expected_window=None):
         if (expected_window is not None
                 and expected_window is not teach_round_comparison_window):
@@ -6360,6 +6445,7 @@ def main(argv=None, *, _dpi_context_active=False):
                     temporal.temporal_context or "—", teach_comparison_match(temporal), magnitudes[1],
                     teach_comparison_action(fixed), format_teach_comparison_reason(fixed.reason_code),
                     teach_comparison_match(fixed), magnitudes[2],
+                    *job["timing_cells"].get(row.row_number, ("", "", "")),
                 ))
             if batch_end < len(comparison.rows):
                 root.after(1, render_teach_round_comparison_rows, job, batch_end)
@@ -6403,6 +6489,15 @@ def main(argv=None, *, _dpi_context_active=False):
                 key = (row.dx, row.dy)
                 pose_counts[key] = pose_counts.get(key, 0) + 1
             job["pose_counts"] = pose_counts
+            timing_cells = {}
+            for index, summary in enumerate(comparison.timing):
+                for event in summary.events:
+                    row_number = (event.prediction_row if event.status == "extra"
+                                  else event.demonstration_row)
+                    cells = timing_cells.setdefault(row_number, ["", "", ""])
+                    label = format_teach_timing_event(event)
+                    cells[index] = f"{cells[index]} | {label}" if cells[index] else label
+            job["timing_cells"] = timing_cells
             job["headline"].configure(text=format_teach_comparison_headline(comparison))
             job["summary"].configure(state="normal")
             job["summary"].delete("1.0", "end")
@@ -6534,6 +6629,7 @@ def main(argv=None, *, _dpi_context_active=False):
                 "temporal_prediction", "temporal_reason", "temporal_context",
                 "temporal_match", "temporal_magnitude", "rule_prediction",
                 "rule_reason", "rule_match", "rule_magnitude",
+                "play_timing", "temporal_timing", "rule_timing",
             )
             tree = ttk.Treeview(detail_frame, columns=columns, show="headings", height=12)
             titles = (
@@ -6554,6 +6650,9 @@ def main(argv=None, *, _dpi_context_active=False):
                 ("rule_reason", "Reference reason", 115),
                 ("rule_match", "Reference direction", 125),
                 ("rule_magnitude", "Reference magnitude error", 155),
+                ("play_timing", "PlayStyle timing", 360),
+                ("temporal_timing", "Temporal timing", 360),
+                ("rule_timing", "Fixed rule timing", 360),
             )
             for name, title, width in titles:
                 tree.heading(name, text=title)
@@ -6569,6 +6668,16 @@ def main(argv=None, *, _dpi_context_active=False):
             ttk.Button(
                 actions, text="Cancel comparison",
                 command=lambda owner=window: close_teach_round_comparison(owner),
+            ).pack(side="left")
+            timing_choice = ttk.Combobox(
+                actions, state="readonly", width=19,
+                values=("PlayStyle", "Temporal", "Fixed dx rule"),
+            )
+            timing_choice.current(0)
+            timing_choice.pack(side="left", padx=(8, 2))
+            ttk.Button(
+                actions, text="Find first timing difference",
+                command=lambda owner=window: locate_teach_timing_deviation(owner, timing_choice.current()),
             ).pack(side="left")
             ttk.Label(
                 actions,

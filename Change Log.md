@@ -1,5 +1,11 @@
 # Change Log
 
+## 2026-12-15 — Teach timing comparison (#35 B36, development code only)
+
+- Compare adjacent transitions into zero, out of zero and directly between opposite directions for each frozen strategy.
+- Show exact, missed, extra and undetermined transitions with original row times. Find the first difference for the selected strategy.
+- Locate the earliest proven difference before an unknown transition. Explain unavailable comparisons and distinguish different transition types from opposite directions. Keep conflicts and exact matches separate when pairing offsets. <!-- OpenAI-Codex -->
+
 ## 2026-12-15 — Local patch shift review (#35 B35C, development code only)
 
 - Compare the central 16×16 px patch for one explicitly confirmed project across two authorized reviews. Limit the search to 8 px on each axis within the selected region.

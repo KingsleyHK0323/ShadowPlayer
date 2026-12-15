@@ -6323,6 +6323,100 @@ class VisualEvaluationCallbackTests(unittest.TestCase):
         self.assertIn("Not applicable", summary)
         self.assertIn("Untaught labels 1", summary)
 
+class TeachTimingNavigationTests(unittest.TestCase):
+    def test_first_difference_uses_current_window_and_rejects_stale_callbacks(self):
+        source = Path(scope_module.__file__).read_text(encoding="utf-8")
+        function = next(
+            node for node in ast.walk(ast.parse(source))
+            if isinstance(node, ast.FunctionDef) and node.name == "locate_teach_timing_deviation"
+        )
+        event = SimpleNamespace(
+            status="missed", demonstration_row=4, prediction_row=5,
+            demonstration_time=0.06, prediction_time=0.08, offset_seconds=0.02,
+            kind="leave_zero", before=0, after=1, wrong_direction=False,
+        )
+        window = object()
+        tree, status = Mock(), Mock()
+        tree.selection.return_value = ()
+        job = {
+            "window": window, "phase": "ready", "tree": tree, "status": status,
+            "comparison": SimpleNamespace(timing=(
+                SimpleNamespace(events=(event,), model_status="ready", comparable_pairs=2),
+            ) * 3),
+        }
+        env = {
+            "teach_round_comparison_job": job,
+            "teach_round_comparison_job_is_current": lambda item: item is job,
+            "format_teach_timing_event": scope_module.format_teach_timing_event,
+        }
+        exec(compile(ast.Module(body=[function], type_ignores=[]), "<timing callback>", "exec"), env)
+        locate = env["locate_teach_timing_deviation"]
+        self.assertFalse(locate(object(), 0))
+        self.assertFalse(locate(window, -1))
+        tree.assert_not_called()
+        self.assertTrue(locate(window, 0))
+        tree.selection_set.assert_called_once_with("teach-comparison-4")
+        tree.see.assert_called_once_with("teach-comparison-4")
+        self.assertIn("0.020s late", status.configure.call_args.kwargs["text"])
+        early_unknown = SimpleNamespace(
+            status="unknown", demonstration_row=2, prediction_row=None,
+            demonstration_time=0.02, prediction_time=None, offset_seconds=None,
+            kind="leave_zero", before=0, after=1, wrong_direction=False,
+        )
+        job["comparison"] = SimpleNamespace(timing=(
+            SimpleNamespace(events=(early_unknown, event), model_status="ready", comparable_pairs=2),
+        ) * 3)
+        self.assertTrue(locate(window, 0))
+        tree.selection_set.assert_called_with("teach-comparison-4")
+        job["comparison"] = SimpleNamespace(timing=(
+            SimpleNamespace(events=(early_unknown,), model_status="ready", comparable_pairs=0),
+        ) * 3)
+        self.assertTrue(locate(window, 0))
+        tree.selection_set.assert_called_with("teach-comparison-2")
+        self.assertIn("No comparable", status.configure.call_args.kwargs["text"])
+        exact = SimpleNamespace(status="exact")
+        job["comparison"] = SimpleNamespace(timing=(
+            SimpleNamespace(events=(exact, early_unknown), model_status="ready", comparable_pairs=1),
+        ) * 3)
+        self.assertTrue(locate(window, 0))
+        tree.selection_set.assert_called_with("teach-comparison-2")
+        cross = SimpleNamespace(**vars(early_unknown), different_transition=True)
+        text = scope_module.format_teach_timing_event(cross)
+        self.assertIn("different transition types", text)
+        self.assertNotIn("opposite direction", text)
+        job["comparison"] = SimpleNamespace(timing=(
+            SimpleNamespace(events=(early_unknown, event), model_status="ready", comparable_pairs=2),
+        ) * 3)
+        for model_status, pairs, message in (
+            ("unavailable", 0, "unavailable"),
+            ("ready", 0, "No comparable"),
+            ("ready", 2, "No timing difference"),
+        ):
+            job["comparison"] = SimpleNamespace(timing=(
+                SimpleNamespace(events=(), model_status=model_status, comparable_pairs=pairs),
+            ) * 3)
+            self.assertFalse(locate(window, 0))
+            self.assertIn(message, status.configure.call_args.kwargs["text"])
+        unknown = SimpleNamespace(
+            status="unknown", demonstration_row=3, prediction_row=None,
+            demonstration_time=0.04, prediction_time=None, offset_seconds=None,
+            kind="reverse", before=1, after=-1, wrong_direction=False,
+        )
+        job["comparison"] = SimpleNamespace(timing=(
+            SimpleNamespace(events=(unknown,), model_status="unavailable", comparable_pairs=0),
+        ) * 3)
+        self.assertTrue(locate(window, 0))
+        tree.selection_set.assert_called_with("teach-comparison-3")
+        self.assertIn("unavailable", status.configure.call_args.kwargs["text"])
+        self.assertIn("unknown", status.configure.call_args.kwargs["text"])
+        tree.reset_mock()
+        env["teach_round_comparison_job_is_current"] = lambda _item: False
+        self.assertFalse(locate(window, 0))
+        tree.selection_set.assert_not_called()
+        env["teach_round_comparison_job"] = None
+        self.assertFalse(locate(window, 0))
+
+
 if __name__ == "__main__":
     unittest.main()
 

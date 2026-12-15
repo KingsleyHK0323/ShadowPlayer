@@ -400,5 +400,124 @@ class FilteredComparisonTests(unittest.TestCase):
         self.assertEqual(result.rows[12].temporal.temporal_context, "gap_reset")
         self.assertFalse(result.rows[12].demonstrated_turn)
 
+class TimingComparisonTests(unittest.TestCase):
+    def compare(self, demo, prediction, *, sources=None, starts=()):
+        state = _state(_history(), predictor=lambda dx, _dy: (
+            (None, "insufficient_support") if prediction[int(dx)] is None
+            else (prediction[int(dx)], "supported")
+        ))
+        rows = tuple((i * 0.02, float(i), 50.0, action) for i, action in enumerate(demo))
+        outcome = _outcome(rows, sources=sources)
+        if starts:
+            outcome = replace(outcome, omitted_count=len(starts) - 1, segment_starts=starts)
+        return compare_teach_round(state, outcome)
+
+    def test_equal_totals_shifted_events_are_not_exact(self):
+        report = self.compare((0, 1, 1, 0, 0, -1), (0, 0, 1, 1, 0, 0))
+        timing = report.timing[0]
+        self.assertEqual((timing.demonstration_events, timing.prediction_events), (3, 2))
+        self.assertEqual((timing.exact, timing.missed, timing.extra), (0, 3, 2))
+        shifted = next(e for e in timing.events if e.status == "missed" and e.kind == "leave_zero"
+                       and e.after == 1)
+        self.assertEqual((shifted.demonstration_row, shifted.prediction_row), (2, 3))
+        self.assertAlmostEqual(shifted.offset_seconds, 0.02)
+
+    def test_same_totals_different_times_and_wrong_direction(self):
+        shifted = self.compare((0, 1, 1, 0), (0, 0, 1, 0)).timing[0]
+        self.assertEqual((shifted.demonstration_events, shifted.prediction_events), (2, 2))
+        self.assertEqual((shifted.exact, shifted.missed, shifted.extra), (1, 1, 1))
+        wrong = self.compare((0, 1, -1), (0, -1, 1)).timing[0]
+        self.assertEqual((wrong.exact, wrong.missed, wrong.extra), (0, 2, 2))
+        self.assertTrue(all(e.wrong_direction for e in wrong.events))
+        self.assertTrue(all(e.offset_seconds is None for e in wrong.events))
+
+    def test_unknown_long_zero_and_repeated_events(self):
+        report = self.compare((1, 0, 0, 0, -1, 0, 1, 0, 1),
+                              (1, None, 0, 0, -1, 0, 0, 1, 0))
+        timing = report.timing[0]
+        self.assertEqual(timing.unknown_pairs, 2)
+        self.assertEqual(timing.unknown, 1)
+        self.assertFalse(any(e.kind == "reverse" for e in timing.events))
+        repeated = self.compare((0, 1, 0, 1, 0, 0), (0, 0, 0, 0, 0, 1)).timing[0]
+        self.assertTrue(all(e.offset_seconds is None for e in repeated.events
+                            if e.kind == "leave_zero"))
+
+    def test_segments_sources_and_unavailable_do_not_bridge(self):
+        report = self.compare((1.0, -1.0, 1.0, -1.0, 1.0), (1, -1, 1, -1, 1),
+                              sources=("manual_pointer", "manual_pointer", "manual_keyboard",
+                                       "mixed", "mixed"), starts=(0, 1))
+        self.assertFalse(report.rows[1].demonstrated_turn)
+        self.assertEqual(report.timing[0].comparable_pairs, 0)
+        self.assertEqual(report.timing[0].unknown_pairs, 1)
+        rule = next(s for s in report.summaries if s.strategy == "fixed_dx_rule"
+                    and s.partition == "all")
+        self.assertEqual(rule.predicted_turn_count, 0)
+        self.assertEqual(report.timing[1].model_status, "unavailable")
+        self.assertEqual(report.timing[1].exact, 0)
+
+    def test_long_gap_and_duplicate_times_cannot_create_a_transition(self):
+        state = _state(_history(), predictor=lambda dx, _dy: (1 if dx < 1 else -1, "supported"))
+        rows = ((0.0, 0.0, 50.0, 1), (0.02, 0.0, 50.0, 1),
+                (0.20, 1.0, 50.0, -1), (0.22, 1.0, 50.0, -1))
+        report = compare_teach_round(state, _outcome(rows))
+        self.assertEqual(report.timing[0].comparable_pairs, 2)
+        self.assertEqual(report.timing[0].demonstration_events, 0)
+        self.assertEqual(report.timing[0].prediction_events, 0)
+        duplicate = (rows[0], (0.0, 1.0, 50.0, -1))
+        with self.assertRaises(ValueError):
+            compare_teach_round(state, _outcome(duplicate))
+
+    def test_first_difference_uses_actual_row_for_early_and_late_events(self):
+        for demo, prediction, expected in (
+            ((0, 1, 1), (0, 0, 1), (("missed", 2), ("extra", 3))),
+            ((0, 0, 1), (0, 1, 1), (("extra", 2), ("missed", 3))),
+        ):
+            with self.subTest(demo=demo):
+                events = self.compare(demo, prediction).timing[0].events
+                locations = tuple(
+                    (e.status, e.prediction_row if e.status == "extra" else e.demonstration_row)
+                    for e in events if e.status != "exact"
+                )
+                self.assertEqual(locations, expected)
+                offset = 0.02 if demo == (0, 1, 1) else -0.02
+                self.assertTrue(all(abs(e.offset_seconds - offset) < 1e-9
+                                    for e in events if e.status != "exact"))
+
+    def test_opposite_reversals_and_exact_barriers_do_not_pair_across(self):
+        reversed_events = self.compare((1, -1, 1), (-1, 1, -1)).timing[0].events
+        self.assertEqual(len(reversed_events), 4)
+        locations = tuple(
+            e.prediction_row if e.status == "extra" else e.demonstration_row
+            for e in reversed_events
+        )
+        self.assertEqual(locations, (2, 2, 3, 3))
+        self.assertTrue(all(e.wrong_direction for e in reversed_events))
+        self.assertTrue(all(e.offset_seconds is None for e in reversed_events))
+        events = self.compare((0, 1, 0, 1, 0, 0, 0), (0, 0, 0, 1, 0, 0, 1)).timing[0].events
+        leaves = [e for e in events if e.kind == "leave_zero"]
+        self.assertTrue(any(e.status == "exact" for e in leaves))
+        self.assertEqual({e.status for e in leaves}, {"exact", "missed", "extra"})
+        self.assertTrue(all(e.offset_seconds is None for e in leaves if e.status != "exact"))
+
+    def test_cross_kind_conflict_is_not_a_wrong_direction_or_timed_pair(self):
+        events = self.compare((-1, 0), (-1, 1)).timing[0].events
+        self.assertEqual({e.kind for e in events}, {"enter_zero", "reverse"})
+        self.assertEqual({e.status for e in events}, {"missed", "extra"})
+        self.assertTrue(all(not e.wrong_direction for e in events))
+        self.assertTrue(all(e.different_transition for e in events))
+        self.assertTrue(all(e.offset_seconds is None for e in events))
+        same_kind = self.compare((-1, 0), (1, 0)).timing[0].events
+        self.assertTrue(all(e.wrong_direction for e in same_kind))
+        self.assertTrue(all(not e.different_transition for e in same_kind))
+
+    def test_float_zero_and_cancel_preserve_frozen_predictions(self):
+        report = self.compare((-0.0, 0.5, -0.5, 0.0), (0.0, 0.5, -0.5, 0.0))
+        self.assertEqual((report.timing[0].exact, report.timing[0].missed), (3, 0))
+        state = _state(_history())
+        pending = _outcome(((0.0, 0.0, 50.0, 0),))
+        with self.assertRaises(TeachComparisonCancelled):
+            compare_teach_round(state, pending, cancelled=lambda: True)
+
+
 if __name__ == "__main__":
     unittest.main()

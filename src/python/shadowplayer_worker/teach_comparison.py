@@ -99,6 +99,41 @@ class TeachComparisonRow:
     play_style: StrategyResult
     temporal: StrategyResult
     fixed_dx_rule: StrategyResult
+    segment_start: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class TimingEvent:
+    """One adjacent direction transition and its conservative time association."""
+
+    kind: str
+    before: int
+    after: int
+    status: str
+    demonstration_row: int | None
+    prediction_row: int | None
+    demonstration_time: float | None
+    prediction_time: float | None
+    offset_seconds: float | None
+    wrong_direction: bool = False
+    different_transition: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class TimingSummary:
+    """Exact pair matches and unmatched events for one frozen strategy."""
+
+    strategy: StrategyName
+    model_status: ModelStatus
+    comparable_pairs: int
+    unknown_pairs: int
+    demonstration_events: int
+    prediction_events: int
+    exact: int
+    missed: int
+    extra: int
+    unknown: int
+    events: tuple[TimingEvent, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -138,6 +173,7 @@ class TeachComparison:
     temporal_status: Literal["ready", "unavailable"]
     rows: tuple[TeachComparisonRow, ...]
     summaries: tuple[StrategySummary, ...]
+    timing: tuple[TimingSummary, ...] = ()
 
 
 def _check_cancelled(cancelled: Callable[[], bool] | None) -> None:
@@ -207,7 +243,8 @@ def _strategy_result(
 
 def _same_continuous_segment(left: TeachComparisonRow, right: TeachComparisonRow) -> bool:
     return (
-        left.source_category == right.source_category
+        not right.segment_start
+        and left.source_category == right.source_category
         and 0 < right.timestamp - left.timestamp <= MAX_FRAME_GAP
     )
 
@@ -298,6 +335,7 @@ def _summary_for(
         right_direction = right_result.predicted_direction
         if (
             _same_continuous_segment(left, right)
+            and right.source_category != "mixed"
             and left_direction not in (None, 0)
             and right_direction not in (None, 0)
             and left_direction != right_direction
@@ -332,6 +370,103 @@ def _summary_for(
         predicted_pause_count=predicted_pause_count,
         predicted_turn_count=predicted_turn_count,
         reason_counts=tuple(sorted(reasons.items())),
+    )
+
+
+def _transition(before: int, after: int) -> tuple[str, int, int] | None:
+    if before == after:
+        return None
+    kind = "enter_zero" if after == 0 else "leave_zero" if before == 0 else "reverse"
+    return kind, before, after
+
+
+def _timing_for(
+    strategy: StrategyName,
+    rows: tuple[TeachComparisonRow, ...],
+    status: ModelStatus,
+    cancelled: Callable[[], bool] | None,
+) -> TimingSummary:
+    """Compare adjacent observations without crossing an unverified boundary."""
+    attribute = {
+        "play_style": "play_style",
+        "temporal_imitation": "temporal",
+        "fixed_dx_rule": "fixed_dx_rule",
+    }[strategy]
+    events: list[TimingEvent] = []
+    run: list[tuple[int, tuple[str, int, int] | None, tuple[str, int, int] | None]] = []
+    comparable = unknown_pairs = 0
+
+    def event(key, state, demo, prediction, wrong=False, different=False):
+        kind, before, after = key
+        d = rows[demo] if demo is not None else None
+        p = rows[prediction] if prediction is not None else None
+        return TimingEvent(
+            kind, before, after, state,
+            d.row_number if d else None, p.row_number if p else None,
+            d.timestamp if d else None, p.timestamp if p else None,
+            p.timestamp - d.timestamp if d and p else None, wrong, different,
+        )
+
+    def flush():
+        # Exact and simultaneous conflicting transitions are boundaries for
+        # offsets of the same kind. Never pair a conflict with another row.
+        demos = {}
+        predictions = {}
+        epochs = Counter()
+        for index, demo, prediction in run:
+            if demo is not None and prediction is not None:
+                if demo == prediction:
+                    events.append(event(demo, "exact", index, index))
+                else:
+                    same_kind = demo[0] == prediction[0]
+                    events.append(event(demo, "missed", index, None, same_kind, not same_kind))
+                    events.append(event(prediction, "extra", None, index, same_kind, not same_kind))
+                for kind in {demo[0], prediction[0]}:
+                    epochs[kind] += 1
+                continue
+            if demo is not None:
+                demos.setdefault((demo, epochs[demo[0]]), []).append(index)
+            if prediction is not None:
+                predictions.setdefault((prediction, epochs[prediction[0]]), []).append(index)
+        for key, indices in demos.items():
+            others = predictions.get(key, ())
+            paired = others[0] if len(indices) == len(others) == 1 else None
+            for index in indices:
+                events.append(event(key[0], "missed", index, paired))
+        for key, indices in predictions.items():
+            others = demos.get(key, ())
+            paired = others[0] if len(indices) == len(others) == 1 else None
+            for index in indices:
+                events.append(event(key[0], "extra", paired, index))
+        run.clear()
+
+    for index in range(1, len(rows)):
+        _check_cancelled(cancelled)
+        left, right = rows[index - 1], rows[index]
+        if not _same_continuous_segment(left, right):
+            flush()
+            continue
+        demo = _transition(left.demonstrated_direction, right.demonstrated_direction)
+        a = getattr(left, attribute).predicted_direction
+        b = getattr(right, attribute).predicted_direction
+        if right.source_category == "mixed" or a is None or b is None:
+            flush()
+            unknown_pairs += 1
+            if demo is not None:
+                events.append(event(demo, "unknown", index, None))
+            continue
+        comparable += 1
+        run.append((index, demo, _transition(a, b)))
+    flush()
+    events.sort(key=lambda item: (
+        item.prediction_row if item.status == "extra" else item.demonstration_row,
+        item.status,
+    ))
+    counts = Counter(item.status for item in events)
+    exact, missed, extra, unknown = (counts[key] for key in ("exact", "missed", "extra", "unknown"))
+    return TimingSummary(
+        strategy, status, comparable, unknown_pairs,
+        exact + missed + unknown, exact + extra, exact, missed, extra, unknown, tuple(events),
     )
 
 
@@ -525,6 +660,7 @@ def compare_teach_round(
         contiguous = (
             previous_raw is not None
             and row_number - 1 not in segment_starts
+            and source != "mixed"
             and source == previous_raw.source_category
             and 0 < timestamp - previous_raw.timestamp <= MAX_FRAME_GAP
         )
@@ -561,12 +697,21 @@ def compare_teach_round(
             play_style=_with_label(play, action),
             temporal=_with_label(temporal, action),
             fixed_dx_rule=_with_label(fixed, action),
+            segment_start=(row_number == 1 or row_number - 1 in segment_starts),
         )
         comparison_rows.append(labeled)
         previous_raw = labeled
 
     rows = tuple(comparison_rows)
     summaries = _build_summaries(rows, play_style_status, temporal_status)
+    timing = tuple(
+        _timing_for(strategy, rows, status, cancelled)
+        for strategy, status in (
+            ("play_style", play_style_status),
+            ("temporal_imitation", temporal_status),
+            ("fixed_dx_rule", "reference"),
+        )
+    )
     _check_cancelled(cancelled)
     return TeachComparison(
         schema=TEACH_COMPARISON_SCHEMA,
@@ -577,4 +722,5 @@ def compare_teach_round(
         temporal_status=temporal_status,
         rows=rows,
         summaries=summaries,
+        timing=timing,
     )
