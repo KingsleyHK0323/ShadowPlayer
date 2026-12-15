@@ -1,6 +1,7 @@
 """Offline consent, disclosure, and keyboard-dialog tests. OpenAI-Codex_beta_protocol."""
 
 import ast
+import copy
 import importlib
 import io
 import json
@@ -669,6 +670,137 @@ class DialogMockTests(unittest.TestCase):
 
 
 class AppWiringTests(unittest.TestCase):
+    def assert_ai_consent_contract(self, module):
+        """Check the request-specific consent boundary without opening a window."""
+        main = next(n for n in module.body if isinstance(n, ast.FunctionDef) and n.name == "main")
+        functions = {n.name: n for n in ast.walk(main) if isinstance(n, ast.FunctionDef)}
+        inspect = functions["inspect_with_ai"]
+
+        def expression(node, source):
+            return ast.dump(node) == ast.dump(ast.parse(source, mode="eval").body)
+
+        def call_named(node, name):
+            return [n for n in ast.walk(node) if isinstance(n, ast.Call)
+                    and (expression(n.func, name) if "." in name else
+                         isinstance(n.func, ast.Name) and n.func.id == name)]
+
+        def assignment(name):
+            matches = [n for n in ast.walk(inspect) if isinstance(n, ast.Assign)
+                       and isinstance(n.value, ast.Call)
+                       and any(isinstance(t, ast.Name) and t.id == name for t in n.targets)]
+            self.assertEqual(len(matches), 1, name)
+            return matches[0]
+
+        def guard(condition, start, end):
+            matches = [n for n in inspect.body if isinstance(n, ast.If)
+                       and start < n.lineno < end and expression(n.test, condition)
+                       and any(isinstance(s, ast.Return) for s in n.body)]
+            self.assertTrue(matches, condition)
+
+        prepare = assignment("prepared_request")
+        self.assertIsInstance(prepare.value, ast.Call)
+        self.assertIsInstance(prepare.value.func, ast.Attribute)
+        self.assertEqual(prepare.value.func.attr, "prepare_request")
+        review = assignment("request_review")
+        self.assertTrue(expression(review.value.func, "build_request_review"))
+        self.assertTrue(expression(review.value.args[0], "prepared_request"))
+        self.assertTrue(expression(review.value.args[1], "image_png"))
+        confirmed = assignment("confirmed")
+        self.assertTrue(expression(confirmed.value.func, "review_ai_request"))
+        self.assertTrue(expression(confirmed.value.args[1], "request_review"))
+        self.assertTrue(any(k.arg == "is_current" and expression(k.value, "review_is_current")
+                            for k in confirmed.value.keywords))
+        arms = call_named(inspect, "ai_send_gate.arm")
+        self.assertEqual(len(arms), 1)
+        arm = arms[0]
+        self.assertLess(prepare.lineno, review.lineno)
+        self.assertLess(review.lineno, confirmed.lineno)
+        self.assertLess(confirmed.lineno, arm.lineno)
+        guard("not authorized_source_is_current(api, target, source_label)", 0, prepare.lineno)
+        guard('ai_config.modality == "vision" and not vision_scope_reviewed.get()', 0, prepare.lineno)
+        guard("confirmed is not True", confirmed.lineno, arm.lineno)
+        guard("not request_scope_is_current()", confirmed.lineno, arm.lineno)
+        guard('request_config.modality == "vision" and not vision_scope_reviewed.get()',
+              confirmed.lineno, arm.lineno)
+
+        live_review = next(n for n in inspect.body
+                           if isinstance(n, ast.FunctionDef) and n.name == "review_is_current")
+        returns = [n for n in live_review.body if isinstance(n, ast.Return)]
+        self.assertEqual(len(returns), 1)
+        self.assertTrue(expression(returns[0].value,
+            'request_scope_is_current() and request_reading_reference_is_current() and '
+            '(request_config.modality != "vision" or vision_scope_reviewed.get() is True)'))
+        scope_check = next(n for n in inspect.body
+                           if isinstance(n, ast.FunctionDef) and n.name == "request_scope_is_current")
+        self.assertTrue(call_named(scope_check, "ai_review_epoch.current"))
+        self.assertTrue(call_named(scope_check, "ai_result_scope_is_current"))
+        transport = next(n for n in module.body
+                         if isinstance(n, ast.FunctionDef) and n.name == "authorize_ai_transport")
+        self.assertEqual(len(call_named(transport, "authorized_source_is_current")), 2)
+        self.assertEqual(len(call_named(transport, "gate.authorize")), 1)
+        send = next(n for n in ast.walk(inspect)
+                    if isinstance(n, ast.FunctionDef) and n.name == "request_once")
+        self.assertTrue(call_named(send, "mailbox.authorize_send"))
+        self.assertTrue(call_named(send, "authorize_ai_transport"))
+        self.assertTrue(call_named(send, "request_scope_is_current"))
+        self.assertTrue(call_named(send, "request_reading_reference_is_current"))
+        sends = call_named(send, "request_client.inspect")
+        self.assertEqual(len(sends), 1)
+        self.assertTrue(any(k.arg == "confirmed" and expression(k.value, "True")
+                            for k in sends[0].keywords))
+        self.assertTrue(any(k.arg == "prepared_request" and expression(k.value, "prepared_request")
+                            for k in sends[0].keywords))
+        self.assertTrue(any(k.arg == "authorize_send" for k in sends[0].keywords))
+
+        # Window selection, first-use notice and per-request vision consent stay separate.
+        allow = functions["allow"]
+        self.assertFalse(any(isinstance(n, ast.Name) and n.id == "vision_scope_reviewed"
+                             for n in ast.walk(allow)))
+        self.assertFalse(call_named(allow, "complete_notice_decision"))
+        self.assertFalse(call_named(allow, "ai_send_gate.arm"))
+        startup = next(n for n in main.body if isinstance(n, ast.If)
+                       and expression(n.test, "not notice_is_current(notice_path)"))
+        self.assertTrue(call_named(startup, "run_startup_notice"))
+        self.assertTrue(call_named(startup, "complete_notice_decision"))
+        self.assertTrue(any(isinstance(n, ast.If) and expression(n.test, "not accepted")
+                            and any(isinstance(s, ast.Return) for s in n.body)
+                            for n in startup.body))
+        self.assertTrue(any(isinstance(n, ast.Call) and expression(n.func, "ttk.Checkbutton")
+                            and any(k.arg == "variable" and expression(k.value, "vision_scope_reviewed")
+                                    for k in n.keywords) for n in ast.walk(main)))
+        self.assertTrue(any(isinstance(n, ast.Assign)
+                            and any(isinstance(t, ast.Name) and t.id == "vision_scope_reviewed"
+                                    for t in n.targets)
+                            and expression(n.value, "tk.BooleanVar(value=False)")
+                            for n in ast.walk(main)))
+        buttons = [n for n in ast.walk(main) if isinstance(n, ast.Call)
+                   and expression(n.func, "ttk.Button")
+                   and any(k.arg == "text" and expression(k.value, '"Allow selected window"')
+                           for k in n.keywords)]
+        self.assertEqual(len(buttons), 1)
+        self.assertTrue(any(k.arg == "command" and isinstance(k.value, ast.Lambda)
+                            and expression(k.value.body, "allow()") for k in buttons[0].keywords))
+
+    def test_ai_consent_contract_rejects_in_memory_mutations(self):
+        # OpenAI-Codex
+        path = (Path(__file__).resolve().parents[2] / "src" / "python"
+                / "shadowplayer_worker" / "scope_preview.py")
+        original = ast.parse(path.read_text(encoding="utf-8"))
+        for mutation in ("truthy_confirmation", "always_current"):
+            altered = copy.deepcopy(original)
+            inspect = next(n for n in ast.walk(altered)
+                           if isinstance(n, ast.FunctionDef) and n.name == "inspect_with_ai")
+            if mutation == "truthy_confirmation":
+                guard = next(n for n in inspect.body if isinstance(n, ast.If)
+                             and ast.unparse(n.test) == "confirmed is not True")
+                guard.test = ast.parse("confirmed is False", mode="eval").body
+            else:
+                live = next(n for n in inspect.body if isinstance(n, ast.FunctionDef)
+                            and n.name == "review_is_current")
+                live.body = [ast.Return(value=ast.Constant(value=True))]
+            with self.subTest(mutation=mutation), self.assertRaises(AssertionError):
+                self.assert_ai_consent_contract(altered)
+
     def test_notice_gate_precedes_windows_api_and_preference_loading(self):
         source_path = Path(__file__).resolve().parents[2] / "src" / "python" / "shadowplayer_worker" / "scope_preview.py"
         module = ast.parse(source_path.read_text(encoding="utf-8"))
@@ -688,9 +820,9 @@ class AppWiringTests(unittest.TestCase):
         self.assertEqual([url.rsplit("#", 1)[1] for _, url in notice.LEGAL_LINKS], [
             "app-terms", "app-privacy", "app-ip", "app-accessibility",
         ])
-        self.assertIn("messagebox.askokcancel(\"Confirm one AI request\"", (
-            Path(__file__).resolve().parents[2] / "src" / "python" / "shadowplayer_worker" / "scope_preview.py"
-        ).read_text(encoding="utf-8"))
+        module = ast.parse((Path(__file__).resolve().parents[2] / "src" / "python"
+                            / "shadowplayer_worker" / "scope_preview.py").read_text(encoding="utf-8"))
+        self.assert_ai_consent_contract(module)
         self.assertIn("text=\"Allow selected window\"", (
             Path(__file__).resolve().parents[2] / "src" / "python" / "shadowplayer_worker" / "scope_preview.py"
         ).read_text(encoding="utf-8"))

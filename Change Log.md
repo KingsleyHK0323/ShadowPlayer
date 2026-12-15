@@ -1,5 +1,10 @@
 # Change Log
 
+## 2026-12-15 — Request consent regression (#35 B35B, tests only)
+
+- Update the privacy wiring test to check the one-request review, current authorization and explicit confirmation. Add in-memory mutations that the test must reject.
+- Add targeted offline validation commands. Product behavior remains unchanged. <!-- OpenAI-Codex -->
+
 ## 2026-12-15 — Selected numeric example export (#35 B35A, development code only)
 
 - Add **Export selected examples…** to the numeric review table. Rebuild a separate PlayStyle copy from the selected verified rows in their original order.
