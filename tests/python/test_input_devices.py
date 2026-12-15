@@ -819,5 +819,49 @@ class InputDeviceTests(unittest.TestCase):
         self.assertFalse(calls.intersection(forbidden))
 
 
+class TeachControlEvidenceTests(unittest.TestCase):
+    def test_touch_conflict_survives_combining_and_clears_on_release(self):
+        from unittest.mock import patch
+        for right, expected in ((25, 0.0), (40, 0.8)):
+            with self.subTest(right=right), patch.object(devices.time, "monotonic", return_value=1.0):
+                session = devices.InputDeviceSession()
+                session.configure((devices.SOURCE_TOUCHSCREEN,))
+                session.poll(focused=True, paddle_x=50, canvas_width=100)
+                session.receive_pointer(devices.PointerInput("touch", 1, 25, 10, True))
+                session.receive_pointer(devices.PointerInput("touch", 2, 50 + right, 10, True))
+                self.assertTrue(session.last_pointer_conflict)
+                self.assertAlmostEqual(session.last_control_value, expected)
+                self.assertAlmostEqual(session.poll(focused=True, paddle_x=50, canvas_width=100), expected)
+                self.assertTrue(session.last_pointer_conflict)
+                session.receive_pointer(devices.PointerInput("touch", 1, 0, 0, False, phase="up"))
+                self.assertFalse(session.last_pointer_conflict)
+                session.receive_pointer(devices.PointerInput("touch", 3, 60, 10, True))
+                self.assertFalse(session.last_pointer_conflict)
+                session.receive_pointer(devices.PointerInput("touch", 4, 20, 10, True, pressure=0.0))
+                self.assertFalse(session.last_pointer_conflict)
+                session.stop()
+                self.assertFalse(session.last_pointer_conflict)
+
+    def test_single_source_reversal_is_not_simultaneous_conflict(self):
+        history = devices.TimedControlHistory()
+        source = devices.SOURCE_SHARED_POINTER
+        for timestamp, value in ((1, -0.5), (2, 0.75), (3, 0.0)):
+            mask, present = __import__(
+                "shadowplayer_worker.visual_play", fromlist=["_continuous_input_evidence"]
+            )._continuous_input_evidence(((source, value),))
+            history.record(timestamp, value, (source,),
+                           active_sources=(source,) if value else (),
+                           continuous_directions=mask, continuous_present=present)
+        self.assertEqual(history.teach_evidence_between(1, 2), (3, True, 1, False))
+        self.assertEqual(history.teach_evidence_between(2, 3), (2, True, 2, False))
+        self.assertEqual(history.at_snapshot(2), (0.75, frozenset((source,)), frozenset((source,))))
+        history.record(4, 0.0, (source, "Game controller"), active_sources=(source, "Game controller"),
+                       continuous_directions=3, continuous_present=True)
+        self.assertTrue(history.teach_evidence_between(3, 4)[3])
+        for mask, present in ((True, True), (4, True), (1, False), (0, 1)):
+            with self.subTest(mask=mask, present=present), self.assertRaises(ValueError):
+                history.record(5, 0, (source,), continuous_directions=mask,
+                               continuous_present=present)
+
 if __name__ == "__main__":
     unittest.main()

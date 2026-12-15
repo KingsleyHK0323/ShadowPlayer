@@ -1245,5 +1245,121 @@ class CaptureWorkerTests(unittest.TestCase):
         worker.invalidate()
 
 
+class TeachLabelEvidenceTests(unittest.TestCase):
+    def test_advance_receives_aligned_action_once_for_all_teach_routes(self):
+        from shadowplayer_worker.human_input import HumanInputTimeline
+        for route in ("standalone", "ordinary", "supplement"):
+            for label, captured, expected in (((1, "manual_keyboard"), 0.0, 1),
+                                              ((-0.5, "manual_pointer"), 0.75, -0.5),
+                                              ((0.0, "manual_pointer"), 1.0, 0.0),
+                                              (None, -0.25, -0.25), (None, None, 0)):
+                with self.subTest(route=route, label=label):
+                    game = Mock()
+                    play._advance_teach_step(game, label, captured, 0.025)
+                    game.advance.assert_called_once_with(expected, 0.025)
+                    self.assertIs(type(game.advance.call_args.args[0]), type(expected))
+        timeline = HumanInputTimeline()
+        timeline.activate()
+        timeline.sample(1.0, 0, 100)
+        timeline.record_key("Right", True, 1.01)
+        timeline.record_key("Right", False, 1.02)
+        game = Mock()
+        for timestamp in (1.03, 1.05):
+            aligned = timeline.sample(timestamp, 0, 100)
+            label = play._teach_sample_label(aligned, None, ("Keyboard",), (), 0, False, 0)
+            play._advance_teach_step(game, label, None, 0.025)
+        self.assertEqual([call.args[0] for call in game.advance.call_args_list], [1, 0])
+        tree = ast.parse(Path(play.__file__).read_text(encoding="utf-8"))
+        tick = next(node for node in ast.walk(tree)
+                    if isinstance(node, ast.FunctionDef) and node.name == "tick")
+        self.assertTrue(any(isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                            and node.func.id == "_advance_teach_step" for node in ast.walk(tick)))
+
+    def test_touch_conflict_skips_labels_for_both_teach_routes(self):
+        aligned = SimpleNamespace(action=0, ambiguous_short_press_interval_skipped=False)
+        for combined in (0.0, 0.5, -0.5):
+            with self.subTest(combined=combined):
+                directions, present = play._continuous_input_evidence(
+                    ((devices.SOURCE_TOUCHSCREEN, combined),), pointer_conflict=True)
+                self.assertEqual(directions, 3)
+                self.assertIsNone(play._teach_sample_label(
+                    aligned, combined, (devices.SOURCE_TOUCHSCREEN,),
+                    (devices.SOURCE_TOUCHSCREEN,), directions, present, 0, True))
+        source = devices.SOURCE_TOUCHSCREEN
+        idle = play._selected_continuous_values((), (source,), (), active=True, has_control=True)
+        self.assertEqual(idle, ((source, 0.0),))
+        self.assertEqual(play._teach_sample_label(
+            aligned, 0.0, (source,), (), 0, True, 0), (0.0, "manual_pointer"))
+        self.assertEqual(play._selected_continuous_values(
+            (), (source,), (source,), active=True, has_control=True), ())
+
+    def test_observation_capacity_includes_skipped_intervals(self):
+        supplement = play._SupplementRound(1, 0)
+        handoff = play._TeachDemonstrationHandoff()
+        for i in range(2048):
+            if i == 1024:
+                supplement.omit_observation()
+                handoff.observe(None)
+            else:
+                supplement.append(i * 0.025, i % 10, 100, 0, "manual_keyboard")
+                handoff.observe("manual_keyboard")
+        self.assertTrue(supplement.full and handoff.full)
+        self.assertEqual(supplement.segment_starts, [0, 1024])
+        self.assertEqual(handoff.segment_starts, [0, 1024])
+        with self.assertRaises(OverflowError):
+            supplement.omit_observation()
+        with self.assertRaises(OverflowError):
+            handoff.observe(None)
+
+    def test_one_analog_source_keeps_reversals_and_zero_as_float(self):
+        timeline = __import__("shadowplayer_worker.human_input", fromlist=["HumanInputTimeline"]).HumanInputTimeline()
+        timeline.activate()
+        history = devices.TimedControlHistory()
+        source = devices.SOURCE_SHARED_POINTER
+        labels = []
+        for timestamp, value in ((1, -0.5), (2, 0.75), (3, 0.0)):
+            mask, present = play._continuous_input_evidence(((source, value),))
+            history.record(timestamp, value, (source,),
+                           active_sources=(source,) if value else (),
+                           continuous_directions=mask, continuous_present=present)
+            control, sources, active = history.at_snapshot(timestamp)
+            directions, present, start, overlap = history.teach_evidence_between(
+                timeline.last_sample_at, timestamp)
+            aligned = timeline.sample(timestamp, 0, 100)
+            labels.append(play._teach_sample_label(
+                aligned, control, sources, active, directions, present, start, overlap))
+        self.assertEqual([item[0] for item in labels], [-0.5, 0.75, 0.0])
+        self.assertTrue(all(type(item[0]) is float for item in labels))
+
+    def test_simultaneous_and_mixed_conflicts_are_not_labels(self):
+        aligned = SimpleNamespace(action=1, ambiguous_short_press_interval_skipped=False)
+        self.assertIsNone(play._teach_sample_label(
+            aligned, 0.5, ("Keyboard", "Game controller"), ("Keyboard", "Game controller"),
+            1, True, 0, False))
+        aligned.action = 0
+        self.assertIsNone(play._teach_sample_label(
+            aligned, 0.0, ("Game controller", "Steering wheel"), (),
+            3, True, 0, True))
+        self.assertEqual(play._teach_sample_label(
+            aligned, None, ("Keyboard",), (), 0, False, 0), (0, "manual_keyboard"))
+        aligned.ambiguous_short_press_interval_skipped = True
+        self.assertIsNone(play._teach_sample_label(
+            aligned, None, ("Keyboard",), (), 0, False, 0))
+
+    def test_supplement_gaps_keep_indices_and_clear(self):
+        supplement = play._SupplementRound(1, 0)
+        supplement.omit_observation()
+        supplement.append(10, 0, 100, 0, "manual_keyboard")
+        supplement.omit_observation()
+        supplement.omit_observation()
+        supplement.append(10.04, 1, 100, 0.5, "manual_pointer")
+        result = supplement.outcome("complete")
+        self.assertEqual((result.omitted_count, result.segment_starts), (3, (0, 1)))
+        self.assertEqual(len(result.rows), len(result.sample_sources))
+        self.assertAlmostEqual(result.rows[1][0], 0.04)
+        self.assertEqual(result.quality, ())
+        supplement.clear()
+        self.assertEqual((supplement.omitted_count, supplement.segment_starts), (0, []))
+
 if __name__ == "__main__":
     unittest.main()

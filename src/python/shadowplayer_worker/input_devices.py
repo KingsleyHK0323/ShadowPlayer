@@ -139,7 +139,8 @@ class TimedControlHistory:
         self._states.clear()
 
     def record(self, timestamp: float, control: int | float, sources=(), *,
-               active_sources=None) -> bool:
+               active_sources=None, continuous_directions=0,
+               continuous_present=False) -> bool:
         timestamp = _finite_number(timestamp, "Control timestamp")
         value = _finite_number(control, "Control value")
         if not -1 <= value <= 1:
@@ -162,19 +163,25 @@ class TimedControlHistory:
                     or active_snapshot - set(SUPPORTED_SOURCES)
                     or active_snapshot - source_snapshot):
                 raise ValueError("Active control sources must belong to the source snapshot")
+        if (type(continuous_directions) is not int or not 0 <= continuous_directions <= 3
+                or type(continuous_present) is not bool
+                or continuous_directions and not continuous_present):
+            raise ValueError("Continuous input evidence is invalid")
         if self._states:
-            last_timestamp, last_control, last_sources, last_active = self._states[-1]
+            last_timestamp, last_control, last_sources, last_active, last_mask, last_present = self._states[-1]
             if timestamp < last_timestamp:
                 raise ValueError("Control timestamps must be nondecreasing")
             if (value == last_control and source_snapshot == last_sources
-                    and active_snapshot == last_active):
+                    and active_snapshot == last_active and continuous_directions == last_mask
+                    and continuous_present == last_present):
                 return False
-        self._states.append((timestamp, value, source_snapshot, active_snapshot))
+        self._states.append((timestamp, value, source_snapshot, active_snapshot,
+                             continuous_directions, continuous_present))
         return True
 
     def at(self, timestamp: float) -> float | None:
         timestamp = _finite_number(timestamp, "Observation timestamp")
-        for state_timestamp, control, _sources, _active in reversed(self._states):
+        for state_timestamp, control, _sources, _active, _mask, _present in reversed(self._states):
             if state_timestamp <= timestamp:
                 return control
         return None
@@ -182,7 +189,7 @@ class TimedControlHistory:
     def at_with_sources(self, timestamp: float):
         """Return the control and de-identified source snapshot at one capture time."""
         timestamp = _finite_number(timestamp, "Observation timestamp")
-        for state_timestamp, control, sources, _active in reversed(self._states):
+        for state_timestamp, control, sources, _active, _mask, _present in reversed(self._states):
             if state_timestamp <= timestamp:
                 return control, sources
         return None
@@ -190,7 +197,7 @@ class TimedControlHistory:
     def at_snapshot(self, timestamp: float):
         """Return control, effective sources and non-neutral sources at capture time."""
         timestamp = _finite_number(timestamp, "Observation timestamp")
-        for state_timestamp, control, sources, active_sources in reversed(self._states):
+        for state_timestamp, control, sources, active_sources, _mask, _present in reversed(self._states):
             if state_timestamp <= timestamp:
                 return control, sources, active_sources
         return None
@@ -203,7 +210,7 @@ class TimedControlHistory:
             raise ValueError("Control interval end must not precede its start")
         active = set()
         prior = frozenset()
-        for timestamp, _control, _sources, active_sources in self._states:
+        for timestamp, _control, _sources, active_sources, _mask, _present in self._states:
             if timestamp <= start:
                 prior = active_sources
             elif timestamp <= end:
@@ -212,6 +219,31 @@ class TimedControlHistory:
                 break
         active.update(prior)
         return frozenset(active)
+
+    def teach_evidence_between(self, start, end):
+        """Return interval directions, end presence, start directions and overlap."""
+        end = _finite_number(end, "Control interval end")
+        if start is not None:
+            start = _finite_number(start, "Control interval start")
+            if end < start:
+                raise ValueError("Control interval end must not precede its start")
+        directions = 0
+        present = False
+        found_end = False
+        start_directions = 0
+        overlap = False
+        for timestamp, _control, _sources, _active, mask, has_control in reversed(self._states):
+            if timestamp > end:
+                continue
+            if not found_end:
+                present = has_control
+                found_end = True
+            directions |= mask
+            overlap = overlap or mask == 3
+            if start is not None and timestamp <= start:
+                start_directions = mask
+                break
+        return directions, present, start_directions, overlap
 
     @property
     def count(self):
@@ -495,6 +527,20 @@ class PointerAccumulator:
             target_delta = (float(pointer.x) - paddle_x) / max(1.0, canvas_width / 2)
             values.append(max(-1.0, min(1.0, target_delta)) * pressure)
         return combine_controls(values)
+
+    def has_opposing_controls(self, paddle_x: float, canvas_width: float) -> bool:
+        """Check effective contact directions before their values are combined."""
+        paddle_x = _finite_number(paddle_x, "Paddle position")
+        canvas_width = _finite_number(canvas_width, "Canvas width")
+        if canvas_width <= 0:
+            raise ValueError("Canvas width must be positive")
+        directions = 0
+        for pointer in self._pointers.values():
+            pressure = pointer.pressure if pointer.pressure is not None else 1.0
+            delta = (float(pointer.x) - paddle_x) / max(1.0, canvas_width / 2)
+            value = max(-1.0, min(1.0, delta)) * pressure
+            directions |= 1 if value < 0 else 2 if value > 0 else 0
+        return directions == 3
 
     def controls_by_source(self, paddle_x: float, canvas_width: float) -> dict[str, float]:
         """Return active pointer controls by native pointer type, without identities."""
@@ -923,6 +969,7 @@ class InputDeviceSession:
         self._last_native_pointer_at = 0.0
         self.last_control_sources: frozenset[str] = frozenset()
         self.last_control_values: tuple[tuple[str, float], ...] = ()
+        self.last_pointer_conflict = False
         self.last_control_value: float | None = None
         self.last_control_at = 0.0
         self.pointer_revision = 0
@@ -985,6 +1032,7 @@ class InputDeviceSession:
 
     def clear_pointer(self):
         self.pointers.clear()
+        self.last_pointer_conflict = False
 
     def poll(self, *, focused: bool, canvas_handle: int | None = None,
              paddle_x: float = 0.0, canvas_width: float = 1.0):
@@ -995,6 +1043,7 @@ class InputDeviceSession:
         controller_values = []
         self.last_control_sources = frozenset()
         self.last_control_values = ()
+        self.last_pointer_conflict = False
         self.last_control_value = None
         self._last_paddle_x = paddle_x
         self._last_canvas_width = canvas_width
@@ -1050,6 +1099,7 @@ class InputDeviceSession:
         if SOURCE_STYLUS in self.enabled_sources:
             self.status.setdefault("stylus", "Stylus is canvas-scoped; no contact is active.")
         pointer_controls = self.pointers.controls_by_source(paddle_x, canvas_width)
+        self.last_pointer_conflict = self.pointers.has_opposing_controls(paddle_x, canvas_width)
         if pointer_controls:
             controls.append(self.pointers.control(paddle_x, canvas_width))
             contributors.extend(
@@ -1071,6 +1121,9 @@ class InputDeviceSession:
         if not self.active:
             return
         self.pointer_revision += 1
+        self.last_pointer_conflict = self.pointers.has_opposing_controls(
+            self._last_paddle_x, self._last_canvas_width,
+        )
         pointer_controls = self.pointers.controls_by_source(
             self._last_paddle_x, self._last_canvas_width,
         )
@@ -1107,6 +1160,7 @@ class InputDeviceSession:
         self.active = False
         self.last_control_sources = frozenset()
         self.last_control_values = ()
+        self.last_pointer_conflict = False
         self.last_control_value = None
         self._last_controller_values = ()
         self.unavailable_sources = frozenset()

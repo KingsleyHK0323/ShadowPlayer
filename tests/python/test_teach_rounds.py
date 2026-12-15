@@ -452,5 +452,46 @@ def deepcopy_state(state):
     return deepcopy(state)
 
 
+class FilteredRoundTests(unittest.TestCase):
+    def test_reviewed_action_type_and_source_cannot_change_after_preparation(self):
+        empty = RoundState(0, PlayStyle(), None, ())
+        original = replace(outcome(12), omitted_count=1, segment_starts=(0, 6))
+        plan = prepare_round_append(empty, original, False)
+        rows = list(original.rows)
+        rows[2] = (*rows[2][:3], float(rows[2][3]))
+        for changed in (replace(original, rows=tuple(rows)),
+                        replace(original, sample_sources=("manual_pointer",) * 12)):
+            with self.subTest(changed=changed.sample_sources[0]), self.assertRaises(ValueError):
+                commit_round_append(empty, replace(plan, outcome=changed))
+
+    def test_segment_metadata_is_bound_and_roundtrips(self):
+        empty = RoundState(0, PlayStyle(), None, ())
+        rows = round_rows(24)
+        filtered = TeachRoundOutcome(1, 0, rows, ("manual_keyboard",) * len(rows),
+                                     True, "complete", (), 2, (0, 8, 16))
+        plan = prepare_round_append(empty, filtered, True)
+        committed = commit_round_append(empty, plan)
+        self.assertEqual(committed.state.temporal_policy.to_dict()["segments"],
+                         [0] * 8 + [1] * 8 + [2] * 8)
+        loaded = v5_reload(committed.state)
+        self.assertEqual(loaded.temporal_model.to_dict(),
+                         committed.state.temporal_policy.to_dict())
+        self.assertEqual(undo_round_append(committed.state, committed.undo_token).examples, ())
+        changed = replace(plan, outcome=replace(filtered, segment_starts=(0, 9, 16)))
+        with self.assertRaises(ValueError):
+            commit_round_append(empty, changed)
+
+    def test_invalid_gap_metadata_is_rejected(self):
+        empty = RoundState(0, PlayStyle(), None, ())
+        base = outcome(12)
+        for changes in ({"omitted_count": True}, {"omitted_count": -1},
+                        {"omitted_count": 2048}, {"segment_starts": [0]},
+                        {"segment_starts": (False,)}, {"segment_starts": (1,)},
+                        {"omitted_count": 1, "segment_starts": (0, 0)},
+                        {"omitted_count": 1, "segment_starts": (0, 12)},
+                        {"omitted_count": 1, "segment_starts": ()}):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                prepare_round_append(empty, replace(base, **changes), False)
+
 if __name__ == "__main__":
     unittest.main()

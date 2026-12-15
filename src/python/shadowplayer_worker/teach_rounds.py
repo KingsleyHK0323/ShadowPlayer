@@ -56,6 +56,8 @@ class TeachRoundOutcome:
     completed: bool
     reason: str
     quality: tuple = ()
+    omitted_count: int = 0
+    segment_starts: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -239,6 +241,20 @@ def _validate_outcome(outcome):
         raise ValueError("Teach rows and sample sources must be tuples")
     if len(outcome.rows) != len(outcome.sample_sources):
         raise ValueError("Every Teach row must have exactly one source")
+    if (type(outcome.omitted_count) is not int or outcome.omitted_count < 0
+            or len(outcome.rows) + outcome.omitted_count > PlayStyle.CAPACITY):
+        raise ValueError("Teach observation counts are invalid")
+    starts = outcome.segment_starts
+    if (type(starts) is not tuple
+            or any(type(index) is not int or not 0 <= index < len(outcome.rows)
+                   for index in starts)
+            or any(left >= right for left, right in zip(starts, starts[1:]))
+            or (starts and starts[0] != 0)
+            or (outcome.omitted_count and outcome.rows and not starts)
+            or len(starts) > outcome.omitted_count + 1):
+        raise ValueError("Teach segment starts are invalid")
+    if outcome.omitted_count and outcome.quality:
+        raise ValueError("Filtered Teach rows cannot use the legacy quality summary")
     if type(outcome.completed) is not bool:
         raise ValueError("Teach round completion must be boolean")
     if type(outcome.reason) is not str or outcome.reason not in ROUND_REASONS:
@@ -472,6 +488,7 @@ def _outcome_fingerprint(outcome):
     return _hash_document(_typed((
         outcome.round_id, outcome.base_revision, outcome.rows,
         outcome.sample_sources, outcome.completed, outcome.reason, outcome.quality,
+        outcome.omitted_count, outcome.segment_starts,
     )))
 
 
@@ -609,17 +626,21 @@ def _build_candidate(snapshot, outcome, temporal_choice):
             raise ValueError("Existing temporal rows are invalid; choose False to keep the current temporal model")
         last_order = max((item.temporal_order for item in existing_temporal), default=-1)
         last_segment = max((item.temporal_segment for item in existing_temporal), default=-1)
-        if last_order + added_count > MAX_REVISION or last_segment + 1 > MAX_REVISION:
+        starts = outcome.segment_starts or (0,)
+        if last_order + added_count > MAX_REVISION or last_segment + len(starts) > MAX_REVISION:
             raise ValueError("Temporal mapping revision capacity is exhausted")
-        temporal_segment = last_segment + 1 if existing_temporal else 0
-        new_temporal_examples = tuple(
-            ReviewedExample(
+        segment = last_segment
+        start_set = frozenset(starts)
+        new_temporal = []
+        for index, item in enumerate(all_examples[-added_count:]):
+            if index in start_set:
+                segment += 1
+            new_temporal.append(ReviewedExample(
                 item.example_id, item.row, item.source_category,
-                last_order + index + 1, temporal_segment,
+                last_order + index + 1, segment,
                 item.round_completed, item.ai_mode,
-            )
-            for index, item in enumerate(all_examples[-added_count:])
-        )
+            ))
+        new_temporal_examples = tuple(new_temporal)
         all_examples = all_examples[:-added_count] + new_temporal_examples
         temporal_examples = existing_temporal + new_temporal_examples
         if len(temporal_examples) > 2048:
@@ -638,7 +659,8 @@ def _build_candidate(snapshot, outcome, temporal_choice):
             ) from exc
         temporal_added = added_count
         temporal_message = (
-            f"Added {temporal_added} discrete manual rows as a new temporal segment."
+            f"Added {temporal_added} discrete manual rows in a new temporal segment"
+            f" sequence of {len(starts)} segment(s)."
         )
     else:
         if temporal_limitation is not None:

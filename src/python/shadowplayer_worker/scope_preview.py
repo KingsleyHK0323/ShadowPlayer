@@ -307,6 +307,9 @@ def format_teach_round_outcome(outcome, *, practice_miss=False):
             or len(rows) != len(sources) or type(completed) is not bool
             or type(reason) is not str or not reason):
         raise ValueError("Invalid Teach supplement review data")
+    omitted = getattr(outcome, "omitted_count", 0)
+    if type(omitted) is not int or omitted < 0 or len(rows) + omitted > 2048:
+        raise ValueError("Invalid Teach observation counts")
     practice_miss = practice_miss is True
     if (practice_miss and (completed is not False or reason != "stop"
                            or len(rows) != 18)):
@@ -355,9 +358,15 @@ def format_teach_round_outcome(outcome, *, practice_miss=False):
         if not completed else
         "The active model and saved rows remain unchanged until explicit confirmation."
     )
+    counts = (
+        f"Observed {len(rows) + omitted} frames. Kept {len(rows)} learning rows. "
+        f"Skipped {omitted} uncertain intervals. " if omitted else ""
+    )
+    if completed and not rows:
+        eligibility = "No learning rows were retained. This result cannot be appended."
     return (
         f"Supplement round {round_id} is {state} with {len(rows)} row(s). "
-        f"Sources: {source_summary}. Actions: {action_summary}. "
+        f"{counts}Sources: {source_summary}. Actions: {action_summary}. "
         f"{eligibility} {unchanged}"
     )
 
@@ -3942,7 +3951,7 @@ def format_teach_comparison_reason(reason):
         "conflicting_actions": "Nearby demonstrations conflict",
         "unknown": "No temporal prediction",
         "unavailable_model": "No trained temporal model",
-        "time_gap": "Temporal gap reset",
+        "time_gap": "A time gap or skipped observation reset the temporal comparison.",
         "fixed_rule": "Fixed reference rule",
     }.get(reason, reason)
 
@@ -6166,6 +6175,7 @@ def main(argv=None, *, _dpi_context_active=False):
             comparison_ready = (
                 pending_teach_outcome is not None
                 and getattr(pending_teach_outcome, "completed", False) is True
+                and bool(getattr(pending_teach_outcome, "rows", ()))
                 and not pending_teach_stale
                 and not teach_round_active
                 and not teach_round_busy
@@ -6229,10 +6239,10 @@ def main(argv=None, *, _dpi_context_active=False):
                 "The rows can only be reviewed and discarded."
             ))
             return None
-        if getattr(outcome, "completed", None) is not True:
+        if getattr(outcome, "completed", None) is not True or not outcome.rows:
             pending_teach_plan = None
             run_teach_round_ui_update(lambda: teach_round_preview.set(
-                "This Teach result is for inspection and discard only; incomplete or missed rounds cannot be appended."
+                "This result is for inspection and discard only. It has no complete set of usable learning rows."
             ))
             return None
         try:
@@ -6311,6 +6321,12 @@ def main(argv=None, *, _dpi_context_active=False):
                 ))
                 update_teach_supplement_controls()
                 return False
+            if not outcome.rows:
+                run_teach_round_ui_update(lambda: teach_round_status.set(
+                    "No learning rows were retained. Inspect or discard this result."
+                ))
+                update_teach_supplement_controls()
+                return True
             plan = prepare_teach_round_candidate()
             if plan is None or not plan.committable:
                 run_teach_round_ui_update(lambda: teach_round_status.set(
@@ -6545,7 +6561,14 @@ def main(argv=None, *, _dpi_context_active=False):
                 values=(f"{timestamp:.6f}", f"{dx:.3f}", f"{dy:.3f}", action_text, source),
             )
         quality_text = "Round quality metrics are unavailable."
-        if outcome.quality:
+        if outcome.omitted_count:
+            quality_text = (
+                f"Observed {len(outcome.rows) + outcome.omitted_count} frames. "
+                f"Kept {len(outcome.rows)} learning rows. "
+                f"Skipped {outcome.omitted_count} uncertain intervals. "
+                "The legacy quality summary cannot represent filtered rows."
+            )
+        elif outcome.quality:
             try:
                 quality_text = format_quality_summary(dict(outcome.quality))
             except (TypeError, ValueError):
@@ -6573,7 +6596,7 @@ def main(argv=None, *, _dpi_context_active=False):
         teach_round_comparison_button.pack(side="left", padx=(0, 6))
         teach_round_commit_button = ttk.Button(
             controls,
-            text=("Confirm append" if outcome.completed
+            text=("Confirm append" if outcome.completed and outcome.rows
                   else "Append unavailable (inspect only)"),
             style="Accent.TButton",
             command=lambda item=outcome, owner=dialog:
@@ -6590,9 +6613,9 @@ def main(argv=None, *, _dpi_context_active=False):
             command=lambda owner=dialog: close_teach_round_dialog(owner),
         ).pack(side="right")
 
-        if not outcome.completed or pending_teach_stale or not temporal_choice_displayed:
+        if not outcome.completed or not outcome.rows or pending_teach_stale or not temporal_choice_displayed:
             temporal_checkbox.configure(state="disabled")
-        elif outcome.completed:
+        elif outcome.completed and outcome.rows:
             plan = prepare_teach_round_candidate()
             if plan is not None and plan.committable and not pending_teach_stale:
                 teach_round_commit_button.configure(state="normal")
@@ -7499,23 +7522,46 @@ def main(argv=None, *, _dpi_context_active=False):
             temporal_policy is not None,
         ))
 
-    def game_demonstration_changed(updated, rows, source_category, *, completed):
+    def game_demonstration_changed(updated, rows, source_category, *, completed,
+                                   sample_sources=(), omitted_count=0, segment_starts=()):
         nonlocal model, temporal_policy, temporal_runtime_policy
         nonlocal review_examples, model_source, model_source_category
+        if (type(omitted_count) is not int or omitted_count < 0
+                or len(rows) + omitted_count > PlayStyle.CAPACITY
+                or type(segment_starts) is not tuple
+                or any(type(index) is not int or not 0 <= index < len(rows)
+                       for index in segment_starts)
+                or any(a >= b for a, b in zip(segment_starts, segment_starts[1:]))
+                or (segment_starts and segment_starts[0] != 0)
+                or (omitted_count and rows and not segment_starts)
+                or len(segment_starts) > omitted_count + 1):
+            raise ValueError("Invalid Teach observation segments")
+        sources = tuple(sample_sources) if sample_sources else (source_category,) * len(rows)
+        if len(sources) != len(rows):
+            raise ValueError("Teach sources do not match retained rows")
+        category = aggregate_source_categories(sources)
+        examples_from_rows(rows, sources, round_completed=completed)
         model = updated
         model_source = (
-            "Unsaved in-app Teach demonstration" if completed else
-            "Interrupted in-app Teach demonstration (incomplete; no round result recorded)"
+            None if not rows else
+            "Interrupted in-app Teach demonstration" if not completed else
+            "Unsaved in-app Teach demonstration" if updated.ready else
+            "Unsaved in-app Teach demonstration that is not trained"
         )
-        model_source_category = source_category
+        model_source_category = category
         temporal_policy = None
         temporal_indices = ()
         temporal_segments = ()
-        if completed and rows and all(type(row[3]) is int for row in rows):
+        if completed and updated.ready and rows and all(type(row[3]) is int for row in rows):
             try:
-                temporal_policy = TemporalImitation.fit(
-                    rows, [0] * len(rows),
-                )
+                starts = set(segment_starts or (0,))
+                segment = -1
+                segments = []
+                for index, source in enumerate(sources):
+                    if index in starts or (index and source != sources[index - 1]):
+                        segment += 1
+                    segments.append(segment)
+                temporal_policy = TemporalImitation.fit(rows, segments)
                 temporal_indices = tuple(range(len(rows)))
                 temporal_segments = tuple(temporal_policy.to_dict()["segments"])
             except ValueError:
@@ -7524,8 +7570,7 @@ def main(argv=None, *, _dpi_context_active=False):
             TemporalPolicyAdapter(temporal_policy) if temporal_policy is not None else None
         )
         review_examples = examples_from_rows(
-            rows, source_category, temporal_indices, temporal_segments,
-            round_completed=completed,
+            rows, sources, temporal_indices, temporal_segments, round_completed=completed,
         )
         invalidate_teach_round_state(
             "A regular Teach round changed the learning data. Supplement plans and undo were invalidated."
@@ -7534,6 +7579,11 @@ def main(argv=None, *, _dpi_context_active=False):
         apply_selected_imitation_policy()
         update_imitation_strategy_controls()
         refresh_learning_summary()
+        if omitted_count:
+            status.set(
+                f"Observed {len(rows) + omitted_count} frames. Kept {len(rows)} learning rows. "
+                f"Skipped {omitted_count} uncertain intervals."
+            )
 
     def load_review_examples(candidate):
         nonlocal review_examples
@@ -14003,6 +14053,8 @@ def main(argv=None, *, _dpi_context_active=False):
             render_review_examples()
         elif reason == "teach_trained":
             model_source = "Unsaved in-app Teach demonstration"
+        elif reason == "teach_untrained":
+            model_source = "Unsaved in-app Teach demonstration that is not trained" if updated.sample_count else None
         apply_selected_imitation_policy()
         update_imitation_strategy_controls()
         refresh_learning_summary()

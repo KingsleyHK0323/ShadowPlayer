@@ -429,6 +429,7 @@ def compare_teach_round(
     previous_temporal_time: float | None = None
     previous_temporal_source: str | None = None
     temporal_has_observation = False
+    segment_starts = frozenset(outcome.segment_starts)
 
     for row_number, (row, source) in enumerate(
         zip(outcome.rows, outcome.sample_sources), start=1
@@ -468,12 +469,17 @@ def compare_teach_round(
             )
             if elapsed is not None and elapsed < 1e-9:
                 raise ValueError("Teach timestamps are too close for temporal comparison")
-            if elapsed is not None and elapsed > MAX_FRAME_GAP:
+            if elapsed is not None and (elapsed > MAX_FRAME_GAP
+                                        or row_number - 1 in segment_starts):
                 temporal_copy.reset()
                 temporal_has_observation = False
                 temporal_prediction = None
                 temporal_reason = "time_gap"
                 temporal_context: TemporalContext = "gap_reset"
+                if elapsed <= MAX_FRAME_GAP and row_number - 1 in segment_starts:
+                    # Prime the new segment without publishing a boundary prediction.
+                    temporal_copy.observe(timestamp, dx, dy)
+                    temporal_has_observation = True
             else:
                 source_changed = (
                     previous_temporal_source is not None
@@ -518,6 +524,7 @@ def compare_teach_round(
         direction = _direction(action)
         contiguous = (
             previous_raw is not None
+            and row_number - 1 not in segment_starts
             and source == previous_raw.source_category
             and 0 < timestamp - previous_raw.timestamp <= MAX_FRAME_GAP
         )

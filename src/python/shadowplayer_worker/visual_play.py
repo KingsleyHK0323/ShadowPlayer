@@ -10,9 +10,15 @@ import sys
 import time
 from collections import deque
 from dataclasses import asdict, dataclass
+from inspect import Parameter, signature
 from math import isfinite
 from queue import Empty, Full, Queue
 from threading import Lock, Thread
+
+if __package__:
+    from .input_devices import SOURCE_SHARED_POINTER, SOURCE_STYLUS, SOURCE_TOUCHSCREEN
+else:
+    from input_devices import SOURCE_SHARED_POINTER, SOURCE_STYLUS, SOURCE_TOUCHSCREEN
 
 WIDTH, HEIGHT = 480, 300
 PAD_Y, HALF, RADIUS = 268, 32, 9
@@ -60,12 +66,15 @@ class _SupplementRound:
         self.base_revision = base_revision
         self.rows = []
         self.sample_sources = []
+        self.omitted_count = 0
+        self.segment_starts = []
+        self._new_segment = True
         self._first_capture = None
         self._last_capture = None
 
     @property
     def full(self):
-        return len(self.rows) >= self.CAPACITY
+        return len(self.rows) + self.omitted_count >= self.CAPACITY
 
     @property
     def last_capture_at(self):
@@ -101,13 +110,25 @@ class _SupplementRound:
         if not _is_finite_number(relative_seconds) or relative_seconds > 3600:
             raise ValueError("Supplement round exceeded one hour")
 
+        if self._new_segment:
+            self.segment_starts.append(len(self.rows))
+            self._new_segment = False
         self.rows.append((relative_seconds, float(dx), float(dy), action))
         self.sample_sources.append(source_category)
         self._last_capture = capture_time
 
+    def omit_observation(self):
+        if self.full:
+            raise OverflowError("Supplement round reached its row capacity")
+        self.omitted_count += 1
+        self._new_segment = True
+
     def clear(self):
         self.rows.clear()
         self.sample_sources.clear()
+        self.omitted_count = 0
+        self.segment_starts.clear()
+        self._new_segment = True
         self._first_capture = None
         self._last_capture = None
 
@@ -118,6 +139,8 @@ class _SupplementRound:
             completed = True
         else:
             completed = False
+        if self.omitted_count:
+            quality = ()
         if quality:
             quality = dict(quality)
             quality["direction_labels"] = sum(
@@ -129,17 +152,20 @@ class _SupplementRound:
         return _make_teach_round_outcome(
             self.round_id, self.base_revision, tuple(self.rows),
             tuple(self.sample_sources), completed, reason, quality,
+            self.omitted_count, tuple(self.segment_starts),
         )
 
 
 def _make_teach_round_outcome(round_id, base_revision, rows, sample_sources,
-                              completed, reason, quality):
+                              completed, reason, quality, omitted_count=0,
+                              segment_starts=()):
     if __package__:
         from .teach_rounds import TeachRoundOutcome
     else:
         from teach_rounds import TeachRoundOutcome
     return TeachRoundOutcome(
         round_id, base_revision, rows, sample_sources, completed, reason, quality,
+        omitted_count, segment_starts,
     )
 
 
@@ -327,23 +353,80 @@ class EmbeddedPlayController:
 
 
 class _TeachDemonstrationHandoff:
-    """Publish recorded rows once when a Teach round completes or is interrupted."""
+    """Publish bounded Teach rows and their gaps once when the round stops."""
 
     def __init__(self):
-        self._published = False
+        self.begin_round()
 
     def begin_round(self):
         self._published = False
+        self.omitted_count = 0
+        self.segment_starts = []
+        self.sample_sources = []
+        self._new_segment = True
+
+    def clear_observations(self):
+        """Release the bounded observation metadata after the round stops."""
+        self.sample_sources.clear()
+        self.segment_starts.clear()
+        self.omitted_count = 0
+        self._new_segment = True
+
+    @property
+    def full(self):
+        return len(self.sample_sources) + self.omitted_count >= 2048
+
+    def observe(self, source_category):
+        if self.full:
+            raise OverflowError("Teach round reached its observation capacity")
+        if source_category is None:
+            self.omitted_count += 1
+            self._new_segment = True
+            return
+        if source_category not in SUPPLEMENT_SOURCES:
+            raise ValueError("Teach observation source is invalid")
+        if self._new_segment:
+            self.segment_starts.append(len(self.sample_sources))
+            self._new_segment = False
+        self.sample_sources.append(source_category)
+
+    @property
+    def counts(self):
+        return (len(self.sample_sources) + self.omitted_count,
+                len(self.sample_sources), self.omitted_count)
 
     def publish(self, game, policy, callback, source_category, *, completed):
         if (game is None or game.mode != "Teach" or self._published
                 or not callable(callback)):
             return False
         rows = tuple(policy.recorded_samples())
-        if not rows:
+        observed = len(self.sample_sources) + self.omitted_count
+        if observed and len(rows) != len(self.sample_sources):
+            raise ValueError("Teach rows do not match retained observations")
+        if not rows and not observed:
             return False
+        options = {"completed": bool(completed)}
+        if observed:
+            metadata = {
+                "sample_sources": tuple(self.sample_sources),
+                "omitted_count": self.omitted_count,
+                "segment_starts": tuple(self.segment_starts),
+            }
+            try:
+                parameters = signature(callback).parameters
+            except (TypeError, ValueError):
+                parameters = {}
+            accepts_keywords = any(p.kind == Parameter.VAR_KEYWORD
+                                   for p in parameters.values())
+            options.update((key, value) for key, value in metadata.items()
+                           if accepts_keywords or key in parameters)
+            if self.omitted_count and not all(key in options for key in metadata):
+                self._published = True
+                raise ValueError("The review callback cannot preserve uncertain intervals")
+            if not rows and "omitted_count" not in options:
+                return False
         self._published = True
-        callback(policy, rows, source_category, completed=bool(completed))
+        callback(policy, rows, source_category, **options)
         return True
 
 
@@ -514,6 +597,81 @@ def _supplement_source_category(sources):
     if category == "unknown":
         return category
     return "mixed" if len(selected) > 1 else category
+
+
+def _selected_continuous_values(values, enabled, unavailable, *, active, has_control):
+    """Include explicit idle values for available selected pointer sources."""
+    values = list(values)
+    if active and has_control:
+        present = {source for source, _value in values}
+        idle = set(enabled).intersection(
+            (SOURCE_SHARED_POINTER, SOURCE_TOUCHSCREEN, SOURCE_STYLUS)
+        ) - set(unavailable) - present
+        values.extend((source, 0.0) for source in sorted(idle))
+    return tuple(values)
+
+
+def _continuous_input_evidence(source_values, *, pointer_conflict=False):
+    """Keep only direction bits and whether a continuous source was observed."""
+    if type(pointer_conflict) is not bool:
+        raise ValueError("Pointer conflict evidence is invalid")
+    directions = 3 if pointer_conflict else 0
+    present = False
+    for source, value in source_values:
+        if source == "Keyboard":
+            continue
+        if not _is_finite_number(value) or not -1 <= value <= 1:
+            raise ValueError("Continuous input evidence is invalid")
+        present = True
+        directions |= 1 if value < 0 else 2 if value > 0 else 0
+    return directions, present
+
+
+def _teach_sample_label(aligned, control, sources, active_sources,
+                        continuous_directions, continuous_present, start_directions,
+                        continuous_overlap=False):
+    """Return a typed label and source only when this observation is supported."""
+    if aligned.ambiguous_short_press_interval_skipped or not sources:
+        return None
+    keyboard_direction = 1 if aligned.action < 0 else 2 if aligned.action > 0 else 0
+    opposite = 2 if keyboard_direction == 1 else 1 if keyboard_direction == 2 else 0
+    if continuous_overlap or (opposite and continuous_directions & opposite):
+        return None
+    continuous_active = bool(set(active_sources) - {"Keyboard"})
+    if continuous_active:
+        if control is None or not _is_finite_number(control) or control == 0:
+            return None
+        contributors = set(sources)
+        if keyboard_direction:
+            contributors.add("Keyboard")
+        category = _supplement_source_category(contributors)
+        return None if category == "unknown" else (float(control), category)
+    if continuous_directions and not start_directions:
+        return None
+    if keyboard_direction:
+        return aligned.action, "manual_keyboard"
+    category = _supplement_source_category(sources)
+    if category == "unknown":
+        return None
+    if continuous_present and set(sources) - {"Keyboard"}:
+        return 0.0, category
+    if "Keyboard" in sources:
+        return 0, "manual_keyboard"
+    return None
+
+
+def format_teach_sampling_status(observations, retained, omitted):
+    """Describe capture and training counts without exposing input events."""
+    return (f"Observed {observations} frames. Kept {retained} learning rows. "
+            f"Skipped {omitted} uncertain intervals.")
+
+
+def _advance_teach_step(game, label, aligned_control, elapsed):
+    """Advance once using the captured label or the selected control at capture."""
+    action = label[0] if label is not None else (
+        aligned_control if aligned_control is not None else 0
+    )
+    game.advance(action, elapsed)
 
 
 def _supplement_action(continuous_control, keyboard_action, *, short_press=False):
@@ -917,8 +1075,6 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
     capture_requested_at = None
     keys = set()
     keyboard_keys = set()
-    keyboard_down_at = {}
-    keyboard_taps = []
     scores = {}
     results = tk.StringVar()
     quality_status = tk.StringVar(value=format_quality_summary(getattr(policy, "teach_quality", None)))
@@ -927,7 +1083,6 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
     input_status = tk.StringVar(
         value="Keyboard arrows are available. Additional device inputs are off."
     )
-    recorded_direction_states = set()
     latest_device_control = None
     last_device_poll_at = 0.0
     timed_controls = TimedControlHistory()
@@ -938,13 +1093,21 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
         except tk.TclError:
             return False
 
+    def current_continuous_values():
+        return _selected_continuous_values(
+            input_session.last_control_values, input_session.enabled_sources,
+            input_session.unavailable_sources, active=input_session.active,
+            has_control=latest_device_control is not None,
+        )
+
     def current_teach_state():
         keyboard = (int("Right" in keys) - int("Left" in keys)
                     if input_session.keyboard_enabled else 0)
         source_values = []
         if input_session.keyboard_enabled:
             source_values.append((SOURCE_KEYBOARD, keyboard))
-        source_values.extend(input_session.last_control_values)
+        source_values.extend(input_session.last_control_values if input_session.keyboard_enabled
+                             else current_continuous_values())
         sources, active_sources = _control_contributor_sources(source_values)
         if latest_device_control is None:
             return keyboard, sources, active_sources
@@ -954,28 +1117,18 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
         return current_teach_state()[0]
 
     def sync_teach_input(control, timestamp, sources=None, active_sources=None):
-        nonlocal recorded_direction_states
-        desired = set()
-        if supplement_round is None:
-            if control < -0.01:
-                desired.add("Left")
-            elif control > 0.01:
-                desired.add("Right")
-        for key in sorted(recorded_direction_states - desired):
-            if supplement_round is None:
-                input_timeline.record_key(key, False, timestamp)
-        for key in sorted(desired - recorded_direction_states):
-            if supplement_round is None:
-                input_timeline.record_key(key, True, timestamp)
-        recorded_direction_states = desired
         if sources is None or active_sources is None:
             _control, current_sources, current_active = current_teach_state()
             if sources is None:
                 sources = current_sources
             if active_sources is None:
                 active_sources = current_active
+        directions, present = _continuous_input_evidence(
+            current_continuous_values(), pointer_conflict=input_session.last_pointer_conflict,
+        )
         timed_controls.record(
             timestamp, control, sources, active_sources=active_sources,
+            continuous_directions=directions, continuous_present=present,
         )
 
     def receive_supplement_pointer(event):
@@ -983,7 +1136,7 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
         previous_revision = input_session.pointer_revision
         input_session.receive_pointer(event)
         if (input_session.pointer_revision != previous_revision
-                and supplement_round is not None and game is not None
+                and game is not None
                 and game.mode == "Teach"):
             latest_device_control = input_session.last_control_value
             control, sources, active_sources = current_teach_state()
@@ -996,7 +1149,7 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
         previous_revision = input_session.pointer_revision
         input_session.record_shared_pointer(event.x, event.y)
         if (input_session.pointer_revision != previous_revision
-                and supplement_round is not None and game is not None
+                and game is not None
                 and game.mode == "Teach"):
             latest_device_control = input_session.last_control_value
             control, sources, active_sources = current_teach_state()
@@ -1140,9 +1293,12 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
         ttk.Button(footer, text="Cancel", command=dialog.destroy).pack(side="right")
         dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
 
-    def publish_quality(summary):
+    def publish_quality(summary, *, sampling=None):
         policy.teach_quality = summary
-        quality_status.set(format_quality_summary(summary))
+        quality_status.set(
+            format_teach_sampling_status(*sampling) if sampling is not None
+            else format_quality_summary(summary)
+        )
         if quality_changed is not None:
             quality_changed(summary)
 
@@ -1187,9 +1343,6 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
             capture_requested_at = None
             keys.clear()
             keyboard_keys.clear()
-            keyboard_down_at.clear()
-            keyboard_taps.clear()
-            recorded_direction_states.clear()
             latest_device_control = None
             last_device_poll_at = 0.0
             try:
@@ -1237,6 +1390,7 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
             )
         )
         notification_ok = _cleanup_then_notify(finish_stop, notify)
+        teach_handoff.clear_observations()
         if not notification_ok:
             try:
                 if finishing_supplement is not None:
@@ -1269,11 +1423,14 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
     def tick():
         nonlocal pending, previous, capture_requested_at, latest_device_control, last_device_poll_at
         pending = None
+        teach_step_label = None
+        teach_step_control = None
         if game is None or root.focus_get() is not canvas:
             stop("Paused on focus loss. Start a new round.", supplement_reason="focus")
             return
-        if supplement_round is not None and supplement_round.full:
-            stop("Supplement reached its row capacity.", supplement_reason="capacity")
+        if ((supplement_round is not None and supplement_round.full)
+                or (game.mode == "Teach" and supplement_round is None and teach_handoff.full)):
+            stop("Teach reached its observation capacity.", supplement_reason="capacity")
             return
         action = int("Right" in keys) - int("Left" in keys)
         teach_control = None
@@ -1361,69 +1518,61 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
                         timed_controls.at_snapshot(observation.captured_at)
                         if embedded_mode == "Teach" else None
                     )
-                    aligned_control, aligned_sources, _aligned_active_sources = (
-                        aligned_inputs if aligned_inputs is not None
-                        else (None, frozenset(), frozenset())
-                    )
+                    if embedded_mode == "Teach":
+                        aligned_control, aligned_sources, aligned_active = (
+                            aligned_inputs if aligned_inputs is not None
+                            else (None, frozenset(), frozenset())
+                        )
+                        directions, present, start_directions, overlap = timed_controls.teach_evidence_between(
+                            input_timeline.last_sample_at, observation.captured_at,
+                        )
+                    else:
+                        aligned_control = None
+                        aligned_sources = frozenset((SOURCE_KEYBOARD,))
+                        aligned_active = frozenset()
+                        directions, present, start_directions, overlap = 0, False, 0, False
                     continuous_control = (
                         aligned_control
                         if embedded_mode == "Teach"
                         and bool(input_session.enabled_sources - {SOURCE_KEYBOARD})
                         else None
                     )
-                    if supplement_round is not None and not aligned_sources:
-                        stop("Supplement input source is unavailable or unknown.",
-                             supplement_reason="unavailable")
-                        return
                     aligned = input_timeline.sample(
                         observation.captured_at, observation.dx, observation.dy,
-                        control=(None if supplement_round is not None
-                                 else continuous_control),
+                        control=(None if supplement_round is not None else continuous_control),
                     )
+                    label = _teach_sample_label(
+                        aligned, aligned_control, aligned_sources, aligned_active,
+                        directions, present, start_directions, overlap,
+                    )
+                    teach_step_label = label
+                    teach_step_control = aligned_control
                     if supplement_round is not None:
-                        short_press = _has_unopposed_keyboard_tap(
-                            keyboard_taps, aligned.action,
-                            supplement_round.last_capture_at,
-                            observation.captured_at, timed_controls,
-                        )
-                        action = _supplement_action(
-                            continuous_control, aligned.action,
-                            short_press=short_press,
-                        )
-                        source_snapshot = aligned_sources
-                        if continuous_control == 0 and short_press:
-                            source_snapshot = frozenset((SOURCE_KEYBOARD,))
-                        source_category = _supplement_source_category(source_snapshot)
-                        if source_category == "unknown":
-                            stop("Supplement input source is unavailable or unknown.",
-                                 supplement_reason="unavailable")
-                            return
-                        try:
+                        if label is None:
+                            supplement_round.omit_observation()
+                        else:
+                            label_action, source_category = label
                             supplement_round.append(
-                                observation.captured_at, observation.dx,
-                                observation.dy, action, source_category,
+                                observation.captured_at, observation.dx, observation.dy,
+                                label_action, source_category,
                             )
-                        except OverflowError:
-                            stop("Supplement reached its row capacity.",
-                                 supplement_reason="capacity")
-                            return
-                        except (TypeError, ValueError):
-                            stop("Supplement stopped after an invalid observation.",
-                                 supplement_reason="invalid")
-                            return
-                        keyboard_taps[:] = [
-                            tap for tap in keyboard_taps
-                            if tap[1] > observation.captured_at
-                        ]
+                        quality_status.set(format_teach_sampling_status(
+                            input_timeline.sample_count, len(supplement_round.rows),
+                            supplement_round.omitted_count,
+                        ))
                     else:
-                        action = aligned.control if aligned.control is not None else aligned.action
-                        policy.record(
-                            observation.captured_at,
-                            observation.dx,
-                            observation.dy,
-                            action,
-                        )
-                        publish_quality(input_timeline.quality_summary)
+                        if label is None:
+                            teach_handoff.observe(None)
+                        else:
+                            label_action, source_category = label
+                            policy.record(
+                                observation.captured_at, observation.dx, observation.dy,
+                                label_action,
+                            )
+                            teach_handoff.observe(source_category)
+                        counts = teach_handoff.counts
+                        summary = input_timeline.quality_summary if not counts[2] else None
+                        publish_quality(summary, sampling=counts)
             except UnsupportedImitationAction as error:
                 stop(str(error))
                 return
@@ -1438,7 +1587,10 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
                  supplement_reason="capture")
             return
         try:
-            game.advance(action, elapsed)
+            if game.mode == "Teach":
+                _advance_teach_step(game, teach_step_label, teach_step_control, elapsed)
+            else:
+                game.advance(action, elapsed)
         except Exception as error:
             stop("Round stopped after an invalid update.", supplement_reason="invalid")
             print(f"Signal Catch stopped: {error}", file=sys.stderr)
@@ -1451,13 +1603,14 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
             scores[game.mode] = (f"{game.catches}/{game.drops}  •  {game.travel_px:.0f} px"
                                  f"  •  {game.reversals} turns  •  {game.seconds:.1f} s")
             if game.mode == "Teach":
+                trained = False
                 try:
-                    policy.train()
+                    trained = policy.train()
                 except Exception as error:
                     print(f"Signal Catch Teach training failed: {error}", file=sys.stderr)
                 if policy_changed is not None:
                     try:
-                        policy_changed(policy, "teach_trained")
+                        policy_changed(policy, "teach_trained" if trained else "teach_untrained")
                     except Exception as error:
                         print(f"Signal Catch Teach state update failed: {error}", file=sys.stderr)
             try:
@@ -1512,16 +1665,10 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
         if mode == "Teach":
             latest_device_control = None
             last_device_poll_at = 0.0
-            recorded_direction_states.clear()
             keyboard_keys.clear()
-            keyboard_down_at.clear()
-            keyboard_taps.clear()
             timed_controls.clear()
             initial_control, initial_sources, initial_active = current_teach_state()
-            timed_controls.record(
-                time.monotonic(), initial_control, initial_sources,
-                active_sources=initial_active,
-            )
+            sync_teach_input(initial_control, time.monotonic(), initial_sources, initial_active)
             input_timeline.activate()
             publish_quality(input_timeline.quality_summary)
         draw()
@@ -1534,9 +1681,6 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
             return False
         keys.clear()
         keyboard_keys.clear()
-        keyboard_down_at.clear()
-        keyboard_taps.clear()
-        recorded_direction_states.clear()
         input_timeline.clear()
         timed_controls.clear()
         game = Round("Teach")
@@ -1551,10 +1695,7 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
             input_timeline.clear()
             return False
         started_at = time.monotonic()
-        timed_controls.record(
-            started_at, initial_control, initial_sources,
-            active_sources=initial_active,
-        )
+        sync_teach_input(initial_control, started_at, initial_sources, initial_active)
         draw()
         previous = started_at
         pending = root.after(35, tick)
@@ -1822,21 +1963,13 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
     def record_supplement_key(key, pressed, timestamp):
         if supplement_round is None or not input_session.keyboard_enabled:
             return
+        if pressed == (key in keyboard_keys):
+            return
+        input_timeline.record_key(key, pressed, timestamp)
         if pressed:
-            if key in keyboard_keys:
-                return
-            input_timeline.record_key(key, True, timestamp)
             keyboard_keys.add(key)
-            keyboard_down_at[key] = timestamp
-            return
-        if key not in keyboard_keys:
-            return
-        input_timeline.record_key(key, False, timestamp)
-        keyboard_keys.discard(key)
-        pressed_at = keyboard_down_at.pop(key)
-        if len(keyboard_taps) >= HumanInputTimeline.PENDING_CAPACITY:
-            raise OverflowError("Too many pending physical keyboard taps")
-        keyboard_taps.append((pressed_at, timestamp, key))
+        else:
+            keyboard_keys.discard(key)
 
     def key_down(event):
         if event.keysym not in ("Left", "Right"):
@@ -1846,11 +1979,10 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
         if game is not None and game.mode == "Teach":
             try:
                 record_supplement_key(event.keysym, True, event_at)
+                if supplement_round is None and (embedded_mode != "Teach" or input_session.keyboard_enabled):
+                    input_timeline.record_key(event.keysym, True, event_at)
                 if embedded_mode == "Teach":
                     sync_teach_input(current_teach_control(), event_at)
-                else:
-                    if supplement_round is None:
-                        input_timeline.record_key(event.keysym, True, event_at)
             except OverflowError as error:
                 stop("Supplement input event capacity reached.",
                      supplement_reason="capacity")
@@ -1868,11 +2000,10 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
         if game is not None and game.mode == "Teach":
             try:
                 record_supplement_key(event.keysym, False, event_at)
+                if supplement_round is None and (embedded_mode != "Teach" or input_session.keyboard_enabled):
+                    input_timeline.record_key(event.keysym, False, event_at)
                 if embedded_mode == "Teach":
                     sync_teach_input(current_teach_control(), event_at)
-                else:
-                    if supplement_round is None:
-                        input_timeline.record_key(event.keysym, False, event_at)
             except OverflowError as error:
                 stop("Supplement input event capacity reached.",
                      supplement_reason="capacity")

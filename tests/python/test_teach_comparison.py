@@ -359,5 +359,46 @@ class TeachComparisonTests(unittest.TestCase):
             compare_teach_round(RoundState(0, PlayStyle(), None, ()), too_many)
 
 
+class FilteredComparisonTests(unittest.TestCase):
+    def test_explicit_segment_primes_first_point_without_crossing_the_gap(self):
+        from unittest.mock import patch
+        training, segments = _stationary_demonstrations()
+        temporal = TemporalImitation.fit(training, segments)
+        state = _state(training, temporal=temporal, temporal_segments=segments)
+        pending_rows = tuple(
+            (i * 0.025, dx, 50.0 - i * 0.01, -1 if dx < 0 else 1)
+            for i, dx in enumerate((20, 24, 28, 32, -20, -24, -28, -32))
+        )
+        pending = replace(_outcome(pending_rows), omitted_count=1, segment_starts=(0, 4))
+        original_observe = TemporalImitation.observe
+        seen = []
+        def trace(policy, timestamp, dx, dy):
+            seen.append((timestamp, policy._last_observation))
+            return original_observe(policy, timestamp, dx, dy)
+        with patch.object(TemporalImitation, "observe", trace):
+            report = compare_teach_round(state, pending)
+        self.assertEqual(report.rows[4].temporal.temporal_context, "gap_reset")
+        self.assertIsNone(report.rows[4].temporal.prediction)
+        self.assertEqual(report.rows[5].temporal.temporal_context, "continuous")
+        self.assertIsNone(seen[4][1])
+        self.assertEqual(seen[5][1], pending_rows[4][:3])
+        for start, end in ((0, 4), (4, 8)):
+            separate = TemporalImitation.from_dict(temporal.to_dict())
+            for index in range(start, end):
+                timestamp, dx, dy, _label = pending_rows[index]
+                prediction = separate.observe(timestamp, dx, dy)
+                if index != start:
+                    self.assertEqual(report.rows[index].temporal.prediction, prediction)
+
+    def test_explicit_gap_resets_temporal_and_turns(self):
+        rows = tuple((i * 0.025, float(i), 50.0, -1 if i < 12 else 1)
+                     for i in range(24))
+        state = _state(rows, temporal=TemporalImitation.fit(rows))
+        pending = replace(_outcome(rows), base_revision=state.revision,
+                          omitted_count=1, segment_starts=(0, 12))
+        result = compare_teach_round(state, pending)
+        self.assertEqual(result.rows[12].temporal.temporal_context, "gap_reset")
+        self.assertFalse(result.rows[12].demonstrated_turn)
+
 if __name__ == "__main__":
     unittest.main()

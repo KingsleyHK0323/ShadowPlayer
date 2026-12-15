@@ -4991,6 +4991,12 @@ class BarMeasurementCallbackSafetyTests(unittest.TestCase):
                 self.assertEqual(status_text.values[-1], "new operation preserved")
 
 
+class TeachSamplingStatusTests(unittest.TestCase):
+    def test_sampling_counts_are_explicit(self):
+        from shadowplayer_worker.visual_play import format_teach_sampling_status
+        self.assertEqual(format_teach_sampling_status(12, 9, 3),
+                         "Observed 12 frames. Kept 9 learning rows. Skipped 3 uncertain intervals.")
+
 if __name__ == "__main__":
     unittest.main()
 

@@ -1,5 +1,11 @@
 # Change Log
 
+## 2026-12-15 — Signal Catch Teach input alignment (#35 B21, development code only)
+
+- Skip uncertain keyboard intervals and conflicting simultaneous inputs, including opposing touch contacts, before recording learning rows. Advance each Teach step with the aligned input. Keep clear turns, single-direction taps, explicit neutral values and continuous input values with their original types.
+- Show observed, retained and skipped counts. Reset temporal continuity at skipped intervals and use the first valid point to start the new comparison segment. Preserve the segment boundaries in version 5 exports. Filtered rows do not carry the legacy quality summary.
+- Run the ten individually named offline Python test files for input alignment, Teach rounds, comparison, package reload and the related contracts. All 331 tests passed. No GUI, real capture, device, game, network, runner or workflow was used. <!-- OpenAI-Codex -->
+
 ## 2026-12-15 — First-party Practice stop and final dispatch guard (#35 B20, development code only)
 
 - Synchronize final dispatch admission with stop and revocation. Recheck current Practice authorization, target, and timing immediately before admission. Allow at most one in-flight step. If stop wins, no step is admitted. If admission wins first, the action may already have been sent and cannot be recalled.

@@ -86,6 +86,10 @@ class HumanInputTimeline:
         return tuple(self._samples)
 
     @property
+    def last_sample_at(self):
+        return self._last_sample_at
+
+    @property
     def quality_summary(self):
         """Return bounded numeric counts over retained observation rows only."""
         samples = tuple(self._samples)
@@ -183,6 +187,8 @@ class HumanInputTimeline:
             if not isfinite(control) or not -1 <= control <= 1:
                 raise ValueError("Continuous control must be finite and between -1 and 1")
         included = []
+        new_directions = set()
+        overlapping = len(self._observed) > 1
         press_since_neutral = set()
         completed_taps = {}
         while self._pending and self._pending[0].timestamp <= timestamp:
@@ -190,8 +196,10 @@ class HumanInputTimeline:
             included.append(event)
             if event.pressed:
                 if event.key not in self._observed:
+                    new_directions.add(event.key)
                     press_since_neutral.add(event.key)
                 self._observed.add(event.key)
+                overlapping |= len(self._observed) > 1
             else:
                 if event.key in self._observed:
                     if event.key in press_since_neutral:
@@ -201,13 +209,14 @@ class HumanInputTimeline:
         action = int("Right" in self._observed) - int("Left" in self._observed)
         merged_extra_taps = 0
         ambiguous_interval_skipped = False
-        if not self._observed and len(completed_taps) == 1:
+        if overlapping or len(new_directions) > 1:
+            # Opposite presses in one interval cannot establish a single label.
+            action = 0
+            ambiguous_interval_skipped = True
+        elif not self._observed and len(completed_taps) == 1:
             key, tap_count = next(iter(completed_taps.items()))
             action = 1 if key == "Right" else -1
             merged_extra_taps = max(0, tap_count - 1)
-        elif (("Left" in self._observed and "Right" in self._observed)
-              or (not self._observed and len(completed_taps) > 1)):
-            ambiguous_interval_skipped = True
         if control == 0 and action != 0:
             control = float(action)
         sample = AlignedSample(

@@ -181,5 +181,58 @@ class HumanInputTests(unittest.TestCase):
         self.assertEqual(timeline.quality_summary["direction_labels"], 0)
 
 
+class TeachDirectionEvidenceTests(unittest.TestCase):
+    def test_clean_turn_and_release_then_tap_are_kept(self):
+        for old, new, expected in (("Left", "Right", 1), ("Right", "Left", -1)):
+            for tap in (False, True):
+                with self.subTest(old=old, tap=tap):
+                    timeline = HumanInputTimeline()
+                    timeline.activate()
+                    timeline.record_key(old, True, 1.0)
+                    self.assertEqual(timeline.sample(1.1, 0, 100).action, -expected)
+                    timeline.record_key(old, False, 1.2)
+                    timeline.record_key(new, True, 1.3)
+                    if tap:
+                        timeline.record_key(new, False, 1.4)
+                    sample = timeline.sample(1.5, 0, 100)
+                    self.assertEqual(sample.action, expected)
+                    self.assertFalse(sample.ambiguous_short_press_interval_skipped)
+                    following = timeline.sample(1.6, 0, 100)
+                    self.assertEqual(following.action, 0 if tap else expected)
+
+    def test_overlap_and_opposite_taps_do_not_replay(self):
+        for first, second in (("Left", "Right"), ("Right", "Left")):
+            for overlap in (False, True):
+                with self.subTest(first=first, overlap=overlap):
+                    timeline = HumanInputTimeline()
+                    timeline.activate()
+                    timeline.sample(1.0, 0, 100)
+                    timeline.record_key(first, True, 1.1)
+                    if not overlap:
+                        timeline.record_key(first, False, 1.2)
+                    timeline.record_key(second, True, 1.3)
+                    if overlap:
+                        timeline.record_key(first, False, 1.4)
+                    timeline.record_key(second, False, 1.5)
+                    sample = timeline.sample(1.6, 0, 100)
+                    self.assertTrue(sample.ambiguous_short_press_interval_skipped)
+                    self.assertEqual(sample.action, 0)
+                    following = timeline.sample(1.7, 0, 100)
+                    self.assertEqual(following.action, 0)
+                    self.assertFalse(following.ambiguous_short_press_interval_skipped)
+
+    def test_held_overlap_remains_unknown_until_next_clear_frame(self):
+        timeline = HumanInputTimeline()
+        timeline.activate()
+        timeline.record_key("Left", True, 1.0)
+        timeline.record_key("Right", True, 1.1)
+        self.assertTrue(timeline.sample(1.2, 0, 100).ambiguous_short_press_interval_skipped)
+        self.assertTrue(timeline.sample(1.3, 0, 100).ambiguous_short_press_interval_skipped)
+        timeline.record_key("Left", False, 1.4)
+        self.assertTrue(timeline.sample(1.5, 0, 100).ambiguous_short_press_interval_skipped)
+        sample = timeline.sample(1.6, 0, 100)
+        self.assertEqual(sample.action, 1)
+        self.assertFalse(sample.ambiguous_short_press_interval_skipped)
+
 if __name__ == "__main__":
     unittest.main()
