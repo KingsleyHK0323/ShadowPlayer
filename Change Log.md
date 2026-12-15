@@ -1,5 +1,11 @@
 # Change Log
 
+## 2026-12-16 — Selected review provenance (#35 B43, development code only)
+
+- Add an opt-in selected numeric export of original round status and reviewed AI mode. The default remains v5 and the optional copy uses v8.
+- Show selected-row counts and relative time in the preview. Preserve unknown status and exclude unselected and holdout rows. The status describes the original round, which may be partly selected.
+- Clear the option after an export attempt or selection change. Verify the copy in an isolated synthetic process. Live Windows interaction remains unverified. <!-- OpenAI-Codex -->
+
 ## 2026-12-15 — Scope Reading baseline cleanup (#35 B42, development code only)
 
 - Clear the previous masked frame and invalidate pending comparisons when AI settings change. The next confirmed reading starts a new local comparison. <!-- OpenAI-Codex -->

@@ -39,6 +39,8 @@ class NumericSelection:
     source_counts: tuple[tuple[str, int], ...]
     prediction: tuple[int | float | None, str]
     reloaded_prediction: tuple[int | float | None, str]
+    review_fields: tuple | None = None
+    duration_seconds: float = 0.0
 
 
 def _valid_id(value):
@@ -179,13 +181,16 @@ def _same_prediction(first, second):
     return (type(first[0]) is type(second[0]) and first == second)
 
 
-def prepare_numeric_selection(policy, examples, selected_ids, *, excluded_ids=()):
+def prepare_numeric_selection(policy, examples, selected_ids, *, excluded_ids=(), include_review=False):
     """Validate the live ledger and rebuild only the selected rows in original order.
 
     The copy has no temporal model, visual projects or operation log. Version 5
-    preserves per-row source categories. Round status and AI mode are not saved.
+    preserves per-row source categories. Version 8 optionally preserves the
+    original round status and AI mode for selected rows.
     OpenAI-Codex
     """
+    if type(include_review) is not bool:
+        raise ValueError("Choose whether to include original round status and AI mode.")
     if type(policy) is not PlayStyle or policy.ready is not True:
         raise ValueError("Train the current PlayStyle before selecting examples.")
     if any(type(values) not in (tuple, list) or len(values) > PlayStyle.CAPACITY
@@ -214,7 +219,7 @@ def prepare_numeric_selection(policy, examples, selected_ids, *, excluded_ids=()
         )
         indices = tuple(index for _order, index, _segment in temporal)
         segments = tuple(segment for _order, _index, segment in temporal)
-        review_provenance_for_export(
+        review_fields = review_provenance_for_export(
             policy.recorded_samples(), policy.trained_samples(), examples,
             sample_sources=sources, temporal_indices=indices, temporal_segments=segments,
         )
@@ -238,7 +243,23 @@ def prepare_numeric_selection(policy, examples, selected_ids, *, excluded_ids=()
         candidate, source_category=aggregate_source_categories(chosen_sources),
         consent_scope="this_local_export_only", sample_sources=chosen_sources,
     )
+    selected_fields = None
+    if include_review:
+        if __package__:
+            from .learning_package import prepare_review_provenance_preview
+        else:
+            from learning_package import prepare_review_provenance_preview
+        selected_fields = tuple(value for item, value in zip(examples, review_fields)
+                                if item.example_id in selected)
+        selected_examples = tuple(
+            replace(item, row=row, temporal_order=None, temporal_segment=None,
+                    round_completed=completed, ai_mode=mode)
+            for item, row, (completed, mode) in zip(chosen, candidate.recorded_samples(), selected_fields)
+        )
+        package = prepare_review_provenance_preview(package, selected_examples)
     reloaded = load_learning_project_bytes(package.data)
+    if getattr(reloaded, "review_provenance", None) != selected_fields:
+        raise ValueError("The reloaded review status did not match the selected rows.")
     restored_rows = reloaded.trained_samples()
     candidate_rows = candidate.trained_samples()
     if (getattr(reloaded, "sample_sources", None) != chosen_sources
@@ -253,7 +274,8 @@ def prepare_numeric_selection(policy, examples, selected_ids, *, excluded_ids=()
     counts = tuple((source, chosen_sources.count(source)) for source in _SOURCES
                    if source in chosen_sources)
     return NumericSelection(package, len(chosen), len(examples), counts,
-                            prediction, reloaded_prediction)
+                            prediction, reloaded_prediction, selected_fields,
+                            candidate.recorded_samples()[-1][0])
 
 
 def format_numeric_selection_preview(selection):
@@ -265,12 +287,29 @@ def format_numeric_selection_preview(selection):
     prediction = "Unknown" if action is None else f"{type(action).__name__} {action}"
     entries = "\n".join(f"{entry.name} · {entry.size_bytes} bytes · SHA-256 {entry.sha256}"
                         for entry in package.entries)
+    if selection.review_fields is None:
+        review_text = "This selection may contain part of a round. Round status and AI mode are not stored in this ZIP.\n"
+    else:
+        fields = selection.review_fields
+        review_text = (
+            "Status describes the original round, which may be only partly selected.\n"
+            f"Non-AI round status among {len(fields)} selected rows: "
+            f"completed {sum(c is True for c, m in fields)}, "
+            f"interrupted {sum(c is False for c, m in fields)}, "
+            f"not recorded {sum(c is None and m is None for c, m in fields)}.\n"
+            f"Reviewed AI among {len(fields)} selected rows: "
+            f"local {sum(m == 'local' for c, m in fields)}, "
+            f"cloud {sum(m == 'cloud' for c, m in fields)}, "
+            f"not recorded {sum(m == 'unknown' for c, m in fields)}.\n"
+            f"Relative time runs from 0 to {selection.duration_seconds} seconds. "
+            "This does not establish a complete selected round.\n"
+        )
     return (
         f"Export {selection.selected_count} of {selection.total_count} numeric examples as a separate PlayStyle copy.\n"
         f"Sources {sources}.\n"
         "The active model and strategy stay unchanged. No Temporal model, visual projects, logs or unselected rows are included.\n"
-        "This selection may contain part of a round. Round status and AI mode are not stored in this ZIP.\n"
-        f"First selected position prediction after reload {prediction} ({reason}). The copy matched before saving.\n"
-        f"ZIP v{package.manifest['version']} · {package.size_bytes} bytes · SHA-256 {package.sha256}\n"
-        f"ZIP entries\n{entries}"
+        + review_text
+        + f"First selected position prediction after reload {prediction} ({reason}). The copy matched before saving.\n"
+        + f"ZIP v{package.manifest['version']} · {package.size_bytes} bytes · SHA-256 {package.sha256}\n"
+        + f"ZIP entries\n{entries}"
     )

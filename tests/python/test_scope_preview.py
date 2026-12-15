@@ -6497,6 +6497,25 @@ class ReviewProvenanceCallbackTests(unittest.TestCase):
         exec(compile(ast.Module(body=[node], type_ignores=[]), "<scope callback>", "exec"), namespace)
         return namespace[name]
 
+    def test_expected_preview_pause_keeps_numeric_export_current(self):
+        from contextlib import nullcontext
+        import textwrap
+        tree = ast.parse(inspect.getsource(scope_module.main))
+        node = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "stop_monitoring")
+        wrapper = ("def factory():\n    preview_stop_event = None\n    preview_generation = 0\n"
+                   "    preview_running = True\n" + textwrap.indent(ast.unparse(node), "    ") +
+                   "\n    return stop_monitoring\n")
+        epoch = [0]
+        ns = dict(numeric_selection_epoch=epoch, preview_lock=nullcontext(), target=object(),
+                  preview_poll_loop=SimpleNamespace(cancel=Mock()), discard_preview_results=Mock(),
+                  live_badge=SimpleNamespace(set=Mock()), update_monitor_buttons=Mock())
+        exec(compile(wrapper, "<synthetic pause>", "exec"), ns)
+        stop = ns["factory"]()
+        stop(paused=True)
+        self.assertEqual(epoch[0], 1)
+        stop()
+        self.assertEqual(epoch[0], 2)
+
     def test_numeric_export_snapshot_tracks_selection_epoch_and_holdout(self):
         epoch = [0]
         namespace = {
@@ -6506,17 +6525,31 @@ class ReviewProvenanceCallbackTests(unittest.TestCase):
             "current_configured_secrets": lambda: (),
             "typed_export_state_digest": typed_export_state_digest,
             "numeric_selection_epoch": epoch, "comparison_holdout_snapshot": None,
+            "numeric_selection_review_choice": SimpleNamespace(get=lambda: False),
             "model": object(), "teach_round_revision": 3,
             "imitation_strategy": SimpleNamespace(get=lambda: "PlayStyle"),
         }
         capture = self.callback("capture_export_context", namespace)
         original = capture(watch_numeric_selection=True)
+        self.assertIsNotNone(original)
+        epoch[0] += 1
+        self.assertNotEqual(capture(watch_numeric_selection=True), original)
+        self.assertEqual(capture(watch_numeric_selection=True, numeric_epoch_offset=1), original)
         unrelated = capture()
         epoch[0] += 2
         self.assertNotEqual(capture(watch_numeric_selection=True), original)
         self.assertEqual(capture(), unrelated)
         current = capture(watch_numeric_selection=True)
         namespace["comparison_holdout_snapshot"] = (id(namespace["model"]), 3, ("sample-0001",))
+        self.assertNotEqual(capture(watch_numeric_selection=True), current)
+        choice = [False]
+        namespace["numeric_selection_review_choice"] = SimpleNamespace(get=lambda: choice[0])
+        current = capture(watch_numeric_selection=True)
+        choice[0] = True
+        epoch[0] += 1
+        self.assertNotEqual(capture(watch_numeric_selection=True), current)
+        choice[0] = False
+        epoch[0] += 1
         self.assertNotEqual(capture(watch_numeric_selection=True), current)
 
     def test_loaded_review_and_preview_keep_explicit_status(self):

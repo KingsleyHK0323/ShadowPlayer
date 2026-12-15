@@ -506,9 +506,15 @@ class ExportCallbackTests(unittest.TestCase):
         def change(stage):
             if change_at == stage:
                 state["generation"] += 1
-        def capture(**_kwargs):
-            return state["generation"]
-        def preflight():
+        def capture(**kwargs):
+            return state["generation"] - kwargs.get("numeric_epoch_offset", 0)
+        def preflight(*, on_preview_paused=None):
+            if change_at == "pause":
+                state["generation"] += 1
+                on_preview_paused()
+            if change_at == "pause_and_change":
+                state["generation"] += 2
+                on_preview_paused()
             change("preflight")
             return True
         def choose(**_kwargs):
@@ -531,16 +537,41 @@ class ExportCallbackTests(unittest.TestCase):
                   learning_content="tab", comparison_busy=False, teach_round_busy=False, teach_round_active=False,
                   learning_change_busy=[False], review_tree=SimpleNamespace(selection=lambda: selected),
                   capture_export_context=capture,
-                  export_context_is_current=lambda _watch, value: capture() == value,
+                  export_context_is_current=lambda watch, value: capture(**watch) == value,
                   prepare_learning_file_dialog=preflight, model=policy, review_examples=examples,
                   comparison_holdout_snapshot=snapshot, teach_round_revision=0, status=status,
                   comparison_holdout_for_selection=comparison_holdout_for_selection,
                   prepare_numeric_selection=prepare, format_numeric_selection_preview=lambda _s: "preview",
+                  numeric_selection_review_choice=SimpleNamespace(get=lambda: False),
                   filedialog=SimpleNamespace(asksaveasfilename=choose), Path=FakePath,
                   confirm_scrolled_preview=confirm, tk=None, ttk=None, root=None,
                   save_package_preview=writer, verify_exported_bytes=lambda *_args: readback)
         exec(self.code, ns)
         return ns["export_numeric_selection"], writer, prepare, status
+
+    def test_opt_in_callback_and_stale_confirmation(self):
+        policy, examples = fixture()
+        examples = tuple(replace(item, round_completed=True) if item.source_category != "reviewed_ai_annotation"
+                         else replace(item, ai_mode="local") for item in examples)
+        selected = tuple(item.example_id for item in examples[:18])
+        callback, writer, prepare, _ = self.setup_callback(selected=selected, examples=examples, policy=policy)
+        choice = [True]
+        callback.__globals__["numeric_selection_review_choice"] = SimpleNamespace(get=lambda: choice[0])
+        prepare.side_effect = prepare_numeric_selection
+        callback()
+        self.assertTrue(prepare.call_args.kwargs["include_review"])
+        self.assertEqual(writer.call_args.args[0].manifest["version"], 8)
+        callback, writer, prepare, _ = self.setup_callback(selected=selected, examples=examples, policy=policy)
+        namespace = callback.__globals__
+        namespace["numeric_selection_review_choice"] = SimpleNamespace(get=lambda: choice[0])
+        namespace["capture_export_context"] = lambda **_kw: choice[0]
+        namespace["export_context_is_current"] = lambda _watch, value: value == choice[0]
+        def revoke(*_args):
+            choice[0] = False
+            return True
+        namespace["confirm_scrolled_preview"] = revoke
+        callback()
+        writer.assert_not_called()
 
     def test_success_and_no_model_publication(self):
         callback, writer, prepare, status = self.setup_callback()
@@ -548,6 +579,14 @@ class ExportCallbackTests(unittest.TestCase):
         writer.assert_called_once()
         prepare.assert_called_once()
         self.assertIn("unchanged", status.set.call_args.args[0])
+
+    def test_only_the_requested_preview_pause_is_allowed(self):
+        callback, writer, _, _ = self.setup_callback(change_at="pause")
+        callback()
+        writer.assert_called_once()
+        callback, writer, _, _ = self.setup_callback(change_at="pause_and_change")
+        callback()
+        writer.assert_not_called()
 
     def test_stale_at_each_gate_and_cancel(self):
         for stage in ("preflight", "path", "confirm"):
@@ -634,6 +673,122 @@ class ExportCallbackTests(unittest.TestCase):
         writer.assert_called_once()
         self.assertIn("was saved and verified", status.set.call_args.args[0])
         self.assertIn("changed", status.set.call_args.args[0])
+
+
+class SelectedReviewRoundtripTests(unittest.TestCase):
+    def test_opt_in_selected_provenance_in_isolated_process(self):
+        import json
+        import subprocess
+        import zipfile
+        from io import BytesIO
+
+        policy = PlayStyle()
+        actions = (-1, 0.0, 0.75, 1.0)
+        sources = ("manual_keyboard", "manual_pointer", "reviewed_ai_annotation")
+        for i in range(42):
+            policy.record(i / 8, float(i + 1), 2.0, actions[i % 4])
+        self.assertTrue(policy.train())
+        examples = examples_from_rows(policy.recorded_samples(), tuple(sources[i % 3] for i in range(42)))
+        examples = tuple(replace(item, example_id=f"teach-round-987-sample-{i + 1:04d}",
+                                 round_completed=(True, False, None)[(i // 3) % 3] if i % 3 != 2 else None,
+                                 ai_mode=("local", "cloud", "unknown")[(i // 3) % 3] if i % 3 == 2 else None)
+                         for i, item in enumerate(examples))
+        chosen = tuple(item for i, item in enumerate(examples) if i % 2 == 0)
+        ids = tuple(item.example_id for item in reversed(chosen))
+        before = policy.recorded_samples(), policy.trained_samples(), examples
+        ordinary = prepare_numeric_selection(policy, examples, ids)
+        self.assertEqual(ordinary.package.data, prepare_numeric_selection(policy, examples, ids, include_review=False).package.data)
+        self.assertEqual(ordinary.package.manifest["version"], 5)
+        reviewed = prepare_numeric_selection(policy, examples, ids, include_review=True)
+        self.assertEqual(reviewed.package.manifest["version"], 8)
+        self.assertEqual(reviewed.review_fields, tuple((item.round_completed, item.ai_mode) for item in chosen))
+        self.assertIn("Relative time", format_numeric_selection_preview(reviewed))
+        with zipfile.ZipFile(BytesIO(reviewed.package.data)) as archive:
+            self.assertEqual(set(archive.namelist()), {"manifest.json", "samples.json"})
+            self.assertNotIn(b"teach-round-987", b"".join(archive.read(name) for name in archive.namelist()))
+        child = '''
+import json, sys
+sys.path.insert(0, sys.argv[1])
+from shadowplayer_worker.learning_package import load_learning_project_bytes
+p = load_learning_project_bytes(sys.stdin.buffer.read())
+rows = p.trained_samples()
+print(json.dumps(dict(version=p.package_version, rows=rows, types=[type(r[3]).__name__ for r in rows],
+                      sources=p.sample_sources, review=p.review_provenance,
+                      prediction=p.model.predict_supported_with_reason(rows[0][1], rows[0][2]))))
+'''
+        for selection in (ordinary, reviewed):
+            result = subprocess.run([sys.executable, "-I", "-B", "-c", child, str(ROOT / "src" / "python")],
+                                    input=selection.package.data, capture_output=True, check=True)
+            restored = json.loads(result.stdout)
+            self.assertEqual(restored["version"], selection.package.manifest["version"])
+            origin = chosen[0].row[0]
+            expected = [(r[0] - origin, *r[1:]) for r in (item.row for item in chosen)]
+            self.assertEqual(restored["rows"], [list(row) for row in expected])
+            self.assertEqual(restored["types"], [type(row[3]).__name__ for row in expected])
+            self.assertEqual(restored["sources"], [item.source_category for item in chosen])
+            self.assertEqual(restored["review"], None if selection.review_fields is None else
+                             [list(field) for field in selection.review_fields])
+            self.assertEqual(restored["prediction"], list(selection.reloaded_prediction))
+        self.assertEqual((policy.recorded_samples(), policy.trained_samples(), examples), before)
+
+    def test_reviewed_package_families_in_isolated_reader(self):
+        import json
+        import subprocess
+        from shadowplayer_worker import learning_package as package, visual_teaching as visual
+
+        policy, examples = fixture()
+        examples = tuple(replace(item, round_completed=True) if item.source_category != "reviewed_ai_annotation"
+                         else replace(item, ai_mode="cloud") for item in examples)
+        sources = tuple(item.source_category for item in examples)
+        options = dict(source_category="mixed", consent_scope="this_local_export_only", sample_sources=sources)
+        feature = visual.VisualFeature(luma_grid=(128,) * visual.LUMA_VALUE_COUNT,
+                                       chroma_grid=(85,) * visual.CHROMA_VALUE_COUNT,
+                                       aspect_ratio_milli=1000, mean_luminance_q255=128, contrast_q255=32,
+                                       pillow_version=None)
+        example = visual.VisualExample(example_id=1, feature=feature, label_id=1, confirmed_label="synthetic",
+                                       relative_time_ms=0, segment_id=1, action=None,
+                                       normalized_region=(0.1, 0.1, 0.9, 0.9), input_source="no_action")
+        single = package.prepare_learning_bundle_preview(policy, **options, visual_examples=(example,))
+        keyboard = replace(example, action=-0.5, input_source="keyboard")
+        other = replace(keyboard, action=0.5, feature=replace(feature, pillow_version="12.0.0"))
+        projects = (visual.visual_examples_to_dict((keyboard,)), visual.visual_examples_to_dict((other,)))
+        multi = package.prepare_multi_visual_bundle_preview(policy, **options, visual_projects=projects)
+        numeric = package.prepare_package_preview(policy, **options)
+        child = '''
+import json, sys
+sys.path.insert(0, sys.argv[1])
+from shadowplayer_worker.learning_package import load_learning_project_bytes
+p = load_learning_project_bytes(sys.stdin.buffer.read())
+model = getattr(p, "model", None) or p.play_style
+print(json.dumps(dict(base=p.review_base_version, review=p.review_provenance, sources=p.sample_sources,
+                      rows=model.trained_samples(), visual=len(getattr(p, "visual_examples", ())),
+                      projects=len(getattr(p, "visual_projects", ())))))
+'''
+        for base, version, visual_count, project_count in ((numeric, 5, 0, 0), (single, 6, 1, 0), (multi, 7, 0, 2)):
+            with self.subTest(base=version):
+                plan = package.prepare_review_provenance_preview(base, examples)
+                result = subprocess.run([sys.executable, "-I", "-B", "-c", child, str(ROOT / "src" / "python")],
+                                        input=plan.data, capture_output=True, check=True)
+                decoded = json.loads(result.stdout)
+                self.assertEqual(decoded["base"], version)
+                self.assertEqual(decoded["review"], [[item.round_completed, item.ai_mode] for item in examples])
+                self.assertEqual(decoded["sources"], list(sources))
+                self.assertEqual(decoded["rows"], [list(row) for row in policy.trained_samples()])
+                self.assertEqual((decoded["visual"], decoded["projects"]), (visual_count, project_count))
+
+    def test_opt_in_rejects_missing_or_invalid_provenance(self):
+        policy, examples = fixture()
+        ids = tuple(item.example_id for item in examples[:18])
+        with self.assertRaises(ValueError):
+            prepare_numeric_selection(policy, examples, ids, include_review=True)
+        with self.assertRaises(ValueError):
+            prepare_numeric_selection(policy, examples, ids, include_review=1)
+        broken = (replace(examples[0], round_completed=1),) + examples[1:]
+        with self.assertRaises(ValueError):
+            prepare_numeric_selection(policy, broken, ids, include_review=True)
+        broken = (replace(examples[0], row=(*examples[0].row[:3], 1.0)),) + examples[1:]
+        with self.assertRaises(ValueError):
+            prepare_numeric_selection(policy, broken, ids, include_review=True)
 
 
 if __name__ == "__main__":
