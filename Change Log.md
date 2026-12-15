@@ -1,5 +1,12 @@
 # Change Log
 
+## 2026-12-15 — First-party Practice stop and final dispatch guard (#35 B20, development code only)
+
+- Synchronize final dispatch admission with stop and revocation. Recheck current Practice authorization, target, and timing immediately before admission. Allow at most one in-flight step. If stop wins, no step is admitted. If admission wins first, the action may already have been sent and cannot be recalled.
+- Count a step only after accepting its valid acknowledgement. If stop occurs first, retain the stop-time status in the current Practice interface, ignore later replies, do not count the unconfirmed step, and never retry it.
+- Keep run and host clocks in separate time domains using elapsed durations, monotonic fallback, and fail-closed rollback checks. Preserve the 500 ms image-age, 30,000 ms round, 450 ms operation, and 250 ms capture-cadence limits.
+- Run `python3.14 -B -I tests/python/test_practice_ui.py -v` (19 tests) and `python3.14 -B -I tests/python/test_practice_host.py -v` (34 tests). All 53 selected offline synthetic tests passed. git diff --check passed. No GUI, child process, real pipe, window, screen, physical input, game, network, runner, or workflow was used. This does not establish Windows B4 acceptance. <!-- OpenAI-Codex -->
+
 ## 2026-12-15 — Confirmed local learning exports (#35 B19, development code only)
 
 - Freeze the exact selected ZIP, visual-project, comparison-set, or operation/review-log bytes before confirmation. Recheck the relevant data, provenance, selection keys (including an empty visual selection), export options, page and source after each dialog; allow only one export operation at a time.

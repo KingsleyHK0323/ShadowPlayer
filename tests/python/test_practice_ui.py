@@ -3,6 +3,7 @@
 from pathlib import Path
 from types import SimpleNamespace
 import sys
+import threading
 import time
 import unittest
 from unittest.mock import Mock
@@ -52,6 +53,44 @@ class _Host:
 
     def stop(self):
         self.stopped = True
+
+
+class _DispatchHost(_Host):
+    def __init__(self, *, pause_before_admission=False,
+                 pause_after_admission=False, late_reply_after_stop=False):
+        super().__init__()
+        self.pause_before_admission = pause_before_admission
+        self.pause_after_admission = pause_after_admission
+        self.late_reply_after_stop = late_reply_after_stop
+        self.before_admission = threading.Event()
+        self.release_before_admission = threading.Event()
+        self.release_before_admission.set()
+        self.admitted = threading.Event()
+        self.release_after_admission = threading.Event()
+        self.release_after_admission.set()
+        self.sent = []
+        self.clock = time.monotonic
+
+    def send_step(self, frame_id, sequence, action, *, authorize):
+        if authorize() is not True:
+            raise RuntimeError("authorization rejected")
+        permit = getattr(authorize, "_practice_dispatch_permit")
+        if self.pause_before_admission:
+            self.before_admission.set()
+            self.release_before_admission.wait()
+        if not permit.admit(time.monotonic() + 1.0):
+            raise RuntimeError("dispatch admission revoked")
+        self.sent.append((frame_id, sequence, action))
+        self.admitted.set()
+        if self.pause_after_admission:
+            self.release_after_admission.wait()
+            if self.stopped:
+                if self.late_reply_after_stop:
+                    permit.note_reply_received()
+                raise RuntimeError("stopped during dispatch")
+        if not permit.note_reply_received() or not permit.acknowledge():
+            raise RuntimeError("reply was stale")
+        return "finished" if sequence == 18 else "running"
 
 
 def _practice_frame():
@@ -522,6 +561,108 @@ class PracticeRunClockMonotonicityTests(unittest.TestCase):
         self.assertEqual(len(delivered), 1)
         self.assertEqual(delivered[0].result.reason, "invalid")
         self.assertFalse(any("focus" in text.lower() for text in statuses))
+
+
+class PracticeRunDispatchRevocationTests(unittest.TestCase):
+    @staticmethod
+    def make_run(host, *, clock_value=None):
+        if clock_value is None:
+            clock_value = [100.250]
+        host.clock = lambda: clock_value[0]
+        target = object()
+        state = practice_session.begin_session(
+            generation=17, mode="teach", started_at_ms=100_000,
+            round_id=4, base_revision=0, source="manual_keyboard",
+        )
+        image = _practice_frame()
+        observation = practice_session.observe_frame(
+            image, generation=17, frame_id=0, captured_at_ms=100_250,
+        )
+        state = practice_session.observe_authorized_frame(
+            state, observation, None, now_ms=100_250,
+        )
+        image.close()
+        statuses = []
+        delivered = []
+        run = PracticeRun(
+            practice_session,
+            host_launcher=lambda *_args: host,
+            identify_target=lambda _host: target,
+            validate_target=lambda _host, candidate: candidate is target,
+            capture_frame=lambda _target: None,
+            scope_is_current=lambda *_args: True,
+            on_ready=lambda _target: True,
+            on_frame=lambda *_args: True,
+            on_status=statuses.append,
+            on_complete=delivered.append,
+            clock=lambda: clock_value[0],
+        )
+        run._phase = "authorized"
+        run._authorized.set()
+        run._host = host
+        run._target = target
+        run._state = state
+        run._mode = "teach"
+        run._group = "training"
+        run._index = 0
+        run._source = "manual_keyboard"
+        run._generation = 17
+        run._round_id = 4
+        run._base_revision = 0
+        return run, state, statuses, delivered
+
+    @staticmethod
+    def wait_until(predicate, timeout=0.5):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if predicate():
+                return True
+            time.sleep(0.002)
+        return predicate()
+
+    def test_stop_before_final_admission_sends_and_counts_no_action(self):
+        host = _DispatchHost(pause_before_admission=True)
+        host.release_before_admission.clear()
+        run, _state, statuses, _delivered = self.make_run(host)
+
+        self.assertTrue(run._start_manual_step(run.state, host, run.target, -1))
+        self.assertTrue(host.before_admission.wait(0.5))
+        self.assertTrue(run.stop("stop"))
+        self.assertIn("No action was sent", statuses[-1])
+        self.assertEqual(run.state.steps, 0)
+
+        host.release_before_admission.set()
+        self.assertTrue(self.wait_until(lambda: not run.has_pending_operation))
+        self.assertEqual(host.sent, [])
+        self.assertEqual(run.state.steps, 0)
+
+    def test_stop_after_admission_returns_without_waiting_and_ignores_late_reply(self):
+        host = _DispatchHost(
+            pause_after_admission=True, late_reply_after_stop=True,
+        )
+        host.release_after_admission.clear()
+        run, _state, statuses, _delivered = self.make_run(host)
+
+        self.assertTrue(run._start_manual_step(run.state, host, run.target, 1))
+        self.assertTrue(host.admitted.wait(0.5))
+        started = time.monotonic()
+        self.assertTrue(run.stop("focus"))
+        self.assertLess(time.monotonic() - started, 0.2)
+        self.assertIn("may have been sent", statuses[-1])
+        self.assertIn("not counted", statuses[-1])
+        self.assertIn("No acknowledgement was accepted before this step stopped.", statuses[-1])
+        self.assertIn("Later replies are ignored.", statuses[-1])
+        self.assertIn("not counted or retried", statuses[-1])
+        status_at_stop = tuple(statuses)
+        stopped_state = run.state
+        self.assertEqual(stopped_state.steps, 0)
+
+        host.release_after_admission.set()
+        self.assertTrue(self.wait_until(lambda: not run.has_pending_operation))
+        self.assertEqual(len(host.sent), 1)
+        self.assertIs(run.state, stopped_state)
+        self.assertEqual(run.state.steps, 0)
+        self.assertEqual(tuple(statuses), status_at_stop)
 
 
 class PracticeWindowConfirmationOwnershipTests(unittest.TestCase):

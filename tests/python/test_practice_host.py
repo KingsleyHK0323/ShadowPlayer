@@ -18,13 +18,19 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from PIL import Image, ImageDraw
+
 
 SOURCE_ROOT = Path(__file__).resolve().parents[2]
 WORKER_DIR = SOURCE_ROOT / "src" / "python" / "shadowplayer_worker"
 sys.path.insert(0, str(WORKER_DIR))
 
 import practice_host  # noqa: E402
-from practice_host import PracticeHost, PracticeHostError  # noqa: E402
+import practice_session  # noqa: E402
+from practice_host import (  # noqa: E402
+    PracticeHost, PracticeHostError, _DispatchPermit,
+)
+from practice_ui import PracticeRun  # noqa: E402
 from window_geometry import MonitorGeometry, make_window_geometry  # noqa: E402
 
 
@@ -46,6 +52,10 @@ class FakeClock:
     def advance(self, seconds):
         with self._lock:
             self._value += seconds
+
+    def set(self, value):
+        with self._lock:
+            self._value = value
 
 
 class MemoryStdout:
@@ -86,12 +96,14 @@ class MemoryStdin:
         self.block_step_write = False
         self.release_step_write = threading.Event()
         self.release_step_write.set()
+        self.step_write_entered = threading.Event()
 
     def write(self, data):
         if self.closed:
             raise BrokenPipeError
         message = json.loads(data.decode("ascii").rstrip("\n"))
         if message.get("op") == "step" and self.block_step_write:
+            self.step_write_entered.set()
             self.release_step_write.wait()
             if self.closed:
                 raise BrokenPipeError
@@ -124,9 +136,20 @@ class MemoryPopen:
         self.stdout = MemoryStdout()
         self.stderr = None
         self.response_factory = response_factory or self._default_response
-        self.stdin = MemoryStdin(self)
+        self._stdin = MemoryStdin(self)
+        self.block_stdin_access = False
+        self.stdin_access_entered = threading.Event()
+        self.release_stdin_access = threading.Event()
+        self.release_stdin_access.set()
         self._finished = threading.Event()
         self.terminate_calls = 0
+
+    @property
+    def stdin(self):
+        if self.block_stdin_access:
+            self.stdin_access_entered.set()
+            self.release_stdin_access.wait()
+        return self._stdin
 
     @staticmethod
     def _default_response(message):
@@ -632,6 +655,82 @@ class PracticeHostTests(unittest.TestCase):
         process.stdin.release_step_write.set()
         self.assertEqual(len(self.messages(process)), 1)
 
+    def test_stop_revokes_before_stdin_resolution_without_waiting_or_authorizing(self):
+        host, process, _api, _captured = self.make_host()
+        process.block_stdin_access = True
+        process.release_stdin_access.clear()
+        permit = _DispatchPermit()
+        authorized = []
+
+        def authorize():
+            authorized.append(True)
+            return permit.arm(1000)
+
+        authorize._practice_dispatch_permit = permit
+        errors = []
+        sender = threading.Thread(
+            target=lambda: self._capture_host_error(
+                errors, lambda: host.send_step(0, 1, 0, authorize=authorize),
+            ),
+            daemon=True,
+        )
+        sender.start()
+        self.assertTrue(process.stdin_access_entered.wait(0.3))
+
+        started = REAL_MONOTONIC()
+        host.stop()
+        self.assertLess(REAL_MONOTONIC() - started, 0.2)
+        self.assertEqual(permit.state, "revoked_before_admission")
+
+        process.block_stdin_access = False
+        process.release_stdin_access.set()
+        sender.join(0.4)
+        self.assertFalse(sender.is_alive())
+        self.assertEqual(authorized, [])
+        self.assertEqual(len(self.messages(process)), 1)
+        self.assertEqual(host._next_sequence, 1)
+
+    def test_stop_does_not_wait_for_admitted_write_and_late_ack_is_not_accepted(self):
+        host, process, _api, _captured = self.make_host()
+        process.stdin.block_step_write = True
+        process.stdin.release_step_write.clear()
+        permit = _DispatchPermit()
+
+        def authorize():
+            return permit.arm(1000)
+
+        authorize._practice_dispatch_permit = permit
+        errors = []
+        sender = threading.Thread(
+            target=lambda: self._capture_host_error(
+                errors, lambda: host.send_step(0, 1, 0, authorize=authorize),
+            ),
+            daemon=True,
+        )
+        sender.start()
+        self.assertTrue(process.stdin.step_write_entered.wait(0.3))
+        self.assertEqual(permit.state, "admitted")
+
+        started = REAL_MONOTONIC()
+        host.stop()
+        self.assertLess(REAL_MONOTONIC() - started, 0.2)
+        self.assertEqual(permit.state, "revoked_after_admission")
+
+        process.stdin.release_step_write.set()
+        sender.join(0.4)
+        self.assertFalse(sender.is_alive())
+        self.assertTrue(errors)
+        messages = self.messages(process)
+        self.assertLessEqual(sum(message["op"] == "step" for message in messages), 1)
+        self.assertEqual(host._next_sequence, 1)
+
+    @staticmethod
+    def _capture_host_error(errors, operation):
+        try:
+            operation()
+        except PracticeHostError:
+            errors.append(True)
+
     def test_step_deadline_covers_blocked_identity_and_suppresses_late_authorization(self):
         api = FakeWindowApi()
         host, process, api, _captured = self.make_host(api=api)
@@ -717,6 +816,172 @@ class PracticeHostTests(unittest.TestCase):
         self.assertTrue(self.wait_for(lambda: process.stdin.closed))
         self.assertEqual(len(self.messages(process)), 1)
 
+    def test_injected_host_clock_rollback_stops_before_step_write(self):
+        clock = FakeClock(2000.0)
+        host, process, _api, _captured = self.make_host(clock=clock)
+        clock.set(1999.999)
+        with self.assertRaises(PracticeHostError):
+            host.send_step(0, 1, 0, authorize=lambda: True)
+        self.assertEqual(len(self.messages(process)), 1)
 
+
+class PracticeHostRunDeadlineIntegrationTests(unittest.TestCase):
+    def make_run(self, *, real_clock, capture_first_frame=True):
+        run_clock = FakeClock(100.0)
+        host_clock = FakeClock(200.0)
+        process = MemoryPopen()
+        api = FakeWindowApi(pid=process.pid)
+        target = object()
+        created = {}
+        frame_number = [0]
+
+        def launch_host(session_id, group, index):
+            host = PracticeHost.launch(
+                session_id, group, index,
+                popen_factory=lambda *_args, **_kwargs: process,
+                clock=host_clock, api=api,
+            )
+            created["host"] = host
+            return host
+
+        def capture(_target):
+            frame_id = frame_number[0]
+            frame_number[0] += 1
+            image = Image.new("RGB", (480, 300), "black")
+            draw = ImageDraw.Draw(image)
+            center_y = 18 + 14 * frame_id
+            draw.ellipse((231, center_y - 9, 249, center_y + 9), fill="#ffb756")
+            draw.rectangle((208, 268, 272, 279), fill="#87f4ef")
+            return image
+
+        run = PracticeRun(
+            practice_session,
+            host_launcher=launch_host,
+            identify_target=lambda _host: target,
+            validate_target=lambda _host, candidate: candidate is target,
+            capture_frame=capture,
+            scope_is_current=lambda *_args: True,
+            on_ready=lambda _target: True,
+            on_frame=lambda *_args: True,
+            on_status=lambda _text: None,
+            on_complete=lambda _state: None,
+            clock=run_clock,
+        )
+        self.assertTrue(run.launch(
+            mode="teach", group="training", index=0,
+            source="manual_keyboard", generation=17,
+            round_id=4, base_revision=0,
+        ))
+        self.addCleanup(run.stop, "close")
+        self.drive_until(run, lambda: run.phase == "ready")
+        self.assertTrue(run.authorize_first_frame())
+
+        def advance(seconds):
+            run_clock.advance(seconds)
+            host_clock.advance(seconds)
+            real_clock.advance(seconds)
+
+        if capture_first_frame:
+            advance(0.250)
+            self.assertTrue(run.request_frame())
+            self.drive_until(run, lambda: run._frame_displayed)
+        return run_clock, advance, process, created["host"], run
+
+    def drive_until(self, run, predicate, timeout=1.0):
+        deadline = REAL_MONOTONIC() + timeout
+        while REAL_MONOTONIC() < deadline:
+            run.poll()
+            if predicate():
+                return
+            time.sleep(0.001)
+        run.poll()
+        self.assertTrue(predicate())
+
+    def dispatch_and_wait(self, run, process, expected_steps):
+        self.assertTrue(run.submit_manual_action(0))
+        self.drive_until(
+            run,
+            lambda: not run.has_pending_operation and run.state.steps == expected_steps,
+        )
+        step_messages = [
+            message for message in PracticeHostTests.messages(process)
+            if message["op"] == "step"
+        ]
+        self.assertEqual(len(step_messages), expected_steps)
+
+    def test_real_host_and_run_accept_exact_500ms_but_reject_501ms(self):
+        for elapsed_ms, accepted in ((500, True), (501, False)):
+            with self.subTest(elapsed_ms=elapsed_ms):
+                real_clock = FakeClock(5000.0)
+                with patch.object(practice_host, "_REAL_MONOTONIC", new=real_clock):
+                    _run_clock, advance, process, host, run = self.make_run(
+                        real_clock=real_clock,
+                    )
+                    advance(elapsed_ms / 1000)
+                    if accepted:
+                        self.dispatch_and_wait(run, process, 1)
+                        self.assertEqual(host._next_sequence, 2)
+                    else:
+                        self.assertFalse(run.submit_manual_action(0))
+                        self.assertEqual(
+                            [message for message in PracticeHostTests.messages(process)
+                             if message["op"] == "step"],
+                            [],
+                        )
+                        self.assertEqual(host._next_sequence, 1)
+                    run.stop("stop")
+
+    def test_real_host_and_run_accept_exact_30000ms_but_reject_30001ms(self):
+        for elapsed_ms, accepted in ((30_000, True), (30_001, False)):
+            with self.subTest(elapsed_ms=elapsed_ms):
+                real_clock = FakeClock(5000.0)
+                with patch.object(practice_host, "_REAL_MONOTONIC", new=real_clock):
+                    run_clock, advance, process, host, run = self.make_run(
+                        real_clock=real_clock, capture_first_frame=False,
+                    )
+                    advance(29.750)
+                    self.assertTrue(run.request_frame())
+                    self.drive_until(run, lambda: run._frame_displayed)
+                    advance((elapsed_ms - 29_750) / 1000)
+                    submitted = run.submit_manual_action(0)
+                    self.assertEqual(
+                        submitted, accepted,
+                        f"phase={run.phase}, stop={run._stop_reason}, "
+                        f"frame_displayed={run._frame_displayed}, "
+                        f"steps={run.state.steps}, last_now={run.state.last_now_ms}, "
+                        f"run_ms={int(run_clock() * 1000)}, "
+                        f"host_ms={int(host._clock() * 1000)}",
+                    )
+                    if accepted:
+                        self.drive_until(
+                            run,
+                            lambda: not run.has_pending_operation and run.state.steps == 1,
+                        )
+                        self.assertEqual(host._next_sequence, 2)
+                    else:
+                        self.assertEqual(len([
+                            message for message in PracticeHostTests.messages(process)
+                            if message["op"] == "step"
+                        ]), 0)
+                        self.assertEqual(host._next_sequence, 1)
+                    run.stop("stop")
+
+    def test_run_idle_poll_clock_rollback_revokes_without_action(self):
+        real_clock = FakeClock(5000.0)
+        with patch.object(practice_host, "_REAL_MONOTONIC", new=real_clock):
+            run_clock, advance, process, host, run = self.make_run(
+                real_clock=real_clock,
+            )
+            advance(0.100)
+            run.poll()
+            run_clock.set(100.050)
+            run.poll()
+            self.assertEqual(run.phase, "stopped")
+            self.assertEqual(host._next_sequence, 1)
+            self.assertEqual(
+                [message for message in PracticeHostTests.messages(process)
+                 if message["op"] == "step"],
+                [],
+            )
 if __name__ == "__main__":
     unittest.main()

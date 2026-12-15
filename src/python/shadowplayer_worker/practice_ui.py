@@ -13,6 +13,11 @@ from time import monotonic
 import math
 import secrets
 
+if __package__:
+    from .practice_host import _DispatchPermit
+else:
+    from practice_host import _DispatchPermit
+
 
 _PRACTICE_WORK_SLOT = BoundedSemaphore(1)
 _ALLOWED_GROUPS = {
@@ -260,6 +265,25 @@ def _stop_reason_text(reason):
     }.get(reason, "The round stopped safely.")
 
 
+def _dispatch_status_text(state):
+    if state in {"pending", "expired", "revoked_before_admission"}:
+        return "Stopped before dispatch. No action was sent or counted."
+    if state in {"admitted", "revoked_after_admission"}:
+        return (
+            "The action may have been sent. No acknowledgement was accepted before this step stopped. "
+            "Later replies are ignored. The step was not counted or retried."
+        )
+    if state in {
+        "reply_received", "revoked_after_reply", "acknowledged",
+        "revoked_after_acknowledgement",
+    }:
+        return (
+            "A valid target reply arrived, but the step was not committed to this round. "
+            "No next action was sent."
+        )
+    return None
+
+
 def _input_source_text(source):
     return {
         "manual_keyboard": "Keyboard",
@@ -382,6 +406,7 @@ class PracticeRun:
         self._thread = None
         self._stop_reason = None
         self._last_poll_clock_value = None
+        self._dispatch_permit = None
 
     @property
     def phase(self):
@@ -677,6 +702,10 @@ class PracticeRun:
         return True
 
     def _start_manual_step(self, state, host, target, action):
+        permit = self._new_dispatch_permit(state, host, target)
+        if permit is None:
+            return False
+
         def work(emit):
             try:
                 if not self._scope_ok(host, target):
@@ -686,26 +715,64 @@ class PracticeRun:
                 )
                 proposal = getattr(candidate, "pending", None)
                 if proposal is None or not self._send_and_accept(
-                        state, candidate, proposal, host, target, emit):
+                        state, candidate, proposal, host, target, emit,
+                        permit=permit):
                     raise RuntimeError("Practice action was not accepted")
             except Exception:
-                emit("error", "The practice action could not be completed safely.")
+                emit("error", _dispatch_status_text(permit.state)
+                     or "The practice action could not be completed safely.")
 
-        return self._start_task("step", _MAX_IN_FLIGHT_MS, work)
+        started = self._start_task("step", _MAX_IN_FLIGHT_MS, work)
+        if not started:
+            self._release_dispatch_permit(permit)
+        return started
 
     def _start_model_step(self, state, host, target, proposal):
+        permit = self._new_dispatch_permit(state, host, target)
+        if permit is None:
+            return False
+
         def work(emit):
             try:
                 if not self._scope_ok(host, target):
                     raise RuntimeError("Practice authorization changed")
-                if not self._send_and_accept(state, state, proposal, host, target, emit):
+                if not self._send_and_accept(
+                        state, state, proposal, host, target, emit,
+                        permit=permit):
                     raise RuntimeError("Practice action was not accepted")
             except Exception:
-                emit("error", "The practice action could not be completed safely.")
+                emit("error", _dispatch_status_text(permit.state)
+                     or "The practice action could not be completed safely.")
 
-        return self._start_task("step", _MAX_IN_FLIGHT_MS, work)
+        started = self._start_task("step", _MAX_IN_FLIGHT_MS, work)
+        if not started:
+            self._release_dispatch_permit(permit)
+        return started
 
-    def _send_and_accept(self, previous, candidate, proposal, host, target, emit):
+    def _new_dispatch_permit(self, state, host, target):
+        permit = _DispatchPermit()
+        with self._lock:
+            if (self._phase != "authorized" or self._revoked.is_set()
+                    or not self._authorized.is_set() or self._state is not state
+                    or self._host is not host or self._target is not target
+                    or self._task is not None or self._dispatch_permit is not None):
+                return None
+            self._dispatch_permit = permit
+        return permit
+
+    def _release_dispatch_permit(self, permit):
+        permit.revoke()
+        with self._lock:
+            if self._dispatch_permit is permit:
+                self._dispatch_permit = None
+
+    def _send_and_accept(self, previous, candidate, proposal, host, target,
+                         emit, *, permit=None):
+        if permit is None:
+            with self._lock:
+                permit = self._dispatch_permit
+        if type(permit) is not _DispatchPermit:
+            return False
         if not self._scope_ok(host, target):
             return False
 
@@ -715,24 +782,43 @@ class PracticeRun:
                     self._phase == "authorized" and not self._revoked.is_set()
                     and self._authorized.is_set() and self._state is previous
                     and self._host is host and self._target is target
+                    and self._dispatch_permit is permit
                 )
+                task_started_ms = self._task_started_ms
             if not current or not self._scope_ok(host, target):
                 return False
             try:
                 now_ms = _clock_milliseconds(self._clock)
                 captured_at = getattr(candidate, "pending_captured_at_ms", None)
                 started_at = getattr(candidate, "started_at_ms", None)
-                return (
+                last_now_ms = getattr(candidate, "last_now_ms", None)
+                if (type(task_started_ms) is not int
+                        or type(last_now_ms) is not int
+                        or now_ms < last_now_ms or now_ms < task_started_ms):
+                    return False
+                capture_age = now_ms - captured_at if type(captured_at) is int else -1
+                session_age = now_ms - started_at if type(started_at) is int else -1
+                task_age = now_ms - task_started_ms
+                if not (
                     type(captured_at) is int and type(started_at) is int
-                    and 0 <= now_ms - captured_at <= 500
-                    and 0 <= now_ms - started_at <= _MAX_SESSION_MS
+                    and 0 <= capture_age <= 500
+                    and 0 <= session_age <= _MAX_SESSION_MS
+                    and 0 <= task_age <= _MAX_IN_FLIGHT_MS
                     and getattr(candidate, "pending", None) is proposal
                     and proposal.frame_id == getattr(candidate, "next_frame_id", None)
                     and proposal.sequence == proposal.frame_id + 1
+                ):
+                    return False
+                remaining_ms = min(
+                    500 - capture_age,
+                    _MAX_SESSION_MS - session_age,
+                    _MAX_IN_FLIGHT_MS - task_age,
                 )
+                return permit.arm(remaining_ms) is True
             except Exception:
                 return False
 
+        authorize._practice_dispatch_permit = permit
         status = host.send_step(
             proposal.frame_id, proposal.sequence, proposal.action,
             authorize=authorize,
@@ -747,9 +833,14 @@ class PracticeRun:
             return False
         with self._lock:
             if (self._phase != "authorized" or self._revoked.is_set()
-                    or self._state is not previous or self._host is not host):
+                    or self._state is not previous or self._host is not host
+                    or self._dispatch_permit is not permit
+                    or permit.state != "acknowledged"):
+                return False
+            if not permit.accept():
                 return False
             self._state = accepted
+            self._dispatch_permit = None
             self._capture_due = self._clock() + (_CAPTURE_INTERVAL_MS / 1000)
             self._awaiting_frame = getattr(accepted, "result", None) is None
         emit("ack", accepted)
@@ -767,6 +858,9 @@ class PracticeRun:
             self._stop_reason = reason
             host = self._host
             state = self._state
+            permit = self._dispatch_permit
+            dispatch_state = permit.revoke() if permit is not None else None
+            self._dispatch_permit = None
             self._phase = "stopped"
             self._frame_displayed = False
             task = self._task
@@ -801,8 +895,14 @@ class PracticeRun:
                 self._completion_delivered = True
         if should_deliver:
             self._deliver_complete(stopped_state)
+            dispatch_status = _dispatch_status_text(dispatch_state)
+            if dispatch_status is not None:
+                self._notify_status(dispatch_status)
         else:
-            self._notify_status("Practice stopped and its one-round permission was revoked.")
+            self._notify_status(
+                _dispatch_status_text(dispatch_state)
+                or "Practice stopped and its one-round permission was revoked."
+            )
         return True
 
     def poll(self):
@@ -1830,6 +1930,10 @@ class PracticeWindow:
     def stop(self, reason="stop"):
         if self._phase not in ("launching", "ready", "authorized"):
             return False
+        try:
+            prior_status = self.status_var.get()
+        except Exception:
+            prior_status = None
         self._clear_frame()
         self._stop_controller_session()
         self.set_focus_active(False)
@@ -1846,7 +1950,14 @@ class PracticeWindow:
                 self.stop_button.configure(state="disabled")
             except Exception:
                 pass
-            self.status_var.set("Stopped. This round's permission was revoked; no action will be replayed.")
+            try:
+                callback_status = self.status_var.get()
+            except Exception:
+                callback_status = prior_status
+            if callback_status == prior_status:
+                self.status_var.set(
+                    "Stopped. This round's permission was revoked; no action will be replayed."
+                )
         return True
 
     def set_stopped(self, text):

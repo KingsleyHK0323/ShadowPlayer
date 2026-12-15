@@ -28,6 +28,93 @@ _GROUP_LIMITS = {"training": 45, "dry": 20, "evaluation": 20}
 _SESSION_PATTERN = re.compile(r"[0-9a-f]{32}\Z", re.ASCII)
 
 
+class _DispatchPermit:
+    """Linearize one action's final admission against permission revocation."""
+
+    __slots__ = ("_lock", "_state", "_armed_at", "_remaining_ms")
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._state = "pending"
+        self._armed_at = None
+        self._remaining_ms = None
+
+    @property
+    def state(self):
+        with self._lock:
+            return self._state
+
+    def arm(self, remaining_ms):
+        if type(remaining_ms) is not int or remaining_ms < 0:
+            return False
+        with self._lock:
+            if self._state != "pending":
+                return False
+            if self._armed_at is None:
+                self._armed_at = _REAL_MONOTONIC()
+                self._remaining_ms = remaining_ms
+            else:
+                elapsed_ms = max(0, int((_REAL_MONOTONIC() - self._armed_at) * 1000))
+                self._remaining_ms = min(
+                    self._remaining_ms, max(0, remaining_ms - elapsed_ms),
+                )
+            return True
+
+    def admit(self, host_deadline):
+        if type(host_deadline) not in (int, float) or not math.isfinite(host_deadline):
+            return False
+        with self._lock:
+            if self._state != "pending":
+                return False
+            now = _REAL_MONOTONIC()
+            if now >= host_deadline:
+                self._state = "expired"
+                return False
+            if self._armed_at is not None:
+                elapsed_ms = int((now - self._armed_at) * 1000)
+                if elapsed_ms < 0 or elapsed_ms > self._remaining_ms:
+                    self._state = "expired"
+                    return False
+            self._state = "admitted"
+            return True
+
+    def note_reply_received(self):
+        with self._lock:
+            if self._state == "admitted":
+                self._state = "reply_received"
+                return True
+            if self._state == "revoked_after_admission":
+                self._state = "revoked_after_reply"
+            return False
+
+    def acknowledge(self):
+        with self._lock:
+            if self._state == "reply_received":
+                self._state = "acknowledged"
+                return True
+            if self._state == "revoked_after_reply":
+                self._state = "revoked_after_acknowledgement"
+            return False
+
+    def accept(self):
+        with self._lock:
+            if self._state != "acknowledged":
+                return False
+            self._state = "accepted"
+            return True
+
+    def revoke(self):
+        with self._lock:
+            transitions = {
+                "pending": "revoked_before_admission",
+                "admitted": "revoked_after_admission",
+                "reply_received": "revoked_after_reply",
+                "acknowledged": "revoked_after_acknowledgement",
+            }
+            self._state = transitions.get(self._state, self._state)
+            return self._state
+
+
 class PracticeHostError(RuntimeError):
     """A fail-closed error that never includes target or protocol contents."""
 
@@ -59,6 +146,8 @@ class PracticeHost:
         self._opened_at = None
         self._opened_wall = None
         self._opened_real = None
+        self._clock_lock = threading.Lock()
+        self._last_clock_value = None
         self._last_step_at = None
         self._last_step_wall = None
         self._last_step_real = None
@@ -72,6 +161,8 @@ class PracticeHost:
         self._wake_watchdog = threading.Event()
         self._state_lock = threading.Lock()
         self._dispatch_lock = threading.Lock()
+        self._admission_lock = threading.Lock()
+        self._active_dispatch_permit = None
         self._command_lock = threading.Lock()
         self._shutdown_lock = threading.Lock()
         self._shutdown_started = False
@@ -233,6 +324,14 @@ class PracticeHost:
                 raise PracticeHostError("Practice target command failed.")
             if action < -1 or action > 1 or not callable(authorize):
                 raise PracticeHostError("Practice target command failed.")
+            try:
+                permit = getattr(authorize, "_practice_dispatch_permit", None)
+            except BaseException:
+                raise PracticeHostError("Practice target authorization failed.") from None
+            if permit is None:
+                permit = _DispatchPermit()
+            if type(permit) is not _DispatchPermit:
+                raise PracticeHostError("Practice target authorization failed.")
             now_injected = self._now()
             now_wall = time.monotonic()
             if (self._last_step_wall is not None
@@ -249,7 +348,7 @@ class PracticeHost:
             })
             payload, acknowledged_at = self._bounded_exchange(
                 line, deadline, expected_sequence=sequence, opening=False,
-                authorize=authorize,
+                authorize=authorize, dispatch_permit=permit,
             )
             self._check_deadline(deadline)
             self._ensure_not_idle_expired()
@@ -257,15 +356,21 @@ class PracticeHost:
             self._check_deadline(deadline)
             self._ensure_not_idle_expired()
             now, now_wall, now_real = acknowledged_at
-            self._next_sequence += 1
-            self._last_step_at = now
-            self._last_step_wall = now_wall
-            self._last_step_real = now_real
-            if sequence == 18:
-                self._finished = True
-                self._finished_at = now
-                self._finished_wall = now_wall
-                self._finished_real = now_real
+            with self._admission_lock:
+                if (self._closed.is_set()
+                        or self._active_dispatch_permit is not permit
+                        or not permit.acknowledge()):
+                    raise PracticeHostError("Practice target command failed.")
+                self._next_sequence += 1
+                self._last_step_at = now
+                self._last_step_wall = now_wall
+                self._last_step_real = now_real
+                if sequence == 18:
+                    self._finished = True
+                    self._finished_at = now
+                    self._finished_wall = now_wall
+                    self._finished_real = now_real
+                self._active_dispatch_permit = None
             self._wake_watchdog.set()
             return expected_status
         except PracticeHostError:
@@ -277,7 +382,12 @@ class PracticeHost:
 
     def stop(self):
         """Invalidate the host immediately and release only its own process async."""
-        self._closed.set()
+        with self._admission_lock:
+            self._closed.set()
+            permit = self._active_dispatch_permit
+            self._active_dispatch_permit = None
+            if permit is not None:
+                permit.revoke()
         self._wake_watchdog.set()
         self._schedule_shutdown(self._process)
 
@@ -442,7 +552,12 @@ class PracticeHost:
             raise PracticeHostError("Practice target is no longer available.") from None
 
     def _now(self):
-        return self._read_clock(self._clock)
+        with self._clock_lock:
+            value = self._read_clock(self._clock)
+            if self._last_clock_value is not None and value < self._last_clock_value:
+                raise PracticeHostError("Practice host clock moved backwards.")
+            self._last_clock_value = value
+            return value
 
     @staticmethod
     def _read_clock(clock):
@@ -496,13 +611,35 @@ class PracticeHost:
             raise PracticeHostError("Practice target window could not be verified.")
 
     def _bounded_exchange(self, line, deadline, *, expected_sequence, opening,
-                          authorize=None):
+                          authorize=None, dispatch_permit=None):
         process = self._process
+        if not opening:
+            if type(dispatch_permit) is not _DispatchPermit:
+                raise PracticeHostError("Practice target authorization failed.")
+            with self._admission_lock:
+                if (self._closed.is_set()
+                        or self._active_dispatch_permit is not None):
+                    raise PracticeHostError("Practice target command failed.")
+                self._active_dispatch_permit = dispatch_permit
         completed = threading.Event()
         outcome = {}
 
         def transact():
             try:
+                self._check_deadline(deadline)
+                if not opening:
+                    self._ensure_not_idle_expired()
+                if self._closed.is_set():
+                    raise PracticeHostError("Practice target command failed.")
+                self._ensure_process_running()
+                try:
+                    input_stream = process.stdin
+                    writer = input_stream.write
+                    flush = getattr(input_stream, "flush", None)
+                    output_stream = process.stdout
+                    reader = output_stream.readline
+                except BaseException:
+                    raise PracticeHostError("Practice target process could not be verified.") from None
                 self._check_deadline(deadline)
                 if not opening:
                     self._ensure_not_idle_expired()
@@ -525,24 +662,27 @@ class PracticeHost:
                         raise PracticeHostError("Practice target authorization failed.")
                     self._check_deadline(deadline)
                     self._ensure_not_idle_expired()
-                with self._dispatch_lock:
+                    self._now()
+                    with self._admission_lock:
+                        if (self._closed.is_set()
+                                or self._active_dispatch_permit is not dispatch_permit
+                                or not dispatch_permit.admit(deadline[2])):
+                            raise PracticeHostError("Practice target authorization failed.")
+                else:
                     self._check_deadline(deadline)
-                    if not opening:
-                        self._ensure_not_idle_expired()
                     if self._closed.is_set():
                         raise PracticeHostError("Practice target command failed.")
-                    written = process.stdin.write(line)
-                    if written != len(line):
-                        raise PracticeHostError("Practice target command failed.")
-                    flush = getattr(process.stdin, "flush", None)
-                    if callable(flush):
-                        flush()
+                written = writer(line)
+                if written != len(line):
+                    raise PracticeHostError("Practice target command failed.")
+                if callable(flush):
+                    flush()
                 self._check_deadline(deadline)
                 if not opening:
                     self._ensure_not_idle_expired()
                 if self._closed.is_set():
                     raise PracticeHostError("Practice target command failed.")
-                response = process.stdout.readline(PROTOCOL_LINE_LIMIT + 1)
+                response = reader(PROTOCOL_LINE_LIMIT + 1)
                 acknowledged_at = (
                     self._now(), time.monotonic(), _REAL_MONOTONIC(),
                 )
@@ -564,6 +704,8 @@ class PracticeHost:
                 self._check_deadline(deadline)
                 if not opening:
                     self._ensure_not_idle_expired()
+                    if not dispatch_permit.note_reply_received():
+                        raise PracticeHostError("Practice target command failed.")
                 outcome["payload"] = payload
                 outcome["acknowledged_at"] = acknowledged_at
             except PracticeHostError as error:
