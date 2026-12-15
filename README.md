@@ -156,3 +156,5 @@ Both licenses restrict commercial use. Third-party names, marks, and other asset
 Copyright © 2026 Kingsley.
 
 <!-- Modified by: OpenAI-Codex -->
+
+To verify player initialization and preview navigation without a browser, run `node tests/tour-player-dom-regressions.mjs`. The fixture exercises the production dialog with simulated layout and page loading. <!-- OpenAI-Codex -->

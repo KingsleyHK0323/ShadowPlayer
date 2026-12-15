@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Initialize chapter markers in the player scope before building controls. Add a simulated DOM regression for opening, switching previews, formats, language and keyboard navigation. <!-- OpenAI-Codex -->
+
 - Add full, Teaser and Trailer edits with a shared film clock, chapter previews, speed, volume, captions, full screen, moment links and WebVTT export. Add opt-in local narration with music ducking and optional device-only position recovery. Keep audio, narration and position storage off by default. Offline checks cover edit mapping, local voice selection and synthetic audio. <!-- OpenAI-Codex -->
 
 - Validate real AudioContext timing, audio controls, closing links and offline music in a separate hosted three-engine check using a PulseAudio null sink on Ubuntu. <!-- OpenAI-Codex -->

@@ -650,7 +650,7 @@ function installTour() {
   let stageToggle, feedback, scrub = null, pendingNoticeTimer = 0;
   let score, soundButton, music, musicButton, audioStatus, audioErrors, waitingForIntro = false;
   let cinemaShots, narration, settings, formatSelect, speedSelect, volumeInput, captionsInput, narrationInput, captionSelect;
-  let fullscreenButton, resumeButton, momentLink, exportButton, previewList, audioNotice;
+  let fullscreenButton, resumeButton, momentLink, exportButton, previewList, audioNotice, marks;
   let cut = "full", speed = 1, volume = 1, captionsOn = true, captionLocale = locale, narrationSpeaking = false;
   let savedPosition = null, initialRequest = null, lastSave = 0, rememberPosition = false, rememberInput, positionTracking = false;
   let activeIndex = -1, filmCopy = {};
