@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Fit tour previews and localized diagram labels within their available space. Keep monitor controls, card labels and landing markers clear, and use compact symbols in narrow previews. <!-- OpenAI-Codex -->
+
+- Give landscape chapter titles a complete line box and use source headings for the closing guide and policy shots. <!-- OpenAI-Codex -->
+
+- Keep the homepage tour entry within the hero on short screens. Frame isolated previews using their full padding and wrapped text, and illustrate scope selection and masking without crowding the monitor scene. <!-- OpenAI-Codex -->
+
 - Align the tour’s Home, Teach, Imitate, AI and learning-data shots with their captions. Show distinct comparison rhythms, leave AI review undecided, and separate the ZIP and log illustrations. <!-- OpenAI-Codex -->
 
 - Fit feature illustrations and summaries to the measured preview. When the full composition cannot fit, retain the illustrated example and its localized caption, then reassess after resizing or changing language. Let chapter metadata and page titles share lines in short landscape layouts. <!-- OpenAI-Codex -->

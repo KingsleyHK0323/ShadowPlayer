@@ -1,4 +1,24 @@
 /* Full-frame, silent product player. OpenAI-Codex. */
+/* Let the homepage actions and facts push the banner down on short screens. */
+main > .hero--statement:has(.tour-entry) {
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  height: auto;
+  min-height: 100vh;
+  min-height: 100svh;
+}
+main > .hero--statement:has(.tour-entry) > .wrap {
+  display: flex;
+  flex: 1 0 auto;
+  flex-direction: column;
+  height: auto;
+  min-width: 0;
+}
+main > .hero--statement:has(.tour-entry) > .wrap > .hero-text {
+  flex: 1 0 auto;
+  min-width: 0;
+}
 html:has(.tour-dialog[open]), body:has(.tour-dialog[open]) { overflow: hidden; }
 .tour-entry {
   display: inline-flex;
@@ -430,9 +450,9 @@ body[data-tour-feature-compact] .sim-visual[data-tour-focus] > figcaption {
     overflow: auto;
     scrollbar-width: thin;
   }
-  .tour-chapter { display: block; font-size: 1rem; line-height: 1.15; }
+  .tour-chapter { display: block; font-size: 1rem; line-height: max(24px, 1.5em); }
   .tour-chapter-meta { display: inline; margin-inline-end: .4rem; }
-  .tour-scene-name { display: inline; }
+  .tour-scene-name { display: inline; line-height: inherit; }
   .tour-chapter-name { display: none; }
   .tour-caption { min-block-size: 40px; max-block-size: none; margin: 0; font-size: 1rem; }
   .tour-open { display: flex; align-items: center; min-block-size: 44px; padding-block: .3rem; }

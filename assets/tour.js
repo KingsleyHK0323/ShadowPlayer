@@ -4,6 +4,8 @@ import { filmAt, filmArtwork, framingPlan, visualBudget, paintFilm, cinemaCue, i
 import { createCinema, paintCinema } from "./tour-cinema.mjs?v=20261215-1";
 import { createIllustration, paintIllustration } from "./tour-illustration.mjs?v=20261215-1";
 import { createTourScore } from "./tour-score.mjs?v=20261215-1";
+import { paintScopeArt } from "./tour-scope-art.mjs?v=20261215-1";
+import { paintCompactSymbols } from "./tour-symbols.mjs?v=20261215-1";
 
 // Only the published project may supply preview resources or CSP sources.
 const projectUrl = "https://kingsleyhk0323.github.io/ShadowPlayer/";
@@ -83,6 +85,7 @@ const fallback = {
 // stylesheet removes unrelated siblings from layout without changing the page.
 export function framePreview(doc, selectors) {
   doc.body.removeAttribute("data-tour-feature-compact");
+  doc.body.removeAttribute("data-tour-scene-compact");
   doc.querySelectorAll("[data-tour-focus], [data-tour-keep], [data-tour-branch]").forEach((node) => {
     for (const attr of ["data-tour-focus", "data-tour-keep", "data-tour-branch"]) node.removeAttribute(attr);
   });
@@ -101,7 +104,12 @@ export function framePreview(doc, selectors) {
 
 // Check nested text overflow as well as the selected source rectangles.
 export function previewSourceClipped(doc) {
-  const { clientWidth: width, clientHeight: height } = doc.documentElement;
+  const root = doc.documentElement;
+  const { clientWidth: width, clientHeight: height } = root;
+  if ((Number.isFinite(root.scrollHeight) && root.scrollHeight > height) ||
+      (Number.isFinite(root.scrollWidth) && root.scrollWidth > width) ||
+      (Number.isFinite(doc.body?.scrollHeight) && doc.body.scrollHeight > height) ||
+      (Number.isFinite(doc.body?.scrollWidth) && doc.body.scrollWidth > width)) return true;
   return [...doc.querySelectorAll("[data-tour-focus], [data-tour-keep]")].some((node) => {
     const box = node.getBoundingClientRect();
     if (box.top < 0 || box.bottom > height || box.left < 0 || box.right > width) return true;
@@ -111,6 +119,148 @@ export function previewSourceClipped(doc) {
 }
 
 // Size the illustration after source text has wrapped at the actual iframe width.
+// Keep the game image and the stop action in short or narrow monitor shots.
+export function monitorPreviewPlan(shot, width, height) {
+  if (width >= 520 && height >= 260) return null;
+  return [
+    [".sample-view-field", "[data-view-allow]"],
+    ["[data-scene-frame]"],
+    ["[data-session-stop]", "[data-scene-frame]"]
+  ][Math.min(2, Math.max(0, shot))];
+}
+
+// End-of-film document shots use the source headings and topic labels only.
+// The page link remains available for the complete text and legal terms.
+export function previewFramingPlan(index, shot, compact = false) {
+  const topics = {
+    24: ["current-status", "compatibility", "licenses"],
+    25: ["overview", "python-worker", "action-comparison"],
+    28: ["app-terms", "app-privacy", "app-accessibility"]
+  }[index];
+  if (!topics) return framingPlan(index, shot, compact);
+  const id = topics[Math.min(2, Math.max(0, shot))];
+  return ["#" + id + " > h2", "#" + id + " > .topic-label"];
+}
+
+// Replace only the isolated scene artwork, keeping the source heading and backdrop.
+export function paintTourScope(svg, state) {
+  if (!svg || ![3, 4, 5].includes(state.index)) return;
+  if (!svg.hasAttribute("data-tour-scope-ready")) {
+    for (const child of svg.children) {
+      if (child.localName !== "defs" && !child.matches(".art-background, [data-art-status]")) {
+        child.style.setProperty("display", "none", "important");
+      }
+    }
+    svg.setAttribute("data-tour-scope-ready", "");
+  }
+  paintScopeArt(svg, state);
+}
+
+// Bounds are in the source illustration's 480 × 220 coordinate system.
+// Reserve space for adjacent icons, card edges and file symbols.
+const labelRegions = {
+  ai: { "60,73": [52,210], "60,104": [54,182], "278,73": [270,428], "278,104": [272,399], "105,186": [93,387] },
+  safety: { "87,97": [72,122], "60,121": [49,145], "214,121": [192,288], "355,121": [335,431], "176,180": [98,382] },
+  manual: { "78,79": [66,154], "195,79": [182,270], "309,79": [298,410], "64,139": [92,388] },
+  rule: { "69,74": [62,166], "316,74": [308,418] },
+  package: { "80,89": [78,186], "54,132": [46,186], "254,89": [252,360], "228,132": [220,360],
+    "204,137": [176,304], "162,164": [120,360] },
+  scope: { "96,76": [86,394], "96,120": [86,394], "92,187": [44,436] },
+  boundary: { "64,74": [56,284], "232,103": [224,420] },
+  teach: { "52,61": [44,346], "365,61": [354,432] },
+  path: { "52,61": [44,348] }
+};
+// Move the rule chips together, leaving the route and landing marker clear.
+export function positionRuleChips(svg) {
+  if (!svg || svg.hasAttribute("data-tour-rule-chips")) return;
+  const chips = svg.querySelectorAll('rect.art-label-chip,rect.art-cyan-chip,text[x="69"][y="74"],text[x="316"][y="74"]');
+  if (chips.length !== 4) return;
+  for (const chip of chips) chip.setAttribute("transform", "translate(0 -48)");
+  svg.setAttribute("data-tour-rule-chips", "");
+}
+export function svgLabelRegion(kind, x, y, status = false) {
+  return labelRegions[kind]?.[x + "," + y] || (status ? [32,448] : [44,436]);
+}
+
+// Measure whole strings in the actual SVG font. Prefer a modest size change,
+// then two lines. Glyph compression is reserved for the remaining long line.
+export function svgLabelFit(text, width, size, measure) {
+  const min = Math.max(8, size * .84);
+  const length = (line, font) => measure(line, font);
+  if (length(text, size) <= width) return { lines: [text], size, widths: [null] };
+  const ratio = width / Math.max(1, length(text, size));
+  if (size * ratio >= min) return { lines: [text], size: size * ratio, widths: [null] };
+  const words = text.match(/\s+|[^\s]+/gu) || [text];
+  const segments = words.length > 1 ? words : (typeof Intl.Segmenter === "function"
+    ? [...new Intl.Segmenter(undefined, { granularity: "grapheme" }).segment(text)].map((part) => part.segment)
+    : Array.from(text));
+  let split = Math.max(1, Math.floor(segments.length / 2));
+  if (words.length > 1) {
+    const breaks = segments.map((part, i) => /\s/u.test(part) ? i : -1).filter((i) => i > 0);
+    if (breaks.length) split = breaks.reduce((a, b) => Math.abs(a - segments.length / 2) <= Math.abs(b - segments.length / 2) ? a : b);
+  }
+  const lines = [segments.slice(0, split).join("").trim(), segments.slice(split).join("").trim()].filter(Boolean);
+  const widest = Math.max(...lines.map((line) => length(line, min)));
+  const font = Math.max(min, Math.min(size, size * width / Math.max(1, widest) * min / size));
+  return { lines, size: font, widths: lines.map((line) => length(line, font) > width ? width : null) };
+}
+
+const tourLabelState = new WeakMap();
+export function fitTourSvgLabels(doc) {
+  const visual = doc.querySelector("[data-sim-visual]");
+  const svg = visual?.querySelector("svg.sim-illustration");
+  if (!svg || doc.documentElement.clientWidth <= 600) return;
+  const key = [doc.documentElement.clientWidth, doc.documentElement.clientHeight, doc.documentElement.dir].join(":");
+  for (const label of svg.querySelectorAll("text")) {
+    if (label.closest("[data-scope-art]") || (svg.hasAttribute("data-tour-scope-ready") && !label.hasAttribute("data-art-status"))) continue;
+    let saved = tourLabelState.get(label);
+    if (!saved) {
+      const size = parseFloat(doc.defaultView.getComputedStyle(label).fontSize) || 11;
+      saved = { text: label.textContent, x: Number(label.getAttribute("x")), y: Number(label.getAttribute("y")), size };
+      tourLabelState.set(label, saved);
+    }
+    if (saved.key === key) continue;
+    const [left, right] = svgLabelRegion(visual.dataset.sceneKind, saved.x, saved.y, label.hasAttribute("data-art-status"));
+    const width = right - left - 4;
+    label.removeAttribute("textLength"); label.removeAttribute("lengthAdjust");
+    label.setAttribute("x", (left + right) / 2);
+    label.setAttribute("text-anchor", "middle");
+    label.style.setProperty("direction", doc.documentElement.dir === "rtl" ? "rtl" : "ltr", "important");
+    const measure = (text, size) => {
+      label.style.setProperty("font-size", size + "px", "important");
+      label.textContent = text;
+      return label.getComputedTextLength();
+    };
+    const fit = svgLabelFit(saved.text, width, saved.size, measure);
+    label.style.setProperty("font-size", fit.size + "px", "important");
+    label.textContent = "";
+    const ns = "http://www.w3.org/2000/svg";
+    fit.lines.forEach((line, i) => {
+      const part = doc.createElementNS(ns, "tspan");
+      part.setAttribute("x", (left + right) / 2);
+      part.setAttribute("y", saved.y + (fit.lines.length === 2 ? (i ? 6 : -6) : 0));
+      if (fit.widths[i]) { part.setAttribute("textLength", fit.widths[i]); part.setAttribute("lengthAdjust", "spacingAndGlyphs"); }
+      part.textContent = line;
+      label.append(part);
+    });
+    saved.key = key;
+  }
+}
+
+export function measuredPreviewBudget(height, padding, blocks, graphicHeight, optical = 5) {
+  const visible = blocks.filter((box) => Number.isFinite(box.height) && box.height > 0 &&
+    Number.isFinite(box.top) && Number.isFinite(box.bottom));
+  const sum = visible.reduce((total, box) => total + box.height, 0);
+  const span = visible.length ? Math.max(...visible.map((box) => box.bottom)) - Math.min(...visible.map((box) => box.top)) : 0;
+  const gaps = Math.max(0, span - sum);
+  const figure = visible[0];
+  const extra = figure && Number.isFinite(graphicHeight) ? Math.max(0, figure.height - graphicHeight) : 0;
+  const context = Math.max(0, sum - (figure?.height || 0));
+  return Math.max(0, Math.floor(height - Math.max(0, padding.top || 0) - Math.max(0, padding.bottom || 0) -
+    context - gaps - extra - 2 * optical));
+}
+
+// Size the illustration after the source text has wrapped at the actual iframe width.
 export function fitPreview(doc) {
   const root = doc.documentElement;
   root.removeAttribute("data-tour-visual-budget");
@@ -121,16 +271,29 @@ export function fitPreview(doc) {
     "[data-scene-frame][data-tour-focus], [data-scene-frame][data-tour-keep], .teach-scene[data-tour-focus]"
   );
   if (!visual) return;
+  if (visual.matches?.("[data-scene-frame]") && (root.clientWidth < 520 || root.clientHeight < 260)) {
+    doc.body.setAttribute("data-tour-scene-compact", "");
+  }
   const context = [...doc.querySelectorAll("[data-tour-focus], [data-tour-keep]")]
     .filter((node) => node !== visual && !node.contains(visual) && !visual.contains(node));
-  const heights = context.map((node) => node.getBoundingClientRect().height);
-  const annotation = visual.querySelector("[data-tour-example]");
-  if (annotation) heights.push(annotation.getBoundingClientRect().height);
-  const caption = visual.querySelector("[data-sim-caption]");
-  if (caption) heights.push(caption.getBoundingClientRect().height);
-  const budget = doc.body?.hasAttribute("data-tour-feature-compact")
-    ? Math.max(24, Math.floor(root.clientHeight - heights.reduce((sum, value) => sum + value, 0) - 24))
-    : visualBudget(root.clientHeight, heights);
+  const boxes = context.map((node) => node.getBoundingClientRect());
+  const figure = visual.getBoundingClientRect?.();
+  const graphic = visual.matches?.(".sim-visual") ? visual.querySelector(":scope > svg") : null;
+  const graphicHeight = graphic?.getBoundingClientRect?.().height;
+  const computed = doc.defaultView?.getComputedStyle(doc.body);
+  const px = (key) => parseFloat(computed?.[key]) || 0;
+  const padding = { top: px("paddingTop") + px("borderTopWidth"), bottom: px("paddingBottom") + px("borderBottomWidth") };
+  let budget;
+  if (figure && Number.isFinite(figure.top) && Number.isFinite(figure.bottom)) {
+    budget = measuredPreviewBudget(root.clientHeight, padding, [figure, ...boxes], graphicHeight);
+  } else {
+    // Layout-free documents still reserve the annotation and caption.
+    const annotation = visual.querySelector("[data-tour-example]");
+    const caption = visual.querySelector("[data-sim-caption]");
+    const heights = [...boxes.map((box) => box.height), annotation?.getBoundingClientRect().height || 0,
+      caption?.getBoundingClientRect().height || 0];
+    budget = visualBudget(root.clientHeight, heights);
+  }
   root.style.setProperty("--tour-visual-height", budget + "px");
   root.setAttribute("data-tour-visual-budget", "");
   const legend = visual.querySelector(".scene-legend");
@@ -163,7 +326,7 @@ export function fitFeaturePreview(doc) {
 }
 
 const framingStyles = `
-html,body{box-sizing:border-box!important;width:100%!important;height:100%!important;min-width:0!important;min-height:0!important;overflow:hidden!important;scrollbar-width:none!important;color-scheme:dark!important;background:transparent!important;hyphens:none!important;word-break:normal!important;overflow-wrap:break-word!important}
+html,body{box-sizing:border-box!important;width:100%!important;height:100%!important;min-width:0!important;min-height:0!important;overflow:visible!important;scrollbar-width:auto!important;color-scheme:dark!important;background:transparent!important;hyphens:none!important;word-break:normal!important;overflow-wrap:break-word!important}
 body[data-tour-branch]{display:flex!important;flex-direction:column!important;justify-content:center!important;align-items:stretch!important;margin:0!important;padding:clamp(8px,2vw,24px)!important}
 [data-tour-branch][data-tour-branch]:not(body){display:block!important;position:static!important;inset:auto!important;box-sizing:border-box!important;width:100%!important;max-width:none!important;min-width:0!important;height:auto!important;min-height:0!important;max-height:none!important;margin:0!important;padding:0!important;overflow:visible!important;transform:none!important;border:0!important;background:transparent!important;box-shadow:none!important}
 [data-tour-branch]:not(body)::before,[data-tour-branch]:not(body)::after{content:none!important;display:none!important}
@@ -174,7 +337,7 @@ body[data-tour-branch]{display:flex!important;flex-direction:column!important;ju
 [data-tour-focus] h2,[data-tour-keep] h2,[data-tour-focus] h3,[data-tour-keep] h3{margin:0 0 .35em!important}
 [data-tour-focus] svg,[data-tour-keep] svg{display:block;max-width:100%!important;max-height:calc(100vh - 32px)!important}
 .sim-visual[data-tour-focus]{display:block!important;padding:0!important;border:0!important;background:transparent!important;height:auto!important;max-height:none!important;overflow:visible!important}
-.sim-visual[data-tour-focus]>figcaption{display:none!important}
+.sim-visual[data-tour-focus]>figcaption,body[data-tour-feature-compact] .sim-visual[data-tour-focus]>figcaption{display:none!important}
 .sim-visual[data-tour-focus]>svg,.imitate-stage svg{width:100%!important;height:auto!important;max-height:calc(100vh - 32px)!important}
 .sim-visual[data-tour-focus]:has([data-tour-example])>svg{max-height:calc(100vh - 108px)!important}
 .sim-visual[data-tour-focus]>[data-tour-example]{display:flex!important;flex-wrap:wrap;gap:4px;padding:4px!important}
@@ -221,7 +384,24 @@ body[data-tour-branch]{display:flex!important;flex-direction:column!important;ju
 .scene-frame:is([data-tour-focus],[data-tour-keep]) .scene-legend{position:static!important;display:flex!important;max-width:100%!important;margin:4px 0 0!important}
 .scene-frame:is([data-tour-focus],[data-tour-keep]) .scene-trails{height:auto!important;aspect-ratio:16/9!important}
 .home-tabs[data-tour-keep],.home-tabs[data-tour-focus]{display:flex!important;flex-wrap:wrap!important;overflow:visible!important}
-.home-tabs[data-tour-keep] [role=tab],.home-tabs[data-tour-focus] [role=tab]{font-size:16px!important;white-space:normal!important}
+.home-tabs[data-tour-keep],.home-tabs[data-tour-focus]{gap:8px!important;align-items:stretch!important}
+.home-tabs[data-tour-keep] [role=tab],.home-tabs[data-tour-focus] [role=tab]{box-sizing:border-box!important;flex:1 1 6rem!important;min-inline-size:0!important;max-inline-size:100%!important;min-height:44px!important;height:auto!important;max-height:none!important;padding-block:8px!important;font-size:16px!important;line-height:1.35!important;white-space:normal!important;overflow-wrap:anywhere!important;word-break:normal!important}
+.home-page-heading[data-tour-branch]{display:flex!important;flex-direction:column!important;align-items:start!important;gap:12px!important}
+.home-open-monitor:is([data-tour-focus],[data-tour-keep]){box-sizing:border-box!important;min-height:44px!important;white-space:normal!important;overflow-wrap:anywhere!important;margin-block-start:4px!important}
+body[data-tour-scene-compact] .scene-frame:is([data-tour-focus],[data-tour-keep]){width:min(100%,calc(var(--tour-visual-height, 120px) * 16 / 9))!important;aspect-ratio:16/9!important;max-height:none!important;overflow:visible!important;margin-inline:auto!important}
+body[data-tour-scene-compact] .scene-frame .scene-art{width:100%!important;height:100%!important;object-fit:contain!important}
+body[data-tour-scene-compact] .scene-frame :is(.scene-top-label,.scene-legend,.scope-label){display:none!important}
+/* Center the game frame even inside a block branch. Keep adjacent actions clear. */
+.scene-frame:is([data-tour-focus],[data-tour-keep]){margin-inline:auto!important;align-self:center!important}
+body:has(.scene-frame:is([data-tour-focus],[data-tour-keep])) :is(#observation-title,[data-session-stop]):is([data-tour-focus],[data-tour-keep]){margin-inline:auto!important;margin-block-end:6px!important;text-align:center!important}
+.scene-frame:is([data-tour-focus],[data-tour-keep]) .scene-legend{justify-content:center!important;min-width:0!important;overflow-wrap:anywhere!important}
+.scene-frame:is([data-tour-focus],[data-tour-keep]) .scene-legend > *{min-width:0!important;max-width:100%!important;white-space:normal!important;overflow-wrap:anywhere!important}
+.sim-visual[data-tour-status-panel] :is([data-art-status],[data-art-stopped]){visibility:hidden!important}
+.sim-illustration > [data-scope-art]{pointer-events:none!important}
+.sim-illustration[data-tour-scope-ready] > [data-art-status]{display:block!important}
+.sim-illustration > [data-scope-art] svg{display:inline!important;max-width:none!important;max-height:none!important}
+.sim-illustration > [data-tour-symbols]{display:none!important;pointer-events:none!important}
+@media (max-width:600px){.sim-illustration > [data-tour-symbols]{display:inline!important}}
 [data-tour-visual-budget] .teach-scene[data-tour-focus]{width:min(100%,calc(var(--tour-visual-height) * 16 / 9))!important;max-height:var(--tour-visual-height)!important}
 [data-session-stop][data-tour-focus]{display:block!important;min-height:44px!important;white-space:normal!important}
 .ld-export-options[data-tour-keep]{display:flex!important;flex-direction:column!important;align-items:start!important;gap:4px!important;padding:4px!important}
@@ -542,6 +722,7 @@ function installTour() {
     const art = doc.querySelector("[data-sim-visual]");
     if (!art) return;
     art.dataset.step = String(step);
+    if (state.index === 6 || state.index === 8) art.setAttribute("data-tour-status-panel", "");
     const stepLabel = doc.querySelector('[data-sim-step="' + step + '"] strong')?.textContent;
     const status = doc.querySelector("[data-sim-status]");
     if (status && stepLabel) {
@@ -621,11 +802,13 @@ function installTour() {
         break;
       case "manual":
         art.querySelectorAll("[data-art-mode]").forEach((node) =>
-          node.classList.toggle("is-current", step >= 1 && node.dataset.artMode === "manual"));
-        visible("[data-art-overlay]", step === 0);
-        one("[data-art-input]")?.classList.toggle("is-blocked", step >= 2);
+          node.classList.toggle("is-current", node.dataset.artMode === "manual"));
+        visible("[data-art-overlay]", false);
+        one("[data-art-overlay]")?.style.setProperty("visibility", "hidden");
+        one("[data-art-input]")?.style.setProperty("visibility", "hidden");
         break;
       case "rule":
+        positionRuleChips(one("svg.sim-illustration"));
         visible("[data-art-rule]", step >= 1); visible("[data-art-learned]", step >= 2);
         break;
       case "boundary":
@@ -634,6 +817,7 @@ function installTour() {
         art.querySelectorAll(".art-handle").forEach((node) => node.classList.toggle("is-visible", step >= 2));
         break;
     }
+    paintCompactSymbols(one("svg.sim-illustration"), art.dataset.sceneKind);
   }
   function updatePageArt(doc, step) {
     const player = doc.querySelector("[data-teach-player]");
@@ -759,6 +943,16 @@ function installTour() {
         }
       }
     }
+    if ((state.index === 6 || state.index === 8) && visual) {
+      const labels = state.index === 6
+        ? ["Manual mode", "Manual mode is selected and learned overlays stay hidden.", "No game input was sent."]
+        : ["ESCAPE CAN STOP THE PREVIEW", "STOP CONTROL IS EXPLICIT", "FOCUS LOST · PREVIEW STOPPED"];
+      const panel = examplePanel(doc, visual, labels.map(tr));
+      [...panel.children].forEach((row, i) => {
+        row.hidden = i !== step;
+        row.classList.toggle("is-current", i === step);
+      });
+    }
     if (state.index >= 21 && state.index <= 23 && visual) {
       const labels = state.index === 21 ? ["manifest.json", "samples.json", "Learning ZIP (samples + KNN model)"] :
         state.index === 22 ? ["samples.json", "Learning ZIP (samples + KNN model)", "Validate sample structure"] :
@@ -784,6 +978,9 @@ function installTour() {
   }
   // Synthetic examples follow the same playhead as the film, including when paused.
   function animateExample(doc, state, step) {
+    if ([3, 4, 5].includes(state.index)) {
+      paintTourScope(doc.querySelector("[data-sim-visual] > svg.sim-illustration"), state);
+    }
     const clampUnit = (n) => Math.max(0, Math.min(1, n));
     const teaching = state.index >= 10 && state.index <= 12
       ? teachGuideMotion(state.index, state.time, state.still) : teachMotion(state.time, state.still);
@@ -963,7 +1160,9 @@ function installTour() {
         framePreview(doc, ["#hero-h", ".nav__logo", ".home-brand-banner"]);
       } else {
         const shot = state.index === 9 ? state.shot : step;
-        let focus = framePreview(doc, framingPlan(state.index, shot, screenSize.height < 235));
+        const monitorPlan = state.index === 2
+          ? monitorPreviewPlan(shot, doc.documentElement.clientWidth, doc.documentElement.clientHeight) : null;
+        let focus = framePreview(doc, monitorPlan || previewFramingPlan(state.index, shot, screenSize.height < 235));
         fitPreview(doc);
         if (layout !== "text") {
           if (previewSourceClipped(doc)) {
@@ -975,7 +1174,7 @@ function installTour() {
             illustration.hidden = true;
             doc.body.dataset.tourComposition = layout;
             screenSize = { width: screen.clientWidth, height: screen.clientHeight };
-            focus = framePreview(doc, framingPlan(state.index, shot, true));
+            focus = framePreview(doc, monitorPlan || previewFramingPlan(state.index, shot, true));
             fitPreview(doc);
           }
         }
@@ -1002,6 +1201,7 @@ function installTour() {
     }
     animateExample(doc, state, step);
     if (changed) {
+      fitTourSvgLabels(doc);
       const boxes = [...doc.querySelectorAll("[data-tour-focus], [data-tour-keep]")]
         .map((node) => node.getBoundingClientRect()).filter((box) => box.width && box.height);
       cameraBox = boxes.length ? {

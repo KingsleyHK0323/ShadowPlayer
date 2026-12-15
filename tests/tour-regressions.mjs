@@ -7,8 +7,9 @@ import { filmAt, filmPoint, filmSegment, filmPose, filmArtwork, filmViewport, fu
 import { createCinema, paintCinema } from "../assets/tour-cinema.mjs";
 import { createIllustration, paintIllustration } from "../assets/tour-illustration.mjs";
 import { createTourScore } from "../assets/tour-score.mjs";
+import { paintCompactSymbols } from "../assets/tour-symbols.mjs";
 import { createWorkspace } from "../app-ui/learning-data-model.mjs";
-import { previewRoot, previewResourceAllowed, previewCsp, preparePreview, tourPageLink, resumeAfterScrub, healthFlowPosition, framePreview, fitPreview, fitFeaturePreview, previewSourceClipped } from "../assets/tour.js";
+import { previewRoot, previewResourceAllowed, previewCsp, preparePreview, tourPageLink, resumeAfterScrub, healthFlowPosition, framePreview, fitPreview, fitFeaturePreview, previewSourceClipped, measuredPreviewBudget, monitorPreviewPlan, paintTourScope, previewFramingPlan, svgLabelRegion, svgLabelFit, fitTourSvgLabels, positionRuleChips } from "../assets/tour.js";
 
 const root = new URL("../", import.meta.url);
 const read = (path) => readFile(new URL(path, root), "utf8");
@@ -25,7 +26,7 @@ const hasToken = (html, token) => {
 };
 
 // The published project is the only CSP source, including in sandboxed srcdoc.
-const moduleUrl = "https://kingsleyhk0323.github.io/ShadowPlayer/assets/tour.js?v=20261215-9";
+const moduleUrl = "https://kingsleyhk0323.github.io/ShadowPlayer/assets/tour.js?v=20261215-10";
 const trustedRoot = previewRoot(moduleUrl);
 assert.equal(trustedRoot?.href, "https://kingsleyhk0323.github.io/ShadowPlayer/");
 for (const url of [
@@ -130,8 +131,8 @@ const svgLabels = [];
 for (const scene of scenes) {
   assert.match(scene.path, /^(?:[a-z-]+\/)?[a-z-]+\.html$/);
   const html = await read(scene.path);
-  assert.equal((html.match(/assets\/tour\.js\?v=20261215-9/g) || []).length, 1, scene.path);
-  assert.equal((html.match(/assets\/tour\.css\?v=20261215-9/g) || []).length, 1, scene.path);
+  assert.equal((html.match(/assets\/tour\.js\?v=20261215-10/g) || []).length, 1, scene.path);
+  assert.equal((html.match(/assets\/tour\.css\?v=20261215-10/g) || []).length, 1, scene.path);
   for (const selector of cameraTargets(scene)) {
     for (const token of selector.split(/\s+/)) assert.ok(hasToken(html, token), scene.path + " missing " + token);
   }
@@ -177,7 +178,7 @@ assert.match(source, /function showFailure\(token\)[\s\S]*?pause\(\)[\s\S]*?data
 assert.match(source, /token !== generation \|\| !dialog\?\.open/);
 assert.match(source, /localeLoading\) \{ sceneIndex = index; return; \}/);
 assert.match(source, /if \(changed\) requests\.cancel\("locale"\)/);
-assert.match(source, /framePreview\(doc, framingPlan\(state\.index, shot, screenSize\.height < 235\)\)/);
+assert.match(source, /framePreview\(doc, monitorPlan \|\| previewFramingPlan\(state\.index, shot, screenSize\.height < 235\)\)/);
 assert.doesNotMatch(source, /reticle\.style\.(left|top|width|height)/);
 assert.match(source, /promoting !== candidate[\s\S]*?candidate\.cancel\(\)/);
 assert.match(source, /frame\?\.remove\(\);[\s\S]*?frame = candidate\.frame/);
@@ -191,6 +192,12 @@ assert.match(source, /data-sample-view/);
 assert.match(source, /Learning ZIP \(samples \+ KNN model\)/);
 assert.match(source, /Operation log JSON \(separate\)/);
 const css = await read("assets/tour.css");
+assert.match(css, /main > \.hero--statement:has\(\.tour-entry\)\s*\{[^}]*height: auto;[^}]*min-height: 100svh;/);
+assert.match(css, /main > \.hero--statement:has\(\.tour-entry\) > \.wrap\s*\{[^}]*flex: 1 0 auto;[^}]*height: auto;/);
+assert.doesNotMatch(css.match(/main > \.hero--statement:has\(\.tour-entry\)[\s\S]*?\.tour-entry \{/)[0], /pointer-events|z-index/);
+assert.match(source, /\.sim-illustration > \[data-scope-art\] svg\{[^}]*max-height:none!important/);
+assert.match(source, /\.sim-illustration\[data-tour-scope-ready\] > \[data-art-status\]\{display:block!important/);
+assert.match(source, /paintTourScope\(doc\.querySelector\("\[data-sim-visual\] > svg\.sim-illustration"\), state\)/);
 assert.match(css, /min-block-size: 44px/);
 assert.match(css, /prefers-reduced-motion: reduce/);
 assert.match(css, /max-height: 500px\) and \(min-width: 520px/);
@@ -265,9 +272,9 @@ assert.match(source, /retry = button[\s\S]*?playButton\.focus\(\)[\s\S]*?renderS
 assert.doesNotMatch(source, /retry\.hidden|append\(status, retry\)/);
 assert.match(css, /grid-template-rows: auto minmax\(40px, 1fr\) 44px/);
 // In short landscape, chapter metadata and the page title share line boxes.
-assert.match(css, /\.tour-chapter \{ display: block; font-size: 1rem; line-height: 1\.15; \}/);
+assert.match(css, /\.tour-chapter \{ display: block; font-size: 1rem; line-height: max\(24px, 1\.5em\); \}/);
 assert.match(css, /\.tour-chapter-meta \{ display: inline; margin-inline-end: \.4rem; \}/);
-assert.match(css, /\.tour-scene-name \{ display: inline; \}/);
+assert.match(css, /\.tour-scene-name \{ display: inline; line-height: inherit; \}/);
 assert.match(css, /repeat\(4, 44px\)/);
 assert.match(source, /sceneTitle\.scrollTop = 0/);
 assert.match(source, /updateCamera\(true, true\)/);
@@ -378,7 +385,8 @@ assert.match(exportSource, /This is a visual demonstration only\. No file is cre
 // A seek must frame and measure the current source after applying its caption.
 const cameraUpdate = source.slice(source.indexOf("function updateCamera("), source.indexOf("function pageText("));
 assert.ok(cameraUpdate.indexOf("caption.textContent = line") < cameraUpdate.indexOf("stage.clientWidth"));
-assert.ok(cameraUpdate.indexOf("framePreview(doc, framingPlan(") < cameraUpdate.indexOf("getBoundingClientRect()).filter"));
+assert.ok(cameraUpdate.includes("framePreview(doc, monitorPlan || previewFramingPlan("));
+assert.ok(cameraUpdate.indexOf("framePreview(doc, monitorPlan || previewFramingPlan(") < cameraUpdate.indexOf("getBoundingClientRect()).filter"));
 assert.ok(cameraUpdate.indexOf("getBoundingClientRect()).filter") < cameraUpdate.indexOf("cameraTransform(screenSize.width"));
 assert.match(source, /artworkSize = \{ width: safe\.clientWidth, height: safe\.clientHeight, fullWidth: artworkSvg\.clientWidth \}/);
 assert.match(source, /paintFilm\(art, state, artworkSize\)/);
@@ -439,6 +447,213 @@ function illustrationDocument() {
   return { createElement: () => layer, snapshot: () => JSON.stringify([svg.attrs, groups]) , groups: () => groups, svg };
 }
 const illustrationDoc = illustrationDocument(), illustrationLayer = createIllustration(illustrationDoc);
+
+// Scope art is added to the isolated SVG only. Keep its heading and backdrop,
+// hide the superseded scene, and reuse the same layer across seeks.
+function scopeDocument() {
+  const doc = { createElementNS: (_, name) => make(name) };
+  function make(localName, selector = "") {
+    return { localName, ownerDocument: doc, children: [], attrs: {}, styles: {},
+      setAttribute(key, value) { this.attrs[key] = String(value); },
+      hasAttribute(key) { return Object.hasOwn(this.attrs, key); },
+      matches(query) { return selector && query.includes(selector); },
+      appendChild(child) { this.children.push(child); return child; },
+      get style() { return { setProperty: (key, value, priority) => { this.styles[key] = [value, priority]; } }; }
+    };
+  }
+  const svg = make("svg");
+  const defs = make("defs"), background = make("rect", ".art-background"), title = make("text", "[data-art-status]"), scene = make("g");
+  svg.children.push(defs, background, title, scene);
+  const snapshot = (node) => [node.localName, node.attrs, node.styles, node.children.map(snapshot)];
+  return { svg, defs, background, title, scene, snapshot: () => JSON.stringify(snapshot(svg)) };
+}
+const scopeSource = await read("assets/tour-scope-art.mjs");
+assert.doesNotMatch(scopeSource, /\b(?:fetch|setTimeout|setInterval|requestAnimationFrame)\s*\(|\b(?:window|document)\./);
+for (const index of [3, 4, 5]) {
+  const scope = scopeDocument();
+  for (const still of [false, true]) for (const shot of [0, 1, 2, 3]) {
+    const state = { index, shot, fraction: .35, time: shot * 3000, still };
+    paintTourScope(scope.svg, state);
+    const first = scope.snapshot();
+    paintTourScope(scope.svg, { ...state, fraction: .9 });
+    paintTourScope(scope.svg, state);
+    assert.equal(scope.snapshot(), first, "Scope art seeks are deterministic");
+    assert.doesNotMatch(first, /NaN|Infinity/);
+    assert.equal(scope.svg.children.filter((child) => child.hasAttribute("data-scope-art")).length, 1);
+    assert.deepEqual(scope.scene.styles.display, ["none", "important"]);
+    for (const node of [scope.defs, scope.background, scope.title]) assert.equal(node.styles.display, undefined);
+  }
+}
+const untouchedScope = scopeDocument();
+paintTourScope(untouchedScope.svg, { index: 6, shot: 0 });
+assert.equal(untouchedScope.svg.children.length, 4);
+
+// Check all source labels against card and icon reservations in every locale.
+const measureLabel = (value, size) => [...value].reduce((sum, char) =>
+  sum + (/[^\u0000-\u00ff]/u.test(char) ? 1 : .62) * size, 0);
+const labelCatalogs = new Map(await Promise.all(locales.map(async (locale) => [locale, await json("assets/locales/" + locale + ".json")])));
+for (const scene of scenes.filter((item) => item.path.startsWith("features/"))) {
+  const html = await read(scene.path);
+  const kind = html.match(/data-sim-visual\s+data-scene-kind="([^"]+)"/)?.[1];
+  assert.ok(kind, scene.path);
+  for (const match of html.matchAll(/<text\b([^>]*)>([^<]+)<\/text>/g)) {
+    const x = Number(match[1].match(/\bx="([\d.]+)"/)?.[1]);
+    const y = Number(match[1].match(/\by="([\d.]+)"/)?.[1]);
+    const [left, right] = svgLabelRegion(kind, x, y, match[1].includes("data-art-status"));
+    assert.ok(left >= 0 && right <= 480 && right > left, scene.path);
+    for (const locale of locales) {
+      const catalog = labelCatalogs.get(locale);
+      const text = catalog.messages[normalize(match[2])] || normalize(match[2]);
+      const width = right - left - 4;
+      const fit = svgLabelFit(text, width, 11, measureLabel);
+      assert.ok(fit.size >= 8 && fit.size <= 11 && fit.lines.length <= 2, locale + ": " + text);
+      for (const [i, line] of fit.lines.entries()) {
+        assert.ok(fit.widths[i] === width || measureLabel(line, fit.size) <= width + .001, locale + ": " + line);
+      }
+      assert.equal(fit.lines.join("").replace(/\s/gu, ""), text.replace(/\s/gu, ""));
+    }
+  }
+}
+assert.deepEqual(svgLabelRegion("ai", 60, 104), [54, 182]);
+assert.deepEqual(svgLabelRegion("ai", 278, 104), [272, 399]);
+assert.deepEqual(svgLabelRegion("safety", 355, 121), [335, 431]);
+assert.match(source, /if \(saved\.key === key\) continue/);
+assert.match(source, /if \(changed\) \{\s*fitTourSvgLabels\(doc\)/);
+assert.match(source, /@media \(max-width:600px\)\{\.sim-illustration > \[data-tour-symbols\]\{display:inline!important/);
+assert.match(source, /\.scene-frame:is\(\[data-tour-focus\],\[data-tour-keep\]\)\{margin-inline:auto!important;align-self:center!important/);
+assert.match(source, /#observation-title,\[data-session-stop\][^\n]*margin-block-end:6px!important/);
+assert.match(source, /\.scene-legend > \*\{[^}]*white-space:normal!important;overflow-wrap:anywhere!important/);
+
+// Refit only after a layout or direction change, including a narrow/wide re-entry.
+{
+  let measurements = 0, value = "Доступ до зображення · необов’язково";
+  const attrs = { x: "278", y: "104" }, styles = {}, parts = [];
+  const label = {
+    closest: () => null, hasAttribute: (key) => key in attrs,
+    getAttribute: (key) => attrs[key], setAttribute: (key, v) => { attrs[key] = String(v); },
+    removeAttribute: (key) => { delete attrs[key]; },
+    style: { setProperty: (key, v) => { styles[key] = v; } },
+    get textContent() { return value + parts.map((part) => part.textContent).join(""); },
+    set textContent(v) { value = v; parts.length = 0; },
+    append: (part) => parts.push(part),
+    getComputedTextLength() { measurements++; return measureLabel(this.textContent, parseFloat(styles["font-size"])); }
+  };
+  const svg = { hasAttribute: () => false, querySelectorAll: () => [label] };
+  const doc = { documentElement: { clientWidth: 800, clientHeight: 480, dir: "ltr" },
+    defaultView: { getComputedStyle: () => ({ fontSize: "11px" }) },
+    querySelector: () => ({ dataset: { sceneKind: "ai" }, querySelector: () => svg }),
+    createElementNS: () => ({ attrs: {}, setAttribute(k, v) { this.attrs[k] = v; } }) };
+  fitTourSvgLabels(doc);
+  const first = measurements, original = label.textContent.replace(/\s/gu, "");
+  assert.ok(first > 0);
+  fitTourSvgLabels(doc);
+  assert.equal(measurements, first);
+  doc.documentElement.clientWidth = 500;
+  fitTourSvgLabels(doc);
+  assert.equal(measurements, first);
+  doc.documentElement.clientWidth = 900;
+  doc.documentElement.dir = "rtl";
+  fitTourSvgLabels(doc);
+  assert.ok(measurements > first);
+  assert.equal(styles.direction, "rtl");
+  assert.equal(label.textContent.replace(/\s/gu, ""), original);
+}
+
+// Rule chips move as a unit, including fitted text, without changing source HTML.
+assert.deepEqual(svgLabelRegion("teach", 52, 61, true), [44, 346]);
+assert.deepEqual(svgLabelRegion("path", 52, 61, true), [44, 348]);
+assert.ok(svgLabelRegion("teach", 52, 61, true)[1] < 395 - 12);
+assert.ok(svgLabelRegion("path", 52, 61, true)[1] < 368 - 12);
+{
+  const chips = Array.from({ length: 4 }, () => ({ attrs: {}, writes: 0, setAttribute(k, v) { this.attrs[k] = v; this.writes++; } }));
+  const attrs = {};
+  const svg = { hasAttribute: k => k in attrs, setAttribute: (k, v) => { attrs[k] = v; },
+    querySelectorAll: selector => { assert.match(selector, /art-label-chip/); assert.match(selector, /art-cyan-chip/); return chips; } };
+  positionRuleChips(svg); positionRuleChips(svg);
+  for (const chip of chips) { assert.equal(chip.attrs.transform, "translate(0 -48)"); assert.equal(chip.writes, 1); }
+  assert.ok(58 - 48 >= 0 && 82 - 48 < 72 - 10);
+  assert.ok(74 - 6 - 48 >= 10 && 74 + 6 - 48 <= 34);
+}
+
+// Compact artwork mirrors the source state and remains deterministic on reverse seeks.
+{
+  const doc = { createElementNS: (_, name) => make(name) };
+  function make(name) {
+    return { localName: name, ownerDocument: doc, attrs: {}, children: [], style: {},
+      setAttribute(k, v) { this.attrs[k] = String(v); },
+      getAttribute(k) { return this.attrs[k] ?? null; },
+      appendChild(child) {
+        const i = this.children.indexOf(child);
+        if (i !== -1) this.children.splice(i, 1);
+        this.children.push(child); return child;
+      },
+      get lastElementChild() { return this.children.at(-1); },
+      querySelectorAll(selector) {
+        const all = this.children.flatMap(c => [c, ...c.querySelectorAll(selector)]);
+        return selector === "[data-symbol-part]" ? all.filter(c => c.attrs["data-symbol-part"]) : all;
+      },
+      querySelector(selector) {
+        if (selector === ":scope > [data-tour-symbols]") return this.children.find(c => "data-tour-symbols" in c.attrs);
+        if (selector === "[data-tour-log]") return log;
+        return sourceNodes[selector] || null;
+      },
+      closest() { return figure; }
+    };
+  }
+  const svg = make("svg"), figure = { dataset: { step: "0", simKind: "" } };
+  const sourceNodes = {};
+  for (const key of ["files", "zip", "validation"]) sourceNodes["[data-art-" + key + "]"] = make("g");
+  const log = make("g");
+  function part(name) { return svg.querySelectorAll("[data-symbol-part]").find(n => n.attrs["data-symbol-part"] === name); }
+  for (const kind of ["manual", "ai", "rule", "safety", "package"]) {
+    figure.dataset.step = "0";
+    paintCompactSymbols(svg, kind);
+    assert.equal(part("kind-" + kind).attrs.display, "inline");
+    assert.equal(svg.children.filter(c => "data-tour-symbols" in c.attrs).length, 1);
+  }
+  for (const variant of ["nav-data", "load-learning-package", "export-learning-package"]) {
+    figure.dataset.simKind = variant;
+    for (const step of [0, 1, 2, 1, 0]) {
+      figure.dataset.step = String(step);
+      const view = packageFrame(variant === "nav-data" ? 21 : variant === "load-learning-package" ? 22 : 23, step);
+      for (const key of ["files", "zip", "validation"])
+        sourceNodes["[data-art-" + key + "]"].style.visibility = view[key] ? "visible" : "hidden";
+      log.style.visibility = view.log ? "visible" : "hidden";
+      paintCompactSymbols(svg, "package");
+      for (const [name, expected] of [["folder", view.files], ["manifest", view.files], ["samples", view.files],
+        ["zip", view.zip], ["validate", view.validation], ["log", view.log]]) {
+        assert.equal(part("pkg-" + name).attrs.visibility, expected ? "visible" : "hidden", variant + " " + step);
+      }
+    }
+  }
+  const layer = svg.lastElementChild;
+  paintCompactSymbols(svg, "unknown");
+  assert.equal(layer.attrs.opacity, "0");
+  paintCompactSymbols(svg, "rule");
+  assert.equal(layer.attrs.opacity, "1");
+  assert.equal(svg.lastElementChild, layer);
+}
+assert.match(source, /paintCompactSymbols\(one\("svg\.sim-illustration"\), art\.dataset\.sceneKind\)/);
+
+// Closing document shots retain real source headings and optional topic labels,
+// never a paragraph fragment or a rewritten legal passage.
+for (const [index, path, topics] of [
+  [24, "guide.html", ["current-status", "compatibility", "licenses"]],
+  [25, "usage-guide.html", ["overview", "python-worker", "action-comparison"]],
+  [28, "legal.html", ["app-terms", "app-privacy", "app-accessibility"]]
+]) {
+  const html = await read(path);
+  for (const [shot, id] of topics.entries()) {
+    const plan = previewFramingPlan(index, shot);
+    assert.deepEqual(plan, ["#" + id + " > h2", "#" + id + " > .topic-label"]);
+    const section = html.match(new RegExp('(?:<article|<section)\\b[^>]*\\bid="' + id + '"[^>]*>([\\s\\S]*?)</(?:article|section)>'));
+    assert.ok(section && /<h2\b/.test(section[1]), path + "#" + id);
+    assert.doesNotMatch(plan.join(" "), /:not|p:not|paragraph/);
+    if (index !== 28) assert.match(section[1], /class="topic-label"/);
+  }
+}
+assert.deepEqual(previewFramingPlan(26, 1, true), framingPlan(26, 1, true));
+assert.deepEqual(previewFramingPlan(27, 1), framingPlan(27, 1));
 for (const [width, height] of [[250, 145], [300, 190], [520, 380], [640, 520], [816, 280]]) {
   for (const [index, shot] of [[1, 0], [1, 1], [1, 2], [9, 0], [9, 2], [17, 1], [24, 2],
     [25, 0], [26, 2], [27, 1], [28, 1]]) {
@@ -598,6 +813,25 @@ const budgetText = { contains: () => false, getBoundingClientRect: () => ({ heig
 fitPreview({ documentElement: budgetRoot, querySelector: () => budgetVisual, querySelectorAll: () => [budgetVisual, budgetText] });
 assert.equal(budgetStyle.get("--tour-visual-height"), "100px");
 assert.ok(budgetAttrs.has("data-tour-visual-budget"));
+// Both padding edges, text gaps and the actual caption/annotation consume space.
+assert.equal(measuredPreviewBudget(528, { top: 24, bottom: 24 }, [
+  { top: 24, bottom: 524, height: 500 }, { top: 532, bottom: 562, height: 30 }
+], 470), 402);
+assert.equal(measuredPreviewBudget(188, { top: 8, bottom: 8 }, [
+  { top: 8, bottom: 144, height: 136 }, { top: 152, bottom: 196, height: 44 }
+], 136), 110);
+assert.equal(measuredPreviewBudget(50, { top: 24, bottom: 24 }, [], 0), 0);
+for (const [width, height] of [[240, 188], [400, 150], [480, 280]]) {
+  assert.deepEqual(monitorPreviewPlan(0, width, height), [".sample-view-field", "[data-view-allow]"]);
+  assert.deepEqual(monitorPreviewPlan(1, width, height), ["[data-scene-frame]"]);
+  assert.deepEqual(monitorPreviewPlan(2, width, height), ["[data-session-stop]", "[data-scene-frame]"]);
+}
+assert.equal(monitorPreviewPlan(2, 900, 400), null);
+assert.match(source, /min-inline-size:0!important;max-inline-size:100%!important;min-height:44px!important;height:auto!important/);
+assert.match(source, /white-space:normal!important;overflow-wrap:anywhere!important;word-break:normal!important/);
+assert.match(source, /body\[data-tour-scene-compact\] .scene-frame :is\(\.scene-top-label,\.scene-legend,\.scope-label\)/);
+assert.match(source, /body\[data-tour-feature-compact\] .sim-visual\[data-tour-focus\]>figcaption\{display:none!important\}/);
+assert.match(source, /FOCUS LOST · PREVIEW STOPPED/);
 // Exercise the measured fallback and its reversal without a browser.
 function featureFitFixture(summaryBottom) {
   const styles = new Map(), attrs = () => {
@@ -605,10 +839,11 @@ function featureFitFixture(summaryBottom) {
     return { values, hasAttribute: (k) => values.has(k), setAttribute: (k) => values.add(k), removeAttribute: (k) => values.delete(k) };
   };
   const body = attrs();
-  const visual = { ...attrs(), parentElement: body, contains: () => false,
+  const visual = { ...attrs(), parentElement: body, contains: () => false, matches: (selector) => selector === ".sim-visual",
     getBoundingClientRect: () => ({ top: 8, bottom: 131, height: 123, left: 8, right: 232 }),
     querySelectorAll: () => [],
-    querySelector: (selector) => selector === "[data-tour-example]" ? { getBoundingClientRect: () => ({ height: 75 }) } :
+    querySelector: (selector) => selector === ":scope > svg" ? { getBoundingClientRect: () => ({ height: 28 }) } :
+      selector === "[data-tour-example]" ? { getBoundingClientRect: () => ({ height: 75 }) } :
       selector === "[data-sim-caption]" ? { getBoundingClientRect: () => ({ height: body.values.has("data-tour-feature-compact") ? 20 : 0 }) } : null };
   const summary = { ...attrs(), parentElement: body, contains: () => false, querySelectorAll: () => [],
     getBoundingClientRect: () => ({ top: 131, bottom: summaryBottom, height: summaryBottom - 131, left: 8, right: 232 }) };
@@ -629,7 +864,7 @@ const shortFeature = featureFitFixture(243);
 assert.equal(fitFeaturePreview(shortFeature.doc), true);
 assert.ok(shortFeature.body.values.has("data-tour-feature-compact"));
 assert.ok(!shortFeature.summary.values.has("data-tour-keep"));
-assert.equal(shortFeature.styles.get("--tour-visual-height"), "51px", "Reserve example and caption");
+assert.equal(shortFeature.styles.get("--tour-visual-height"), "49px", "Reserve both insets, optical space and figure context");
 framePreview(shortFeature.doc, [".sim-visual", ".feature-summary"]);
 assert.ok(!shortFeature.body.values.has("data-tour-feature-compact"), "Re-evaluate after resize or locale change");
 const fittingFeature = featureFitFixture(150);
