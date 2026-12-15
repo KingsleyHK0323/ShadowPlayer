@@ -6070,6 +6070,49 @@ class ReviewProvenanceCallbackTests(unittest.TestCase):
 class VisualEvaluationCallbackTests(unittest.TestCase):
     """Exercise review cancellation and stale callbacks with fake widgets."""
 
+    def test_prediction_source_changes_clear_and_reject_stale_results(self):
+        import textwrap
+
+        tree = ast.parse(Path(scope_module.__file__).read_text(encoding="utf-8"))
+        main = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "main")
+        names = ("clear_visual_prediction", "visual_action_source_changed", "predict_visual_example")
+        nodes = {node.name: node for node in ast.walk(main)
+                 if isinstance(node, ast.FunctionDef) and node.name in names}
+        self.assertEqual(set(nodes), set(names))
+        body = "\n".join(textwrap.indent(ast.unparse(nodes[name]), "    ") for name in names)
+        factory = ("def factory():\n    visual_prediction_token = None\n" + body + "\n    return locals()\n")
+        chosen = ["keyboard"]
+        enabled = [frozenset(("keyboard",))]
+        prediction_text, status = Mock(), Mock()
+        project = SimpleNamespace(region_selection=object(),
+                                  recorder=SimpleNamespace(state="stopped"), predict=Mock(return_value="result"))
+        state = dict(
+            visual_project=project, frame=object(), visual_frame_id=1,
+            visual_scope_generation=1, vision_masks=(), visual_prediction_text=prediction_text,
+            status=status, _visual_scope_or_clear=lambda **_: True, _visual_scope_is_current=lambda: True,
+            _visual_action_source_token=lambda: chosen[0], _visual_enabled_sources=lambda: enabled[0],
+            format_visual_prediction=lambda result: result,
+        )
+        exec(compile(factory, "<synthetic source preview>", "exec"), state)
+        callbacks = state["factory"]()
+        callbacks["predict_visual_example"]()
+        self.assertEqual(project.predict.call_args.kwargs["action_source"], "keyboard")
+        prediction_text.set.assert_called_with("result")
+        chosen[0] = "controller"
+        callbacks["visual_action_source_changed"]()
+        self.assertIn("source changed", prediction_text.set.call_args.args[0])
+        callbacks["predict_visual_example"]()
+        self.assertIsNone(project.predict.call_args.kwargs["action_source"])
+        self.assertIn("not enabled", prediction_text.set.call_args.args[0])
+
+        def replace_during_prediction(*args, **kwargs):
+            callbacks["clear_visual_prediction"]("Selection changed.")
+            return "stale result"
+
+        project.predict.side_effect = replace_during_prediction
+        callbacks["predict_visual_example"]()
+        prediction_text.set.assert_called_with("Selection changed.")
+
     def test_review_jobs_do_not_publish_after_cancel_or_project_change(self):
         import textwrap
         from queue import Empty, Queue
@@ -6109,7 +6152,7 @@ class VisualEvaluationCallbackTests(unittest.TestCase):
             "Thread": lambda target, daemon: SimpleNamespace(start=lambda: workers.append(target)),
             "replace_text_contents": Mock(), "format_visual_evaluation": lambda _result: "summary",
             "EvaluationCancelled": scope_module.EvaluationCancelled,
-            "evaluate_last_segment": lambda _rows, cancelled: SimpleNamespace(rows=()),
+            "evaluate_last_segment": lambda _rows, cancelled, include_source_metrics: SimpleNamespace(rows=()),
         }
         exec(compile(factory, "<synthetic visual review callbacks>", "exec"), state)
         review = state["factory"]()
@@ -6147,7 +6190,16 @@ class VisualEvaluationCallbackTests(unittest.TestCase):
             reason=None, training_segments=(1,), held_out_segment=2, training_count=4,
             held_out_count=3, all_metrics=metrics, nonduplicate_metrics=metrics,
         )
+        from shadowplayer_worker.visual_evaluation import SourceActionMetrics
+
+        result.source_metrics = (SourceActionMetrics("mouse", 3, 2, 1, 1, 0.5),)
+        result.nonduplicate_source_metrics = (SourceActionMetrics("keyboard", 0, 0, 0, 0, 0.0),)
         summary = scope_module.format_visual_evaluation(result)
+        self.assertIn("Mouse manual marking", summary)
+        self.assertIn("Action coverage 2/3 (66.7%)", summary)
+        self.assertIn("Keyboard", summary)
+        self.assertIn("Action coverage Not applicable", summary)
+        self.assertIn("Combined action coverage", summary)
         self.assertIn("1/2 (50.0%)", summary)
         self.assertIn("Correct across taught examples 1/2 (50.0%)", summary)
         self.assertIn("1/1 (100.0%)", summary)

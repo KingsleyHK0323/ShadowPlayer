@@ -108,6 +108,38 @@ class VisualTeachingRuntimeTests(unittest.TestCase):
         self.assertIsNone(prediction.action)
         self.assertEqual(len(self.project.examples), 4)
 
+    def test_prediction_uses_only_the_explicit_action_source(self):
+        self.project.stop()
+        self.project.start(
+            scope_mode="selected_window", source_generation=1,
+            selected_inputs=("keyboard", "mouse", "controller"),
+            scope_authorized=True, explicit_teach_consent=True, focused=True,
+        )
+        for index, (label, source, action) in enumerate((
+            ("menu", "keyboard", -1), ("menu", "controller", -1),
+            ("play", "mouse", 0), ("play", "mouse", 0),
+        ), start=1):
+            self.project.set_action(action, source, source_generation=1,
+                                    scope_current=True, focused=True)
+            with pattern(label) as image:
+                self.capture(image, frame_id=index, timestamp=index * 40,
+                             label_id=1 if label == "menu" else 2, label=label)
+        with pattern("menu") as image:
+            keyboard = self.project.predict(image, scope_current=True, focused=True, action_source="keyboard")
+            self.assertEqual((keyboard.status, keyboard.action, keyboard.action_support_count),
+                             ("supported", None, 1))
+            self.assertIn("Keyboard", format_visual_prediction(keyboard))
+            self.assertIn("two matching", format_visual_prediction(keyboard))
+            legacy = self.project.predict(image, scope_current=True, focused=True)
+            self.assertEqual(legacy.action, -1)
+            missing = self.project.predict(image, scope_current=True, focused=True, action_source=None)
+            self.assertIsNone(missing.action)
+        with pattern("play") as image:
+            mouse = self.project.predict(image, scope_current=True, focused=True, action_source="mouse")
+            self.assertEqual((mouse.action, mouse.action_support_count), (0, 2))
+            self.assertIn("Mouse manual marking", format_visual_prediction(mouse))
+            self.assertIn("no input was sent", format_visual_prediction(mouse))
+
     def test_mask_intersection_and_tiny_regions_reject_before_recording(self):
         before = self.project.examples
         self.project.stop()

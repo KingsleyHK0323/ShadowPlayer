@@ -82,6 +82,34 @@ class EvaluationMetrics:
 
 
 @dataclass(frozen=True, slots=True)
+class SourceActionMetrics:
+    """Action scores for held-out rows with one explicitly recorded source."""
+
+    source: str
+    labeled: int
+    answered: int
+    direction_correct: int
+    label_and_direction_correct: int
+    absolute_error_sum: float
+
+    @property
+    def coverage(self):
+        return _ratio(self.answered, self.labeled)
+
+    @property
+    def direction_accuracy(self):
+        return _ratio(self.direction_correct, self.labeled)
+
+    @property
+    def joint_accuracy(self):
+        return _ratio(self.label_and_direction_correct, self.labeled)
+
+    @property
+    def mean_absolute_error(self):
+        return _ratio(self.absolute_error_sum, self.answered)
+
+
+@dataclass(frozen=True, slots=True)
 class VisualEvaluation:
     """A temporary result. Missing metrics mean the earlier segments could not fit."""
 
@@ -93,6 +121,8 @@ class VisualEvaluation:
     rows: tuple[EvaluationRow, ...]
     all_metrics: EvaluationMetrics | None
     nonduplicate_metrics: EvaluationMetrics | None
+    source_metrics: tuple[SourceActionMetrics, ...] = ()
+    nonduplicate_source_metrics: tuple[SourceActionMetrics, ...] = ()
 
 
 def _ratio(numerator, denominator):
@@ -148,20 +178,45 @@ def _metrics(rows):
     )
 
 
+def _source_metrics(held_out, predictions, results, *, exclude_duplicates):
+    metrics = []
+    for source in _visual.ACTION_SOURCES:
+        labeled = answered = correct = joint = 0
+        errors = []
+        for row, prediction, result in zip(held_out, predictions[source], results):
+            if (exclude_duplicates and result.duplicate_in_training
+                    or row.input_source != source or row.action is None):
+                continue
+            labeled += 1
+            if prediction.action is None:
+                continue
+            answered += 1
+            errors.append(abs(row.action - prediction.action))
+            if _direction(row.action) == _direction(prediction.action):
+                correct += 1
+                if prediction.label_id == row.label_id:
+                    joint += 1
+        metrics.append(SourceActionMetrics(source, labeled, answered, correct, joint, math.fsum(errors)))
+    return tuple(metrics)
+
+
 def _check_cancelled(cancelled):
     if cancelled is not None and cancelled() is True:
         raise EvaluationCancelled("The temporary review was cancelled")
 
 
-def evaluate_last_segment(examples, *, cancelled=None) -> VisualEvaluation:
+def evaluate_last_segment(examples, *, cancelled=None, include_source_metrics=False) -> VisualEvaluation:
     """Evaluate the final whole segment using a new model fitted on earlier segments.
 
     Only validated VisualExample rows are accepted. The optional cancellation
-    check lets a caller stop a long review between observations. No model or
-    feature descriptors are returned.
+    check lets a caller stop a long review between observations. Optional
+    source metrics use independent models for each fixed source before scoring
+    held-out answers. No model or feature descriptors are returned.
     """
     if cancelled is not None and not callable(cancelled):
         raise ValueError("cancelled must be a callable or None")
+    if type(include_source_metrics) is not bool:
+        raise ValueError("include_source_metrics must be a boolean")
     _check_cancelled(cancelled)
     if not isinstance(examples, (tuple, list)) or len(examples) > _visual.MAX_EXAMPLES:
         raise ValueError("Examples must be an ordered list or tuple of at most 512 rows")
@@ -208,7 +263,22 @@ def evaluate_last_segment(examples, *, cancelled=None) -> VisualEvaluation:
         except ValueError:
             reason = "training_rejected"
     predictions = []
-    if model is not None:
+    source_predictions = {}
+    if model is not None and include_source_metrics:
+        for index, source in enumerate(_visual.ACTION_SOURCES):
+            _check_cancelled(cancelled)
+            source_model = model if index == 0 else _visual.VisualTeachingModel.fit(training)
+            source_predictions[source] = []
+            for row in held_out:
+                _check_cancelled(cancelled)
+                prediction = source_model.observe(
+                    row.relative_time_ms, row.feature, action_source=source,
+                    include_combined_action=index == 0,
+                )
+                source_predictions[source].append(prediction)
+                if index == 0:
+                    predictions.append(replace(prediction, action=prediction.combined_action))
+    elif model is not None:
         for row in held_out:
             _check_cancelled(cancelled)
             predictions.append(model.observe(row.relative_time_ms, row.feature))
@@ -239,6 +309,10 @@ def evaluate_last_segment(examples, *, cancelled=None) -> VisualEvaluation:
         _metrics(results) if model is not None else None,
         _metrics(tuple(row for row in results if not row.duplicate_in_training))
         if model is not None else None,
+        _source_metrics(held_out, source_predictions, results, exclude_duplicates=False)
+        if source_predictions else (),
+        _source_metrics(held_out, source_predictions, results, exclude_duplicates=True)
+        if source_predictions else (),
     )
 
 

@@ -53,6 +53,9 @@ class VisualTeachingFrameLedger:
             self._highest_one_shot_generation = source_generation
 
 
+_LEGACY_PREDICTION_SOURCE = object()
+
+
 def format_visual_prediction(prediction) -> str:
     """Render only confirmed support and explicitly supported action labels."""
     if prediction is None:
@@ -61,18 +64,32 @@ def format_visual_prediction(prediction) -> str:
     support = getattr(prediction, "support_count", 0)
     distance = getattr(prediction, "distance", None)
     margin = getattr(prediction, "margin", None)
+    action_reason = getattr(prediction, "action_reason", None)
+    source = getattr(prediction, "action_source", None)
+    source_name = {"keyboard": "Keyboard", "mouse": "Mouse manual marking",
+                   "controller": "Controller"}.get(source, "No action source")
+    source_detail = (
+        f"{source_name} · {getattr(prediction, 'action_support_count', 0)} same-source examples. "
+        if action_reason is not None else ""
+    )
     if status != "supported":
         detail = f"{support} nearby example(s)"
         if distance is not None and margin is not None:
             detail += f" · distance {distance:.3f} · margin {margin:.3f}"
-        return f"{status.title()} — no label or action was selected ({detail})."
+        action_detail = ("Action support requires a supported label. " if action_reason is not None else "")
+        return (f"{status.title()} — no label or action was selected ({detail}). "
+                f"{source_detail}{action_detail}No input was sent.")
     label = getattr(prediction, "confirmed_label", None)
     if type(label) is not str or not label:
         return "Unknown — the model returned no confirmed label."
     action = getattr(prediction, "action", None)
     action_support = getattr(prediction, "action_support_count", 0)
     if action is None or type(action_support) is not int or action_support < 2:
-        action_text = "No supported action label was demonstrated; no control is suggested."
+        action_text = {
+            "source_not_selected": "Select an enabled action source to request action support.",
+            "unsupported_source": "The selected action source is unsupported.",
+            "insufficient_source_support": "This source needs two matching action examples.",
+        }.get(action_reason, "No supported action label was demonstrated; no control is suggested.")
     elif isinstance(action, bool) or not isinstance(action, (int, float)):
         action_text = "The action label is invalid; no control is suggested."
     else:
@@ -91,7 +108,7 @@ def format_visual_prediction(prediction) -> str:
             metrics = f"distance {float(distance):.3f} · margin {float(margin):.3f}"
     return (
         f"Supported label: {label} · {support} nearby example(s) · {metrics}. "
-        f"{action_text} Suggestion only; no input was sent."
+        f"{source_detail}{action_text} Suggestion only; no input was sent."
     )
 
 
@@ -295,7 +312,8 @@ class VisualTeachingProject:
             self.model = None
         return self.model
 
-    def predict(self, frame, *, masks=(), scope_current, focused):
+    def predict(self, frame, *, masks=(), scope_current, focused,
+                action_source=_LEGACY_PREDICTION_SOURCE):
         if scope_current is not True or focused is not True:
             self.clear_region_selection()
             raise PermissionError("The selected scope is stale, unfocused, or no longer authorized")
@@ -311,7 +329,9 @@ class VisualTeachingProject:
             raise
         self.model.reset()
         try:
-            return self.model.observe(0, feature)
+            if action_source is _LEGACY_PREDICTION_SOURCE:
+                return self.model.observe(0, feature)
+            return self.model.observe(0, feature, action_source=action_source)
         finally:
             self.model.reset()
 

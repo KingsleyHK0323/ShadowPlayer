@@ -1,9 +1,11 @@
 """Offline synthetic tests for human-confirmed visual teaching. OpenAI-Codex_beta_scope_qa."""
 
+from dataclasses import replace
 from pathlib import Path
 import math
 import sys
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src" / "python"))
 from shadowplayer_worker.visual_teaching import (
@@ -974,6 +976,68 @@ class ShapeConsistencyTests(unittest.TestCase):
         self.assertEqual(prediction.support_count, 4)
         self.assertEqual(prediction.action_support_count, 0)
         self.assertIsNone(prediction.action)
+
+
+class VisualActionSourceTests(unittest.TestCase):
+    """Check explicit source support without changing the legacy model."""
+
+    def feature(self, reverse=False):
+        grid = tuple((180 if index % 4 < 2 else 40) if reverse
+                     else (40 if index % 4 < 2 else 180)
+                     for index in range(LUMA_VALUE_COUNT))
+        return VisualFeature(grid, (85, 85) * (CHROMA_VALUE_COUNT // 2), 1000, 110, 100)
+
+    def row(self, index, label, source, action):
+        return VisualExample(index, self.feature(label == 2), label, f"Label {label}",
+                             (index - 1) * 10, 1, action, (0.1, 0.2, 0.5, 0.8), source)
+
+    def test_source_support_is_never_pooled_and_legacy_roundtrip_is_unchanged(self):
+        rows = (
+            self.row(1, 1, "keyboard", -0.5),
+            self.row(2, 1, "controller", -0.5),
+            self.row(3, 2, "mouse", 0.0),
+            self.row(4, 2, "mouse", 0.0),
+        )
+        model = VisualTeachingModel.fit(rows)
+        saved = model.to_dict()
+        legacy = model.observe(0, self.feature())
+        self.assertEqual((legacy.action, legacy.action_support_count), (-0.5, 2))
+        model.reset()
+        for source in ("keyboard", "controller", "mouse", None, "no_action", "other", True, []):
+            with self.subTest(source=source):
+                result = model.observe(0, self.feature(), action_source=source)
+                self.assertEqual(result.status, "supported")
+                self.assertIsNone(result.action)
+                self.assertLess(result.action_support_count, 2)
+                self.assertIsNotNone(result.action_reason)
+                model.reset()
+        zero = model.observe(0, self.feature(True), action_source="mouse")
+        self.assertEqual((zero.action, zero.action_support_count, zero.action_reason), (0.0, 2, "supported"))
+        self.assertEqual(model.to_dict(), saved)
+        loaded = VisualTeachingModel.from_dict(saved)
+        self.assertEqual(loaded.observe(0, self.feature(), action_source="keyboard").action_reason,
+                         "insufficient_source_support")
+
+        extra = replace(rows[0], example_id=5, relative_time_ms=40, action=-1.0)
+        model = VisualTeachingModel.fit(rows + (extra,))
+        keyboard = model.observe(0, self.feature(), action_source="keyboard")
+        self.assertEqual((keyboard.action, keyboard.action_support_count), (-0.75, 2))
+        model.reset()
+        controller = model.observe(0, self.feature(), action_source="controller")
+        self.assertEqual((controller.action, controller.action_support_count), (None, 1))
+
+    def test_conflicting_training_and_unrecognized_labels_still_refuse(self):
+        rows = (self.row(1, 1, "keyboard", -1), self.row(2, 1, "controller", 1),
+                self.row(3, 2, "mouse", 0), self.row(4, 2, "mouse", 0))
+        with self.assertRaisesRegex(ValueError, "conflicting action"):
+            VisualTeachingModel.fit(rows)
+        rows = (rows[0], replace(rows[1], action=-1), *rows[2:])
+        model = VisualTeachingModel.fit(rows)
+        with patch("shadowplayer_worker.visual_teaching._feature_distance", return_value=1.0):
+            result = model.observe(0, self.feature(), action_source="keyboard")
+        self.assertIn(result.status, ("unknown", "conflict"))
+        self.assertIsNone(result.action)
+        self.assertIn(result.action_reason, ("label_unknown", "label_conflict"))
 
 
 if __name__ == "__main__":

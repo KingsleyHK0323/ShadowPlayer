@@ -1,5 +1,11 @@
 # Change Log
 
+## 2026-12-15 — Source-specific visual actions (#35 B35, development code only)
+
+- Limit interactive action suggestions to matching examples from the selected source. Clear the previous suggestion when source settings change.
+- Review keyboard, mouse manual marking and controller actions with independent temporary models. Show source-specific denominators and identify combined scores.
+- Preserve the legacy prediction and saved project formats. Synthetic tests cover mixed sources and cancellation. Live gameplay remains unverified. <!-- OpenAI-Codex -->
+
 ## 2026-12-15 — Frame-aligned visual teaching (#35 B34, development code only)
 
 - Bind teaching actions to the authorized source, displayed frame and monotonic time. Clear pending actions when input is released or the session changes.

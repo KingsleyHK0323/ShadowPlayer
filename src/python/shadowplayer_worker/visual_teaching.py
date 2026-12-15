@@ -45,6 +45,8 @@ MIN_PREDICTION_SUPPORT = 2
 MIN_PREDICTION_MARGIN = 0.03
 MAX_BEST_TO_SECOND_RATIO = 2.0 / 3.0
 INPUT_SOURCES = frozenset({"keyboard", "mouse", "controller", "no_action"})
+ACTION_SOURCES = ("keyboard", "mouse", "controller")
+_LEGACY_ACTION_SOURCE = object()
 _LABEL_PUNCTUATION = frozenset(" -_.()")
 _DATASET_KEYS = {
     "schema", "feature_schema", "example_schema", "normalized_region_anchor", "examples",
@@ -419,6 +421,9 @@ class VisualPrediction:
     margin: float | None
     normalized_region_anchor: tuple[float, float, float, float]
     action_support_count: int
+    action_source: str | None = None
+    action_reason: str | None = None
+    combined_action: float | None = None
 
 
 def _validated_examples(examples, *, require_fit: bool):
@@ -709,14 +714,19 @@ class VisualTeachingModel:
         self._label_text = candidate._label_text
         self.reset()
 
-    def observe(self, timestamp_ms: int, feature: VisualFeature) -> VisualPrediction:
+    def observe(self, timestamp_ms: int, feature: VisualFeature, *,
+                action_source=_LEGACY_ACTION_SOURCE, include_combined_action=False) -> VisualPrediction:
         """Classify one feature; invalid clocks raise without advancing state.
 
         A supported label needs two in-radius, shape-consistent examples, the
         minimum margin, and a best-to-second score ratio no greater than two
         thirds. A returned action separately needs two shape-consistent,
-        in-radius examples with explicit actions.
+        in-radius examples with explicit actions. Pass an action source to
+        require both examples from that source. An omitted source preserves
+        the legacy combined action result. Explicit None requests no action.
         """
+        if type(include_combined_action) is not bool:
+            raise ValueError("include_combined_action must be a boolean")
         _integer(timestamp_ms, "timestamp_ms", 0, MAX_RELATIVE_TIME_MS)
         if self._last_timestamp_ms is None:
             if timestamp_ms != 0:
@@ -774,22 +784,40 @@ class VisualTeachingModel:
                     shape_cache[feature_key] = consistent
                 if consistent:
                     shape_supported_rows.append(row)
-            action_support_count = sum(row.action is not None for row in shape_supported_rows)
             if len(shape_supported_rows) < MIN_PREDICTION_SUPPORT:
                 status = "unknown"
 
+        legacy = action_source is _LEGACY_ACTION_SOURCE
+        selected = action_source if type(action_source) is str and action_source in ACTION_SOURCES else None
+        supported_actions = [
+            row.action for row in shape_supported_rows
+            if row.action is not None and (legacy or (selected is not None and row.input_source == selected))
+        ]
+        action_support_count = len(supported_actions)
         if status != "supported":
             return VisualPrediction(
                 status, None, None, None, support_count, best_distance, margin,
                 self._normalized_region_anchor, action_support_count,
+                selected, None if legacy else "label_" + status,
             )
-        supported_actions = [row.action for row in shape_supported_rows if row.action is not None]
         action = (float(statistics.median(supported_actions))
                   if action_support_count >= MIN_PREDICTION_SUPPORT else None)
+        reason = None
+        if not legacy:
+            if selected is None:
+                missing = action_source is None or (type(action_source) is str and action_source == "no_action")
+                reason = "source_not_selected" if missing else "unsupported_source"
+            else:
+                reason = "supported" if action is not None else "insufficient_source_support"
+        combined_action = None
+        if include_combined_action:
+            combined = [row.action for row in shape_supported_rows if row.action is not None]
+            if len(combined) >= MIN_PREDICTION_SUPPORT:
+                combined_action = float(statistics.median(combined))
         return VisualPrediction(
             status, best, self._label_text[best], action,
             support_count, best_distance, margin, self._normalized_region_anchor,
-            action_support_count,
+            action_support_count, selected, reason, combined_action,
         )
 
     def to_dict(self) -> dict:

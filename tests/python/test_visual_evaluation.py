@@ -187,6 +187,57 @@ class VisualEvaluationTests(unittest.TestCase):
                 evaluation.evaluate_last_segment(training + held[:2], cancelled=lambda: stopped[0])
         self.assertEqual(active.observe(2, training[0].feature).label_id, 1)
 
+    def test_source_metrics_use_fixed_independent_models_and_truth_only_for_scoring(self):
+        training = (
+            replace(self.row(1, 1, 1, 0, -1), input_source="keyboard"),
+            replace(self.row(2, 1, 1, 10, -0.5), input_source="keyboard"),
+            replace(self.row(3, 1, 1, 20, -1), input_source="controller"),
+            replace(self.row(4, 2, 1, 30, 0), input_source="mouse"),
+            replace(self.row(5, 2, 1, 40, 0), input_source="mouse"),
+        )
+        held = (
+            replace(self.row(6, 1, 2, 0, -0.5, detail=1), input_source="keyboard"),
+            replace(self.row(7, 1, 2, 10, -1), input_source="controller"),
+            replace(self.row(8, 2, 2, 20, 0), input_source="mouse"),
+            self.row(9, 2, 2, 30, None),
+        )
+        original = visual.VisualTeachingModel.observe
+        calls = []
+
+        def observe(model, timestamp, feature, **options):
+            calls.append((model, timestamp, feature, options.get("action_source")))
+            return original(model, timestamp, feature, **options)
+
+        with patch.object(visual.VisualTeachingModel, "observe", observe):
+            result = evaluation.evaluate_last_segment(training + held, include_source_metrics=True)
+        self.assertEqual(len(calls), 3 * len(held))
+        for source in visual.ACTION_SOURCES:
+            selected = [call for call in calls if call[3] == source]
+            self.assertEqual(len({id(call[0]) for call in selected}), 1)
+            self.assertEqual([(call[1], call[2]) for call in selected],
+                             [(row.relative_time_ms, row.feature) for row in held])
+        self.assertEqual(len({id(call[0]) for call in calls}), 3)
+        legacy = evaluation.evaluate_last_segment(training + held)
+        self.assertEqual(result.rows, legacy.rows)
+        self.assertEqual(result.all_metrics, legacy.all_metrics)
+        self.assertEqual(result.nonduplicate_metrics, legacy.nonduplicate_metrics)
+        keyboard, mouse, controller = result.source_metrics
+        self.assertEqual((keyboard.source, keyboard.labeled, keyboard.answered,
+                          keyboard.direction_correct), ("keyboard", 1, 1, 1))
+        self.assertAlmostEqual(keyboard.mean_absolute_error, 0.25)
+        self.assertEqual((mouse.labeled, mouse.answered, mouse.direction_correct), (1, 1, 1))
+        self.assertEqual((controller.labeled, controller.answered), (1, 0))
+        self.assertIsNone(controller.mean_absolute_error)
+        self.assertEqual(result.nonduplicate_source_metrics[0].labeled, 1)
+        changed = tuple(replace(row, action=None, input_source="no_action") for row in held)
+        second = evaluation.evaluate_last_segment(training + changed, include_source_metrics=True)
+        self.assertTrue(all(metric.labeled == 0 and metric.coverage is None
+                            for metric in second.source_metrics))
+        self.assertEqual([(r.status, r.predicted_label_id) for r in result.rows],
+                         [(r.status, r.predicted_label_id) for r in second.rows])
+        with self.assertRaises(ValueError):
+            evaluation.evaluate_last_segment(training, include_source_metrics=1)
+
     def test_direct_import_mode(self):
         directory = ROOT / "src" / "python" / "shadowplayer_worker"
         spec = importlib.util.spec_from_file_location("visual_evaluation_direct", directory / "visual_evaluation.py")

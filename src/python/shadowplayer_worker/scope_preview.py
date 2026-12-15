@@ -188,7 +188,7 @@ def format_visual_evaluation(result):
              f"Accuracy among replies {fraction(values.correct, answered)}"),
             (f"Untaught labels {values.unseen} · Unknown {values.unseen_unknown}"
              f" · Conflict {values.unseen_conflict} · Accepted {values.unseen_accepted}"),
-            (f"Action coverage {fraction(values.action_answered, values.action_labeled)} · "
+            (f"Combined action coverage {fraction(values.action_answered, values.action_labeled)} · "
              f"Direction correct {fraction(values.direction_correct, values.action_labeled)}"),
             (f"Label and direction correct "
              f"{fraction(values.label_and_direction_correct, values.action_labeled)} · "
@@ -197,6 +197,23 @@ def format_visual_evaluation(result):
 
     lines.extend(metrics("All held-out examples", result.all_metrics))
     lines.extend(metrics("Without exact training descriptors", result.nonduplicate_metrics))
+    source_names = {"keyboard": "Keyboard", "mouse": "Mouse manual marking", "controller": "Controller"}
+    for title, sources in (
+        ("All held-out examples", getattr(result, "source_metrics", ())),
+        ("Without exact training descriptors", getattr(result, "nonduplicate_source_metrics", ())),
+    ):
+        for values in sources:
+            error = (f"{values.mean_absolute_error:.3f} across {values.answered} replies"
+                     if values.mean_absolute_error is not None else "Not applicable")
+            lines.extend([
+                f"{title} · {source_names.get(values.source, 'Unknown source')}",
+                (f"Source-labeled examples {values.labeled} · "
+                 f"Action coverage {fraction(values.answered, values.labeled)} · "
+                 f"Direction correct {fraction(values.direction_correct, values.labeled)}"),
+                (f"Label and direction correct "
+                 f"{fraction(values.label_and_direction_correct, values.labeled)} · "
+                 f"Mean absolute action error {error}"),
+            ])
     lines.append("Exact descriptor matches can come from different images. Nearby frames may inflate results.")
     lines.append("This review does not test live gameplay or send actions.")
     return "\n".join(lines)
@@ -4966,6 +4983,7 @@ def main(argv=None, *, _dpi_context_active=False):
     visual_label_text = tk.StringVar(master=root, value="")
     visual_project_var = tk.StringVar(master=root, value="Visual project 1")
     visual_prediction_text = tk.StringVar(master=root, value="No visual prediction. Select an authorized region.")
+    visual_prediction_token = None
     visual_project_status = tk.StringVar(master=root, value="No visual examples recorded.")
     visual_region_status = tk.StringVar(master=root, value="No visual region selected.")
     screen_review_status = tk.StringVar(
@@ -5886,7 +5904,7 @@ def main(argv=None, *, _dpi_context_active=False):
     for name, title, width in (
         ("id", "Example", 75), ("expected", "Confirmed label", 180),
         ("prediction", "Predicted label", 180), ("status", "Result", 110),
-        ("action", "Confirmed action", 120), ("predicted_action", "Predicted action", 120),
+        ("action", "Action label", 120), ("predicted_action", "Combined result", 130),
         ("duplicate", "Training descriptor", 150),
     ):
         visual_evaluation_tree.heading(name, text=title)
@@ -9255,7 +9273,7 @@ def main(argv=None, *, _dpi_context_active=False):
 
         def work():
             try:
-                result = evaluate_last_segment(rows, cancelled=stop.is_set)
+                result = evaluate_last_segment(rows, cancelled=stop.is_set, include_source_metrics=True)
             except EvaluationCancelled:
                 return
             except Exception:
@@ -9297,8 +9315,8 @@ def main(argv=None, *, _dpi_context_active=False):
                         row.example_id, label, predicted or "No prediction",
                         {"supported": "Supported", "unknown": "Unknown", "conflict": "Conflict",
                          "not_evaluated": "Not evaluated"}.get(row.status, "Not evaluated"),
-                        "Not labeled" if row.action is None else str(row.action),
-                        "No prediction" if row.predicted_action is None else str(row.predicted_action),
+                        "Not labeled" if row.action is None else "Labeled",
+                        "No action" if row.predicted_action is None else "Supported",
                         ("Duplicate with conflicting answers" if row.duplicate_conflict else
                          "Duplicate" if row.duplicate_in_training else "No exact duplicate"),
                     ))
@@ -9367,7 +9385,13 @@ def main(argv=None, *, _dpi_context_active=False):
         )
         return False
 
+    def clear_visual_prediction(message="No current visual prediction. Preview the authorized region again."):
+        nonlocal visual_prediction_token
+        visual_prediction_token = None
+        visual_prediction_text.set(message)
+
     def visual_input_source_changed(_source=None):
+        clear_visual_prediction("Input sources changed. Preview the authorized region again.")
         if visual_project.recorder.state in ("recording", "paused") or visual_teach_consent.get():
             stop_visual_teaching(
                 "Input-source selection changed. Select the region and consent again before teaching."
@@ -9375,6 +9399,7 @@ def main(argv=None, *, _dpi_context_active=False):
             status.set("Input-source selection changed; teaching stopped and pending inputs were released.")
 
     def visual_action_source_changed(_event=None):
+        clear_visual_prediction("Action source changed. Preview the authorized region again.")
         if visual_project.recorder.state in ("recording", "paused"):
             stop_visual_teaching(
                 "Action source changed. Select the region and consent again before teaching."
@@ -9579,7 +9604,7 @@ def main(argv=None, *, _dpi_context_active=False):
         if context is not None and context["source"] == "keyboard":
             visual_project.action_alignment.clear_input_evidence(context["ticket"])
             status.set("Keyboard focus left the preview. The pending keyboard action was cleared.")
-        visual_prediction_text.set("No current visual prediction. Focus the authorized preview to continue.")
+        clear_visual_prediction("No current visual prediction. Focus the authorized preview to continue.")
 
     def set_visual_action(action, source):
         context = visual_alignment_context
@@ -9842,26 +9867,52 @@ def main(argv=None, *, _dpi_context_active=False):
             )
 
     def predict_visual_example():
+        nonlocal visual_prediction_token
         if not _visual_scope_or_clear(require_region=True):
             return
         if frame is None:
             status.set("No retained authorized frame is available for visual prediction.")
             return
+        token = object()
+        visual_prediction_token = token
+        project, current_frame, frame_id = visual_project, frame, visual_frame_id
+        selection, generation = project.region_selection, visual_scope_generation
+        masks = tuple(vision_masks)
+        chosen, enabled = _visual_action_source_token(), _visual_enabled_sources()
+        source = chosen if chosen in enabled else None
         try:
-            prediction = visual_project.predict(
-                frame, masks=tuple(vision_masks), scope_current=True, focused=True,
+            prediction = project.predict(
+                current_frame, masks=masks, scope_current=True, focused=True, action_source=source,
             )
         except PermissionError as error:
+            if visual_prediction_token is not token:
+                return
             stop_visual_teaching("The selected region no longer matches this frame; select it again.")
             visual_prediction_text.set("Unknown — the region or mask changed; no label or action was suggested.")
             status.set("Visual prediction was rejected. " + str(error))
             return
         except (OSError, ValueError, RuntimeError, MemoryError) as error:
-            visual_prediction_text.set("Unknown — no supported visual result is available.")
-            status.set("Visual prediction was not available. " + str(error))
+            if visual_prediction_token is token:
+                clear_visual_prediction("Unknown — no supported visual result is available.")
+                status.set("Visual prediction was not available. " + str(error))
             return
-        visual_prediction_text.set(format_visual_prediction(prediction))
-        status.set("Local visual result shown. It is a suggestion only; no action was sent.")
+        if visual_prediction_token is not token:
+            return
+        if (project is not visual_project or current_frame is not frame or frame_id != visual_frame_id
+                or selection is not visual_project.region_selection or generation != visual_scope_generation
+                or masks != tuple(vision_masks) or chosen != _visual_action_source_token()
+                or enabled != _visual_enabled_sources() or not _visual_scope_is_current()):
+            clear_visual_prediction("The visual scope changed. Preview the authorized region again.")
+            return
+        detail = format_visual_prediction(prediction)
+        if prediction is None:
+            name = {"keyboard": "Keyboard", "mouse": "Mouse manual marking",
+                    "controller": "Controller"}.get(source, "No action source")
+            detail = f"{name} · 0 same-source examples. {detail} No input was sent."
+        if chosen not in (None, "no_action") and source is None:
+            detail = "The chosen action source is not enabled. " + detail
+        visual_prediction_text.set(detail)
+        status.set("Local visual result shown. It is a suggestion only. No input was sent.")
 
     def create_visual_project():
         nonlocal visual_project, visual_project_number
@@ -10230,7 +10281,7 @@ def main(argv=None, *, _dpi_context_active=False):
         visual_teach_consent.set(False)
         visual_region_frame_id = None
         visual_region_generation = None
-        visual_prediction_text.set("No visual prediction. Select and authorize a region again.")
+        clear_visual_prediction("No visual prediction. Select and authorize a region again.")
         visual_region_status.set("No visual region selected.")
         if message:
             visual_project_status.set(message)
@@ -10266,7 +10317,7 @@ def main(argv=None, *, _dpi_context_active=False):
             status.set("Visual teaching stopped; select and authorize the region again. " + str(error))
             return
         _release_visual_inputs()
-        visual_prediction_text.set("Visual teaching is paused. No input is pending.")
+        clear_visual_prediction("Visual teaching is paused. No input is pending.")
         visual_project_status.set(
             f"Paused · {len(visual_project.examples)} reviewed example(s) retained; resume starts a new time segment."
         )
@@ -10379,7 +10430,7 @@ def main(argv=None, *, _dpi_context_active=False):
                 screen_review_status.set(
                     "A newer authorized frame is available. Preview its exact pixel bounds before review."
                 )
-            visual_prediction_text.set("New authorized frame available. Preview a label or record one example.")
+            clear_visual_prediction("New authorized frame available. Preview a label or record one example.")
             if previous is not None:
                 previous.close()
             show()
@@ -13290,7 +13341,7 @@ def main(argv=None, *, _dpi_context_active=False):
                     f"Visible region {visual_selection.bounds} · normalized {visual_selection.normalized_region} · "
                     f"{'one-shot image' if visual_scope_mode == 'one_shot_region' else 'selected-window frames'}."
                 )
-                visual_prediction_text.set("Unknown — preview a label or add confirmed examples for this region.")
+                clear_visual_prediction("Unknown — preview a label or add confirmed examples for this region.")
                 show()
                 status.set("Visual region selected from the already retained, masked image. Grant teaching consent separately.")
                 return
@@ -15597,6 +15648,10 @@ def main(argv=None, *, _dpi_context_active=False):
 
     imitation_strategy.trace_add("write", export_strategy_changed)
     visual_project_var.trace_add("write", clear_visual_evaluation)
+    for variable in (*visual_source_vars.values(), visual_action_source):
+        variable.trace_add("write", lambda *_args: clear_visual_prediction(
+            "Action source settings changed. Preview the authorized region again."
+        ))
     render_visual_examples()
     update_ai_buttons()
     update_monitor_buttons()
