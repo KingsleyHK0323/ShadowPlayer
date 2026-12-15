@@ -1,5 +1,11 @@
 # Change Log
 
+## 2026-12-15 — Held-out visual segment review (#35 B33, development code only)
+
+- Add **Review last segment…** beside the visual project selection. Fit a temporary model on earlier segments and review the last whole segment.
+- Show label and action results with their denominators and a separate subset without exact training descriptors. Clear stale reviews when the project or page changes.
+- Keep the active model and project unchanged. Synthetic tests cover the review and cancellation paths. Live gameplay and Windows interaction remain unverified. <!-- OpenAI-Codex -->
+
 ## 2026-12-15 — Local screen review comparisons (#35 B32, development code only)
 
 - Show whether two supported classifications have the same label or a different label. Show the selected region's visible pixel comparison separately in the status details.

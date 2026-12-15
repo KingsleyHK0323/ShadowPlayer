@@ -69,6 +69,12 @@ On **Game Monitor**, retain an explicitly authorized selected-window frame or us
 
 The preview and prediction are local and advisory. A user label identifies only examples the user reviewed; it is not OCR and does not claim to understand every game or screen. Low support or conflicting examples return **unknown** or **conflict** without guessing. One selected display image can contribute only one example; select a new image generation and authorize the region again to continue. Starting on a selected window starts continuous preview only after the user starts teaching. Stop, Escape, focus or source loss, region changes, and learning-file dialogs stop teaching and release pending input. A file dialog pauses an active preview; cancel or load failure does not resume it automatically.
 
+#### Review the last visual segment
+
+In **Learning data** open **Visual teaching projects**, select one in-memory project and choose **Review last segment…**. The review fits a temporary model using the earlier segments and checks the entire last segment. Use **Cancel or clear review** to close the review. The active project and its model stay unchanged.
+
+The summary shows the training and held-out counts, label coverage and accuracy among replies, and separate action results for examples with confirmed actions. It also shows results without exact training descriptors. Matching descriptors can come from different images, and nearby frames may inflate results. The review sends no actions and does not validate live gameplay. <!-- OpenAI-Codex -->
+
 #### Authorized-frame review of selected visual projects
 
 The **Game Monitor** screen-review panel lets you select up to eight fitted visual projects. It shows each project's exact pixel bounds on the current authorized frame after any applied crop and exclusion masks. Selecting projects does not inspect pixels. Review starts only after you preview the bounds and check the explicit confirmation. One click reviews that retained frame once. It does not capture another frame or extend a one-shot screen-region authorization. Results include supported labels, unknown or conflicting outcomes, manual-review states, feature distance, support counts and reviewed pixel areas. Distance is a feature comparison score, not a probability. This is not general OCR or full-screen understanding.

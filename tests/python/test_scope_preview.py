@@ -5917,6 +5917,94 @@ class ReviewProvenanceCallbackTests(unittest.TestCase):
         self.assertNotEqual(capture(watch_export_options=True), original)
 
 
+
+class VisualEvaluationCallbackTests(unittest.TestCase):
+    """Exercise review cancellation and stale callbacks with fake widgets."""
+
+    def test_review_jobs_do_not_publish_after_cancel_or_project_change(self):
+        import textwrap
+        from queue import Empty, Queue
+        from threading import Event
+
+        source = Path(scope_module.__file__).read_text(encoding="utf-8")
+        main = next(node for node in ast.parse(source).body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        names = (
+            "set_visual_evaluation_status", "show_visual_evaluation_panel",
+            "clear_visual_evaluation", "visual_evaluation_is_current", "start_visual_evaluation",
+        )
+        nodes = {node.name: node for node in ast.walk(main)
+                 if isinstance(node, ast.FunctionDef) and node.name in names}
+        self.assertEqual(set(nodes), set(names))
+        body = "\n".join(textwrap.indent(ast.unparse(nodes[name]), "    ") for name in names)
+        factory = ("def factory():\n    visual_evaluation_job = None\n" + body
+                   + "\n    def current_job():\n        return visual_evaluation_job\n"
+                   + "    return locals()\n")
+
+        workers, callbacks = [], []
+        root = Mock()
+        root.after.side_effect = lambda _delay, callback: callbacks.append(callback) or len(callbacks)
+        widgets = {name: Mock() for name in (
+            "visual_review_frame", "visual_review_actions", "visual_export_selection",
+            "visual_evaluation_panel", "visual_evaluation_summary", "visual_evaluation_tree",
+        )}
+        widgets["visual_evaluation_tree"].get_children.return_value = ()
+        project = SimpleNamespace(examples=(object(),))
+        choice = SimpleNamespace(get=lambda: "Project")
+        state = {
+            **widgets, "root": root, "tk": SimpleNamespace(TclError=type("TclError", (Exception,), {})),
+            "active_page": "learning_data", "learning_tabs": SimpleNamespace(select=lambda: "visual"),
+            "visual_data_content": "visual", "visual_project_var": choice,
+            "visual_project": project, "visual_projects": {"Project": project},
+            "Event": Event, "Queue": Queue, "Empty": Empty,
+            "Thread": lambda target, daemon: SimpleNamespace(start=lambda: workers.append(target)),
+            "replace_text_contents": Mock(), "format_visual_evaluation": lambda _result: "summary",
+            "EvaluationCancelled": scope_module.EvaluationCancelled,
+            "evaluate_last_segment": lambda _rows, cancelled: SimpleNamespace(rows=()),
+        }
+        exec(compile(factory, "<synthetic visual review callbacks>", "exec"), state)
+        review = state["factory"]()
+        review["start_visual_evaluation"]()
+        old_poll = callbacks[-1]
+        review["clear_visual_evaluation"]()
+        review["start_visual_evaluation"]()
+        current = review["current_job"]()
+        workers[0]()
+        old_poll()
+        self.assertIs(review["current_job"](), current)
+        workers[1]()
+        callbacks[-1]()
+        state["replace_text_contents"].assert_any_call(widgets["visual_evaluation_summary"], "summary")
+        state["visual_project"] = SimpleNamespace(examples=project.examples)
+        self.assertFalse(review["visual_evaluation_is_current"](current))
+        review["clear_visual_evaluation"]()
+        self.assertIsNone(review["current_job"]())
+        widgets["visual_review_frame"].grid.assert_called()
+        widgets["visual_evaluation_panel"].grid_remove.assert_called()
+
+    def test_review_summary_denominators_and_unavailable_reason(self):
+        from shadowplayer_worker.visual_evaluation import evaluate_last_segment
+
+        empty = scope_module.format_visual_evaluation(evaluate_last_segment(()))
+        self.assertIn("no examples", empty)
+        self.assertNotIn("0.0%", empty)
+        metrics = SimpleNamespace(
+            total=3, taught=2, correct=1, wrong=0, unknown=1, conflict=0,
+            unseen=1, unseen_unknown=1, unseen_conflict=0, unseen_accepted=0,
+            action_answered=0, action_labeled=0, direction_correct=0,
+            label_and_direction_correct=0, mean_absolute_error=None,
+        )
+        result = SimpleNamespace(
+            reason=None, training_segments=(1,), held_out_segment=2, training_count=4,
+            held_out_count=3, all_metrics=metrics, nonduplicate_metrics=metrics,
+        )
+        summary = scope_module.format_visual_evaluation(result)
+        self.assertIn("1/2 (50.0%)", summary)
+        self.assertIn("Correct across taught examples 1/2 (50.0%)", summary)
+        self.assertIn("1/1 (100.0%)", summary)
+        self.assertIn("Not applicable", summary)
+        self.assertIn("Untaught labels 1", summary)
+
 if __name__ == "__main__":
     unittest.main()
 

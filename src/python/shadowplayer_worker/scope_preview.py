@@ -36,11 +36,13 @@ if __name__ == "__main__" and not __package__:
 
 if __package__:
     from .secret_redaction import redact_configured_secrets
+    from .visual_evaluation import EvaluationCancelled, evaluate_last_segment
     from .scope_reading import SignalReviewEvidence
     from .teach_review import filter_teach_review, navigate_teach_review, review_teach_rows
     from .verified_storage import write_verified_exclusive
 else:
     from secret_redaction import redact_configured_secrets
+    from visual_evaluation import EvaluationCancelled, evaluate_last_segment
     from scope_reading import SignalReviewEvidence
     from teach_review import filter_teach_review, navigate_teach_review, review_teach_rows
     from verified_storage import write_verified_exclusive
@@ -146,6 +148,58 @@ def append_bounded_log(lines, entry, maximum=MAX_MONITOR_LOG_LINES):
         raise ValueError("Invalid bounded log entry")
     lines.append(entry)
     del lines[:-maximum]
+
+
+def format_visual_evaluation(result):
+    """Describe held-out counts and denominators without including descriptors."""
+    reasons = {
+        "no_examples": "The project has no examples.",
+        "no_earlier_segment": "Record at least two segments before reviewing.",
+        "too_few_training_rows": "Earlier segments have fewer than four examples.",
+        "too_few_training_labels": "Earlier segments need at least two labels.",
+        "too_few_rows_per_label": "Each earlier label needs at least two examples.",
+        "conflicting_training_actions": "Earlier examples have conflicting action directions.",
+        "training_rejected": "The temporary model could not use the earlier examples.",
+    }
+    segments = ", ".join(str(value) for value in result.training_segments) or "None"
+    held = str(result.held_out_segment) if result.held_out_segment is not None else "None"
+    lines = [
+        f"Earlier segments {segments} · {result.training_count} examples",
+        f"Held-out segment {held} · {result.held_out_count} examples",
+    ]
+    if result.reason is not None:
+        lines.append(reasons.get(result.reason, "The temporary model is unavailable."))
+        return "\n".join(lines)
+
+    def fraction(numerator, denominator):
+        return (f"{numerator}/{denominator} ({numerator / denominator:.1%})"
+                if denominator else "Not applicable")
+
+    def metrics(title, values):
+        answered = values.correct + values.wrong
+        error = (f"{values.mean_absolute_error:.3f} across {values.action_answered} replies"
+                 if values.mean_absolute_error is not None else "Not applicable")
+        return [
+            f"{title} · {values.total} examples",
+            (f"Taught labels {values.taught} · Correct {values.correct} · Wrong {values.wrong}"
+             f" · Unknown {values.unknown} · Conflict {values.conflict}"),
+            (f"Label coverage {fraction(answered, values.taught)} · "
+             f"Correct across taught examples {fraction(values.correct, values.taught)} · "
+             f"Accuracy among replies {fraction(values.correct, answered)}"),
+            (f"Untaught labels {values.unseen} · Unknown {values.unseen_unknown}"
+             f" · Conflict {values.unseen_conflict} · Accepted {values.unseen_accepted}"),
+            (f"Action coverage {fraction(values.action_answered, values.action_labeled)} · "
+             f"Direction correct {fraction(values.direction_correct, values.action_labeled)}"),
+            (f"Label and direction correct "
+             f"{fraction(values.label_and_direction_correct, values.action_labeled)} · "
+             f"Mean absolute action error {error}"),
+        ]
+
+    lines.extend(metrics("All held-out examples", result.all_metrics))
+    lines.extend(metrics("Without exact training descriptors", result.nonduplicate_metrics))
+    lines.append("Exact descriptor matches can come from different images. Nearby frames may inflate results.")
+    lines.append("This review does not test live gameplay or send actions.")
+    return "\n".join(lines)
 
 
 def refresh_visual_review_safely(render):
@@ -4955,6 +5009,7 @@ def main(argv=None, *, _dpi_context_active=False):
     )
     visual_project = visual_projects[visual_project_var.get()]
     visual_frame_ledger = VisualTeachingFrameLedger()
+    visual_evaluation_job = None
 
     source_controls = ttk.Frame(left, style="Panel.TFrame")
     source_controls.pack(side="bottom", fill="x", pady=(10, 0))
@@ -5803,6 +5858,53 @@ def main(argv=None, *, _dpi_context_active=False):
               wraplength=1050, justify="left").grid(
         row=1, column=0, columnspan=4, sticky="ew", padx=6, pady=(2, 7),
     )
+    ttk.Button(visual_projects_row, text="Review last segment…",
+               command=lambda: start_visual_evaluation()).grid(
+        row=0, column=4, sticky="w", padx=4, pady=(5, 2)
+    )
+    visual_evaluation_panel = ttk.Frame(visual_projects_row, style="Raised.TFrame", padding=6)
+    visual_evaluation_panel.grid(row=2, column=0, columnspan=5, sticky="nsew", padx=6, pady=6)
+    visual_evaluation_panel.columnconfigure(0, weight=1)
+    ttk.Label(visual_evaluation_panel, text="Held-out segment review · temporary model",
+              style="Section.TLabel").grid(row=0, column=0, sticky="w")
+    visual_evaluation_summary = tk.Text(
+        visual_evaluation_panel, height=8, wrap="word", state="disabled", takefocus=True,
+    )
+    visual_evaluation_summary_scroll = ttk.Scrollbar(
+        visual_evaluation_panel, orient="vertical", command=visual_evaluation_summary.yview,
+    )
+    visual_evaluation_summary.configure(yscrollcommand=visual_evaluation_summary_scroll.set)
+    visual_evaluation_summary.grid(row=1, column=0, sticky="nsew", pady=4)
+    visual_evaluation_summary_scroll.grid(row=1, column=1, sticky="ns", pady=4)
+    visual_evaluation_tree = ttk.Treeview(
+        visual_evaluation_panel,
+        columns=("id", "expected", "prediction", "status", "action", "predicted_action", "duplicate"),
+        show="headings", height=7, selectmode="browse",
+    )
+    for name, title, width in (
+        ("id", "Example", 75), ("expected", "Confirmed label", 180),
+        ("prediction", "Predicted label", 180), ("status", "Result", 110),
+        ("action", "Confirmed action", 120), ("predicted_action", "Predicted action", 120),
+        ("duplicate", "Training descriptor", 150),
+    ):
+        visual_evaluation_tree.heading(name, text=title)
+        visual_evaluation_tree.column(name, width=width, anchor="w", stretch=False)
+    visual_evaluation_y = ttk.Scrollbar(
+        visual_evaluation_panel, orient="vertical", command=visual_evaluation_tree.yview,
+    )
+    visual_evaluation_x = ttk.Scrollbar(
+        visual_evaluation_panel, orient="horizontal", command=visual_evaluation_tree.xview,
+    )
+    visual_evaluation_tree.configure(
+        yscrollcommand=visual_evaluation_y.set, xscrollcommand=visual_evaluation_x.set,
+    )
+    visual_evaluation_tree.grid(row=2, column=0, sticky="nsew")
+    visual_evaluation_y.grid(row=2, column=1, sticky="ns")
+    visual_evaluation_x.grid(row=3, column=0, sticky="ew")
+    ttk.Button(visual_evaluation_panel, text="Cancel or clear review",
+               command=lambda: clear_visual_evaluation()).grid(row=4, column=0, sticky="w", pady=4)
+    visual_evaluation_panel.grid_remove()
+
     visual_review_frame = ttk.Frame(visual_projects_row, style="Raised.TFrame", padding=6)
     visual_review_frame.grid(row=2, column=0, columnspan=4, sticky="nsew", padx=6, pady=4)
     visual_review_frame.rowconfigure(0, weight=1)
@@ -9092,7 +9194,127 @@ def main(argv=None, *, _dpi_context_active=False):
             visual_export_tree.selection_set(retained)
         update_visual_export_selection_status()
 
+    def set_visual_evaluation_status(message):
+        replace_text_contents(visual_evaluation_summary, message)
+
+    def show_visual_evaluation_panel():
+        visual_review_frame.grid_remove()
+        visual_review_actions.grid_remove()
+        visual_export_selection.grid_remove()
+        visual_evaluation_panel.grid()
+
+    def clear_visual_evaluation(*_args):
+        nonlocal visual_evaluation_job
+        job, visual_evaluation_job = visual_evaluation_job, None
+        if job is not None:
+            job["stop"].set()
+            if job["after"] is not None:
+                try:
+                    root.after_cancel(job["after"])
+                except tk.TclError:
+                    pass
+        for item in visual_evaluation_tree.get_children(""):
+            visual_evaluation_tree.delete(item)
+        set_visual_evaluation_status("Choose a project and review its last segment.")
+        visual_evaluation_panel.grid_remove()
+        visual_review_frame.grid()
+        visual_review_actions.grid()
+        visual_export_selection.grid()
+
+    def visual_evaluation_is_current(job):
+        if (visual_evaluation_job is not job or job["stop"].is_set()
+                or active_page != "learning_data"
+                or learning_tabs.select() != str(visual_data_content)
+                or visual_project_var.get() != job["name"]
+                or visual_project is not job["project"]
+                or visual_projects.get(job["name"]) is not job["project"]):
+            return False
+        current = visual_project.examples
+        return len(current) == len(job["rows"]) and all(
+            old is new for old, new in zip(job["rows"], current)
+        )
+
+    def start_visual_evaluation():
+        nonlocal visual_evaluation_job
+        clear_visual_evaluation()
+        if (active_page != "learning_data"
+                or learning_tabs.select() != str(visual_data_content)
+                or visual_projects.get(visual_project_var.get()) is not visual_project):
+            return
+        rows = tuple(visual_project.examples)
+        job = {
+            "name": visual_project_var.get(), "project": visual_project, "rows": rows,
+            "stop": Event(), "queue": Queue(maxsize=1), "after": None,
+        }
+        visual_evaluation_job = job
+        show_visual_evaluation_panel()
+        set_visual_evaluation_status("Reviewing the last segment with a temporary model.")
+        stop, output = job["stop"], job["queue"]
+
+        def work():
+            try:
+                result = evaluate_last_segment(rows, cancelled=stop.is_set)
+            except EvaluationCancelled:
+                return
+            except Exception:
+                result = None
+            if not stop.is_set():
+                output.put_nowait(result)
+
+        def poll():
+            if not visual_evaluation_is_current(job):
+                if visual_evaluation_job is job:
+                    clear_visual_evaluation()
+                return
+            job["after"] = None
+            try:
+                result = output.get_nowait()
+            except Empty:
+                job["after"] = root.after(50, poll)
+                return
+            if result is None:
+                set_visual_evaluation_status("The review could not be completed. Check the project and try again.")
+                return
+            set_visual_evaluation_status(format_visual_evaluation(result))
+
+            def display_batch(offset=0):
+                if not visual_evaluation_is_current(job):
+                    if visual_evaluation_job is job:
+                        clear_visual_evaluation()
+                    return
+                job["after"] = None
+                for row in result.rows[offset:offset + 64]:
+                    label = row.confirmed_label
+                    predicted = row.predicted_label
+                    secrets = current_configured_secrets()
+                    if _contains_configured_secret(label, secrets):
+                        label = "Hidden"
+                    if predicted is not None and _contains_configured_secret(predicted, secrets):
+                        predicted = "Hidden"
+                    visual_evaluation_tree.insert("", "end", values=(
+                        row.example_id, label, predicted or "No prediction",
+                        {"supported": "Supported", "unknown": "Unknown", "conflict": "Conflict",
+                         "not_evaluated": "Not evaluated"}.get(row.status, "Not evaluated"),
+                        "Not labeled" if row.action is None else str(row.action),
+                        "No prediction" if row.predicted_action is None else str(row.predicted_action),
+                        ("Duplicate with conflicting answers" if row.duplicate_conflict else
+                         "Duplicate" if row.duplicate_in_training else "No exact duplicate"),
+                    ))
+                if offset + 64 < len(result.rows):
+                    job["after"] = root.after(1, lambda: display_batch(offset + 64))
+
+            display_batch()
+
+        try:
+            Thread(target=work, daemon=True).start()
+            job["after"] = root.after(50, poll)
+        except (RuntimeError, tk.TclError):
+            clear_visual_evaluation()
+            show_visual_evaluation_panel()
+            set_visual_evaluation_status("The review could not be started.")
+
     def render_visual_examples():
+        clear_visual_evaluation()
         for item_id in visual_review_tree.get_children(""):
             visual_review_tree.delete(item_id)
         for row in visual_project.examples:
@@ -9573,6 +9795,7 @@ def main(argv=None, *, _dpi_context_active=False):
         render_visual_examples()
 
     def visual_project_changed(_event=None):
+        clear_visual_evaluation()
         nonlocal visual_project
         selected = visual_project_var.get()
         if selected not in visual_projects:
@@ -11069,6 +11292,7 @@ def main(argv=None, *, _dpi_context_active=False):
             )
         if previous_page == "learning_data":
             invalidate_comparison_view()
+            clear_visual_evaluation()
         for action in page_transition_actions(previous_page, page):
             if action == "stop_play":
                 if teach_controller is not None:
@@ -15219,6 +15443,7 @@ def main(argv=None, *, _dpi_context_active=False):
             export_review_epoch[0] += 1
 
     imitation_strategy.trace_add("write", export_strategy_changed)
+    visual_project_var.trace_add("write", clear_visual_evaluation)
     render_visual_examples()
     update_ai_buttons()
     update_monitor_buttons()
@@ -15253,6 +15478,7 @@ def main(argv=None, *, _dpi_context_active=False):
         nonlocal comparison_poll_after
         if not skip_unsaved and not workspace_panel.confirm_pending_changes():
             return
+        clear_visual_evaluation()
         stop_active_practice("close", close_window=True)
         close_teach_round_dialog()
         invalidate_comparison_view()
@@ -15276,6 +15502,8 @@ def main(argv=None, *, _dpi_context_active=False):
     def learning_tab_changed(_event):
         if export_review_provenance.get():
             export_review_epoch[0] += 1
+        if learning_tabs.select() != str(visual_data_content):
+            clear_visual_evaluation()
         if learning_tabs.select() != str(learning_content):
             invalidate_comparison_view()
 
