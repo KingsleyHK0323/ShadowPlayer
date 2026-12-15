@@ -527,21 +527,42 @@ async function inspectTour(page, engine, route, viewport) {
 // Each stage uses a fresh page. Failures remain fatal and do not prevent later stages.
 async function inspectTourAudioAndEnding(context, engine, viewport) {
   const route = "./";
-  const runStage = async (category, inspect) => {
+  const runStage = async (category, inspect, { lang, viewportSize } = {}) => {
     let page, activity, step = "open homepage";
     const mark = (value) => { step = value; };
     try {
       page = await context.newPage();
       attachPageDiagnostics(page, engine, route, viewport.name);
       activity = trackTourRequests(page);
-      const response = await page.goto(asUrl(route), { waitUntil: "load", timeout: NAVIGATION_TIMEOUT_MS });
+      if (viewportSize) await page.setViewportSize(viewportSize);
+      const url = new URL(asUrl(route));
+      if (lang) url.searchParams.set("lang", lang);
+      const response = await page.goto(url.href, { waitUntil: "load", timeout: NAVIGATION_TIMEOUT_MS });
       if (response?.status() !== 200) throw new Error("Tour check could not load the homepage.");
+      // The module continues importing homepage scripts after the load event.
+      // Await its existing module evaluation before interacting or closing the page.
+      await page.evaluate(async (expectedLang) => {
+        const boot = document.querySelector('script[type="module"][src*="i18n-boot.js"]');
+        if (!boot?.src) throw new Error("Homepage initialization module is missing.");
+        let timer;
+        try {
+          await Promise.race([import(boot.src), new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new Error("Homepage initialization timed out.")), 16000);
+          })]);
+        } finally { clearTimeout(timer); }
+        if (expectedLang && document.documentElement.lang !== expectedLang) {
+          throw new Error("Homepage locale did not initialize: " + expectedLang);
+        }
+      }, lang);
+      await activity.idle();
       await inspect({ page, activity, mark });
       await activity.idle();
       probe(engine, route, viewport.name, category, true, "");
     } catch (error) {
       let buttons = null;
+      let settleError = null;
       if (page && !page.isClosed()) {
+        try { await activity?.idle(); } catch (idleError) { settleError = idleError.message; }
         try {
           buttons = await page.evaluate(() => ({ audioProbe: globalThis.__shadowPlayerAudioProbe || null, controls: Object.fromEntries(["music", "sound"].map((name) => {
             const node = document.querySelector(".tour-dialog [data-tour-" + name + "]");
@@ -551,7 +572,8 @@ async function inspectTourAudioAndEnding(context, engine, viewport) {
           buttons = { snapshotError: snapshotError.message };
         }
       }
-      const detail = "Step: " + step + "; buttons: " + JSON.stringify(buttons) + "; " + error.message;
+      const detail = "Step: " + step + "; buttons: " + JSON.stringify(buttons) +
+        (settleError ? "; resource settling: " + settleError : "") + "; " + error.message;
       console.error("Tour check failed for", engine, viewport.name, category, detail, error);
       probe(engine, route, viewport.name, category, false, detail);
     } finally {
@@ -688,17 +710,145 @@ async function inspectTourAudioAndEnding(context, engine, viewport) {
     }
   });
 
+  // Check the visible source text against the actual SVG paint after the page crawl.
+  if (viewport.name === "desktop") for (const lang of ["en", "zh-Hant"]) await runStage("tour-document-art-overlap", async (stage) => {
+    const { page, activity, mark } = stage;
+    const { open, progress } = tourTools(stage);
+    const profiles = [
+      { width: 1366, height: 768, lang: "en" }, { width: 768, height: 1024, lang: "en" },
+      { width: 390, height: 844, lang: "zh-Hant" }, { width: 568, height: 320, lang: "zh-Hant" }
+    ];
+    await open();
+    for (const profile of profiles.filter((item) => item.lang === lang)) {
+      await page.setViewportSize({ width: profile.width, height: profile.height });
+      for (const position of [300500, 338900, 342800]) {
+        const label = `${profile.width}x${profile.height} ${profile.lang} ${position}ms`;
+        mark("inspect document artwork " + label);
+        await progress.evaluate((node, value) => {
+          node.value = String(value);
+          node.dispatchEvent(new Event("input", { bubbles: true }));
+        }, position);
+        await page.waitForFunction((value) => {
+          const dialog = document.querySelector(".tour-dialog");
+          return Number(dialog?.querySelector("[data-tour-progress]")?.value) === value &&
+            dialog?.querySelector(".tour-stage")?.getAttribute("aria-busy") === "false" &&
+            Boolean(dialog?.querySelector(".tour-screen iframe[data-tour-preview]")?.contentDocument?.querySelector("[data-tour-focus]"));
+        }, position, { timeout: 16000 });
+        await activity.idle();
+        const result = await page.evaluate(async () => {
+          const stage = document.querySelector(".tour-dialog .tour-stage");
+          const screen = stage?.querySelector(".tour-screen");
+          const frame = screen?.querySelector("iframe[data-tour-preview]");
+          const doc = frame?.contentDocument;
+          if (!stage || !screen || !frame || !doc?.defaultView || !frame.clientWidth || !frame.clientHeight) {
+            throw new Error("Document preview geometry is unavailable.");
+          }
+          const intersect = (a, b) => {
+            const r = { left: Math.max(a.left, b.left), top: Math.max(a.top, b.top),
+              right: Math.min(a.right, b.right), bottom: Math.min(a.bottom, b.bottom) };
+            return r.right > r.left && r.bottom > r.top ? r : null;
+          };
+          const visible = (node, win) => {
+            let opacity = 1;
+            for (let el = node; el; el = el.parentElement) {
+              const s = win.getComputedStyle(el);
+              if (s.display === "none" || s.visibility === "hidden" || el.hasAttribute("hidden")) return 0;
+              opacity *= Number(s.opacity);
+            }
+            return opacity;
+          };
+          const stageRect = stage.getBoundingClientRect(), screenRect = screen.getBoundingClientRect();
+          const frameRect = frame.getBoundingClientRect(), sx = frameRect.width / frame.clientWidth;
+          const sy = frameRect.height / frame.clientHeight;
+          const textRects = [], seen = new Set();
+          for (const target of doc.querySelectorAll("[data-tour-focus], [data-tour-keep]")) {
+            const walker = doc.createTreeWalker(target, NodeFilter.SHOW_TEXT);
+            for (let node; (node = walker.nextNode());) {
+              const parent = node.parentElement;
+              if (seen.has(node) || !node.textContent.trim() || !parent || parent.closest("script, style, title, desc") ||
+                  !visible(parent, doc.defaultView)) continue;
+              seen.add(node);
+              const range = doc.createRange(); range.selectNodeContents(node);
+              for (const r of range.getClientRects()) {
+                const local = intersect(r, { left: 0, top: 0, right: frame.clientWidth, bottom: frame.clientHeight });
+                if (!local) continue;
+                const mapped = { left: frameRect.left + local.left * sx, right: frameRect.left + local.right * sx,
+                  top: frameRect.top + local.top * sy, bottom: frameRect.top + local.bottom * sy };
+                const clipped = intersect(mapped, screenRect);
+                const inStage = clipped && intersect(clipped, stageRect);
+                if (inStage) textRects.push(inStage);
+              }
+            }
+          }
+          if (!textRects.length) throw new Error("No visible focused source text to inspect.");
+          const layers = [
+            ["legacy", stage.querySelector(".tour-illustration > svg"), false],
+            ["cinema", stage.querySelector(".tour-cinema-shots > svg"), true]
+          ];
+          const results = [];
+          for (const [name, root, insetOnly] of layers) {
+            if (!root || (insetOnly && !root.querySelector(":scope > svg"))) throw new Error("Missing " + name + " SVG.");
+            const opacity = visible(root, window), bounds = root.getBoundingClientRect();
+            const overlaps = opacity && bounds.width > 0 && bounds.height > 0
+              ? textRects.map((r) => intersect(r, bounds)).filter(Boolean) : [];
+            if (!overlaps.length) { results.push({ name, state: opacity ? "outside text" : "hidden" }); continue; }
+            // Inline computed paint styles so SVG presentation attributes and site CSS agree.
+            const clone = root.cloneNode(true), originals = [root, ...root.querySelectorAll("*")];
+            const copies = [clone, ...clone.querySelectorAll("*")];
+            const paintStyles = ["display", "visibility", "opacity", "fill", "fill-opacity", "fill-rule", "stroke",
+              "stroke-opacity", "stroke-width", "stroke-linecap", "stroke-linejoin", "stroke-dasharray",
+              "stroke-dashoffset", "stop-color", "stop-opacity", "color", "clip-path"];
+            for (let i = 0; i < originals.length; i++) {
+              const style = getComputedStyle(originals[i]);
+              for (const prop of paintStyles) {
+                const value = style.getPropertyValue(prop).replace(/url\([^)]*#([^)'"\s]+)['"]?\)/g, "url(#$1)");
+                if (value) copies[i].style.setProperty(prop, value, "important");
+              }
+            }
+            if (insetOnly) for (const child of clone.children) {
+              if (child.localName !== "defs" && child.localName !== "svg") child.style.setProperty("display", "none", "important");
+            }
+            clone.setAttribute("xmlns", "http://www.w3.org/2000/svg");
+            clone.setAttribute("width", String(bounds.width)); clone.setAttribute("height", String(bounds.height));
+            clone.style.setProperty("width", bounds.width + "px", "important");
+            clone.style.setProperty("height", bounds.height + "px", "important");
+            const url = URL.createObjectURL(new Blob([new XMLSerializer().serializeToString(clone)], { type: "image/svg+xml" }));
+            try {
+              const image = new Image();
+              await new Promise((resolve, reject) => {
+                image.onload = resolve; image.onerror = () => reject(new Error("Cannot rasterize " + name + " SVG.")); image.src = url;
+              });
+              const canvas = document.createElement("canvas");
+              canvas.width = Math.ceil(bounds.width); canvas.height = Math.ceil(bounds.height);
+              const ctx = canvas.getContext("2d", { willReadFrequently: true });
+              if (!ctx) throw new Error("Canvas is unavailable for SVG paint inspection.");
+              ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
+              for (const r of overlaps) {
+                const x = Math.max(0, Math.floor((r.left - bounds.left) * canvas.width / bounds.width));
+                const y = Math.max(0, Math.floor((r.top - bounds.top) * canvas.height / bounds.height));
+                const right = Math.min(canvas.width, Math.ceil((r.right - bounds.left) * canvas.width / bounds.width));
+                const bottom = Math.min(canvas.height, Math.ceil((r.bottom - bounds.top) * canvas.height / bounds.height));
+                if (right <= x || bottom <= y) continue;
+                const pixels = ctx.getImageData(x, y, right - x, bottom - y).data;
+                for (let i = 3; i < pixels.length; i += 4) {
+                  if (pixels[i] > 0) return { overlap: name, results };
+                }
+              }
+              results.push({ name, state: "transparent over text" });
+            } finally { URL.revokeObjectURL(url); }
+          }
+          return { overlap: null, results };
+        });
+        console.log("Document artwork", label, JSON.stringify(result));
+        if (result.overlap) throw new Error("Painted " + result.overlap + " overlaps focused text at " + label);
+      }
+    }
+  }, { lang });
+
   if (viewport.name === "desktop") await runStage("tour-narrow-settings", async (stage) => {
-    const { page, mark } = stage;
+    const { mark } = stage;
     const { open, dialog } = tourTools(stage);
     mark("select long-label locale on narrow viewport");
-    await page.setViewportSize({ width: 320, height: 568 });
-    // A query selects the locale for this page without persisting it to later checks.
-    const localized = new URL(asUrl("./"));
-    localized.searchParams.set("lang", "pl");
-    const response = await page.goto(localized.href, { waitUntil: "load", timeout: NAVIGATION_TIMEOUT_MS });
-    if (response?.status() !== 200) throw new Error("Polish homepage did not load.");
-    await page.waitForFunction(() => document.documentElement.lang === "pl", null, { timeout: 10000 });
     await open();
     const settings = dialog.locator(".tour-header-actions > .tour-settings");
     const summary = settings.locator(":scope > summary");
@@ -741,7 +891,7 @@ async function inspectTourAudioAndEnding(context, engine, viewport) {
     await summary.click({ timeout: 3000 });
     await panel.waitFor({ state: "hidden", timeout: 3000 });
     if (await settings.evaluate((node) => node.open)) throw new Error("Narrow settings did not close.");
-  });
+  }, { lang: "pl", viewportSize: { width: 320, height: 568 } });
 
   if (viewport.name === "desktop") await runStage("tour-fullscreen", async (stage) => {
     const { page, mark } = stage;
@@ -1127,7 +1277,7 @@ function markdownSummary(routeSource, expectedPages) {
   for (const { name } of ENGINES) {
     const stats = results.get(name);
     const checks = ["tour-audio-clock", "tour-audio-controls", "tour-ending", "tour-music-offline",
-      "tour-cinema-visibility", "tour-narrow-settings", "tour-fullscreen", "tour-arabic-vtt"].map((key) => {
+      "tour-cinema-visibility", "tour-document-art-overlap", "tour-narrow-settings", "tour-fullscreen", "tour-arabic-vtt"].map((key) => {
       const value = stats.probes[key] || { passed: 0, total: 0 };
       return key + " " + value.passed + "/" + value.total;
     });

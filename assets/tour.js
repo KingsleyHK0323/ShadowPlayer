@@ -165,6 +165,14 @@ export function monitorPreviewPlan(shot, width, height) {
   ][Math.min(2, Math.max(0, shot))];
 }
 
+// A document illustration occupies a separate band outside the source frame.
+export function documentArtBand(state, width, height) {
+  if (!Number.isFinite(width) || !Number.isFinite(height) ||
+      !(state.index === 25 || (state.index === 28 && state.time < 8000))) return "";
+  return width >= 760 && height >= 310 ? "right" :
+    width >= 340 && height >= 460 ? "bottom" : "";
+}
+
 // Limit shared-column styling to the selected source shots.
 export function previewCompositionGroup(index, shot) {
   if (index === 2 && shot === 0) return "session";
@@ -664,7 +672,7 @@ function installTour() {
   let cameraBox = null, stageSize = { width: 0, height: 0 }, screenSize = { width: 0, height: 0 };
   let illustrationSize = { width: 0, height: 0 };
   let artworkSize = { width: 0, height: 0, fullWidth: 0 };
-  let compositionFallback = "";
+  let compositionFallback = "", documentArtFallback = "";
   let warm = null, promoting = null, stageObserver = null;
   let position = 0, sceneIndex = -1, playing = false, ready = false, lastTick = 0, raf = 0, generation = 0;
   const requests = createTourRequests();
@@ -1280,11 +1288,10 @@ function installTour() {
     if (changed) {
       stageSize = { width: stage.clientWidth, height: stage.clientHeight };
     }
-    // Document artwork gets its own space only when the source remains readable.
-    const documentArt = [25, 28].includes(state.index)
-      ? stageSize.width >= 760 && stageSize.height >= 310 ? "right"
-        : stageSize.width >= 340 && stageSize.height >= 460 ? "bottom" : ""
-      : "";
+    const layoutKey = [state.index, state.shot, locale, stageSize.width, stageSize.height].join(":");
+    // Reserve a separate band only while the document shot is visible and readable.
+    let documentArt = documentArtFallback !== layoutKey
+      ? documentArtBand(state, stageSize.width, stageSize.height) : "";
     if ((cinemaStage.dataset.documentArtReserved || "") !== documentArt) {
       if (documentArt) cinemaStage.dataset.documentArtReserved = documentArt;
       else delete cinemaStage.dataset.documentArtReserved;
@@ -1292,15 +1299,14 @@ function installTour() {
       else delete stage.dataset.documentArtReserved;
       changed = true;
     }
-    const layoutKey = [state.index, state.shot, locale, stageSize.width, stageSize.height].join(":");
     let layout = compositionFallback === layoutKey ? "text" : illustrationLayout(state, stageSize.width, stageSize.height);
     // Portrait boards use the full stage width above the illustrated lower band.
     if ((state.index === 9 || state.index === 13) && stageSize.width <= 600 && stageSize.height >= 340) layout = "text";
     if (stage.dataset.composition !== layout) {
       stage.dataset.composition = layout;
-      illustration.hidden = layout === "text";
       changed = true;
     }
+    illustration.hidden = Boolean(documentArt) || layout === "text";
     const boardWide = useWideBoard(state.index, layout, stageSize.width, stageSize.height);
     stage.toggleAttribute("data-board-cinematic", boardWide && stageSize.height >= 420);
     if (stage.hasAttribute("data-board-wide") !== boardWide) {
@@ -1312,7 +1318,7 @@ function installTour() {
       const artworkSvg = art.firstElementChild;
       const safe = art.querySelector(".tour-art-safe");
       artworkSize = { width: safe.clientWidth, height: safe.clientHeight, fullWidth: artworkSvg.clientWidth };
-      if (layout !== "text") illustrationSize = { width: illustration.clientWidth, height: illustration.clientHeight };
+      if (!illustration.hidden) illustrationSize = { width: illustration.clientWidth, height: illustration.clientHeight };
     }
     paintFilm(art, state, artworkSize);
     stage.style.setProperty("--film-art-opacity", String(closingOpacity(state)));
@@ -1324,11 +1330,13 @@ function installTour() {
       index: state.index, chapter: scenes[state.index].chapter, time: state.time,
       t: bridge.t, still: state.still, width: stageSize.width, height: stageSize.height
     });
-    if (layout !== "text") paintIllustration(illustration, { ...state, ...illustrationSize });
-    cinemaShots?.render({ position, reducedMotion: reduced.matches, language: locale, short: cut !== "full" });
+    if (!illustration.hidden) paintIllustration(illustration, { ...state, ...illustrationSize });
+    const renderCinemaShots = () => cinemaShots?.render({
+      position, reducedMotion: reduced.matches, language: locale, short: cut !== "full"
+    });
     // The source nodes carry their own focus outline, so it follows reflow.
     reticle.hidden = true;
-    if (!ready || !frame?.contentDocument || state.index !== activeIndex) return;
+    if (!ready || !frame?.contentDocument || state.index !== activeIndex) { renderCinemaShots(); return; }
     const doc = frame.contentDocument;
     if (changed) {
       lastTarget = targetKey;
@@ -1349,7 +1357,22 @@ function installTour() {
           ? monitorPreviewPlan(shot, doc.documentElement.clientWidth, doc.documentElement.clientHeight) : null;
         let focus = framePreview(doc, monitorPlan || previewFramingPlan(state.index, shot, screenSize.height < 235));
         fitPreview(doc);
-        if (layout !== "text") {
+        if (documentArt && previewSourceClipped(doc)) {
+          // A long translation may need the entire viewport. Remove the band
+          // before reframing, and remember this size/shot to avoid reflow loops.
+          documentArtFallback = layoutKey;
+          delete cinemaStage.dataset.documentArtReserved;
+          delete stage.dataset.documentArtReserved;
+          documentArt = "";
+          compositionFallback = layoutKey;
+          layout = "text";
+          stage.dataset.composition = layout;
+          illustration.hidden = true;
+          doc.body.dataset.tourComposition = layout;
+          screenSize = { width: screen.clientWidth, height: screen.clientHeight };
+          focus = framePreview(doc, previewFramingPlan(state.index, shot, true));
+          fitPreview(doc);
+        } else if (layout !== "text") {
           if (previewSourceClipped(doc)) {
             // Long translations take priority over the illustration. Remember this
             // layout only for the current shot and size to avoid repeated reflow.
@@ -1398,6 +1421,7 @@ function installTour() {
     // Apply the current shot's transform after measuring its current content.
     const lens = cameraTransform(screenSize.width, screenSize.height, cameraBox, cameraMotion(state));
     frame.style.transform = "translate(" + lens.x + "px," + lens.y + "px) scale(" + lens.scale + ")";
+    renderCinemaShots();
   }
   function pageText(path) {
     const url = localUrl(path);

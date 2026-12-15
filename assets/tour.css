@@ -606,8 +606,11 @@ body[data-tour-feature-compact] .sim-visual[data-tour-focus] > figcaption {
   .tour-header-actions { grid-template-columns: repeat(5, minmax(44px, 1fr)); }
   .tour-header-actions .tour-button { min-inline-size: 44px; }
 }
-.tour-stage[data-document-art-reserved="right"] .tour-screen { inset: 0 37% 0 0; }
-.tour-stage[data-document-art-reserved="bottom"] .tour-screen { inset: 0 0 35% 0; }
+.tour-stage[data-document-art-reserved="right"] .tour-screen { inset: 0 40% 0 0; }
+.tour-stage[data-document-art-reserved="bottom"] .tour-screen { inset: 0 0 40% 0; }
+/* A reserved document band uses only the cinema artwork. Keep a gap before it.
+   OpenAI-Codex */
+.tour-stage[data-document-art-reserved] > .tour-illustration { display: none !important; }
 .tour-stage[data-document-art-reserved] .tour-cinema-shots { pointer-events: none; }
 .tour-shell:fullscreen { background: #071013; color: #e8f1f2; overflow: auto; }
 .tour-stage[data-board-cinematic] .tour-screen { inset: 46px 0 42% 0; }

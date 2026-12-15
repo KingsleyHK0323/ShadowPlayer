@@ -9,7 +9,7 @@ import { createIllustration, paintIllustration } from "../assets/tour-illustrati
 import { createTourScore } from "../assets/tour-score.mjs";
 import { paintCompactSymbols } from "../assets/tour-symbols.mjs";
 import { createWorkspace } from "../app-ui/learning-data-model.mjs";
-import { previewRoot, previewResourceAllowed, previewCsp, preparePreview, tourPageLink, resumeAfterScrub, healthFlowPosition, framePreview, fitPreview, fitFeaturePreview, previewSourceClipped, measuredPreviewBudget, monitorPreviewPlan, paintTourScope, previewFramingPlan, fitDocumentContext, previewCompositionGroup, svgLabelRegion, svgLabelFit, fitTourSvgLabels, positionRuleChips, tourMoveTarget, useWideBoard } from "../assets/tour.js";
+import { previewRoot, previewResourceAllowed, previewCsp, preparePreview, tourPageLink, resumeAfterScrub, healthFlowPosition, framePreview, fitPreview, fitFeaturePreview, previewSourceClipped, measuredPreviewBudget, monitorPreviewPlan, documentArtBand, paintTourScope, previewFramingPlan, fitDocumentContext, previewCompositionGroup, svgLabelRegion, svgLabelFit, fitTourSvgLabels, positionRuleChips, tourMoveTarget, useWideBoard } from "../assets/tour.js";
 
 const root = new URL("../", import.meta.url);
 const read = (path) => readFile(new URL(path, root), "utf8");
@@ -26,7 +26,7 @@ const hasToken = (html, token) => {
 };
 
 // The published project is the only CSP source, including in sandboxed srcdoc.
-const moduleUrl = "https://kingsleyhk0323.github.io/ShadowPlayer/assets/tour.js?v=20261215-16";
+const moduleUrl = "https://kingsleyhk0323.github.io/ShadowPlayer/assets/tour.js?v=20261215-17";
 const trustedRoot = previewRoot(moduleUrl);
 assert.equal(trustedRoot?.href, "https://kingsleyhk0323.github.io/ShadowPlayer/");
 for (const url of [
@@ -131,8 +131,8 @@ const svgLabels = [];
 for (const scene of scenes) {
   assert.match(scene.path, /^(?:[a-z-]+\/)?[a-z-]+\.html$/);
   const html = await read(scene.path);
-  assert.equal((html.match(/assets\/tour\.js\?v=20261215-16/g) || []).length, 1, scene.path);
-  assert.equal((html.match(/assets\/tour\.css\?v=20261215-16/g) || []).length, 1, scene.path);
+  assert.equal((html.match(/assets\/tour\.js\?v=20261215-17/g) || []).length, 1, scene.path);
+  assert.equal((html.match(/assets\/tour\.css\?v=20261215-17/g) || []).length, 1, scene.path);
   for (const selector of cameraTargets(scene)) {
     for (const token of selector.split(/\s+/)) assert.ok(hasToken(html, token), scene.path + " missing " + token);
   }
@@ -1266,3 +1266,30 @@ assert.match(source, /function seek\(value\) \{\s*cancelAudioStarts\(\)/);
 assert.match(source, /if \(changed\) \{\s*cancelAudioStarts\(\)/);
 assert.match(source, /audioStatus\.setAttribute\("role", "status"\)/);
 assert.match(css, /\.tour-audio-status \{[^}]*overflow-wrap: anywhere/);
+
+// Document art and source text occupy separate bands, including the closing fade.
+for (const reduced of [false, true]) {
+  for (const ms of [300500, 338900, 342800, 343000, 343999]) {
+    const state = filmAt(ms, reduced);
+    assert.equal(documentArtBand(state, 1000, 500), "right", String(ms));
+    assert.equal(documentArtBand(state, 390, 600), "bottom", String(ms));
+    for (const [w, h] of [[320, 220], [240, 209], [568, 210]])
+      assert.equal(documentArtBand(state, w, h), "", String(ms));
+  }
+  for (const ms of [162000, 288000, 336000 + 8000, 348000]) {
+    const state = filmAt(ms, reduced);
+    assert.equal(documentArtBand(state, 1000, 500), "", String(ms));
+  }
+}
+// The source ends before the artwork region in both orientations.
+for (const [w,h] of [[760,310],[1000,500],[1366,720],[340,460],[390,600]]) {
+  const band = documentArtBand(filmAt(300500),w,h);
+  if (band === "right") assert.ok(w*.6 < w*.62);
+  else if (band === "bottom") assert.ok(h*.6 < Math.max(52,h*.64));
+  else assert.fail("Expected a reserved band");
+}
+assert.match(css, /data-document-art-reserved="right"\] \.tour-screen \{ inset: 0 40% 0 0;/);
+assert.match(css, /data-document-art-reserved="bottom"\] \.tour-screen \{ inset: 0 0 40% 0;/);
+assert.match(css, /data-document-art-reserved\] > \.tour-illustration \{ display: none !important;/);
+assert.match(source, /illustration\.hidden = Boolean\(documentArt\) \|\| layout === "text"/);
+assert.match(source, /if \(documentArt && previewSourceClipped\(doc\)\)[\s\S]*?delete cinemaStage\.dataset\.documentArtReserved;[\s\S]*?delete stage\.dataset\.documentArtReserved;[\s\S]*?fitPreview\(doc\)/);

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Separate document artwork from source text in tour previews. Remove the legacy illustration when the cinema artwork has a reserved band, and use the full source frame when text does not fit. <!-- OpenAI-Codex -->
+
 - Keep language selection available when the English catalog fails. Name the home panel in all privacy preference choices and keep Google Fonts separate. Return failed learning-data saves to the first invalid draft and its error location. <!-- OpenAI-Codex -->
 
 - Correct full-screen targeting and focus restoration, pause the tour during documentation search, and preserve caption language on fallback. Bound locale requests and keep invalid learning drafts out of saved examples. Clear stale AI previews and list the separate tour-position preference in the privacy policy. <!-- OpenAI-Codex -->
