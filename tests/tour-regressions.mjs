@@ -9,7 +9,7 @@ import { createIllustration, paintIllustration } from "../assets/tour-illustrati
 import { createTourScore } from "../assets/tour-score.mjs";
 import { paintCompactSymbols } from "../assets/tour-symbols.mjs";
 import { createWorkspace } from "../app-ui/learning-data-model.mjs";
-import { previewRoot, previewResourceAllowed, previewCsp, preparePreview, tourPageLink, resumeAfterScrub, healthFlowPosition, framePreview, fitPreview, fitFeaturePreview, previewSourceClipped, measuredPreviewBudget, monitorPreviewPlan, paintTourScope, previewFramingPlan, svgLabelRegion, svgLabelFit, fitTourSvgLabels, positionRuleChips } from "../assets/tour.js";
+import { previewRoot, previewResourceAllowed, previewCsp, preparePreview, tourPageLink, resumeAfterScrub, healthFlowPosition, framePreview, fitPreview, fitFeaturePreview, previewSourceClipped, measuredPreviewBudget, monitorPreviewPlan, paintTourScope, previewFramingPlan, fitDocumentContext, previewCompositionGroup, svgLabelRegion, svgLabelFit, fitTourSvgLabels, positionRuleChips } from "../assets/tour.js";
 
 const root = new URL("../", import.meta.url);
 const read = (path) => readFile(new URL(path, root), "utf8");
@@ -26,7 +26,7 @@ const hasToken = (html, token) => {
 };
 
 // The published project is the only CSP source, including in sandboxed srcdoc.
-const moduleUrl = "https://kingsleyhk0323.github.io/ShadowPlayer/assets/tour.js?v=20261215-10";
+const moduleUrl = "https://kingsleyhk0323.github.io/ShadowPlayer/assets/tour.js?v=20261215-11";
 const trustedRoot = previewRoot(moduleUrl);
 assert.equal(trustedRoot?.href, "https://kingsleyhk0323.github.io/ShadowPlayer/");
 for (const url of [
@@ -131,8 +131,8 @@ const svgLabels = [];
 for (const scene of scenes) {
   assert.match(scene.path, /^(?:[a-z-]+\/)?[a-z-]+\.html$/);
   const html = await read(scene.path);
-  assert.equal((html.match(/assets\/tour\.js\?v=20261215-10/g) || []).length, 1, scene.path);
-  assert.equal((html.match(/assets\/tour\.css\?v=20261215-10/g) || []).length, 1, scene.path);
+  assert.equal((html.match(/assets\/tour\.js\?v=20261215-11/g) || []).length, 1, scene.path);
+  assert.equal((html.match(/assets\/tour\.css\?v=20261215-11/g) || []).length, 1, scene.path);
   for (const selector of cameraTargets(scene)) {
     for (const token of selector.split(/\s+/)) assert.ok(hasToken(html, token), scene.path + " missing " + token);
   }
@@ -635,25 +635,63 @@ assert.ok(svgLabelRegion("path", 52, 61, true)[1] < 368 - 12);
 }
 assert.match(source, /paintCompactSymbols\(one\("svg\.sim-illustration"\), art\.dataset\.sceneKind\)/);
 
-// Closing document shots retain real source headings and optional topic labels,
-// never a paragraph fragment or a rewritten legal passage.
+const policyCatalogs = new Map(await Promise.all(locales.map(async locale => [locale, await json("assets/policies/" + locale + ".json")])));
+// Shared columns are limited to the intended film shots.
+for (let index = 0; index < 29; index++) for (let shot = 0; shot < 3; shot++) {
+  const expected = index === 2 && shot === 0 ? "session" : index === 9 && shot === 1 ? "teach" :
+    index === 20 && shot === 1 ? "editor" : index === 20 && shot === 2 ? "export" : null;
+  assert.equal(previewCompositionGroup(index, shot), expected);
+}
+assert.match(source, /@media \(min-width:480px\) and \(min-height:260px\)/);
+assert.match(source, /session-actions\[data-tour-branch\][^}]*width:min\(100%,42rem\)!important/);
+assert.match(source, /#ld-editor-heading,\[data-editor-content\][^}]*width:min\(100%,42rem\)!important/);
+assert.match(source, /#ld-export-heading,\.ld-export-options,\[data-export-result\]/);
+assert.match(source, /html\[data-tour-visual-budget\] body\[data-tour-composition-group=teach\][^}]*var\(--tour-visual-height\)/);
+assert.match(source, /\[data-teach-list\]\[data-tour-keep\]\{[^}]*justify-content:center!important/);
+assert.match(source, /if \(group\) doc\.body\.dataset\.tourCompositionGroup = group;\s*else delete doc\.body\.dataset\.tourCompositionGroup/);
+
+// Document frames keep a visible page identity alongside the real section heading.
+// The compact fallback removes only the optional topic label.
 for (const [index, path, topics] of [
   [24, "guide.html", ["current-status", "compatibility", "licenses"]],
   [25, "usage-guide.html", ["overview", "python-worker", "action-comparison"]],
+  [27, "api-docs.html", ["worker-cli", "export-cli", "game-adapter-api"]],
   [28, "legal.html", ["app-terms", "app-privacy", "app-accessibility"]]
 ]) {
   const html = await read(path);
+  const pageTitle = normalize(html.match(/<main\b[\s\S]*?<h1\b[^>]*>([\s\S]*?)<\/h1>/i)?.[1] || "");
+  assert.ok(pageTitle, path + ": page heading");
   for (const [shot, id] of topics.entries()) {
     const plan = previewFramingPlan(index, shot);
-    assert.deepEqual(plan, ["#" + id + " > h2", "#" + id + " > .topic-label"]);
+    assert.deepEqual(plan, ["#" + id + " > h2", "main h1", "#" + id + " > .topic-label"]);
+    assert.deepEqual(previewFramingPlan(index, shot, true), ["#" + id + " > h2", "main h1"]);
     const section = html.match(new RegExp('(?:<article|<section)\\b[^>]*\\bid="' + id + '"[^>]*>([\\s\\S]*?)</(?:article|section)>'));
-    assert.ok(section && /<h2\b/.test(section[1]), path + "#" + id);
-    assert.doesNotMatch(plan.join(" "), /:not|p:not|paragraph/);
+    const heading = normalize(section?.[1].match(/<h2\b[^>]*>([\s\S]*?)<\/h2>/i)?.[1] || "");
+    assert.ok(heading, path + "#" + id);
+    assert.ok((pageTitle + " " + heading).length >= 30, path + "#" + id + ": readable context");
+    assert.doesNotMatch(plan.join(" "), /:not|paragraph/);
     if (index !== 28) assert.match(section[1], /class="topic-label"/);
+    const policyHeading = section[1].match(/<h2\b[^>]*data-policy="([^"]+)"/)?.[1];
+    for (const locale of locales) {
+      const messages = (index === 28 ? policyCatalogs : labelCatalogs).get(locale).messages;
+      const titleKey = index === 28 ? "p1" : pageTitle;
+      const headingKey = index === 28 ? policyHeading : heading;
+      for (const key of [titleKey, headingKey]) {
+        assert.ok(typeof messages[key] === "string" && messages[key].trim(), locale + ": " + path + " " + key);
+        assert.doesNotMatch(messages[key], /\{[a-zA-Z]+\}/);
+      }
+    }
   }
 }
+for (const scene of scenes) {
+  const html = await read(scene.path);
+  assert.match(html, /<title>[^<]*ShadowPlayer[^<]*<\/title>/i, scene.path);
+  assert.ok(normalize(html.match(/<main\b[\s\S]*?<h1\b[^>]*>([\s\S]*?)<\/h1>/i)?.[1] || ""), scene.path + ": main h1");
+}
 assert.deepEqual(previewFramingPlan(26, 1, true), framingPlan(26, 1, true));
-assert.deepEqual(previewFramingPlan(27, 1), framingPlan(27, 1));
+assert.match(source, /fitDocumentContext\(doc, state\.index, shot\)/);
+assert.match(source, /body\[data-tour-document-context\][\s\S]*?h2\[data-tour-focus\]/);
+
 for (const [width, height] of [[250, 145], [300, 190], [520, 380], [640, 520], [816, 280]]) {
   for (const [index, shot] of [[1, 0], [1, 1], [1, 2], [9, 0], [9, 2], [17, 1], [24, 2],
     [25, 0], [26, 2], [27, 1], [28, 1]]) {
@@ -780,6 +818,26 @@ assert.equal(list.attrs.size, 0);
 assert.ok(scene.attrs.has("data-tour-focus"));
 assert.equal(framePreview(fakeDoc, ["missing"]), null);
 assert.equal(body.attrs.size, 0);
+
+// When a localized topic label does not fit, retain both real headings.
+{
+  const heading = node(), title = node(), topic = node(), body = node();
+  const all = [body, heading, title, topic];
+  const selectors = { "#current-status > h2": heading, "main h1": title, "#current-status > .topic-label": topic };
+  for (const item of all) {
+    item.getBoundingClientRect = () => ({ top: 10, bottom: 30, left: 10, right: 100, width: 90, height: 20 });
+    item.querySelectorAll = () => [];
+  }
+  const doc = { body, documentElement: { clientWidth: 240, clientHeight: 180, scrollWidth: 240, scrollHeight: 180 },
+    querySelector: s => selectors[s], querySelectorAll: () => all.filter(n => n.attrs.size) };
+  framePreview(doc, previewFramingPlan(24, 0));
+  fitDocumentContext(doc, 24, 0);
+  assert.ok(topic.attrs.has("data-tour-keep"));
+  doc.documentElement.scrollHeight = 181;
+  fitDocumentContext(doc, 24, 0);
+  assert.ok(heading.attrs.has("data-tour-focus") && title.attrs.has("data-tour-keep"));
+  assert.equal(topic.attrs.size, 0);
+}
 
 // Reported frames retain the relevant source subtree and readable context.
 for (const [ms, expected] of [

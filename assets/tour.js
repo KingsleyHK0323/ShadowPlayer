@@ -129,17 +129,33 @@ export function monitorPreviewPlan(shot, width, height) {
   ][Math.min(2, Math.max(0, shot))];
 }
 
-// End-of-film document shots use the source headings and topic labels only.
-// The page link remains available for the complete text and legal terms.
+// Limit shared-column styling to the selected source shots.
+export function previewCompositionGroup(index, shot) {
+  if (index === 2 && shot === 0) return "session";
+  if (index === 9 && shot === 1) return "teach";
+  if (index === 20 && shot === 1) return "editor";
+  if (index === 20 && shot === 2) return "export";
+  return null;
+}
+
+// Document shots retain the source page identity and the current topic.
 export function previewFramingPlan(index, shot, compact = false) {
   const topics = {
     24: ["current-status", "compatibility", "licenses"],
     25: ["overview", "python-worker", "action-comparison"],
+    27: ["worker-cli", "export-cli", "game-adapter-api"],
     28: ["app-terms", "app-privacy", "app-accessibility"]
   }[index];
   if (!topics) return framingPlan(index, shot, compact);
   const id = topics[Math.min(2, Math.max(0, shot))];
-  return ["#" + id + " > h2", "#" + id + " > .topic-label"];
+  return ["#" + id + " > h2", "main h1", ...(compact ? [] : ["#" + id + " > .topic-label"])];
+}
+
+export function fitDocumentContext(doc, index, shot) {
+  if (![24, 25, 27, 28].includes(index)) return;
+  if (previewSourceClipped(doc)) {
+    framePreview(doc, previewFramingPlan(index, shot, true));
+  }
 }
 
 // Replace only the isolated scene artwork, keeping the source heading and backdrop.
@@ -326,6 +342,32 @@ export function fitFeaturePreview(doc) {
 }
 
 const framingStyles = `
+/* Wide, tall shots share one reading column; short frames retain the compact layout. */
+@media (min-width:480px) and (min-height:260px){
+  body[data-tour-composition-group] :is(.session-commandbar,.ld-editor-pane,.ld-export)[data-tour-branch]{display:flex!important;flex-direction:column!important;gap:12px!important}
+  body[data-tour-composition-group=session] .session-actions[data-tour-branch]{display:flex!important;flex-direction:column!important;align-items:start!important;gap:8px!important;width:min(100%,42rem)!important;margin-inline:auto!important}
+  body[data-tour-composition-group=session] :is(#session-controls-title,.sample-view-field):is([data-tour-focus],[data-tour-keep]),
+  body[data-tour-composition-group=editor] :is(#ld-editor-heading,[data-editor-content]):is([data-tour-focus],[data-tour-keep]),
+  body[data-tour-composition-group=export] :is(#ld-export-heading,.ld-export-options,[data-export-result]):is([data-tour-focus],[data-tour-keep]){box-sizing:border-box!important;width:min(100%,42rem)!important;max-width:100%!important;min-inline-size:0!important;margin-inline:auto!important}
+  body[data-tour-composition-group] :is(#session-controls-title,#ld-editor-heading,#ld-export-heading)[data-tour-focus]{font-size:clamp(20px,2.4vw,28px)!important;line-height:1.25!important;text-align:start!important}
+  body[data-tour-composition-group=editor] [data-editor-content][data-tour-keep] .ld-editor-text{font-size:16px!important;line-height:1.5!important}
+  body[data-tour-composition-group=export] .ld-export-options[data-tour-keep]{gap:6px!important;padding:8px!important}
+  body[data-tour-composition-group=export] .ld-export-options legend,
+  body[data-tour-composition-group=export] [data-export-result] p{font-size:16px!important;line-height:1.4!important;overflow-wrap:anywhere!important}
+  body[data-tour-composition-group=teach] .teach-layout[data-tour-branch]{display:flex!important;flex-direction:column!important;align-items:center!important;gap:12px!important}
+  body[data-tour-composition-group=teach] .teach-scene[data-tour-focus],
+  body[data-tour-composition-group=teach] .teach-action-panel[data-tour-branch]{box-sizing:border-box!important;width:min(100%,calc((100vh - 90px) * 16 / 9),46rem)!important;margin-inline:auto!important}
+  html[data-tour-visual-budget] body[data-tour-composition-group=teach] :is(.teach-scene[data-tour-focus],.teach-action-panel[data-tour-branch]){width:min(100%,calc(var(--tour-visual-height) * 16 / 9),46rem)!important}
+  body[data-tour-composition-group=teach] [data-teach-list][data-tour-keep]{display:flex!important;flex-wrap:wrap!important;justify-content:center!important;gap:8px 12px!important;padding:4px!important;margin:0!important}
+  body[data-tour-composition-group=teach] [data-teach-list][data-tour-keep] li{font-size:16px!important;line-height:1.4!important;overflow-wrap:anywhere!important;text-align:center!important}
+}
+/* Keep the page identity and current section in one readable composition. */
+body[data-tour-document-context][data-tour-branch]{gap:12px!important}
+body[data-tour-document-context] :is(.guide-heading,.policy-intro,article,section)[data-tour-branch]{display:flex!important;flex-direction:column!important;align-items:stretch!important;gap:5px!important}
+body[data-tour-document-context] :is(h1,h2,.topic-label):is([data-tour-focus],[data-tour-keep]){box-sizing:border-box!important;width:100%!important;max-width:42rem!important;margin:0 auto!important;text-align:start!important;overflow-wrap:anywhere!important;hyphens:none!important}
+body[data-tour-document-context] h1[data-tour-keep]{font-size:clamp(16px,3vw,22px)!important;line-height:1.3!important;font-weight:550!important}
+body[data-tour-document-context] h2[data-tour-focus]{font-size:clamp(18px,4vw,30px)!important;line-height:1.25!important}
+body[data-tour-document-context] .topic-label[data-tour-keep]{font-size:clamp(14px,2.4vw,17px)!important;line-height:1.3!important}
 html,body{box-sizing:border-box!important;width:100%!important;height:100%!important;min-width:0!important;min-height:0!important;overflow:visible!important;scrollbar-width:auto!important;color-scheme:dark!important;background:transparent!important;hyphens:none!important;word-break:normal!important;overflow-wrap:break-word!important}
 body[data-tour-branch]{display:flex!important;flex-direction:column!important;justify-content:center!important;align-items:stretch!important;margin:0!important;padding:clamp(8px,2vw,24px)!important}
 [data-tour-branch][data-tour-branch]:not(body){display:block!important;position:static!important;inset:auto!important;box-sizing:border-box!important;width:100%!important;max-width:none!important;min-width:0!important;height:auto!important;min-height:0!important;max-height:none!important;margin:0!important;padding:0!important;overflow:visible!important;transform:none!important;border:0!important;background:transparent!important;box-shadow:none!important}
@@ -1153,6 +1195,7 @@ function installTour() {
     if (changed) {
       lastTarget = targetKey;
       doc.body.dataset.tourComposition = layout;
+      doc.body.toggleAttribute("data-tour-document-context", [24, 25, 27, 28].includes(state.index));
       updateArt(doc, step, state);
       updatePageArt(doc, step);
       annotateExample(doc, state, step);
@@ -1160,6 +1203,9 @@ function installTour() {
         framePreview(doc, ["#hero-h", ".nav__logo", ".home-brand-banner"]);
       } else {
         const shot = state.index === 9 ? state.shot : step;
+        const group = previewCompositionGroup(state.index, shot);
+        if (group) doc.body.dataset.tourCompositionGroup = group;
+        else delete doc.body.dataset.tourCompositionGroup;
         const monitorPlan = state.index === 2
           ? monitorPreviewPlan(shot, doc.documentElement.clientWidth, doc.documentElement.clientHeight) : null;
         let focus = framePreview(doc, monitorPlan || previewFramingPlan(state.index, shot, screenSize.height < 235));
@@ -1190,7 +1236,8 @@ function installTour() {
             focus = framePreview(doc, [state.index === 20 ? "[data-export-result]" : '[data-flow-step="2"]']);
           }
         }
-        if (state.index >= 24 && focus) {
+        fitDocumentContext(doc, state.index, shot);
+        if (state.index >= 24 && ![24, 25, 27, 28].includes(state.index) && focus) {
           const clipped = previewSourceClipped(doc);
           if (clipped && !shortResult && focus.parentElement?.id) {
             const id = focus.parentElement.id;

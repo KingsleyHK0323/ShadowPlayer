@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Align session controls, editor and export content in a shared tour column on larger frames. Center the Teach sequence below its scene and retain compact layouts on short screens. <!-- OpenAI-Codex -->
+
+- Keep the page title and current section heading together in document tour shots. Drop the optional topic label when the measured preview is too short. <!-- OpenAI-Codex -->
+
 - Fit tour previews and localized diagram labels within their available space. Keep monitor controls, card labels and landing markers clear, and use compact symbols in narrow previews. <!-- OpenAI-Codex -->
 
 - Give landscape chapter titles a complete line box and use source headings for the closing guide and policy shots. <!-- OpenAI-Codex -->

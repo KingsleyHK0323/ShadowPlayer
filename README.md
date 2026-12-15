@@ -75,7 +75,7 @@ Sound is off by default. The **Film sound** button opts into a quiet, locally sy
 
 The closing guide and policy shots show the source headings and available topic labels. Use **Open this page** to read the complete text. The architecture and API shots retain their detailed examples. <!-- OpenAI-Codex -->
 
-The isolated feature diagrams fit translated labels within their cards and keep text clear of nearby symbols. On narrow previews, compact symbols replace the diagram text. Rule labels stay above the route and landing marker. The source guides remain unchanged. <!-- OpenAI-Codex -->
+The isolated feature diagrams fit translated labels within their cards and keep text clear of nearby symbols. On narrow previews, compact symbols replace the diagram text. Rule labels stay above the route and landing marker. Document shots pair the source page title with the current section heading. Short layouts omit the optional topic label when it does not fit. On wider, taller previews, session controls, the editor and export use a shared reading column. The Teach action sequence aligns beneath the scene. Short previews retain their compact layout. The source guides remain unchanged. <!-- OpenAI-Codex -->
 
 Previews use a restricted same-origin sandbox without scripts or forms. Playback does not activate controls, request consent, capture input, contact an AI provider, create downloads or add tracking. The Website is illustrative, the development application remains a prototype, and 0.0.1 is UI only. Game compatibility remains unverified.
 
