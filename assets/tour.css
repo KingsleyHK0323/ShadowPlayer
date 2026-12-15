@@ -614,3 +614,11 @@ body[data-tour-feature-compact] .sim-visual[data-tour-focus] > figcaption {
 .tour-stage[data-document-art-reserved] .tour-cinema-shots { pointer-events: none; }
 .tour-shell:fullscreen { background: #071013; color: #e8f1f2; overflow: auto; }
 .tour-stage[data-board-cinematic] .tour-screen { inset: 46px 0 42% 0; }
+
+/* The source and cinema inset occupy separate physical bands. OpenAI-Codex. */
+.tour-stage[data-cinema-art-reserved="right"] .tour-screen { inset: 0 44% 0 0; }
+.tour-stage[data-cinema-art-reserved="bottom"] .tour-screen { inset: 0 0 43% 0; }
+.tour-stage[data-cinema-art-reserved="right"] .tour-cinema-shots { clip-path: inset(0 0 0 57%); }
+.tour-stage[data-cinema-art-reserved="bottom"] .tour-cinema-shots { clip-path: inset(58% 0 0); }
+.tour-stage[data-cinema-art-reserved] > .tour-illustration { display: none !important; }
+.tour-cinema-shots[hidden] { display: none !important; }

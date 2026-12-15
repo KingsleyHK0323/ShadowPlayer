@@ -9,7 +9,7 @@ import { createIllustration, paintIllustration } from "../assets/tour-illustrati
 import { createTourScore } from "../assets/tour-score.mjs";
 import { paintCompactSymbols } from "../assets/tour-symbols.mjs";
 import { createWorkspace } from "../app-ui/learning-data-model.mjs";
-import { previewRoot, previewResourceAllowed, previewCsp, preparePreview, tourPageLink, resumeAfterScrub, healthFlowPosition, framePreview, fitPreview, fitFeaturePreview, previewSourceClipped, measuredPreviewBudget, monitorPreviewPlan, documentArtBand, paintTourScope, previewFramingPlan, fitDocumentContext, previewCompositionGroup, svgLabelRegion, svgLabelFit, fitTourSvgLabels, positionRuleChips, tourMoveTarget, useWideBoard } from "../assets/tour.js";
+import { previewRoot, previewResourceAllowed, previewCsp, preparePreview, tourPageLink, resumeAfterScrub, healthFlowPosition, framePreview, fitPreview, fitFeaturePreview, previewSourceClipped, measuredPreviewBudget, monitorPreviewPlan, documentArtBand, cinemaArtBand, paintTourScope, previewFramingPlan, fitDocumentContext, previewCompositionGroup, svgLabelRegion, svgLabelFit, fitTourSvgLabels, positionRuleChips, tourMoveTarget, useWideBoard } from "../assets/tour.js";
 
 const root = new URL("../", import.meta.url);
 const read = (path) => readFile(new URL(path, root), "utf8");
@@ -26,7 +26,7 @@ const hasToken = (html, token) => {
 };
 
 // The published project is the only CSP source, including in sandboxed srcdoc.
-const moduleUrl = "https://kingsleyhk0323.github.io/ShadowPlayer/assets/tour.js?v=20261215-17";
+const moduleUrl = "https://kingsleyhk0323.github.io/ShadowPlayer/assets/tour.js?v=20261215-18";
 const trustedRoot = previewRoot(moduleUrl);
 assert.equal(trustedRoot?.href, "https://kingsleyhk0323.github.io/ShadowPlayer/");
 for (const url of [
@@ -131,8 +131,8 @@ const svgLabels = [];
 for (const scene of scenes) {
   assert.match(scene.path, /^(?:[a-z-]+\/)?[a-z-]+\.html$/);
   const html = await read(scene.path);
-  assert.equal((html.match(/assets\/tour\.js\?v=20261215-17/g) || []).length, 1, scene.path);
-  assert.equal((html.match(/assets\/tour\.css\?v=20261215-17/g) || []).length, 1, scene.path);
+  assert.equal((html.match(/assets\/tour\.js\?v=20261215-18/g) || []).length, 1, scene.path);
+  assert.equal((html.match(/assets\/tour\.css\?v=20261215-18/g) || []).length, 1, scene.path);
   for (const selector of cameraTargets(scene)) {
     for (const token of selector.split(/\s+/)) assert.ok(hasToken(html, token), scene.path + " missing " + token);
   }
@@ -1291,5 +1291,41 @@ for (const [w,h] of [[760,310],[1000,500],[1366,720],[340,460],[390,600]]) {
 assert.match(css, /data-document-art-reserved="right"\] \.tour-screen \{ inset: 0 40% 0 0;/);
 assert.match(css, /data-document-art-reserved="bottom"\] \.tour-screen \{ inset: 0 0 40% 0;/);
 assert.match(css, /data-document-art-reserved\] > \.tour-illustration \{ display: none !important;/);
-assert.match(source, /illustration\.hidden = Boolean\(documentArt\) \|\| layout === "text"/);
-assert.match(source, /if \(documentArt && previewSourceClipped\(doc\)\)[\s\S]*?delete cinemaStage\.dataset\.documentArtReserved;[\s\S]*?delete stage\.dataset\.documentArtReserved;[\s\S]*?fitPreview\(doc\)/);
+assert.match(source, /illustration\.hidden = Boolean\(documentArt \|\| cinemaArt\) \|\| layout === "text"/);
+assert.match(source, /if \(\(documentArt \|\| cinemaArt\) && previewSourceClipped\(doc\)\)[\s\S]*?delete cinemaStage\.dataset\.documentArtReserved;[\s\S]*?delete stage\.dataset\.cinemaArtReserved;[\s\S]*?fitPreview\(doc\)/);
+
+// Every inset uses the same physical band as the source frame.
+for (const still of [false, true]) {
+  for (let index = 0; index < 29; index++) {
+    const state = filmAt(index * 12000 + 3000, still);
+    const supported = index === 2 || (index >= 9 && index <= 23);
+    assert.equal(cinemaArtBand(state, 1000, 500), supported ? "right" : "", String(index));
+    assert.equal(cinemaArtBand(state, 310, 475), supported ? "bottom" : "", String(index));
+    assert.equal(cinemaArtBand(state, 240, 209), "");
+    assert.equal(cinemaArtBand(state, 500, 150), "");
+  }
+  assert.equal(cinemaArtBand(filmAt(207100, still), 310, 475), "bottom");
+  assert.equal(cinemaArtBand(filmAt(108000, still), 1000, 500), "");
+}
+assert.ok(.56 < .57 && .57 < .58); // right source, clip, artwork
+assert.ok(.57 < .58 && .58 < .59); // lower source, clip, artwork
+assert.match(css, /data-cinema-art-reserved="right"\] \.tour-screen \{ inset: 0 44% 0 0;/);
+assert.match(css, /data-cinema-art-reserved="bottom"\] \.tour-screen \{ inset: 0 0 43% 0;/);
+assert.match(css, /data-cinema-art-reserved="right"\] \.tour-cinema-shots \{ clip-path: inset\(0 0 0 57%\)/);
+assert.match(css, /data-cinema-art-reserved="bottom"\] \.tour-cinema-shots \{ clip-path: inset\(58% 0 0\)/);
+assert.match(source, /cinemaStage\.hidden = !\(cinemaArt \|\| documentArt/);
+assert.match(source, /if \(cinemaArt\) cinemaArtFallback = layoutKey/);
+assert.match(source, /delete stage\.dataset\.cinemaArtReserved/);
+
+// QA sample positions keep the source and animated inset on opposite sides.
+for (const ms of [25300, 29300, 32500, 123100, 135100, 147100, 154100, 171100, 183100, 195100, 207100, 219100, 231100, 243100, 255100, 267100, 279100, 286100]) {
+  for (const still of [false, true]) {
+    const state = filmAt(ms, still);
+    assert.equal(cinemaArtBand(state, 310, 475), "bottom", String(ms));
+    assert.equal(cinemaArtBand(state, 1100, 500), "right", String(ms));
+    assert.equal(cinemaArtBand(state, 240, 209), "", String(ms));
+  }
+}
+// The opening bridge owns its cut and the final brand scene stays full frame.
+assert.equal(cinemaArtBand(filmAt(204000), 1100, 500), "");
+assert.equal(cinemaArtBand(filmAt(348000), 1100, 500), "");

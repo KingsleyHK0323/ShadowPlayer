@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Reserve separate source and cinema artwork bands across illustrated scenes. Fall back to the full source frame when the available space is insufficient. <!-- OpenAI-Codex -->
+
 - Separate document artwork from source text in tour previews. Remove the legacy illustration when the cinema artwork has a reserved band, and use the full source frame when text does not fit. <!-- OpenAI-Codex -->
 
 - Keep language selection available when the English catalog fails. Name the home panel in all privacy preference choices and keep Google Fonts separate. Return failed learning-data saves to the first invalid draft and its error location. <!-- OpenAI-Codex -->

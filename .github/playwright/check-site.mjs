@@ -607,8 +607,16 @@ async function inspectTourAudioAndEnding(context, engine, viewport) {
           gain.connect(ctx.destination);
           oscillator.start();
           result.startTime = ctx.currentTime;
+          const observedAt = performance.now();
           await new Promise((resolve) => setTimeout(resolve, 300));
+          // Some hosted WebKit audio outputs start their clock after resume resolves.
+          // Observe the same context for a bounded period without another activation.
+          while ((performance.now() - observedAt < 300 || ctx.currentTime <= result.startTime) &&
+              ctx.state === "running" && performance.now() - observedAt < 2200) {
+            await new Promise((resolve) => setTimeout(resolve, 50));
+          }
           result.endTime = ctx.currentTime;
+          result.observationMs = performance.now() - observedAt;
           result.finalState = ctx.state;
         } catch (error) {
           result.error = error.name + ": " + error.message;
@@ -616,7 +624,7 @@ async function inspectTourAudioAndEnding(context, engine, viewport) {
           clearTimeout(timer);
           if (oscillator) { try { oscillator.stop(); } catch {} }
           if (ctx) {
-            try { await ctx.close(); } catch (error) { result.closeError = error.message; }
+            try { await ctx.close(); result.closedState = ctx.state; } catch (error) { result.closeError = error.message; }
           }
           result.done = true;
         }
@@ -624,11 +632,12 @@ async function inspectTourAudioAndEnding(context, engine, viewport) {
       document.body.append(button);
     });
     await page.locator("#shadowplayer-ci-audio-probe").click({ timeout: 4000 });
-    await page.waitForFunction(() => globalThis.__shadowPlayerAudioProbe?.done, null, { timeout: 6000 });
+    await page.waitForFunction(() => globalThis.__shadowPlayerAudioProbe?.done, null, { timeout: 10000 });
     const result = await page.evaluate(() => globalThis.__shadowPlayerAudioProbe);
     console.log("Real audio clock", engine, viewport.name, JSON.stringify(result));
     if (result.error || result.closeError || result.runningState !== "running" ||
-        result.finalState !== "running" || !(result.endTime > result.startTime)) {
+        result.finalState !== "running" || result.closedState !== "closed" ||
+        !(result.observationMs >= 300 && result.observationMs < 3000) || !(result.endTime > result.startTime)) {
       throw new Error("Real AudioContext did not advance: " + JSON.stringify(result));
     }
   });
@@ -711,31 +720,43 @@ async function inspectTourAudioAndEnding(context, engine, viewport) {
   });
 
   // Check the visible source text against the actual SVG paint after the page crawl.
-  if (viewport.name === "desktop") for (const lang of ["en", "zh-Hant"]) await runStage("tour-document-art-overlap", async (stage) => {
+  for (const [lang, category] of [["en", "tour-document-art-overlap"], ["zh-Hant", "tour-document-art-overlap"],
+    ["fr", "tour-source-art-overlap"]]) if (viewport.name === (lang === "fr" ? "mobile" : "desktop"))
+    await runStage(category, async (stage) => {
     const { page, activity, mark } = stage;
     const { open, progress } = tourTools(stage);
     const profiles = [
       { width: 1366, height: 768, lang: "en" }, { width: 768, height: 1024, lang: "en" },
-      { width: 390, height: 844, lang: "zh-Hant" }, { width: 568, height: 320, lang: "zh-Hant" }
+      { width: 390, height: 844, lang: "zh-Hant" }, { width: 568, height: 320, lang: "zh-Hant" },
+      { width: 390, height: 844, lang: "fr" }
+    ];
+    const sourceCases = [
+      [25300, "app-ui/monitor.html"], [123100, "features/nav-teach.html"],
+      [159100, "app-ui/imitate.html"], [171100, "features/nav-imitate.html"],
+      [207100, "app-ui/ai-assist.html"], [243100, "app-ui/learning-data.html"],
+      [281900, "features/export-learning-package.html"]
     ];
     await open();
     for (const profile of profiles.filter((item) => item.lang === lang)) {
       await page.setViewportSize({ width: profile.width, height: profile.height });
-      for (const position of [300500, 338900, 342800]) {
+      let paintedSourceScenes = 0;
+      for (const [position, sourcePath] of lang === "fr" ? sourceCases : [[300500], [338900], [342800]]) {
         const label = `${profile.width}x${profile.height} ${profile.lang} ${position}ms`;
         mark("inspect document artwork " + label);
         await progress.evaluate((node, value) => {
           node.value = String(value);
           node.dispatchEvent(new Event("input", { bubbles: true }));
         }, position);
-        await page.waitForFunction((value) => {
+        await page.waitForFunction(({ value, sourcePath }) => {
           const dialog = document.querySelector(".tour-dialog");
+          const doc = dialog?.querySelector(".tour-screen iframe[data-tour-preview]")?.contentDocument;
           return Number(dialog?.querySelector("[data-tour-progress]")?.value) === value &&
             dialog?.querySelector(".tour-stage")?.getAttribute("aria-busy") === "false" &&
-            Boolean(dialog?.querySelector(".tour-screen iframe[data-tour-preview]")?.contentDocument?.querySelector("[data-tour-focus]"));
-        }, position, { timeout: 16000 });
+            Boolean(doc?.querySelector("[data-tour-focus]")) &&
+            (!sourcePath || new URL(doc.baseURI).pathname.endsWith("/" + sourcePath));
+        }, { value: position, sourcePath }, { timeout: 16000 });
         await activity.idle();
-        const result = await page.evaluate(async () => {
+        const result = await page.evaluate(async (protectSource) => {
           const stage = document.querySelector(".tour-dialog .tour-stage");
           const screen = stage?.querySelector(".tour-screen");
           const frame = screen?.querySelector("iframe[data-tour-preview]");
@@ -752,7 +773,7 @@ async function inspectTourAudioAndEnding(context, engine, viewport) {
             let opacity = 1;
             for (let el = node; el; el = el.parentElement) {
               const s = win.getComputedStyle(el);
-              if (s.display === "none" || s.visibility === "hidden" || el.hasAttribute("hidden")) return 0;
+              if (s.display === "none" || s.visibility === "hidden") return 0;
               opacity *= Number(s.opacity);
             }
             return opacity;
@@ -761,7 +782,34 @@ async function inspectTourAudioAndEnding(context, engine, viewport) {
           const frameRect = frame.getBoundingClientRect(), sx = frameRect.width / frame.clientWidth;
           const sy = frameRect.height / frame.clientHeight;
           const textRects = [], seen = new Set();
-          for (const target of doc.querySelectorAll("[data-tour-focus], [data-tour-keep]")) {
+          const addRect = (r) => {
+            const local = intersect(r, { left: 0, top: 0, right: frame.clientWidth, bottom: frame.clientHeight });
+            if (!local) return false;
+            const mapped = { left: frameRect.left + local.left * sx, right: frameRect.left + local.right * sx,
+              top: frameRect.top + local.top * sy, bottom: frameRect.top + local.bottom * sy };
+            const clipped = intersect(mapped, screenRect);
+            const inStage = clipped && intersect(clipped, stageRect);
+            if (inStage) textRects.push(inStage);
+            return Boolean(inStage);
+          };
+          if (protectSource) {
+            // A board or SVG can have no text. Protect the selected source
+            // rectangles and their visible controls as well as their labels.
+            const targets = [...doc.querySelectorAll("[data-tour-focus], [data-tour-keep]")];
+            const controls = targets.flatMap((node) => [...node.querySelectorAll(
+              "button, select, input, [data-tour-example] .is-current")]);
+            for (const node of new Set([...targets, ...controls])) {
+              if (visible(node, doc.defaultView)) addRect(node.getBoundingClientRect());
+            }
+            if (new URL(doc.baseURI).pathname.endsWith("/app-ui/ai-assist.html")) {
+              for (const selector of ["[data-ai-provider]", "[data-ai-preview]"]) {
+                const node = doc.querySelector(selector);
+                if (!node || !visible(node, doc.defaultView) || !addRect(node.getBoundingClientRect())) {
+                  throw new Error("AI source control is not visible: " + selector);
+                }
+              }
+            }
+          } else for (const target of doc.querySelectorAll("[data-tour-focus], [data-tour-keep]")) {
             const walker = doc.createTreeWalker(target, NodeFilter.SHOW_TEXT);
             for (let node; (node = walker.nextNode());) {
               const parent = node.parentElement;
@@ -769,18 +817,10 @@ async function inspectTourAudioAndEnding(context, engine, viewport) {
                   !visible(parent, doc.defaultView)) continue;
               seen.add(node);
               const range = doc.createRange(); range.selectNodeContents(node);
-              for (const r of range.getClientRects()) {
-                const local = intersect(r, { left: 0, top: 0, right: frame.clientWidth, bottom: frame.clientHeight });
-                if (!local) continue;
-                const mapped = { left: frameRect.left + local.left * sx, right: frameRect.left + local.right * sx,
-                  top: frameRect.top + local.top * sy, bottom: frameRect.top + local.bottom * sy };
-                const clipped = intersect(mapped, screenRect);
-                const inStage = clipped && intersect(clipped, stageRect);
-                if (inStage) textRects.push(inStage);
-              }
+              for (const r of range.getClientRects()) addRect(r);
             }
           }
-          if (!textRects.length) throw new Error("No visible focused source text to inspect.");
+          if (!textRects.length) throw new Error("No visible focused source content to inspect.");
           const layers = [
             ["legacy", stage.querySelector(".tour-illustration > svg"), false],
             ["cinema", stage.querySelector(".tour-cinema-shots > svg"), true]
@@ -789,9 +829,35 @@ async function inspectTourAudioAndEnding(context, engine, viewport) {
           for (const [name, root, insetOnly] of layers) {
             if (!root || (insetOnly && !root.querySelector(":scope > svg"))) throw new Error("Missing " + name + " SVG.");
             const opacity = visible(root, window), bounds = root.getBoundingClientRect();
+            const band = protectSource && insetOnly ? stage.dataset.cinemaArtReserved || "" : "";
+            let paintBounds = bounds;
+            if (band) {
+              if (!["right", "bottom"].includes(band) || !opacity || !bounds.width || !bounds.height) {
+                throw new Error("Reserved cinema artwork is unavailable: " + band);
+              }
+              // The wrapper clips the SVG after it is painted. Account for its
+              // computed inset when comparing pixels with the source viewport.
+              const wrapper = root.parentElement, rect = wrapper.getBoundingClientRect();
+              const clip = getComputedStyle(wrapper).clipPath.match(/^inset\(([^)]+)\)$/);
+              if (!clip) throw new Error("Missing cinema inset clip: " + band);
+              const values = clip[1].trim().split(/\s+/);
+              if (values.length < 1 || values.length > 4 ||
+                  values.some((v) => !/^(?:\d*\.)?\d+(?:px|%)?$/.test(v))) {
+                throw new Error("Unsupported cinema inset: " + clip[1]);
+              }
+              const [top, right = top, bottom = top, left = right] = values;
+              const length = (value, size) => parseFloat(value) * (value.endsWith("%") ? size / 100 : 1);
+              paintBounds = intersect(bounds, {
+                left: rect.left + length(left, rect.width), right: rect.right - length(right, rect.width),
+                top: rect.top + length(top, rect.height), bottom: rect.bottom - length(bottom, rect.height)
+              });
+              if (!paintBounds) throw new Error("Empty cinema inset: " + band);
+            }
             const overlaps = opacity && bounds.width > 0 && bounds.height > 0
-              ? textRects.map((r) => intersect(r, bounds)).filter(Boolean) : [];
-            if (!overlaps.length) { results.push({ name, state: opacity ? "outside text" : "hidden" }); continue; }
+              ? textRects.map((r) => intersect(r, paintBounds)).filter(Boolean) : [];
+            if (!overlaps.length && !(protectSource && insetOnly && opacity && bounds.width && bounds.height)) {
+              results.push({ name, state: opacity ? "outside source" : "hidden" }); continue;
+            }
             // Inline computed paint styles so SVG presentation attributes and site CSS agree.
             const clone = root.cloneNode(true), originals = [root, ...root.querySelectorAll("*")];
             const copies = [clone, ...clone.querySelectorAll("*")];
@@ -823,25 +889,36 @@ async function inspectTourAudioAndEnding(context, engine, viewport) {
               const ctx = canvas.getContext("2d", { willReadFrequently: true });
               if (!ctx) throw new Error("Canvas is unavailable for SVG paint inspection.");
               ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
-              for (const r of overlaps) {
+              const hasPaint = (r) => {
                 const x = Math.max(0, Math.floor((r.left - bounds.left) * canvas.width / bounds.width));
                 const y = Math.max(0, Math.floor((r.top - bounds.top) * canvas.height / bounds.height));
                 const right = Math.min(canvas.width, Math.ceil((r.right - bounds.left) * canvas.width / bounds.width));
                 const bottom = Math.min(canvas.height, Math.ceil((r.bottom - bounds.top) * canvas.height / bounds.height));
-                if (right <= x || bottom <= y) continue;
+                if (right <= x || bottom <= y) return false;
                 const pixels = ctx.getImageData(x, y, right - x, bottom - y).data;
                 for (let i = 3; i < pixels.length; i += 4) {
-                  if (pixels[i] > 0) return { overlap: name, results };
+                  if (pixels[i] > 0) return true;
                 }
+                return false;
+              };
+              if (protectSource && insetOnly) {
+                const painted = hasPaint(paintBounds);
+                if (band && !painted) throw new Error("Reserved cinema inset has no visible paint: " + band);
+                if (!band && painted) throw new Error("Cinema inset painted without a reserved band.");
               }
-              results.push({ name, state: "transparent over text" });
+              for (const r of overlaps) {
+                if (hasPaint(r)) return { overlap: name, results };
+              }
+              results.push({ name, state: band ? "painted in reserved band" : "transparent over source" });
             } finally { URL.revokeObjectURL(url); }
           }
           return { overlap: null, results };
-        });
-        console.log("Document artwork", label, JSON.stringify(result));
-        if (result.overlap) throw new Error("Painted " + result.overlap + " overlaps focused text at " + label);
+        }, lang === "fr");
+        console.log("Source artwork", label, JSON.stringify(result));
+        if (result.overlap) throw new Error("Painted " + result.overlap + " overlaps focused source content at " + label);
+        if (result.results.some((item) => item.state === "painted in reserved band")) paintedSourceScenes++;
       }
+      if (lang === "fr" && !paintedSourceScenes) throw new Error("No reserved cinema artwork was painted in the source cases.");
     }
   }, { lang });
 
@@ -1277,7 +1354,7 @@ function markdownSummary(routeSource, expectedPages) {
   for (const { name } of ENGINES) {
     const stats = results.get(name);
     const checks = ["tour-audio-clock", "tour-audio-controls", "tour-ending", "tour-music-offline",
-      "tour-cinema-visibility", "tour-document-art-overlap", "tour-narrow-settings", "tour-fullscreen", "tour-arabic-vtt"].map((key) => {
+      "tour-cinema-visibility", "tour-document-art-overlap", "tour-source-art-overlap", "tour-narrow-settings", "tour-fullscreen", "tour-arabic-vtt"].map((key) => {
       const value = stats.probes[key] || { passed: 0, total: 0 };
       return key + " " + value.passed + "/" + value.total;
     });
