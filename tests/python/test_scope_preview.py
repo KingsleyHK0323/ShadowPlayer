@@ -813,17 +813,21 @@ class ScopeTests(unittest.TestCase):
                    capture_export_context=lambda **_: object(),
                    export_context_is_current=lambda *_: True,
                    build_comparison_dataset=build_comparison_dataset,
-                   start_comparison_worker=lambda *args, **kwargs: started.append(args))
+                   start_comparison_worker=lambda *args, **kwargs: (started.append(args) or True))
         for name in ("render_review_examples", "compare_selected_examples", "export_comparison_set"):
             node = callbacks[name]
             node.decorator_list = []
             if name == "compare_selected_examples":
                 import textwrap
-                from shadowplayer_worker.numeric_selection import make_comparison_holdout
-                env.update(make_comparison_holdout=make_comparison_holdout, numeric_selection_epoch=[0])
+                from shadowplayer_worker.numeric_selection import make_comparison_holdout_from_dataset
+                env.update(make_comparison_holdout_from_dataset=make_comparison_holdout_from_dataset,
+                           numeric_selection_epoch=[0], capture_export_context=lambda **_: object(),
+                           export_context_is_current=lambda *_: True,
+                           messagebox=SimpleNamespace(askokcancel=lambda *_args, **_kw: True), root=None)
                 source_text = ("def make_compare():\n"
                                "    comparison_holdout_snapshot = None\n"
-                               + textwrap.indent(ast.unparse(node), "    ")
+                               + textwrap.indent(ast.unparse(callbacks["start_comparison_with_holdout"]), "    ")
+                               + "\n" + textwrap.indent(ast.unparse(node), "    ")
                                + "\n    return compare_selected_examples\n")
                 exec(compile(source_text, str(source), "exec"), env)
                 env[name] = env["make_compare"]()
@@ -3687,8 +3691,11 @@ class ScopeTests(unittest.TestCase):
         )
         self.assertLess(
             call_line(compare, identifier="build_comparison_dataset"),
-            call_line(compare, identifier="start_comparison_worker"),
+            call_line(compare, identifier="start_comparison_with_holdout"),
         )
+        publish = nested["start_comparison_with_holdout"]
+        self.assertLess(call_line(publish, identifier="make_comparison_holdout_from_dataset"),
+                        call_line(publish, identifier="start_comparison_worker"))
         export = nested["export_comparison_set"]
         self.assertLess(
             call_line(export, identifier="prepare_learning_file_dialog"),
@@ -3709,7 +3716,7 @@ class ScopeTests(unittest.TestCase):
         )
         self.assertLess(
             call_line(load, attribute="askokcancel"),
-            call_line(load, identifier="start_comparison_worker"),
+            call_line(load, identifier="start_comparison_with_holdout"),
         )
 
         worker = nested["calculate"]

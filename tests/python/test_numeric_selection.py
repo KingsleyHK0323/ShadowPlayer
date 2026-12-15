@@ -18,9 +18,15 @@ from shadowplayer_worker.learning_package import (
 from shadowplayer_worker.learning_review import examples_from_rows
 from shadowplayer_worker.numeric_selection import (
     comparison_holdout_for_selection, format_numeric_selection_preview,
-    make_comparison_holdout, numeric_comparison_identity, prepare_numeric_selection,
+    make_comparison_holdout, make_comparison_holdout_from_dataset,
+    numeric_comparison_identity, prepare_numeric_selection,
 )
-from shadowplayer_worker.learning_comparison_ui import build_comparison_dataset
+from shadowplayer_worker.learning_comparison_ui import (
+    build_comparison_dataset, summarize_comparison_dataset,
+)
+from shadowplayer_worker.learning_comparison_package import (
+    load_comparison_bytes, prepare_comparison_preview,
+)
 from shadowplayer_worker.play_style import PlayStyle
 
 
@@ -37,31 +43,175 @@ def fixture(count=30):
     return policy, examples
 
 
-def compare_callback(examples, selected):
+def compare_callback(examples, selected, *, confirmed=True, started=True, current=True):
     """Run the real comparison entry with synthetic widgets and a fake worker."""
     source = (ROOT / "src/python/shadowplayer_worker/scope_preview.py").read_text(encoding="utf-8")
     tree = ast.parse(source)
-    function = next(node for node in ast.walk(tree)
-                    if isinstance(node, ast.FunctionDef) and node.name == "compare_selected_examples")
+    functions = {node.name: node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)}
+    body = "\n".join(textwrap.indent(ast.unparse(functions[name]), "    ")
+                     for name in ("start_comparison_with_holdout", "compare_selected_examples"))
     wrapper = ("def make_callback():\n"
                "    comparison_holdout_snapshot = None\n"
-               + textwrap.indent(ast.unparse(function), "    ")
-               + "\n    return compare_selected_examples, lambda: comparison_holdout_snapshot\n")
+               + body + "\n    return compare_selected_examples, lambda: comparison_holdout_snapshot\n")
     namespace = dict(
         active_page="learning_data", learning_tabs=SimpleNamespace(select=lambda: "tab"),
         learning_content="tab", comparison_busy=False, export_operation_active=[False],
         prepare_learning_file_dialog=lambda: True,
         review_tree=SimpleNamespace(selection=lambda: selected), review_examples=examples,
         build_comparison_dataset=build_comparison_dataset,
-        make_comparison_holdout=make_comparison_holdout,
+        make_comparison_holdout_from_dataset=make_comparison_holdout_from_dataset,
         comparison_status_hint=Mock(), comparison_selection_hint=Mock(),
-        start_comparison_worker=Mock(return_value=True), numeric_selection_epoch=[0],
+        capture_export_context=lambda **_kw: object(),
+        export_context_is_current=lambda *_args: current,
+        messagebox=SimpleNamespace(askokcancel=lambda *_args, **_kw: confirmed), root=None,
+        start_comparison_worker=Mock(return_value=started), numeric_selection_epoch=[0],
     )
     exec(compile(wrapper, "<synthetic comparison>", "exec"), namespace)
     return namespace["make_callback"]()
 
 
+def comparison_load_callback(data, *, confirmed=True, started=True, previous=None):
+    """Run the real load callback with an in-memory comparison and fake UI."""
+    source = (ROOT / "src/python/shadowplayer_worker/scope_preview.py").read_text(encoding="utf-8")
+    functions = {node.name: node for node in ast.walk(ast.parse(source))
+                 if isinstance(node, ast.FunctionDef)}
+    names = ["start_comparison_with_holdout", "load_comparison_set"]
+    body = "\n".join(textwrap.indent(ast.unparse(functions[name]), "    ") for name in names)
+    wrapper = ("def make_callbacks():\n"
+               "    comparison_holdout_snapshot = previous\n"
+               + body + "\n    return load_comparison_set, lambda: comparison_holdout_snapshot\n")
+    worker = Mock(return_value=started)
+    prompt = Mock(return_value=confirmed)
+    status = Mock()
+    epoch = [0]
+    env = dict(previous=previous, numeric_selection_epoch=epoch,
+               active_page="learning_data", learning_content="tab", export_operation_active=[False],
+               learning_tabs=SimpleNamespace(select=lambda: "tab"), comparison_busy=False,
+               comparison_status_hint=status, prepare_learning_file_dialog=lambda: True,
+               filedialog=SimpleNamespace(askopenfilename=lambda **_kw: "synthetic.spcompare.json"),
+               messagebox=SimpleNamespace(askokcancel=prompt), root=None, Path=Path,
+               load_comparison=lambda _path: load_comparison_bytes(data),
+               prepare_comparison_preview=prepare_comparison_preview,
+               summarize_comparison_dataset=summarize_comparison_dataset,
+               format_comparison_package_preview=lambda *_args: "synthetic preview",
+               start_comparison_worker=worker,
+               make_comparison_holdout_from_dataset=make_comparison_holdout_from_dataset)
+    exec(compile(wrapper, "<synthetic comparison load>", "exec"), env)
+    callback, snapshot = env["make_callbacks"]()
+    callback()
+    return snapshot(), epoch[0], worker, prompt, status
+
+
 class NumericSelectionTests(unittest.TestCase):
+    def test_loaded_comparison_protects_positions_after_numeric_zip_reload(self):
+        policy = PlayStyle()
+        for i in range(24):
+            policy.record(i / 8, float(i), 1.0, -1 if i % 2 else 1)
+        self.assertTrue(policy.train())
+        examples = tuple(replace(item, round_completed=True) for item in
+                         examples_from_rows(policy.recorded_samples(), "manual_keyboard"))
+        holdout = tuple(item.example_id for item in examples[12:])
+        dataset, _ = build_comparison_dataset(examples, holdout)
+        data = prepare_comparison_preview(dataset).data
+        snapshot, epoch, worker, prompt, _ = comparison_load_callback(data)
+        prompt.assert_called_once()
+        worker.assert_called_once()
+        self.assertIsNotNone(snapshot)
+        self.assertEqual(epoch, 1)
+
+        preview = prepare_package_preview(
+            policy, source_category="manual_keyboard", consent_scope="this_local_export_only",
+            sample_sources=("manual_keyboard",) * 24,
+        )
+        restored = load_learning_project_bytes(preview.data)
+        reloaded = examples_from_rows(restored.trained_samples(), restored.sample_sources)
+        self.assertTrue(all(item.round_completed is None for item in reloaded))
+        excluded = comparison_holdout_for_selection(reloaded, snapshot)
+        self.assertEqual(excluded, holdout)
+        with self.assertRaisesRegex(ValueError, "holdout"):
+            prepare_numeric_selection(restored.model, reloaded,
+                                      tuple(item.example_id for item in reloaded), excluded_ids=excluded)
+        allowed = tuple(item.example_id for item in reloaded[:12])
+        result = prepare_numeric_selection(restored.model, reloaded, allowed, excluded_ids=excluded)
+        self.assertEqual(load_learning_project_bytes(result.package.data).trained_samples(),
+                         restored.trained_samples()[:12])
+    def test_loaded_holdout_matches_all_positions_after_reorder_and_id_reuse(self):
+        policy = PlayStyle()
+        for i in range(24):
+            policy.record(i / 8, float(i), 1.0, -1 if i % 2 else 1)
+        self.assertTrue(policy.train())
+        examples = tuple(replace(item, round_completed=True) for item in
+                         examples_from_rows(policy.recorded_samples(), "manual_keyboard"))
+        dataset, _ = build_comparison_dataset(examples, (examples[0].example_id,))
+        snapshot, epoch, worker, prompt, _ = comparison_load_callback(
+            prepare_comparison_preview(dataset).data,
+        )
+        self.assertEqual(epoch, 1)
+        worker.assert_called_once()
+        self.assertIn("exclude its human holdout positions", prompt.call_args.args[1])
+
+        # The same position occurs twice after reordering and uses signed zero.
+        copy = PlayStyle()
+        rows = list(policy.recorded_samples()[1:])
+        rows.extend(((0, -0.0, 1, -1), (0, 0, 1.0, 1)))
+        for index, (_time, dx, dy, action) in enumerate(rows):
+            copy.record(index / 8, dx, dy, action)
+        self.assertTrue(copy.train())
+        current = examples_from_rows(copy.recorded_samples(), "manual_keyboard")
+        excluded = comparison_holdout_for_selection(current, snapshot)
+        self.assertEqual(excluded, tuple(item.example_id for item in current[-2:]))
+        with self.assertRaisesRegex(ValueError, "holdout"):
+            prepare_numeric_selection(copy, current,
+                                      tuple(item.example_id for item in current[:12]) + excluded,
+                                      excluded_ids=excluded)
+        allowed = tuple(item.example_id for item in current[:12])
+        self.assertEqual(prepare_numeric_selection(copy, current, allowed,
+                                                   excluded_ids=excluded).selected_count, 12)
+
+    def test_comparison_load_failure_or_cancel_keeps_previous_protection(self):
+        _policy, examples = fixture()
+        examples = tuple(replace(item, source_category="manual_keyboard", ai_mode=None,
+                                 round_completed=True) for item in examples)
+        dataset, _ = build_comparison_dataset(examples, (examples[-1].example_id,))
+        data = prepare_comparison_preview(dataset).data
+        previous = make_comparison_holdout(examples, (examples[-2].example_id,))
+        for payload, confirmed, started, worker_calls in (
+                (data, False, True, 0), (b"invalid", True, True, 0), (data, True, False, 1)):
+            with self.subTest(confirmed=confirmed, started=started, valid=payload == data):
+                snapshot, epoch, worker, _prompt, _status = comparison_load_callback(
+                    payload, confirmed=confirmed, started=started, previous=previous,
+                )
+                self.assertIs(snapshot, previous)
+                self.assertEqual(epoch, 0)
+                self.assertEqual(worker.call_count, worker_calls)
+
+    def test_current_comparison_requires_confirmation_current_context_and_start(self):
+        policy = PlayStyle()
+        for i in range(24):
+            policy.record(i / 8, float(i), 1.0, -1 if i % 2 else 1)
+        self.assertTrue(policy.train())
+        examples = tuple(replace(item, round_completed=True) for item in
+                         examples_from_rows(policy.recorded_samples(), "manual_keyboard"))
+        selected = (examples[-1].example_id,)
+        for options in (dict(confirmed=False), dict(current=False), dict(started=False)):
+            with self.subTest(options=options):
+                compare, snapshot = compare_callback(examples, selected, **options)
+                compare()
+                self.assertIsNone(snapshot())
+
+    def test_same_dataset_excludes_every_duplicate_position(self):
+        policy = PlayStyle()
+        for i in range(24):
+            policy.record(i / 8, -0.0 if i in (0, 23) else float(i), 1.0,
+                          -1 if i % 2 else 1)
+        self.assertTrue(policy.train())
+        examples = tuple(replace(item, round_completed=True) for item in
+                         examples_from_rows(policy.recorded_samples(), "manual_keyboard"))
+        selected = (examples[0].example_id,)
+        snapshot = make_comparison_holdout(examples, selected)
+        self.assertEqual(comparison_holdout_for_selection(examples, snapshot),
+                         (examples[0].example_id, examples[-1].example_id))
+
     def test_noncontiguous_reverse_selection_preserves_order_types_and_sources(self):
         policy, examples = fixture()
         original = policy.recorded_samples(), policy.trained_samples(), examples
@@ -136,8 +286,8 @@ class NumericSelectionTests(unittest.TestCase):
         compare, get_snapshot = compare_callback(examples, holdout)
         compare()
         snapshot = get_snapshot()
-        self.assertEqual(snapshot.identity, numeric_comparison_identity(examples))
-        self.assertEqual(snapshot.selected_ids, holdout)
+        self.assertEqual(snapshot.selected_ids, ())
+        self.assertEqual(comparison_holdout_for_selection(examples, snapshot), holdout)
 
         # Visual projects and quality revisions do not change numeric comparison identity.
         policy.teach_quality = {"unrelated": "synthetic"}
@@ -354,6 +504,32 @@ class ExportCallbackTests(unittest.TestCase):
         callback, writer, _, _ = self.setup_callback(confirmed=False)
         callback()
         writer.assert_not_called()
+
+    def test_confirmed_export_writes_exact_reviewed_bytes_without_holdout(self):
+        policy = PlayStyle()
+        for i in range(24):
+            policy.record(i / 8, float(i), 1.0, -1 if i % 2 else 1)
+        self.assertTrue(policy.train())
+        examples = tuple(replace(item, round_completed=True) for item in
+                         examples_from_rows(policy.recorded_samples(), "manual_keyboard"))
+        dataset, _ = build_comparison_dataset(examples, tuple(x.example_id for x in examples[12:]))
+        snapshot, _, _, _, _ = comparison_load_callback(prepare_comparison_preview(dataset).data)
+        before = policy.recorded_samples(), policy.trained_samples(), examples
+        selected = tuple(x.example_id for x in examples[:12])
+        callback, writer, prepare, _ = self.setup_callback(
+            selected=selected, examples=examples, snapshot=snapshot, policy=policy,
+        )
+        prepare.side_effect = prepare_numeric_selection
+        confirm = Mock(return_value=True)
+        callback.__globals__["format_numeric_selection_preview"] = format_numeric_selection_preview
+        callback.__globals__["confirm_scrolled_preview"] = confirm
+        callback()
+        writer.assert_called_once()
+        package = writer.call_args.args[0]
+        self.assertIn(package.sha256, confirm.call_args.args[-1])
+        restored = load_learning_project_bytes(package.data)
+        self.assertEqual(restored.trained_samples(), policy.trained_samples()[:12])
+        self.assertEqual((policy.recorded_samples(), policy.trained_samples(), examples), before)
 
     def test_comparison_guard_in_export_callback_after_unrelated_changes(self):
         policy = PlayStyle()

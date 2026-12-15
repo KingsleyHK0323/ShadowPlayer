@@ -1,5 +1,11 @@
 # Change Log
 
+## 2026-12-15 — Comparison holdout protection (#35 B38, development code only)
+
+- Apply the latest confirmed comparison's holdout positions to selected numeric exports, including after loading a comparison file and a learning ZIP.
+- Exclude all matching positions even when row IDs change or positions repeat. Keep the previous protection when confirmation or startup fails.
+- Invalidate older export previews when a comparison starts. The active model, review rows, strategy and original files remain unchanged. <!-- OpenAI-Codex -->
+
 ## 2026-12-15 — Explicit AI model selection (#35 B37, development code only)
 
 - Show **Any Free model** for the initial OpenRouter selection and send `openrouter/free` when selected. Leave other providers without a model until the user enters one.

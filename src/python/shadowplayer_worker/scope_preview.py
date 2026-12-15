@@ -4614,7 +4614,7 @@ def main(argv=None, *, _dpi_context_active=False):
         from .play_style import PlayStyle
         from .numeric_selection import (
             comparison_holdout_for_selection, format_numeric_selection_preview,
-            make_comparison_holdout, prepare_numeric_selection,
+            make_comparison_holdout_from_dataset, prepare_numeric_selection,
         )
         from .learning_package import (
             SOURCE_CATEGORIES, load_learning_project,
@@ -4685,7 +4685,7 @@ def main(argv=None, *, _dpi_context_active=False):
         from play_style import PlayStyle
         from numeric_selection import (
             comparison_holdout_for_selection, format_numeric_selection_preview,
-            make_comparison_holdout, prepare_numeric_selection,
+            make_comparison_holdout_from_dataset, prepare_numeric_selection,
         )
         from learning_package import (
             SOURCE_CATEGORIES, load_learning_project,
@@ -8052,8 +8052,22 @@ def main(argv=None, *, _dpi_context_active=False):
         )
         return True
 
-    def compare_selected_examples():
+    def start_comparison_with_holdout(dataset, summary, dataset_label, *, selected_snapshot=None):
         nonlocal comparison_holdout_snapshot
+        try:
+            holdout = make_comparison_holdout_from_dataset(dataset)
+        except (ValueError, TypeError, RuntimeError, MemoryError):
+            comparison_status_hint.set(
+                "The human holdout could not be verified. The previous export protection remains in place."
+            )
+            return False
+        if start_comparison_worker(dataset, summary, dataset_label, selected_snapshot=selected_snapshot) is not True:
+            return False
+        comparison_holdout_snapshot = holdout
+        numeric_selection_epoch[0] += 1
+        return True
+
+    def compare_selected_examples():
         if comparison_busy or export_operation_active[0]:
             comparison_status_hint.set("A comparison is already running. No second calculation was started.")
             return
@@ -8062,6 +8076,11 @@ def main(argv=None, *, _dpi_context_active=False):
             return
         if not prepare_learning_file_dialog():
             return
+        watch = {"watch_examples": True, "watch_numeric_selection": True}
+        context = capture_export_context(**watch)
+        if context is None:
+            comparison_status_hint.set("The current examples could not be verified. No comparison was started.")
+            return
         selected_ids = tuple(review_tree.selection())
         try:
             dataset, summary = build_comparison_dataset(review_examples, selected_ids)
@@ -8069,14 +8088,21 @@ def main(argv=None, *, _dpi_context_active=False):
             comparison_selection_hint.set(str(error))
             comparison_status_hint.set("Comparison was not run. " + str(error))
             return
-        try:
-            holdout = make_comparison_holdout(review_examples, selected_ids)
-        except (ValueError, TypeError, RuntimeError, MemoryError):
-            holdout = ()
-        if start_comparison_worker(
-                dataset, summary, "current reviewed examples", selected_snapshot=selected_ids):
-            comparison_holdout_snapshot = holdout
-            numeric_selection_epoch[0] += 1
+        if messagebox.askokcancel(
+                "Review human holdout comparison",
+                "Confirm to compare these rows and exclude their positions from selected numeric exports "
+                "for this app session. The active model, review rows and strategy remain unchanged.",
+                parent=root,
+        ) is not True:
+            comparison_status_hint.set("Comparison cancelled. The previous export protection remains in place.")
+            return
+        if (not export_context_is_current(watch, context)
+                or comparison_busy or export_operation_active[0]):
+            comparison_status_hint.set("The selection changed. The previous export protection remains in place.")
+            return
+        start_comparison_with_holdout(
+            dataset, summary, "current reviewed examples", selected_snapshot=selected_ids,
+        )
 
     @run_one_export_at_a_time
     def export_comparison_set():
@@ -8185,6 +8211,7 @@ def main(argv=None, *, _dpi_context_active=False):
             return
         if not prepare_learning_file_dialog():
             return
+        previous_epoch = numeric_selection_epoch[0]
         path = filedialog.askopenfilename(
             parent=root, title="Load an offline comparison set",
             filetypes=[("ShadowPlayer comparison data", "*.spcompare.json")],
@@ -8200,16 +8227,22 @@ def main(argv=None, *, _dpi_context_active=False):
         except (OSError, ValueError, TypeError, RuntimeError, MemoryError) as error:
             comparison_status_hint.set("Comparison data was rejected; active models and examples were unchanged. " + str(error))
             return
-        if not messagebox.askokcancel(
+        if messagebox.askokcancel(
                 "Review saved comparison data",
                 f"File: {Path(path).name}\n\n{preview_text}\n\n"
-                "Confirm to recalculate this saved dataset only. No model, sample, or strategy will be replaced. "
-                "Teaching and preview remain stopped or paused under the file-operation safety rules.",
+                "Confirm to recalculate this saved dataset and exclude its human holdout positions "
+                "from selected numeric exports for this app session. The active model, review rows, "
+                "strategy and original file remain unchanged. Teaching and preview remain stopped or paused.",
                 parent=root,
-        ):
+        ) is not True:
             comparison_status_hint.set("Saved comparison data was not evaluated; active models and examples were unchanged.")
             return
-        start_comparison_worker(dataset, summary, "saved comparison data")
+        if (active_page != "learning_data" or learning_tabs.select() != str(learning_content)
+                or comparison_busy or export_operation_active[0]
+                or numeric_selection_epoch[0] != previous_epoch):
+            comparison_status_hint.set("The workspace changed. The previous export protection remains in place.")
+            return
+        start_comparison_with_holdout(dataset, summary, "saved comparison data")
 
     def render_review_examples():
         if export_review_provenance.get():

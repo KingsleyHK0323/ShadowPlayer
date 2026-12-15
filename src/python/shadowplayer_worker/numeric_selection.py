@@ -10,10 +10,12 @@ import re
 import secrets
 
 if __package__:
+    from .learning_comparison import validate_comparison_dataset
     from .learning_package import load_learning_project_bytes, prepare_package_preview
     from .learning_review import aggregate_source_categories, review_provenance_for_export
     from .play_style import PlayStyle
 else:
+    from learning_comparison import validate_comparison_dataset
     from learning_package import load_learning_project_bytes, prepare_package_preview
     from learning_review import aggregate_source_categories, review_provenance_for_export
     from play_style import PlayStyle
@@ -115,6 +117,18 @@ def make_comparison_holdout(examples, selected_ids):
                              _holdout_seal(key, identity, selected_ids, positions))
 
 
+def make_comparison_holdout_from_dataset(dataset):
+    """Keep only keyed positions from a validated comparison, including loaded sets."""
+    validate_comparison_dataset(dataset)
+    rows = dataset.human_holdout_rows
+    if not 1 <= len(rows) <= PlayStyle.CAPACITY:
+        raise ValueError("The comparison has no verifiable human holdout.")
+    key = secrets.token_bytes(32)
+    positions = frozenset(_position_digest(key, item.row) for item in rows)
+    identity = hmac.digest(key, b"comparison-positions:" + b"".join(sorted(positions)), "sha256").hex()
+    return ComparisonHoldout(identity, (), key, positions, _holdout_seal(key, identity, (), positions))
+
+
 def comparison_holdout_for_selection(examples, snapshot):
     """Exclude current rows at the last comparison's holdout positions."""
     if snapshot is None:
@@ -128,22 +142,17 @@ def comparison_holdout_for_selection(examples, snapshot):
             or type(snapshot.positions) is not frozenset or not snapshot.positions
             or len(snapshot.positions) > PlayStyle.CAPACITY
             or any(type(value) is not bytes or len(value) != 32 for value in snapshot.positions)
-            or type(snapshot.selected_ids) is not tuple or not snapshot.selected_ids
+            or type(snapshot.selected_ids) is not tuple
             or len(snapshot.selected_ids) > PlayStyle.CAPACITY
-            or len(snapshot.positions) > len(snapshot.selected_ids)
+            or (snapshot.selected_ids and len(snapshot.positions) > len(snapshot.selected_ids))
             or any(not _valid_id(value) for value in snapshot.selected_ids)
             or len(set(snapshot.selected_ids)) != len(snapshot.selected_ids)
             or not hmac.compare_digest(snapshot.seal, _holdout_seal(
                 snapshot.key, snapshot.identity, snapshot.selected_ids, snapshot.positions))):
         raise ValueError(message)
     try:
-        current = numeric_comparison_identity(examples)
-        ids = {item.example_id for item in examples}
-        if current == snapshot.identity:
-            if not set(snapshot.selected_ids) <= ids:
-                raise ValueError(message)
-            return snapshot.selected_ids
-        # A changed dataset may reuse IDs. Only positions can carry the exclusion.
+        numeric_comparison_identity(examples)
+        # IDs can be reused or shared positions can occur in any dataset.
         return tuple(item.example_id for item in examples
                      if _position_digest(snapshot.key, item.row) in snapshot.positions)
     except (ValueError, TypeError, AttributeError, OverflowError) as exc:

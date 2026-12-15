@@ -161,6 +161,8 @@ In **Game Monitor**, select one already authorized window and choose **Use curre
 
 In **Learning data**, select rows in **Review local examples** and choose **Export selected examples…**. Review the counts, sources, one reload prediction, ZIP entries, size and SHA-256 before confirming. The copy uses the selected rows in their original order. It requires at least 12 examples and two distinct actions. The latest comparison excludes its holdout positions for the current app session. If the data changes, rows at those positions remain excluded even when their IDs change. Data with no matching positions can be selected. If the positions cannot be checked, select current holdout rows and run the comparison again.
 
+After you confirm a comparison and it starts successfully, its human holdout positions replace the session's selected-export exclusions. The exclusions follow matching positions across ZIP reloads and row IDs. They remain in effect if the comparison later cannot produce a report. Cancelling or failing before startup keeps the previous exclusions. The model, review rows, strategy and original files remain unchanged.
+
 The copy contains a separate PlayStyle model and per-row source categories. It excludes Temporal, visual projects, logs and unselected rows. Round status and AI mode are not stored in this ZIP. A selection may cover only part of a round. The active model and imitation strategy remain unchanged. Choose a new file name. Existing files are preserved.
 
 <!-- OpenAI-Codex -->
