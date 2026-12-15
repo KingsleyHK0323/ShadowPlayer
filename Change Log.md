@@ -1,5 +1,11 @@
 # Change Log
 
+## 2026-12-15 — Teach round observation review (#35 B28, development code only)
+
+- Add read-only navigation for direction changes, direct reversals and zero observations in the existing supplementary Teach review. Show original row numbers, sources, elapsed time and position changes.
+- Keep segment boundaries and source changes visible. Explain the limits of older zero values and observation spacing. Confirm the entire round regardless of the current filter.
+- Render bounded rows in cancellable batches and retain the existing append, compare, discard and temporal choices. Synthetic offline checks cover the review. Windows rendering and real input remain unverified. <!-- OpenAI-Codex -->
+
 ## 2026-12-15 — Read-only result locations (#35 B27, development code only)
 
 - Add a local location preview for one selected screen review region or verified AI vision observation. Show source pixel bounds and the applicable review status. Use a temporary masked copy with a closer view for small regions.

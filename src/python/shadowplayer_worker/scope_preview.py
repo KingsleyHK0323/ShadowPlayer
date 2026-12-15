@@ -36,9 +36,11 @@ if __name__ == "__main__" and not __package__:
 
 if __package__:
     from .secret_redaction import redact_configured_secrets
+    from .teach_review import filter_teach_review, navigate_teach_review, review_teach_rows
     from .verified_storage import write_verified_exclusive
 else:
     from secret_redaction import redact_configured_secrets
+    from teach_review import filter_teach_review, navigate_teach_review, review_teach_rows
     from verified_storage import write_verified_exclusive
 
 ANALYSIS_SIZE = (480, 300)
@@ -296,6 +298,178 @@ def _practice_teach_handoff_kind(outcome, result, *, phase, steps,
             and type(sources) is tuple and len(sources) == 18):
         return "miss"
     return None
+
+
+_TEACH_REVIEW_SOURCES = {
+    "manual_keyboard": "Keyboard",
+    "manual_pointer": "Pointer",
+    "manual_game_controller": "Game controller",
+    "mixed": "Mixed sources",
+}
+
+
+def _teach_review_action(action):
+    if type(action) is int:
+        return {-1: "Left (integer)", 0: "Zero (integer)", 1: "Right (integer)"}[action]
+    direction = "Left" if action < 0 else "Right" if action > 0 else "Zero"
+    return f"{direction} ({abs(action):.6g}, continuous)"
+
+
+def _teach_review_detail(review, index):
+    row = review.rows[index]
+    lines = [
+        f"Original row {index + 1} of {len(review.rows)}. "
+        f"Time {row.timestamp:.6f} s. Position {row.dx:.3f}, {row.dy:.3f} px.",
+        f"{_teach_review_action(row.action)}. Source {_TEACH_REVIEW_SOURCES[row.source]}.",
+    ]
+    if row.previous_index is None:
+        lines.append("There is no previous observation.")
+    else:
+        previous = review.rows[row.previous_index]
+        lines.append(
+            f"Previous row {previous.index + 1} was {_teach_review_action(previous.action)} "
+            f"from {_TEACH_REVIEW_SOURCES[previous.source]}. "
+            f"Its time was {previous.timestamp:.6f} s and its position was "
+            f"{previous.dx:.3f}, {previous.dy:.3f} px. "
+            f"The observations are {row.elapsed_ms:.3f} ms apart."
+        )
+        if row.segment_start:
+            lines.append("A skipped interval starts a new segment. No movement change is inferred.")
+        else:
+            lines.append(f"Position change {row.delta_dx:+.3f}, {row.delta_dy:+.3f} px.")
+    if row.source_changed:
+        lines.append("The recorded source changed. Device movement cannot be inferred.")
+    if row.reversal:
+        lines.append("Adjacent observations have opposite nonzero directions.")
+    elif row.direction_changed:
+        lines.append("The observed direction changed.")
+    elif row.magnitude_changed:
+        lines.append("The continuous amount changed in the same direction.")
+    if row.entered_zero:
+        lines.append("The observation entered a zero interval.")
+    elif row.left_zero:
+        lines.append("The observation left a zero interval.")
+    return "\n".join(lines)
+
+
+class TeachReviewTable:
+    """Render a bounded review in cancellable batches without owning learning data."""
+
+    def __init__(self, review, tree, *, after, cancel, is_current, on_detail, on_count):
+        self.review = review
+        self.tree = tree
+        self.after = after
+        self.cancel = cancel
+        self.is_current = is_current
+        self.on_detail = on_detail
+        self.on_count = on_count
+        self.indices = ()
+        self.visible = set()
+        self.generation = 0
+        self.timer = None
+        self.closed = False
+        self.wanted = None
+
+    def _valid(self, generation):
+        try:
+            return not self.closed and generation == self.generation and self.is_current()
+        except Exception:
+            return False
+
+    def _cancel_timer(self):
+        if self.timer is not None:
+            try:
+                self.cancel(self.timer)
+            except Exception:
+                pass
+            self.timer = None
+
+    def close(self):
+        self.closed = True
+        self.generation += 1
+        self._cancel_timer()
+        self.wanted = None
+        self.visible.clear()
+
+    def invalidate(self):
+        self.close()
+        try:
+            children = self.tree.get_children()
+            if children:
+                self.tree.delete(*children)
+            self.on_detail("")
+            self.on_count("This review is no longer available.")
+        except Exception:
+            pass
+
+    def set_filter(self, view="all", source=None):
+        if not self._valid(self.generation):
+            self.invalidate()
+            return
+        indices = filter_teach_review(self.review, view=view, source=source)
+        self.generation += 1
+        self._cancel_timer()
+        self.indices = indices
+        self.visible = set(indices)
+        self.wanted = indices[0] if indices else None
+        children = self.tree.get_children()
+        if children:
+            self.tree.delete(*children)
+        self.on_detail("")
+        self.on_count(f"Showing {len(indices)} of {len(self.review.rows)} original rows.")
+        self._render(self.generation, 0)
+
+    def _render(self, generation, start):
+        if not self._valid(generation):
+            if generation == self.generation:
+                self.invalidate()
+            return
+        self.timer = None
+        end = min(start + 64, len(self.indices))
+        for index in self.indices[start:end]:
+            row = self.review.rows[index]
+            self.tree.insert("", "end", iid=f"row-{index + 1}", values=(
+                index + 1, f"{row.timestamp:.6f}", _teach_review_action(row.action),
+                f"{row.dx:.3f}", f"{row.dy:.3f}", _TEACH_REVIEW_SOURCES[row.source],
+                "Segment start" if row.segment_start else "Reversal" if row.reversal
+                else "Direction changed" if row.direction_changed else "Amount changed"
+                if row.magnitude_changed else "",
+            ))
+            if index == self.wanted:
+                self._select(index)
+                self.wanted = None
+        if end < len(self.indices):
+            self.timer = self.after(1, lambda: self._render(generation, end))
+
+    def _select(self, index):
+        iid = f"row-{index + 1}"
+        self.tree.selection_set(iid)
+        self.tree.see(iid)
+        self.on_detail(_teach_review_detail(self.review, index))
+
+    def selection_changed(self):
+        if not self._valid(self.generation):
+            self.invalidate()
+            return
+        selected = self.tree.selection()
+        try:
+            index = int(selected[0].removeprefix("row-")) - 1 if selected else -1
+        except (ValueError, AttributeError):
+            index = -1
+        self.on_detail(_teach_review_detail(self.review, index) if index in self.visible else "")
+
+    def navigate(self, step):
+        if not self._valid(self.generation):
+            self.invalidate()
+            return
+        selected = self.tree.selection()
+        current = int(selected[0][4:]) - 1 if selected else None
+        index = navigate_teach_review(self.indices, current, step)
+        if index is not None:
+            if self.tree.exists(f"row-{index + 1}"):
+                self._select(index)
+            else:
+                self.wanted = index
 
 
 def format_teach_round_outcome(outcome, *, practice_miss=False):
@@ -6647,29 +6821,77 @@ def main(argv=None, *, _dpi_context_active=False):
         teach_round_dialog = dialog
         dialog.title("Review supplementary Teach round")
         dialog.geometry("940x650")
-        dialog.minsize(620, 420)
+        dialog.minsize(420, 340)
         dialog.transient(root)
-        body = ttk.Frame(dialog, padding=12)
-        body.pack(fill="both", expand=True)
+        shell = ttk.Frame(dialog, padding=8)
+        shell.pack(fill="both", expand=True)
+        shell.columnconfigure(0, weight=1)
+        shell.rowconfigure(0, weight=1)
+        viewport = tk.Canvas(shell, highlightthickness=0, takefocus=True)
+        viewport.grid(row=0, column=0, sticky="nsew")
+        scroll_y = ttk.Scrollbar(shell, orient="vertical", command=viewport.yview)
+        scroll_x = ttk.Scrollbar(shell, orient="horizontal", command=viewport.xview)
+        scroll_y.grid(row=0, column=1, sticky="ns")
+        scroll_x.grid(row=1, column=0, sticky="ew")
+        viewport.configure(yscrollcommand=scroll_y.set, xscrollcommand=scroll_x.set)
+        body = ttk.Frame(viewport, padding=8)
+        body_window = viewport.create_window(0, 0, window=body, anchor="nw")
+        body.bind("<Configure>", lambda event: viewport.configure(scrollregion=viewport.bbox("all")))
+        viewport.bind("<Configure>", lambda event: viewport.itemconfigure(
+            body_window, width=max(400, event.width),
+        ))
+        viewport.bind("<Prior>", lambda event: (viewport.yview_scroll(-1, "pages"), "break")[1])
+        viewport.bind("<Next>", lambda event: (viewport.yview_scroll(1, "pages"), "break")[1])
+        def reveal_review_focus(event):
+            widget = event.widget
+            ancestor = widget
+            while ancestor is not None and ancestor is not body:
+                ancestor = getattr(ancestor, "master", None)
+            if ancestor is not body:
+                return
+            top = widget.winfo_rooty() - body.winfo_rooty()
+            bottom = top + widget.winfo_height()
+            visible_top = viewport.canvasy(0)
+            visible_bottom = viewport.canvasy(viewport.winfo_height())
+            height = max(1, body.winfo_height())
+            if top < visible_top:
+                viewport.yview_moveto(max(0, top) / height)
+            elif bottom > visible_bottom:
+                viewport.yview_moveto(max(0, bottom - viewport.winfo_height()) / height)
+
+        dialog.bind("<FocusIn>", reveal_review_focus, add="+")
         body.columnconfigure(0, weight=1)
-        body.rowconfigure(2, weight=1)
-        ttk.Label(body, textvariable=teach_round_status, wraplength=880,
+        ttk.Label(body, textvariable=teach_round_status, wraplength=400,
                   justify="left").grid(row=0, column=0, sticky="ew", pady=(0, 5))
-        ttk.Label(body, textvariable=teach_round_preview, wraplength=880,
+        ttk.Label(body, textvariable=teach_round_preview, wraplength=400,
                   justify="left").grid(row=1, column=0, sticky="ew", pady=(0, 7))
+        filters = ttk.Frame(body)
+        filters.grid(row=2, column=0, sticky="ew", pady=(0, 5))
+        filters.columnconfigure(0, weight=1)
+        filters.columnconfigure(1, weight=1)
+        view_choice = ttk.Combobox(filters, state="readonly", values=(
+            "All rows", "Direction changes", "Direct reversals", "Zero starts", "Zero rows",
+        ), width=17)
+        view_choice.current(0)
+        view_choice.grid(row=0, column=0, sticky="ew", padx=(0, 4))
+        source_choice = ttk.Combobox(filters, state="readonly", values=(
+            "All sources", "Keyboard", "Pointer", "Game controller", "Mixed sources",
+        ), width=17)
+        source_choice.current(0)
+        source_choice.grid(row=0, column=1, sticky="ew")
         rows_frame = ttk.Frame(body)
-        rows_frame.grid(row=2, column=0, sticky="nsew")
+        rows_frame.grid(row=3, column=0, sticky="nsew")
         rows_frame.columnconfigure(0, weight=1)
         rows_frame.rowconfigure(0, weight=1)
         tree = ttk.Treeview(
-            rows_frame, columns=("time", "dx", "dy", "action", "source"),
-            show="headings", height=12,
+            rows_frame, columns=("index", "time", "action", "dx", "dy", "source", "change"),
+            show="headings", height=8, selectmode="browse",
         )
         for column, title, width in (
-            ("time", "Round time (s)", 130),
-            ("dx", "dx", 110), ("dy", "dy", 110),
+            ("index", "Original row", 90), ("time", "Round time (s)", 130),
+            ("dx", "X (px)", 90), ("dy", "Y (px)", 90),
             ("action", "Recorded action", 160),
-            ("source", "Input source(s)", 220),
+            ("source", "Input source", 140), ("change", "Observation", 150),
         ):
             tree.heading(column, text=title)
             tree.column(column, width=width, anchor="w", stretch=column in ("action", "source"))
@@ -6679,16 +6901,51 @@ def main(argv=None, *, _dpi_context_active=False):
         tree.grid(row=0, column=0, sticky="nsew")
         vertical.grid(row=0, column=1, sticky="ns")
         horizontal.grid(row=1, column=0, sticky="ew")
-        for index, (row, source) in enumerate(zip(outcome.rows, outcome.sample_sources), start=1):
-            timestamp, dx, dy, action = row
-            action_text = (
-                { -1: "left", 0: "neutral", 1: "right" }[action]
-                if type(action) is int else f"continuous {action:.6g}"
+        count_label = ttk.Label(body, wraplength=400, justify="left")
+        count_label.grid(row=4, column=0, sticky="ew", pady=(4, 2))
+        detail_label = ttk.Label(body, wraplength=400, justify="left")
+        detail_label.grid(row=5, column=0, sticky="ew", pady=(2, 5))
+        navigation = ttk.Frame(body)
+        navigation.grid(row=6, column=0, sticky="ew", pady=(2, 5))
+        try:
+            review = review_teach_rows(
+                outcome.rows, outcome.sample_sources, segment_starts=outcome.segment_starts,
             )
-            tree.insert(
-                "", "end", iid=f"row-{index}",
-                values=(f"{timestamp:.6f}", f"{dx:.3f}", f"{dy:.3f}", action_text, source),
+        except ValueError:
+            review = review_teach_rows((), ())
+            count_label.configure(text="These observations cannot be displayed safely.")
+        table = TeachReviewTable(
+            review, tree, after=dialog.after, cancel=dialog.after_cancel,
+            is_current=lambda: (teach_round_dialog is dialog and pending_teach_outcome is outcome
+                                and active_page == "teach"
+                                and bool(dialog.winfo_exists())),
+            on_detail=lambda text: detail_label.configure(text=text),
+            on_count=lambda text: count_label.configure(
+                text=(text + f" Direction changes {len(review.direction_indices)}. "
+                      f"Direct reversals {len(review.reversal_indices)}. "
+                      f"Zero starts {len(review.zero_start_indices)}. "
+                      f"Same-direction amount changes {review.magnitude_change_count}.")
+            ),
+        )
+        def apply_review_filter(event=None):
+            views = ("all", "direction_changes", "reversals", "zero_starts", "zeros")
+            sources = (None, "manual_keyboard", "manual_pointer", "manual_game_controller", "mixed")
+            table.set_filter(views[view_choice.current()], sources[source_choice.current()])
+
+        view_choice.bind("<<ComboboxSelected>>", apply_review_filter)
+        source_choice.bind("<<ComboboxSelected>>", apply_review_filter)
+        tree.bind("<<TreeviewSelect>>", lambda event: table.selection_changed())
+        dialog.bind("<Destroy>", lambda event: table.close() if event.widget is dialog else None, add="+")
+        navigation.columnconfigure(0, weight=1)
+        navigation.columnconfigure(1, weight=1)
+        for column, (label, step) in enumerate((("Previous shown row", -1), ("Next shown row", 1))):
+            ttk.Button(navigation, text=label, command=lambda n=step: table.navigate(n)).grid(
+                row=0, column=column, sticky="ew", padx=2, pady=2,
             )
+        ttk.Button(navigation, text="Show all rows", command=lambda: (
+            view_choice.current(0), source_choice.current(0), apply_review_filter(),
+        )).grid(row=1, column=0, columnspan=2, sticky="ew", padx=2, pady=2)
+        apply_review_filter()
         quality_text = "Round quality metrics are unavailable."
         if outcome.omitted_count:
             quality_text = (
@@ -6702,27 +6959,48 @@ def main(argv=None, *, _dpi_context_active=False):
                 quality_text = format_quality_summary(dict(outcome.quality))
             except (TypeError, ValueError):
                 pass
-        ttk.Label(body, text=quality_text, wraplength=880,
-                  justify="left").grid(row=3, column=0, sticky="ew", pady=(6, 2))
+        ttk.Label(body, text=quality_text, wraplength=400,
+                  justify="left").grid(row=7, column=0, sticky="ew", pady=(6, 2))
+        ttk.Label(
+            body, wraplength=400, justify="left",
+            text=("Direction changes use adjacent observations in the original order. "
+                  "A direct reversal needs two opposite nonzero directions. "
+                  "Zero in older data may include an uncertain interval. "
+                  "Time between observations does not measure a held key."),
+        ).grid(row=8, column=0, sticky="ew", pady=(2, 5))
+        review_state = (
+            "This round was interrupted and can only be inspected."
+            if not outcome.completed else
+            "No learning rows are available to submit."
+            if not outcome.rows else
+            "This round is out of date and can only be inspected."
+            if pending_teach_stale else
+            "This completed round is pending your review."
+        )
+        ttk.Label(body, text=review_state, wraplength=400, justify="left").grid(
+            row=9, column=0, sticky="ew", pady=(2, 5),
+        )
         temporal_choice_displayed = run_teach_round_ui_update(
             lambda: teach_round_temporal_choice.set(teach_round_temporal_selected),
         )
         temporal_checkbox = ttk.Checkbutton(
             body,
-            text="Explicitly add this round as a new temporal segment (discrete actions only)",
+            text="Include a new temporal segment for discrete actions",
             variable=teach_round_temporal_choice,
             command=lambda item=outcome, owner=dialog:
                 refresh_teach_supplement_candidate(item, owner),
         )
-        temporal_checkbox.grid(row=4, column=0, sticky="w", pady=(4, 2))
-        controls = ttk.Frame(body)
-        controls.grid(row=5, column=0, sticky="ew", pady=(8, 0))
+        temporal_checkbox.grid(row=10, column=0, sticky="w", pady=(4, 2))
+        controls = ttk.Frame(shell)
+        controls.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+        controls.columnconfigure(0, weight=1)
+        controls.columnconfigure(1, weight=1)
         teach_round_comparison_button = ttk.Button(
             controls, text="Compare with existing model…",
             command=lambda item=outcome, owner=dialog:
                 compare_pending_teach_round(item, owner), state="disabled",
         )
-        teach_round_comparison_button.pack(side="left", padx=(0, 6))
+        teach_round_comparison_button.grid(row=0, column=0, sticky="ew", padx=2, pady=2)
         teach_round_commit_button = ttk.Button(
             controls,
             text=("Confirm append" if outcome.completed and outcome.rows
@@ -6731,16 +7009,28 @@ def main(argv=None, *, _dpi_context_active=False):
             command=lambda item=outcome, owner=dialog:
                 confirm_teach_supplement_append(item, owner), state="disabled",
         )
-        teach_round_commit_button.pack(side="left", padx=(0, 6))
-        ttk.Button(
+        teach_round_commit_button.grid(row=0, column=1, sticky="ew", padx=2, pady=2)
+        discard_button = ttk.Button(
             controls, text="Discard pending round…",
             command=lambda item=outcome, owner=dialog:
                 discard_teach_supplement(item, owner),
-        ).pack(side="left", padx=6)
-        ttk.Button(
+        )
+        discard_button.grid(row=1, column=0, sticky="ew", padx=2, pady=2)
+        close_button = ttk.Button(
             controls, text="Close",
             command=lambda owner=dialog: close_teach_round_dialog(owner),
-        ).pack(side="right")
+        )
+        close_button.grid(row=1, column=1, sticky="ew", padx=2, pady=2)
+        def arrange_review_buttons(event):
+            if event.widget is not controls:
+                return
+            buttons = (teach_round_comparison_button, teach_round_commit_button,
+                       discard_button, close_button)
+            columns = 1 if event.width < 560 else 2
+            for index, button in enumerate(buttons):
+                button.grid_configure(row=index // columns, column=index % columns)
+
+        controls.bind("<Configure>", arrange_review_buttons)
 
         if not outcome.completed or not outcome.rows or pending_teach_stale or not temporal_choice_displayed:
             temporal_checkbox.configure(state="disabled")
@@ -6748,6 +7038,12 @@ def main(argv=None, *, _dpi_context_active=False):
             plan = prepare_teach_round_candidate()
             if plan is not None and plan.committable and not pending_teach_stale:
                 teach_round_commit_button.configure(state="normal")
+            elif (len(outcome.rows) + current_teach_round_state().play_style.sample_count
+                  > PlayStyle.CAPACITY):
+                ttk.Label(
+                    body, text="The model has insufficient capacity for the whole round. The round can still be inspected or discarded.",
+                    wraplength=400, justify="left",
+                ).grid(row=11, column=0, sticky="ew", pady=(4, 2))
         dialog.protocol(
             "WM_DELETE_WINDOW", lambda owner=dialog: close_teach_round_dialog(owner),
         )
@@ -6864,7 +7160,8 @@ def main(argv=None, *, _dpi_context_active=False):
             preview = format_teach_append_preview(current_teach_round_state(), plan)
             confirmed = messagebox.askokcancel(
                 "Confirm supplementary Teach append",
-                preview
+                f"Review the entire round of {len(outcome.rows)} rows before confirming. "
+                "The current table filter does not change the rows included.\n\n" + preview
                 + "\n\nConfirm to add these rows to the current local model. "
                 "The selected imitation strategy will not change. The new temporal segment is included only if you explicitly selected it.",
                 parent=root,

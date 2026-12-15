@@ -135,6 +135,14 @@ In **Game Monitor**, select one already authorized window and choose **Use curre
 
 <!-- OpenAI-Codex -->
 
+#### Review a supplementary Teach round
+
+Open the pending round in **Teach** to inspect its original rows. Use the view and source selectors to find direction changes, direct reversals or zero observations. Use **Previous shown row**, **Next shown row** and **Show all rows** to navigate. The detail below the table compares the selected observation with its original predecessor. A segment boundary prevents movement comparisons across a skipped interval.
+
+Direction changes use adjacent observed signs. A direct reversal requires opposite nonzero signs. Continuous amounts can change without a direction change. Older zero values can include uncertain intervals, and observation spacing does not show how long a key was held. Mixed sources do not identify a single device.
+
+Review the whole completed round before comparing or confirming an append. Filters affect the displayed rows only. Interrupted and stale rounds remain available for inspection or discard. Capacity can prevent appending a whole round. The temporal option requires explicit selection. This review does not replay input or train the model by itself. <!-- OpenAI-Codex -->
+
 #### Locate a reviewed result
 
 In **Game Monitor**, select one row under the local screen review results and choose **Locate on frame**. For a verified vision response, select a Text or Event observation beside the AI result and use the same button. The AI assist page also provides this preview. Choose **Close preview** when finished. The outline appears only on a temporary, read-only copy of the current paused, authorized frame. Small regions may use a closer view. The pixel coordinates refer to the original selected frame.

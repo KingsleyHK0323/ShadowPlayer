@@ -5451,6 +5451,107 @@ class ObservationLocationCallbackTests(unittest.TestCase):
             self.assertEqual(frame.getpixel((0, 0)), (0, 0, 255))
 
 
+class TeachReviewTableTests(unittest.TestCase):
+    """Exercise the real table controller with synthetic widgets and scheduling."""
+
+    class Tree:
+        def __init__(self):
+            self.rows = {}
+            self.selected = ()
+
+        def get_children(self):
+            return tuple(self.rows)
+
+        def delete(self, *items):
+            for item in items:
+                del self.rows[item]
+            self.selected = ()
+
+        def insert(self, parent, position, *, iid, values):
+            if iid in self.rows:
+                raise AssertionError("Duplicate row")
+            self.rows[iid] = values
+
+        def selection(self):
+            return self.selected
+
+        def selection_set(self, iid):
+            assert iid in self.rows
+            self.selected = (iid,)
+
+        def exists(self, iid):
+            return iid in self.rows
+
+        def see(self, iid):
+            assert iid in self.rows
+
+    def make_table(self, count=2048):
+        from shadowplayer_worker.teach_review import review_teach_rows
+        rows = tuple((i / 10, i % 40, 20, (-1, 0, 1)[i % 3]) for i in range(count))
+        review = review_teach_rows(rows, ("manual_keyboard",) * count)
+        tree, timers, details, counts = self.Tree(), {}, [], []
+        state = {"current": True, "serial": 0}
+
+        def after(delay, callback):
+            state["serial"] += 1
+            timers[state["serial"]] = callback
+            return state["serial"]
+
+        table = scope_module.TeachReviewTable(
+            review, tree, after=after, cancel=lambda token: timers.pop(token, None),
+            is_current=lambda: state["current"], on_detail=details.append, on_count=counts.append,
+        )
+        return table, tree, timers, details, counts, state
+
+    def test_batched_filter_navigation_and_original_neighbour(self):
+        table, tree, timers, details, counts, _ = self.make_table()
+        table.set_filter()
+        self.assertEqual(len(tree.rows), 64)
+        self.assertEqual(counts[-1], "Showing 2048 of 2048 original rows.")
+        old_callback = next(iter(timers.values()))
+        table.set_filter("reversals", "manual_keyboard")
+        old_callback()
+        while timers:
+            token = next(iter(timers))
+            timers.pop(token)()
+        self.assertEqual(len(tree.rows), len(table.indices))
+        self.assertTrue(all(table.review.rows[i].reversal for i in table.indices))
+        table.navigate(1)
+        self.assertIn("Previous row", details[-1])
+        self.assertIn("observations are", details[-1])
+        self.assertEqual(tree.selected, ("row-7",))
+        table.set_filter("zero_starts", "manual_pointer")
+        self.assertFalse(tree.rows)
+        self.assertEqual(details[-1], "")
+        self.assertEqual(counts[-1], "Showing 0 of 2048 original rows.")
+
+    def test_close_and_replacement_reject_delayed_render(self):
+        table, tree, timers, details, _, state = self.make_table()
+        table.set_filter()
+        callback = next(iter(timers.values()))
+        state["current"] = False
+        callback()
+        self.assertTrue(table.closed)
+        self.assertFalse(tree.rows)
+        self.assertEqual(details[-1], "")
+        table.close()
+        callback()
+        self.assertFalse(tree.rows)
+        self.assertFalse(timers)
+
+    def test_segment_detail_and_typed_zero(self):
+        from shadowplayer_worker.teach_review import review_teach_rows
+        review = review_teach_rows(
+            ((0, 0, 1, 0), (0.1, 4, 2, -0.0), (0.2, 5, 3, -0.5)),
+            ("manual_keyboard", "manual_pointer", "mixed"), segment_starts=(0, 2),
+        )
+        self.assertIn("Zero (integer)", scope_module._teach_review_detail(review, 0))
+        self.assertIn("continuous", scope_module._teach_review_detail(review, 1))
+        detail = scope_module._teach_review_detail(review, 2)
+        self.assertIn("new segment", detail)
+        self.assertNotIn("Position change", detail)
+
+
 if __name__ == "__main__":
     unittest.main()
 
