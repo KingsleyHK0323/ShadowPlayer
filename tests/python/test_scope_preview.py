@@ -4735,6 +4735,61 @@ class ScopeTests(unittest.TestCase):
         self.assertIsNone(history._frame)
         self.assertIsNone(env["numeric_reading_ticket"][0])
 
+    def test_config_edit_discards_reading_frame_and_rejects_late_updates(self):
+        # Exercise the actual cleanup callbacks with synthetic frame substitutes.
+        # OpenAI-Codex
+        path = Path(__file__).resolve().parents[2] / "src/python/shadowplayer_worker/scope_preview.py"
+        module = ast.parse(path.read_text(encoding="utf-8"))
+        main = next(n for n in module.body if isinstance(n, ast.FunctionDef) and n.name == "main")
+        configure = next(n for n in main.body if isinstance(n, ast.FunctionDef) and n.name == "configure_ai")
+        functions = []
+        for parent, name in ((main, "clear_numeric_reading"), (main, "clear_reading_baseline"),
+                             (configure, "invalidate_config_edit")):
+            node = next(n for n in parent.body if isinstance(n, ast.FunctionDef) and n.name == name)
+            node.body = [ast.copy_location(ast.Global(names=n.names), n)
+                         if isinstance(n, ast.Nonlocal) else n for n in node.body]
+            functions.append(node)
+
+        class Frame:
+            def __init__(self, pixels):
+                self.pixels = pixels
+                self.closed = False
+
+            def close(self):
+                self.closed = True
+                self.pixels = None
+
+        first = Frame((10, 20, 30))
+        scope = ("authorized region",)
+        env = dict(
+            reading_baseline=first, reading_baseline_scope=scope,
+            reading_baseline_frame_id=1, reading_baseline_captured_at_ms=10,
+            reading_baseline_revision=4, numeric_reading_revision=[0],
+            numeric_reading_expiry=[None], numeric_reading_ticket=[None],
+            numeric_reading_session=Mock(), numeric_history_text=SimpleNamespace(set=Mock()),
+            ai_config=object(), ai_config_label=SimpleNamespace(set=Mock()),
+            invalidate_analysis=Mock(), status=SimpleNamespace(set=Mock()),
+        )
+        exec(compile(ast.fix_missing_locations(ast.Module(body=functions, type_ignores=[])),
+                     str(path), "exec"), env)
+        self.assertIs(_ai_reading_baseline_for_request(first, scope, scope, 1, 2, 10, 20), first)
+        env["invalidate_config_edit"]("Configuration changed.")
+        self.assertTrue(first.closed)
+        self.assertIsNone(env["reading_baseline"])
+        self.assertIsNone(env["reading_baseline_scope"])
+        self.assertIsNone(env["reading_baseline_frame_id"])
+        self.assertIsNone(env["reading_baseline_captured_at_ms"])
+        self.assertIsNone(_ai_reading_baseline_for_request(
+            env["reading_baseline"], env["reading_baseline_scope"], scope, 1, 2, 10, 20,
+        ))
+        self.assertFalse(_ai_reading_baseline_update_is_current(
+            scope, scope, 1, 1, 10, 10, 4, env["reading_baseline_revision"],
+            request_had_manual_reference=False, manual_reference_present=False,
+        ))
+        env["invalidate_analysis"].assert_called_once()
+        fresh = Frame((40, 50, 60))
+        self.assertIs(_ai_reading_baseline_for_request(fresh, scope, scope, 2, 3, 20, 30), fresh)
+
     def test_ai_key_manager_model_choices_are_session_scoped_and_explicit(self):
         from shadowplayer_worker.ai_assist import (
             OPENROUTER_FREE_LABEL, PROVIDER_LABELS, ProviderConfig, ProviderError,
@@ -4823,7 +4878,7 @@ class ScopeTests(unittest.TestCase):
             ProviderConfig=ProviderConfig, ProviderError=ProviderError, provider_defaults=provider_defaults,
             default_model_selection=default_model_selection, model_selection_display=model_selection_display,
             model_selection_value=model_selection_value, provider_supports_vision=provider_supports_vision,
-            invalidate_analysis=Mock(), clear_numeric_reading=Mock(),
+            invalidate_analysis=Mock(), clear_reading_baseline=Mock(),
             ai_config_label=FakeVar(), status=FakeVar(),
             messagebox=SimpleNamespace(showerror=Mock()),
         )

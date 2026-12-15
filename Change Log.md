@@ -1,5 +1,9 @@
 # Change Log
 
+## 2026-12-15 — Scope Reading baseline cleanup (#35 B42, development code only)
+
+- Clear the previous masked frame and invalidate pending comparisons when AI settings change. The next confirmed reading starts a new local comparison. <!-- OpenAI-Codex -->
+
 ## 2026-12-15 — Supplementary Teach selection and comparison (#35 B41, development code only)
 
 - Accept verified local supplementary Teach identifiers for selected numeric export.

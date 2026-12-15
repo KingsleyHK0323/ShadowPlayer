@@ -14002,7 +14002,7 @@ def main(argv=None, *, _dpi_context_active=False):
 
         def invalidate_config_edit(message, *, clear_key=False):
             nonlocal ai_config
-            clear_numeric_reading()
+            clear_reading_baseline()
             if clear_key:
                 last_api_key[0] = ""
                 api_key.set("")
