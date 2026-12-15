@@ -2,8 +2,9 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { scenes, sceneDuration, cameraTargets, chapterStarts, sceneAt, cameraAt, advancePosition, policyParts, createTourRequests, isLocalGuideJump } from "../assets/tour-scenes.mjs";
+import { filmAt, filmPoint, filmSegment, filmPose, filmArtwork, filmViewport, filmFocus, paintFilm } from "../assets/tour-film.mjs";
 import { createWorkspace } from "../app-ui/learning-data-model.mjs";
-import { previewRoot, previewResourceAllowed, previewCsp, preparePreview } from "../assets/tour.js";
+import { previewRoot, previewResourceAllowed, previewCsp, preparePreview, tourPageLink, resumeAfterScrub, healthFlowPosition } from "../assets/tour.js";
 
 const root = new URL("../", import.meta.url);
 const read = (path) => readFile(new URL(path, root), "utf8");
@@ -20,7 +21,7 @@ const hasToken = (html, token) => {
 };
 
 // The published project is the only CSP source, including in sandboxed srcdoc.
-const moduleUrl = "https://kingsleyhk0323.github.io/ShadowPlayer/assets/tour.js?v=20261215-2";
+const moduleUrl = "https://kingsleyhk0323.github.io/ShadowPlayer/assets/tour.js?v=20261215-3";
 const trustedRoot = previewRoot(moduleUrl);
 assert.equal(trustedRoot?.href, "https://kingsleyhk0323.github.io/ShadowPlayer/");
 for (const url of [
@@ -125,8 +126,8 @@ const svgLabels = [];
 for (const scene of scenes) {
   assert.match(scene.path, /^(?:[a-z-]+\/)?[a-z-]+\.html$/);
   const html = await read(scene.path);
-  assert.equal((html.match(/assets\/tour\.js\?v=20261215-2/g) || []).length, 1, scene.path);
-  assert.equal((html.match(/assets\/tour\.css\?v=20261215-2/g) || []).length, 1, scene.path);
+  assert.equal((html.match(/assets\/tour\.js\?v=20261215-3/g) || []).length, 1, scene.path);
+  assert.equal((html.match(/assets\/tour\.css\?v=20261215-3/g) || []).length, 1, scene.path);
   for (const selector of cameraTargets(scene)) {
     for (const token of selector.split(/\s+/)) assert.ok(hasToken(html, token), scene.path + " missing " + token);
   }
@@ -169,22 +170,168 @@ assert.match(source, /function showFailure\(token\)[\s\S]*?pause\(\)[\s\S]*?data
 assert.match(source, /token !== generation \|\| !dialog\?\.open/);
 assert.match(source, /localeLoading\) \{ sceneIndex = index; return; \}/);
 assert.match(source, /if \(changed\) requests\.cancel\("locale"\)/);
-assert.match(source, /"strings"\]\]/);
 assert.match(source, /bounds\.height > frame\.clientHeight \* \.7/);
-assert.match(source, /\(sceneIndex \+ 1\) \+ "\/" \+ scenes\.length/);
+assert.match(source, /target = heading/);
+assert.match(source, /pendingFrame !== nextFrame/);
+assert.match(source, /frame\?\.remove\(\);[\s\S]*?frame = nextFrame/);
+assert.match(source, /data-tour-imitator|tourImitator/);
+assert.match(source, /data-tour-model|tourModel/);
+assert.match(source, /data-tour-example|tourExample/);
+assert.match(source, /data-teach-list/);
+assert.match(source, /data-ai-accept/);
+assert.match(source, /data-ai-reject/);
+assert.match(source, /data-sample-view/);
+assert.match(source, /Learning ZIP \(samples \+ KNN model\)/);
+assert.match(source, /Operation log JSON \(separate\)/);
 const css = await read("assets/tour.css");
 assert.match(css, /min-block-size: 44px/);
 assert.match(css, /prefers-reduced-motion: reduce/);
 assert.match(css, /max-height: 500px\) and \(min-width: 520px/);
 assert.match(css, /grid-template-columns: minmax\(0, 1\.35fr\) minmax\(0, 1fr\)/);
-assert.match(css, /grid-template-rows: minmax\(36px, \.8fr\) minmax\(44px, 1\.7fr\) minmax\(44px, \.65fr\)/);
-assert.match(css, /\.tour-chapter \{ min-block-size: 0; overflow: auto/);
+assert.match(css, /\.tour-frame--pending \{ visibility: hidden/);
+assert.match(css, /\.tour-story[\s\S]*?overflow: auto/);
 assert.match(source, /sceneTitle\.parentElement\.scrollTop = 0/);
-assert.match(source, /sceneTitle\.scrollTop = 0/);
-assert.match(source, /openLink\.scrollTop = 0/);
-assert.match(css, /repeat\(4, 44px\)/);
-assert.match(source, /updateCamera\(true, true\)/);
-assert.match(source, /target = heading/);
 assert.match(source, /caption\.scrollTop = 0/);
-assert.match(source, /for \(const node of \[sceneTitle, caption\]\)/);
-console.log("Tour offline checks passed: 29 routes, 7 chapters, 18 locales, timeline and safety guards.");
+assert.match(source, /openLink\.scrollTop = 0/);
+
+const copy = await json("assets/tour-film-copy.json");
+const cueKeys = Array.from({ length: 29 }, (_, i) => ["a", "b", "c"].map((cue) => "s" + String(i + 1).padStart(2, "0") + cue)).flat();
+assert.equal(copy.signature, "OpenAI-Codex");
+assert.deepEqual(Object.keys(copy.messages).sort(), [...locales].sort());
+for (const locale of locales) {
+  assert.deepEqual(Object.keys(copy.messages[locale]).sort(), [...cueKeys].sort(), locale);
+  for (const key of cueKeys) {
+    const line = copy.messages[locale][key];
+    assert.ok(typeof line === "string" && line.trim() && !/\{\w+\}/.test(line), locale + ": " + key);
+  }
+}
+for (let i = 0; i < scenes.length; i++) {
+  for (const time of [0, 1999, 2000, 3999, 4000, 5000, 7000, 8000, 9000, 11999]) {
+    const state = filmAt(i * sceneDuration + time);
+    assert.equal(state.index, i);
+    assert.ok(cueKeys.includes(state.key));
+    assert.ok(state.fraction >= 0 && state.fraction <= 1);
+    const still = filmAt(i * sceneDuration + time, true);
+    assert.equal(still.motion, 1);
+    assert.equal(filmPose(still).zoom, 1);
+  }
+}
+assert.deepEqual(filmPoint(0), { x: 179, y: 354 });
+assert.deepEqual(filmPoint(1), { x: 821, y: 314 });
+assert.equal(filmSegment(1), "M179 354 Q500 -46 821 314");
+const launch = filmPose(filmAt(0)), landed = filmPose(filmAt(4600));
+assert.equal(launch.progress, 0);
+assert.equal(landed.progress, 1);
+assert.equal(landed.shadowProgress, 1);
+assert.ok(filmPose(filmAt(1800)).progress > filmPose(filmAt(1800)).shadowProgress);
+assert.equal(filmAt(4999).art, true);
+assert.equal(filmAt(5000).art, false);
+assert.equal(filmPose(filmAt(29 * sceneDuration, true)).shadowProgress, 1);
+for (const selector of ["data-film-player", "data-film-shadow", "data-film-line", "data-film-trail", "data-film-brand", "data-film-landing", "data-film-depth"]) {
+  assert.ok(filmArtwork.includes(selector), selector);
+}
+assert.doesNotMatch(filmArtwork, /<script|https?:\/\/(?!www\.w3\.org)/i);
+// Teach opens on its real title, then the scene, then the recorded sequence.
+for (const [time, selector] of [[0, "#teach-title"], [1999, "#teach-title"],
+  [2000, ".teach-scene"], [8999, ".teach-scene"], [9000, "[data-teach-list]"]]) {
+  assert.equal(filmFocus(filmAt(9 * sceneDuration + time)), selector);
+  const html = await read("app-ui/teach.html");
+  assert.ok(hasToken(html, selector), selector);
+}
+assert.match(source, /setTimeout\(\(\) => \{[\s\S]*?status\.hidden = false;[\s\S]*?"is-delayed"[\s\S]*?\}, 350\)/);
+assert.match(source, /function showFailure[\s\S]*?"is-failed"[\s\S]*?caption\.textContent = ""/);
+assert.match(css, /\.tour-stage\.is-failed \.tour-screen[\s\S]*?visibility: hidden/);
+// Preserve the mobile geometry, focus and locale-request contracts.
+assert.match(css, /\.tour-feedback \{[\s\S]*?z-index: 4;[\s\S]*?overflow: auto/);
+assert.match(css, /\.tour-retry \{[\s\S]*?min-block-size: 44px/);
+assert.match(source, /feedback\.tabIndex = 0/);
+assert.match(source, /feedback\.append\(status, retry\)/);
+assert.match(css, /grid-template-rows: minmax\(36px, \.8fr\) minmax\(44px, 1\.7fr\) minmax\(44px, \.65fr\)/);
+assert.match(css, /repeat\(4, 44px\)/);
+assert.match(source, /sceneTitle\.scrollTop = 0/);
+assert.match(source, /updateCamera\(true, true\)/);
+assert.match(source, /for \(const node of \[sceneTitle, caption\]\)[\s\S]*?node\.tabIndex = 0/);
+assert.match(source, /tour-strings\.json[\s\S]*?"strings"/);
+assert.match(source, /tour-film-copy\.json[\s\S]*?"film"/);
+assert.match(source, /\(activeIndex \+ 1\) \+ "\/" \+ scenes\.length/);
+assert.match(source, /\(index \+ 1\) \+ "\/" \+ scenes\.length/);
+for (const [time, part, left] of [[0, 0, 95], [2000, 0, 95], [3999, 0, 95],
+  [4000, 1, 0], [6000, 1, 0], [8000, 2, 0], [11999, 2, 0]]) {
+  assert.deepEqual(healthFlowPosition(time, true), { part, left });
+}
+assert.equal(healthFlowPosition(2000).left, 47.5);
+assert.equal(healthFlowPosition(6000).left, 47.5);
+assert.match(css, /\.tour-stage-toggle \{[\s\S]*?z-index: 2/);
+// The portrait camera keeps both actors in frame without stretching the artwork.
+for (const [width, height] of [[320, 240], [390, 300], [568, 160], [1366, 600]]) {
+  for (let time = 0; time <= 4999; time += 50) {
+    const pose = filmPose(filmAt(time));
+    const view = filmViewport(width, height, pose);
+    assert.ok(view.width >= 360 && view.width <= 1000 && view.left >= 0);
+    for (const actor of [pose.player, pose.shadow]) {
+      assert.ok(actor.x >= view.left && actor.x <= view.left + view.width, "Actor remains in frame");
+    }
+  }
+}
+const nodes = new Map();
+const artwork = {
+  clientWidth: 320, clientHeight: 240,
+  querySelector(selector) {
+    if (!nodes.has(selector)) nodes.set(selector, {
+      attrs: {}, setAttribute(name, value) { this.attrs[name] = value; },
+      removeAttribute(name) { delete this.attrs[name]; }
+    });
+    return nodes.get(selector);
+  }
+};
+for (const time of [3200, 3300, 3400, 3600, 3950, 4050, 4200, 4600]) paintFilm(artwork, filmAt(time));
+assert.equal(nodes.get("[data-film-line]").attrs.d, nodes.get("[data-film-trail]").attrs.d);
+assert.match(nodes.get("[data-film-player]").attrs.transform, /scale\(1 1\)/);
+assert.match(nodes.get("[data-film-shadow]").attrs.transform, /scale\(1 1\)/);
+paintFilm(artwork, filmAt(3400));
+assert.doesNotMatch(nodes.get("[data-film-player]").attrs.transform, /scale\(1 1\)/);
+assert.match(nodes.get("[data-film-shadow]").attrs.transform, /scale\(1 1\)/);
+const seenCues = new Set();
+for (let i = 0; i < scenes.length; i++) {
+  for (const offset of [0, 2000, 4000, 5000, 8000, 9000]) seenCues.add(filmAt(i * sceneDuration + offset).key);
+}
+assert.equal(seenCues.size, 87);
+assert.equal(new Set(Object.values(copy.messages.en)).size, 87);
+// Scrubbing must never resume after cancellation, failure, a hidden tab or the end.
+const publicRoot = new URL("https://kingsleyhk0323.github.io/ShadowPlayer/");
+assert.equal(tourPageLink("features/nav-teach.html", "zh-Hant", publicRoot),
+  publicRoot.href + "features/nav-teach.html?lang=zh-Hant#control-details");
+assert.equal(tourPageLink("index.html", "en", publicRoot), publicRoot.href + "index.html");
+assert.equal(tourPageLink("../private.html", "en", publicRoot), null);
+assert.equal(tourPageLink("index.html", "en", new URL("https://evil.test/ShadowPlayer/")), null);
+const englishGuide = publicRoot.href + "features/nav-teach.html?lang=en";
+const englishLink = tourPageLink("features/nav-teach.html", "en", publicRoot, englishGuide);
+assert.equal(englishLink, englishGuide + "#control-details");
+assert.equal(isLocalGuideJump(englishGuide, englishLink), true);
+assert.equal(tourPageLink("features/nav-teach.html", "en", publicRoot, englishGuide + "&other=1"),
+  publicRoot.href + "features/nav-teach.html#control-details");
+assert.equal(tourPageLink("features/nav-teach.html", "en", publicRoot, "https://evil.test/features/nav-teach.html?lang=en"),
+  publicRoot.href + "features/nav-teach.html#control-details");
+assert.equal(isLocalGuideJump(englishGuide, englishLink, { ctrlKey: true }), false);
+for (const locale of locales) {
+  const catalog = await json("assets/locales/" + locale + ".json");
+  for (const key of ["Retry this start", "Replay"]) {
+    assert.ok(typeof catalog.messages[key] === "string" && catalog.messages[key].trim(), locale + ": " + key);
+  }
+}
+assert.match(source, /locale === "ru" \? "Replay" : "Retry this start"/);
+assert.match(source, /retry = button[\s\S]*?position = sceneIndex \* sceneDuration/);
+const scrubState = { open: true, failed: false, hidden: false, localeLoading: false, position: 100, total: 200 };
+assert.equal(resumeAfterScrub({ resume: true }, scrubState), true);
+assert.equal(resumeAfterScrub({ resume: false }, scrubState), false);
+for (const change of [{ open: false }, { failed: true }, { hidden: true }, { localeLoading: true }, { position: 200 }]) {
+  assert.equal(resumeAfterScrub({ resume: true }, { ...scrubState, ...change }), false);
+}
+assert.match(source, /range\.addEventListener\("pointerdown"[\s\S]*?pause\(false\)/);
+assert.match(source, /"pointercancel"[\s\S]*?finishScrub\(event, true\)/);
+assert.match(source, /"blur"[\s\S]*?if \(scrub\) pause\(\)/);
+assert.match(source, /stage\.append\(screen, art, reticle, stageToggle, feedback\)/);
+assert.match(source, /openLink\.href = tourPageLink\(scenes\[index\]\.path, locale, root, location\.href\)/);
+assert.match(css, /\.tour-stage-toggle \{[\s\S]*?inset: 0/);
+assert.match(css, /\.tour-chapter-mark/);
+console.log("Tour offline checks passed: 29 routes, 7 chapters, 18 locales, 87 cues, deterministic poses and safety guards.");

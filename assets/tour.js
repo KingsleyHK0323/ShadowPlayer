@@ -1,5 +1,6 @@
 // Read-only product tour. Updated by OpenAI-Codex.
-import { scenes, sceneDuration, cameraTargets, chapterStarts, sceneAt, cameraAt, advancePosition, policyParts, createTourRequests, isLocalGuideJump } from "./tour-scenes.mjs?v=20261215-1";
+import { scenes, sceneDuration, cameraTargets, chapterStarts, sceneAt, advancePosition, policyParts, createTourRequests, isLocalGuideJump } from "./tour-scenes.mjs?v=20261215-1";
+import { filmAt, filmArtwork, filmFocus, paintFilm } from "./tour-film.mjs?v=20261215-1";
 
 // Only the published project may supply preview resources or CSP sources.
 const projectUrl = "https://kingsleyhk0323.github.io/ShadowPlayer/";
@@ -26,6 +27,32 @@ export function previewCsp(base) {
   const source = base.href;
   return "default-src 'none'; style-src " + source + " 'unsafe-inline'; img-src " + source +
     " data:; font-src " + source + "; base-uri " + source + "; form-action 'none'";
+}
+export function tourPageLink(path, locale, base, currentHref = "") {
+  if (!scenes.some((scene) => scene.path === path) || !previewResourceAllowed(base, base)) return null;
+  const url = new URL(path, base);
+  if (!previewResourceAllowed(url, base)) return null;
+  if (locale !== "en" && /^[A-Za-z]+(?:-[A-Za-z]+)*$/.test(locale || "")) url.searchParams.set("lang", locale);
+  if (locale === "en" && path.startsWith("features/")) {
+    try {
+      const current = new URL(currentHref);
+      if (current.origin === url.origin && current.pathname === url.pathname && current.search === "?lang=en") {
+        url.searchParams.set("lang", "en");
+      }
+    } catch { /* An absent or invalid source URL is never copied. */ }
+  }
+  if (path.startsWith("features/")) url.hash = "control-details";
+  return url.href;
+}
+export function healthFlowPosition(time, still = false) {
+  const part = Math.min(2, Math.max(0, Math.floor(time / 4000)));
+  const fraction = Math.max(0, Math.min(1, (time - part * 4000) / 4000));
+  const left = still ? [95, 0, 0][part] : part === 0 ? fraction * 95 : part === 1 ? 95 - fraction * 95 : 0;
+  return { part, left };
+}
+export function resumeAfterScrub(scrub, state) {
+  return Boolean(scrub?.resume && state.open && !state.failed && !state.hidden &&
+    !state.localeLoading && state.position < state.total);
 }
 const root = previewRoot(import.meta.url);
 const version = "20261215-1";
@@ -186,6 +213,8 @@ export function preparePreview(html, pageUrl, messages, policies, locale) {
     }
   }
   doc.head.prepend(csp, base);
+  style.textContent += "[data-tour-example]{display:grid;gap:4px;padding:8px;border:1px solid #40656c;border-radius:8px;background:#102326;color:#e8f1f2;font:600 14px/1.4 system-ui;overflow-wrap:anywhere}[data-tour-example] div{padding:5px 8px;border-inline-start:3px solid #47636a}[data-tour-example] .is-current,.tour-example-choice{border-color:#69edf1!important;color:#baf8f8!important;background:#173c44!important}[data-tour-example] [hidden]{display:none!important}";
+  style.textContent += "body>header.nav,body>header.detail-header,.window-bar,.feature-sidebar,.app-statusbar,.detail-footer,body>footer{display:none!important}.app-window,.feature-window{display:block!important;min-height:100vh!important;height:auto!important}.feature-main{width:100%!important;max-width:none!important;overflow:visible!important}[data-tour-focus]{outline:1px solid #50e3e655!important;outline-offset:2px!important}";
   doc.head.append(style);
   return doc;
 }
@@ -195,12 +224,16 @@ function installTour() {
   let locale = getLocale();
   let dictionary = {};
   let policies = {};
-  let dialog, opener, frame, stage, caption, sceneTitle, chapterSelect, range, timeLabel, playButton, openLink, status;
+  let dialog, opener, frame, stage, screen, art, reticle, retry, pendingFrame, frameTimer;
+  let caption, sceneTitle, chapterSelect, range, timeLabel, playButton, openLink, status;
+  let stageToggle, feedback, scrub = null, pendingNoticeTimer = 0;
+  let activeIndex = -1, filmCopy = {};
   let position = 0, sceneIndex = -1, playing = false, ready = false, lastTick = 0, raf = 0, generation = 0;
   const requests = createTourRequests();
   let lastTarget = -1, localeRequest = 0, localeIncomplete = false, localeLoading = false, failed = false, lastSummary = "", lastTitle = "";
   const t = (key) => strings[locale]?.[key] || fallback[key] || dictionary[key] || key;
   const total = scenes.length * sceneDuration;
+  const retryKey = () => locale === "ru" ? "Replay" : "Retry this start";
   const reduced = window.matchMedia("(prefers-reduced-motion: reduce)");
   const entry = document.querySelector("[data-tour-start]") || document.createElement("button");
   if (!entry.isConnected) {
@@ -260,19 +293,25 @@ function installTour() {
   function updateControls() {
     if (!dialog) return;
     dialog.dataset.tourPlaying = String(playing);
-    labelControl(playButton, position >= total ? t("Replay") : playing ? t("Pause replay") : t("Play replay"), playing ? "pause" : "play");
+    const playLabel = position >= total ? t("Replay") : playing ? t("Pause replay") : t("Play replay");
+    const playIcon = playing ? "pause" : "play";
+    labelControl(playButton, playLabel, playIcon);
+    if (stageToggle) labelControl(stageToggle, playLabel, playIcon);
     range.value = String(Math.floor(position));
     range.setAttribute("aria-valuetext", clock(position) + " / " + clock(total));
-    timeLabel.textContent = clock(position) + " / " + clock(total);
+    const time = clock(position) + " / " + clock(total);
+    if (timeLabel.textContent !== time) timeLabel.textContent = time;
     chapterSelect.value = String(chapterStarts().filter((start) => start <= sceneIndex).at(-1) ?? 0);
   }
-  function pause() {
+  function pause(cancelScrub = true) {
+    if (cancelScrub) scrub = null;
     playing = false;
     lastTick = 0;
     cancelAnimationFrame(raf);
     updateControls();
   }
   function play() {
+    if (scrub) return;
     if (failed) void renderScene();
     if (position >= total) {
       position = 0;
@@ -288,9 +327,14 @@ function installTour() {
   function tick(now) {
     if (!playing || !dialog?.open) return;
     if (document.hidden) { pause(); return; }
-    if (lastTick) position = advancePosition(position, now - lastTick, ready, playing, document.hidden);
-    lastTick = ready ? now : 0;
+    const canAdvance = ready || (activeIndex === -1 && sceneIndex === 0 && position < 5000);
+    if (lastTick && canAdvance) {
+      position = advancePosition(position, now - lastTick, true, playing, document.hidden);
+      if (activeIndex === -1) position = Math.min(position, 4999);
+    }
+    lastTick = canAdvance ? now : 0;
     const index = sceneAt(position);
+    if (openLink) openLink.href = tourPageLink(scenes[index].path, locale, root, location.href);
     if (index !== sceneIndex) renderScene();
     else updateCamera();
     updateControls();
@@ -301,6 +345,7 @@ function installTour() {
     position = Math.max(0, Math.min(total, value));
     lastTick = 0;
     const index = sceneAt(position);
+    if (openLink) openLink.href = tourPageLink(scenes[index].path, locale, root, location.href);
     if (index !== sceneIndex) renderScene();
     else updateCamera(true);
     updateControls();
@@ -429,16 +474,224 @@ function installTour() {
       });
     }
   }
+  // Film-only annotations are synthetic and never activate source controls.
+  function examplePanel(doc, anchor, labels) {
+    let panel = doc.querySelector("[data-tour-example]");
+    if (!panel) {
+      panel = doc.createElement("div");
+      panel.dataset.tourExample = "";
+      panel.setAttribute("aria-hidden", "true");
+      for (const label of labels) {
+        const row = doc.createElement("div");
+        row.textContent = label;
+        panel.append(row);
+      }
+      anchor.append(panel);
+    }
+    return panel;
+  }
+  function annotateExample(doc, state, step) {
+    const tr = (key) => dictionary[key] || key;
+    const visual = doc.querySelector("[data-sim-visual]");
+    if (state.kind === "teach") {
+      const list = doc.querySelector("[data-teach-list]");
+      if (visual) {
+        const labels = ["Move right", "Jump", "Interact"].map((key, i) =>
+          ["00.0", "00.4", "00.8"][i] + "s · " + tr(key));
+        const panel = examplePanel(doc, visual, labels);
+        [...panel.children].forEach((row, i) => {
+          row.hidden = i > step;
+          row.classList.toggle("is-current", i === step);
+        });
+      }
+      if (list) list.dataset.tourSequence = String(step + 1);
+    }
+    if (state.index === 2) {
+      const view = doc.querySelector("[data-sample-view]");
+      if (view) view.value = step < 2 ? "signal-catch" : "";
+      const status = doc.querySelector("[data-session-status]");
+      if (status) status.textContent = tr(step === 1 ? "Preview running" : "Preview stopped");
+      for (const selector of ["[data-view-allow]", "[data-session-start]", "[data-session-stop]"]) {
+        doc.querySelector(selector)?.classList.toggle("tour-example-choice",
+          selector === ["[data-view-allow]", "[data-session-start]", "[data-session-stop]"][step]);
+      }
+    }
+    if (state.kind === "ai") {
+      const anchor = visual || doc.querySelector(".ai-sample-output");
+      if (anchor) {
+        const panel = examplePanel(doc, anchor, [
+          tr("Review sample suggestion"), tr("Sample suggestion: move toward the gold signal."),
+          tr("Suggestion accepted as a synthetic training label.")
+        ]);
+        [...panel.children].forEach((row, i) => {
+          row.hidden = i > step;
+          row.classList.toggle("is-current", i === step);
+        });
+      }
+      const output = doc.querySelector("[data-ai-output]");
+      if (output && step > 0) output.textContent = tr(step === 1
+        ? "Sample suggestion: move toward the gold signal."
+        : "Suggestion accepted as a synthetic training label.");
+      for (const [selector, current] of [["[data-ai-accept]", step === 2], ["[data-ai-reject]", false]]) {
+        const node = doc.querySelector(selector);
+        if (node) {
+          node.disabled = step === 0;
+          node.classList.toggle("tour-example-choice", current);
+        }
+      }
+    }
+    if (state.kind === "data") {
+      const anchor = visual || doc.querySelector(".ld-export");
+      if (anchor) {
+        const panel = examplePanel(doc, anchor, [
+          tr("Learning ZIP (samples + KNN model)"), tr("Operation log JSON (separate)")
+        ]);
+        [...panel.children].forEach((row, i) => {
+          row.hidden = i > (step === 0 ? 0 : 1);
+          row.classList.toggle("is-current", i === Math.min(step, 1));
+        });
+      }
+    }
+  }
+  // Synthetic examples follow the same playhead as the film, including when paused.
+  function animateExample(doc, state, step) {
+    const clampUnit = (n) => Math.max(0, Math.min(1, n));
+    const progress = state.still ? (step / 2) : clampUnit((state.time - 2000) / 7000);
+    if (state.index === 26) {
+      const connector = doc.querySelector("[data-flow-connector]");
+      const pulse = connector?.querySelector(".health-flow-pulse");
+      const { part, left } = healthFlowPosition(state.time, state.still);
+      for (const node of doc.querySelectorAll("[data-flow-node]")) {
+        node.dataset.flowActive = String(node.dataset.flowNode === (part === 1 ? "worker" : "host"));
+      }
+      for (const node of doc.querySelectorAll("[data-flow-step]")) node.dataset.flowActive = String(Number(node.dataset.flowStep) === part);
+      if (pulse) {
+        pulse.style.opacity = "1";
+        pulse.style.left = left + "%";
+      }
+    }
+    if (state.kind === "teach") {
+      const player = doc.querySelector("[data-teach-player]");
+      if (player) {
+        player.style.setProperty("--teach-x", (18 + 44 * progress) + "%");
+        player.classList.toggle("is-jumping", progress > .35 && progress < .65);
+      }
+    }
+    if (state.kind === "teach") {
+      const visual = doc.querySelector('[data-sim-visual][data-scene-kind="teach"]');
+      const trace = visual?.querySelector("[data-art-trace]");
+      const ball = visual?.querySelector("[data-art-ball]");
+      if (trace && ball) {
+        try {
+          const length = trace.getTotalLength(), point = trace.getPointAtLength(length * progress);
+          trace.style.strokeDasharray = String(length);
+          trace.style.strokeDashoffset = String(length * (1 - progress));
+          ball.setAttribute("cx", point.x);
+          ball.setAttribute("cy", point.y);
+        } catch { /* Keep the original illustration if geometry is unavailable. */ }
+      }
+    }
+    if (state.kind === "imitate") {
+      const visual = doc.querySelector('[data-sim-visual][data-scene-kind="path"]');
+      const trace = visual?.querySelector("[data-art-route]");
+      const ball = visual?.querySelector("[data-art-marker]");
+      if (trace && ball) {
+        const ns = "http://www.w3.org/2000/svg";
+        let model = visual.querySelector("[data-tour-model]");
+        let follower = visual.querySelector("[data-tour-follower]");
+        if (!model) {
+          model = doc.createElementNS(ns, "path");
+          model.dataset.tourModel = "";
+          model.setAttribute("d", "M86 135 Q145 144 230 106 T368 78");
+          model.setAttribute("fill", "none");
+          model.setAttribute("stroke", "#ffc77d");
+          model.setAttribute("stroke-width", "4");
+          visual.querySelector("svg").append(model);
+          follower = doc.createElementNS(ns, "rect");
+          follower.dataset.tourFollower = "";
+          follower.setAttribute("width", "12");
+          follower.setAttribute("height", "12");
+          follower.setAttribute("rx", "2");
+          follower.setAttribute("fill", "#ffc77d");
+          visual.querySelector("svg").append(follower);
+        }
+        for (const [route, dot, p, square] of [[trace, ball, progress, false], [model, follower, clampUnit((progress - .10) / .90), true]]) {
+          try {
+            const length = route.getTotalLength(), point = route.getPointAtLength(length * p);
+            route.style.strokeDasharray = String(length);
+            route.style.strokeDashoffset = String(length * (1 - p));
+            dot.setAttribute(square ? "x" : "cx", square ? point.x - 6 : point.x);
+            dot.setAttribute(square ? "y" : "cy", square ? point.y - 6 : point.y);
+          } catch { /* Keep the static illustration if geometry is unavailable. */ }
+        }
+      }
+      const svg = doc.querySelector(".imitate-stage svg");
+      const player = svg?.querySelector(".imitate-route--player");
+      const shadow = svg?.querySelector(".imitate-route--model");
+      const marker = svg?.querySelector("[data-imitate-marker]");
+      if (!player || !shadow || !marker) return;
+      let follower = svg.querySelector("[data-tour-imitator]");
+      if (!follower) {
+        follower = doc.createElementNS("http://www.w3.org/2000/svg", "rect");
+        follower.dataset.tourImitator = "";
+        follower.setAttribute("width", "14");
+        follower.setAttribute("height", "14");
+        follower.setAttribute("rx", "2");
+        follower.setAttribute("fill", "#ffc77d");
+        shadow.style.stroke = "#ffc77d";
+        svg.append(follower);
+      }
+      for (const [route, dot, p] of [[player, marker, progress], [shadow, follower, clampUnit((progress - .10) / .90)]]) {
+        try {
+          const length = route.getTotalLength(), point = route.getPointAtLength(length * p);
+          route.style.strokeDasharray = String(length);
+          route.style.strokeDashoffset = String(length * (1 - p));
+          if (dot === follower) {
+            dot.setAttribute("x", point.x - 7);
+            dot.setAttribute("y", point.y - 7);
+          } else {
+            dot.setAttribute("cx", point.x);
+            dot.setAttribute("cy", point.y);
+          }
+        } catch { /* Keep the static route if SVG geometry is unavailable. */ }
+      }
+    }
+  }
   function updateCamera(force = false, immediate = false) {
-    if (!frame?.contentDocument || !ready) return;
-    const targetIndex = cameraAt(position);
-    if (!force && lastTarget === targetIndex) return;
-    lastTarget = targetIndex;
+    const state = filmAt(position, reduced.matches);
+    if (failed) return;
+    const opening = activeIndex === -1 && state.index === 0 && state.art;
+    if (!opening && (!ready || !frame?.contentDocument || state.index !== activeIndex)) return;
+    const pose = paintFilm(art, state);
+    stage.style.setProperty("--film-matte", String(reduced.matches ? 0 : pose.matte));
+    stage.classList.toggle("is-art", state.art);
+    screen.style.setProperty("--film-zoom", String(reduced.matches ? 1 : pose.zoom));
+    reticle.hidden = state.kind !== "boundary" || state.art || reduced.matches;
+    if (opening) {
+      const line = filmCopy[locale]?.[state.key] || filmCopy.en?.[state.key] || t("story1");
+      if (caption.textContent !== line) caption.textContent = line;
+      return;
+    }
+    const step = state.kind === "teach" ?
+      Math.min(2, Math.max(0, Math.floor((state.time - 2000) / (7000 / 3)))) : Math.min(2, state.shot);
+    const targetKey = state.shot * 10 + step;
     const doc = frame.contentDocument;
-    updateArt(doc, targetIndex);
-    updatePageArt(doc, targetIndex);
-    const targets = cameraTargets(scenes[sceneIndex]);
-    const candidate = doc.querySelector(targets[targetIndex]);
+    animateExample(doc, state, step);
+    if (!force && lastTarget === targetKey) return;
+    lastTarget = targetKey;
+    updateArt(doc, step);
+    updatePageArt(doc, step);
+    annotateExample(doc, state, step);
+    animateExample(doc, state, step);
+    const targets = cameraTargets(scenes[state.index]);
+    const targetIndex = state.kind === "hero" ? [0, 0, 2, 1][state.shot] : step;
+    const focusSelector = doc.querySelector("[data-sim-visual]") && ["teach", "imitate", "ai", "data", "boundary", "rule", "safety"].includes(state.kind)
+      ? "[data-sim-visual]" : filmFocus(state) ?? (state.index === 26
+        ? ["#process-architecture", "#process-architecture", "#game-adapter-framework"][step]
+        : state.index === 2 ? ["#session-controls", "#observation", "#session-controls"][step]
+        : state.index === 13 ? ".imitate-stage svg" : state.index === 17
+        ? ["#ai-provider", "[data-ai-output]", ".ai-review-actions"][step] : targets[targetIndex] || targets[0]);
+    const candidate = doc.querySelector(focusSelector);
     let target = candidate?.getClientRects().length ? candidate : doc.querySelector("main h1");
     if (target?.getBoundingClientRect().height > frame.clientHeight * .7) {
       const heading = target.querySelector("h1, h2, h3, [role='heading']");
@@ -449,28 +702,77 @@ function installTour() {
       target.setAttribute("data-tour-focus", "");
       const bounds = target.getBoundingClientRect();
       const top = bounds.top + frame.contentWindow.scrollY;
-      frame.contentWindow.scrollTo({
-        top: Math.max(0, bounds.height > frame.clientHeight * .7 ? top - 16 : top - (frame.clientHeight - bounds.height) / 2),
-        behavior: reduced.matches || immediate ? "auto" : "smooth"
-      });
+      frame.contentWindow.scrollTo({ top: Math.max(0, bounds.height > frame.clientHeight * .7 ?
+        top - 16 : top - (frame.clientHeight - bounds.height) / 2), behavior: "auto" });
+      const box = target.getBoundingClientRect();
+      const viewport = frame.getBoundingClientRect(), stageBox = stage.getBoundingClientRect();
+      reticle.style.left = Math.max(0, viewport.left - stageBox.left + box.left) + "px";
+      reticle.style.top = Math.max(0, viewport.top - stageBox.top + box.top) + "px";
+      reticle.style.width = Math.min(box.width, viewport.width) + "px";
+      reticle.style.height = Math.min(box.height, viewport.height) + "px";
     }
+    const key = state.key;
+    const line = filmCopy[locale]?.[key] || filmCopy.en?.[key] || lastSummary;
+    if (caption.textContent !== line) caption.textContent = line;
+    resetStoryScroll();
   }
   function pageText(path) {
     const url = localUrl(path);
     if (!allowed(url) || !scenes.some((scene) => scene.path === path)) return Promise.reject(new Error("Invalid route"));
     return requests.get(url.href, "pages");
   }
+  function beginPending(index) {
+    clearTimeout(pendingNoticeTimer);
+    const chapter = scenes[index].chapter;
+    openLink.href = tourPageLink(scenes[index].path, locale, root, location.href);
+    openLink.textContent = t("open");
+    sceneTitle.textContent = t("chapter") + " " + chapter + " · " + t(chapterKeys[chapter - 1]) +
+      " · " + (index + 1) + "/" + scenes.length;
+    caption.textContent = "";
+    status.textContent = t("loading");
+    feedback.classList.remove("is-failed");
+    feedback.removeAttribute("tabindex");
+    feedback.removeAttribute("aria-labelledby");
+    status.hidden = true;
+    retry.hidden = true;
+    delete status.dataset.tourFailure;
+    status.removeAttribute("role");
+    const wasHidden = stage.classList.contains("is-failed") || stage.classList.contains("is-delayed");
+    stage.classList.remove("is-failed", "is-delayed");
+    if (wasHidden) stage.classList.add("is-delayed");
+    stage.classList.add("is-pending");
+    stage.setAttribute("aria-busy", "true");
+    const token = generation;
+    pendingNoticeTimer = setTimeout(() => {
+      if (token !== generation || !dialog?.open) return;
+      status.hidden = false;
+      if (activeIndex >= 0) stage.classList.add("is-delayed");
+    }, 350);
+    resetStoryScroll();
+  }
+  function discardPending() {
+    clearTimeout(pendingNoticeTimer);
+    clearTimeout(frameTimer);
+    pendingFrame?.remove();
+    pendingFrame = null;
+  }
   function showFailure(token) {
     if (token !== generation || !dialog?.open) return;
+    discardPending();
     failed = true;
+    stage.classList.add("is-pending", "is-failed");
+    stage.setAttribute("aria-busy", "false");
+    caption.textContent = "";
     pause();
     ready = true;
     status.textContent = t("unavailable");
     status.dataset.tourFailure = "";
-    stage.replaceChildren(status, button(t("Replay"), () => {
-      if (localeIncomplete) void refreshLocale(true, true);
-      else void renderScene();
-    }));
+    feedback.classList.add("is-failed");
+    feedback.tabIndex = 0;
+    feedback.setAttribute("aria-labelledby", status.id);
+    status.setAttribute("role", "status");
+    retry.hidden = false;
+    status.hidden = false;
   }
   function resetStoryScroll() {
     if (!sceneTitle || !caption || !openLink) return;
@@ -480,11 +782,11 @@ function installTour() {
     openLink.scrollTop = 0;
   }
   function updateSceneTitle() {
-    const chapter = scenes[sceneIndex]?.chapter;
+    const chapter = scenes[activeIndex]?.chapter;
     if (!chapter || !sceneTitle) return;
     sceneTitle.textContent = [
       t("chapter") + " " + chapter + " · " + t(chapterKeys[chapter - 1]),
-      (sceneIndex + 1) + "/" + scenes.length, lastTitle
+      (activeIndex + 1) + "/" + scenes.length, lastTitle
     ].filter(Boolean).join(" · ");
   }
   async function renderScene() {
@@ -492,66 +794,64 @@ function installTour() {
     if (localeLoading) { sceneIndex = index; return; }
     sceneIndex = index;
     const scene = scenes[index];
-    requests.retain("pages", [scene, scenes[index + 1]].filter(Boolean).map((item) => localUrl(item.path).href));
     const token = ++generation;
+    discardPending();
+    beginPending(index);
+    requests.retain("pages", [scene, scenes[index + 1]].filter(Boolean).map((item) => localUrl(item.path).href));
     ready = false;
     failed = false;
-    frame = null;
-    lastSummary = ""; lastTitle = "";
-    delete status.dataset.tourFailure;
-    lastTarget = -1;
     lastTick = 0;
-    stage.replaceChildren();
+
+    delete status.dataset.tourFailure;
+    status.removeAttribute("role");
     status.textContent = t("loading");
-    stage.append(status);
-    updateSceneTitle();
-    const startsChapter = index === 0 || scenes[index - 1].chapter !== scene.chapter;
-    const introduction = startsChapter ? t("story" + scene.chapter) : "";
-    caption.textContent = introduction;
-    resetStoryScroll();
-    openLink.textContent = t("open");
-    const url = localUrl(scene.path);
-    if (locale !== "en") url.searchParams.set("lang", locale);
-    if (scene.path.startsWith("features/")) url.hash = "control-details";
-    openLink.href = url.href;
     updateControls();
     try {
       const html = await pageText(scene.path);
       if (token !== generation || !dialog?.open) return;
       const page = preparePreview(html, localUrl(scene.path), dictionary, policies, locale);
       const title = normalize(page.querySelector("main h1")?.textContent);
-      lastTitle = title;
-      updateSceneTitle();
       const summaryNode = page.querySelector("[data-seo-summary]");
-      const summary = scene.captionKey
-        ? dictionary[scene.captionKey] || scene.captionKey
-        : normalize(summaryNode?.dataset.policy ? policies[summaryNode.dataset.policy] : summaryNode?.textContent);
-      lastSummary = summary;
-      caption.textContent = startsChapter ? introduction : summary || introduction;
-      resetStoryScroll();
-      const nextFrame = element("iframe", "tour-frame");
+      const summary = scene.captionKey ? dictionary[scene.captionKey] || scene.captionKey :
+        normalize(summaryNode?.dataset.policy ? policies[summaryNode.dataset.policy] : summaryNode?.textContent);
+      const nextFrame = element("iframe", "tour-frame tour-frame--pending");
       nextFrame.title = title || t("title");
-      nextFrame.dataset.tourPreview = "";
+      nextFrame.dataset.tourPreload = "";
       nextFrame.setAttribute("sandbox", "allow-same-origin");
       nextFrame.setAttribute("tabindex", "-1");
       nextFrame.setAttribute("aria-hidden", "true");
       nextFrame.inert = true;
-      frame = nextFrame;
-      const timeout = setTimeout(() => {
-        if (token === generation && !ready) showFailure(token);
-      }, 6000);
+      pendingFrame = nextFrame;
+      frameTimer = setTimeout(() => showFailure(token), 6000);
       nextFrame.addEventListener("load", () => {
-        clearTimeout(timeout);
-        if (token !== generation || !nextFrame.isConnected || ready) return;
+        if (token !== generation || !nextFrame.isConnected || pendingFrame !== nextFrame) return;
+        clearTimeout(frameTimer);
+        clearTimeout(pendingNoticeTimer);
+        frame?.remove();
+        pendingFrame = null;
+        frame = nextFrame;
+        frame.classList.remove("tour-frame--pending");
+        delete frame.dataset.tourPreload;
+        frame.dataset.tourPreview = "";
+        activeIndex = index;
+        lastTitle = title;
+        lastSummary = summary;
+        lastTarget = -1;
         ready = true;
-        updateCamera(true);
+        status.hidden = true;
+        retry.hidden = true;
+        stage.classList.remove("is-pending", "is-delayed", "is-failed");
+        stage.setAttribute("aria-busy", "false");
+        updateSceneTitle();
+        openLink.textContent = t("open");
+        updateCamera(true, true);
+        resetStoryScroll();
+        if (index + 1 < scenes.length) void pageText(scenes[index + 1].path).catch(() => {});
       }, { once: true });
       nextFrame.srcdoc = "<!doctype html>" + page.documentElement.outerHTML;
-      stage.replaceChildren(nextFrame);
-      if (index + 1 < scenes.length) void pageText(scenes[index + 1].path).catch(() => {});
+      screen.append(nextFrame);
     } catch {
-      if (token !== generation || !dialog?.open) return;
-      showFailure(token);
+      if (token === generation && dialog?.open) showFailure(token);
     }
   }
   function finish(instance) {
@@ -560,9 +860,12 @@ function installTour() {
     generation++;
     localeRequest++;
     localeLoading = false;
+    discardPending();
     requests.cancel("pages");
     requests.cancel("locale");
+    requests.cancel("film");
     frame = null;
+    activeIndex = -1;
     dialog = null;
     instance.remove();
     if (opener?.isConnected) opener.focus();
@@ -583,8 +886,30 @@ function installTour() {
     exit.dataset.tourExit = "";
     header.append(title, exit);
     const body = element("div", "tour-body");
-    stage = element("div", "tour-stage");
+    stage = element("div", "tour-stage is-art");
+    screen = element("div", "tour-screen");
+    art = element("div", "tour-artwork");
+    art.innerHTML = filmArtwork;
+    reticle = element("div", "tour-reticle");
+    reticle.setAttribute("aria-hidden", "true");
+    stageToggle = control(t("Play replay"), "play", () => playing ? pause() : play());
+    stageToggle.classList.add("tour-stage-toggle");
+    stageToggle.dataset.tourStageToggle = "";
     status = element("p", "tour-stage-status");
+    status.id = "tour-feedback-status";
+
+    retry = button(t(retryKey()), () => {
+      position = sceneIndex * sceneDuration;
+      lastTick = 0;
+      if (localeIncomplete) void refreshLocale(true, true);
+      else void renderScene();
+    });
+    retry.classList.add("tour-retry");
+    retry.hidden = true;
+    feedback = element("div", "tour-feedback");
+    feedback.append(status, retry);
+    stage.append(screen, art, reticle, stageToggle, feedback);
+    // The artwork is painted after the dialog is attached.
     const story = element("section", "tour-story");
     sceneTitle = element("h3", "tour-chapter");
     caption = element("p", "tour-caption");
@@ -592,6 +917,7 @@ function installTour() {
     caption.setAttribute("aria-atomic", "true");
     openLink = element("a", "tour-open", t("open"));
     openLink.dataset.tourOpen = "";
+    openLink.href = tourPageLink(scenes[sceneAt(position)].path, locale, root, location.href);
     openLink.addEventListener("click", (event) => {
       const target = document.getElementById("control-details");
       if (!target || !isLocalGuideJump(location.href, openLink.href, event)) return;
@@ -612,16 +938,38 @@ function installTour() {
       option.value = String(start);
       chapterSelect.append(option);
     }
-    chapterSelect.addEventListener("change", () => seek(Number(chapterSelect.value) * sceneDuration));
+    chapterSelect.addEventListener("change", () => {
+      if (scrub) pause();
+      seek(Number(chapterSelect.value) * sceneDuration);
+    });
     range = element("input", "tour-range");
     range.dataset.tourProgress = "";
     range.type = "range";
     range.min = "0"; range.max = String(total); range.step = "100";
     range.setAttribute("aria-label", t("progress"));
+    range.addEventListener("pointerdown", (event) => {
+      if (event.button !== 0 || !event.isPrimary || scrub) return;
+      scrub = { id: event.pointerId, resume: playing, instance: dialog };
+      pause(false);
+      try { range.setPointerCapture(event.pointerId); } catch { /* Window listeners cover uncaptured pointers. */ }
+    });
+    range.addEventListener("blur", () => { if (scrub) pause(); });
+    range.addEventListener("lostpointercapture", (event) => {
+      if (scrub?.id === event.pointerId) pause();
+    });
     range.addEventListener("input", () => seek(Number(range.value)));
     timeLabel = element("span", "tour-time");
     const timeline = element("div", "tour-timeline");
-    timeline.append(range, timeLabel);
+    const scrubber = element("div", "tour-scrubber");
+    const marks = element("div", "tour-chapter-marks");
+    marks.setAttribute("aria-hidden", "true");
+    for (const start of chapterStarts()) {
+      const mark = element("span", "tour-chapter-mark");
+      mark.style.insetInlineStart = (100 * start * sceneDuration / total) + "%";
+      marks.append(mark);
+    }
+    scrubber.append(range, marks);
+    timeline.append(scrubber, timeLabel);
     const actions = element("div", "tour-actions");
     playButton = control(t("Play replay"), "play", () => playing ? pause() : play());
     playButton.dataset.tourAction = "play";
@@ -656,6 +1004,8 @@ function installTour() {
       dialog.querySelector("#tour-title").textContent = t("title");
       labelControl(dialog.querySelector("[data-tour-exit]"), t("exit"), "exit");
       chapterSelect.setAttribute("aria-label", t("chapter"));
+      retry.textContent = t(retryKey());
+      openLink.textContent = t("open");
       range.setAttribute("aria-label", t("progress"));
       for (const option of chapterSelect.options) {
         const chapter = scenes[Number(option.value)].chapter;
@@ -665,11 +1015,10 @@ function installTour() {
       [buttons[0], buttons[2], buttons[3]].forEach((node, i) =>
         labelControl(node, t([controlKeys[2], controlKeys[3], controlKeys[4]][i]), ["previous", "next", "reset"][i]));
       updateControls();
-      updateSceneTitle();
+      if (!stage.classList.contains("is-pending")) updateSceneTitle();
       const chapter = scenes[sceneIndex]?.chapter;
       const startsChapter = sceneIndex === 0 || scenes[sceneIndex - 1]?.chapter !== chapter;
-      if (startsChapter && chapter) caption.textContent = t("story" + chapter);
-      else if (lastSummary) caption.textContent = lastSummary;
+      if (ready) updateCamera(true, true);
     }
   }
   async function refreshLocale(loadContent = false, startPreview = false) {
@@ -682,18 +1031,22 @@ function installTour() {
     const request = ++localeRequest;
     localeIncomplete = false;
     if (changed) requests.cancel("locale");
+    if (changed && scrub) pause();
+    if (dialog?.open && openLink) openLink.href = tourPageLink(scenes[sceneAt(position)].path, locale, root, location.href);
     updateEntry();
     const pendingPreview = Boolean(dialog?.open && (changed || startPreview || localeLoading));
     if (pendingPreview) {
       localeLoading = true;
       generation++;
       ready = false;
-      frame = null;
-      status.textContent = t("loading");
-      stage.replaceChildren(status);
+      discardPending();
+      beginPending(sceneAt(position));
     }
-    const resources = [["assets/tour-strings.json?v=" + version, (value) => { strings = value; }, "strings"]];
+    const resources = [
+      ["assets/tour-strings.json?v=" + version, (value) => { strings = value; }, "strings"]
+    ];
     if (loadContent) resources.push(
+      ["assets/tour-film-copy.json?v=20261215-1", (value) => { filmCopy = value; }, "film"],
       ["assets/locales/" + current + ".json", (value) => { dictionary = value; }],
       ["assets/policies/" + current + ".json", (value) => { policies = value; }]
     );
@@ -716,13 +1069,14 @@ function installTour() {
   entry.addEventListener("click", () => {
     if (dialog?.open || typeof HTMLDialogElement === "undefined") return;
     opener = entry;
-    position = 0; sceneIndex = 0; ready = false; failed = false;
+    position = 0; sceneIndex = 0; activeIndex = -1; ready = false; failed = false;
     buildDialog();
     dialog.showModal();
+    paintFilm(art, filmAt(0, reduced.matches));
     alignViewport();
     playButton.focus();
     status.textContent = t("loading");
-    stage.replaceChildren(status);
+    status.hidden = true;
     play();
     void refreshLocale(true, true);
   });
@@ -739,6 +1093,17 @@ function installTour() {
       resizeFrame = requestAnimationFrame(() => updateCamera(true, true));
     });
   }
+  function finishScrub(event, cancelled = false) {
+    if (!scrub || scrub.id !== event.pointerId) return;
+    const current = scrub;
+    scrub = null;
+    if (!cancelled && current.instance === dialog && resumeAfterScrub(current, {
+      open: Boolean(dialog?.open), failed, hidden: document.hidden, localeLoading, position, total
+    })) play();
+  }
+  window.addEventListener("pointerup", (event) => finishScrub(event));
+  window.addEventListener("pointercancel", (event) => finishScrub(event, true));
+  window.addEventListener("blur", () => { if (scrub) pause(); });
   window.addEventListener("resize", alignViewport);
   document.addEventListener("visibilitychange", () => { if (document.hidden && dialog?.open) pause(); });
   reduced.addEventListener?.("change", () => { if (dialog?.open) updateCamera(true); });
