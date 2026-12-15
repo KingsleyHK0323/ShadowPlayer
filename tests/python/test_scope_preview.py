@@ -5729,6 +5729,155 @@ class ObservationLocationCallbackTests(unittest.TestCase):
             self.assertEqual(frame.getpixel((0, 0)), (0, 0, 255))
 
 
+@unittest.skipIf(Image is None, "Synthetic image checks require Pillow")
+class VisualTeachingAlignmentCallbackTests(unittest.TestCase):
+    """Exercise the real teaching callbacks with synthetic frames and a clock."""
+
+    def test_displayed_frame_never_inherits_a_later_or_released_key(self):
+        from shadowplayer_worker.visual_teaching_session import validate_confirmed_label
+
+        names = (
+            "visual_alignment_scope", "bind_visual_alignment_frame",
+            "_visual_keyboard_value", "visual_key_press", "visual_key_release",
+            "set_visual_action", "refresh_visual_controller_sample", "capture_visual_example",
+        )
+        tree = ast.parse(Path(scope_module.__file__).read_text(encoding="utf-8"))
+        main = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "main")
+        callbacks = {node.name: node for node in ast.walk(main)
+                     if isinstance(node, ast.FunctionDef) and node.name in names}
+        self.assertEqual(set(callbacks), set(names))
+        module = ast.Module(body=[callbacks[name] for name in names], type_ignores=[])
+        project = VisualTeachingProject()
+        project.select_region((80, 60), (4, 4, 76, 56))
+        project.start(scope_mode="selected_window", source_generation=1,
+                      selected_inputs=("keyboard",), scope_authorized=True,
+                      explicit_teach_consent=True, focused=True)
+        token = object()
+        ticket = project.begin_action_alignment(
+            "keyboard", scope_token=token, source_generation=1, now_ms=1000,
+            scope_current=True, focused=True,
+        )
+        clock = [1001]
+        context = dict(project=project, ticket=ticket, token=token, source="keyboard",
+                       generation=1, mode="selected_window", selection=project.region_selection,
+                       inputs=frozenset(("keyboard",)), target_identity=id(None),
+                       source_rect=(0, 0, 80, 60), source_size=(80, 60),
+                       masks=(), origin=1.0, origin_ms=1000, frame_id=None, captured=None)
+        status = Mock()
+        with Image.new("RGB", (80, 60), "blue") as image:
+            image.putdata([(240, 210, 150) if (x // 8 + y // 8) % 2 else (20, 35, 60)
+                           for y in range(60) for x in range(80)])
+            state = dict(
+                visual_project=project, visual_alignment_context=context,
+                visual_scope_generation=1, visual_scope_mode="selected_window",
+                visual_scope_time_origin=1.0, visual_frame_id=1,
+                visual_frame_captured_at_ms=10, visual_frame_ledger=None,
+                visual_keyboard_focus=True, visual_pressed_keys=set(), active_page="monitor",
+                visual_teach_consent=SimpleNamespace(get=lambda: True), vision_masks=(),
+                visual_label_text=SimpleNamespace(get=lambda: "menu"), frame=image,
+                target=None, source_rect=(0, 0, 80, 60), source_size=(80, 60),
+                _visual_enabled_sources=lambda: frozenset(("keyboard",)),
+                visual_controller_session=None, status=status, visual_region_status=Mock(),
+                _visual_action_source_token=lambda: "keyboard", _visual_scope_is_current=lambda: True,
+                _visual_scope_or_clear=lambda **_: True, monotonic=lambda: clock[0] / 1000,
+                relative_capture_milliseconds=scope_module.relative_capture_milliseconds,
+                _contains_configured_secret=lambda *_: False, current_configured_secrets=lambda: (),
+                validate_confirmed_label=validate_confirmed_label,
+                stop_active_teach_supplement=lambda *_: True,
+                invalidate_teach_round_state=Mock(), render_visual_examples=Mock(),
+            )
+            exec(compile(module, "<synthetic teaching callbacks>", "exec"), state)
+            key = lambda name: SimpleNamespace(keysym=name)
+            state["visual_key_press"](key("Left"))
+            clock[0] = 1010
+            self.assertTrue(state["bind_visual_alignment_frame"]())
+            clock[0] = 1011
+            state["visual_key_release"](key("Left"))
+            state["capture_visual_example"]()
+            self.assertEqual(len(project.examples), 1, status.set.call_args)
+            self.assertEqual((project.examples[0].action, project.examples[0].input_source),
+                             (None, "no_action"))
+            clock[0] = 1015
+            state["visual_key_press"](key("Right"))
+            state["visual_frame_id"], state["visual_frame_captured_at_ms"] = 2, 20
+            clock[0] = 1020
+            self.assertTrue(state["bind_visual_alignment_frame"]())
+            clock[0] = 1021
+            state["capture_visual_example"]()
+            self.assertEqual((project.examples[1].action, project.examples[1].input_source),
+                             (1.0, "keyboard"))
+            state["visual_frame_id"], state["visual_frame_captured_at_ms"] = 3, 30
+            clock[0] = 1600
+            self.assertFalse(state["bind_visual_alignment_frame"]())
+            state["capture_visual_example"]()
+            self.assertEqual(len(project.examples), 2)
+            self.assertIn("no longer current", status.set.call_args.args[0])
+
+
+    def test_controller_changes_and_old_callbacks_cannot_supply_an_action(self):
+        names = ("visual_alignment_scope", "bind_visual_alignment_frame",
+                 "refresh_visual_controller_sample")
+        tree = ast.parse(Path(scope_module.__file__).read_text(encoding="utf-8"))
+        main = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "main")
+        callbacks = {node.name: node for node in ast.walk(main)
+                     if isinstance(node, ast.FunctionDef) and node.name in names}
+        self.assertEqual(set(callbacks), set(names))
+        project = VisualTeachingProject()
+        project.select_region((80, 60), (4, 4, 76, 56))
+        project.start(scope_mode="selected_window", source_generation=1,
+                      selected_inputs=("controller",), scope_authorized=True,
+                      explicit_teach_consent=True, focused=True)
+        token = object()
+        ticket = project.begin_action_alignment(
+            "controller", scope_token=token, source_generation=1, now_ms=1000,
+            scope_current=True, focused=True,
+        )
+        context = dict(project=project, ticket=ticket, token=token, source="controller",
+                       generation=1, mode="selected_window", selection=project.region_selection,
+                       inputs=frozenset(("controller",)), target_identity=id(None),
+                       source_rect=(0, 0, 80, 60), source_size=(80, 60), masks=(),
+                       origin=1.0, origin_ms=1000, frame_id=None, captured=None)
+        clock = [1000]
+        controller = Mock()
+        controller.selected_sources_are_unavailable = False
+        controller.poll.side_effect = [-0.5, 0.75]
+        stopped = Mock()
+        state = dict(
+            visual_project=project, visual_alignment_context=context,
+            visual_scope_generation=1, visual_scope_mode="selected_window",
+            visual_scope_time_origin=1.0, visual_frame_id=1, visual_frame_captured_at_ms=10,
+            visual_teach_consent=SimpleNamespace(get=lambda: True), vision_masks=(),
+            target=None, source_rect=(0, 0, 80, 60), source_size=(80, 60), frame=object(),
+            visual_controller_session=controller, _visual_action_source_token=lambda: "controller",
+            _visual_enabled_sources=lambda: frozenset(("controller",)),
+            _visual_scope_is_current=lambda: True, stop_visual_teaching=stopped,
+            monotonic=lambda: clock[0] / 1000,
+            relative_capture_milliseconds=scope_module.relative_capture_milliseconds,
+        )
+        exec(compile(ast.Module(body=[callbacks[name] for name in names], type_ignores=[]),
+                     "<synthetic controller callbacks>", "exec"), state)
+        self.assertTrue(state["refresh_visual_controller_sample"](context, controller))
+        clock[0] = 1010
+        self.assertTrue(state["bind_visual_alignment_frame"]())
+        clock[0] = 1011
+        self.assertTrue(state["refresh_visual_controller_sample"](context, controller))
+        result = project.action_alignment.consume(
+            ticket, frame_id=1, captured_at_ms=1010, frame_elapsed_ms=10,
+            source_generation=1, scope_token=token, now_ms=1011,
+            scope_current=True, focused=True,
+        )
+        self.assertEqual(result, (None, "no_action"))
+        state["visual_alignment_context"] = object()
+        self.assertFalse(state["refresh_visual_controller_sample"](context, controller))
+        self.assertEqual(controller.poll.call_count, 2)
+        stopped.assert_not_called()
+        state["visual_alignment_context"] = context
+        state["_visual_scope_is_current"] = lambda: False
+        self.assertFalse(state["refresh_visual_controller_sample"](context, controller))
+        stopped.assert_called_once()
+        self.assertEqual(controller.poll.call_count, 2)
+
+
 class TeachReviewTableTests(unittest.TestCase):
     """Exercise the real table controller with synthetic widgets and scheduling."""
 

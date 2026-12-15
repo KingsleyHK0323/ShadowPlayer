@@ -332,5 +332,159 @@ class VisualRegionTests(unittest.TestCase):
         self.assertEqual(groups[0][0], rows[0].normalized_region)
 
 
+
+class VisualActionAlignmentTests(unittest.TestCase):
+    """Test transient alignment through the real teaching recorder."""
+
+    def setUp(self):
+        self.recorder = VisualTeachingRecorder()
+        self.token = object()
+        self.recorder.start(
+            scope_mode="selected_window", source_generation=1,
+            selected_inputs=("keyboard", "mouse", "controller"),
+            scope_authorized=True, explicit_teach_consent=True, focused=True,
+        )
+
+    def scope(self, now, **changes):
+        values = dict(source_generation=1, scope_token=self.token, now_ms=now,
+                      scope_current=True, focused=True)
+        values.update(changes)
+        return values
+
+    def begin(self, source="keyboard", now=1000):
+        return self.recorder.begin_action_alignment(source, **self.scope(now))
+
+    def bind(self, ticket, frame, captured, now=None, elapsed=None):
+        self.recorder.action_alignment.bind_frame(
+            ticket, frame_id=frame, captured_at_ms=captured,
+            frame_elapsed_ms=captured - 1000 if elapsed is None else elapsed,
+            **self.scope(captured if now is None else now),
+        )
+
+    def take(self, ticket, frame, captured, now=None, elapsed=None):
+        return self.recorder.action_alignment.consume(
+            ticket, frame_id=frame, captured_at_ms=captured,
+            frame_elapsed_ms=captured - 1000 if elapsed is None else elapsed,
+            **self.scope(captured if now is None else now),
+        )
+
+    def test_release_and_later_press_do_not_backfill(self):
+        ticket = self.begin()
+        align = self.recorder.action_alignment
+        align.keyboard_event(ticket, "Left", True, **self.scope(1001))
+        self.bind(ticket, 1, 1010)
+        align.keyboard_event(ticket, "Left", False, **self.scope(1011))
+        self.assertEqual(self.take(ticket, 1, 1010, 1012), (None, "no_action"))
+        self.bind(ticket, 2, 1020)
+        align.keyboard_event(ticket, "Right", True, **self.scope(1021))
+        self.assertEqual(self.take(ticket, 2, 1020, 1022), (None, "no_action"))
+        self.bind(ticket, 3, 1030)
+        self.assertEqual(self.take(ticket, 3, 1030), (1.0, "keyboard"))
+        self.bind(ticket, 4, 1040)
+        self.assertEqual(self.take(ticket, 4, 1040), (1.0, "keyboard"))
+        with self.assertRaises(PermissionError):
+            self.take(ticket, 4, 1040)
+
+    def test_conflicts_neutral_repeat_and_delayed_delivery(self):
+        ticket = self.begin()
+        align = self.recorder.action_alignment
+        align.keyboard_event(ticket, "Left", True, **self.scope(1001))
+        align.keyboard_event(ticket, "Right", True, **self.scope(1002))
+        self.bind(ticket, 1, 1003)
+        self.assertEqual(self.take(ticket, 1, 1003), (None, "no_action"))
+        align.keyboard_event(ticket, "Left", False, **self.scope(1004))
+        self.bind(ticket, 2, 1005)
+        self.assertFalse(align.keyboard_event(ticket, "Right", True, **self.scope(1006)))
+        self.assertEqual(self.take(ticket, 2, 1005, 1006), (1.0, "keyboard"))
+        align.keyboard_event(ticket, "Right", False, **self.scope(1007))
+        align.keyboard_event(ticket, "space", True, **self.scope(1008))
+        self.bind(ticket, 3, 1009)
+        self.assertEqual(self.take(ticket, 3, 1009), (0.0, "keyboard"))
+        align.keyboard_event(ticket, "space", False, **self.scope(1012))
+        self.bind(ticket, 4, 1011, 1013)
+        self.assertEqual(self.take(ticket, 4, 1011, 1013), (None, "no_action"))
+
+
+    def test_controller_freshness_and_changed_value(self):
+        ticket = self.begin("controller")
+        align = self.recorder.action_alignment
+        align.controller_sample(ticket, -0.5, **self.scope(1000))
+        self.bind(ticket, 1, 1150)
+        self.assertEqual(self.take(ticket, 1, 1150, 1151), (None, "no_action"))
+        align.controller_sample(ticket, 0.75, **self.scope(1152))
+        self.bind(ticket, 2, 1153)
+        self.assertEqual(self.take(ticket, 2, 1153), (0.75, "controller"))
+        align.controller_sample(ticket, 0.0, **self.scope(1154))
+        self.bind(ticket, 3, 1155)
+        align.controller_sample(ticket, None, **self.scope(1156))
+        self.assertEqual(self.take(ticket, 3, 1155, 1156), (None, "no_action"))
+        align.controller_sample(ticket, 0.0, **self.scope(1157))
+        self.bind(ticket, 4, 1307)
+        self.assertEqual(self.take(ticket, 4, 1307), (0.0, "controller"))
+
+    def test_mouse_mark_is_one_frame_and_one_shot_is_explicit(self):
+        ticket = self.begin("mouse")
+        align = self.recorder.action_alignment
+        self.bind(ticket, 1, 1001)
+        self.assertTrue(align.mark_frame(ticket, 0, frame_id=1, captured_at_ms=1001,
+                                         **self.scope(1002)))
+        self.bind(ticket, 2, 1003)
+        self.assertEqual(self.take(ticket, 2, 1003), (None, "no_action"))
+        self.recorder.stop()
+        self.recorder.start(
+            scope_mode="one_shot_region", source_generation=2, selected_inputs=("keyboard",),
+            scope_authorized=True, explicit_teach_consent=True, focused=True,
+        )
+        self.token = object()
+        scope = self.scope(2000, source_generation=2)
+        ticket = self.recorder.begin_action_alignment("keyboard", **scope)
+        align.bind_frame(ticket, frame_id=3, captured_at_ms=1000, frame_elapsed_ms=0, **scope)
+        self.assertFalse(align.keyboard_event(ticket, "Left", True, **scope))
+        self.assertTrue(align.mark_frame(ticket, -1, frame_id=3, captured_at_ms=1000, **scope))
+        self.assertEqual(align.consume(ticket, frame_id=3, captured_at_ms=1000,
+                                       frame_elapsed_ms=0, **scope), (-1.0, "keyboard"))
+
+    def test_scope_clock_and_frame_boundaries(self):
+        old = self.begin()
+        ticket = self.begin()
+        align = self.recorder.action_alignment
+        with self.assertRaises(PermissionError):
+            align.keyboard_event(old, "Left", True, **self.scope(1001))
+        self.assertTrue(align.owns(ticket))
+        self.bind(ticket, 1, 1001)
+        self.assertEqual(self.take(ticket, 1, 1001, 1501), (None, "no_action"))
+        self.bind(ticket, 2, 1502)
+        with self.assertRaises(PermissionError):
+            self.take(ticket, 2, 1502, 2003)
+        with self.assertRaises(PermissionError):
+            align.keyboard_event(ticket, "Left", True, **self.scope(2002))
+        self.assertFalse(align.owns(ticket))
+        ticket = self.begin(now=2100)
+        with self.assertRaises(PermissionError):
+            align.keyboard_event(ticket, "Left", True, **self.scope(2101, scope_token=object()))
+        self.assertFalse(align.owns(ticket))
+        ticket = self.begin(now=2200)
+        self.bind(ticket, 3, 2201)
+        with self.assertRaises(ValueError):
+            self.bind(ticket, 4, 2202, elapsed=1)
+        self.recorder.pause(source_generation=1, scope_current=True, focused=True)
+        self.assertFalse(align.owns(ticket))
+
+    def test_unselected_source_and_focus_loss_do_not_restore_input(self):
+        self.recorder.stop()
+        self.recorder.start(
+            scope_mode="selected_window", source_generation=2, selected_inputs=(),
+            scope_authorized=True, explicit_teach_consent=True, focused=True,
+        )
+        with self.assertRaises(PermissionError):
+            self.recorder.begin_action_alignment("keyboard", **self.scope(1000, source_generation=2))
+        ticket = self.recorder.begin_action_alignment("no_action", **self.scope(1000, source_generation=2))
+        with self.assertRaises(PermissionError):
+            self.recorder.action_alignment.bind_frame(
+                ticket, frame_id=1, captured_at_ms=1001, frame_elapsed_ms=1,
+                **self.scope(1001, source_generation=2, focused=False),
+            )
+        self.assertFalse(self.recorder.action_alignment.owns(ticket))
+
 if __name__ == "__main__":
     unittest.main()

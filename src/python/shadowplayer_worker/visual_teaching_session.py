@@ -199,6 +199,200 @@ def prepare_visual_example_removal(examples, selected_ids, *, revision: int,
     return VisualRemovalPlan(revision, owner_token, tuple(sorted(chosen)), tuple(rebased))
 
 
+# Preview delivery is up to four frames per second and controller polling is 50 ms.
+# A frame may be 500 ms old at review, but action evidence is limited to 150 ms.
+MAX_ALIGNED_FRAME_AGE_MS = 500
+MAX_ACTION_SAMPLE_GAP_MS = 150
+
+_KEY_ACTIONS = {
+    "Left": -1.0, "a": -1.0, "Right": 1.0, "d": 1.0,
+    "space": 0.0, "Down": 0.0,
+}
+
+
+class VisualActionAlignment:
+    """Bind transient input evidence to one authorized displayed frame.
+
+    All times are integer milliseconds from the same monotonic clock. The caller
+    supplies a fresh scope identity for each consent and invalidates it on changes.
+    No input history, image or absolute time is included in a recorded example.
+    """
+
+    def __init__(self):
+        self.clear()
+
+    def clear(self):
+        self._ticket = None
+        self._scope = None
+        self._generation = None
+        self._source = None
+        self._mode = None
+        self._now = None
+        self._frame_id = None
+        self._captured = None
+        self._elapsed = None
+        self._clock_origin = None
+        self._frame_action = None
+        self._frame_consumed = False
+        self._keys = set()
+        self._key_time = None
+        self._controller = None
+
+    def begin(self, *, source, scope_mode, source_generation, scope_token,
+              now_ms, scope_current, focused):
+        if (type(source) is not str or source not in (*INPUT_SOURCES, "no_action")
+                or type(scope_mode) is not str or scope_mode not in SCOPE_MODES
+                or type(source_generation) is not int or source_generation < 1
+                or scope_token is None or type(now_ms) is not int or now_ms < 0
+                or scope_current is not True or focused is not True):
+            raise PermissionError("Current visual teaching consent and a monotonic time are required")
+        self.clear()
+        self._ticket = object()
+        self._scope = scope_token
+        self._generation = source_generation
+        self._source = source
+        self._mode = scope_mode
+        self._now = now_ms
+        return self._ticket
+
+    def owns(self, ticket):
+        """Return whether this callback belongs to the active consent session."""
+        return ticket is not None and ticket is self._ticket
+
+    def clear_input_evidence(self, ticket):
+        """Discard input on focus loss without allowing an old callback to clear a new session."""
+        if not self.owns(ticket):
+            return False
+        self._keys.clear()
+        self._key_time = None
+        self._controller = None
+        self._frame_action = None
+        return True
+
+    def _check(self, ticket, *, source_generation, scope_token, now_ms,
+               scope_current, focused):
+        # An old callback must never invalidate a newer session.
+        if ticket is None or ticket is not self._ticket:
+            raise PermissionError("The visual action session has ended")
+        if (type(source_generation) is not int or source_generation != self._generation
+                or scope_token is not self._scope or scope_current is not True
+                or focused is not True or type(now_ms) is not int or now_ms < self._now):
+            self.clear()
+            raise PermissionError("Visual action scope or monotonic time changed")
+        self._now = now_ms
+
+    def _frame_is_current(self, frame_id, captured_at_ms, now_ms):
+        if (type(frame_id) is not int or type(captured_at_ms) is not int
+                or self._frame_id != frame_id or self._captured != captured_at_ms
+                or self._frame_consumed or captured_at_ms > now_ms):
+            return False
+        return (self._mode == "one_shot_region"
+                or now_ms - captured_at_ms <= MAX_ALIGNED_FRAME_AGE_MS)
+
+    def bind_frame(self, ticket, *, frame_id, captured_at_ms, frame_elapsed_ms, **scope):
+        self._check(ticket, **scope)
+        now = scope["now_ms"]
+        if (type(frame_id) is not int or frame_id < 1
+                or type(captured_at_ms) is not int or captured_at_ms < 0
+                or type(frame_elapsed_ms) is not int or frame_elapsed_ms < 0
+                or captured_at_ms < frame_elapsed_ms or captured_at_ms > now
+                or (self._clock_origin is not None and
+                    captured_at_ms - frame_elapsed_ms != self._clock_origin)
+                or (self._elapsed is not None and frame_elapsed_ms <= self._elapsed)
+                or (self._mode != "one_shot_region" and now - captured_at_ms > MAX_ALIGNED_FRAME_AGE_MS)
+                or (self._frame_id is not None and
+                    (frame_id <= self._frame_id or captured_at_ms <= self._captured))
+                or (self._mode == "one_shot_region" and self._frame_id is not None)):
+            self._frame_action = None
+            self._frame_consumed = True
+            raise ValueError("The displayed frame is stale or out of order")
+        self._frame_id, self._captured = frame_id, captured_at_ms
+        self._elapsed = frame_elapsed_ms
+        self._clock_origin = captured_at_ms - frame_elapsed_ms
+        self._frame_consumed = False
+        self._frame_action = None
+        if self._mode == "one_shot_region":
+            return
+        if (self._source == "keyboard" and self._keys and self._key_time is not None
+                and self._key_time <= captured_at_ms):
+            values = {_KEY_ACTIONS[key] for key in self._keys}
+            if len(values) == 1:
+                self._frame_action = (next(iter(values)), "keyboard")
+        elif self._source == "controller" and self._controller is not None:
+            at_ms, value = self._controller
+            if 0 <= captured_at_ms - at_ms <= MAX_ACTION_SAMPLE_GAP_MS:
+                self._frame_action = (value, "controller")
+
+    def keyboard_event(self, ticket, key, pressed, **scope):
+        self._check(ticket, **scope)
+        if self._source != "keyboard" or self._mode == "one_shot_region":
+            return False
+        if type(key) is not str or key not in _KEY_ACTIONS or type(pressed) is not bool:
+            return False
+        if (key in self._keys) == pressed:
+            return False
+        if pressed:
+            self._keys.add(key)
+        else:
+            self._keys.discard(key)
+        self._key_time = scope["now_ms"]
+        # A later event cannot annotate an already displayed frame.
+        self._frame_action = None
+        return True
+
+    def controller_sample(self, ticket, value, **scope):
+        self._check(ticket, **scope)
+        if self._source != "controller" or self._mode == "one_shot_region":
+            return False
+        if value is None:
+            self._controller = None
+            self._frame_action = None
+            return False
+        if (isinstance(value, bool) or not isinstance(value, (int, float))
+                or not -1.0 <= value <= 1.0 or not isfinite(value)):
+            self._controller = None
+            self._frame_action = None
+            raise ValueError("Controller action must be finite and within minus one through one")
+        value = float(value)
+        if self._frame_action is not None and self._frame_action != (value, "controller"):
+            self._frame_action = None
+        self._controller = (scope["now_ms"], value)
+        return True
+
+    def mark_frame(self, ticket, action, *, frame_id, captured_at_ms, **scope):
+        self._check(ticket, **scope)
+        if (self._source == "no_action" or
+                (self._source != "mouse" and self._mode != "one_shot_region")):
+            raise PermissionError("Only an explicit mark for the displayed frame is allowed")
+        if not self._frame_is_current(frame_id, captured_at_ms, scope["now_ms"]):
+            self._frame_action = None
+            return False
+        if (isinstance(action, bool) or not isinstance(action, (int, float))
+                or not -1.0 <= action <= 1.0 or not isfinite(action)):
+            self._frame_action = None
+            raise ValueError("The marked action must be finite and within minus one through one")
+        self._frame_action = (float(action), self._source)
+        return True
+
+    def consume(self, ticket, *, frame_id, captured_at_ms, frame_elapsed_ms, **scope):
+        self._check(ticket, **scope)
+        now = scope["now_ms"]
+        if (type(frame_elapsed_ms) is not int or frame_elapsed_ms != self._elapsed
+                or not self._frame_is_current(frame_id, captured_at_ms, now)):
+            self._frame_action = None
+            raise PermissionError("The displayed frame is stale or was already used")
+        action = self._frame_action
+        if (action is not None and action[1] == "controller" and self._mode != "one_shot_region"
+                and (self._controller is None
+                     or now - self._controller[0] > MAX_ACTION_SAMPLE_GAP_MS)):
+            action = None
+        if (action is not None and action[1] == "keyboard" and self._mode != "one_shot_region"
+                and not self._keys):
+            action = None
+        self._frame_action = None
+        self._frame_consumed = True
+        return action if action is not None else (None, "no_action")
+
 class VisualTeachingRecorder:
     """Record explicitly confirmed examples from one authorized scope generation."""
 
@@ -225,6 +419,7 @@ class VisualTeachingRecorder:
         self._last_consumed_frame_id = 0
         self._region_anchor = None
         self._owner_token = object()
+        self.action_alignment = VisualActionAlignment()
 
     @property
     def examples(self):
@@ -277,6 +472,7 @@ class VisualTeachingRecorder:
         self._segment_id = max(
             (row.segment_id for row in self._examples), default=0,
         ) + 1
+        self.action_alignment.clear()
         self._scope_mode = scope_mode
         self._source_generation = source_generation
         self._selected_inputs = selected
@@ -318,6 +514,19 @@ class VisualTeachingRecorder:
         self._input_source = input_source
         return True
 
+    def begin_action_alignment(self, source, *, scope_token, source_generation,
+                               now_ms, scope_current, focused):
+        """Start a fresh, explicitly selected source for this recording session."""
+        if not self._scope_current(source_generation, scope_current, focused):
+            raise PermissionError("The visual teaching scope is no longer current")
+        if type(source) is not str or (source != "no_action" and source not in self._selected_inputs):
+            raise PermissionError("Select the action source for this teaching session")
+        self.clear_action()
+        return self.action_alignment.begin(
+            source=source, scope_mode=self._scope_mode, source_generation=source_generation,
+            scope_token=scope_token, now_ms=now_ms, scope_current=scope_current, focused=focused,
+        )
+
     def clear_action(self):
         self._action = None
         self._input_source = "no_action"
@@ -326,6 +535,7 @@ class VisualTeachingRecorder:
         if not self._scope_current(source_generation, scope_current, focused):
             return False
         self.clear_action()
+        self.action_alignment.clear()
         self._state = "paused"
         self._segment_origin_ms = None
         self._last_timestamp_ms = None
@@ -341,11 +551,13 @@ class VisualTeachingRecorder:
         self._segment_origin_ms = None
         self._last_timestamp_ms = None
         self.clear_action()
+        self.action_alignment.clear()
         self._state = "recording"
         return True
 
     def stop(self):
         self.clear_action()
+        self.action_alignment.clear()
         self._state = "stopped"
         self._scope_mode = None
         self._source_generation = None

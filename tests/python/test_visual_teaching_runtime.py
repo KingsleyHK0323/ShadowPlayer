@@ -42,6 +42,56 @@ class VisualTeachingRuntimeTests(unittest.TestCase):
             scope_current=True, focused=True,
         )
 
+
+    def test_aligned_capture_keeps_labels_without_unproven_actions(self):
+        token = object()
+        scope = dict(source_generation=1, scope_token=token, now_ms=1000,
+                     scope_current=True, focused=True)
+        ticket = self.project.begin_action_alignment("keyboard", **scope)
+        align = self.project.action_alignment
+        align.keyboard_event(ticket, "Left", True, **scope)
+        align.bind_frame(ticket, frame_id=1, captured_at_ms=1010, frame_elapsed_ms=10,
+                         **{**scope, "now_ms": 1010})
+        align.keyboard_event(ticket, "Left", False, **{**scope, "now_ms": 1011})
+        with pattern("menu") as image:
+            row = self.project.capture_aligned(
+                image, label_id=1, confirmed_label="menu", frame_timestamp_ms=10,
+                frame_id=1, source_generation=1, scope_current=True, focused=True,
+                action_ticket=ticket, action_scope_token=token,
+                action_captured_at_ms=1010, action_now_ms=1012,
+            )
+        self.assertIsNone(row.action)
+        self.assertEqual(row.input_source, "no_action")
+        align.keyboard_event(ticket, "Right", True, **{**scope, "now_ms": 1013})
+        align.bind_frame(ticket, frame_id=2, captured_at_ms=1020, frame_elapsed_ms=20,
+                         **{**scope, "now_ms": 1020})
+        with pattern("play") as image:
+            row = self.project.capture_aligned(
+                image, label_id=2, confirmed_label="play", frame_timestamp_ms=20,
+                frame_id=2, source_generation=1, scope_current=True, focused=True,
+                action_ticket=ticket, action_scope_token=token,
+                action_captured_at_ms=1020, action_now_ms=1021,
+            )
+        self.assertEqual((row.action, row.input_source), (1.0, "keyboard"))
+        self.assertEqual(self.project.recorder.pending_action, (None, "no_action"))
+
+    def test_old_capture_cannot_stop_new_alignment_or_modify_rows(self):
+        token = object()
+        scope = dict(source_generation=1, scope_token=token, now_ms=1000,
+                     scope_current=True, focused=True)
+        old = self.project.begin_action_alignment("keyboard", **scope)
+        current = self.project.begin_action_alignment("keyboard", **scope)
+        with pattern("menu") as image, self.assertRaises(PermissionError):
+            self.project.capture_aligned(
+                image, label_id=1, confirmed_label="menu", frame_timestamp_ms=0,
+                frame_id=1, source_generation=2, scope_current=False, focused=False,
+                action_ticket=old, action_scope_token=token,
+                action_captured_at_ms=1000, action_now_ms=1000,
+            )
+        self.assertTrue(self.project.action_alignment.owns(current))
+        self.assertEqual(self.project.examples, ())
+        self.assertEqual(self.project.recorder.state, "recording")
+
     def test_confirmed_numeric_features_train_and_predict_from_current_frame(self):
         for index, (label_id, label, category, offset) in enumerate((
             (1, "menu", "menu", 0), (1, "menu", "menu", 1),

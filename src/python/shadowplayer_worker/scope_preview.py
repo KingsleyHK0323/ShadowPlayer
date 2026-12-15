@@ -4961,7 +4961,7 @@ def main(argv=None, *, _dpi_context_active=False):
         for source in ("keyboard", "mouse", "controller")
     }
     visual_action_source = tk.StringVar(master=root, value="No action")
-    visual_action_states = {}
+    visual_alignment_context = None
     visual_teach_consent = tk.BooleanVar(master=root, value=False)
     visual_label_text = tk.StringVar(master=root, value="")
     visual_project_var = tk.StringVar(master=root, value="Visual project 1")
@@ -5279,6 +5279,8 @@ def main(argv=None, *, _dpi_context_active=False):
                command=lambda: set_visual_action(0.0, "mouse")).pack(side="left", padx=2)
     ttk.Button(visual_toolbar_actions, text="Right →", width=9,
                command=lambda: set_visual_action(1.0, "mouse")).pack(side="left", padx=2)
+    ttk.Button(visual_toolbar_actions, text="Mark controller on this image",
+               command=lambda: mark_visual_controller_frame()).pack(side="left", padx=2)
     ttk.Button(visual_toolbar_actions, text="Privacy & data use…",
                command=lambda: open_about()).pack(side="right", padx=2)
     ttk.Label(center, textvariable=visual_region_status, style="Muted.TLabel",
@@ -9422,22 +9424,84 @@ def main(argv=None, *, _dpi_context_active=False):
             "Drag over one visible region. The outline must stay within this retained image and must not touch a black exclusion mask."
         )
 
-    def _visual_set_recorder_action(action, source):
-        if visual_project.recorder.state != "recording":
-            status.set("Start visual teaching before setting an action label.")
-            return False
-        if not _visual_scope_or_clear(require_region=True):
-            return False
+    def visual_alignment_scope():
+        context = visual_alignment_context
+        if (context is None or context["project"] is not visual_project
+                or visual_project.recorder.state != "recording"
+                or not visual_teach_consent.get()
+                or context["generation"] != visual_scope_generation
+                or context["mode"] != visual_scope_mode
+                or context["selection"] is not visual_project.region_selection
+                or context["source"] != _visual_action_source_token()
+                or context["inputs"] != _visual_enabled_sources()
+                or context["target_identity"] != id(target)
+                or context["source_rect"] != source_rect or context["source_size"] != source_size
+                or context["masks"] != tuple(vision_masks)
+                or context["origin"] != visual_scope_time_origin
+                or not _visual_scope_is_current()):
+            return None
         try:
-            visual_project.set_action(
-                action, source,
-                source_generation=visual_scope_generation,
+            now_ms = context["origin_ms"] + relative_capture_milliseconds(context["origin"], monotonic())
+        except ValueError:
+            return None
+        return dict(
+            source_generation=visual_scope_generation, scope_token=context["token"],
+            now_ms=now_ms, scope_current=True, focused=True,
+        )
+
+    def clear_visual_alignment():
+        nonlocal visual_alignment_context
+        context, visual_alignment_context = visual_alignment_context, None
+        if context is not None and context["project"].action_alignment.owns(context["ticket"]):
+            context["project"].action_alignment.clear()
+
+    def bind_visual_alignment_frame():
+        context = visual_alignment_context
+        scope = visual_alignment_scope()
+        if context is None:
+            return False
+        if scope is None or frame is None or visual_frame_captured_at_ms is None:
+            stop_visual_teaching("The visual scope changed. Select and authorize the region again.")
+            return False
+        if context["frame_id"] == visual_frame_id:
+            return True
+        elapsed = visual_frame_captured_at_ms
+        captured = context["origin_ms"] + elapsed
+        context["frame_id"] = None
+        try:
+            visual_project.action_alignment.bind_frame(
+                context["ticket"], frame_id=visual_frame_id, captured_at_ms=captured,
+                frame_elapsed_ms=elapsed, **scope,
+            )
+        except (ValueError, PermissionError):
+            return False
+        context["frame_id"] = visual_frame_id
+        context["captured"] = captured
+        return True
+
+    def begin_visual_alignment(source):
+        nonlocal visual_alignment_context
+        clear_visual_alignment()
+        origin = visual_scope_time_origin
+        if type(origin) not in (int, float) or not isfinite(origin) or origin < 0:
+            return False
+        token = object()
+        try:
+            ticket = visual_project.begin_action_alignment(
+                source, scope_token=token, source_generation=visual_scope_generation,
+                now_ms=int(round(origin * 1000)) + relative_capture_milliseconds(origin, monotonic()),
                 scope_current=True, focused=True,
             )
-        except (OSError, ValueError, RuntimeError, PermissionError) as error:
-            stop_visual_teaching("Visual teaching stopped because its action source was invalid.")
-            status.set("Action was not recorded. Select and authorize the region again. " + str(error))
+        except (ValueError, PermissionError):
             return False
+        visual_alignment_context = dict(
+            project=visual_project, ticket=ticket, token=token, source=source,
+            generation=visual_scope_generation, mode=visual_scope_mode,
+            selection=visual_project.region_selection, masks=tuple(vision_masks),
+            inputs=_visual_enabled_sources(), target_identity=id(target),
+            source_rect=source_rect, source_size=source_size,
+            origin=origin, origin_ms=int(round(origin * 1000)), frame_id=None, captured=None,
+        )
         return True
 
     def _visual_keyboard_value():
@@ -9447,16 +9511,11 @@ def main(argv=None, *, _dpi_context_active=False):
         active = int(left) + int(right) + int(neutral)
         if active != 1:
             return None, active > 1
-        if left:
-            return -1.0, False
-        if right:
-            return 1.0, False
-        return 0.0, False
+        return (-1.0 if left else 1.0 if right else 0.0), False
 
     def visual_key_press(event):
         if (active_page != "monitor" or not visual_keyboard_focus
-                or visual_action_source.get() != "Keyboard"
-                or "keyboard" not in _visual_enabled_sources()
+                or _visual_action_source_token() != "keyboard"
                 or visual_project.recorder.state != "recording"):
             return None
         key = getattr(event, "keysym", "")
@@ -9468,21 +9527,44 @@ def main(argv=None, *, _dpi_context_active=False):
             return None
         if key in visual_pressed_keys:
             return "break"
-        if not _visual_scope_or_clear(require_region=True):
+        scope = visual_alignment_scope()
+        context = visual_alignment_context
+        if scope is None or context is None:
             return "break"
         visual_pressed_keys.add(key)
-        value, conflict = _visual_keyboard_value()
-        if conflict:
-            _visual_set_recorder_action(None, "no_action")
-            status.set("Opposing or mixed keyboard inputs are ambiguous; no action label was set.")
-        else:
-            _visual_set_recorder_action(value, "keyboard")
-            action_text = "explicit neutral 0" if value == 0.0 else ("left" if value < 0 else "right")
-            status.set(f"Keyboard {action_text} action is pending for the next explicitly recorded example.")
+        try:
+            if visual_scope_mode == "one_shot_region":
+                value, conflict = _visual_keyboard_value()
+                if conflict or value is None or context["frame_id"] != visual_frame_id:
+                    visual_project.action_alignment.clear_input_evidence(context["ticket"])
+                else:
+                    visual_project.action_alignment.mark_frame(
+                        context["ticket"], value, frame_id=visual_frame_id,
+                        captured_at_ms=context["captured"], **scope,
+                    )
+            else:
+                visual_project.action_alignment.keyboard_event(
+                    context["ticket"], key, True, **scope,
+                )
+        except (ValueError, PermissionError):
+            status.set("The keyboard action could not be aligned with the displayed frame.")
         return "break"
 
     def visual_key_release(event):
-        visual_pressed_keys.discard(getattr(event, "keysym", ""))
+        key = getattr(event, "keysym", "")
+        visual_pressed_keys.discard(key)
+        context = visual_alignment_context
+        scope = visual_alignment_scope()
+        if context is not None and scope is not None and context["source"] == "keyboard":
+            if visual_scope_mode == "one_shot_region":
+                visual_project.action_alignment.clear_input_evidence(context["ticket"])
+            else:
+                try:
+                    visual_project.action_alignment.keyboard_event(
+                        context["ticket"], key, False, **scope,
+                    )
+                except (ValueError, PermissionError):
+                    pass
         return "break" if visual_keyboard_focus else None
 
     def visual_canvas_focus_in(_event=None):
@@ -9493,47 +9575,90 @@ def main(argv=None, *, _dpi_context_active=False):
         nonlocal visual_keyboard_focus
         visual_keyboard_focus = False
         visual_pressed_keys.clear()
-        if (visual_project.recorder.state == "recording"
-                and visual_project.recorder.pending_action[1] == "keyboard"):
-            visual_project.recorder.clear_action()
-            status.set("Keyboard focus left the preview; the pending keyboard label was cleared.")
-        visual_prediction_text.set("No current visual prediction. Focus returned to the authorized preview to continue.")
+        context = visual_alignment_context
+        if context is not None and context["source"] == "keyboard":
+            visual_project.action_alignment.clear_input_evidence(context["ticket"])
+            status.set("Keyboard focus left the preview. The pending keyboard action was cleared.")
+        visual_prediction_text.set("No current visual prediction. Focus the authorized preview to continue.")
 
     def set_visual_action(action, source):
-        selected_source = _visual_action_source_token()
-        if source != selected_source:
-            status.set("Choose the matching action source before setting this demonstrated action.")
+        context = visual_alignment_context
+        scope = visual_alignment_scope()
+        if (context is None or scope is None or context["source"] != source
+                or context["frame_id"] != visual_frame_id):
+            status.set("Select and authorize a current visual frame before marking its action.")
             return
-        if source not in _visual_enabled_sources():
-            status.set("Select this input source for the current session before using it.")
-            return
-        if _visual_set_recorder_action(action, source):
-            shown = format_visual_example_action(action, source)
-            status.set(f"{shown} is pending. Press Record shown example to save one labeled row.")
+        try:
+            marked = visual_project.action_alignment.mark_frame(
+                context["ticket"], action, frame_id=visual_frame_id,
+                captured_at_ms=context["captured"], **scope,
+            )
+        except (ValueError, PermissionError):
+            marked = False
+        if marked:
+            status.set("The action is marked for this displayed frame. Record it explicitly to keep the label.")
+        else:
+            status.set("The displayed frame is no longer current. Mark a new frame.")
 
-    def poll_visual_controller():
-        nonlocal visual_controller_after
-        visual_controller_after = None
+    def mark_visual_controller_frame():
+        context = visual_alignment_context
+        scope = visual_alignment_scope()
+        if (context is None or scope is None or context["source"] != "controller"
+                or visual_scope_mode != "one_shot_region"
+                or context["frame_id"] != visual_frame_id or visual_controller_session is None):
+            status.set("Select the controller and authorize a single image before marking it.")
+            return
         session = visual_controller_session
-        if session is None or visual_project.recorder.state != "recording":
-            return
-        if not _visual_scope_or_clear(require_region=True):
-            return
+        try:
+            value = session.poll(focused=True)
+            if context is not visual_alignment_context or session is not visual_controller_session:
+                return
+            if session.selected_sources_are_unavailable:
+                raise PermissionError("The selected controller became unavailable")
+            if value is None:
+                visual_project.action_alignment.clear_input_evidence(context["ticket"])
+                status.set("The controller has no available value for this image.")
+                return
+            set_visual_action(value, "controller")
+        except (OSError, ValueError, RuntimeError, PermissionError):
+            if context is visual_alignment_context and session is visual_controller_session:
+                stop_visual_teaching("The selected controller became unavailable. Select and authorize the region again.")
+
+    def refresh_visual_controller_sample(context, session):
+        if (context is None or context is not visual_alignment_context
+                or session is None or session is not visual_controller_session):
+            return False
+        scope = visual_alignment_scope()
+        if scope is None:
+            stop_visual_teaching("The visual scope changed. Select and authorize the region again.")
+            return False
         try:
             value = session.poll(focused=True)
             if session.selected_sources_are_unavailable:
                 raise PermissionError("The selected controller became unavailable")
-            if value is None:
-                updated = _visual_set_recorder_action(None, "no_action")
-            else:
-                updated = _visual_set_recorder_action(value, "controller")
-            if not updated:
-                return
-        except (OSError, ValueError, RuntimeError, PermissionError) as error:
-            stop_visual_teaching("The selected controller became unavailable; pending input was released.")
-            status.set("Visual teaching stopped after controller loss. No fallback action was recorded. " + str(error))
+            if context is not visual_alignment_context or session is not visual_controller_session:
+                return False
+            scope = visual_alignment_scope()
+            if scope is None:
+                stop_visual_teaching("The visual scope changed. Select and authorize the region again.")
+                return False
+            visual_project.action_alignment.controller_sample(context["ticket"], value, **scope)
+            return True
+        except (OSError, ValueError, RuntimeError, PermissionError):
+            if context is visual_alignment_context and session is visual_controller_session:
+                stop_visual_teaching("The selected controller became unavailable. No action was recorded.")
+            return False
+
+    def poll_visual_controller(context, session):
+        nonlocal visual_controller_after
+        if (context is None or context is not visual_alignment_context
+                or session is not visual_controller_session):
             return
-        visual_controller_after = root.after(50, poll_visual_controller)
+        visual_controller_after = None
+        if not refresh_visual_controller_sample(context, session):
+            return
+        if context is visual_alignment_context and session is visual_controller_session:
+            visual_controller_after = root.after(50, lambda: poll_visual_controller(context, session))
 
     def _start_visual_controller(*, continuous):
         nonlocal visual_controller_session
@@ -9547,20 +9672,20 @@ def main(argv=None, *, _dpi_context_active=False):
             session.configure((JOYSTICK_SOURCES[0],))
             value = session.poll(focused=True)
             if session.selected_sources_are_unavailable:
-                raise PermissionError("The selected controller is unavailable")
+                raise PermissionError("The selected controller became unavailable")
             visual_controller_session = session
-            if value is None:
-                _visual_set_recorder_action(None, "no_action")
-            else:
-                _visual_set_recorder_action(value, "controller")
-            if continuous:
-                poll_visual_controller()
+            context = visual_alignment_context
+            scope = visual_alignment_scope()
+            if context is None or scope is None:
+                raise PermissionError("The visual action scope changed")
+            if visual_scope_mode == "selected_window":
+                visual_project.action_alignment.controller_sample(context["ticket"], value, **scope)
             return True
-        except (OSError, ValueError, RuntimeError, PermissionError) as error:
+        except (OSError, ValueError, RuntimeError, PermissionError):
             session.stop()
             visual_controller_session = None
-            stop_visual_teaching("The selected controller is unavailable; teaching stopped without inventing a neutral action.")
-            status.set("Controller input could not be read. Select another source or reconnect it. " + str(error))
+            stop_visual_teaching("The selected controller is unavailable. Select and authorize the region again.")
+            status.set("Controller input could not be read. Teaching stopped.")
             return False
 
     def start_visual_teaching():
@@ -9601,11 +9726,16 @@ def main(argv=None, *, _dpi_context_active=False):
                 status.set("Visual teaching did not start. " + str(error))
                 return
         continuous = visual_scope_mode == "selected_window"
-        if not _start_visual_controller(continuous=False):
+        if not begin_visual_alignment(source):
+            stop_visual_teaching("Visual action alignment could not start. Select and authorize the region again.")
+            return
+        if not continuous and not bind_visual_alignment_frame():
+            stop_visual_teaching("The selected image could not be aligned. Select and authorize it again.")
+            return
+        if not _start_visual_controller(continuous=continuous):
             return
         if continuous and visual_controller_session is not None:
-            # Preflight a scheduled poll before starting any new capture.
-            poll_visual_controller()
+            poll_visual_controller(visual_alignment_context, visual_controller_session)
             if visual_project.recorder.state != "recording":
                 return
         if continuous and not preview_running:
@@ -9654,15 +9784,28 @@ def main(argv=None, *, _dpi_context_active=False):
         label_id = existing_ids.get(label, max((row.label_id for row in visual_project.examples), default=0) + 1)
         try:
             validate_confirmed_label(label_id, label)
-            action, input_source = visual_project.recorder.pending_action
-            selected_action = _visual_action_source_token()
-            if action is not None and selected_action != input_source:
-                raise ValueError("The pending action does not match the selected action source")
+            context = visual_alignment_context
+            current_frame = frame
+            current_id = visual_frame_id
+            if context is None or context["frame_id"] != current_id or visual_alignment_scope() is None:
+                status.set("The displayed frame is no longer current. Wait for a new authorized frame.")
+                return
+            if (context["source"] == "controller" and visual_scope_mode == "selected_window"
+                    and not refresh_visual_controller_sample(context, visual_controller_session)):
+                status.set("The current controller input could not be verified. No example was recorded.")
+                return
             if not stop_active_teach_supplement(
                     "A new visual teaching row is being recorded; the Signal Catch supplement was stopped first."):
                 return
-            row = visual_project.capture(
-                frame, masks=tuple(vision_masks), label_id=label_id,
+            scope = visual_alignment_scope()
+            if (scope is None or context is not visual_alignment_context or frame is not current_frame
+                    or visual_frame_id != current_id or label != visual_label_text.get()):
+                status.set("The visual selection changed. No example was recorded.")
+                return
+            row = visual_project.capture_aligned(
+                current_frame, action_ticket=context["ticket"], action_scope_token=context["token"],
+                action_captured_at_ms=context["captured"], action_now_ms=scope["now_ms"],
+                masks=tuple(vision_masks), label_id=label_id,
                 confirmed_label=label, frame_timestamp_ms=visual_frame_captured_at_ms,
                 frame_id=visual_frame_id, source_generation=visual_scope_generation,
                 scope_current=True, focused=True, frame_ledger=visual_frame_ledger,
@@ -9683,12 +9826,20 @@ def main(argv=None, *, _dpi_context_active=False):
                 "One visual example was recorded from this single authorized image. "
                 "Select a new source generation for another image."
             )
-            status.set("One-shot visual teaching recorded one row and stopped. Select a new image to continue.")
+            status.set(
+                "One-shot visual teaching recorded one row and stopped. Select a new image to continue."
+                if row.action is not None else
+                "The label was recorded without an action. Select a new image to continue."
+            )
         else:
             visual_region_status.set(
                 f"Selected region {row.normalized_region} · {len(visual_project.examples)} reviewed example(s)."
             )
-            status.set("One user-confirmed visual example was recorded. No source image was saved.")
+            status.set(
+                "One user-confirmed visual example was recorded. No source image was saved."
+                if row.action is not None else
+                "The label was recorded without an action because no current action could be verified."
+            )
 
     def predict_visual_example():
         if not _visual_scope_or_clear(require_region=True):
@@ -10054,6 +10205,7 @@ def main(argv=None, *, _dpi_context_active=False):
 
     def _release_visual_inputs():
         nonlocal visual_controller_after, visual_controller_session, visual_keyboard_focus
+        clear_visual_alignment()
         if visual_controller_after is not None:
             try:
                 root.after_cancel(visual_controller_after)
@@ -10064,7 +10216,6 @@ def main(argv=None, *, _dpi_context_active=False):
             visual_controller_session.stop()
             visual_controller_session = None
         visual_pressed_keys.clear()
-        visual_action_states.clear()
         visual_keyboard_focus = False
 
     def stop_visual_teaching(message=None, *, clear_all_projects=False):
@@ -10232,6 +10383,8 @@ def main(argv=None, *, _dpi_context_active=False):
             if previous is not None:
                 previous.close()
             show()
+            if visual_alignment_context is not None and visual_project.recorder.state == "recording":
+                bind_visual_alignment_frame()
             note_local_change_frame_arrived()
         update_monitor_buttons()
         if preview_running and expected_generation == preview_generation:

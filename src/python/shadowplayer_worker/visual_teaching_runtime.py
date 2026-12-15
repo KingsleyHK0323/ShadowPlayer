@@ -182,6 +182,13 @@ class VisualTeachingProject:
             return False
         return result
 
+    @property
+    def action_alignment(self):
+        return self.recorder.action_alignment
+
+    def begin_action_alignment(self, source, **scope):
+        return self._scope_call(self.recorder.begin_action_alignment, source, **scope)
+
     def set_action(self, action, input_source, **scope):
         return self._scope_call(self.recorder.set_action, action, input_source, **scope)
 
@@ -246,6 +253,37 @@ class VisualTeachingProject:
             frame_ledger.commit(source_generation, frame_id, scope_mode)
         self._fit_available_model()
         return row
+
+    def capture_aligned(self, frame, *, action_ticket, action_scope_token,
+                        action_captured_at_ms, action_now_ms, **values):
+        """Record only evidence bound to the exact displayed frame and consent.
+
+        The frame's elapsed timestamp remains separate from the monotonic
+        timestamp used for alignment. A failed capture consumes the evidence.
+        """
+        if not self.action_alignment.owns(action_ticket):
+            raise PermissionError("The visual action session has ended")
+        generation = values.get("source_generation")
+        current = values.get("scope_current")
+        focused = values.get("focused")
+        if not self.recorder._scope_current(generation, current, focused):
+            self.clear_region_selection()
+            raise PermissionError("The visual teaching scope is no longer current")
+        action, source = self.action_alignment.consume(
+            action_ticket, frame_id=values.get("frame_id"),
+            frame_elapsed_ms=values.get("frame_timestamp_ms"),
+            captured_at_ms=action_captured_at_ms, now_ms=action_now_ms,
+            source_generation=generation, scope_token=action_scope_token,
+            scope_current=current, focused=focused,
+        )
+        try:
+            self.recorder.set_action(
+                action, source, source_generation=generation,
+                scope_current=current, focused=focused,
+            )
+            return self.capture(frame, **values)
+        finally:
+            self.recorder.clear_action()
 
     def _fit_available_model(self):
         if not self.examples:

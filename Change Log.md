@@ -1,5 +1,11 @@
 # Change Log
 
+## 2026-12-15 — Frame-aligned visual teaching (#35 B34, development code only)
+
+- Bind teaching actions to the authorized source, displayed frame and monotonic time. Clear pending actions when input is released or the session changes.
+- Limit live frames to 500 ms and controller evidence to 150 ms. Allow a current frame to retain its confirmed label without an action when evidence is unavailable.
+- Require an explicit mark for a single selected image. Synthetic tests cover timing, focus and stale callbacks. Windows interaction and live devices remain unverified. <!-- OpenAI-Codex -->
+
 ## 2026-12-15 — Held-out visual segment review (#35 B33, development code only)
 
 - Add **Review last segment…** beside the visual project selection. Fit a temporary model on earlier segments and review the last whole segment.
