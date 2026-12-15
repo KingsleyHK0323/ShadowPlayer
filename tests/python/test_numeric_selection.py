@@ -212,6 +212,60 @@ class NumericSelectionTests(unittest.TestCase):
         self.assertEqual(comparison_holdout_for_selection(examples, snapshot),
                          (examples[0].example_id, examples[-1].example_id))
 
+    def test_supplement_rounds_preserve_holdout_and_selected_reload(self):
+        from shadowplayer_worker.teach_rounds import (
+            RoundState, TeachRoundOutcome, commit_round_append, prepare_round_append,
+            undo_round_append,
+        )
+        policy = PlayStyle()
+        for i in range(24):
+            policy.record(i / 8, float(i), 10, -1 if i % 2 else 1)
+        self.assertTrue(policy.train())
+        examples = tuple(replace(item, round_completed=True) for item in
+                         examples_from_rows(policy.recorded_samples(), "manual_keyboard"))
+        state = RoundState(0, policy, None, examples)
+        dataset, _ = build_comparison_dataset(examples, tuple(x.example_id for x in examples[12:]))
+        snapshot = make_comparison_holdout_from_dataset(dataset)
+        original = policy.trained_samples()
+        for round_id in (1, 2):
+            rows = tuple((i / 8, float(100 * round_id + i), 10.0,
+                          -1 if i % 2 else 1) for i in range(12))
+            outcome = TeachRoundOutcome(round_id, state.revision, rows,
+                                        ("manual_pointer",) * 12, True, "complete")
+            committed = commit_round_append(state, prepare_round_append(state, outcome, False))
+            state = committed.state
+        self.assertEqual(len(state.examples), 48)
+        excluded = comparison_holdout_for_selection(state.examples, snapshot)
+        self.assertEqual(excluded, tuple(x.example_id for x in examples[12:]))
+        selected = tuple(x.example_id for x in state.examples[36:48][::-1])
+        result = prepare_numeric_selection(state.play_style, state.examples, selected,
+                                           excluded_ids=excluded)
+        loaded = load_learning_project_bytes(result.package.data)
+        self.assertEqual(loaded.sample_sources, ("manual_pointer",) * 12)
+        self.assertEqual(tuple(row[1:] for row in loaded.trained_samples()),
+                         tuple(x.row[1:] for x in state.examples[36:48]))
+        with self.assertRaisesRegex(ValueError, "holdout"):
+            prepare_numeric_selection(state.play_style, state.examples, excluded,
+                                      excluded_ids=excluded)
+        base = prepare_package_preview(
+            state.play_style, source_category="mixed", consent_scope="this_local_export_only",
+            sample_sources=tuple(x.source_category for x in state.examples),
+        )
+        from shadowplayer_worker.learning_package import prepare_review_provenance_preview
+        loaded = load_learning_project_bytes(
+            prepare_review_provenance_preview(base, state.examples).data)
+        restored = tuple(replace(item, round_completed=field[0], ai_mode=field[1])
+                         for item, field in zip(
+                             examples_from_rows(loaded.trained_samples(), loaded.sample_sources),
+                             loaded.review_provenance))
+        self.assertEqual(len(comparison_holdout_for_selection(restored, snapshot)), 12)
+        self.assertEqual(len(build_comparison_dataset(restored, tuple(
+            x.example_id for x in restored[12:24]))[0].training_rows), 36)
+        previous = undo_round_append(state, committed.undo_token)
+        self.assertEqual(len(previous.examples), 36)
+        self.assertEqual(comparison_holdout_for_selection(previous.examples, snapshot), excluded)
+        self.assertEqual(policy.trained_samples(), original)
+
     def test_noncontiguous_reverse_selection_preserves_order_types_and_sources(self):
         policy, examples = fixture()
         original = policy.recorded_samples(), policy.trained_samples(), examples

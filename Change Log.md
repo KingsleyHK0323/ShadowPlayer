@@ -1,5 +1,11 @@
 # Change Log
 
+## 2026-12-15 — Supplementary Teach selection and comparison (#35 B41, development code only)
+
+- Accept verified local supplementary Teach identifiers for selected numeric export.
+- Assign unique identifiers within comparison files and show the corresponding local identifiers in comparison reports. Keep position-based holdout exclusion and existing file formats.
+- Add synthetic coverage for repeated supplements, identifier collisions, withdrawal, reload and capacity. <!-- OpenAI-Codex -->
+
 ## 2026-12-15 — Confirmed numeric reading comparison (#35 B40, development code only)
 
 - Add an opt-in local comparison of two separately confirmed region readings. Show matching values, differences and capture times.

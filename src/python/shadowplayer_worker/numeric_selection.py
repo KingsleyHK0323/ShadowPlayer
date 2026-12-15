@@ -22,6 +22,7 @@ else:
 
 
 _ID = re.compile(r"sample-([0-9]{4})", re.ASCII)
+_SUPPLEMENT_ID = re.compile(r"teach-round-([1-9][0-9]*)-sample-([0-9]{4})", re.ASCII)
 _SOURCES = (
     "manual_keyboard", "manual_pointer", "manual_game_controller",
     "built_in_practice", "reviewed_ai_annotation",
@@ -41,8 +42,23 @@ class NumericSelection:
 
 
 def _valid_id(value):
-    match = _ID.fullmatch(value) if type(value) is str else None
-    return match is not None and 1 <= int(match.group(1)) <= PlayStyle.CAPACITY
+    if type(value) is not str or len(value) > 256:
+        return False
+    match = _ID.fullmatch(value) or _SUPPLEMENT_ID.fullmatch(value)
+    return match is not None and 1 <= int(match.group(match.lastindex)) <= PlayStyle.CAPACITY
+
+
+def comparison_id_map(examples):
+    """Map verified local IDs to bounded comparison IDs without changing the ledger."""
+    if type(examples) not in (tuple, list) or len(examples) > PlayStyle.CAPACITY:
+        raise ValueError("The local review list exceeds the comparison limit.")
+    ids = tuple(getattr(item, "example_id", None) for item in examples)
+    if any(not _valid_id(value) for value in ids) or len(set(ids)) != len(ids):
+        raise ValueError("The local review list has invalid or duplicate identifiers.")
+    reserved = {value for value in ids if _ID.fullmatch(value)}
+    available = (f"sample-{number:04d}" for number in range(1, PlayStyle.CAPACITY + 1)
+                 if f"sample-{number:04d}" not in reserved)
+    return tuple((value, value if _ID.fullmatch(value) else next(available)) for value in ids)
 
 
 def numeric_comparison_identity(examples):

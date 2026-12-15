@@ -9,10 +9,12 @@ if __package__:
     from .learning_comparison import (
         ComparisonDataset, ComparisonRow, validate_comparison_dataset,
     )
+    from .numeric_selection import comparison_id_map
 else:
     from learning_comparison import (
         ComparisonDataset, ComparisonRow, validate_comparison_dataset,
     )
+    from numeric_selection import comparison_id_map
 
 
 HUMAN_SOURCE_CATEGORIES = frozenset({
@@ -41,6 +43,7 @@ class ComparisonDatasetSummary:
     incomplete_count: int = 0
     unknown_completion_count: int = 0
     invalid_completion_count: int = 0
+    display_ids: tuple[tuple[str, str], ...] = ()
 
 
 def comparison_holdout_error(examples, selected_ids) -> str | None:
@@ -77,7 +80,8 @@ def comparison_holdout_error(examples, selected_ids) -> str | None:
 
 
 def summarize_comparison_dataset(dataset, *, excluded_counts=(), incomplete_count=0,
-                                 unknown_completion_count=0, invalid_completion_count=0):
+                                 unknown_completion_count=0, invalid_completion_count=0,
+                                 display_ids=()):
     """Summarize only the rows actually represented by the comparison dataset."""
     ai_rows = tuple(dataset.reviewed_ai_rows)
     return ComparisonDatasetSummary(
@@ -92,6 +96,7 @@ def summarize_comparison_dataset(dataset, *, excluded_counts=(), incomplete_coun
         incomplete_count=int(incomplete_count),
         unknown_completion_count=int(unknown_completion_count),
         invalid_completion_count=int(invalid_completion_count),
+        display_ids=tuple(display_ids),
     )
 
 
@@ -103,6 +108,7 @@ def build_comparison_dataset(examples, selected_ids):
     if error:
         raise ValueError(error)
     selected = frozenset(selected_ids)
+    id_map = dict(comparison_id_map(examples))
     training_rows = []
     reviewed_ai_rows = []
     human_holdout_rows = []
@@ -119,7 +125,7 @@ def build_comparison_dataset(examples, selected_ids):
             if type(mode) is not str or mode not in AI_MODES:
                 raise ValueError("An AI example has an invalid or unrecognized mode; it cannot be attributed safely.")
             reviewed_ai_rows.append(ComparisonRow(
-                sample_id=item.example_id,
+                sample_id=id_map[item.example_id],
                 row=tuple(item.row),
                 source_category=source,
                 ai_mode=mode,
@@ -135,7 +141,7 @@ def build_comparison_dataset(examples, selected_ids):
                     invalid_completion_count += 1
                 continue
             row = ComparisonRow(
-                sample_id=item.example_id,
+                sample_id=id_map[item.example_id],
                 row=tuple(item.row),
                 source_category=source,
                 ai_mode=None,
@@ -158,6 +164,7 @@ def build_comparison_dataset(examples, selected_ids):
         incomplete_count=incomplete_count,
         unknown_completion_count=unknown_completion_count,
         invalid_completion_count=invalid_completion_count,
+        display_ids=tuple((wire, local) for local, wire in id_map.items() if local != wire),
     )
     return dataset, summary
 
@@ -327,9 +334,15 @@ def format_comparison_report(report, summary, *, dataset_label):
         lines.append(
             "Rows not listed were supported, direction-correct, and unchanged across every available comparison group."
         )
+    display_ids = dict(getattr(summary, "display_ids", ()))
+    if display_ids:
+        lines.append("Local Teach identifiers are shown with their comparison file identifiers.")
     for baseline_row in shown:
+        sample_id = baseline_row.sample_id
+        label = (f"{display_ids[sample_id]} (comparison {sample_id})"
+                 if sample_id in display_ids else sample_id)
         lines.append(
-            f"{baseline_row.sample_id} · human {_direction_label(baseline_row.expected_direction)}"
+            f"{label} · human {_direction_label(baseline_row.expected_direction)}"
         )
         for group in groups:
             mode = getattr(group, "mode", "unknown")
@@ -362,6 +375,8 @@ def format_comparison_package_preview(preview, summary):
         f"Exact file size: {preview.size_bytes:,} bytes",
         f"File SHA-256: {preview.sha256}",
         preview.content_preview,
+        ("Supplementary Teach rows use unique comparison file identifiers. The local review keeps its original identifiers."
+         if getattr(summary, "display_ids", ()) else "Local identifiers are retained where available."),
         (f"Included for this comparison: {summary.training_count} baseline training · "
          f"{summary.local_ai_count} local AI · {summary.cloud_ai_count} cloud AI · "
          f"{summary.unknown_ai_count} unknown-mode AI · {summary.holdout_count} human holdout row(s)."),

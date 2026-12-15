@@ -24,6 +24,55 @@ def reviewed(example_id, row, source, *, ai_mode=None, completed=True):
 
 
 class LearningComparisonUiTests(unittest.TestCase):
+    def test_comparison_id_map_at_capacity_and_with_gaps(self):
+        from shadowplayer_worker.numeric_selection import comparison_id_map
+        examples = tuple(SimpleNamespace(example_id=f"teach-round-{i + 1}-sample-0001")
+                         for i in range(2047)) + (SimpleNamespace(example_id="sample-2048"),)
+        mapping = comparison_id_map(examples)
+        self.assertEqual(len({wire for _local, wire in mapping}), 2048)
+        self.assertEqual(mapping[-1], ("sample-2048", "sample-2048"))
+        self.assertEqual(mapping[0][1], "sample-0001")
+        self.assertEqual(comparison_id_map(examples), mapping)
+        with self.assertRaises(ValueError):
+            comparison_id_map(examples + (SimpleNamespace(example_id="sample-0001"),))
+        with self.assertRaises(ValueError):
+            comparison_id_map((examples[0], examples[0]))
+
+    def test_supplement_ids_map_without_collisions_or_source_changes(self):
+        from dataclasses import replace
+        from shadowplayer_worker.numeric_selection import comparison_id_map
+        from shadowplayer_worker.learning_review import examples_from_rows
+        rows = tuple((i / 8, float(i), 10.0, -1 if i % 2 else 1) for i in range(24))
+        examples = list(examples_from_rows(rows, "manual_keyboard", round_completed=True))
+        examples[2] = replace(examples[2], example_id="teach-round-3-sample-0001",
+                              source_category="manual_pointer")
+        examples[3] = replace(examples[3], example_id="teach-round-7-sample-0001")
+        examples[8] = replace(examples[8], example_id="teach-round-9-sample-0042")
+        examples = tuple(examples)
+        mapping = dict(comparison_id_map(examples))
+        self.assertEqual(len(set(mapping.values())), 24)
+        self.assertEqual(mapping["sample-0001"], "sample-0001")
+        self.assertNotEqual(mapping[examples[2].example_id], mapping[examples[3].example_id])
+        selected = (examples[2].example_id, examples[8].example_id)
+        dataset, summary = build_comparison_dataset(examples, selected)
+        self.assertEqual(tuple(row.sample_id for row in dataset.human_holdout_rows),
+                         tuple(mapping[value] for value in selected))
+        self.assertEqual(dataset.human_holdout_rows[0].source_category, "manual_pointer")
+        from shadowplayer_worker.learning_comparison_package import (
+            load_comparison_bytes, prepare_comparison_preview,
+        )
+        self.assertEqual(load_comparison_bytes(prepare_comparison_preview(dataset).data), dataset)
+        text = format_comparison_report(compare_learning_data(dataset), summary,
+                                        dataset_label="current reviewed examples")
+        self.assertIn(examples[2].example_id, text)
+        self.assertIn(mapping[examples[2].example_id], text)
+        for bad in ("teach-round-0-sample-0001", "teach-round-1-sample-0000",
+                    "teach-round-1-sample-2049", "sample-0000", examples[1].example_id):
+            with self.subTest(bad=bad):
+                broken = (replace(examples[0], example_id=bad),) + examples[1:]
+                with self.assertRaises(ValueError):
+                    build_comparison_dataset(broken, (examples[2].example_id,))
+
     def test_mixed_coordinate_types_round_trip_comparison_bytes_and_predictions(self):
         from dataclasses import replace
         from shadowplayer_worker import learning_package as package
