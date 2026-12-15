@@ -786,6 +786,62 @@ class ScopeTests(unittest.TestCase):
         self.assertIn("All selected reviewed AI labels were withdrawn", ai)
         self.assertIn("Imitate is disabled", ai)
 
+    def test_comparison_callbacks_exclude_unrecorded_and_interrupted_rows(self):
+        # OpenAI-Codex
+        from shadowplayer_worker.learning_comparison_ui import (
+            HUMAN_SOURCE_CATEGORIES, build_comparison_dataset,
+        )
+        from shadowplayer_worker.learning_review import ReviewedExample
+
+        source = Path(__file__).resolve().parents[2] / "src/python/shadowplayer_worker/scope_preview.py"
+        module = ast.parse(source.read_text(encoding="utf-8"))
+        main = next(node for node in module.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        callbacks = {node.name: node for node in ast.walk(main) if isinstance(node, ast.FunctionDef)}
+        inserted, messages, started = [], [], []
+        examples = (
+            ReviewedExample("sample-0001", (0.0, 10, 20, -1), "manual_keyboard", round_completed=True),
+            ReviewedExample("sample-0002", (0.1, 20, 20, 1), "manual_pointer", round_completed=False),
+            ReviewedExample("sample-0003", (0.2, 30, 20, 1), "manual_game_controller"),
+            ReviewedExample("sample-0004", (0.3, 40, 20, 1), "reviewed_ai_annotation", ai_mode="local"),
+        )
+        tree = SimpleNamespace(get_children=lambda *_: (),
+                               insert=lambda *args, **kwargs: inserted.append(kwargs["values"]),
+                               selection=lambda: ("sample-0003",))
+        sink = SimpleNamespace(set=messages.append)
+        env = dict(HUMAN_SOURCE_CATEGORIES=HUMAN_SOURCE_CATEGORIES, review_examples=examples,
+                   review_tree=tree, review_count=sink, comparison_status_hint=sink,
+                   comparison_selection_hint=sink, invalidate_comparison_view=lambda: None,
+                   remove_examples_button=SimpleNamespace(configure=lambda **_: None),
+                   update_review_selection_controls=lambda **_: None, comparison_busy=False,
+                   active_page="learning_data", learning_content="content",
+                   learning_tabs=SimpleNamespace(select=lambda: "content"),
+                   prepare_learning_file_dialog=lambda: True,
+                   capture_export_context=lambda **_: object(),
+                   export_context_is_current=lambda *_: True,
+                   build_comparison_dataset=build_comparison_dataset,
+                   start_comparison_worker=lambda *args, **kwargs: started.append(args))
+        for name in ("render_review_examples", "compare_selected_examples", "export_comparison_set"):
+            node = callbacks[name]
+            node.decorator_list = []
+            exec(compile(ast.Module(body=[node], type_ignores=[]), str(source), "exec"), env)
+        env["render_review_examples"]()
+        self.assertIn("Completed", inserted[0][3])
+        self.assertIn("Interrupted", inserted[1][3])
+        self.assertIn("Not recorded", inserted[2][3])
+        self.assertIn("Comparison excluded", inserted[2][3])
+        self.assertEqual(inserted[3][2], "local")
+        self.assertIn("Reviewed AI", inserted[3][3])
+        env["compare_selected_examples"]()
+        env["export_comparison_set"]()
+        self.assertFalse(started)
+        self.assertTrue(any("no recorded completion" in message for message in messages))
+        tree.selection = lambda: ("sample-0002",)
+        env["compare_selected_examples"]()
+        env["export_comparison_set"]()
+        self.assertFalse(started)
+        self.assertTrue(any("Interrupted Teach" in message for message in messages))
+
     def test_incomplete_teach_rows_are_labeled_and_excluded_from_temporal_fit(self):
         source_path = (
             Path(__file__).resolve().parents[2]

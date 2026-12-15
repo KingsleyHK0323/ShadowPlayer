@@ -1,5 +1,11 @@
 # Change Log
 
+## 2026-12-15 — Completed Teach rows for comparisons (#35 B23, development code only)
+
+- Require an explicitly completed manual Teach round for comparison training and human holdout selection. Count interrupted, unrecorded and invalid completion states separately. Keep accepted AI rows in their existing mode groups.
+- Show completion status in Learning data and explain why excluded rows remain available for imitation. Preserve existing ZIP contents and model behavior. Saved comparison sets retain declared partitions without per-row completion evidence.
+- Run the six focused offline test files with synthetic data. All 212 tests passed. No GUI, real game, device or AI service was used. <!-- OpenAI-Codex -->
+
 ## 2026-12-15 — AI response checks (#35 B22, development code only)
 
 - Reject chat replies with multiple choices or explicit errors, refusals and tool calls in the response, choice, message or text block. Accept omitted optional status fields and empty tool lists where supported.

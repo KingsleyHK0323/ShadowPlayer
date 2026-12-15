@@ -17,13 +17,128 @@ from shadowplayer_worker.learning_comparison import (
 )
 
 
-def reviewed(example_id, row, source, *, ai_mode=None, completed=None):
+def reviewed(example_id, row, source, *, ai_mode=None, completed=True):
     return ReviewedExample(
         example_id, row, source, None, None, completed, ai_mode,
     )
 
 
 class LearningComparisonUiTests(unittest.TestCase):
+    def test_manual_completion_requires_explicit_true_for_every_source(self):
+        # OpenAI-Codex
+        for source in ("manual_keyboard", "manual_pointer", "manual_game_controller"):
+            for completed in (True, False, None, 1, 0, 1.0, "true"):
+                with self.subTest(source=source, completed=completed, kind=type(completed)):
+                    examples = (
+                        reviewed("sample-0001", (0.0, 10, 20, -1), source, completed=completed),
+                        reviewed("sample-0002", (0.1, 20, 30, 1), source),
+                    )
+                    error = comparison_holdout_error(examples, ("sample-0001",))
+                    if completed is True:
+                        self.assertIsNone(error)
+                        dataset, summary = build_comparison_dataset(examples, ("sample-0001",))
+                        self.assertEqual(len(dataset.human_holdout_rows), 1)
+                        self.assertEqual(summary.training_count, 1)
+                    else:
+                        self.assertIsNotNone(error)
+                        with self.assertRaises(ValueError):
+                            build_comparison_dataset(examples, ("sample-0001",))
+                        dataset, summary = build_comparison_dataset(examples, ("sample-0002",))
+                        self.assertEqual(dataset.training_rows, ())
+                        self.assertEqual(summary.incomplete_count, int(completed is False))
+                        self.assertEqual(summary.unknown_completion_count, int(completed is None))
+                        self.assertEqual(summary.invalid_completion_count,
+                                         int(completed is not None and completed is not False))
+
+    def test_unknown_and_interrupted_rows_do_not_fill_training_or_change_ai_groups(self):
+        # OpenAI-Codex
+        examples = [reviewed(f"sample-{i + 1:04d}", (i / 30, 20 + i, 30, -1 if i < 6 else 1),
+                             "manual_keyboard") for i in range(13)]
+        examples.extend((
+            reviewed("sample-0014", (1.0, 50, 30, 1), "manual_pointer", completed=False),
+            reviewed("sample-0015", (1.1, 60, 30, 1), "manual_game_controller", completed=None),
+            reviewed("sample-0016", (1.2, 70, 30, 1), "reviewed_ai_annotation", ai_mode="local", completed=None),
+            reviewed("sample-0017", (1.3, 80, 30, -1), "reviewed_ai_annotation", ai_mode="cloud", completed=None),
+            reviewed("sample-0018", (1.4, 90, 30, 1), "reviewed_ai_annotation", completed=None),
+        ))
+        dataset, summary = build_comparison_dataset(examples, ("sample-0001", "sample-0002"))
+        self.assertEqual(summary.training_count, 11)
+        self.assertEqual((summary.incomplete_count, summary.unknown_completion_count), (1, 1))
+        self.assertEqual((summary.local_ai_count, summary.cloud_ai_count, summary.unknown_ai_count), (1, 1, 1))
+        self.assertEqual(len(dataset.reviewed_ai_rows), 3)
+        self.assertIsNotNone(comparison_holdout_error(examples, ("sample-0001", "sample-0015")))
+        self.assertIsNotNone(comparison_holdout_error(examples, ("sample-0001", "sample-0014")))
+        self.assertIsNotNone(comparison_holdout_error(examples, ("sample-0001", "sample-0016")))
+        self.assertEqual(compare_learning_data(dataset).status, "insufficient_data")
+
+    def test_legacy_zip_reload_cannot_restore_completion_or_promote_old_rows(self):
+        # OpenAI-Codex
+        from shadowplayer_worker.learning_package import prepare_package_preview, load_learning_project_bytes
+        from shadowplayer_worker.learning_review import examples_from_rows
+        from shadowplayer_worker.play_style import PlayStyle
+        from shadowplayer_worker.learning_comparison_package import prepare_comparison_preview, load_comparison_bytes
+
+        rows = tuple((i / 50, 10 + i, 40 + i % 3, -1 if i < 7 else 1) for i in range(14))
+        policy = PlayStyle()
+        for row in rows:
+            policy.record(*row)
+        self.assertTrue(policy.train())
+        original = tuple(reviewed(f"sample-{i + 1:04d}", row, "manual_keyboard", completed=i < 13)
+                         for i, row in enumerate(rows))
+        dataset, summary = build_comparison_dataset(original, ("sample-0013",))
+        self.assertEqual((summary.training_count, summary.incomplete_count), (12, 1))
+        declared = prepare_comparison_preview(dataset)
+        self.assertEqual(load_comparison_bytes(declared.data), dataset)
+        for per_row in (False, True):
+            with self.subTest(per_row=per_row):
+                options = {"sample_sources": ("manual_keyboard",) * len(rows), "temporal_indices": ()} if per_row else {}
+                plan = prepare_package_preview(policy, source_category="manual_keyboard",
+                                               consent_scope="this_local_export_only", **options)
+                loaded = load_learning_project_bytes(plan.data)
+                restored = loaded.model if hasattr(loaded, "model") else loaded
+                sources = loaded.sample_sources if hasattr(loaded, "sample_sources") else "manual_keyboard"
+                restored_rows = restored.recorded_samples()
+                for row in rows:
+                    self.assertEqual(policy.predict_supported(row[1], row[2]), restored.predict_supported(row[1], row[2]))
+                imported = examples_from_rows(restored_rows, sources)
+                self.assertTrue(all(item.round_completed is None for item in imported))
+                self.assertIsNotNone(comparison_holdout_error(imported, ("sample-0014",)))
+                fresh = reviewed("sample-0015", (1.0, 100, 50, 1), "manual_keyboard", completed=True)
+                after, counts = build_comparison_dataset((*imported, fresh), ("sample-0015",))
+                self.assertEqual(after.training_rows, ())
+                self.assertEqual(counts.unknown_completion_count, 14)
+                self.assertEqual(compare_learning_data(after).status, "insufficient_data")
+
+    def test_v5_reload_keeps_ai_separate_and_does_not_restore_modes(self):
+        # OpenAI-Codex
+        from shadowplayer_worker.learning_package import prepare_package_preview, load_learning_project_bytes
+        from shadowplayer_worker.learning_review import examples_from_rows, append_reviewed_ai_example
+        from shadowplayer_worker.play_style import PlayStyle
+
+        policy = PlayStyle()
+        for i in range(14):
+            policy.record(i / 50, 10 + i, 40 + i % 3, -1 if i < 7 else 1)
+        policy.record(0.3, 80, 45, -1)
+        policy.record(0.4, 90, 45, 1)
+        self.assertTrue(policy.train())
+        sources = ("manual_keyboard",) * 14 + ("reviewed_ai_annotation",) * 2
+        before = examples_from_rows(policy.recorded_samples()[:14], "manual_keyboard", round_completed=True)
+        before = append_reviewed_ai_example(before, policy.recorded_samples()[14], ai_mode="local")
+        before = append_reviewed_ai_example(before, policy.recorded_samples()[15], ai_mode="cloud")
+        _dataset, summary = build_comparison_dataset(before, ("sample-0013",))
+        self.assertEqual((summary.local_ai_count, summary.cloud_ai_count), (1, 1))
+        plan = prepare_package_preview(policy, source_category="mixed", consent_scope="this_local_export_only",
+                                       sample_sources=sources, temporal_indices=())
+        loaded = load_learning_project_bytes(plan.data)
+        for row in policy.recorded_samples():
+            self.assertEqual(policy.predict_supported(row[1], row[2]), loaded.model.predict_supported(row[1], row[2]))
+        imported = examples_from_rows(loaded.model.recorded_samples(), loaded.sample_sources)
+        self.assertIsNotNone(comparison_holdout_error(imported, ("sample-0014",)))
+        fresh = reviewed("sample-0017", (1.0, 120, 50, 1), "manual_pointer", completed=True)
+        _dataset, summary = build_comparison_dataset((*imported, fresh), ("sample-0017",))
+        self.assertEqual((summary.training_count, summary.unknown_completion_count), (0, 14))
+        self.assertEqual((summary.local_ai_count, summary.cloud_ai_count, summary.unknown_ai_count), (0, 0, 2))
+
     def test_builder_separates_human_holdout_and_attributes_only_ai_mode(self):
         examples = [
             reviewed(

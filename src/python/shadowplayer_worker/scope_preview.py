@@ -4135,7 +4135,7 @@ def main(argv=None, *, _dpi_context_active=False):
             load_comparison, prepare_comparison_preview, save_comparison_preview,
         )
         from .learning_comparison_ui import (
-            build_comparison_dataset, comparison_holdout_error,
+            HUMAN_SOURCE_CATEGORIES, build_comparison_dataset, comparison_holdout_error,
             format_comparison_package_preview, format_comparison_report,
             summarize_comparison_dataset,
         )
@@ -4195,7 +4195,7 @@ def main(argv=None, *, _dpi_context_active=False):
             load_comparison, prepare_comparison_preview, save_comparison_preview,
         )
         from learning_comparison_ui import (
-            build_comparison_dataset, comparison_holdout_error,
+            HUMAN_SOURCE_CATEGORIES, build_comparison_dataset, comparison_holdout_error,
             format_comparison_package_preview, format_comparison_report,
             summarize_comparison_dataset,
         )
@@ -5300,12 +5300,15 @@ def main(argv=None, *, _dpi_context_active=False):
         review_panel,
         text=("Compare selected completed human examples as a retrospective holdout. "
               "This is not a pre-hidden independent test set. Each run rebuilds separate models "
-              "and does not change the active strategy. AI labels are never holdout answers."),
+              "and does not change the active strategy. AI labels are never holdout answers. "
+              "Only completed manual rows are eligible for comparison training or holdout. "
+              "Save a comparison set before exporting a learning ZIP to keep its declared partitions."),
         wraplength=1120, justify="left",
     ).pack(anchor="w", pady=(10, 4))
     comparison_selection_hint = tk.StringVar(
         master=root,
-        value="Select completed manual keyboard, pointer, or controller rows to use as human holdout.",
+        value=("Select manual rows marked Completed to use as human holdout. "
+               "Interrupted and Not recorded rows remain available for imitation."),
     )
     ttk.Label(
         review_panel, textvariable=comparison_selection_hint,
@@ -7108,7 +7111,7 @@ def main(argv=None, *, _dpi_context_active=False):
             comparison_selection_hint.set(reason)
         else:
             comparison_selection_hint.set(
-                "Selected rows will be withheld from all training groups and used only as human holdout answers."
+                "Selected completed rows will be withheld from all training groups and used only as human holdout answers."
             )
 
     def poll_comparison_result(token, examples_snapshot, selected_snapshot,
@@ -7361,18 +7364,34 @@ def main(argv=None, *, _dpi_context_active=False):
                 )
             else:
                 ai_mode = "—"
-            included_in = (
-                "Incomplete Teach · " if item.round_completed is False else ""
-            ) + ("PlayStyle + Temporal" if temporal else "PlayStyle")
+            strategy = "PlayStyle + Temporal" if temporal else "PlayStyle"
+            if item.source_category in HUMAN_SOURCE_CATEGORIES:
+                if item.round_completed is True:
+                    completion = "Completed"
+                elif item.round_completed is False:
+                    completion = "Interrupted · Incomplete Teach"
+                elif item.round_completed is None:
+                    completion = "Not recorded"
+                else:
+                    completion = "Invalid completion"
+                included_in = f"{completion} · {strategy}"
+                if item.round_completed is not True:
+                    included_in += " · Comparison excluded"
+            elif item.source_category == "reviewed_ai_annotation":
+                included_in = f"Reviewed AI · {strategy}"
+            else:
+                included_in = f"Comparison excluded · {strategy}"
             review_tree.insert("", "end", iid=item.example_id, values=(
                 item.example_id, item.source_category, ai_mode, included_in,
                 f"{timestamp:.6f}", f"{dx:.3f}", f"{dy:.3f}", str(action),
             ))
-        incomplete_count = sum(item.round_completed is False for item in review_examples)
+        incomplete_count = sum(item.source_category in HUMAN_SOURCE_CATEGORIES
+                               and item.round_completed is False for item in review_examples)
+        unknown_count = sum(item.source_category in HUMAN_SOURCE_CATEGORIES
+                            and item.round_completed is None for item in review_examples)
         incomplete_note = (
-            f" · {incomplete_count} row(s) from interrupted Teach (not a completed round)"
-            if incomplete_count else ""
-        )
+            f" · {incomplete_count} interrupted Teach row(s)" if incomplete_count else ""
+        ) + (f" · {unknown_count} manual row(s) with no recorded completion" if unknown_count else "")
         review_count.set(
             f"{len(review_examples)} numeric example(s) · "
             f"{sum(item.source_category == 'reviewed_ai_annotation' for item in review_examples)} "

@@ -39,6 +39,8 @@ class ComparisonDatasetSummary:
     unknown_ai_count: int
     excluded_counts: tuple[tuple[str, int], ...] = ()
     incomplete_count: int = 0
+    unknown_completion_count: int = 0
+    invalid_completion_count: int = 0
 
 
 def comparison_holdout_error(examples, selected_ids) -> str | None:
@@ -66,10 +68,16 @@ def comparison_holdout_error(examples, selected_ids) -> str | None:
         return "Only explicitly human-labeled keyboard, pointer, or controller rows can be holdout answers."
     if any(getattr(item, "round_completed", None) is False for item in selected):
         return "Interrupted Teach rows cannot be used as completed human holdout answers."
+    if any(getattr(item, "round_completed", None) is None for item in selected):
+        return ("These rows have no recorded completion status. Record a complete Teach round "
+                "or load an existing comparison set to inspect its declared partitions.")
+    if any(getattr(item, "round_completed", None) is not True for item in selected):
+        return "The selected rows have invalid completion status. Refresh the review list."
     return None
 
 
-def summarize_comparison_dataset(dataset, *, excluded_counts=(), incomplete_count=0):
+def summarize_comparison_dataset(dataset, *, excluded_counts=(), incomplete_count=0,
+                                 unknown_completion_count=0, invalid_completion_count=0):
     """Summarize only the rows actually represented by the comparison dataset."""
     ai_rows = tuple(dataset.reviewed_ai_rows)
     return ComparisonDatasetSummary(
@@ -82,6 +90,8 @@ def summarize_comparison_dataset(dataset, *, excluded_counts=(), incomplete_coun
             ((str(category), int(count)) for category, count in excluded_counts if count),
         )),
         incomplete_count=int(incomplete_count),
+        unknown_completion_count=int(unknown_completion_count),
+        invalid_completion_count=int(invalid_completion_count),
     )
 
 
@@ -98,6 +108,8 @@ def build_comparison_dataset(examples, selected_ids):
     human_holdout_rows = []
     excluded_counts = {}
     incomplete_count = 0
+    unknown_completion_count = 0
+    invalid_completion_count = 0
     for item in examples:
         source = item.source_category
         if source == "reviewed_ai_annotation":
@@ -114,8 +126,13 @@ def build_comparison_dataset(examples, selected_ids):
             ))
             continue
         if source in HUMAN_SOURCE_CATEGORIES:
-            if item.round_completed is False:
-                incomplete_count += 1
+            if item.round_completed is not True:
+                if item.round_completed is False:
+                    incomplete_count += 1
+                elif item.round_completed is None:
+                    unknown_completion_count += 1
+                else:
+                    invalid_completion_count += 1
                 continue
             row = ComparisonRow(
                 sample_id=item.example_id,
@@ -139,6 +156,8 @@ def build_comparison_dataset(examples, selected_ids):
     summary = summarize_comparison_dataset(
         dataset, excluded_counts=excluded_counts.items(),
         incomplete_count=incomplete_count,
+        unknown_completion_count=unknown_completion_count,
+        invalid_completion_count=invalid_completion_count,
     )
     return dataset, summary
 
@@ -180,9 +199,16 @@ def format_comparison_report(report, summary, *, dataset_label):
     ]
     if summary.incomplete_count:
         lines.append(f"Interrupted Teach rows excluded: {summary.incomplete_count}")
+    if getattr(summary, "unknown_completion_count", 0):
+        lines.append(f"The comparison excluded {summary.unknown_completion_count} Teach rows with no recorded completion.")
+    if getattr(summary, "invalid_completion_count", 0):
+        lines.append(f"The comparison excluded {summary.invalid_completion_count} Teach rows with invalid completion status.")
     if summary.excluded_counts:
         excluded = ", ".join(f"{category} {count}" for category, count in summary.excluded_counts)
         lines.append("Rows excluded because their source is unknown, mixed, or not an eligible manual/AI row: " + excluded)
+    if dataset_label.startswith("saved comparison"):
+        lines.append("This file contains declared partitions without per-row completion status. "
+                     "Original completion and independence cannot be verified.")
     lines.extend((
         "Correct, incorrect, and unknown counts use the same human-holdout denominator.",
         "Coverage is answered rows divided by holdout rows. Direction accuracy uses answered rows only.",
@@ -339,12 +365,15 @@ def format_comparison_package_preview(preview, summary):
         (f"Included for this comparison: {summary.training_count} baseline training · "
          f"{summary.local_ai_count} local AI · {summary.cloud_ai_count} cloud AI · "
          f"{summary.unknown_ai_count} unknown-mode AI · {summary.holdout_count} human holdout row(s)."),
-        ("Excluded from the current comparison: " + ", ".join(
+        (f"Excluded from the current comparison. Interrupted Teach rows {summary.incomplete_count}. "
+         f"Teach rows with no recorded completion {getattr(summary, 'unknown_completion_count', 0)}. "
+         f"Teach rows with invalid completion {getattr(summary, 'invalid_completion_count', 0)}."),
+        ("Other excluded sources. " + ", ".join(
             f"{category} {count}" for category, count in summary.excluded_counts
-        ) + (f" · interrupted Teach {summary.incomplete_count}" if summary.incomplete_count else "")
-         if summary.excluded_counts or summary.incomplete_count
-         else "No additional current-session rows were excluded."),
+        ) if summary.excluded_counts else "No other source rows were excluded."),
         "Only numeric rows, sample identifiers, source category and local/cloud/unknown mode are saved. "
         "No provider or model name, URL, API key, review reason, personal note, or image is included.",
+        "Saved comparison sets contain declared partitions without per-row completion status. "
+        "Their original completion and independence cannot be verified. "
         "This saved comparison set is separate from v1–v6 learning ZIPs. Existing files are never overwritten when exporting.",
     ))
