@@ -226,6 +226,7 @@
         search.value = "";
         search.dispatchEvent(new Event("input", { bubbles: true }));
       }
+      window.dispatchEvent(new CustomEvent("shadowplayer:searchstate", { detail: { open: false, navigating: true } }));
       searchDialog.close("navigate");
       window.history.pushState(null, "", "#" + encodeURIComponent(item.heading.id));
       item.heading.scrollIntoView({
@@ -267,7 +268,8 @@
 
     let restoreFocusTo = null;
     function openSearch(invoker) {
-      if (searchDialog.open || typeof searchDialog.showModal !== "function") return;
+      // Search may pause the tour, but must not cover an unrelated modal.
+      if (searchDialog.open || document.querySelector("dialog[open]:not(.tour-dialog)") || typeof searchDialog.showModal !== "function") return;
       restoreFocusTo = invoker && invoker !== document.body
         ? invoker
         : document.activeElement === document.body ? searchTriggers[0] : document.activeElement;
@@ -275,6 +277,7 @@
       renderSearchResults();
       searchDialog.returnValue = "";
       searchDialog.showModal();
+      window.dispatchEvent(new CustomEvent("shadowplayer:searchstate", { detail: { open: true } }));
       searchTriggers.forEach((trigger) => trigger.setAttribute("aria-expanded", "true"));
       searchInput.focus();
     }
@@ -316,6 +319,9 @@
         restoreFocusTo.focus({ preventScroll: true });
       }
       restoreFocusTo = null;
+      window.dispatchEvent(new CustomEvent("shadowplayer:searchstate", {
+        detail: { open: false, navigating: searchDialog.returnValue === "navigate" }
+      }));
     });
     searchTriggers.forEach((trigger) => {
       trigger.hidden = false;
@@ -323,7 +329,8 @@
       trigger.addEventListener("click", () => openSearch(trigger));
     });
     document.addEventListener("keydown", (event) => {
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k" &&
+          !document.querySelector("dialog[open]:not(.tour-dialog)")) {
         event.preventDefault();
         openSearch(document.activeElement);
       }

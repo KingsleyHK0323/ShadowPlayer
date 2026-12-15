@@ -29,7 +29,7 @@
     "p24": "Catatan pilihan yang diperlukan",
     "p25": "[1]shadowplayer-consent[/1] memungkinkan ShadowPlayer mengingat fitur opsional yang Anda terima atau tolak.",
     "p26": "Preferensi opsional",
-    "p27": "[1]shadowplayer-locale[/1] mengingat bahasa pilihan Anda. [2]shadowplayer-theme[/2] mengingat tampilan yang Anda pilih pada halaman dokumentasi. ShadowPlayer hanya menggunakan entri ini jika Anda mengizinkan penyimpanan preferensi.",
+    "p27": "[1]shadowplayer-locale[/1] mengingat bahasa pilihan Anda. [2]shadowplayer-theme[/2] mengingat tampilan yang Anda pilih pada halaman dokumentasi. ShadowPlayer hanya menggunakan entri ini jika Anda mengizinkan penyimpanan preferensi.\n[3]shadowplayer-home-panel[/3] mengingat panel beranda dengan izin preferensi Anda. [4]shadowplayer-tour-position[/4] hanya menyimpan versi tur dan waktu jika Anda memilih mengingat posisi secara terpisah.",
     "p28": "Fon eksternal opsional",
     "p29": "Google Fonts hanya menyediakan fon jika diaktifkan. Situs tidak menetapkan kuki khusus fon. Peramban Anda dapat menyimpan berkas unduhan dalam cache sesuai aturan normalnya.",
     "p30": "Analitik dan pemasaran",

@@ -223,7 +223,16 @@
       document.body.dataset.aiMode = mode;
     }
 
-    document.querySelectorAll('input[name="ai-mode"]').forEach((input) => input.addEventListener("change", () => bodyDataset(input.value)));
+    function invalidateAI() {
+      if (resultKey) {
+        resultKey = ""; selectedProvider = ""; decisionKey = "";
+        if (output) output.textContent = t("Choose a provider and mode, then preview a synthetic sample analysis.");
+        if (status) status.textContent = t("Choose a provider and mode, then preview a synthetic sample analysis.");
+      }
+      renderAI();
+    }
+    provider?.addEventListener("change", invalidateAI);
+    document.querySelectorAll('input[name="ai-mode"]').forEach((input) => input.addEventListener("change", invalidateAI));
     preview?.addEventListener("click", () => {
       selectedProvider = provider?.value || "DeepSeek";
       decisionKey = "";

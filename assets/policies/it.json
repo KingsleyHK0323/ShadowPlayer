@@ -29,7 +29,7 @@
     "p24": "Registrazione necessaria della scelta",
     "p25": "[1]shadowplayer-consent[/1] consente a ShadowPlayer di ricordare quali funzioni facoltative hai accettato o rifiutato.",
     "p26": "Preferenze facoltative",
-    "p27": "[1]shadowplayer-locale[/1] memorizza la lingua selezionata. [2]shadowplayer-theme[/2] memorizza l’aspetto scelto nelle pagine della documentazione. ShadowPlayer usa queste voci solo se autorizzi il salvataggio delle preferenze.",
+    "p27": "[1]shadowplayer-locale[/1] memorizza la lingua selezionata. [2]shadowplayer-theme[/2] memorizza l’aspetto scelto nelle pagine della documentazione. ShadowPlayer usa queste voci solo se autorizzi il salvataggio delle preferenze.\n[3]shadowplayer-home-panel[/3] ricorda il pannello iniziale con il consenso alle preferenze. [4]shadowplayer-tour-position[/4] salva solo la versione del tour e il tempo se scegli separatamente di ricordare la posizione.",
     "p28": "Caratteri esterni facoltativi",
     "p29": "Google Fonts fornisce i caratteri solo se attivi questa opzione. Il sito non imposta un cookie specifico per i caratteri. Il browser può salvare i file scaricati nella cache secondo le sue normali regole.",
     "p30": "Analisi e marketing",

@@ -29,7 +29,7 @@
     "p24": "Enregistrement nécessaire du choix",
     "p25": "[1]shadowplayer-consent[/1] permet à ShadowPlayer de mémoriser les fonctionnalités facultatives que vous avez acceptées ou refusées.",
     "p26": "Préférences facultatives",
-    "p27": "[1]shadowplayer-locale[/1] mémorise la langue sélectionnée. [2]shadowplayer-theme[/2] mémorise l’apparence choisie pour les pages de documentation. ShadowPlayer n’utilise ces entrées que si vous autorisez les préférences.",
+    "p27": "[1]shadowplayer-locale[/1] mémorise la langue sélectionnée. [2]shadowplayer-theme[/2] mémorise l’apparence choisie pour les pages de documentation. ShadowPlayer n’utilise ces entrées que si vous autorisez les préférences.\n[3]shadowplayer-home-panel[/3] mémorise le panneau d’accueil avec votre accord pour les préférences. [4]shadowplayer-tour-position[/4] conserve uniquement la version du tour et le temps si vous choisissez séparément de mémoriser la position.",
     "p28": "Polices externes facultatives",
     "p29": "Google Fonts fournit les polices uniquement si vous activez cette option. Le site ne dépose aucun cookie spécifique aux polices. Votre navigateur peut mettre les fichiers téléchargés en cache selon ses règles habituelles.",
     "p30": "Analyse et marketing",

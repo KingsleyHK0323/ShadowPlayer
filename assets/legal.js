@@ -1,5 +1,5 @@
 // OpenAI-Codex
-import { initI18n } from "./i18n.js?v=20261213-seo-1";
+import { initI18n, fetchLocaleJson } from "./i18n.js?v=20261215-qa-2";
 
 const blocks = Array.from(document.querySelectorAll("[data-policy]"), element => ({
   element, source: element.cloneNode(true),
@@ -33,9 +33,7 @@ async function loadPolicy(code) {
   try {
     let messages;
     if (code !== "en") {
-      const response = await fetch(new URL(`./policies/${encodeURIComponent(code)}.json`, import.meta.url), { cache: "no-cache" });
-      if (!response.ok) return null;
-      const data = await response.json();
+      const data = await fetchLocaleJson(new URL(`./policies/${encodeURIComponent(code)}.json`, import.meta.url));
       if (data.locale !== code) return null;
       messages = data.messages;
       if (!messages) return null;

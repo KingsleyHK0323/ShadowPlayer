@@ -63,6 +63,8 @@ The `Website` branch hosts the static project site and documentation. Applicatio
 
 ## Product tour
 
+The player uses a non-dialog element for full screen and restores focus on exit. Documentation search pauses the tour and resumes only if it was playing when search opened. A failed caption catalog falls back to English with the correct language and direction. Tour position remains a separate opt-in from Website preferences. <!-- OpenAI-Codex -->
+
 The film pairs original illustrations with focused, read-only excerpts of the actual pages when space allows. On small or text-heavy screens it prioritizes the source text and uses a compact excerpt for export results and health checks. Feature previews retain their full summaries when they fit and otherwise show the complete illustrated example with its caption. The opening and closing artwork fills the stage without stretching the original composition. Source previews share the stage's dark color scheme, and long code lines wrap within the available space. <!-- OpenAI-Codex -->
 
 The opening camera keeps the landing ring, both actors and the wordmark in frame. Seeking or resizing the stage refits the current source even while playback is paused. <!-- OpenAI-Codex -->
@@ -158,3 +160,5 @@ Copyright © 2026 Kingsley.
 <!-- Modified by: OpenAI-Codex -->
 
 To verify player initialization and preview navigation without a browser, run `node tests/tour-player-dom-regressions.mjs`. The fixture exercises the production dialog with simulated layout and page loading. <!-- OpenAI-Codex -->
+
+Website preferences can remember the language, theme and home panel. Google Fonts requires a separate choice, and tour position has its own opt-in. If the English catalog is unavailable, the static English text remains usable and other available languages can still be selected. Invalid learning drafts stay unsaved. Choose **Keep editing** after a failed save to return to the first error. <!-- OpenAI-Codex -->

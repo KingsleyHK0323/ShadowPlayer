@@ -57,7 +57,7 @@ for (const file of appScreens) {
     assert.match(html, /prototype\.js\?v=20261213-task7-8-fixes-1/, `${file} must load the current monitor behavior.`);
   }
   if (["app-ui/teach.html", "app-ui/imitate.html", "app-ui/ai-assist.html"].includes(file)) {
-    assert.match(html, /feature-pages\.js\?v=20261213-task7-8-fixes-1/, `${file} must load the current feature-page behavior.`);
+    assert.match(html, /feature-pages\.js\?v=20261215-qa-1/, `${file} must load the current feature-page behavior.`);
   }
   assert.match(html, /mobile-nav\.css\?v=20261213-touch-targets-1/, `${file} must load the current responsive menu layout.`);
   assert.match(html, /class="mobile-nav-toggle"[^>]*data-mobile-nav-toggle[^>]*aria-controls="([^"]+)"[^>]*aria-expanded="false"[^>]*aria-label="Menu"/,
@@ -116,7 +116,7 @@ assert.match(home, /<body\b[^>]*\bdata-locale-flow\b/i, "Homepage locale changes
 assert.match(home, /id="hero-h"\s+data-i18n-key="AI gameplay assistant for gamers"/);
 assert.match(homeInteractions, /shadowplayer:localechange[\s\S]*?updateHeadline|addEventListener\("shadowplayer:localechange", updateHeadline\)/);
 assert.match(homeInteractions, /shadowPlayerI18n\?\.t\(sourceKey\)/);
-assert.match(home, /system\.css\?v=20261213-mobile-nav-locale-1/, "The mobile homepage must load the refreshed natural-height rules.");
+assert.match(home, /system\.css\?v=20261215-qa-1/, "The mobile homepage must load the refreshed natural-height rules.");
 assert.match(systemCss, /@media\s*\(max-width:\s*639px\)[\s\S]*?height:\s*auto;\s*min-height:\s*0;/,
   "Homepage sections use natural content height on phones.");
 assert.match(system, /requestAnimationFrame\([\s\S]*?\.nav__links a\[href\][\s\S]*?\.focus\(\{\s*preventScroll:\s*true\s*\}\)/);
@@ -194,7 +194,7 @@ for (const file of publicPages) {
   assert.match(html, /<h1\b/i, `${file} must have a page heading.`);
 }
 for (const file of pages.filter((page) => page !== "legal.html")) {
-  assert.match(read(file), /i18n-boot\.js\?v=20261213-seo-1/, `${file} must load the fresh shared locale flow.`);
+  assert.match(read(file), /i18n-boot\.js\?v=20261215-qa-2/, `${file} must load the fresh shared locale flow.`);
 }
 
 const mediaChangeHandlers = [];

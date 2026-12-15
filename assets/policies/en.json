@@ -28,7 +28,7 @@
     "p24": "Required choice record",
     "p25": "[1]shadowplayer-consent[/1] lets ShadowPlayer remember which optional features you accepted or rejected.",
     "p26": "Optional preferences",
-    "p27": "[1]shadowplayer-locale[/1] remembers your selected language. [2]shadowplayer-theme[/2] remembers the appearance you choose on documentation pages. ShadowPlayer uses these entries only when you allow preferences.",
+    "p27": "[1]shadowplayer-locale[/1] remembers your selected language. [2]shadowplayer-theme[/2] remembers the appearance you choose on documentation pages. ShadowPlayer uses these entries only when you allow preferences.\n[3]shadowplayer-home-panel[/3] remembers the Home panel with your preference consent. [4]shadowplayer-tour-position[/4] stores only the tour edit and time when you separately choose to remember your position.",
     "p28": "Optional external fonts",
     "p29": "Google Fonts supplies the typefaces only if enabled. The site sets no separate font cookie. Your browser may cache downloaded files under its normal cache rules.",
     "p30": "Analytics and marketing",

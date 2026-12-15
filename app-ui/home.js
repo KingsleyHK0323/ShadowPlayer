@@ -108,6 +108,9 @@
     if (event.key !== storageConsentKey && event.key !== panelPreferenceKey && event.key !== null) return;
     setRightPanel(readSavedRightPanel(), false);
   });
+  window.addEventListener("shadowplayer:preferenceschange", () => {
+    setRightPanel(readSavedRightPanel(), false);
+  });
 
   setHomeTab("overview");
   setRightPanel(readSavedRightPanel());

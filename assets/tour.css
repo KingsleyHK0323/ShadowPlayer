@@ -19,6 +19,12 @@ main > .hero--statement:has(.tour-entry) > .wrap > .hero-text {
   flex: 1 0 auto;
   min-width: 0;
 }
+main > .hero--statement:has(.tour-entry) .btn-row > :is(a, button) {
+  min-inline-size: 0;
+  max-inline-size: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
 html:has(.tour-dialog[open]), body:has(.tour-dialog[open]) { overflow: hidden; }
 .tour-entry {
   display: inline-flex;
@@ -541,19 +547,20 @@ body[data-tour-feature-compact] .sim-visual[data-tour-focus] > figcaption {
 }
 .tour-stage.is-delayed .tour-cinema-shots,
 .tour-stage.is-failed .tour-cinema-shots { visibility: hidden; }
-.tour-settings { position: relative; }
+.tour-header { position: relative; z-index: 5; }
+.tour-settings { position: static; }
 .tour-settings > summary { list-style: none; cursor: pointer; }
 .tour-settings > summary::-webkit-details-marker { display: none; }
 .tour-settings-panel {
-  position: fixed;
+  position: absolute;
   z-index: 10;
-  inset-block-start: 4.75rem;
-  inset-inline-end: .75rem;
+  inset-block-start: 100%;
+  inset-inline-end: 0;
   box-sizing: border-box;
   display: grid;
   gap: .4rem;
   inline-size: min(25rem, calc(100vw - 1.5rem));
-  max-block-size: calc(100dvh - 6rem);
+  max-block-size: min(60dvh, calc(100dvh - 7rem));
   overflow: auto;
   padding: .75rem;
   border: 1px solid #497078;
@@ -590,7 +597,17 @@ body[data-tour-feature-compact] .sim-visual[data-tour-focus] > figcaption {
   .tour-header-actions .tour-settings .tour-control-label { display: none; }
   .tour-header-actions [data-tour-fullscreen] .tour-control-label { display: none; }
 }
+/* Keep the summary outside its own panel at every header height. */
 @media (max-height: 500px) {
-  .tour-settings-panel { inset-block-start: 3.5rem; max-block-size: calc(100dvh - 4rem); }
+  .tour-settings-panel { max-block-size: min(65dvh, calc(100dvh - 5rem)); }
 }
+@media (max-width: 360px) {
+  .tour-header-actions .tour-control-label { display: none; }
+  .tour-header-actions { grid-template-columns: repeat(5, minmax(44px, 1fr)); }
+  .tour-header-actions .tour-button { min-inline-size: 44px; }
+}
+.tour-stage[data-document-art-reserved="right"] .tour-screen { inset: 0 37% 0 0; }
+.tour-stage[data-document-art-reserved="bottom"] .tour-screen { inset: 0 0 35% 0; }
+.tour-stage[data-document-art-reserved] .tour-cinema-shots { pointer-events: none; }
+.tour-shell:fullscreen { background: #071013; color: #e8f1f2; overflow: auto; }
 .tour-stage[data-board-cinematic] .tour-screen { inset: 46px 0 42% 0; }

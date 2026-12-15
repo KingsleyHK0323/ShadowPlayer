@@ -2,6 +2,14 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
+import { resolveTourCaption } from "../assets/tour.js";
+
+assert.deepEqual(resolveTourCaption({ copy: { en: { s01: "English" } }, locale: "ar", key: "s01" }),
+  { text: "English", locale: "en" }, "missing Arabic copy uses explicitly English captions");
+assert.deepEqual(resolveTourCaption({ copy: { ar: { s01: "Arabic" } }, locale: "ar", key: "s01" }),
+  { text: "Arabic", locale: "ar" });
+assert.deepEqual(resolveTourCaption({ copy: {}, locale: "fr", key: "s01", summary: "Resume", summaryLocale: "fr" }),
+  { text: "Resume", locale: "fr" }, "source summaries retain their language");
 
 const base = new URL("../", import.meta.url);
 const read = (path) => readFileSync(new URL(path, base), "utf8");
@@ -104,6 +112,16 @@ document.createElementNS = (ns, tag) => new FixtureNode(tag, document, ns);
 document.getElementById = id => document.querySelector("#" + id);
 document.readyState = "complete"; document.hidden = false;
 const entry = document.createElement("button"); entry.dataset.tourStart = ""; document.body.append(entry);
+FixtureNode.prototype.requestFullscreen = function () {
+  document.fullscreenElement = this;
+  document.emit("fullscreenchange");
+  return Promise.resolve();
+};
+document.exitFullscreen = () => {
+  document.fullscreenElement = null;
+  document.emit("fullscreenchange");
+  return Promise.resolve();
+};
 const events = new FixtureNode("window", document);
 const location = new URL("https://kingsleyhk0323.github.io/ShadowPlayer/index.html");
 const window = {
@@ -162,6 +180,12 @@ await flush();
 entry.click(); await flush();
 let dialog = document.querySelector("dialog");
 assert.ok(dialog?.open, "player opens");
+const fullscreen = dialog.querySelector("[data-tour-fullscreen]");
+fullscreen.click();
+assert.equal(document.fullscreenElement?.className, "tour-shell", "a valid non-dialog element enters full screen");
+fullscreen.click();
+assert.equal(document.fullscreenElement, null, "full screen exits");
+assert.equal(document.activeElement, fullscreen, "focus returns to the full screen control");
 assert.equal(dialog.querySelectorAll(".tour-chapter-mark").length, 7, "chapter markers initialized");
 assert.equal(dialog.querySelectorAll(".tour-preview").length, 7, "chapter previews initialized");
 assert.ok(dialog.querySelector("[data-tour-preview]"), "first preview loads");

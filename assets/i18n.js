@@ -1,6 +1,6 @@
 // Modified by: OpenAI-Codex
 import { localizedInternalHref } from "./locale-navigation.mjs?v=20261213-mobile-nav-locale-1";
-import { syncLocalizedSeo } from "./seo-meta.mjs?v=20261213-seo-1";
+import { syncLocalizedSeo } from "./seo-meta.mjs?v=20261215-qa-1";
 
 const localeCatalog = [
   { code: "en", label: "English", dir: "ltr" },
@@ -92,14 +92,33 @@ function message(key, params = {}, locale = currentLocale) {
     Object.hasOwn(params, name) ? String(params[name]) : match);
 }
 
+// Bound the complete response, including JSON decoding, before falling back.
+// OpenAI-Codex
+export async function fetchLocaleJson(url, fetcher = fetch, timeoutMs = 8000) {
+  const controller = new AbortController();
+  let timer;
+  try {
+    return await Promise.race([
+      (async () => {
+        const response = await fetcher(url, { cache: "no-cache", signal: controller.signal });
+        if (!response.ok) throw new Error("Locale response failed");
+        return await response.json();
+      })(),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => { controller.abort(); reject(new Error("Locale response timed out")); }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function fetchLocale(code) {
   if (localeCache.has(code)) return localeCache.get(code);
   const entry = localeCatalog.find((item) => item.code === code);
   if (!entry) return null;
   try {
-    const response = await fetch(new URL(`./locales/${encodeURIComponent(code)}.json`, import.meta.url), { cache: "no-cache" });
-    if (!response.ok) return null;
-    const data = await response.json();
+    const data = await fetchLocaleJson(new URL(`./locales/${encodeURIComponent(code)}.json`, import.meta.url));
     if (data.locale !== code || !data.messages || typeof data.messages !== "object") return null;
     const resolved = { ...data, dir: data.dir === "rtl" ? "rtl" : entry.dir };
     localeCache.set(code, resolved);
@@ -114,7 +133,7 @@ function replaceTextNode(node, locale) {
   const original = textSources.get(node);
   const match = original.match(/^(\s*)([\s\S]*?)(\s*)$/);
   if (!match || !match[2]) return;
-  const translated = locale.messages[match[2]] ?? english.messages[match[2]];
+  const translated = locale.messages[match[2]] ?? english?.messages?.[match[2]] ?? match[2];
   if (typeof translated === "string") {
     const compactCjk = locale.locale === "zh-Hant" || locale.locale === "zh-Hans";
     const leading = compactCjk ? match[1].replace(/[ \t]/g, "") : match[1];
@@ -135,13 +154,13 @@ function translateAttributes(locale) {
       if (!element.hasAttribute(name)) continue;
       if (!sources.has(name)) sources.set(name, element.getAttribute(name));
       const source = sources.get(name);
-      const translated = locale.messages[source] ?? english.messages[source];
+      const translated = locale.messages[source] ?? english?.messages?.[source] ?? source;
       if (typeof translated === "string") element.setAttribute(name, translated);
     }
     if (element.tagName === "META" && ["description", "og:title", "og:description", "og:image:alt", "twitter:image:alt"].includes(element.getAttribute("name") || element.getAttribute("property"))) {
       if (!sources.has("content")) sources.set("content", element.getAttribute("content") || "");
       const source = sources.get("content");
-      const translated = locale.messages[source] ?? english.messages[source];
+      const translated = locale.messages[source] ?? english?.messages?.[source] ?? source;
       if (typeof translated === "string") element.setAttribute("content", translated);
     }
   });
@@ -153,7 +172,7 @@ function localizeDiagramJSON(source, locale) {
       if (Array.isArray(value)) return value.map((item) => visit(item, parentKey));
       if (!value || typeof value !== "object") {
         if (["alt", "label", "meta"].includes(parentKey) && typeof value === "string") {
-          return locale.messages[value] ?? english.messages[value] ?? value;
+          return locale.messages[value] ?? english?.messages?.[value] ?? value;
         }
         return value;
       }
@@ -333,7 +352,11 @@ export async function initI18n(policyLoader) {
   if (localeCatalog.some((item) => item.code === queryLocale)) currentRequestedLocale = queryLocale;
   if (loadPolicy) englishPolicy = await loadPolicy("en");
   english = await fetchLocale("en");
-  if (!english) return;
+  if (!english) {
+    // Static English is the fallback, while other catalogs and the picker still work.
+    english = { locale: "en", dir: "ltr", status: "source-complete", messages: {} };
+    localeCache.set("en", english);
+  }
   prepareStableAnchors();
   currentLocale = english;
   createPicker();

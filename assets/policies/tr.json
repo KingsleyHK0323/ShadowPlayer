@@ -29,7 +29,7 @@
     "p24": "Zorunlu seçim kaydı",
     "p25": "[1]shadowplayer-consent[/1], ShadowPlayer’ın hangi isteğe bağlı özellikleri kabul veya reddettiğinizi hatırlamasını sağlar.",
     "p26": "İsteğe bağlı tercihler",
-    "p27": "[1]shadowplayer-locale[/1] seçtiğiniz dili, [2]shadowplayer-theme[/2] ise belge sayfalarında seçtiğiniz görünümü hatırlar. ShadowPlayer bu kayıtları yalnızca tercihlerin saklanmasına izin verdiğinizde kullanır.",
+    "p27": "[1]shadowplayer-locale[/1] seçtiğiniz dili, [2]shadowplayer-theme[/2] ise belge sayfalarında seçtiğiniz görünümü hatırlar. ShadowPlayer bu kayıtları yalnızca tercihlerin saklanmasına izin verdiğinizde kullanır.\n[3]shadowplayer-home-panel[/3] tercih izninizle ana sayfa panelini hatırlar. [4]shadowplayer-tour-position[/4] konumu hatırlamayı ayrıca seçerseniz yalnızca tur sürümünü ve zamanı saklar.",
     "p28": "İsteğe bağlı harici yazı tipleri",
     "p29": "Google Fonts yalnızca etkinleştirildiğinde yazı tipleri sağlar. Site yazı tipleri için ayrı bir çerez oluşturmaz. Tarayıcınız indirilen dosyaları olağan kurallarına göre önbelleğe alabilir.",
     "p30": "Analiz ve pazarlama",

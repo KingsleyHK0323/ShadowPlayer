@@ -41,7 +41,7 @@ import {
   validateText,
   verifyWorkspaceIntegrity,
   workspaceStatistics,
-} from "./learning-data-model.mjs?v=20261213-task7-8-fixes-1";
+} from "./learning-data-model.mjs?v=20261215-qa-1";
 
 const body = document.body;
 if (!body.hasAttribute("data-learning-data")) throw new Error("Learning data preview root is missing.");
@@ -537,8 +537,8 @@ function renderValidation(tab, item) {
   const dirty = isDirty(state, tab);
   const saveState = document.querySelector("[data-save-state]");
   if (saveState) {
-    saveState.textContent = t(dirty ? "Unsaved" : "Saved");
-    saveState.dataset.dirty = String(dirty);
+    saveState.textContent = t(dirty || !result.valid ? "Unsaved" : "Saved");
+    saveState.dataset.dirty = String(dirty || !result.valid);
   }
   const editorPath = document.querySelector("[data-editor-path]");
   if (editorPath) editorPath.textContent = itemPath(state, item.id);
@@ -789,6 +789,49 @@ function beginDelete(item) {
   openDialog("delete", { itemId: item.id, dirtyTabIds: dirty.map((tab) => tab.id) });
 }
 
+function explainDraftFailure(tabs) {
+  for (const tab of tabs) {
+    if (!tab) continue;
+    const item = getItem(state, tab.itemId);
+    if (!item) continue;
+    const result = validateText(tab.draft, item.format);
+    if (result.valid) continue;
+    const point = result.errors[0];
+    const detail = t("Line {line}, column {column}: invalid JSON.", point);
+    const count = item.format === "jsonl" ? t("JSONL: {count} malformed lines.", { count: result.errors.length }) + " " : "";
+    dialogMessage.textContent = item.name + " · " + count + detail;
+    dialogMessage.setAttribute("role", "alert");
+    if (ui.dialog) ui.dialog.invalidDraft = { tabId: tab.id, itemId: item.id, point };
+    if (!dialogActions.querySelector("[data-draft-return]")) {
+      addDialogAction("Keep editing", returnToInvalidDraft).dataset.draftReturn = "";
+    }
+    return;
+  }
+  dialogMessage.textContent = t("File has unsaved edits. Save, discard or keep editing.");
+}
+
+function returnToInvalidDraft() {
+  const invalid = ui.dialog?.invalidDraft;
+  closeDialog({ restoreFocus: false });
+  if (!invalid) return;
+  const tab = state.tabs.find((entry) => entry.id === invalid.tabId);
+  if (!tab || !openFile(state, invalid.itemId).ok) return;
+  const lines = tab.draft.split("\n");
+  const offset = lines.slice(0, invalid.point.line - 1).reduce((sum, line) => sum + line.length + 1, 0)
+    + Math.max(0, invalid.point.column - 1);
+  tab.cursor = { start: Math.min(offset, tab.draft.length), end: Math.min(offset, tab.draft.length), scrollTop: 0 };
+  ui.pane = "editor";
+  renderAll({ focusKey: "editor", selection: tab.cursor });
+  // Native dialog focus restoration can run after close. Focus the visible editor last.
+  requestAnimationFrame(() => {
+    const editor = focusSelector("editor");
+    if (ui.dialog || state.activeTabId !== tab.id || !editor?.isConnected) return;
+    editor.focus({ preventScroll: true });
+    editor.setSelectionRange(tab.cursor.start, tab.cursor.end);
+    if (isSmallScreen()) editor.scrollIntoView({ block: "nearest" });
+  });
+}
+
 function renderFolderImpact(ids) {
   const label = document.querySelector("[data-dialog-impact-label]");
   const list = document.querySelector("[data-dialog-impact]");
@@ -816,7 +859,7 @@ function performDelete(choice = "save") {
   if (!item) return closeDialog();
   const dirtyIds = ui.dialog.data.dirtyTabIds || [];
   const dirtyTabs = state.tabs.filter((tab) => dirtyIds.includes(tab.id));
-  if (dirtyTabs.length && !resolveDirtyTabs(state, dirtyTabs, choice)) return;
+  if (dirtyTabs.length && !resolveDirtyTabs(state, dirtyTabs, choice)) { explainDraftFailure(dirtyTabs); return; }
   const result = softDeleteItem(state, item.id);
   if (!result.ok) {
     closeDialog();
@@ -852,7 +895,10 @@ function performBatchMove(choice, targetParentId) {
     return;
   }
   const dirty = state.tabs.filter((tab) => config.data.dirtyTabIds.includes(tab.id));
-  if (dirty.length) resolveDirtyTabs(state, dirty, choice);
+  if (dirty.length && !resolveDirtyTabs(state, dirty, choice)) {
+    explainDraftFailure(dirty);
+    return;
+  }
   const result = batchMoveItems(state, config.data.ids, targetParentId);
   if (!result.ok) {
     dialogMessage.textContent = t(result.reason === "conflict" ? "Name already exists in this folder." : result.reason === "mixed-root" ? "Select items from one game root." : result.reason === "parent-child" ? "Choose a folder or one of its contents, not both." : "Choose a destination folder.");
@@ -883,6 +929,10 @@ function performBatchDelete(choice) {
   if (!config) return;
   const result = batchDeleteItems(state, config.data.ids, choice);
   if (!result.ok) {
+    if (result.reason === "dirty" && choice === "save") {
+      explainDraftFailure(result.tabs || []);
+      return;
+    }
     dialogMessage.textContent = t(result.reason === "dirty" ? "File has unsaved edits. Save, discard or keep editing." : result.reason === "mixed-root" ? "Select items from one game root." : result.reason === "parent-child" ? "Choose a folder or one of its contents, not both." : "Select at least one item.");
     return;
   }
@@ -898,7 +948,10 @@ function continueNavigation(choice) {
   const href = ui.dialog?.data?.href;
   if (!href) return closeDialog();
   const dirty = state.tabs.filter((tab) => isDirty(state, tab));
-  if (dirty.length && choice !== "keep") resolveDirtyTabs(state, dirty, choice);
+  if (dirty.length && choice !== "keep" && !resolveDirtyTabs(state, dirty, choice)) {
+    explainDraftFailure(dirty);
+    return;
+  }
   if (choice === "keep") return closeDialog();
   closeDialog({ restoreFocus: false });
   window.location.assign(href);
@@ -924,7 +977,10 @@ function beginPackageLoad() {
 function performPackageLoad(choice = "save") {
   const config = ui.dialog;
   const dirtyTabs = state.tabs.filter((tab) => (config?.data.dirtyTabIds || []).includes(tab.id));
-  if (dirtyTabs.length) resolveDirtyTabs(state, dirtyTabs, choice);
+  if (dirtyTabs.length && !resolveDirtyTabs(state, dirtyTabs, choice)) {
+    explainDraftFailure(dirtyTabs);
+    return;
+  }
   const result = loadBuiltInLearningPackage(state, config?.data.rootId || state.selectedRootId);
   if (!result.ok) {
     if (result.reason === "dirty") {
@@ -948,10 +1004,18 @@ function renderDialog() {
   dialogFields.replaceChildren();
   dialogActions.replaceChildren();
   const config = ui.dialog;
+  dialogMessage.removeAttribute("role");
   const item = dialogItemData();
   const itemName = item?.name || "";
   renderFolderImpact(config.data.ids || (config.data.itemId ? [config.data.itemId] : []));
-  const closeWith = (key) => addDialogAction(key, () => closeDialog(), key === "Create");
+  const closeWith = (key) => {
+    const button = addDialogAction(key, () => {
+      if (key === "Keep editing" && config.invalidDraft) returnToInvalidDraft();
+      else closeDialog();
+    }, key === "Create");
+    if (key === "Keep editing") button.dataset.draftReturn = "";
+    return button;
+  };
 
   if (config.type === "batch-move") {
     dialogTitle.textContent = t("Move selected");
@@ -1111,7 +1175,10 @@ function renderDialog() {
     dialogTitle.textContent = t("Unsaved");
     dialogMessage.textContent = `${t("File has unsaved edits. Save, discard or keep editing.")} ${tabItem?.name || ""}`;
     addDialogAction("Save and close", () => {
-      closeTab(state, config.data.tabId, "save");
+      if (!closeTab(state, config.data.tabId, "save").ok) {
+        explainDraftFailure([tab]);
+        return;
+      }
       closeDialog({ restoreFocus: false });
       setStatus("Saved");
       renderAll({ focusKey: state.activeTabId ? `tab:${state.activeTabId}` : "search" });
@@ -1122,7 +1189,7 @@ function renderDialog() {
       setStatus("Discard edits");
       renderAll({ focusKey: state.activeTabId ? `tab:${state.activeTabId}` : "search" });
     }, false, { route: "nav-data", anchor: "data-unsaved" });
-    addDialogAction("Keep editing", () => closeDialog());
+    closeWith("Keep editing");
     return;
   }
 
@@ -1519,9 +1586,17 @@ document.querySelector("[data-save]")?.addEventListener("click", () => {
   rememberEditorPosition();
   const tab = state.tabs.find((entry) => entry.id === state.activeTabId);
   const before = snapshotWorkspace(state);
-  if (!tab || !saveTab(state, tab.id)) { setStatus("Select an item in the tree first."); return; }
+  const item = tab && getItem(state, tab.itemId);
+  if (!tab || !item) { setStatus("Select an item in the tree first."); return; }
+  const validation = validateText(tab.draft, item.format);
+  if (!validation.valid) {
+    if (item.format === "jsonl") setStatus("JSONL: {count} malformed lines.", { count: validation.errors.length });
+    else setStatus("Line {line}, column {column}: invalid JSON.", validation.errors[0]);
+    renderValidation(tab, item);
+    return;
+  }
+  if (!saveTab(state, tab.id)) return;
   pushUndoSnapshot(before);
-  const item = getItem(state, tab.itemId);
   recordActivity("Save", item);
   setStatus("Saved");
   renderAll({ focusKey: "editor" });

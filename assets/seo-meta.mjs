@@ -120,7 +120,10 @@ function updateMeta(selector, value) {
 export function syncLocalizedSeo(locale) {
   if (!documentRef) return;
   const main = documentRef.querySelector("main") || documentRef.body;
-  const heading = main.querySelector("h1")?.textContent.replace(/\s+/g, " ").trim() || "ShadowPlayer";
+  const headingNode = main.querySelector("h1");
+  // Some headings are rendered by page interactions after the locale event.
+  const heading = locale?.messages?.[headingNode?.dataset?.i18nKey]
+    || headingNode?.textContent.replace(/\s+/g, " ").trim() || "ShadowPlayer";
   const values = Array.from(main.querySelectorAll("[data-seo-summary], [data-seo-detail]"), (element) => element.textContent);
   const summaries = Array.from(main.querySelectorAll("[data-seo-summary]"), (element) => element.textContent);
   const details = Array.from(main.querySelectorAll("[data-seo-detail]"), (element) => element.textContent);

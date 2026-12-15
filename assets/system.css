@@ -169,7 +169,10 @@ body {
   font: 400 var(--t-body)/1.55 var(--font-text);
   -webkit-font-smoothing: antialiased; text-rendering: optimizeLegibility; overflow-x: clip;
 }
-img, svg, video, canvas { display: block; max-width: 100%; }
+img, video, canvas, svg:not([hidden]):not([display="none"]) { display: block; }
+img, svg, video, canvas { max-width: 100%; }
+/* SVG visibility belongs to the illustration, including inline display rules. OpenAI-Codex. */
+svg[hidden], svg[display="none"] { display: none !important; }
 /* hidden means hidden, also on an img the line above makes a block (a menu tab's photograph, a peek photograph) */
 [hidden] { display: none !important; }
 img, video { height: auto; }

@@ -647,6 +647,177 @@ async function inspectTourAudioAndEnding(context, engine, viewport) {
     return { entry, dialog, music, sound, play, progress, next, waitPressed, open, controlsOff };
   };
 
+  // Open and seek through the real player after the route crawl has settled.
+  // The first direct SVG group contains the hero, including its nested SVG.
+  if (viewport.name === "desktop") await runStage("tour-cinema-visibility", async (stage) => {
+    const { page, activity, mark } = stage;
+    const { open, progress } = tourTools(stage);
+    await open();
+    for (const [position, heroVisible, insetVisible] of [[0, true, false], [40000, false, false],
+      [59000, false, false], [162000, false, true]]) {
+      mark("inspect cinema layers at " + position + "ms");
+      await progress.evaluate((node, value) => {
+        node.value = String(value);
+        node.dispatchEvent(new Event("input", { bubbles: true }));
+      }, position);
+      await page.waitForFunction((value) => {
+        const dialog = document.querySelector(".tour-dialog");
+        return Number(dialog?.querySelector("[data-tour-progress]")?.value) === value &&
+          dialog?.querySelector(".tour-stage")?.getAttribute("aria-busy") === "false";
+      }, position, { timeout: 16000 });
+      await activity.idle();
+      const layers = await page.evaluate(() => {
+        const root = document.querySelector(".tour-dialog .tour-cinema-shots > svg");
+        const hero = root?.querySelector(":scope > g");
+        const heroGraphic = hero?.querySelector("svg");
+        const inset = root?.querySelector(":scope > svg");
+        const painted = (node) => {
+          if (!node) return null;
+          for (let el = node; el; el = el.parentElement) {
+            const style = getComputedStyle(el);
+            if (style.display === "none" || style.visibility === "hidden" || Number(style.opacity) === 0) return false;
+          }
+          const r = node.getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
+        };
+        return { hero: painted(hero), heroGraphic: painted(heroGraphic), inset: painted(inset), nestedHero: Boolean(heroGraphic) };
+      });
+      if (!layers.nestedHero || layers.hero !== heroVisible || layers.heroGraphic !== heroVisible || layers.inset !== insetVisible) {
+        throw new Error("Unexpected computed cinema visibility at " + position + "ms: " + JSON.stringify(layers));
+      }
+    }
+  });
+
+  if (viewport.name === "desktop") await runStage("tour-narrow-settings", async (stage) => {
+    const { page, mark } = stage;
+    const { open, dialog } = tourTools(stage);
+    mark("select long-label locale on narrow viewport");
+    await page.setViewportSize({ width: 320, height: 568 });
+    // A query selects the locale for this page without persisting it to later checks.
+    const localized = new URL(asUrl("./"));
+    localized.searchParams.set("lang", "pl");
+    const response = await page.goto(localized.href, { waitUntil: "load", timeout: NAVIGATION_TIMEOUT_MS });
+    if (response?.status() !== 200) throw new Error("Polish homepage did not load.");
+    await page.waitForFunction(() => document.documentElement.lang === "pl", null, { timeout: 10000 });
+    await open();
+    const settings = dialog.locator(".tour-header-actions > .tour-settings");
+    const summary = settings.locator(":scope > summary");
+    const panel = settings.locator(".tour-settings-panel");
+    mark("check narrow stage and settings activation point");
+    const geometry = await summary.evaluate((node) => {
+      const r = node.getBoundingClientRect();
+      const stage = node.closest(".tour-dialog").querySelector(".tour-stage").getBoundingClientRect();
+      const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+      return { stageHeight: stage.height, width: r.width, height: r.height,
+        centerReachable: Boolean(hit && node.contains(hit)) };
+    });
+    if (geometry.stageHeight < 110 || geometry.width < 44 || geometry.height < 44 || !geometry.centerReachable) {
+      throw new Error("Narrow stage or settings summary is clipped: " + JSON.stringify(geometry));
+    }
+    await summary.click({ timeout: 3000 });
+    await panel.waitFor({ state: "visible", timeout: 3000 });
+    const layout = await panel.evaluate((node) => {
+      const r = node.getBoundingClientRect(), previous = node.scrollTop;
+      node.scrollTop = node.scrollHeight;
+      const scrolls = node.scrollTop > 0;
+      node.scrollTop = previous;
+      return { inView: r.width > 0 && r.height > 0 && r.left >= 0 && r.top >= 0 &&
+        r.right <= innerWidth && r.bottom <= innerHeight, scrolls, needsScroll: node.scrollHeight > node.clientHeight };
+    });
+    if (!layout.inView || (layout.needsScroll && !layout.scrolls)) throw new Error("Narrow settings panel is clipped or cannot scroll.");
+    const format = panel.locator(".tour-setting > select.tour-select").first();
+    await format.scrollIntoViewIfNeeded();
+    const usable = await format.evaluate((node) => {
+      const r = node.getBoundingClientRect(), p = node.closest(".tour-settings-panel").getBoundingClientRect();
+      return r.width >= 44 && r.height >= 44 && r.left >= p.left && r.right <= p.right && r.top >= p.top && r.bottom <= p.bottom;
+    });
+    if (!usable) throw new Error("Narrow format control is clipped.");
+    const original = await format.inputValue();
+    const alternate = original === "teaser" ? "full" : "teaser";
+    await format.selectOption(alternate, { timeout: 3000 });
+    if (await format.inputValue() !== alternate) throw new Error("Narrow format did not change.");
+    await format.selectOption(original, { timeout: 3000 });
+    if (await format.inputValue() !== original) throw new Error("Narrow format did not restore.");
+    await summary.click({ timeout: 3000 });
+    await panel.waitFor({ state: "hidden", timeout: 3000 });
+    if (await settings.evaluate((node) => node.open)) throw new Error("Narrow settings did not close.");
+  });
+
+  if (viewport.name === "desktop") await runStage("tour-fullscreen", async (stage) => {
+    const { page, mark } = stage;
+    const { open, dialog } = tourTools(stage);
+    await open();
+    const supported = await page.evaluate(() => Boolean(document.fullscreenEnabled &&
+      document.querySelector(".tour-dialog > .tour-shell")?.requestFullscreen));
+    const button = dialog.locator("[data-tour-fullscreen]");
+    mark("click fullscreen control");
+    await button.click({ timeout: 4000 });
+    await page.waitForFunction(() => Boolean(document.fullscreenElement ||
+      document.querySelector(".tour-dialog .tour-audio-status:not([hidden])")?.textContent.trim()), null, { timeout: 5000 });
+    const outcome = await page.evaluate(() => ({ entered: document.fullscreenElement === document.querySelector(".tour-dialog > .tour-shell"),
+      active: Boolean(document.fullscreenElement), notice: document.querySelector(".tour-dialog .tour-audio-status:not([hidden])")?.textContent.trim() || "" }));
+    if (!supported) {
+      if (outcome.active || outcome.notice !== "Full screen is unavailable.") throw new Error("Missing unsupported fullscreen notice: " + JSON.stringify(outcome));
+      console.log("Fullscreen API unavailable in this engine/platform", engine, JSON.stringify(outcome));
+      return;
+    }
+    if (!outcome.entered) throw new Error("Fullscreen API was enabled but the player did not enter: " + JSON.stringify(outcome));
+    mark("exit fullscreen through player control");
+    await button.click({ timeout: 4000 });
+    await page.waitForFunction(() => !document.fullscreenElement &&
+      document.activeElement === document.querySelector(".tour-dialog [data-tour-fullscreen]"), null, { timeout: 5000 });
+    await dialog.locator("[data-tour-exit]").click({ timeout: 3000 });
+    await dialog.waitFor({ state: "detached", timeout: 3000 });
+    if (!await page.locator("[data-tour-start]").evaluate((entry) => document.activeElement === entry)) {
+      throw new Error("Tour focus did not return to its opener after fullscreen exit.");
+    }
+  });
+
+  if (viewport.name === "desktop") await runStage("tour-arabic-vtt", async (stage) => {
+    const { page, mark } = stage;
+    const { open, dialog } = tourTools(stage);
+    await open();
+    const settings = dialog.locator(".tour-header-actions > .tour-settings");
+    await settings.locator(":scope > summary").click({ timeout: 3000 });
+    const panel = settings.locator(".tour-settings-panel");
+    const selects = panel.locator(".tour-setting > select.tour-select");
+    mark("select teaser and Arabic captions");
+    await selects.nth(0).selectOption("teaser", { timeout: 3000 });
+    await selects.nth(2).selectOption("ar", { timeout: 3000 });
+    await page.waitForFunction(() => {
+      const caption = document.querySelector(".tour-dialog .tour-caption");
+      return caption?.lang === "ar" && caption.dir === "rtl" && /[\u0600-\u06ff]/.test(caption.textContent);
+    }, null, { timeout: 10000 });
+    mark("download and inspect Arabic teaser WebVTT");
+    const [download] = await Promise.all([
+      page.waitForEvent("download", { timeout: 5000 }),
+      panel.getByRole("button", { name: "Download captions", exact: true }).click({ timeout: 3000 })
+    ]);
+    if (download.suggestedFilename() !== "shadowplayer-teaser-ar.vtt") throw new Error("Unexpected caption filename.");
+    // Read the hosted browser's temporary download as a stream without saving or transmitting it.
+    const stream = await download.createReadStream();
+    if (!stream) throw new Error("Caption download stream is unavailable.");
+    const chunks = [];
+    let bytes = 0;
+    for await (const chunk of stream) {
+      bytes += chunk.length;
+      if (bytes > 1024 * 1024) throw new Error("Caption download exceeds the expected size.");
+      chunks.push(chunk);
+    }
+    const vtt = Buffer.concat(chunks).toString("utf8");
+    const stamps = [...vtt.matchAll(/(\d{2}):(\d{2}):(\d{2})\.(\d{3}) --> (\d{2}):(\d{2}):(\d{2})\.(\d{3})/g)];
+    const milliseconds = (parts) => Number(parts[0]) * 3600000 + Number(parts[1]) * 60000 + Number(parts[2]) * 1000 + Number(parts[3]);
+    let previousEnd = 0;
+    const validTimes = stamps.every((match) => {
+      const start = milliseconds(match.slice(1, 5)), end = milliseconds(match.slice(5, 9));
+      if (start < previousEnd || end <= start || end > 29000) return false;
+      previousEnd = end;
+      return true;
+    });
+    if (!vtt.startsWith("WEBVTT\n\n") || !/[\u0600-\u06ff]/.test(vtt) || stamps.length < 2 ||
+        !validTimes || previousEnd !== 29000) throw new Error("Invalid Arabic teaser WebVTT or timing.");
+  });
+
   await runStage("tour-audio-controls", async (stage) => {
     const { page, activity, mark } = stage;
     const { dialog, music, sound, play, waitPressed, open, controlsOff } = tourTools(stage);
@@ -955,7 +1126,8 @@ function markdownSummary(routeSource, expectedPages) {
 
   for (const { name } of ENGINES) {
     const stats = results.get(name);
-    const checks = ["tour-audio-clock", "tour-audio-controls", "tour-ending", "tour-music-offline"].map((key) => {
+    const checks = ["tour-audio-clock", "tour-audio-controls", "tour-ending", "tour-music-offline",
+      "tour-cinema-visibility", "tour-narrow-settings", "tour-fullscreen", "tour-arabic-vtt"].map((key) => {
       const value = stats.probes[key] || { passed: 0, total: 0 };
       return key + " " + value.passed + "/" + value.total;
     });

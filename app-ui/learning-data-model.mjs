@@ -156,7 +156,7 @@ export function setDraft(state, tabId, draft) {
 export function saveTab(state, tabId = state.activeTabId) {
   const tab = state.tabs.find((entry) => entry.id === tabId);
   const item = tab && getItem(state, tab.itemId);
-  if (!tab || !item || item.deleted) return false;
+  if (!tab || !item || item.deleted || !validateText(tab.draft, item.format).valid) return false;
   item.content = tab.draft;
   item.updatedAt = state.changeSequence++;
   return true;
@@ -175,7 +175,7 @@ export function closeTab(state, tabId, choice = "cancel") {
   if (tabIndex < 0) return { ok: false, reason: "missing" };
   const tab = state.tabs[tabIndex];
   if (isDirty(state, tab) && choice === "cancel") return { ok: false, reason: "dirty" };
-  if (choice === "save") saveTab(state, tabId);
+  if (choice === "save" && !saveTab(state, tabId)) return { ok: false, reason: "invalid" };
   if (choice === "discard") discardTabDraft(state, tabId);
   state.tabs.splice(tabIndex, 1);
   if (state.activeTabId === tabId) state.activeTabId = state.tabs.at(-1)?.id || null;
@@ -274,7 +274,12 @@ export function softDeleteItem(state, id) {
 }
 
 export function resolveDirtyTabs(state, tabs, choice) {
-  if (choice === "cancel") return false;
+  if (choice !== "save" && choice !== "discard") return false;
+  // Validate every draft before changing any saved example.
+  if (choice === "save" && tabs.some((tab) => {
+    const item = getItem(state, tab.itemId);
+    return !item || item.deleted || !validateText(tab.draft, item.format).valid;
+  })) return false;
   for (const tab of tabs) {
     if (choice === "save") saveTab(state, tab.id);
     else discardTabDraft(state, tab.id);

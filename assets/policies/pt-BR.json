@@ -29,7 +29,7 @@
     "p24": "Registro necessário da escolha",
     "p25": "[1]shadowplayer-consent[/1] permite que o ShadowPlayer lembre quais recursos opcionais você aceitou ou recusou.",
     "p26": "Preferências opcionais",
-    "p27": "[1]shadowplayer-locale[/1] guarda o idioma selecionado. [2]shadowplayer-theme[/2] guarda a aparência escolhida nas páginas de documentação. O ShadowPlayer só usa esses registros se você permitir o armazenamento de preferências.",
+    "p27": "[1]shadowplayer-locale[/1] guarda o idioma selecionado. [2]shadowplayer-theme[/2] guarda a aparência escolhida nas páginas de documentação. O ShadowPlayer só usa esses registros se você permitir o armazenamento de preferências.\n[3]shadowplayer-home-panel[/3] lembra o painel inicial com seu consentimento para preferências. [4]shadowplayer-tour-position[/4] guarda apenas a versão do passeio e o tempo quando você escolhe lembrar a posição separadamente.",
     "p28": "Fontes externas opcionais",
     "p29": "O Google Fonts só fornece as fontes se a opção estiver ativada. O site não define um cookie específico para fontes. Seu navegador pode armazenar os arquivos baixados em cache de acordo com as regras habituais.",
     "p30": "Análise e marketing",

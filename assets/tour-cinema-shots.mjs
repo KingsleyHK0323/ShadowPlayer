@@ -31,7 +31,15 @@ function trace(a, b, c, t) {
 function place(node, x, y, scale = 1) {
   attr(node, { transform: `translate(${fmt(x)} ${fmt(y)}) scale(${fmt(scale)})` });
 }
-function visible(node, on) { node.setAttribute("display", on ? "inline" : "none"); }
+function visible(node, on) {
+  const display = on ? "inline" : "none";
+  if (node.getAttribute("display") === display) return;
+  node.setAttribute("display", display);
+  // Presentation attributes lose to site rules such as svg { display: block }.
+  const style = (node.getAttribute("style") || "").split(";")
+    .filter(part => part && !/^\s*display\s*:/i.test(part)).join(";");
+  node.setAttribute("style", `${style ? style + ";" : ""}display:${display}!important`);
+}
 
 export function createTourCinema(stage) {
   const doc = stage.ownerDocument;
@@ -65,8 +73,9 @@ export function createTourCinema(stage) {
   const ellipse = (parent, x, y, rx, ry, fill, extra = {}) =>
     make("ellipse", { cx:x, cy:y, rx, ry, fill, ...extra }, parent);
   const group = parent => make("g", {}, parent);
-  const backdrop = make("rect", { fill: paint("night") }, root);
-  const hero = make("svg", { preserveAspectRatio:"xMidYMid meet", overflow:"hidden" }, root);
+  const heroScene = group(root);
+  const backdrop = make("rect", { fill: paint("night") }, heroScene);
+  const hero = make("svg", { preserveAspectRatio:"xMidYMid meet", overflow:"hidden" }, heroScene);
   const landscape = group(hero);
   // Landscape is layered independently from the actor geometry.
   const terrain = group(landscape);
@@ -175,7 +184,7 @@ export function createTourCinema(stage) {
     attr(backdrop,{width:w,height:h});
     const opening=index===0, ending=index===28 && local>=7000;
     const heroOn=opening || ending;
-    visible(backdrop,heroOn); visible(hero,heroOn); visible(inset,false);
+    visible(heroScene,heroOn); visible(inset,false);
     if (heroOn) {
       const portrait=w/h<1.18, W=portrait?620:1000, H=portrait?740:500;
       attr(hero,{x:0,y:0,width:w,height:h,viewBox:`0 0 ${W} ${H}`});
@@ -196,19 +205,30 @@ export function createTourCinema(stage) {
       const contactTime=ending||reducedMotion?1:ramp(local,8400,8800);
       attr(contact,{cx:finish.x,cy:finish.y,rx:30+18*contactTime,ry:6+3*contactTime,opacity:contactTime});
       place(brand,portrait?38:50,portrait?53:42,portrait ? .9 : 1);
-      attr(hero,{opacity:ending && !reducedMotion?ramp(local,7000,7600):1});
+      // Fade the entire scene together. An opaque backing must never cover
+      // the previous frame while the foreground is still transparent.
+      attr(heroScene,{opacity:ending && !reducedMotion?ramp(local,7000,7600):1});
       return;
     }
     const type = index===2?"monitor":index>=9&&index<=12?"teach":
       index>=13&&index<=16?"imitate":index>=17&&index<=19?"ai":
       index>=20&&index<=23?"data":index===25?"docs":index===28?"choices":null;
     if (!type) return;
-    // Website reserves the lower portrait band or the right landscape band.
-    // Keep clear of the top-right control and bottom-right watermark.
+    // Document and policy artwork is opt-in. Website must reserve the named
+    // band outside the source viewport before setting this attribute.
     const portrait=w/h<1.18;
-    const region=portrait?{x:w*.04,y:h*.59,w:w*.86,h:h*.27}:
-      {x:w*.58,y:h*.13,w:w*.37,h:h*.66};
+    const documentArt=type==="docs" || type==="choices";
+    const band=stage.getAttribute("data-document-art-reserved");
+    if (documentArt && band!=="bottom" && band!=="right") return;
+    const rail=w<600?64:112;
+    const region=documentArt
+      ? band==="bottom"
+        ? {x:w*.04,y:Math.max(52,h*.64),w:w-rail-w*.04,h:Math.max(0,h*.9-Math.max(52,h*.64))}
+        : {x:w*.62,y:Math.max(52,h*.13),w:w*.38-rail,h:Math.max(0,h*.79-Math.max(52,h*.13))}
+      : portrait?{x:w*.04,y:h*.59,w:w*.86,h:h*.27}:
+        {x:w*.58,y:h*.13,w:w*.37,h:h*.66};
     const size=Math.min(region.w,region.h*2);
+    if (documentArt && size<120) return;
     attr(inset,{x:region.x+(region.w-size)/2,y:region.y+(region.h-size/2)/2,width:size,height:size/2});
     visible(inset,true);
     attr(inset,{opacity:reducedMotion?1:Math.min(ramp(local,0,350),1-ramp(local,11500,12000))});

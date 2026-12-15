@@ -64,7 +64,9 @@ for (const locale of locales) {
   assert.ok(current.modifiedBy?.includes("OpenAI-Codex"), `${locale} policy file is signed.`);
   assert.deepEqual(Object.keys(current.messages).sort(), sortedPolicyKeys, `${locale} policy catalog has all 96 keys.`);
   const preservedWebsiteText = Object.fromEntries(Array.from({ length: 53 }, (_, index) => `p${index + 3}`)
-    .filter((key) => key !== "p23").map((key) => [key, current.messages[key]]));
+    .filter((key) => key !== "p23").map((key) => [key, key === "p27" ? current.messages[key].split("\n")[0] : current.messages[key]]));
+  assert.match(current.messages.p27, /shadowplayer-home-panel/);
+  assert.match(current.messages.p27, /shadowplayer-tour-position/);
   assert.equal(crypto.createHash("sha256").update(JSON.stringify(preservedWebsiteText)).digest("hex"),
     retainedWebsitePolicyHashes[locale], `${locale} preserves the original 52 Website policy paragraphs.`);
   for (const key of policyKeys) {
@@ -105,7 +107,7 @@ const policyElements = [...html.matchAll(/\bdata-policy="(p\d+)"/g)].map((match)
 assert.deepEqual([...new Set(policyElements)].sort((left, right) => Number(left.slice(1)) - Number(right.slice(1))), policyKeys, "Static HTML contains exactly one source node for each policy key.");
 assert.equal(policyElements.length, policyKeys.length, "Policy keys are not duplicated in the HTML template.");
 assert.match(html, /This section covers only this website and its browser features, not the Windows application\./);
-assert.match(html, /<script\s+type="module"\s+src="assets\/legal\.js\?v=20261213-app-policy-1"/);
+assert.match(html, /<script\s+type="module"\s+src="assets\/legal\.js\?v=20261215-qa-2"/);
 assert.match(read("assets/legal.js"), /\.policy-index a, \.policy-footer nav a/);
 assert.doesNotMatch(read("assets/legal.js"), /\.policy-footer nav[^\n]*setAttribute\(["']aria-label/);
 assert.match(read("assets/i18n.js"), /const names = \["aria-label", "aria-valuetext", "alt", "placeholder", "title"\]/, "Settings navigation labels are localized through the shared attribute flow.");

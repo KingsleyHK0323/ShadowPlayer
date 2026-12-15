@@ -29,7 +29,7 @@
     "p24": "必要的选择记录",
     "p25": "[1]shadowplayer-consent[/1] 让 ShadowPlayer 记住你已接受或拒绝哪些可选功能。",
     "p26": "可选偏好设置",
-    "p27": "[1]shadowplayer-locale[/1] 记住你所选的语言。[2]shadowplayer-theme[/2] 记住你在文档页面所选的外观。只有在你允许存储偏好后，ShadowPlayer 才会使用这些项目。",
+    "p27": "[1]shadowplayer-locale[/1] 记住你所选的语言。[2]shadowplayer-theme[/2] 记住你在文档页面所选的外观。只有在你允许存储偏好后，ShadowPlayer 才会使用这些项目。\n[3]shadowplayer-home-panel[/3] 在你同意保存偏好时记住首页面板。 [4]shadowplayer-tour-position[/4] 仅在你另外选择记住位置时保存导览版本和时间。",
     "p28": "可选外部字体",
     "p29": "启用后才会从 Google Fonts 加载字体。网站不会为字体另设 Cookie。浏览器可能会按常规缓存规则保存下载的文件。",
     "p30": "分析及营销",

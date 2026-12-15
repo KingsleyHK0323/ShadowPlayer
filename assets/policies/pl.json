@@ -29,7 +29,7 @@
     "p24": "Niezbędny zapis decyzji",
     "p25": "[1]shadowplayer-consent[/1] pozwala ShadowPlayer zapamiętać, na które funkcje opcjonalne wyrażasz zgodę, a które odrzucasz.",
     "p26": "Opcjonalne preferencje",
-    "p27": "[1]shadowplayer-locale[/1] zapamiętuje wybrany język. [2]shadowplayer-theme[/2] zapamiętuje wygląd wybrany na stronach dokumentacji. ShadowPlayer korzysta z tych wpisów tylko po uzyskaniu zgody na zapisywanie preferencji.",
+    "p27": "[1]shadowplayer-locale[/1] zapamiętuje wybrany język. [2]shadowplayer-theme[/2] zapamiętuje wygląd wybrany na stronach dokumentacji. ShadowPlayer korzysta z tych wpisów tylko po uzyskaniu zgody na zapisywanie preferencji.\n[3]shadowplayer-home-panel[/3] zapamiętuje panel strony głównej za zgodą na preferencje. [4]shadowplayer-tour-position[/4] zapisuje tylko wersję przewodnika i czas po osobnym wybraniu zapamiętywania pozycji.",
     "p28": "Opcjonalne czcionki zewnętrzne",
     "p29": "Google Fonts dostarcza czcionki tylko po włączeniu tej opcji. Serwis nie ustawia osobnego pliku cookie dla czcionek. Przeglądarka może zapisać pobrane pliki w pamięci podręcznej według swoich zwykłych zasad.",
     "p30": "Analityka i marketing",

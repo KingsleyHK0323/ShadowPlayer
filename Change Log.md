@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Keep language selection available when the English catalog fails. Name the home panel in all privacy preference choices and keep Google Fonts separate. Return failed learning-data saves to the first invalid draft and its error location. <!-- OpenAI-Codex -->
+
+- Correct full-screen targeting and focus restoration, pause the tour during documentation search, and preserve caption language on fallback. Bound locale requests and keep invalid learning drafts out of saved examples. Clear stale AI previews and list the separate tour-position preference in the privacy policy. <!-- OpenAI-Codex -->
+
 - Initialize chapter markers in the player scope before building controls. Add a simulated DOM regression for opening, switching previews, formats, language and keyboard navigation. <!-- OpenAI-Codex -->
 
 - Add full, Teaser and Trailer edits with a shared film clock, chapter previews, speed, volume, captions, full screen, moment links and WebVTT export. Add opt-in local narration with music ducking and optional device-only position recovery. Keep audio, narration and position storage off by default. Offline checks cover edit mapping, local voice selection and synthetic audio. <!-- OpenAI-Codex -->

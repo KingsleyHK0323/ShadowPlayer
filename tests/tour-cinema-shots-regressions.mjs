@@ -62,15 +62,17 @@ for(const [width,height] of [[320,568],[390,844],[568,320],[1280,720],[1920,1080
       assert.equal(hash(root),snapshots.get(`${position}:${reducedMotion}`));
     }
   }
-  // Every excerpt contains a visible art layer at a representative moment.
+  // Unreserved document shots keep the original source unobstructed.
   for(const [a,b] of [...teaser,...trailer]) {
     const position=a+Math.min(1000,Math.floor((b-a)/2));
     cinema.render({position});
-    const [,backdrop,hero,inset]=root.children;
-    assert.ok(hero.getAttribute("display")==="inline" || inset.getAttribute("display")==="inline",
-      `No artwork at ${position}`);
+    const [,heroScene,inset]=root.children;
+    const documentShot=Math.floor(position/12000)===25 ||
+      (Math.floor(position/12000)===28 && position<343000);
+    const artVisible=heroScene.getAttribute("display")==="inline" || inset.getAttribute("display")==="inline";
+    assert.equal(artVisible,!documentShot,`Unexpected artwork at ${position}`);
     assert.equal(root.getAttribute("viewBox"),`0 0 ${width} ${height}`);
-    assert.ok(backdrop.getAttribute("display")!==null);
+    assert.match(inset.getAttribute("style"),/display:(inline|none)!important/);
   }
   host.clientWidth=0; cinema.render({position:0});
   assert.equal(root.getAttribute("display"),"none");
@@ -87,6 +89,74 @@ const c1=createTourCinema(first), c2=createTourCinema(second);
 const ids=host=>walk(host).map(n=>n.getAttribute("id")).filter(Boolean);
 assert.equal(new Set([...ids(first),...ids(second)]).size,ids(first).length+ids(second).length);
 c1.destroy(); c2.destroy();
+
+// Inline important wins over a global author rule such as
+// svg { display: block !important }, including nested SVGs.
+const host=stage(374,503), cinema=createTourCinema(host), root=host.children[0];
+const [,heroScene,inset]=root.children;
+for(const position of [12000,162000,300500,338900,342800]) {
+  cinema.render({position});
+  for(const node of [heroScene,inset]) {
+    const display=node.getAttribute("display");
+    assert.match(node.getAttribute("style"),new RegExp(`display:${display}!important`));
+  }
+}
+for(const position of [300500,338900,342800]) {
+  for(const band of ["bottom","right"]) {
+    host.setAttribute("data-document-art-reserved",band);
+    cinema.render({position});
+    const w=Number(inset.getAttribute("width"));
+    if(w>=120 && inset.getAttribute("display")==="inline") {
+      const x=Number(inset.getAttribute("x")), y=Number(inset.getAttribute("y"));
+      const h=Number(inset.getAttribute("height"));
+      assert.ok(x>=0 && x+w<=374-64 && y>=52 && y+h<=503);
+      if(band==="bottom") assert.ok(y>=503*.64);
+      else assert.ok(x>=374*.62);
+    }
+  }
+}
+host.setAttribute("data-document-art-reserved","bottom");
+cinema.render({position:300500});
+assert.equal(inset.getAttribute("display"),"inline");
+host.clientHeight=68; cinema.render({position:300500});
+assert.equal(inset.getAttribute("display"),"none");
+host.clientHeight=503;
+for(const [position,opacity] of [[343000,0],[343300,.5],[343600,1]]) {
+  cinema.render({position});
+  assert.equal(Number(heroScene.getAttribute("opacity")),opacity);
+  assert.equal(heroScene.getAttribute("display"),"inline");
+  assert.equal(inset.getAttribute("display"),"none");
+}
+cinema.render({position:162000});
+assert.match(heroScene.getAttribute("style"),/display:none!important/);
+assert.match(inset.getAttribute("style"),/display:inline!important/);
+cinema.render({position:343000,reducedMotion:true});
+assert.equal(Number(heroScene.getAttribute("opacity")),1);
+cinema.destroy();
+
+// The reserved bands must be disjoint from the source and watermark rail.
+for(const [width,height] of [[374,503],[304,340],[1000,450],[540,180],[300,130]]) {
+  const host=stage(width,height), film=createTourCinema(host);
+  const inset=host.children[0].children[2];
+  for(const band of ["bottom","right"]) {
+    host.setAttribute("data-document-art-reserved",band);
+    for(const position of [300500,338900,342800]) {
+      film.render({position});
+      const rail=width<600?64:112;
+      const availableWidth=band==="bottom"?width-rail-width*.04:width*.38-rail;
+      const availableHeight=band==="bottom"?height*.9-Math.max(52,height*.64):
+        height*.79-Math.max(52,height*.13);
+      assert.equal(inset.getAttribute("display")==="inline",
+        Math.min(availableWidth,availableHeight*2)>=120);
+      if(inset.getAttribute("display")!=="inline") continue;
+      const x=Number(inset.getAttribute("x")), y=Number(inset.getAttribute("y"));
+      const w=Number(inset.getAttribute("width")), h=Number(inset.getAttribute("height"));
+      assert.ok(x>=0 && y>=52 && x+w<=width-rail+1e-8 && y+h<=height);
+      assert.ok(band==="bottom" ? y>=height*.64 : x>=width*.62);
+    }
+  }
+  film.destroy();
+}
 const source=await readFile(new URL("../assets/tour-cinema-shots.mjs",import.meta.url),"utf8");
 assert.doesNotMatch(source,/\b(fetch|XMLHttpRequest|setInterval|setTimeout|requestAnimationFrame|Math\.random|Date\.now)\s*\(/);
 assert.doesNotMatch(source,/https?:\/\/(?!www\.w3\.org\/2000\/svg)/);

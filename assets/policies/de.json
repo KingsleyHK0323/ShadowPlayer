@@ -29,7 +29,7 @@
     "p24": "Erforderliche Speicherung der Entscheidung",
     "p25": "Mit [1]shadowplayer-consent[/1] merkt sich ShadowPlayer, welche optionalen Funktionen Sie zugelassen oder abgelehnt haben.",
     "p26": "Optionale Einstellungen",
-    "p27": "[1]shadowplayer-locale[/1] speichert Ihre Sprachauswahl. [2]shadowplayer-theme[/2] speichert das gewählte Erscheinungsbild der Dokumentationsseiten. ShadowPlayer verwendet diese Einträge nur, wenn Sie das Speichern von Einstellungen erlauben.",
+    "p27": "[1]shadowplayer-locale[/1] speichert Ihre Sprachauswahl. [2]shadowplayer-theme[/2] speichert das gewählte Erscheinungsbild der Dokumentationsseiten. ShadowPlayer verwendet diese Einträge nur, wenn Sie das Speichern von Einstellungen erlauben.\n[3]shadowplayer-home-panel[/3] merkt sich mit Ihrer Zustimmung das Startseitenfeld. [4]shadowplayer-tour-position[/4] speichert nur die Tourfassung und Zeit, wenn Sie das Merken der Position gesondert wählen.",
     "p28": "Optionale externe Schriftarten",
     "p29": "Google Fonts liefert Schriftarten nur bei aktivierter Option. Die Website setzt dafür kein eigenes Cookie. Ihr Browser kann heruntergeladene Dateien nach seinen üblichen Regeln zwischenspeichern.",
     "p30": "Analyse und Marketing",

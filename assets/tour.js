@@ -7,7 +7,7 @@ import { createTourScore } from "./tour-score.mjs?v=20261215-3";
 import { createTourMusic } from "./tour-music.mjs?v=20261215-3";
 import { paintScopeArt } from "./tour-scope-art.mjs?v=20261215-1";
 import { paintCompactSymbols } from "./tour-symbols.mjs?v=20261215-1";
-import { createTourCinema } from "./tour-cinema-shots.mjs?v=20261215-1";
+import { createTourCinema } from "./tour-cinema-shots.mjs?v=20261215-2";
 import { validFormat, editDuration, editToSource, sourceToEdit, editChapters, editSteps, advanceEdit, captionCues, webVtt, tourMomentUrl, readTourMoment, tourPositionKey, readSavedTour, writeSavedTour, clearSavedTour } from "./tour-edits.mjs?v=20261215-1";
 import { createTourNarration } from "./tour-narration.mjs?v=20261215-1";
 
@@ -72,6 +72,13 @@ export function resumeAfterScrub(scrub, state) {
 }
 const root = previewRoot(import.meta.url);
 const version = "20261215-5";
+// Keep the language of a fallback caption separate from the selected language.
+export function resolveTourCaption({ copy, locale, key, openingLine = "", opening = "", summary = "", summaryLocale = "en" }) {
+  const requested = copy[locale]?.[key] || openingLine;
+  if (requested) return { text: requested, locale };
+  if (copy.en?.[key] || opening) return { text: copy.en?.[key] || opening, locale: "en" };
+  return { text: summary, locale: summaryLocale };
+}
 const chapterKeys = ["Overview", "Game Monitor", "Teach", "Imitate", "AI assist, optional", "Learning data", "Architecture"];
 // Small, original chapter illustrations stay available without loading a page. OpenAI-Codex.
 const chapterArt = [
@@ -647,9 +654,9 @@ function installTour() {
   let policies = {};
   let dialog, opener, frame, stage, screen, art, cinema, illustration, reticle, retry;
   let caption, sceneTitle, chapterSelect, range, timeLabel, playButton, openLink, routeLink, status;
-  let stageToggle, feedback, scrub = null, pendingNoticeTimer = 0;
+  let stageToggle, feedback, scrub = null, pendingNoticeTimer = 0, resumeAfterSearch = false;
   let score, soundButton, music, musicButton, audioStatus, audioErrors, waitingForIntro = false;
-  let cinemaShots, narration, settings, formatSelect, speedSelect, volumeInput, captionsInput, narrationInput, captionSelect;
+  let cinemaShots, cinemaStage, narration, settings, formatSelect, speedSelect, volumeInput, captionsInput, narrationInput, captionSelect;
   let fullscreenButton, resumeButton, momentLink, exportButton, previewList, audioNotice, marks;
   let cut = "full", speed = 1, volume = 1, captionsOn = true, captionLocale = locale, narrationSpeaking = false;
   let savedPosition = null, initialRequest = null, lastSave = 0, rememberPosition = false, rememberInput, positionTracking = false;
@@ -661,7 +668,7 @@ function installTour() {
   let warm = null, promoting = null, stageObserver = null;
   let position = 0, sceneIndex = -1, playing = false, ready = false, lastTick = 0, raf = 0, generation = 0;
   const requests = createTourRequests();
-  let lastTarget = -1, localeRequest = 0, localeIncomplete = false, localeLoading = false, failed = false, lastSummary = "", lastTitle = "";
+  let lastTarget = -1, localeRequest = 0, localeIncomplete = false, localeLoading = false, failed = false, lastSummary = "", lastTitle = "", lastSummaryLocale = "en";
   const t = (key) => strings[locale]?.[key] || fallback[key] || dictionary[key] || key;
   const total = scenes.length * sceneDuration;
   const retryKey = () => locale === "ru" ? "Replay" : "Retry this start";
@@ -774,6 +781,7 @@ function installTour() {
     audioStatus.hidden = !names.length;
   }
   function pause(cancelScrub = true) {
+    resumeAfterSearch = false;
     cancelAudioStarts();
     if (cancelScrub) scrub = null;
     waitingForIntro = false;
@@ -1251,8 +1259,16 @@ function installTour() {
       state.kind === "teach" ? teachMotion(state.time, state.still).step : Math.min(2, state.shot);
     const targetKey = state.shot * 10 + step;
     const openingLine = opening ? strings[locale]?.[["openingA", "openingB", "openingC"][state.cue]] : "";
-    const line = filmCopy[captionLocale]?.[state.key] || (captionLocale === locale ? openingLine : "") ||
-      (captionLocale === "en" ? filmCopy.en?.[state.key] || (opening ? fallbackOpening[state.cue] : lastSummary) : "");
+    const resolvedCaption = resolveTourCaption({
+      copy: filmCopy, locale: captionLocale, key: state.key,
+      openingLine: captionLocale === locale ? openingLine : "",
+      opening: opening ? fallbackOpening[state.cue] : "",
+      summary: state.index === activeIndex ? lastSummary : "",
+      summaryLocale: lastSummaryLocale,
+    });
+    const line = resolvedCaption.text, lineLocale = resolvedCaption.locale;
+    caption.lang = lineLocale;
+    caption.dir = lineLocale === "ar" ? "rtl" : "ltr";
     const visibleLine = localeResolved ? line : "";
     const captionChanged = caption.textContent !== visibleLine;
     if (captionChanged) { caption.textContent = visibleLine; resetStoryScroll(); }
@@ -1263,6 +1279,18 @@ function installTour() {
     let changed = force || captionChanged || lastTarget !== targetKey;
     if (changed) {
       stageSize = { width: stage.clientWidth, height: stage.clientHeight };
+    }
+    // Document artwork gets its own space only when the source remains readable.
+    const documentArt = [25, 28].includes(state.index)
+      ? stageSize.width >= 760 && stageSize.height >= 310 ? "right"
+        : stageSize.width >= 340 && stageSize.height >= 460 ? "bottom" : ""
+      : "";
+    if ((cinemaStage.dataset.documentArtReserved || "") !== documentArt) {
+      if (documentArt) cinemaStage.dataset.documentArtReserved = documentArt;
+      else delete cinemaStage.dataset.documentArtReserved;
+      if (documentArt) stage.dataset.documentArtReserved = documentArt;
+      else delete stage.dataset.documentArtReserved;
+      changed = true;
     }
     const layoutKey = [state.index, state.shot, locale, stageSize.width, stageSize.height].join(":");
     let layout = compositionFallback === layoutKey ? "text" : illustrationLayout(state, stageSize.width, stageSize.height);
@@ -1439,6 +1467,7 @@ function installTour() {
         const summaryNode = page.querySelector("[data-seo-summary]");
         job.summary = scene.captionKey ? dictionary[scene.captionKey] || scene.captionKey :
           normalize(summaryNode?.dataset.policy ? policies[summaryNode.dataset.policy] : summaryNode?.textContent);
+        job.summaryLocale = scene.captionKey && dictionary[scene.captionKey] || summaryNode?.dataset.policy && policies[summaryNode.dataset.policy] ? currentLocale : "en";
         const nextFrame = element("iframe", "tour-frame tour-frame--pending");
         job.frame = nextFrame;
         nextFrame.title = job.title || t("title");
@@ -1543,6 +1572,7 @@ function installTour() {
         activeIndex = index;
         lastTitle = candidate.title;
         lastSummary = candidate.summary;
+        lastSummaryLocale = candidate.summaryLocale || "en";
         cameraBox = null;
         lastTarget = -1;
         ready = true;
@@ -1678,7 +1708,8 @@ function installTour() {
     } });
     fullscreenButton = control(t("fullscreen"), "fullscreen", () => {
       let operation;
-      try { operation = document.fullscreenElement ? document.exitFullscreen?.() : dialog.requestFullscreen?.(); } catch {}
+      audioNotice.hidden = true;
+      try { operation = document.fullscreenElement ? document.exitFullscreen?.() : shell.requestFullscreen?.(); } catch {}
       if (!operation) { audioNotice.textContent = t("fullscreenUnavailable"); audioNotice.hidden = false; return; }
       Promise.resolve(operation).catch(() => {
         if (dialog === soundInstance) { audioNotice.textContent = t("fullscreenUnavailable"); audioNotice.hidden = false; }
@@ -1725,6 +1756,7 @@ function installTour() {
     const names = typeof Intl.DisplayNames === "function" ? new Intl.DisplayNames([locale], { type: "language" }) : null;
     captionSelect = select([...tourLocales].map(code => [code, names?.of(code) || code]), captionLocale, value => {
       if (!tourLocales.has(value)) return;
+      audioNotice.hidden = true;
       narration?.disable(); captionLocale = value; updateControls(); updateCamera(true);
     });
     field(t("captionLanguage"), captionSelect);
@@ -1785,7 +1817,7 @@ function installTour() {
     const artSafe = element("div", "tour-art-safe");
     artSafe.setAttribute("aria-hidden", "true");
     art.append(artSafe);
-    const cinemaStage = element("div", "tour-cinema-shots");
+    cinemaStage = element("div", "tour-cinema-shots");
     cinemaStage.setAttribute("aria-hidden", "true");
     cinemaShots = createTourCinema(cinemaStage);
     cinema = createCinema(document);
@@ -1963,6 +1995,7 @@ function installTour() {
     const changed = next !== locale;
     if (changed) {
       cancelAudioStarts();
+      if (audioNotice) audioNotice.hidden = true;
       if (audioErrors) { audioErrors.score = false; audioErrors.music = false; updateAudioStatus(); }
       dictionary = {}; policies = {};
       if (narration?.enabled) narration.disable();
@@ -2063,6 +2096,7 @@ function installTour() {
   window.addEventListener("blur", () => { if (scrub) pause(); });
   document.addEventListener("fullscreenchange", () => {
     if (dialog?.open && fullscreenButton) labelControl(fullscreenButton, t(document.fullscreenElement ? "exitFullscreen" : "fullscreen"), "fullscreen");
+    if (dialog?.open && !document.fullscreenElement) fullscreenButton?.focus({ preventScroll: true });
     alignViewport();
   });
   window.addEventListener("storage", (event) => {
@@ -2074,6 +2108,19 @@ function installTour() {
   });
   window.addEventListener("resize", alignViewport);
   document.addEventListener("visibilitychange", () => { if (document.hidden && dialog?.open) pause(); });
+  window.addEventListener("shadowplayer:searchstate", (event) => {
+    if (!dialog?.open) return;
+    if (event.detail.navigating) { close(); return; }
+    if (event.detail.open) {
+      const wasPlaying = playing && !scrub;
+      pause();
+      resumeAfterSearch = wasPlaying;
+    } else {
+      const shouldResume = resumeAfterSearch && !event.detail.navigating && !document.hidden && !failed && position < total;
+      resumeAfterSearch = false;
+      if (shouldResume) play();
+    }
+  });
   reduced.addEventListener?.("change", () => { if (dialog?.open) updateCamera(true); });
   window.addEventListener("shadowplayer:localechange", () => {
     if (!localeResolved) captionLocale = getLocale();

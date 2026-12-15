@@ -24,8 +24,8 @@ if (toggle && status) {
     const active = toggle.checked;
     document.querySelectorAll("button[data-help-guide]").forEach((button) => {
       const previous = disabledHelpTargets.get(button);
-      if (active && button.disabled && !previous) {
-        disabledHelpTargets.set(button, { ariaDisabled: button.getAttribute("aria-disabled") });
+      if (active && button.disabled) {
+        if (!previous) disabledHelpTargets.set(button, { ariaDisabled: button.getAttribute("aria-disabled") });
         button.disabled = false;
         button.removeAttribute("aria-disabled");
       } else if (!active && previous) {

@@ -26,7 +26,7 @@ const hasToken = (html, token) => {
 };
 
 // The published project is the only CSP source, including in sandboxed srcdoc.
-const moduleUrl = "https://kingsleyhk0323.github.io/ShadowPlayer/assets/tour.js?v=20261215-15";
+const moduleUrl = "https://kingsleyhk0323.github.io/ShadowPlayer/assets/tour.js?v=20261215-16";
 const trustedRoot = previewRoot(moduleUrl);
 assert.equal(trustedRoot?.href, "https://kingsleyhk0323.github.io/ShadowPlayer/");
 for (const url of [
@@ -131,8 +131,8 @@ const svgLabels = [];
 for (const scene of scenes) {
   assert.match(scene.path, /^(?:[a-z-]+\/)?[a-z-]+\.html$/);
   const html = await read(scene.path);
-  assert.equal((html.match(/assets\/tour\.js\?v=20261215-15/g) || []).length, 1, scene.path);
-  assert.equal((html.match(/assets\/tour\.css\?v=20261215-15/g) || []).length, 1, scene.path);
+  assert.equal((html.match(/assets\/tour\.js\?v=20261215-16/g) || []).length, 1, scene.path);
+  assert.equal((html.match(/assets\/tour\.css\?v=20261215-16/g) || []).length, 1, scene.path);
   for (const selector of cameraTargets(scene)) {
     for (const token of selector.split(/\s+/)) assert.ok(hasToken(html, token), scene.path + " missing " + token);
   }
@@ -1261,7 +1261,7 @@ assert.ok(!/openLink\.(hidden|remove|href)/.test(failureSource));
 // Audio failures are localized, announced outside the stage, and canceled on user navigation.
 for (const locale of locales) assert.ok(strings.messages[locale].audioUnavailable?.trim(), locale);
 assert.match(source, /function cancelAudioStarts\(\)[\s\S]*?score\?\.pending[\s\S]*?music\?\.pending/);
-assert.match(source, /function pause\(cancelScrub = true\) \{\s*cancelAudioStarts\(\)/);
+assert.match(source, /function pause\(cancelScrub = true\) \{\s*resumeAfterSearch = false;\s*cancelAudioStarts\(\)/);
 assert.match(source, /function seek\(value\) \{\s*cancelAudioStarts\(\)/);
 assert.match(source, /if \(changed\) \{\s*cancelAudioStarts\(\)/);
 assert.match(source, /audioStatus\.setAttribute\("role", "status"\)/);
