@@ -1,4 +1,4 @@
-import { waitForTourAudio } from "./tour-score.mjs?v=20261215-2";
+import { waitForTourAudio } from "./tour-score.mjs?v=20261215-3";
 // Original, clock-addressable tour music. OpenAI-Codex_tour_music
 // Four 4/4 bars at 80 BPM occupy each 12-second scene.
 const chords = {
@@ -113,6 +113,8 @@ function valueAt(points, time) {
 
 export function createTourMusic({ createContext = () => new globalThis.AudioContext(), onChange = () => {}, timers = {} } = {}) {
   let context = null, enabled = false, pending = false, unavailable = false, generation = 0, run = null, stalled = null, activation = null;
+  let volume = 1, duck = 1;
+  const mixGain = () => TOUR_MUSIC_GAIN * volume * duck;
   const owners = new Set();
   const notify = () => onChange(enabled, pending, unavailable);
   function releaseBus(owner) {
@@ -135,7 +137,7 @@ export function createTourMusic({ createContext = () => new globalThis.AudioCont
     const now = context.currentTime;
     try {
       old.bus.gain.cancelScheduledValues(now);
-      old.bus.gain.setValueAtTime(TOUR_MUSIC_GAIN * Math.min(1, (now - old.started) / 0.045), now);
+      old.bus.gain.setValueAtTime(mixGain() * Math.min(1, (now - old.started) / 0.045), now);
       old.bus.gain.linearRampToValueAtTime(0, now + 0.035);
     } catch {}
     for (const voice of [...old.voices]) {
@@ -227,7 +229,7 @@ export function createTourMusic({ createContext = () => new globalThis.AudioCont
       throw error;
     }
   }
-  function sync({ position, playing, visible = true, seeking = false, ready = true }) {
+  function sync({ position, playing, visible = true, seeking = false, ready = true, rate = 1 }) {
     if (!enabled) return;
     if (context?.state !== 'running') { disable(true); return; }
     if (!playing || !visible || seeking || !ready || !Number.isFinite(position) || position < 0 || position >= 348000) {
@@ -235,6 +237,7 @@ export function createTourMusic({ createContext = () => new globalThis.AudioCont
       return;
     }
     try {
+      rate = Math.max(.75, Math.min(2, Number(rate) || 1));
       const now = context.currentTime, time = position / 1000;
       if (stalled === position) return;
       stalled = null;
@@ -244,28 +247,39 @@ export function createTourMusic({ createContext = () => new globalThis.AudioCont
         return;
       }
       if (run && (position < run.position ||
-          Math.abs((now - run.anchor) - time) > 0.12)) retire();
+          run.rate !== rate || Math.abs((now - run.anchor) * rate - time) > 0.12 * rate)) retire();
       if (!run) {
         const bus = context.createGain();
         bus.gain.setValueAtTime(0, now);
-        bus.gain.linearRampToValueAtTime(TOUR_MUSIC_GAIN, now + 0.045);
+        bus.gain.linearRampToValueAtTime(mixGain(), now + 0.045);
         bus.connect(context.destination);
         let next = 0;
         while (next < events.length && events[next].at + events[next].duration <= position) next++;
-        run = { bus, voices: new Set(), anchor: now - time, started: now, lastProgress: now, position, next };
+        run = { bus, voices: new Set(), anchor: now - time / rate, rate, started: now, lastProgress: now, position, next };
         owners.add(run);
       }
       if (position > run.position) run.lastProgress = now;
       run.position = position;
       // Schedule only the next 200 ms. Scene boundaries do not reset the clock.
-      while (run.next < events.length && events[run.next].at / 1000 < time + 0.2) {
+      while (run.next < events.length && events[run.next].at / 1000 < time + 0.2 * rate) {
         const event = events[run.next++];
-        const at = event.at / 1000, end = (event.at + event.duration) / 1000;
+        const at = event.at / 1000 / rate, end = (event.at + event.duration) / 1000 / rate;
         const start = Math.max(now, run.anchor + at);
         const elapsed = Math.max(0, start - (run.anchor + at));
-        if (start < run.anchor + end) schedule(run, event, start, elapsed);
+        if (start < run.anchor + end) schedule(run, { ...event, duration: event.duration / rate }, start, elapsed);
       }
     } catch { disable(true); }
   }
-  return { enable, disable, silence, sync, get enabled() { return enabled; }, get pending() { return pending; } };
+  function setMix(level = 1, narration = false) {
+    volume = Math.max(0, Math.min(1, Number(level) || 0));
+    duck = narration ? .28 : 1;
+    if (run && context) {
+      const now = context.currentTime;
+      try {
+        run.bus.gain.cancelScheduledValues(now);
+        run.bus.gain.setTargetAtTime(mixGain(), now, .045);
+      } catch {}
+    }
+  }
+  return { enable, disable, silence, sync, setMix, get enabled() { return enabled; }, get pending() { return pending; } };
 }

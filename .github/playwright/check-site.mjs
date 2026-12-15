@@ -400,7 +400,11 @@ async function inspectTour(page, engine, route, viewport) {
         const rect = (selector) => dialog?.querySelector(selector)?.getBoundingClientRect();
         const stage = rect(".tour-stage"), story = rect(".tour-story");
         const caption = rect(".tour-caption"), link = rect("[data-tour-open]");
-        const controls = [...(dialog?.querySelectorAll(".tour-button, .tour-select, .tour-range") || [])];
+        // OpenAI-Codex
+        const controls = [...(dialog?.querySelectorAll(
+          ".tour-header-actions > .tour-button, .tour-header-actions > .tour-settings > summary.tour-button, " +
+          ".tour-controls .tour-button, .tour-controls .tour-select, .tour-controls .tour-range, .tour-stage > .tour-stage-toggle"
+        ) || [])];
         const frame = dialog?.querySelector("iframe[data-tour-preview]");
         const focus = frame?.contentDocument?.querySelector("[data-tour-focus]")?.getBoundingClientRect();
         const visible = (r) => r && r.width > 0 && r.height > 0 &&
@@ -409,12 +413,48 @@ async function inspectTour(page, engine, route, viewport) {
           visible(stage) && stage.height >= 110 && visible(story) &&
           (stage.right <= story.left || story.right <= stage.left) &&
           visible(caption) && caption.height >= 40 && visible(link) && link.height >= 44 &&
-          controls.length >= 6 && controls.every((node) => {
+          controls.length === 12 && controls.every((node) => {
             const r = node.getBoundingClientRect();
-            return visible(r) && r.height >= 44;
+            const style = getComputedStyle(node);
+            return style.display !== "none" && style.visibility !== "hidden" &&
+              visible(r) && r.width >= 44 && r.height >= 44;
           }) && focus && focus.bottom > 0 && focus.top < frame.contentWindow.innerHeight;
       }, null, { timeout: 4000 });
       probe(engine, route, viewport, category, true, "Landscape tour controls or preview are clipped.");
+      // OpenAI-Codex
+      const settings = dialog.locator(".tour-header-actions > .tour-settings");
+      const summary = settings.locator(":scope > summary");
+      const panel = settings.locator(".tour-settings-panel");
+      await summary.click({ timeout: 3000 });
+      await panel.waitFor({ state: "visible", timeout: 3000 });
+      const panelLayout = await panel.evaluate((node) => {
+        const r = node.getBoundingClientRect();
+        const previous = node.scrollTop;
+        node.scrollTop = node.scrollHeight;
+        const scrolls = node.scrollTop > 0;
+        node.scrollTop = previous;
+        return { inView: r.width > 0 && r.height > 0 && r.left >= 0 && r.top >= 0 &&
+          r.right <= innerWidth && r.bottom <= innerHeight, scrolls };
+      });
+      if (!panelLayout.inView || !panelLayout.scrolls) throw new Error("Landscape settings panel is clipped or cannot scroll.");
+      const format = panel.locator(".tour-setting > select.tour-select").first();
+      await format.scrollIntoViewIfNeeded();
+      const formatReady = await format.evaluate((node) => {
+        const r = node.getBoundingClientRect();
+        const panelRect = node.closest(".tour-settings-panel").getBoundingClientRect();
+        return r.width >= 44 && r.height >= 44 && r.top >= panelRect.top && r.bottom <= panelRect.bottom &&
+          [...node.options].map((option) => option.value).join(",") === "full,teaser,trailer";
+      });
+      if (!formatReady) throw new Error("Landscape format selector is clipped or missing options.");
+      const originalFormat = await format.inputValue();
+      const alternateFormat = originalFormat === "full" ? "teaser" : "full";
+      await format.selectOption(alternateFormat, { timeout: 3000 });
+      if (await format.inputValue() !== alternateFormat) throw new Error("Landscape format selection did not change.");
+      await format.selectOption(originalFormat, { timeout: 3000 });
+      if (await format.inputValue() !== originalFormat) throw new Error("Landscape format selection did not restore.");
+      await summary.click({ timeout: 3000 });
+      await panel.waitFor({ state: "hidden", timeout: 3000 });
+      if (await settings.evaluate((node) => node.open)) throw new Error("Landscape settings did not close.");
       await activity.idle();
     } finally {
       if (originalViewport) await page.setViewportSize(originalViewport);

@@ -40,6 +40,7 @@ export function waitForTourAudio(ctx, { setTimer = (fn, ms) => globalThis.setTim
 
 export function createTourScore({ createContext = () => new globalThis.AudioContext(), onChange = () => {}, timers = {} } = {}) {
   let context = null, enabled = false, pending = false, unavailable = false, generation = 0, previous = null, activation = null;
+  let volume = 1;
   const voices = new Set();
   const notify = () => onChange(enabled, pending, unavailable);
   function release(voice) {
@@ -98,7 +99,7 @@ export function createTourScore({ createContext = () => new globalThis.AudioCont
   }
   function chord(notes) {
     const ctx = context;
-    if (!ctx || ctx.state !== "running") return;
+    if (!ctx || ctx.state !== "running" || volume === 0) return;
     const now = ctx.currentTime;
     notes.forEach(([note, offset, duration, peak, attack, wave]) => {
       const osc = ctx.createOscillator(), gain = ctx.createGain();
@@ -108,7 +109,7 @@ export function createTourScore({ createContext = () => new globalThis.AudioCont
       osc.type = wave;
       osc.frequency.setValueAtTime(tones[note], start);
       gain.gain.setValueAtTime(0, start);
-      gain.gain.linearRampToValueAtTime(peak, start + attack);
+      gain.gain.linearRampToValueAtTime(peak * volume, start + attack);
       gain.gain.exponentialRampToValueAtTime(.0001, end);
       osc.connect(gain);
       gain.connect(ctx.destination);
@@ -117,7 +118,7 @@ export function createTourScore({ createContext = () => new globalThis.AudioCont
       osc.stop(end + .01);
     });
   }
-  function sync({ position, playing, visible = true, seeking = false, ready = true }) {
+  function sync({ position, playing, visible = true, seeking = false, ready = true, rate = 1 }) {
     if (!enabled || !playing || !visible || seeking || !ready || !Number.isFinite(position)) {
       silence();
       return;
@@ -126,10 +127,11 @@ export function createTourScore({ createContext = () => new globalThis.AudioCont
     const last = previous;
     previous = position;
     // A seek, stalled frame or resume never plays missed cues.
-    if (last === null || position <= last || position - last > 150) return;
+    rate = Math.max(.75, Math.min(2, Number(rate) || 1));
+    if (last === null || position <= last || position - last > 150 * rate) return;
     const cue = motifs.find(({ at }) => at > last && at <= position);
     if (!cue) return;
     try { chord(cue.notes); } catch { disable(true); }
   }
-  return { enable, disable, silence, sync, get enabled() { return enabled; }, get pending() { return pending; } };
+  return { enable, disable, silence, sync, setVolume(value) { volume = Math.max(0, Math.min(1, Number(value) || 0)); if (volume === 0) silence(); }, get enabled() { return enabled; }, get pending() { return pending; } };
 }

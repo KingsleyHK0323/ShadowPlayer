@@ -26,7 +26,7 @@ const hasToken = (html, token) => {
 };
 
 // The published project is the only CSP source, including in sandboxed srcdoc.
-const moduleUrl = "https://kingsleyhk0323.github.io/ShadowPlayer/assets/tour.js?v=20261215-13";
+const moduleUrl = "https://kingsleyhk0323.github.io/ShadowPlayer/assets/tour.js?v=20261215-14";
 const trustedRoot = previewRoot(moduleUrl);
 assert.equal(trustedRoot?.href, "https://kingsleyhk0323.github.io/ShadowPlayer/");
 for (const url of [
@@ -131,8 +131,8 @@ const svgLabels = [];
 for (const scene of scenes) {
   assert.match(scene.path, /^(?:[a-z-]+\/)?[a-z-]+\.html$/);
   const html = await read(scene.path);
-  assert.equal((html.match(/assets\/tour\.js\?v=20261215-13/g) || []).length, 1, scene.path);
-  assert.equal((html.match(/assets\/tour\.css\?v=20261215-13/g) || []).length, 1, scene.path);
+  assert.equal((html.match(/assets\/tour\.js\?v=20261215-14/g) || []).length, 1, scene.path);
+  assert.equal((html.match(/assets\/tour\.css\?v=20261215-14/g) || []).length, 1, scene.path);
   for (const selector of cameraTargets(scene)) {
     for (const token of selector.split(/\s+/)) assert.ok(hasToken(html, token), scene.path + " missing " + token);
   }
@@ -167,7 +167,10 @@ const source = await read("assets/tour.js");
 const illustrationSource = await read("assets/tour-illustration.mjs");
 assert.doesNotMatch(illustrationSource, /\b(?:fetch|setTimeout|setInterval|requestAnimationFrame)\s*\(|\b(?:window|document)\./);
 assert.match(source, /sandbox", "allow-same-origin"/);
-assert.doesNotMatch(source, /localStorage|sessionStorage|document\.cookie|sendBeacon|\.submit\(/);
+// Only the explicitly opted-in tour position may use local storage. OpenAI-Codex.
+assert.doesNotMatch(source, /sessionStorage|document\.cookie|sendBeacon|\.submit\(/);
+assert.equal((source.match(/window\.localStorage/g) || []).length, 3);
+assert.match(source, /if \(!rememberPosition \|\| \(!explicit && !positionTracking\)\) return false/);
 assert.match(source, /visibilitychange/);
 assert.match(source, /requests\.cancel\("pages"\)/);
 assert.match(source, /requests\.cancel\("locale"\)/);
@@ -779,7 +782,7 @@ for (const change of [{ open: false }, { failed: true }, { hidden: true }, { loc
 assert.match(source, /range\.addEventListener\("pointerdown"[\s\S]*?pause\(false\)/);
 assert.match(source, /"pointercancel"[\s\S]*?finishScrub\(event, true\)/);
 assert.match(source, /"blur"[\s\S]*?if \(scrub\) pause\(\)/);
-assert.match(source, /stage\.append\(screen, art, illustration, cinema, reticle, watermark, stageToggle, feedback\)/);
+assert.match(source, /stage\.append\(screen, art, illustration, cinema, cinemaStage, reticle, watermark, stageToggle, feedback\)/);
 assert.match(source, /openLink\.href = tourPageLink\(scenes\[index\]\.path, locale, root, location\.href\)/);
 assert.match(css, /\.tour-stage-toggle \{[\s\S]*?inset: 0/);
 assert.match(css, /\.tour-chapter-mark/);

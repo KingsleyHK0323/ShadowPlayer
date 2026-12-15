@@ -3,10 +3,13 @@ import { scenes, sceneDuration, cameraTargets, chapterStarts, sceneAt, advancePo
 import { filmAt, filmArtwork, framingPlan, visualBudget, paintFilm, cinemaCue, illustrationLayout, cameraMotion, cameraTransform, closingOpacity, teachMotion, teachGuideMotion, comparisonMotion, packageFrame } from "./tour-film.mjs?v=20261215-8";
 import { createCinema, paintCinema } from "./tour-cinema.mjs?v=20261215-1";
 import { createIllustration, paintIllustration } from "./tour-illustration.mjs?v=20261215-1";
-import { createTourScore } from "./tour-score.mjs?v=20261215-2";
-import { createTourMusic } from "./tour-music.mjs?v=20261215-2";
+import { createTourScore } from "./tour-score.mjs?v=20261215-3";
+import { createTourMusic } from "./tour-music.mjs?v=20261215-3";
 import { paintScopeArt } from "./tour-scope-art.mjs?v=20261215-1";
 import { paintCompactSymbols } from "./tour-symbols.mjs?v=20261215-1";
+import { createTourCinema } from "./tour-cinema-shots.mjs?v=20261215-1";
+import { validFormat, editDuration, editToSource, sourceToEdit, editChapters, editSteps, advanceEdit, captionCues, webVtt, tourMomentUrl, readTourMoment, tourPositionKey, readSavedTour, writeSavedTour, clearSavedTour } from "./tour-edits.mjs?v=20261215-1";
+import { createTourNarration } from "./tour-narration.mjs?v=20261215-1";
 
 // Only the published project may supply preview resources or CSP sources.
 const projectUrl = "https://kingsleyhk0323.github.io/ShadowPlayer/";
@@ -68,8 +71,18 @@ export function resumeAfterScrub(scrub, state) {
     !state.localeLoading && state.position < state.total);
 }
 const root = previewRoot(import.meta.url);
-const version = "20261215-4";
+const version = "20261215-5";
 const chapterKeys = ["Overview", "Game Monitor", "Teach", "Imitate", "AI assist, optional", "Learning data", "Architecture"];
+// Small, original chapter illustrations stay available without loading a page. OpenAI-Codex.
+const chapterArt = [
+  [["M12 66H48L68 56H12zM111 60h36v9h-36z", "#234b58"], ["M29 55Q78 -6 130 52", "none"], ["M25 51l6-9 6 9zM124 48l6-9 6 9z", "#e9bc72"]],
+  [["M17 14h126v59H17z", "#234b58"], ["M25 24h75v40H25zM107 24h27v40h-27z", "#102a35"], ["M36 55l20-17 16 9 19-16", "none"]],
+  [["M16 17h128v51H16z", "#234b58"], ["M26 55Q66 6 128 46", "none"], ["M32 73h23v6H32zM69 73h23v6H69zM106 73h23v6h-23z", "#e9bc72"]],
+  [["M15 67h130v5H15z", "#234b58"], ["M24 60Q70 4 135 32", "none"], ["M24 60Q95 74 135 32", "none", "#e9bc72"], ["M129 26h12v12h-12z", "#e9bc72"]],
+  [["M17 19h52v48H17zM91 19h52v48H91z", "#234b58"], ["M29 43l10 10 18-22", "none"], ["M106 34l22 20m0-20-22 20", "none", "#e9bc72"]],
+  [["M14 25h39l8 8h37v36H14zM108 20h35v49h-35z", "#234b58"], ["M27 43h49m-49 9h35M118 32h15m-15 8h15m-15 8h15", "none"], ["M82 47h17m-7-7 7 7-7 7", "none", "#e9bc72"]],
+  [["M15 21h37v46H15zM63 21h37v46H63zM111 21h34v46h-34z", "#234b58"], ["M23 33h21m-21 9h21m-21 9h14M71 33h21m-21 9h21m-21 9h14", "none"], ["M119 46l6 6 12-17", "none", "#e9bc72"]]
+];
 const fallbackOpening = ["Can a shadow learn your jump?", "Watch how it lands.", "An illustrated preview of ShadowPlayer."];
 const controlKeys = ["Play replay", "Pause replay", "Previous step", "Next step", "Reset replay"];
 const normalize = (value) => (value || "").replace(/\s+/g, " ").trim();
@@ -87,6 +100,7 @@ const fallback = {
   watch: "Watch tour", title: "ShadowPlayer tour", open: "Open this page",
   loading: "Loading preview", unavailable: "Preview unavailable. Open the page to explore it.",
   chapter: "Chapter", progress: "Tour progress", exit: "Exit tour", filmSound: "Action sounds", backgroundMusic: "Background music", audioUnavailable: "Audio unavailable. Try again.",
+  formatLabel: "Tour version", formatFull: "Full tour", formatTeaser: "Teaser", formatTrailer: "Trailer", playbackSpeed: "Playback speed", volume: "Volume", captions: "Captions", narration: "Narration", narrationUnavailable: "No local voice is available. Captions remain on.", fullscreen: "Enter full screen", exitFullscreen: "Exit full screen", fullscreenUnavailable: "Full screen is unavailable.", chapterPreviews: "Chapter previews", resumeTour: "Resume tour", restartTour: "Start over", momentLink: "Link to this moment", exportCaptions: "Download captions", captionLanguage: "Caption language", rememberPosition: "Remember tour position on this device",
   story1: "Want to reuse your own play? Demonstrate it once, review the actions step by step, and choose what to keep. AI is optional and you decide what to observe.",
   story2: "Start at Home to choose a workspace or try a preview. In Game Monitor, you decide what to observe and when to stop.",
   story3: "Teach breaks a demonstration into actions that can be inspected before reuse.",
@@ -635,6 +649,10 @@ function installTour() {
   let caption, sceneTitle, chapterSelect, range, timeLabel, playButton, openLink, routeLink, status;
   let stageToggle, feedback, scrub = null, pendingNoticeTimer = 0;
   let score, soundButton, music, musicButton, audioStatus, audioErrors, waitingForIntro = false;
+  let cinemaShots, narration, settings, formatSelect, speedSelect, volumeInput, captionsInput, narrationInput, captionSelect;
+  let fullscreenButton, resumeButton, momentLink, exportButton, previewList, audioNotice;
+  let cut = "full", speed = 1, volume = 1, captionsOn = true, captionLocale = locale, narrationSpeaking = false;
+  let savedPosition = null, initialRequest = null, lastSave = 0, rememberPosition = false, rememberInput, positionTracking = false;
   let activeIndex = -1, filmCopy = {};
   let cameraBox = null, stageSize = { width: 0, height: 0 }, screenSize = { width: 0, height: 0 };
   let illustrationSize = { width: 0, height: 0 };
@@ -680,6 +698,7 @@ function installTour() {
     musicOff: "M9 17V5l11-2v12M9 8l11-2M5 21l16-16M5 17a3 3 0 1 0 0 6 3 3 0 0 0 0-6z",
     musicOn: "M9 17V5l11-2v12M9 8l11-2M5 17a3 3 0 1 0 0 6 3 3 0 0 0 0-6zM16 15a3 3 0 1 0 0 6 3 3 0 0 0 0-6z",
     muted: "M4 9h4l5-4v14l-5-4H4zM17 9l5 6m0-6l-5 6",
+    settings: "M4 7h16M4 17h16M8 4v6m8 4v6", fullscreen: "M9 4H4v5m11-5h5v5M4 15v5h5m11-5v5h-5",
     sound: "M4 9h4l5-4v14l-5-4H4zM16 9a4 4 0 0 1 0 6m2-9a8 8 0 0 1 0 12"
   };
   function labelControl(node, label, icon) {
@@ -707,6 +726,19 @@ function installTour() {
     const seconds = Math.floor(ms / 1000);
     return Math.floor(seconds / 60) + ":" + String(seconds % 60).padStart(2, "0");
   }
+  function getSavedPosition() {
+    try { return readSavedTour(window.localStorage); } catch { return null; }
+  }
+  function savePosition(explicit = false) {
+    if (!rememberPosition || (!explicit && !positionTracking)) return false;
+    try {
+      // A record removed in another tab must not be recreated by playback.
+      if (!explicit && !getSavedPosition()) { rememberPosition = false; if (rememberInput) rememberInput.checked = false; return false; }
+      const ok = writeSavedTour(window.localStorage, cut, sourceToEdit(position, cut));
+      if (!ok) { rememberPosition = false; if (rememberInput) rememberInput.checked = false; }
+      return ok;
+    } catch { rememberPosition = false; if (rememberInput) rememberInput.checked = false; return false; }
+  }
   function updateControls() {
     if (!dialog) return;
     dialog.dataset.tourPlaying = String(playing);
@@ -716,15 +748,19 @@ function installTour() {
     if (stageToggle) labelControl(stageToggle, playLabel, playIcon);
     const previous = dialog.querySelector("[data-tour-previous]");
     const next = dialog.querySelector("[data-tour-action=next]");
-    previous?.setAttribute("aria-disabled", String(sceneIndex <= 0));
-    next?.setAttribute("aria-disabled", String(sceneIndex >= scenes.length - 1));
+    const steps = editSteps(cut), stepIndex = steps.findLastIndex((time) => time <= position);
+    previous?.setAttribute("aria-disabled", String(stepIndex <= 0 && position === 0));
+    next?.setAttribute("aria-disabled", String(stepIndex >= steps.length - 1));
     if (routeLink) routeLink.hidden = position < total - 5000;
-    range.value = String(Math.floor(position));
-    range.style.setProperty("--tour-progress", (100 * position / total) + "%");
-    range.setAttribute("aria-valuetext", clock(position) + " / " + clock(total));
-    const time = clock(position) + " / " + clock(total);
+    const elapsed = sourceToEdit(position, cut), duration = editDuration(cut);
+    range.max = String(duration);
+    range.value = String(Math.floor(elapsed));
+    range.style.setProperty("--tour-progress", (100 * elapsed / duration) + "%");
+    range.setAttribute("aria-valuetext", clock(elapsed) + " / " + clock(duration));
+    const time = clock(elapsed) + " / " + clock(duration);
     if (timeLabel.textContent !== time) timeLabel.textContent = time;
-    chapterSelect.value = String(chapterStarts().filter((start) => start <= sceneIndex).at(-1) ?? 0);
+    chapterSelect.value = String(editChapters(cut).filter((item) => item.source <= position).at(-1)?.source ?? 0);
+    if (momentLink) momentLink.href = momentUrl(cut, elapsed, captionLocale);
     chapterSelect.title = chapterSelect.selectedOptions[0]?.textContent || "";
   }
   function cancelAudioStarts() {
@@ -746,11 +782,12 @@ function installTour() {
     cancelAnimationFrame(raf);
     score?.silence();
     music?.silence();
+    narration?.silence();
     updateControls();
   }
   function play() {
     if (scrub) return;
-    if (!ready && sceneIndex === 0 && position >= 9000) return;
+    if (!ready && sceneIndex === 0 && position >= 9000) { waitingForIntro = true; status.hidden = false; return; }
     if (failed) void renderScene();
     if (position >= total) {
       position = 0;
@@ -768,7 +805,10 @@ function installTour() {
     if (document.hidden) { pause(); return; }
     const canAdvance = ready || (sceneIndex === 0 && !failed && position < 9000);
     if (lastTick && canAdvance) {
-      position = advancePosition(position, now - lastTick, true, playing, document.hidden);
+      const before = position;
+      position = speed === 1 && cut === "full" ? advancePosition(position, now - lastTick, true, playing, document.hidden)
+        : advanceEdit(position, Math.min(100, Math.max(0, now - lastTick)) * speed, cut);
+      if (position - before > 250) { music?.silence(); score?.silence(); narration?.silence(); }
       if (!ready && sceneIndex === 0 && position >= 9000) {
         position = 9000;
         updateCamera();
@@ -784,11 +824,15 @@ function installTour() {
     if (index !== sceneIndex) renderScene();
     else updateCamera();
     music?.sync({ position, playing, visible: !document.hidden, seeking: Boolean(scrub),
-      ready: ready || Boolean(promoting?.loaded && promoting.index === index) });
+      ready: ready || Boolean(promoting?.loaded && promoting.index === index), rate: speed });
     score?.sync({ position, playing, visible: !document.hidden, seeking: Boolean(scrub),
-      ready: ready || (sceneIndex === 0 && !failed) });
+      ready: ready || (sceneIndex === 0 && !failed), rate: speed });
+    const cue = filmAt(position, reduced.matches).key;
+    narration?.sync({ text: filmCopy[captionLocale]?.[cue], key: captionLocale + ":" + cue, locale: captionLocale,
+      playing, visible: !document.hidden, seeking: Boolean(scrub), ready: ready && !failed, rate: speed });
+    if (rememberPosition && now - lastSave >= 5000) { savePosition(); lastSave = now; }
     updateControls();
-    if (position >= total) { pause(); return; }
+    if (position >= total) { pause(); savePosition(); return; }
     raf = requestAnimationFrame(tick);
   }
   function seek(value) {
@@ -796,17 +840,22 @@ function installTour() {
     waitingForIntro = false;
     music?.silence();
     score?.silence();
-    position = Math.max(0, Math.min(total, value));
+    narration?.silence();
+    positionTracking = true;
+    const bounded = Math.max(0, Math.min(total, Number(value) || 0));
+    position = editToSource(sourceToEdit(bounded, cut), cut);
     lastTick = 0;
     const index = sceneAt(position);
     if (openLink) openLink.href = tourPageLink(scenes[index].path, locale, root, location.href);
     if (index !== sceneIndex) renderScene();
     else updateCamera(true);
     updateControls();
+    savePosition();
   }
   function move(delta) {
-    const target = tourMoveTarget(sceneIndex, delta);
-    if (target !== null) seek(target);
+    const steps = editSteps(cut), current = steps.findLastIndex((time) => time <= position);
+    const target = steps[current + delta];
+    if (target !== undefined) seek(target);
   }
   // Only the inert copy is changed. These states mirror the existing guide illustrations.
   function updateArt(doc, step, state) {
@@ -1202,11 +1251,12 @@ function installTour() {
       state.kind === "teach" ? teachMotion(state.time, state.still).step : Math.min(2, state.shot);
     const targetKey = state.shot * 10 + step;
     const openingLine = opening ? strings[locale]?.[["openingA", "openingB", "openingC"][state.cue]] : "";
-    const line = filmCopy[locale]?.[state.key] || openingLine ||
-      (locale === "en" ? filmCopy.en?.[state.key] || (opening ? fallbackOpening[state.cue] : lastSummary) : "");
+    const line = filmCopy[captionLocale]?.[state.key] || (captionLocale === locale ? openingLine : "") ||
+      (captionLocale === "en" ? filmCopy.en?.[state.key] || (opening ? fallbackOpening[state.cue] : lastSummary) : "");
     const visibleLine = localeResolved ? line : "";
     const captionChanged = caption.textContent !== visibleLine;
     if (captionChanged) { caption.textContent = visibleLine; resetStoryScroll(); }
+    caption.hidden = !captionsOn;
 
     // Content changes can resize the stage even when the window does not.
     // Measure after text is applied, and only at a layout or shot boundary.
@@ -1216,12 +1266,15 @@ function installTour() {
     }
     const layoutKey = [state.index, state.shot, locale, stageSize.width, stageSize.height].join(":");
     let layout = compositionFallback === layoutKey ? "text" : illustrationLayout(state, stageSize.width, stageSize.height);
+    // Portrait boards use the full stage width above the illustrated lower band.
+    if ((state.index === 9 || state.index === 13) && stageSize.width <= 600 && stageSize.height >= 340) layout = "text";
     if (stage.dataset.composition !== layout) {
       stage.dataset.composition = layout;
       illustration.hidden = layout === "text";
       changed = true;
     }
     const boardWide = useWideBoard(state.index, layout, stageSize.width, stageSize.height);
+    stage.toggleAttribute("data-board-cinematic", boardWide && stageSize.height >= 420);
     if (stage.hasAttribute("data-board-wide") !== boardWide) {
       stage.toggleAttribute("data-board-wide", boardWide);
       changed = true;
@@ -1244,6 +1297,7 @@ function installTour() {
       t: bridge.t, still: state.still, width: stageSize.width, height: stageSize.height
     });
     if (layout !== "text") paintIllustration(illustration, { ...state, ...illustrationSize });
+    cinemaShots?.render({ position, reducedMotion: reduced.matches, language: locale, short: cut !== "full" });
     // The source nodes carry their own focus outline, so it follows reflow.
     reticle.hidden = true;
     if (!ready || !frame?.contentDocument || state.index !== activeIndex) return;
@@ -1458,6 +1512,7 @@ function installTour() {
     const scene = scenes[index];
     const token = ++generation;
     score?.silence();
+    narration?.silence();
     discardPending();
     if (warm && (warm.index !== index || warm.locale !== locale)) discardWarm();
     beginPending(index);
@@ -1514,10 +1569,17 @@ function installTour() {
   }
   function finish(instance) {
     if (dialog !== instance) return;
+    savePosition();
+    savedPosition = null;
+    if (document.fullscreenElement && instance.contains(document.fullscreenElement)) { try { void document.exitFullscreen().catch(() => {}); } catch {} }
     stageObserver?.disconnect();
     stageObserver = null;
     cancelAnimationFrame(resizeFrame);
     pause();
+    narration?.disable();
+    narration = null;
+    cinemaShots?.destroy();
+    cinemaShots = null;
     score?.disable();
     score = null;
     music?.disable();
@@ -1541,6 +1603,31 @@ function installTour() {
     if (instance.open) instance.close();
     finish(instance);
   }
+  const momentUrl = (format, elapsed, language) => tourMomentUrl(root, format, elapsed, language);
+  function rebuildChapters() {
+    if (!chapterSelect || !previewList || !marks) return;
+    chapterSelect.replaceChildren(); previewList.replaceChildren(); marks.replaceChildren();
+    for (const item of editChapters(cut)) {
+      const label = t("chapter") + " " + item.chapter + " · " + t(chapterKeys[item.chapter - 1]);
+      const option = element("option", "", label); option.value = String(item.source); chapterSelect.append(option);
+      const mark = element("span", "tour-chapter-mark");
+      mark.style.insetInlineStart = (100 * item.time / editDuration(cut)) + "%"; marks.append(mark);
+      const preview = button("", () => { seek(item.source); settings.open = false; chapterSelect.focus(); });
+      preview.classList.add("tour-preview");
+      const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+      svg.setAttribute("viewBox", "0 0 160 88"); svg.setAttribute("aria-hidden", "true");
+      const background = document.createElementNS(svg.namespaceURI, "rect");
+      background.setAttribute("width", "160"); background.setAttribute("height", "88");
+      background.setAttribute("rx", "6"); background.setAttribute("fill", "#10232e"); svg.append(background);
+      for (const [d, fill, stroke = "#74e1e6"] of chapterArt[item.chapter - 1]) {
+        const path = document.createElementNS(svg.namespaceURI, "path");
+        path.setAttribute("d", d); path.setAttribute("fill", fill); path.setAttribute("stroke", stroke);
+        path.setAttribute("stroke-width", "2.5"); path.setAttribute("stroke-linejoin", "round"); svg.append(path);
+      }
+      preview.append(svg, element("span", "", label)); previewList.append(preview);
+    }
+    updateControls();
+  }
   function buildDialog() {
     dialog = element("dialog", "tour-dialog");
     dialog.setAttribute("aria-labelledby", "tour-title");
@@ -1551,6 +1638,8 @@ function installTour() {
     const exit = control(t("exit"), "exit", () => close());
     exit.dataset.tourExit = "";
     const headerActions = element("div", "tour-header-actions");
+    dialog.lang = locale;
+    dialog.dir = locale === "ar" ? "rtl" : "ltr";
     const soundInstance = dialog;
     audioErrors = { score: false, music: false };
     audioStatus = element("p", "tour-audio-status");
@@ -1587,8 +1676,107 @@ function installTour() {
       audioErrors.music = unavailable;
       updateAudioStatus();
     } });
-    headerActions.append(musicButton, soundButton, exit);
-    header.append(title, headerActions, audioStatus);
+    fullscreenButton = control(t("fullscreen"), "fullscreen", () => {
+      let operation;
+      try { operation = document.fullscreenElement ? document.exitFullscreen?.() : dialog.requestFullscreen?.(); } catch {}
+      if (!operation) { audioNotice.textContent = t("fullscreenUnavailable"); audioNotice.hidden = false; return; }
+      Promise.resolve(operation).catch(() => {
+        if (dialog === soundInstance) { audioNotice.textContent = t("fullscreenUnavailable"); audioNotice.hidden = false; }
+      });
+    });
+    fullscreenButton.dataset.tourFullscreen = "";
+    audioNotice = element("p", "tour-audio-status");
+    audioNotice.setAttribute("role", "status"); audioNotice.hidden = true;
+    settings = element("details", "tour-settings");
+    const settingsSummary = element("summary", "tour-button tour-control");
+    labelControl(settingsSummary, t("formatLabel"), "settings");
+    const panel = element("div", "tour-settings-panel");
+    function field(label, input) {
+      const row = element("label", "tour-setting");
+      row.append(element("span", "tour-setting-label", label), input); panel.append(row); return row;
+    }
+    function select(values, current, change) {
+      const node = element("select", "tour-select");
+      for (const [value, label] of values) {
+        const option = element("option", "", label); option.value = String(value); node.append(option);
+      }
+      node.value = String(current); node.addEventListener("change", () => change(node.value)); return node;
+    }
+    formatSelect = select([["full", t("formatFull")], ["teaser", t("formatTeaser")], ["trailer", t("formatTrailer")]], cut, value => {
+      const wasPlaying = playing; pause(); cut = validFormat(value);
+      rebuildChapters(); seek(position);
+      if (wasPlaying && position < total && !failed && !document.hidden) play();
+    });
+    field(t("formatLabel"), formatSelect);
+    speedSelect = select([.75, 1, 1.25, 1.5, 2].map(v => [v, v + "×"]), speed, value => {
+      speed = Number(value); lastTick = 0; music?.silence(); score?.silence(); narration?.silence();
+    });
+    field(t("playbackSpeed"), speedSelect);
+    volumeInput = element("input", "tour-setting-range"); volumeInput.type = "range";
+    volumeInput.min = "0"; volumeInput.max = "100"; volumeInput.value = String(volume * 100);
+    volumeInput.addEventListener("input", () => {
+      volume = Number(volumeInput.value) / 100; score?.setVolume(volume);
+      music?.setMix(volume, narrationSpeaking); narration?.setVolume(volume);
+    });
+    field(t("volume"), volumeInput);
+    captionsInput = element("input", "tour-check"); captionsInput.type = "checkbox"; captionsInput.checked = captionsOn;
+    captionsInput.addEventListener("change", () => { captionsOn = captionsInput.checked; updateCamera(true); });
+    field(t("captions"), captionsInput);
+    const names = typeof Intl.DisplayNames === "function" ? new Intl.DisplayNames([locale], { type: "language" }) : null;
+    captionSelect = select([...tourLocales].map(code => [code, names?.of(code) || code]), captionLocale, value => {
+      if (!tourLocales.has(value)) return;
+      narration?.disable(); captionLocale = value; updateControls(); updateCamera(true);
+    });
+    field(t("captionLanguage"), captionSelect);
+    narrationInput = element("input", "tour-check"); narrationInput.type = "checkbox";
+    narration = createTourNarration({ onChange(enabled, unavailable, speaking) {
+      if (dialog !== soundInstance) return;
+      narrationSpeaking = speaking; narrationInput.checked = enabled; music?.setMix(volume, speaking);
+      if (unavailable) {
+        captionsOn = true; captionsInput.checked = true; caption.hidden = false;
+        audioNotice.textContent = t("narrationUnavailable"); audioNotice.hidden = false;
+      }
+    } });
+    narration.setVolume(volume);
+    narrationInput.addEventListener("change", () => {
+      audioNotice.hidden = true;
+      if (narrationInput.checked) narration.enable(captionLocale); else narration.disable();
+    });
+    field(t("narration"), narrationInput);
+    rememberInput = element("input", "tour-check"); rememberInput.type = "checkbox"; rememberInput.checked = rememberPosition;
+    rememberInput.addEventListener("change", () => {
+      rememberPosition = rememberInput.checked; positionTracking = rememberPosition;
+      if (rememberPosition) savePosition(true);
+      else { try { clearSavedTour(window.localStorage); } catch {} savedPosition = null; resumeButton.hidden = true; }
+      rememberInput.checked = rememberPosition;
+    });
+    field(t("rememberPosition"), rememberInput);
+    const previews = element("details", "tour-previews");
+    previews.append(element("summary", "", t("chapterPreviews")));
+    previewList = element("div", "tour-preview-list"); previews.append(previewList); panel.append(previews);
+    resumeButton = button(t("resumeTour"), () => {
+      if (!savedPosition || !rememberPosition) return;
+      const saved = savedPosition; cut = saved.cut; formatSelect.value = cut;
+      rebuildChapters(); seek(saved.position); settings.open = false; play();
+    });
+    resumeButton.hidden = !savedPosition || !rememberPosition;
+    panel.append(resumeButton);
+    momentLink = element("a", "tour-button tour-setting-link", t("momentLink"));
+    momentLink.href = momentUrl(cut, 0, captionLocale);
+    // Restore the explicit language after the site navigation handler localizes links.
+    const refreshMomentLink = () => { momentLink.href = momentUrl(cut, sourceToEdit(position, cut), captionLocale); };
+    momentLink.addEventListener("click", refreshMomentLink);
+    momentLink.addEventListener("auxclick", refreshMomentLink);
+    exportButton = button(t("exportCaptions"), () => {
+      const copy = filmCopy[captionLocale]; if (!copy) return;
+      const blob = new Blob([webVtt(captionCues(cut, copy))], { type: "text/vtt;charset=utf-8" });
+      const href = URL.createObjectURL(blob), link = element("a");
+      link.href = href; link.download = "shadowplayer-" + cut + "-" + captionLocale + ".vtt";
+      link.click(); setTimeout(() => URL.revokeObjectURL(href), 1000);
+    });
+    panel.append(momentLink, exportButton); settings.append(settingsSummary, panel);
+    headerActions.append(musicButton, soundButton, fullscreenButton, settings, exit);
+    header.append(title, headerActions, audioStatus, audioNotice);
     const body = element("div", "tour-body");
     stage = element("div", "tour-stage is-art");
     screen = element("div", "tour-screen");
@@ -1597,6 +1785,9 @@ function installTour() {
     const artSafe = element("div", "tour-art-safe");
     artSafe.setAttribute("aria-hidden", "true");
     art.append(artSafe);
+    const cinemaStage = element("div", "tour-cinema-shots");
+    cinemaStage.setAttribute("aria-hidden", "true");
+    cinemaShots = createTourCinema(cinemaStage);
     cinema = createCinema(document);
     cinema.hidden = true;
     illustration = createIllustration(document);
@@ -1624,7 +1815,7 @@ function installTour() {
     retry.classList.add("tour-retry");
     feedback = element("div", "tour-feedback");
     feedback.append(status);
-    stage.append(screen, art, illustration, cinema, reticle, watermark, stageToggle, feedback);
+    stage.append(screen, art, illustration, cinema, cinemaStage, reticle, watermark, stageToggle, feedback);
     // The artwork is painted after the dialog is attached.
     const story = element("section", "tour-story");
     sceneTitle = element("h3", "tour-chapter");
@@ -1671,14 +1862,9 @@ function installTour() {
     chapterSelect = element("select", "tour-select");
     chapterSelect.dataset.tourChapter = "";
     chapterSelect.setAttribute("aria-label", t("chapter"));
-    for (const start of chapterStarts()) {
-      const option = element("option", "", t("chapter") + " " + scenes[start].chapter + " · " + t(chapterKeys[scenes[start].chapter - 1]));
-      option.value = String(start);
-      chapterSelect.append(option);
-    }
     chapterSelect.addEventListener("change", () => {
       if (scrub) pause();
-      seek(Number(chapterSelect.value) * sceneDuration);
+      seek(Number(chapterSelect.value));
     });
     range = element("input", "tour-range");
     range.dataset.tourProgress = "";
@@ -1695,17 +1881,13 @@ function installTour() {
     range.addEventListener("lostpointercapture", (event) => {
       if (scrub?.id === event.pointerId) pause();
     });
-    range.addEventListener("input", () => seek(Number(range.value)));
+    range.addEventListener("input", () => seek(editToSource(Number(range.value), cut)));
     timeLabel = element("span", "tour-time");
     const timeline = element("div", "tour-timeline");
     const scrubber = element("div", "tour-scrubber");
-    const marks = element("div", "tour-chapter-marks");
+    marks = element("div", "tour-chapter-marks");
     marks.setAttribute("aria-hidden", "true");
-    for (const start of chapterStarts()) {
-      const mark = element("span", "tour-chapter-mark");
-      mark.style.insetInlineStart = (100 * start * sceneDuration / total) + "%";
-      marks.append(mark);
-    }
+
     scrubber.append(range, marks);
     timeline.append(scrubber, timeLabel);
     const actions = element("div", "tour-actions");
@@ -1721,6 +1903,7 @@ function installTour() {
         if (localeIncomplete) void refreshLocale(true);
       }));
     controls.append(chapterSelect, timeline, actions);
+    rebuildChapters();
     shell.append(header, body, controls);
     dialog.append(shell);
     document.body.append(dialog);
@@ -1731,7 +1914,7 @@ function installTour() {
       close(instance);
     }, { once: true });
     dialog.addEventListener("keydown", (event) => {
-      if (event.target.matches("input, select, button, a")) return;
+      if (event.target.matches("input, select, button, a, summary, textarea, [contenteditable]")) return;
       if (event.key === "ArrowRight" || event.key === "ArrowLeft") {
         event.preventDefault();
         move((event.key === "ArrowRight") !== (locale === "ar") ? 1 : -1);
@@ -1741,6 +1924,7 @@ function installTour() {
   function refreshLocaleView() {
     updateEntry();
     if (dialog?.open) {
+      dialog.lang = locale; dialog.dir = locale === "ar" ? "rtl" : "ltr";
       dialog.querySelector("#tour-title").textContent = t("title");
       labelControl(dialog.querySelector("[data-tour-exit]"), t("exit"), "exit");
       labelControl(soundButton, t("filmSound"), score?.enabled ? "sound" : "muted");
@@ -1754,10 +1938,15 @@ function installTour() {
       retry.textContent = t(retryKey());
       openLink.textContent = t("open");
       range.setAttribute("aria-label", t("progress"));
-      for (const option of chapterSelect.options) {
-        const chapter = scenes[Number(option.value)].chapter;
-        option.textContent = t("chapter") + " " + chapter + " · " + t(chapterKeys[chapter - 1]);
-      }
+      rebuildChapters();
+      labelControl(settings.querySelector("summary"), t("formatLabel"), "settings");
+      labelControl(fullscreenButton, t(document.fullscreenElement ? "exitFullscreen" : "fullscreen"), "fullscreen");
+      settings.querySelector(".tour-previews > summary").textContent = t("chapterPreviews");
+      const labels = ["formatLabel", "playbackSpeed", "volume", "captions", "captionLanguage", "narration", "rememberPosition"];
+      settings.querySelectorAll(".tour-setting-label").forEach((node, i) => { node.textContent = t(labels[i]); });
+      [t("formatFull"), t("formatTeaser"), t("formatTrailer")].forEach((label, i) => { formatSelect.options[i].textContent = label; });
+      resumeButton.textContent = t("resumeTour"); exportButton.textContent = t("exportCaptions"); momentLink.textContent = t("momentLink");
+      captionSelect.value = captionLocale;
       const buttons = dialog.querySelectorAll(".tour-actions button");
       [buttons[0], buttons[2], buttons[3]].forEach((node, i) =>
         labelControl(node, t([controlKeys[2], controlKeys[3], controlKeys[4]][i]), ["previous", "next", "reset"][i]));
@@ -1776,6 +1965,8 @@ function installTour() {
       cancelAudioStarts();
       if (audioErrors) { audioErrors.score = false; audioErrors.music = false; updateAudioStatus(); }
       dictionary = {}; policies = {};
+      if (narration?.enabled) narration.disable();
+      captionLocale = localeResolved ? next : "en";
     }
     locale = next;
     const current = locale;
@@ -1788,6 +1979,7 @@ function installTour() {
     const pendingPreview = Boolean(dialog?.open && (changed || startPreview || localeLoading));
     if (pendingPreview) {
       music?.silence();
+      narration?.silence();
       localeLoading = true;
       generation++;
       ready = false;
@@ -1822,7 +2014,15 @@ function installTour() {
   entry.addEventListener("click", () => {
     if (dialog?.open || typeof HTMLDialogElement === "undefined") return;
     opener = entry;
-    position = 0; sceneIndex = 0; activeIndex = -1; ready = false; failed = false;
+    cut = initialRequest?.format || "full";
+    position = initialRequest?.source || 0; initialRequest = null;
+    sceneIndex = sceneAt(position); activeIndex = -1; ready = false; failed = false;
+    const saved = getSavedPosition();
+    rememberPosition = Boolean(saved); lastSave = 0;
+    savedPosition = saved && saved.time > 0 && saved.time < editDuration(saved.format)
+      ? { cut: saved.format, position: editToSource(saved.time, saved.format) } : null;
+    positionTracking = !savedPosition;
+    speed = 1; volume = 1; captionsOn = true; captionLocale = locale; narrationSpeaking = false;
     buildDialog();
     dialog.showModal();
     if (typeof ResizeObserver === "function") {
@@ -1834,7 +2034,7 @@ function installTour() {
     playButton.focus();
     status.textContent = t("loading");
     status.hidden = true;
-    play();
+    if (position < total) play();
     void refreshLocale(true, true);
   });
   let resizeFrame = 0;
@@ -1861,11 +2061,30 @@ function installTour() {
   window.addEventListener("pointerup", (event) => finishScrub(event));
   window.addEventListener("pointercancel", (event) => finishScrub(event, true));
   window.addEventListener("blur", () => { if (scrub) pause(); });
+  document.addEventListener("fullscreenchange", () => {
+    if (dialog?.open && fullscreenButton) labelControl(fullscreenButton, t(document.fullscreenElement ? "exitFullscreen" : "fullscreen"), "fullscreen");
+    alignViewport();
+  });
+  window.addEventListener("storage", (event) => {
+    if ((event.key === tourPositionKey || event.key === null) && !getSavedPosition()) {
+      rememberPosition = false; savedPosition = null;
+      if (rememberInput) rememberInput.checked = false;
+      if (resumeButton) resumeButton.hidden = true;
+    }
+  });
   window.addEventListener("resize", alignViewport);
   document.addEventListener("visibilitychange", () => { if (document.hidden && dialog?.open) pause(); });
   reduced.addEventListener?.("change", () => { if (dialog?.open) updateCamera(true); });
-  window.addEventListener("shadowplayer:localechange", () => { localeResolved = true; void refreshLocale(Boolean(dialog?.open)); });
+  window.addEventListener("shadowplayer:localechange", () => {
+    if (!localeResolved) captionLocale = getLocale();
+    localeResolved = true; void refreshLocale(Boolean(dialog?.open));
+  });
   void refreshLocale();
+  const homePaths = [root.pathname, new URL("index.html", root).pathname];
+  if (window.top === window.self && homePaths.includes(location.pathname)) {
+    initialRequest = readTourMoment(location.search);
+    if (initialRequest) entry.click();
+  }
 }
 
 if (root && typeof document !== "undefined") {

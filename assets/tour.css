@@ -530,3 +530,67 @@ body[data-tour-feature-compact] .sim-visual[data-tour-focus] > figcaption {
   /* The final artwork replaces the illustration at the reduced-motion cut. */
   .tour-illustration svg { opacity: 1; }
 }
+
+/* Player settings and chapter artwork. OpenAI-Codex. */
+.tour-cinema-shots {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  overflow: hidden;
+  pointer-events: none;
+}
+.tour-stage.is-delayed .tour-cinema-shots,
+.tour-stage.is-failed .tour-cinema-shots { visibility: hidden; }
+.tour-settings { position: relative; }
+.tour-settings > summary { list-style: none; cursor: pointer; }
+.tour-settings > summary::-webkit-details-marker { display: none; }
+.tour-settings-panel {
+  position: fixed;
+  z-index: 10;
+  inset-block-start: 4.75rem;
+  inset-inline-end: .75rem;
+  box-sizing: border-box;
+  display: grid;
+  gap: .4rem;
+  inline-size: min(25rem, calc(100vw - 1.5rem));
+  max-block-size: calc(100dvh - 6rem);
+  overflow: auto;
+  padding: .75rem;
+  border: 1px solid #497078;
+  border-radius: .65rem;
+  background: #102326;
+  color: #e8f1f2;
+  box-shadow: 0 .5rem 2rem #0008;
+}
+.tour-setting {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(44px, 1fr);
+  align-items: center;
+  gap: .5rem;
+  min-block-size: 44px;
+  overflow-wrap: anywhere;
+}
+.tour-setting .tour-select, .tour-setting-range { min-inline-size: 0; inline-size: 100%; min-block-size: 44px; }
+.tour-check { justify-self: end; inline-size: 24px; block-size: 24px; accent-color: #50e3e6; }
+.tour-previews > summary, .tour-setting-link, .tour-settings-panel > button {
+  display: flex;
+  align-items: center;
+  min-block-size: 44px;
+  overflow-wrap: anywhere;
+}
+.tour-previews > summary { cursor: pointer; }
+.tour-preview-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(8rem, 100%), 1fr)); gap: .4rem; }
+.tour-preview { display: grid; justify-items: start; gap: .25rem; text-align: start; overflow-wrap: anywhere; }
+.tour-preview svg { inline-size: 100%; max-inline-size: 8rem; color: #8fecee; }
+@media (max-width: 480px) and (min-height: 520px) {
+  .tour-header-actions {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) repeat(3, 44px);
+  }
+  .tour-header-actions .tour-settings > summary { inline-size: 44px; padding: 0; }
+  .tour-header-actions .tour-settings .tour-control-label { display: none; }
+  .tour-header-actions [data-tour-fullscreen] .tour-control-label { display: none; }
+}
+@media (max-height: 500px) {
+  .tour-settings-panel { inset-block-start: 3.5rem; max-block-size: calc(100dvh - 4rem); }
+}
+.tour-stage[data-board-cinematic] .tour-screen { inset: 46px 0 42% 0; }
