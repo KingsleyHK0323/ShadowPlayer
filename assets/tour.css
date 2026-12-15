@@ -80,6 +80,17 @@ html:has(.tour-dialog[open]), body:has(.tour-dialog[open]) { overflow: hidden; }
 }
 .tour-header-actions { display: flex; align-items: center; gap: .4rem; flex: none; }
 .tour-header { justify-content: space-between; }
+/* Audio failures stay in the header, clear of the stage and controls. OpenAI-Codex. */
+.tour-header:has(.tour-audio-status:not([hidden])) { display: flex; flex-wrap: wrap; }
+.tour-audio-status {
+  flex: 1 0 100%;
+  min-inline-size: 0;
+  max-inline-size: 100%;
+  margin: 0;
+  color: #f6dba6;
+  font-size: .875rem;
+  overflow-wrap: anywhere;
+}
 .tour-title, .tour-chapter { margin: 0; line-height: 1.2; overflow-wrap: anywhere; }
 .tour-title { font-size: clamp(1rem, 2vw, 1.4rem); }
 .tour-body {

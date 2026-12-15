@@ -1,3 +1,4 @@
+import { waitForTourAudio } from "./tour-score.mjs?v=20261215-2";
 // Original, clock-addressable tour music. OpenAI-Codex_tour_music
 // Four 4/4 bars at 80 BPM occupy each 12-second scene.
 const chords = {
@@ -110,10 +111,10 @@ function valueAt(points, time) {
   return 0;
 }
 
-export function createTourMusic({ createContext = () => new globalThis.AudioContext(), onChange = () => {} } = {}) {
-  let context = null, enabled = false, pending = false, generation = 0, run = null, stalled = null;
+export function createTourMusic({ createContext = () => new globalThis.AudioContext(), onChange = () => {}, timers = {} } = {}) {
+  let context = null, enabled = false, pending = false, unavailable = false, generation = 0, run = null, stalled = null, activation = null;
   const owners = new Set();
-  const notify = () => onChange(enabled, pending);
+  const notify = () => onChange(enabled, pending, unavailable);
   function releaseBus(owner) {
     try { owner.bus.disconnect(); } catch {}
     owners.delete(owner);
@@ -143,8 +144,11 @@ export function createTourMusic({ createContext = () => new globalThis.AudioCont
     if (!old.voices.size) releaseBus(old);
   }
   function silence() { stalled = null; retire(); }
-  function disable() {
+  function disable(failed = false) {
     generation++;
+    activation?.cancel();
+    activation = null;
+    unavailable = failed;
     enabled = false;
     pending = false;
     retire();
@@ -158,19 +162,22 @@ export function createTourMusic({ createContext = () => new globalThis.AudioCont
     if (enabled || pending) return enabled;
     const token = ++generation;
     pending = true;
+    unavailable = false;
     notify();
     try {
       const ctx = createContext();
       context = ctx;
-      await ctx.resume();
+      activation = waitForTourAudio(ctx, timers);
+      const running = await activation.promise;
       if (token !== generation) return false;
-      if (ctx.state !== 'running') throw new Error('Audio unavailable');
+      activation = null;
+      if (!running) throw new Error('Audio unavailable');
       enabled = true;
       pending = false;
       notify();
       return true;
     } catch {
-      if (token === generation) disable();
+      if (token === generation) disable(true);
       return false;
     }
   }
@@ -222,7 +229,7 @@ export function createTourMusic({ createContext = () => new globalThis.AudioCont
   }
   function sync({ position, playing, visible = true, seeking = false, ready = true }) {
     if (!enabled) return;
-    if (context?.state !== 'running') { disable(); return; }
+    if (context?.state !== 'running') { disable(true); return; }
     if (!playing || !visible || seeking || !ready || !Number.isFinite(position) || position < 0 || position >= 348000) {
       silence();
       return;
@@ -258,7 +265,7 @@ export function createTourMusic({ createContext = () => new globalThis.AudioCont
         const elapsed = Math.max(0, start - (run.anchor + at));
         if (start < run.anchor + end) schedule(run, event, start, elapsed);
       }
-    } catch { disable(); }
+    } catch { disable(true); }
   }
   return { enable, disable, silence, sync, get enabled() { return enabled; }, get pending() { return pending; } };
 }

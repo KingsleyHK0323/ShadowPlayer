@@ -52,7 +52,7 @@ music.sync({ position: 0, playing: true });
 assert.equal(creates, 0);
 assert.equal(await music.enable(), true);
 assert.equal(creates, 1);
-assert.deepEqual(changes, [[false, true], [true, false]]);
+assert.deepEqual(changes, [[false, true, false], [true, false, false]]);
 music.sync({ position: 0, playing: true });
 assert.ok(audio.oscillators.length > 0);
 assert.ok(audio.oscillators.every(n => n.type === 'sine'));
@@ -106,3 +106,63 @@ await interrupted.enable(); suspended.state = 'suspended';
 interrupted.sync({ position: 0, playing: true });
 assert.equal(interrupted.enabled, false);
 console.log(`Tour music regressions passed (${score.length} notes, conservative peak ${ (peak * gain).toFixed(3) }).`);
+
+// Both independent controls must settle even when the browser never resolves resume().
+const { createTourScore } = await import("../assets/tour-score.mjs");
+function timers() {
+  let id = 0;
+  const tasks = new Map();
+  return { tasks, setTimer(fn, ms) { assert.equal(ms, 4000); tasks.set(++id, fn); return id; },
+    clearTimer(key) { tasks.delete(key); }, expire() { for (const fn of [...tasks.values()]) fn(); } };
+}
+function activationContext() {
+  let resolve, reject;
+  const ctx = { state: "suspended", closes: 0, resumes: 0,
+    resume() { this.resumes++; return new Promise((a, b) => { resolve = a; reject = b; }); },
+    close() { this.closes++; this.state = "closed"; return Promise.resolve(); } };
+  return { ctx, succeed() { ctx.state = "running"; resolve(); }, reject() { reject(Error("Denied")); } };
+}
+for (const factory of [createTourMusic, createTourScore]) {
+  const clock = timers(), first = activationContext(), second = activationContext(), changes = [];
+  const contexts = [first.ctx, second.ctx];
+  const audio = factory({ timers: clock, createContext: () => contexts.shift(), onChange: (...state) => changes.push(state) });
+  const timeout = audio.enable();
+  assert.equal(audio.pending, true);
+  assert.equal(first.ctx.resumes, 1, "resume starts in the activation call");
+  clock.expire();
+  assert.equal(await timeout, false);
+  assert.deepEqual(changes.at(-1), [false, false, true]);
+  assert.equal(first.ctx.closes, 1);
+  assert.equal(clock.tasks.size, 0);
+  const retry = audio.enable();
+  first.succeed(); // An obsolete browser reply cannot enable or clear the new attempt.
+  await Promise.resolve();
+  assert.equal(audio.pending, true);
+  second.succeed();
+  assert.equal(await retry, true);
+  assert.deepEqual(changes.at(-1), [true, false, false]);
+  audio.disable();
+  assert.equal(clock.tasks.size, 0);
+
+  const denied = activationContext(), rejected = factory({ timers: clock, createContext: () => denied.ctx });
+  const attempt = rejected.enable(); denied.reject();
+  assert.equal(await attempt, false);
+  assert.equal(denied.ctx.closes, 1);
+  const canceled = activationContext(), states = [];
+  const cancel = factory({ timers: clock, createContext: () => canceled.ctx, onChange: (...v) => states.push(v) });
+  const pending = cancel.enable(); cancel.disable(); canceled.succeed();
+  assert.equal(await pending, false);
+  assert.deepEqual(states.at(-1), [false, false, false]);
+  assert.equal(clock.tasks.size, 0);
+}
+// A failing music attempt leaves the sound control's separate context untouched.
+const musicClock = timers(), soundClock = timers(), musicContext = activationContext(), soundContext = activationContext();
+const isolatedMusic = createTourMusic({ timers: musicClock, createContext: () => musicContext.ctx });
+const isolatedSound = createTourScore({ timers: soundClock, createContext: () => soundContext.ctx });
+const musicStart = isolatedMusic.enable(), soundStart = isolatedSound.enable();
+musicClock.expire(); soundContext.succeed();
+assert.equal(await musicStart, false);
+assert.equal(await soundStart, true);
+assert.equal(isolatedSound.enabled, true);
+assert.equal(soundContext.ctx.closes, 0);
+isolatedSound.disable(); isolatedMusic.disable();

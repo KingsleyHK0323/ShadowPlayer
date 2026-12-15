@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Validate real AudioContext timing, audio controls, closing links and offline music in a separate hosted three-engine check using a PulseAudio null sink on Ubuntu. <!-- OpenAI-Codex -->
+
+- Bound each tour audio startup to four seconds. Cancel pending starts on pause, seek, language change or exit, and show a localized retry notice when audio is unavailable. <!-- OpenAI-Codex -->
+
 - Add an independent, opt-in synthesized background track and keep action sounds separate. Restore playback after a slow opening preview only when playback was still intended. Guard navigation at the ends, link the closing artwork to the route demonstration, and give narrow portrait Teach and Imitate boards more room. <!-- OpenAI-Codex -->
 
 - Align session controls, editor and export content in a shared tour column on larger frames. Center the Teach sequence below its scene and retain compact layouts on short screens. <!-- OpenAI-Codex -->

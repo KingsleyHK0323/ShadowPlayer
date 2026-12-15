@@ -3,8 +3,8 @@ import { scenes, sceneDuration, cameraTargets, chapterStarts, sceneAt, advancePo
 import { filmAt, filmArtwork, framingPlan, visualBudget, paintFilm, cinemaCue, illustrationLayout, cameraMotion, cameraTransform, closingOpacity, teachMotion, teachGuideMotion, comparisonMotion, packageFrame } from "./tour-film.mjs?v=20261215-8";
 import { createCinema, paintCinema } from "./tour-cinema.mjs?v=20261215-1";
 import { createIllustration, paintIllustration } from "./tour-illustration.mjs?v=20261215-1";
-import { createTourScore } from "./tour-score.mjs?v=20261215-1";
-import { createTourMusic } from "./tour-music.mjs?v=20261215-1";
+import { createTourScore } from "./tour-score.mjs?v=20261215-2";
+import { createTourMusic } from "./tour-music.mjs?v=20261215-2";
 import { paintScopeArt } from "./tour-scope-art.mjs?v=20261215-1";
 import { paintCompactSymbols } from "./tour-symbols.mjs?v=20261215-1";
 
@@ -68,7 +68,7 @@ export function resumeAfterScrub(scrub, state) {
     !state.localeLoading && state.position < state.total);
 }
 const root = previewRoot(import.meta.url);
-const version = "20261215-3";
+const version = "20261215-4";
 const chapterKeys = ["Overview", "Game Monitor", "Teach", "Imitate", "AI assist, optional", "Learning data", "Architecture"];
 const fallbackOpening = ["Can a shadow learn your jump?", "Watch how it lands.", "An illustrated preview of ShadowPlayer."];
 const controlKeys = ["Play replay", "Pause replay", "Previous step", "Next step", "Reset replay"];
@@ -86,7 +86,7 @@ const getLocale = () => {
 const fallback = {
   watch: "Watch tour", title: "ShadowPlayer tour", open: "Open this page",
   loading: "Loading preview", unavailable: "Preview unavailable. Open the page to explore it.",
-  chapter: "Chapter", progress: "Tour progress", exit: "Exit tour", filmSound: "Action sounds", backgroundMusic: "Background music",
+  chapter: "Chapter", progress: "Tour progress", exit: "Exit tour", filmSound: "Action sounds", backgroundMusic: "Background music", audioUnavailable: "Audio unavailable. Try again.",
   story1: "Want to reuse your own play? Demonstrate it once, review the actions step by step, and choose what to keep. AI is optional and you decide what to observe.",
   story2: "Start at Home to choose a workspace or try a preview. In Game Monitor, you decide what to observe and when to stop.",
   story3: "Teach breaks a demonstration into actions that can be inspected before reuse.",
@@ -634,7 +634,7 @@ function installTour() {
   let dialog, opener, frame, stage, screen, art, cinema, illustration, reticle, retry;
   let caption, sceneTitle, chapterSelect, range, timeLabel, playButton, openLink, routeLink, status;
   let stageToggle, feedback, scrub = null, pendingNoticeTimer = 0;
-  let score, soundButton, music, musicButton, waitingForIntro = false;
+  let score, soundButton, music, musicButton, audioStatus, audioErrors, waitingForIntro = false;
   let activeIndex = -1, filmCopy = {};
   let cameraBox = null, stageSize = { width: 0, height: 0 }, screenSize = { width: 0, height: 0 };
   let illustrationSize = { width: 0, height: 0 };
@@ -727,7 +727,18 @@ function installTour() {
     chapterSelect.value = String(chapterStarts().filter((start) => start <= sceneIndex).at(-1) ?? 0);
     chapterSelect.title = chapterSelect.selectedOptions[0]?.textContent || "";
   }
+  function cancelAudioStarts() {
+    if (score?.pending) score.disable();
+    if (music?.pending) music.disable();
+  }
+  function updateAudioStatus() {
+    if (!audioStatus) return;
+    const names = [audioErrors?.music && t("backgroundMusic"), audioErrors?.score && t("filmSound")].filter(Boolean);
+    audioStatus.textContent = names.length ? names.join(" · ") + " — " + t("audioUnavailable") : "";
+    audioStatus.hidden = !names.length;
+  }
   function pause(cancelScrub = true) {
+    cancelAudioStarts();
     if (cancelScrub) scrub = null;
     waitingForIntro = false;
     playing = false;
@@ -781,6 +792,7 @@ function installTour() {
     raf = requestAnimationFrame(tick);
   }
   function seek(value) {
+    cancelAudioStarts();
     waitingForIntro = false;
     music?.silence();
     score?.silence();
@@ -1540,6 +1552,11 @@ function installTour() {
     exit.dataset.tourExit = "";
     const headerActions = element("div", "tour-header-actions");
     const soundInstance = dialog;
+    audioErrors = { score: false, music: false };
+    audioStatus = element("p", "tour-audio-status");
+    audioStatus.setAttribute("role", "status");
+    audioStatus.setAttribute("aria-live", "polite");
+    audioStatus.hidden = true;
     soundButton = control(t("filmSound"), "muted", () => {
       if (score?.enabled || score?.pending) score.disable();
       else if (score) void score.enable();
@@ -1547,11 +1564,13 @@ function installTour() {
     soundButton.dataset.tourSound = "";
     soundButton.setAttribute("aria-pressed", "false");
     const soundControl = soundButton;
-    score = createTourScore({ onChange(enabled, pending) {
+    score = createTourScore({ onChange(enabled, pending, unavailable) {
       if (dialog !== soundInstance) return;
       labelControl(soundControl, t("filmSound"), enabled ? "sound" : "muted");
       soundControl.setAttribute("aria-pressed", String(enabled));
       soundControl.setAttribute("aria-busy", String(pending));
+      audioErrors.score = unavailable;
+      updateAudioStatus();
     } });
     musicButton = control(t("backgroundMusic"), "musicOff", () => {
       if (music?.enabled || music?.pending) music.disable();
@@ -1560,14 +1579,16 @@ function installTour() {
     musicButton.dataset.tourMusic = "";
     musicButton.setAttribute("aria-pressed", "false");
     const musicControl = musicButton;
-    music = createTourMusic({ onChange(enabled, pending) {
+    music = createTourMusic({ onChange(enabled, pending, unavailable) {
       if (dialog !== soundInstance) return;
       labelControl(musicControl, t("backgroundMusic"), enabled ? "musicOn" : "musicOff");
       musicControl.setAttribute("aria-pressed", String(enabled));
       musicControl.setAttribute("aria-busy", String(pending));
+      audioErrors.music = unavailable;
+      updateAudioStatus();
     } });
     headerActions.append(musicButton, soundButton, exit);
-    header.append(title, headerActions);
+    header.append(title, headerActions, audioStatus);
     const body = element("div", "tour-body");
     stage = element("div", "tour-stage is-art");
     screen = element("div", "tour-screen");
@@ -1724,6 +1745,7 @@ function installTour() {
       labelControl(dialog.querySelector("[data-tour-exit]"), t("exit"), "exit");
       labelControl(soundButton, t("filmSound"), score?.enabled ? "sound" : "muted");
       labelControl(musicButton, t("backgroundMusic"), music?.enabled ? "musicOn" : "musicOff");
+      updateAudioStatus();
       routeLink.textContent = t("Train your shadow");
       const routeUrl = new URL(tourPageLink("index.html", locale, root, location.href));
       routeUrl.hash = "route-demo";
@@ -1750,7 +1772,11 @@ function installTour() {
     const requested = getLocale();
     const next = tourLocales.has(requested) ? requested : "en";
     const changed = next !== locale;
-    if (changed) { dictionary = {}; policies = {}; }
+    if (changed) {
+      cancelAudioStarts();
+      if (audioErrors) { audioErrors.score = false; audioErrors.music = false; updateAudioStatus(); }
+      dictionary = {}; policies = {};
+    }
     locale = next;
     const current = locale;
     const request = ++localeRequest;

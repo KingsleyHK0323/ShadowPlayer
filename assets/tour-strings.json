@@ -21,7 +21,8 @@
       "backgroundMusic": "Background music",
       "openingA": "Can a shadow learn your jump?",
       "openingB": "Watch how it lands.",
-      "openingC": "An illustrated preview of ShadowPlayer."
+      "openingC": "An illustrated preview of ShadowPlayer.",
+      "audioUnavailable": "Audio unavailable. Try again."
     },
     "zh-Hant": {
       "watch": "觀看導覽",
@@ -43,7 +44,8 @@
       "backgroundMusic": "背景音樂",
       "openingA": "影子能學會你的跳法嗎？",
       "openingB": "看看它怎樣落地。",
-      "openingC": "ShadowPlayer 示意預覽。"
+      "openingC": "ShadowPlayer 示意預覽。",
+      "audioUnavailable": "音訊無法使用。請再試一次。"
     },
     "zh-Hans": {
       "watch": "观看导览",
@@ -65,7 +67,8 @@
       "backgroundMusic": "背景音乐",
       "openingA": "影子能学会你的跳法吗？",
       "openingB": "看看它怎么落地。",
-      "openingC": "ShadowPlayer 示意预览。"
+      "openingC": "ShadowPlayer 示意预览。",
+      "audioUnavailable": "音频无法使用。请重试。"
     },
     "ja": {
       "watch": "ツアーを見る",
@@ -87,7 +90,8 @@
       "backgroundMusic": "背景音楽",
       "openingA": "影はあなたの跳び方を学べる？",
       "openingB": "着地の様子を見てみよう。",
-      "openingC": "ShadowPlayer の図解プレビューです。"
+      "openingC": "ShadowPlayer の図解プレビューです。",
+      "audioUnavailable": "音声を利用できません。もう一度お試しください。"
     },
     "ko": {
       "watch": "둘러보기 보기",
@@ -109,7 +113,8 @@
       "backgroundMusic": "배경 음악",
       "openingA": "그림자는 내 점프를 배울 수 있을까요?",
       "openingB": "어떻게 착지하는지 보세요.",
-      "openingC": "ShadowPlayer의 그림 미리보기입니다."
+      "openingC": "ShadowPlayer의 그림 미리보기입니다.",
+      "audioUnavailable": "오디오를 사용할 수 없습니다. 다시 시도하세요."
     },
     "fr": {
       "watch": "Voir la visite",
@@ -131,7 +136,8 @@
       "backgroundMusic": "Musique de fond",
       "openingA": "Une ombre peut-elle apprendre votre saut ?",
       "openingB": "Regardez comment elle atterrit.",
-      "openingC": "Aperçu illustré de ShadowPlayer."
+      "openingC": "Aperçu illustré de ShadowPlayer.",
+      "audioUnavailable": "Audio indisponible. Réessayez."
     },
     "de": {
       "watch": "Tour ansehen",
@@ -153,7 +159,8 @@
       "backgroundMusic": "Hintergrundmusik",
       "openingA": "Kann ein Schatten deinen Sprung lernen?",
       "openingB": "Sieh, wie er landet.",
-      "openingC": "Eine veranschaulichte Vorschau von ShadowPlayer."
+      "openingC": "Eine veranschaulichte Vorschau von ShadowPlayer.",
+      "audioUnavailable": "Audio nicht verfügbar. Erneut versuchen."
     },
     "es": {
       "watch": "Ver recorrido",
@@ -175,7 +182,8 @@
       "backgroundMusic": "Música de fondo",
       "openingA": "¿Puede una sombra aprender tu salto?",
       "openingB": "Mira cómo aterriza.",
-      "openingC": "Vista previa ilustrada de ShadowPlayer."
+      "openingC": "Vista previa ilustrada de ShadowPlayer.",
+      "audioUnavailable": "Audio no disponible. Inténtalo de nuevo."
     },
     "pt-BR": {
       "watch": "Assistir ao tour",
@@ -197,7 +205,8 @@
       "backgroundMusic": "Música de fundo",
       "openingA": "Uma sombra pode aprender seu salto?",
       "openingB": "Veja como ela pousa.",
-      "openingC": "Prévia ilustrada do ShadowPlayer."
+      "openingC": "Prévia ilustrada do ShadowPlayer.",
+      "audioUnavailable": "Áudio indisponível. Tente novamente."
     },
     "it": {
       "watch": "Guarda il tour",
@@ -219,7 +228,8 @@
       "backgroundMusic": "Musica di sottofondo",
       "openingA": "Un’ombra può imparare il tuo salto?",
       "openingB": "Guarda come atterra.",
-      "openingC": "Anteprima illustrata di ShadowPlayer."
+      "openingC": "Anteprima illustrata di ShadowPlayer.",
+      "audioUnavailable": "Audio non disponibile. Riprova."
     },
     "ru": {
       "watch": "Смотреть тур",
@@ -241,7 +251,8 @@
       "backgroundMusic": "Фоновая музыка",
       "openingA": "Может ли тень выучить твой прыжок?",
       "openingB": "Посмотри, как она приземляется.",
-      "openingC": "Иллюстративный обзор ShadowPlayer."
+      "openingC": "Иллюстративный обзор ShadowPlayer.",
+      "audioUnavailable": "Аудио недоступно. Повторите попытку."
     },
     "pl": {
       "watch": "Obejrzyj przewodnik",
@@ -263,7 +274,8 @@
       "backgroundMusic": "Muzyka w tle",
       "openingA": "Czy cień nauczy się twojego skoku?",
       "openingB": "Zobacz, jak ląduje.",
-      "openingC": "Ilustrowany podgląd ShadowPlayer."
+      "openingC": "Ilustrowany podgląd ShadowPlayer.",
+      "audioUnavailable": "Dźwięk jest niedostępny. Spróbuj ponownie."
     },
     "tr": {
       "watch": "Turu izle",
@@ -285,7 +297,8 @@
       "backgroundMusic": "Arka plan müziği",
       "openingA": "Bir gölge zıplayışını öğrenebilir mi?",
       "openingB": "Nasıl indiğini izle.",
-      "openingC": "ShadowPlayer için açıklayıcı önizleme."
+      "openingC": "ShadowPlayer için açıklayıcı önizleme.",
+      "audioUnavailable": "Ses kullanılamıyor. Tekrar deneyin."
     },
     "ar": {
       "watch": "شاهد الجولة",
@@ -307,7 +320,8 @@
       "backgroundMusic": "موسيقى الخلفية",
       "openingA": "هل يتعلم الظل قفزتك؟",
       "openingB": "شاهد كيف يهبط.",
-      "openingC": "معاينة توضيحية لـ ShadowPlayer."
+      "openingC": "معاينة توضيحية لـ ShadowPlayer.",
+      "audioUnavailable": "الصوت غير متاح. حاول مجددًا."
     },
     "hi": {
       "watch": "दौरा देखें",
@@ -329,7 +343,8 @@
       "backgroundMusic": "पृष्ठभूमि संगीत",
       "openingA": "क्या परछाईं आपकी छलाँग सीख सकती है?",
       "openingB": "देखें, वह कैसे उतरती है।",
-      "openingC": "ShadowPlayer का चित्रात्मक पूर्वावलोकन।"
+      "openingC": "ShadowPlayer का चित्रात्मक पूर्वावलोकन।",
+      "audioUnavailable": "ऑडियो उपलब्ध नहीं है। फिर प्रयास करें।"
     },
     "id": {
       "watch": "Tonton tur",
@@ -351,7 +366,8 @@
       "backgroundMusic": "Musik latar",
       "openingA": "Bisakah bayangan mempelajari lompatanmu?",
       "openingB": "Lihat cara ia mendarat.",
-      "openingC": "Pratinjau ilustratif ShadowPlayer."
+      "openingC": "Pratinjau ilustratif ShadowPlayer.",
+      "audioUnavailable": "Audio tidak tersedia. Coba lagi."
     },
     "th": {
       "watch": "ชมการนำเที่ยว",
@@ -373,7 +389,8 @@
       "backgroundMusic": "เพลงพื้นหลัง",
       "openingA": "เงาจะเรียนรู้การกระโดดของคุณได้ไหม",
       "openingB": "ดูว่าเงาลงพื้นอย่างไร",
-      "openingC": "ตัวอย่างภาพประกอบของ ShadowPlayer"
+      "openingC": "ตัวอย่างภาพประกอบของ ShadowPlayer",
+      "audioUnavailable": "ไม่สามารถใช้เสียงได้ โปรดลองอีกครั้ง"
     },
     "vi": {
       "watch": "Xem chuyến tham quan",
@@ -395,7 +412,8 @@
       "backgroundMusic": "Nhạc nền",
       "openingA": "Bóng có học được cú nhảy của bạn?",
       "openingB": "Xem bóng tiếp đất thế nào.",
-      "openingC": "Bản xem trước minh họa ShadowPlayer."
+      "openingC": "Bản xem trước minh họa ShadowPlayer.",
+      "audioUnavailable": "Không thể dùng âm thanh. Hãy thử lại."
     }
   }
 }

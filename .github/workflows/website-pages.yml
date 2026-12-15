@@ -127,5 +127,24 @@ jobs:
       - name: Install browser binaries and system dependencies on the hosted VM
         run: node .github/playwright/node_modules/playwright/cli.js install --with-deps chromium firefox webkit
 
+      - name: Prepare isolated audio output on the hosted VM
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pulseaudio pulseaudio-utils
+          audio_dir="$RUNNER_TEMP/shadowplayer-pulse"
+          mkdir -m 700 "$audio_dir"
+          export PULSE_SERVER="unix:$audio_dir/native"
+          pulseaudio --daemonize=yes --exit-idle-time=-1 --use-pid-file=no -n \
+            --load="module-native-protocol-unix socket=$audio_dir/native" \
+            --load="module-null-sink sink_name=shadowplayer_ci"
+          pactl info
+          pactl set-default-sink shadowplayer_ci
+          test "$(pactl get-default-sink)" = shadowplayer_ci
+          pactl list short sinks | grep -F shadowplayer_ci
+          pactl list short modules | grep -F module-null-sink
+          printf 'PULSE_SERVER=%s\n' "$PULSE_SERVER" >> "$GITHUB_ENV"
+
       - name: Check the deployed public site
         run: node .github/playwright/check-site.mjs

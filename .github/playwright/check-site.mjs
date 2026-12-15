@@ -484,14 +484,94 @@ async function inspectTour(page, engine, route, viewport) {
 }
 
 // Run only after all 29 page checks have finished, so navigation cannot cancel their requests.
+// Each stage uses a fresh page. Failures remain fatal and do not prevent later stages.
 async function inspectTourAudioAndEnding(context, engine, viewport) {
-  const route = "./", page = await context.newPage();
-  attachPageDiagnostics(page, engine, route, viewport.name);
-  const activity = trackTourRequests(page);
-  let category = "tour-audio-controls";
-  try {
-    const response = await page.goto(asUrl(route), { waitUntil: "load", timeout: NAVIGATION_TIMEOUT_MS });
-    if (response?.status() !== 200) throw new Error("Tour check could not load the homepage.");
+  const route = "./";
+  const runStage = async (category, inspect) => {
+    let page, activity, step = "open homepage";
+    const mark = (value) => { step = value; };
+    try {
+      page = await context.newPage();
+      attachPageDiagnostics(page, engine, route, viewport.name);
+      activity = trackTourRequests(page);
+      const response = await page.goto(asUrl(route), { waitUntil: "load", timeout: NAVIGATION_TIMEOUT_MS });
+      if (response?.status() !== 200) throw new Error("Tour check could not load the homepage.");
+      await inspect({ page, activity, mark });
+      await activity.idle();
+      probe(engine, route, viewport.name, category, true, "");
+    } catch (error) {
+      let buttons = null;
+      if (page && !page.isClosed()) {
+        try {
+          buttons = await page.evaluate(() => ({ audioProbe: globalThis.__shadowPlayerAudioProbe || null, controls: Object.fromEntries(["music", "sound"].map((name) => {
+            const node = document.querySelector(".tour-dialog [data-tour-" + name + "]");
+            return [name, node ? { pressed: node.getAttribute("aria-pressed"), busy: node.getAttribute("aria-busy"), label: node.getAttribute("aria-label") } : null];
+          })) }));
+        } catch (snapshotError) {
+          buttons = { snapshotError: snapshotError.message };
+        }
+      }
+      const detail = "Step: " + step + "; buttons: " + JSON.stringify(buttons) + "; " + error.message;
+      console.error("Tour check failed for", engine, viewport.name, category, detail, error);
+      probe(engine, route, viewport.name, category, false, detail);
+    } finally {
+      activity?.dispose();
+      if (page) await page.close();
+    }
+  };
+
+  await runStage("tour-audio-clock", async ({ page, mark }) => {
+    mark("real AudioContext user activation");
+    await page.evaluate(() => {
+      const button = document.createElement("button");
+      button.id = "shadowplayer-ci-audio-probe";
+      button.textContent = "Check audio output";
+      button.style.cssText = "position:fixed;top:12px;left:12px;z-index:2147483647";
+      const result = globalThis.__shadowPlayerAudioProbe = { done: false };
+      button.addEventListener("click", async () => {
+        let ctx, oscillator, timer;
+        try {
+          ctx = new AudioContext();
+          result.initialState = ctx.state;
+          await Promise.race([ctx.resume(), new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new Error("AudioContext resume timed out")), 3500);
+          })]);
+          clearTimeout(timer);
+          result.runningState = ctx.state;
+          const gain = ctx.createGain();
+          gain.gain.value = 0.01;
+          oscillator = ctx.createOscillator();
+          oscillator.connect(gain);
+          gain.connect(ctx.destination);
+          oscillator.start();
+          result.startTime = ctx.currentTime;
+          await new Promise((resolve) => setTimeout(resolve, 300));
+          result.endTime = ctx.currentTime;
+          result.finalState = ctx.state;
+        } catch (error) {
+          result.error = error.name + ": " + error.message;
+        } finally {
+          clearTimeout(timer);
+          if (oscillator) { try { oscillator.stop(); } catch {} }
+          if (ctx) {
+            try { await ctx.close(); } catch (error) { result.closeError = error.message; }
+          }
+          result.done = true;
+        }
+      }, { once: true });
+      document.body.append(button);
+    });
+    await page.locator("#shadowplayer-ci-audio-probe").click({ timeout: 4000 });
+    await page.waitForFunction(() => globalThis.__shadowPlayerAudioProbe?.done, null, { timeout: 6000 });
+    const result = await page.evaluate(() => globalThis.__shadowPlayerAudioProbe);
+    console.log("Real audio clock", engine, viewport.name, JSON.stringify(result));
+    if (result.error || result.closeError || result.runningState !== "running" ||
+        result.finalState !== "running" || !(result.endTime > result.startTime)) {
+      throw new Error("Real AudioContext did not advance: " + JSON.stringify(result));
+    }
+  });
+
+  const tourTools = ({ page, activity, mark }) => {
     const entry = page.locator("[data-tour-start]");
     const dialog = page.locator("dialog.tour-dialog");
     const music = dialog.locator("[data-tour-music]");
@@ -500,6 +580,7 @@ async function inspectTourAudioAndEnding(context, engine, viewport) {
     const progress = dialog.locator("[data-tour-progress]");
     const next = dialog.locator('[data-tour-action="next"]');
     const waitPressed = async (selector, value) => {
+      mark("wait " + selector + " pressed=" + value);
       await page.waitForFunction(({ selector, value }) => {
         const node = document.querySelector(".tour-dialog " + selector);
         return node?.getAttribute("aria-pressed") === String(value) &&
@@ -507,16 +588,14 @@ async function inspectTourAudioAndEnding(context, engine, viewport) {
       }, { selector, value }, { timeout: 5000 });
     };
     const open = async () => {
+      mark("open tour and pause");
       await entry.click({ timeout: 4000 });
       await dialog.waitFor({ state: "visible", timeout: 4000 });
       await page.waitForFunction(() => Boolean(document.querySelector(".tour-dialog [data-tour-failure]") ||
         document.querySelector(".tour-dialog iframe[data-tour-preview]")?.contentDocument?.querySelector("[data-tour-focus]")),
         null, { timeout: 16000 });
       if (await dialog.locator("[data-tour-failure]").count()) throw new Error("Tour preview failed.");
-      // Opening starts playback. Pause before checking controls or seeking.
-      if (await dialog.getAttribute("data-tour-playing") === "true") {
-        await play.click({ timeout: 3000 });
-      }
+      if (await dialog.getAttribute("data-tour-playing") === "true") await play.click({ timeout: 3000 });
       await page.waitForFunction(() => document.querySelector(".tour-dialog")?.dataset.tourPlaying === "false",
         null, { timeout: 3000 });
       await activity.idle();
@@ -525,6 +604,12 @@ async function inspectTourAudioAndEnding(context, engine, viewport) {
       await waitPressed("[data-tour-music]", false);
       await waitPressed("[data-tour-sound]", false);
     };
+    return { entry, dialog, music, sound, play, progress, next, waitPressed, open, controlsOff };
+  };
+
+  await runStage("tour-audio-controls", async (stage) => {
+    const { page, activity, mark } = stage;
+    const { dialog, music, sound, play, waitPressed, open, controlsOff } = tourTools(stage);
     await open();
     await controlsOff();
     const sizes = await Promise.all([music, sound].map(async (control) => {
@@ -536,35 +621,46 @@ async function inspectTourAudioAndEnding(context, engine, viewport) {
       });
     }));
     if (!sizes.every(Boolean)) throw new Error("Music and sound controls must be visible and at least 44×44px.");
+    mark("click music on");
     await music.click({ timeout: 4000 });
     await waitPressed("[data-tour-music]", true);
     await waitPressed("[data-tour-sound]", false);
+    mark("click sound on");
     await sound.click({ timeout: 4000 });
     await waitPressed("[data-tour-sound]", true);
     await waitPressed("[data-tour-music]", true);
+    mark("click music off");
     await music.click({ timeout: 4000 });
     await waitPressed("[data-tour-music]", false);
     await waitPressed("[data-tour-sound]", true);
+    mark("play");
     await play.click({ timeout: 3000 });
     await page.waitForFunction(() => document.querySelector(".tour-dialog")?.dataset.tourPlaying === "true",
       null, { timeout: 3000 });
+    mark("pause");
     await play.click({ timeout: 3000 });
     await page.waitForFunction(() => document.querySelector(".tour-dialog")?.dataset.tourPlaying === "false",
       null, { timeout: 3000 });
     await waitPressed("[data-tour-sound]", true);
+    mark("click music on before exit");
     await music.click({ timeout: 4000 });
     await waitPressed("[data-tour-music]", true);
     await activity.idle();
+    mark("exit and reopen");
     await dialog.locator("[data-tour-exit]").click({ timeout: 3000 });
     await dialog.waitFor({ state: "detached", timeout: 3000 });
     await open();
     await controlsOff();
-    probe(engine, route, viewport.name, category, true, "Audio controls failed.");
+  });
 
-    category = "tour-ending";
+  await runStage("tour-ending", async (stage) => {
+    const { page, activity, mark } = stage;
+    const { dialog, play, progress, next, open } = tourTools(stage);
+    await open();
     if (await dialog.getAttribute("data-tour-playing") !== "false") throw new Error("Tour must be paused before seeking.");
     // Use the range's input handler to seek without waiting six minutes.
     const seek = async (milliseconds) => {
+      mark("seek " + milliseconds);
       await progress.evaluate((node, value) => {
         node.value = String(value);
         node.dispatchEvent(new Event("input", { bubbles: true }));
@@ -617,20 +713,29 @@ async function inspectTourAudioAndEnding(context, engine, viewport) {
       }))
     }));
     if (!links.route || !links.legal) throw new Error("Missing route-demo or legal terms/privacy links.");
+    mark("replay from end");
     await play.click({ timeout: 3000 });
     await page.waitForFunction(() => Number(document.querySelector(".tour-dialog [data-tour-progress]")?.value) < 3000 &&
       document.querySelector(".tour-dialog")?.dataset.tourPlaying === "true", null, { timeout: 3000 });
     await play.click({ timeout: 3000 });
     await activity.idle();
-    probe(engine, route, viewport.name, category, true, "Tour ending failed.");
+  });
 
-    category = "tour-music-offline";
+  await runStage("tour-music-offline", async ({ page, mark }) => {
+    mark("render production music");
     const measurement = await page.evaluate(async () => {
       // Render the production graph using an offline clock for its look-ahead scheduler.
       // No microphone, system audio, live output device, or replacement synthesis is used.
       const Offline = globalThis.OfflineAudioContext || globalThis.webkitOfflineAudioContext;
       if (!Offline) throw new Error("OfflineAudioContext is unavailable.");
-      const { createTourMusic } = await import(new URL("assets/tour-music.mjs?v=20261215-1", location.href).href);
+      const expected = new URL("assets/tour-music.mjs", location.href);
+      const urls = [...new Set(performance.getEntriesByType("resource").map((entry) => entry.name)
+        .filter((name) => {
+          const url = new URL(name);
+          return url.origin === expected.origin && url.pathname === expected.pathname;
+        }))];
+      if (urls.length !== 1) throw new Error("Expected one loaded production music module URL: " + JSON.stringify(urls));
+      const { createTourMusic } = await import(urls[0]);
       const rate = 44100, seconds = 1.5;
       const offline = new Offline(2, Math.ceil(rate * seconds), rate);
       let clock = 0;
@@ -671,18 +776,11 @@ async function inspectTourAudioAndEnding(context, engine, viewport) {
       }
     });
     results.get(engine).audioMeasurements.push({ viewport: viewport.name, ...measurement });
-    probe(engine, route, viewport.name, category,
-      measurement.samples > 0 && measurement.nonfinite === 0 && measurement.clipped === 0 &&
-      measurement.rms > 0.00001 && measurement.peak < 1,
-      "Offline production music was silent, nonfinite, or clipped: " + JSON.stringify(measurement));
-    await activity.idle();
-  } catch (error) {
-    console.error("Tour check failed for", engine, viewport.name, category, error);
-    probe(engine, route, viewport.name, category, false, error.message);
-  } finally {
-    activity.dispose();
-    await page.close();
-  }
+    if (!(measurement.samples > 0 && measurement.nonfinite === 0 && measurement.clipped === 0 &&
+      measurement.rms > 0.00001 && measurement.peak < 1)) {
+      throw new Error("Offline production music was silent, nonfinite, or clipped: " + JSON.stringify(measurement));
+    }
+  });
 }
 
 function attachPageDiagnostics(page, engine, route, viewport) {
@@ -817,7 +915,7 @@ function markdownSummary(routeSource, expectedPages) {
 
   for (const { name } of ENGINES) {
     const stats = results.get(name);
-    const checks = ["tour-audio-controls", "tour-ending", "tour-music-offline"].map((key) => {
+    const checks = ["tour-audio-clock", "tour-audio-controls", "tour-ending", "tour-music-offline"].map((key) => {
       const value = stats.probes[key] || { passed: 0, total: 0 };
       return key + " " + value.passed + "/" + value.total;
     });

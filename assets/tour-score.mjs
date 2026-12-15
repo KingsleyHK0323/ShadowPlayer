@@ -19,10 +19,29 @@ const motifs = [
   { at: 28 * 12000 + 8400, notes: [voice(0, 0, .8, .023, .1), voice(1, .025, .72, .014, .12), voice(2, .07, .7, .011, .13)] }
 ];
 
-export function createTourScore({ createContext = () => new globalThis.AudioContext(), onChange = () => {} } = {}) {
-  let context = null, enabled = false, pending = false, generation = 0, previous = null;
+// A browser may leave resume() pending while audio is blocked. Cancel each attempt independently.
+export function waitForTourAudio(ctx, { setTimer = (fn, ms) => globalThis.setTimeout(fn, ms), clearTimer = (id) => globalThis.clearTimeout(id) } = {}) {
+  let finish;
+  const promise = new Promise((resolve) => {
+    let done = false, timer;
+    finish = (running) => {
+      if (done) return;
+      done = true;
+      clearTimer(timer);
+      resolve(running);
+    };
+    timer = setTimer(() => finish(false), 4000);
+    try {
+      Promise.resolve(ctx.resume()).then(() => finish(ctx.state === "running"), () => finish(false));
+    } catch { finish(false); }
+  });
+  return { promise, cancel: () => finish(false) };
+}
+
+export function createTourScore({ createContext = () => new globalThis.AudioContext(), onChange = () => {}, timers = {} } = {}) {
+  let context = null, enabled = false, pending = false, unavailable = false, generation = 0, previous = null, activation = null;
   const voices = new Set();
-  const notify = () => onChange(enabled, pending);
+  const notify = () => onChange(enabled, pending, unavailable);
   function release(voice) {
     voices.delete(voice);
     try { voice.osc.disconnect(); } catch {}
@@ -39,8 +58,11 @@ export function createTourScore({ createContext = () => new globalThis.AudioCont
     if (!ctx) return;
     try { Promise.resolve(ctx.close()).catch(() => {}); } catch {}
   }
-  function disable() {
+  function disable(failed = false) {
     generation++;
+    activation?.cancel();
+    activation = null;
+    unavailable = failed;
     enabled = false;
     pending = false;
     silence();
@@ -53,21 +75,24 @@ export function createTourScore({ createContext = () => new globalThis.AudioCont
     if (enabled || pending) return enabled;
     const token = ++generation;
     pending = true;
+    unavailable = false;
     notify();
     try {
       // Called only from the explicit sound-toggle activation.
       const ctx = createContext();
       context = ctx;
-      await ctx.resume();
+      activation = waitForTourAudio(ctx, timers);
+      const running = await activation.promise;
       if (token !== generation) return false;
-      if (ctx.state !== "running") throw new Error("Audio unavailable");
+      activation = null;
+      if (!running) throw new Error("Audio unavailable");
       enabled = true;
       pending = false;
       previous = null;
       notify();
       return true;
     } catch {
-      if (token === generation) disable();
+      if (token === generation) disable(true);
       return false;
     }
   }
@@ -97,14 +122,14 @@ export function createTourScore({ createContext = () => new globalThis.AudioCont
       silence();
       return;
     }
-    if (context?.state !== "running") { disable(); return; }
+    if (context?.state !== "running") { disable(true); return; }
     const last = previous;
     previous = position;
     // A seek, stalled frame or resume never plays missed cues.
     if (last === null || position <= last || position - last > 150) return;
     const cue = motifs.find(({ at }) => at > last && at <= position);
     if (!cue) return;
-    try { chord(cue.notes); } catch { disable(); }
+    try { chord(cue.notes); } catch { disable(true); }
   }
   return { enable, disable, silence, sync, get enabled() { return enabled; }, get pending() { return pending; } };
 }
