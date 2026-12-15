@@ -1,5 +1,11 @@
 # Change Log
 
+## 2026-12-15 — Screen review label history (#35 B39, development code only)
+
+- Show the earlier and later supported labels for each selected project with frame numbers and capture clock times.
+- Keep unknown and conflicting results unconfirmed. Clear the comparison when the review scope or authorization changes.
+- Cover capture order, stale scope and sensitive-label rejection with synthetic tests. Live Windows interaction remains unverified. <!-- OpenAI-Codex -->
+
 ## 2026-12-15 — Comparison holdout protection (#35 B38, development code only)
 
 - Apply the latest confirmed comparison's holdout positions to selected numeric exports, including after loading a comparison file and a learning ZIP.

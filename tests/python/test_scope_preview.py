@@ -3974,9 +3974,12 @@ class ScopeTests(unittest.TestCase):
                 ((1, (32, 32, 96, 96), (0.125, 0.25, 0.375, 0.75), (1, (2,))),),
             )
 
+        history = object()
+        label_history = Mock(return_value=history)
         api = SimpleNamespace(
             ScreenAppearanceSession=FakeAppearance,
             compare_authorized_frames=lambda _old, new: new,
+            screen_review_label_history=label_history,
         )
         render = Mock()
         env.update(
@@ -4012,6 +4015,8 @@ class ScopeTests(unittest.TestCase):
         self.assertTrue(run(2))
         self.assertEqual(render.call_args.args[2], ((1, True),))
         self.assertEqual(render.call_args.args[3], (2, -1))
+        self.assertIs(render.call_args.args[5], history)
+        label_history.assert_called_once()
         env["revoke_during_review"] = True
         self.assertFalse(run(3))
         self.assertTrue(sessions[0].cleared)
@@ -4030,6 +4035,24 @@ class ScopeTests(unittest.TestCase):
         self.assertFalse(run(6, revision=2))
         env["invalidate_screen_review"].assert_called_once()
         self.assertEqual(render.call_count, 4)
+        env["screen_review_confirmed"].get.return_value = True
+        self.assertTrue(run(7, revision=2))
+        previous_snapshot = env["screen_review_snapshots"][-1][0]
+        env["_screen_review_snapshot_secrets"] = lambda snapshot: snapshot is previous_snapshot
+        self.assertFalse(run(8, revision=2))
+        self.assertEqual(render.call_count, 5)
+        self.assertEqual(env["screen_review_snapshots"], [])
+
+    def test_screen_review_label_history_format(self):
+        # OpenAI-Codex
+        pair = SimpleNamespace(slot=2, previous_label="Ready", current_label=None,
+                               previous_status="supported", current_status="unknown", changed=None)
+        history = SimpleNamespace(previous_frame_id=3, previous_captured_at_ms=100,
+                                  current_frame_id=5, current_captured_at_ms=200, pairs=(pair,))
+        self.assertEqual(scope_module.format_screen_review_label_history(None), ())
+        lines = scope_module.format_screen_review_label_history(history)
+        self.assertIn("Frame 3 at 100 ms, then frame 5 at 200 ms", lines[0])
+        self.assertIn("Earlier Ready. Later unknown. Not comparable.", lines[1])
 
     def test_screen_review_bounds_and_shift_messages_explain_local_scope(self):
         # OpenAI-Codex

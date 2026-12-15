@@ -1374,6 +1374,32 @@ def format_screen_review_comparison(item, appearance_changed):
     return label, appearance
 
 
+def format_screen_review_label_history(history):
+    """Format the two explicit reviews without treating unknown labels as matches."""
+    if history is None:
+        return ()
+    lines = [
+        f"Label comparison in capture order. Frame {history.previous_frame_id} at "
+        f"{history.previous_captured_at_ms} ms, then frame {history.current_frame_id} at "
+        f"{history.current_captured_at_ms} ms."
+    ]
+    status_text = {
+        "unknown": "unknown",
+        "conflict": "conflicting",
+        "manual_review": "manual review required",
+        "blocked": "blocked by mask",
+    }
+    for pair in history.pairs:
+        previous = (pair.previous_label if pair.previous_label is not None else
+                    status_text.get(pair.previous_status, "unconfirmed"))
+        current = (pair.current_label if pair.current_label is not None else
+                   status_text.get(pair.current_status, "unconfirmed"))
+        result = ("Different label" if pair.changed is True else
+                  "Same label" if pair.changed is False else "Not comparable")
+        lines.append(f"Project {pair.slot}. Earlier {previous}. Later {current}. {result}.")
+    return tuple(lines)
+
+
 def validate_screen_review_appearance(changes, snapshot, comparison_available):
     """Require one local appearance result per reviewed slot."""
     if not isinstance(changes, tuple) or len(changes) != len(snapshot.items):
@@ -9170,7 +9196,7 @@ def main(argv=None, *, _dpi_context_active=False):
         return _contains_configured_secret(labels, current_configured_secrets())
 
     def _render_screen_review_snapshot(snapshot, comparison_available, appearance_changes=(),
-                                       local_shift=None, shift_status=None):
+                                       local_shift=None, shift_status=None, label_history=None):
         for item_id in screen_review_result_tree.get_children(""):
             screen_review_result_tree.delete(item_id)
         counts = (
@@ -9179,7 +9205,7 @@ def main(argv=None, *, _dpi_context_active=False):
             f"reviewed {snapshot.reviewed_pixels:,} · supported {snapshot.supported_pixels:,} · "
             f"unreviewed {snapshot.unreviewed_pixels:,}"
         )
-        lines = [counts]
+        lines = [counts, *format_screen_review_label_history(label_history)]
         appearance_by_slot = dict(appearance_changes)
         for item in snapshot.items:
             status_text, label = format_screen_review_item(item)
@@ -9372,9 +9398,12 @@ def main(argv=None, *, _dpi_context_active=False):
             if _screen_review_snapshot_secrets(snapshot_result):
                 raise ValueError("A currently configured sensitive value was withheld from screen review")
             comparison_available = False
+            label_history = None
             if screen_review_snapshots:
                 previous_snapshot, previous_context = screen_review_snapshots[-1]
                 if screen_review_contexts_are_comparable(previous_context, context):
+                    if _screen_review_snapshot_secrets(previous_snapshot):
+                        raise ValueError("A currently configured sensitive value was withheld from comparison")
                     compared = compare_authorized_frames_checked(
                         review_api.compare_authorized_frames,
                         previous_snapshot, snapshot_result, previous_context, context,
@@ -9384,6 +9413,7 @@ def main(argv=None, *, _dpi_context_active=False):
                     validate_screen_review_snapshot(compared, context)
                     if _screen_review_snapshot_secrets(compared):
                         raise ValueError("A currently configured sensitive value was withheld from comparison")
+                    label_history = review_api.screen_review_label_history(previous_snapshot, compared)
                     snapshot_result = compared
                     comparison_available = True
                 else:
@@ -9398,6 +9428,7 @@ def main(argv=None, *, _dpi_context_active=False):
             del screen_review_snapshots[:-2]
             _render_screen_review_snapshot(
                 snapshot_result, comparison_available, appearance_changes, local_shift, shift_status,
+                label_history,
             )
             if not appearance_is_current():
                 raise PermissionError("The current source changed while showing the review")

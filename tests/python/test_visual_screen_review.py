@@ -392,6 +392,46 @@ class VisualScreenReviewTests(unittest.TestCase):
             changed_frame.close()
             unknown_frame.close()
 
+    def test_label_history_preserves_order_and_unknown_without_exposing_labels(self):
+        # OpenAI-Codex
+        region = (32, 32, 96, 96)
+        selection = self.selection(1, region)
+        frames = [self.frame((region,)), self.frame((region,), kind="cross", color=(25, 90, 220)),
+                  self.frame((region,), kind="triangle", color=(50, 220, 70))]
+        try:
+            snapshots = [
+                analyze_authorized_frame(frame, (), (selection,), source_generation=3,
+                                         frame_id=index + 1, captured_at_ms=(index + 1) * 10)
+                for index, frame in enumerate(frames)
+            ]
+            history = screen_review.screen_review_label_history(snapshots[0], snapshots[1])
+            self.assertEqual((history.previous_frame_id, history.previous_captured_at_ms,
+                              history.current_frame_id, history.current_captured_at_ms), (1, 10, 2, 20))
+            pair = history.pairs[0]
+            self.assertEqual((pair.previous_label, pair.current_label, pair.changed),
+                             ("warning", "safe", True))
+            same = screen_review.screen_review_label_history(
+                snapshots[0], replace_snapshot(snapshots[0], frame_id=2, captured_at_ms=20),
+            )
+            self.assertIs(same.pairs[0].changed, False)
+            unknown_item = replace_snapshot(snapshots[1].items[0], review_status="unknown",
+                                            model_status="unknown", label_id=None, confirmed_label=None)
+            unknown = replace_snapshot(snapshots[1], items=(unknown_item,),
+                                       supported_pixels=0)
+            pair = screen_review.screen_review_label_history(snapshots[0], unknown).pairs[0]
+            self.assertEqual((pair.previous_label, pair.current_label, pair.current_status),
+                             ("warning", None, "unknown"))
+            self.assertIsNone(pair.changed)
+            with self.assertRaises(ValueError):
+                screen_review.screen_review_label_history(snapshots[1], snapshots[0])
+            with self.assertRaises(ValueError):
+                screen_review.screen_review_label_history(
+                    snapshots[0], replace_snapshot(snapshots[1], source_generation=4),
+                )
+        finally:
+            for frame in frames:
+                frame.close()
+
     def test_compare_rejects_generation_region_mask_project_and_revision_changes(self):
         region = (32, 32, 96, 96)
         selection = self.selection(1, region)

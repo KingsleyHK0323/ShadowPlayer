@@ -647,6 +647,49 @@ def compare_authorized_frames(previous: FrameReviewSnapshot,
     return replace(current, items=tuple(compared))
 
 
+@dataclass(frozen=True, slots=True)
+class ScreenLabelPair:
+    """Supported labels and review statuses for one project across two frames."""
+
+    slot: int
+    previous_label: str | None
+    current_label: str | None
+    previous_status: ReviewStatus
+    current_status: ReviewStatus
+    changed: bool | None
+
+
+@dataclass(frozen=True, slots=True)
+class ScreenLabelHistory:
+    """The two explicit capture times and their per-project label comparisons."""
+
+    previous_frame_id: int
+    previous_captured_at_ms: int
+    current_frame_id: int
+    current_captured_at_ms: int
+    pairs: tuple[ScreenLabelPair, ...]
+
+
+def screen_review_label_history(previous: FrameReviewSnapshot,
+                                current: FrameReviewSnapshot) -> ScreenLabelHistory:
+    """Describe supported labels after checking the existing frame comparison contract."""
+    compared = compare_authorized_frames(previous, current)
+    old_by_slot = {item.slot: item for item in previous.items}
+    pairs = []
+    for item in compared.items:
+        old = old_by_slot[item.slot]
+        pairs.append(ScreenLabelPair(
+            item.slot,
+            old.confirmed_label if old.review_status == "supported" else None,
+            item.confirmed_label if item.review_status == "supported" else None,
+            old.review_status, item.review_status, item.changed,
+        ))
+    return ScreenLabelHistory(
+        previous.frame_id, previous.captured_at_ms, current.frame_id,
+        current.captured_at_ms, tuple(pairs),
+    )
+
+
 def _appearance_digest(frame, region: Rect, key: bytes) -> bytes:
     """Hash only visible RGB in one mask-disjoint region using a session key."""
     from PIL import Image
@@ -872,6 +915,7 @@ __all__ = [
     "ScreenAppearanceSession",
     "analyze_authorized_frame",
     "compare_authorized_frames",
+    "screen_review_label_history",
     "project_region",
 ]
 
