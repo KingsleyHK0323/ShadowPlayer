@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Compose the tour's original illustrations beside or above focused source excerpts when space permits. Prioritize readable source content on short or text-heavy screens, and give the opening and closing artwork an opaque full-stage backdrop. <!-- OpenAI-Codex -->
+
 - Keep the tour's landing target and wordmark within the continuous camera frame. Refit the current source after seeking, caption changes and stage resizing, including while paused. Add adjacent-frame projection and camera lifecycle regressions. <!-- OpenAI-Codex -->
 
 - Shape the tour around a continuous jump, six short visual bridges and subject-specific camera moves. Prepare one isolated preview ahead, refine the player controls and captions, and add an opt-in synthesized score driven by the film clock. Keep sound off by default and stop it during seeking, loading or pause. <!-- OpenAI-Codex -->

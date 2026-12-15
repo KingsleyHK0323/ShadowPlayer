@@ -79,7 +79,8 @@ html:has(.tour-dialog[open]), body:has(.tour-dialog[open]) { overflow: hidden; }
   min-block-size: 0;
   min-inline-size: 0;
   overflow: hidden;
-  background: radial-gradient(ellipse at 50% 40%, #173c44, #071013 75%);
+  background: radial-gradient(ellipse at 30% 40%, #17343e, transparent 62%),
+    linear-gradient(105deg, #071015, #0d2028 65%, #10232c);
 }
 .tour-screen, .tour-artwork {
   position: absolute;
@@ -116,10 +117,38 @@ html:has(.tour-dialog[open]), body:has(.tour-dialog[open]) { overflow: hidden; }
   -webkit-user-drag: none;
 }
 .tour-screen { opacity: 1; right: var(--tour-safe-rail); }
-.tour-artwork { right: var(--tour-safe-rail); }
-.tour-artwork { opacity: 0; }
-.tour-artwork svg { display: block; inline-size: 100%; block-size: 100%; }
-.tour-artwork { opacity: var(--film-art-opacity, 0); }
+.tour-artwork {
+  right: 0;
+  z-index: 1;
+  opacity: var(--film-art-opacity, 0);
+  background: linear-gradient(105deg, #071015, #0d2028 65%, #10232c);
+}
+.tour-artwork svg {
+  display: block;
+  inline-size: calc(100% - var(--tour-safe-rail));
+  block-size: 100%;
+  mask-image: linear-gradient(to right, #000 calc(100% - 6px), transparent);
+}
+.tour-illustration {
+  position: absolute;
+  pointer-events: none;
+  overflow: hidden;
+  z-index: 0;
+}
+.tour-illustration svg { display: block; width: 100%; height: 100%; }
+.tour-stage[data-composition="split"] .tour-illustration {
+  inset: 0 auto 0 0;
+  width: calc((100% - var(--tour-safe-rail)) * .47) !important;
+}
+.tour-stage[data-composition="split"] .tour-screen {
+  left: calc((100% - var(--tour-safe-rail)) * .47);
+}
+.tour-stage[data-composition="stack"] .tour-illustration {
+  inset: 0 var(--tour-safe-rail) auto 0;
+  width: auto !important;
+  height: min(43%, 240px) !important;
+}
+.tour-stage[data-composition="stack"] .tour-screen { top: min(43%, 240px); }
 .tour-cinema {
   position: absolute;
   inset: 0;
@@ -171,8 +200,10 @@ html:has(.tour-dialog[open]), body:has(.tour-dialog[open]) { overflow: hidden; }
 .tour-dialog .tour-stage-toggle:focus-visible { outline-offset: -4px; }
 .tour-stage.is-delayed .tour-screen,
 .tour-stage.is-delayed .tour-artwork,
+.tour-stage.is-delayed .tour-illustration,
 .tour-stage.is-failed .tour-screen,
 .tour-stage.is-failed .tour-artwork,
+.tour-stage.is-failed .tour-illustration,
 .tour-stage.is-delayed .tour-reticle,
 .tour-stage.is-failed .tour-reticle { visibility: hidden; }
 
@@ -242,10 +273,11 @@ html:has(.tour-dialog[open]), body:has(.tour-dialog[open]) { overflow: hidden; }
   flex-wrap: wrap;
   gap: .2rem .7rem;
   color: #e8f1f2;
-  font-size: clamp(1rem, 1.6vw, 1.3rem);
+  font-size: clamp(1rem, 1.4vw, 1.2rem);
   font-weight: 650;
 }
 .tour-chapter-meta { color: #8fecee; font-size: .8rem; font-weight: 600; }
+.tour-chapter-name { color: #bed4d7; font-size: .9em; }
 .tour-scene-name { min-inline-size: 0; }
 .tour-caption {
   grid-column: 1;
@@ -254,7 +286,7 @@ html:has(.tour-dialog[open]), body:has(.tour-dialog[open]) { overflow: hidden; }
   margin: 0;
   overflow: auto;
   color: #f0f8f9;
-  font-size: clamp(1rem, 2vw, 1.6rem);
+  font-size: clamp(1rem, 1.65vw, 1.4rem);
   line-height: 1.3;
   overflow-wrap: anywhere;
 }
@@ -271,7 +303,7 @@ html:has(.tour-dialog[open]), body:has(.tour-dialog[open]) { overflow: hidden; }
 }
 .tour-controls {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 2fr) auto;
+  grid-template-columns: minmax(16rem, 1.5fr) minmax(0, 2fr) auto;
   align-items: center;
   gap: .6rem;
   padding-block-start: .45rem;
@@ -328,6 +360,7 @@ html:has(.tour-dialog[open]), body:has(.tour-dialog[open]) { overflow: hidden; }
   cursor: pointer;
   overflow-wrap: anywhere;
 }
+.tour-select { inline-size: 100%; min-inline-size: 0; }
 .tour-control { display: inline-flex; align-items: center; justify-content: center; gap: .35rem; min-inline-size: 44px; }
 .tour-control svg {
   inline-size: 1.25rem;
@@ -342,6 +375,10 @@ html:has(.tour-dialog[open]), body:has(.tour-dialog[open]) { overflow: hidden; }
 .tour-dialog :focus-visible, .tour-entry:focus-visible {
   outline: 3px solid #9af3f4;
   outline-offset: 3px;
+}
+@media (max-width: 1100px) {
+  .tour-actions .tour-control-label { display: none; }
+  .tour-controls { grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr) auto; }
 }
 @media (max-width: 760px) {
   .tour-shell { padding: .5rem; gap: .35rem; }
@@ -365,7 +402,7 @@ html:has(.tour-dialog[open]), body:has(.tour-dialog[open]) { overflow: hidden; }
   .tour-story {
     display: grid;
     grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: minmax(36px, .8fr) minmax(44px, 1.7fr) minmax(44px, .65fr);
+    grid-template-rows: minmax(32px, .8fr) minmax(40px, 1.7fr) 44px;
     padding: .3rem;
     align-items: stretch;
     overflow: auto;
@@ -377,6 +414,8 @@ html:has(.tour-dialog[open]), body:has(.tour-dialog[open]) { overflow: hidden; }
     overflow: auto;
     scrollbar-width: thin;
   }
+  .tour-chapter { font-size: 1rem; line-height: 1.15; gap: 0 .4rem; }
+  .tour-chapter-name { display: none; }
   .tour-caption { min-block-size: 40px; max-block-size: none; margin: 0; font-size: 1rem; }
   .tour-open { display: flex; align-items: center; min-block-size: 44px; padding-block: .3rem; }
   .tour-controls {
@@ -393,4 +432,6 @@ html:has(.tour-dialog[open]), body:has(.tour-dialog[open]) { overflow: hidden; }
 }
 @media (prefers-reduced-motion: reduce) {
   .tour-frame { transform: none; }
+  /* The final artwork replaces the illustration at the reduced-motion cut. */
+  .tour-illustration svg { opacity: 1; }
 }

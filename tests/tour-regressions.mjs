@@ -3,8 +3,9 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { scenes, sceneDuration, cameraTargets, chapterStarts, sceneAt, cameraAt, advancePosition, policyParts, createTourRequests, isLocalGuideJump } from "../assets/tour-scenes.mjs";
-import { filmAt, filmPoint, filmSegment, filmPose, filmArtwork, filmViewport, filmBrand, filmFocus, framingPlan, visualBudget, paintFilm, cinemaCue, cameraMotion, cameraTransform, closingOpacity, teachMotion } from "../assets/tour-film.mjs";
+import { filmAt, filmPoint, filmSegment, filmPose, filmArtwork, filmViewport, filmBrand, filmFocus, framingPlan, visualBudget, paintFilm, cinemaCue, illustrationLayout, cameraMotion, cameraTransform, closingOpacity, teachMotion } from "../assets/tour-film.mjs";
 import { createCinema, paintCinema } from "../assets/tour-cinema.mjs";
+import { createIllustration, paintIllustration } from "../assets/tour-illustration.mjs";
 import { createTourScore } from "../assets/tour-score.mjs";
 import { createWorkspace } from "../app-ui/learning-data-model.mjs";
 import { previewRoot, previewResourceAllowed, previewCsp, preparePreview, tourPageLink, resumeAfterScrub, healthFlowPosition, framePreview, fitPreview } from "../assets/tour.js";
@@ -24,7 +25,7 @@ const hasToken = (html, token) => {
 };
 
 // The published project is the only CSP source, including in sandboxed srcdoc.
-const moduleUrl = "https://kingsleyhk0323.github.io/ShadowPlayer/assets/tour.js?v=20261215-6";
+const moduleUrl = "https://kingsleyhk0323.github.io/ShadowPlayer/assets/tour.js?v=20261215-7";
 const trustedRoot = previewRoot(moduleUrl);
 assert.equal(trustedRoot?.href, "https://kingsleyhk0323.github.io/ShadowPlayer/");
 for (const url of [
@@ -129,8 +130,8 @@ const svgLabels = [];
 for (const scene of scenes) {
   assert.match(scene.path, /^(?:[a-z-]+\/)?[a-z-]+\.html$/);
   const html = await read(scene.path);
-  assert.equal((html.match(/assets\/tour\.js\?v=20261215-6/g) || []).length, 1, scene.path);
-  assert.equal((html.match(/assets\/tour\.css\?v=20261215-6/g) || []).length, 1, scene.path);
+  assert.equal((html.match(/assets\/tour\.js\?v=20261215-7/g) || []).length, 1, scene.path);
+  assert.equal((html.match(/assets\/tour\.css\?v=20261215-7/g) || []).length, 1, scene.path);
   for (const selector of cameraTargets(scene)) {
     for (const token of selector.split(/\s+/)) assert.ok(hasToken(html, token), scene.path + " missing " + token);
   }
@@ -161,6 +162,8 @@ for (const locale of locales) {
 const home = await read("index.html");
 assert.match(home, /<button[^>]*data-tour-start[^>]*hidden[^>]*>Watch tour<\/button>/);
 const source = await read("assets/tour.js");
+const illustrationSource = await read("assets/tour-illustration.mjs");
+assert.doesNotMatch(illustrationSource, /\b(?:fetch|setTimeout|setInterval|requestAnimationFrame)\s*\(|\b(?:window|document)\./);
 assert.match(source, /sandbox", "allow-same-origin"/);
 assert.doesNotMatch(source, /localStorage|sessionStorage|document\.cookie|sendBeacon|\.submit\(/);
 assert.match(source, /visibilitychange/);
@@ -173,7 +176,7 @@ assert.match(source, /function showFailure\(token\)[\s\S]*?pause\(\)[\s\S]*?data
 assert.match(source, /token !== generation \|\| !dialog\?\.open/);
 assert.match(source, /localeLoading\) \{ sceneIndex = index; return; \}/);
 assert.match(source, /if \(changed\) requests\.cancel\("locale"\)/);
-assert.match(source, /framePreview\(doc, plan\)/);
+assert.match(source, /framePreview\(doc, framingPlan\(state\.index, shot, screenSize\.height < 235\)\)/);
 assert.doesNotMatch(source, /reticle\.style\.(left|top|width|height)/);
 assert.match(source, /promoting !== candidate[\s\S]*?candidate\.cancel\(\)/);
 assert.match(source, /frame\?\.remove\(\);[\s\S]*?frame = candidate\.frame/);
@@ -259,7 +262,7 @@ assert.match(source, /function beginPending\(index\)[\s\S]*?retry\.remove\(\)/);
 assert.match(source, /status\.hidden = true;\s*retry\.remove\(\)/);
 assert.match(source, /retry = button[\s\S]*?playButton\.focus\(\)[\s\S]*?renderScene/);
 assert.doesNotMatch(source, /retry\.hidden|append\(status, retry\)/);
-assert.match(css, /grid-template-rows: minmax\(36px, \.8fr\) minmax\(44px, 1\.7fr\) minmax\(44px, \.65fr\)/);
+assert.match(css, /grid-template-rows: minmax\(32px, \.8fr\) minmax\(40px, 1\.7fr\) 44px/);
 assert.match(css, /repeat\(4, 44px\)/);
 assert.match(source, /sceneTitle\.scrollTop = 0/);
 assert.match(source, /updateCamera\(true, true\)/);
@@ -328,8 +331,79 @@ for (const [stageWidth, height] of [[300, 245], [355, 418], [390, 530], [768, 75
 // A seek must frame and measure the current source after applying its caption.
 const cameraUpdate = source.slice(source.indexOf("function updateCamera("), source.indexOf("function pageText("));
 assert.ok(cameraUpdate.indexOf("caption.textContent = line") < cameraUpdate.indexOf("stage.clientWidth"));
-assert.ok(cameraUpdate.indexOf("framePreview(doc, plan)") < cameraUpdate.indexOf("getBoundingClientRect()).filter"));
+assert.ok(cameraUpdate.indexOf("framePreview(doc, framingPlan(") < cameraUpdate.indexOf("getBoundingClientRect()).filter"));
 assert.ok(cameraUpdate.indexOf("getBoundingClientRect()).filter") < cameraUpdate.indexOf("cameraTransform(screenSize.width"));
+assert.match(source, /artworkSize = \{ width: artworkSvg\.clientWidth, height: artworkSvg\.clientHeight \}/);
+assert.match(source, /paintFilm\(art, state, artworkSize\)/);
+assert.match(source, /paintIllustration\(illustration, \{ \.\.\.state, \.\.\.illustrationSize \}\)/);
+assert.match(source, /shortResult && sourceClipped\(\)[\s\S]*?framingPlan\(state.index, shot, true\)/);
+assert.match(source, /state.index === 20 && shot === 2[\s\S]*?state.index === 26 && shot === 1/);
+assert.match(css, /\.tour-artwork \{[\s\S]*?right: 0;[\s\S]*?z-index: 1;[\s\S]*?background: linear-gradient/);
+assert.match(css, /\.tour-stage\[data-composition="split"\] \.tour-illustration \{[\s\S]*?width: [^;]+ !important/);
+assert.match(css, /\.tour-stage\[data-composition="stack"\] \.tour-illustration \{[\s\S]*?height: [^;]+ !important/);
+for (let index = 0; index < 29; index++) {
+  for (const time of [0, 1999, 2000, 3999, 4000, 6999, 7000, 7999, 8000, 9000, 11999]) {
+    const state = filmAt(index * sceneDuration + time);
+    const intended = [1, 17, 24, 25, 27].includes(index) || (index === 9 && [0, 2].includes(state.shot)) ||
+      (index === 26 && state.shot === 2) || (index === 28 && time < 8000 && state.shot < 2);
+    assert.equal(illustrationLayout(state, 1000, 500), intended ? "split" : "text", `${index}:${time}`);
+    assert.equal(illustrationLayout(state, 390, 500), intended ? "stack" : "text", `${index}:${time}`);
+    assert.equal(illustrationLayout(state, 568, 150), "text", "Short landscape prioritizes source text");
+  }
+}
+assert.deepEqual(framingPlan(20, 2, true), ["[data-export-result]", "#ld-export-heading"]);
+assert.deepEqual(framingPlan(26, 1, true), [".health-flow-response", "#process-architecture > h2"]);
+assert.equal(illustrationLayout(filmAt(343000), 1000, 500), "split");
+assert.equal(illustrationLayout(filmAt(343999), 390, 500), "stack");
+assert.equal(illustrationLayout(filmAt(344000), 1000, 500), "text");
+for (const still of [false, true]) {
+  for (const [local, expected] of [[6999, "split"], [7000, "split"], [7999, "split"], [8000, "text"]]) {
+    const state = filmAt(28 * sceneDuration + local, still);
+    assert.equal(illustrationLayout(state, 1000, 500), expected, `Closing layout ${local}, still=${still}`);
+    assert.equal(illustrationLayout(state, 390, 500), expected === "split" ? "stack" : "text");
+    assert.equal(illustrationLayout(state, 568, 150), "text", "Short viewport remains text-first");
+    if (still) assert.equal(closingOpacity(state), Number(local >= 8000));
+    else if (local <= 7000) assert.equal(closingOpacity(state), 0);
+    else if (local === 7999) assert.ok(closingOpacity(state) > .999 && closingOpacity(state) < 1);
+    else assert.equal(closingOpacity(state), 1);
+  }
+}
+assert.match(css, /@media \(prefers-reduced-motion: reduce\) \{[\s\S]*?\.tour-illustration svg \{ opacity: 1; \}/);
+
+// Exercise the handed-off illustration against a minimal SVG document.
+function illustrationDocument() {
+  const node = () => ({ attrs: {}, setAttribute(key, value) { this.attrs[key] = String(value); } });
+  let groups = [], svg = node();
+  svg.querySelectorAll = () => groups;
+  const layer = { ...node(), querySelector: () => svg };
+  Object.defineProperty(layer, "innerHTML", { set(html) {
+    groups = html.split(/<g data-cue="/).slice(1).map((part) => {
+      const el = node(), route = node(), trace = node(), ripple = node();
+      const objects = [...part.matchAll(/<g data-object=/g)].map(node);
+      el.parts = { route, trace, ripple, objects };
+      el.querySelector = (selector) => ({ "[data-route]": route, "[data-trace]": trace, "[data-ripple]": ripple })[selector];
+      el.querySelectorAll = () => objects;
+      return el;
+    });
+  } });
+  return { createElement: () => layer, snapshot: () => JSON.stringify([svg.attrs, groups]) , groups: () => groups, svg };
+}
+const illustrationDoc = illustrationDocument(), illustrationLayer = createIllustration(illustrationDoc);
+for (const [width, height] of [[250, 145], [300, 190], [520, 380], [640, 520], [816, 280]]) {
+  for (const [index, shot] of [[1, 0], [1, 1], [1, 2], [9, 0], [9, 2], [17, 1], [24, 2],
+    [25, 0], [26, 2], [27, 1], [28, 1]]) {
+    const state = { index, shot, cue: shot, time: 5000, fraction: .4, still: false, width, height };
+    paintIllustration(illustrationLayer, state);
+    const first = illustrationDoc.snapshot();
+    paintIllustration(illustrationLayer, { ...state, fraction: .9 });
+    paintIllustration(illustrationLayer, state);
+    assert.equal(illustrationDoc.snapshot(), first, "Illustration seeks are reversible");
+    assert.doesNotMatch(first, /NaN|Infinity/);
+    assert.equal(illustrationDoc.groups().filter((group) => group.attrs.display === "inline").length, 1);
+    paintIllustration(illustrationLayer, { ...state, still: true });
+    assert.doesNotMatch(illustrationDoc.snapshot(), /NaN|Infinity/);
+  }
+}
 assert.match(source, /new ResizeObserver\(alignViewport\)[\s\S]*?stageObserver\.observe\(stage\)/);
 assert.match(source, /stageObserver\?\.disconnect\(\)/);
 assert.match(source, /function alignViewport\(\)[\s\S]*?updateCamera\(true, true\)/);
@@ -402,7 +476,7 @@ for (const change of [{ open: false }, { failed: true }, { hidden: true }, { loc
 assert.match(source, /range\.addEventListener\("pointerdown"[\s\S]*?pause\(false\)/);
 assert.match(source, /"pointercancel"[\s\S]*?finishScrub\(event, true\)/);
 assert.match(source, /"blur"[\s\S]*?if \(scrub\) pause\(\)/);
-assert.match(source, /stage\.append\(screen, art, cinema, reticle, watermark, stageToggle, feedback\)/);
+assert.match(source, /stage\.append\(screen, art, illustration, cinema, reticle, watermark, stageToggle, feedback\)/);
 assert.match(source, /openLink\.href = tourPageLink\(scenes\[index\]\.path, locale, root, location\.href\)/);
 assert.match(css, /\.tour-stage-toggle \{[\s\S]*?inset: 0/);
 assert.match(css, /\.tour-chapter-mark/);

@@ -63,6 +63,8 @@ The `Website` branch hosts the static project site and documentation. Applicatio
 
 ## Product tour
 
+The film pairs original illustrations with focused, read-only excerpts of the actual pages when space allows. On small or text-heavy screens it prioritizes the source text and uses a compact excerpt for export results and health checks. The opening and closing artwork covers the underlying preview. <!-- OpenAI-Codex -->
+
 The opening camera keeps the landing ring, both actors and the wordmark in frame. Seeking or resizing the stage refits the current source even while playback is paused. <!-- OpenAI-Codex -->
 
 Select **Watch tour** to start a seven-chapter product film covering all 29 public content pages. The opening and closing use original ShadowPlayer artwork. Six short visual bridges lead into sanitized previews of the actual site, with synthetic demonstrations of scope selection, Teach, Imitate, optional AI review and learning-data packaging. Captions and controls follow the same seekable timeline in all 18 site languages.

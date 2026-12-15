@@ -1,7 +1,7 @@
 // Deterministic film timing and original route artwork. OpenAI-Codex.
 import { scenes, sceneDuration, sceneAt } from "./tour-scenes.mjs?v=20261215-1";
 
-export const filmVersion = "20261215-5";
+export const filmVersion = "20261215-6";
 const clamp = (n, a, b) => Math.min(b, Math.max(a, n));
 const ease = (n) => n * n * (3 - 2 * n);
 const beats = {
@@ -42,6 +42,21 @@ export function cinemaCue(state) {
   const t = state.still ? .72 : clamp(state.time / duration, 0, 1);
   const opacity = state.still ? Number(state.time < duration) : 1 - ease(clamp((t - .82) / .18, 0, 1));
   return { visible: state.time < duration, t, opacity };
+}
+
+// Reserve room for the real source before adding a visual composition.
+export function illustrationLayout(state, width, height) {
+  const active = [1, 17, 24, 25, 27].includes(state.index) ||
+    (state.index === 9 && [0, 2].includes(state.shot)) ||
+    (state.index === 26 && state.shot === 2) ||
+    (state.index === 28 && state.shot < 2);
+  // Keep the final source composition underneath the one-second art dissolve.
+  const covered = state.art && !(state.index === 28 && state.time < 8000);
+  if (!active || covered || !(width > 0 && height > 0)) return "text";
+  const usable = width - (width >= 520 && height <= 350 ? 60 : Math.min(96, Math.max(48, width * .07)) + 16);
+  if (usable >= 680 && height >= 250) return "split";
+  if (usable >= 220 && height >= 320) return "stack";
+  return "text";
 }
 
 // Each subject has its own shot rhythm. The hold leaves time to read the source.
@@ -107,8 +122,10 @@ export function filmFocus(state) {
 
 // Each frame uses real source nodes. Additional nodes provide context without
 // exposing the surrounding navigation or compressing an entire page.
-export function framingPlan(index, shot) {
+export function framingPlan(index, shot, compact = false) {
   const docs = (id) => ["#" + id + " > h2", "#" + id + " > p:not(.topic-label)"];
+  if (compact && index === 20 && shot === 2) return ["[data-export-result]", "#ld-export-heading"];
+  if (compact && index === 26 && shot === 1) return [".health-flow-response", "#process-architecture > h2"];
   const plans = {
     1: [["#home-title", ".home-tabs"], [".home-overview-copy > h2", ".home-overview-copy > p:not(.eyebrow):not(.home-boundary-note)"],
       [".home-global-actions > a", "#home-title"]],

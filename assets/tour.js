@@ -1,7 +1,8 @@
 // Read-only product tour. Updated by OpenAI-Codex.
 import { scenes, sceneDuration, cameraTargets, chapterStarts, sceneAt, advancePosition, policyParts, createTourRequests, isLocalGuideJump } from "./tour-scenes.mjs?v=20261215-1";
-import { filmAt, filmArtwork, framingPlan, visualBudget, paintFilm, cinemaCue, cameraMotion, cameraTransform, closingOpacity, teachMotion } from "./tour-film.mjs?v=20261215-5";
+import { filmAt, filmArtwork, framingPlan, visualBudget, paintFilm, cinemaCue, illustrationLayout, cameraMotion, cameraTransform, closingOpacity, teachMotion } from "./tour-film.mjs?v=20261215-6";
 import { createCinema, paintCinema } from "./tour-cinema.mjs?v=20261215-1";
+import { createIllustration, paintIllustration } from "./tour-illustration.mjs?v=20261215-1";
 import { createTourScore } from "./tour-score.mjs?v=20261215-1";
 
 // Only the published project may supply preview resources or CSP sources.
@@ -127,11 +128,12 @@ export function fitPreview(doc) {
 }
 
 const framingStyles = `
-html,body{box-sizing:border-box!important;width:100%!important;height:100%!important;min-width:0!important;min-height:0!important;overflow:hidden!important;scrollbar-width:none!important}
+html,body{box-sizing:border-box!important;width:100%!important;height:100%!important;min-width:0!important;min-height:0!important;overflow:hidden!important;scrollbar-width:none!important;background:transparent!important}
 body[data-tour-branch]{display:flex!important;flex-direction:column!important;justify-content:center!important;align-items:stretch!important;margin:0!important;padding:clamp(8px,2vw,24px)!important}
 [data-tour-branch][data-tour-branch]:not(body){display:block!important;position:static!important;inset:auto!important;box-sizing:border-box!important;width:100%!important;max-width:none!important;min-width:0!important;height:auto!important;min-height:0!important;max-height:none!important;margin:0!important;padding:0!important;overflow:visible!important;transform:none!important;border:0!important}
 [data-tour-branch]>:not([data-tour-branch]):not([data-tour-focus]):not([data-tour-keep]){display:none!important}
 [data-tour-focus],[data-tour-keep]{box-sizing:border-box!important;min-width:0!important;max-width:100%!important;margin:0!important;overflow-wrap:anywhere}
+[data-tour-focus]:is(h1,h2,h3,p),[data-tour-keep]:is(h1,h2,h3,p){width:100%!important;max-width:42rem!important;align-self:center!important}
 [data-tour-focus]{outline:1px solid #50e3e688!important;outline-offset:2px!important}
 [data-tour-focus] h2,[data-tour-keep] h2,[data-tour-focus] h3,[data-tour-keep] h3{margin:0 0 .35em!important}
 [data-tour-focus] svg,[data-tour-keep] svg{display:block;max-width:100%!important;max-height:calc(100vh - 32px)!important}
@@ -163,7 +165,7 @@ body[data-tour-branch]{display:flex!important;flex-direction:column!important;ju
 .health-flow-lanes[data-tour-focus] :is(h3,p){font-size:clamp(13px,1.8vw,18px)!important;margin:0!important}
 .health-flow-lanes[data-tour-focus] .health-flow-node{padding:6px!important}
 .health-flow-lanes[data-tour-focus] .health-flow-node p{display:none!important}
-.health-flow-response[data-tour-keep]{white-space:pre-wrap!important;overflow-wrap:anywhere!important;font-size:13px!important}
+.health-flow-response:is([data-tour-focus],[data-tour-keep]){white-space:pre-wrap!important;overflow-wrap:anywhere!important;font-size:13px!important}
 [data-tour-visual-budget] .sim-visual[data-tour-focus]>svg,
 [data-tour-visual-budget] .imitate-stage>svg{max-height:var(--tour-visual-height)!important}
 .feature-summary[data-tour-keep],.home-overview-copy p[data-tour-keep]{display:block!important;font-size:16px!important;line-height:1.4!important}
@@ -189,6 +191,14 @@ body[data-tour-branch]{display:flex!important;flex-direction:column!important;ju
 .ld-export-options[data-tour-keep]{display:flex!important;flex-direction:column!important;align-items:start!important;gap:4px!important;padding:4px!important}
 .ld-export-options[data-tour-keep] label{min-height:0!important;font-size:16px!important;line-height:1.35!important;white-space:normal!important}
 [data-export-result][data-tour-keep]:has([data-tour-example])>p{display:none!important}
+/* Center bounded source blocks even when their ancestors are block containers. */
+[data-tour-focus]:is(h1,h2,h3,p,.teach-scene),[data-tour-keep]:is(h1,h2,h3,p,.teach-scene){margin-inline:auto!important}
+body[data-tour-composition=split] :is([data-tour-focus],[data-tour-keep]):is(h1,h2,h3){font-size:clamp(24px,5.5vw,36px)!important;line-height:1.18!important;max-width:22ch!important}
+body[data-tour-composition=split] :is([data-tour-focus],[data-tour-keep]):is(p){font-size:clamp(17px,3.2vw,20px)!important;line-height:1.5!important;max-width:42ch!important}
+body[data-tour-composition=split]{text-align:start!important}
+body[data-tour-composition=split] [data-tour-focus]:is(h1,h2,h3,p){outline:none!important}
+body[data-tour-composition=stack] :is([data-tour-focus],[data-tour-keep]):is(h1,h2,h3){font-size:clamp(18px,5vw,26px)!important;line-height:1.2!important}
+body[data-tour-composition=stack] :is([data-tour-focus],[data-tour-keep]):is(p){font-size:16px!important;line-height:1.4!important}
 `;
 
 function seedPreview(doc, messages) {
@@ -340,12 +350,15 @@ function installTour() {
   let locale = getLocale();
   let dictionary = {};
   let policies = {};
-  let dialog, opener, frame, stage, screen, art, cinema, reticle, retry;
+  let dialog, opener, frame, stage, screen, art, cinema, illustration, reticle, retry;
   let caption, sceneTitle, chapterSelect, range, timeLabel, playButton, openLink, status;
   let stageToggle, feedback, scrub = null, pendingNoticeTimer = 0;
   let score, soundButton;
   let activeIndex = -1, filmCopy = {};
   let cameraBox = null, stageSize = { width: 0, height: 0 }, screenSize = { width: 0, height: 0 };
+  let illustrationSize = { width: 0, height: 0 };
+  let artworkSize = { width: 0, height: 0 };
+  let compositionFallback = "";
   let warm = null, promoting = null, stageObserver = null;
   let position = 0, sceneIndex = -1, playing = false, ready = false, lastTick = 0, raf = 0, generation = 0;
   const requests = createTourRequests();
@@ -424,6 +437,7 @@ function installTour() {
     const time = clock(position) + " / " + clock(total);
     if (timeLabel.textContent !== time) timeLabel.textContent = time;
     chapterSelect.value = String(chapterStarts().filter((start) => start <= sceneIndex).at(-1) ?? 0);
+    chapterSelect.title = chapterSelect.selectedOptions[0]?.textContent || "";
   }
   function pause(cancelScrub = true) {
     if (cancelScrub) scrub = null;
@@ -813,12 +827,24 @@ function installTour() {
 
     // Content changes can resize the stage even when the window does not.
     // Measure after text is applied, and only at a layout or shot boundary.
-    const changed = force || captionChanged || lastTarget !== targetKey;
+    let changed = force || captionChanged || lastTarget !== targetKey;
     if (changed) {
       stageSize = { width: stage.clientWidth, height: stage.clientHeight };
-      screenSize = { width: screen.clientWidth, height: screen.clientHeight };
     }
-    paintFilm(art, state, screenSize);
+    const layoutKey = [state.index, state.shot, locale, stageSize.width, stageSize.height].join(":");
+    let layout = compositionFallback === layoutKey ? "text" : illustrationLayout(state, stageSize.width, stageSize.height);
+    if (stage.dataset.composition !== layout) {
+      stage.dataset.composition = layout;
+      illustration.hidden = layout === "text";
+      changed = true;
+    }
+    if (changed) {
+      screenSize = { width: screen.clientWidth, height: screen.clientHeight };
+      const artworkSvg = art.firstElementChild;
+      artworkSize = { width: artworkSvg.clientWidth, height: artworkSvg.clientHeight };
+      if (layout !== "text") illustrationSize = { width: illustration.clientWidth, height: illustration.clientHeight };
+    }
+    paintFilm(art, state, artworkSize);
     stage.style.setProperty("--film-art-opacity", String(closingOpacity(state)));
     stage.classList.toggle("is-art", state.art);
     const bridge = cinemaCue(state);
@@ -828,28 +854,64 @@ function installTour() {
       index: state.index, chapter: scenes[state.index].chapter, time: state.time,
       t: bridge.t, still: state.still, width: stageSize.width, height: stageSize.height
     });
+    if (layout !== "text") paintIllustration(illustration, { ...state, ...illustrationSize });
     // The source nodes carry their own focus outline, so it follows reflow.
     reticle.hidden = true;
     if (!ready || !frame?.contentDocument || state.index !== activeIndex) return;
     const doc = frame.contentDocument;
     if (changed) {
       lastTarget = targetKey;
+      doc.body.dataset.tourComposition = layout;
       updateArt(doc, step);
       updatePageArt(doc, step);
       annotateExample(doc, state, step);
       if (state.index === 0) {
         framePreview(doc, ["#hero-h", ".nav__logo", ".home-brand-banner"]);
       } else {
-        const plan = framingPlan(state.index, state.index === 9 ? state.shot : step);
-        const focus = framePreview(doc, plan);
+        const shot = state.index === 9 ? state.shot : step;
+        let focus = framePreview(doc, framingPlan(state.index, shot, screenSize.height < 235));
         fitPreview(doc);
+        if (layout !== "text") {
+          const height = doc.documentElement.clientHeight;
+          const clipped = [...doc.querySelectorAll("[data-tour-focus], [data-tour-keep]")].some((node) => {
+            const box = node.getBoundingClientRect();
+            return box.top < 0 || box.bottom > height;
+          });
+          if (clipped) {
+            // Long translations take priority over the illustration. Remember this
+            // layout only for the current shot and size to avoid repeated reflow.
+            compositionFallback = layoutKey;
+            layout = "text";
+            stage.dataset.composition = layout;
+            illustration.hidden = true;
+            doc.body.dataset.tourComposition = layout;
+            screenSize = { width: screen.clientWidth, height: screen.clientHeight };
+            focus = framePreview(doc, framingPlan(state.index, shot, true));
+            fitPreview(doc);
+          }
+        }
+        const shortResult = (state.index === 20 && shot === 2) || (state.index === 26 && shot === 1);
+        const sourceClipped = () => {
+          const height = doc.documentElement.clientHeight;
+          return [...doc.querySelectorAll("[data-tour-focus], [data-tour-keep]")].some((node) => {
+            const box = node.getBoundingClientRect();
+            return box.top < 0 || box.bottom > height;
+          });
+        };
+        if (shortResult && sourceClipped()) {
+          focus = framePreview(doc, framingPlan(state.index, shot, true));
+          fitPreview(doc);
+          if (sourceClipped()) {
+            focus = framePreview(doc, [state.index === 20 ? "[data-export-result]" : ".health-flow-response"]);
+          }
+        }
         if (state.index >= 24 && focus) {
           const height = doc.documentElement.clientHeight;
           const clipped = [...doc.querySelectorAll("[data-tour-focus], [data-tour-keep]")].some((node) => {
             const box = node.getBoundingClientRect();
             return box.top < 0 || box.bottom > height;
           });
-          if (clipped && focus.parentElement?.id) {
+          if (clipped && !shortResult && focus.parentElement?.id) {
             const id = focus.parentElement.id;
             framePreview(doc, ["#" + id + " > h2", "#" + id + " > .topic-label", "main h1"]);
           }
@@ -995,9 +1057,11 @@ function installTour() {
     if (!chapter || !sceneTitle) return;
     const name = t(chapterKeys[chapter - 1]);
     const meta = [t("chapter") + " " + chapter, (activeIndex + 1) + "/" + scenes.length];
-    if (normalize(name).toLocaleLowerCase() !== normalize(lastTitle).toLocaleLowerCase()) meta.push(name);
+    sceneTitle.setAttribute("aria-label", [...meta, name, lastTitle].filter(Boolean).join(" · "));
     sceneTitle.replaceChildren(
       element("span", "tour-chapter-meta", meta.join(" · ")),
+      ...(normalize(name).toLocaleLowerCase() !== normalize(lastTitle).toLocaleLowerCase()
+        ? [element("span", "tour-chapter-name", name)] : []),
       element("span", "tour-scene-name", lastTitle)
     );
   }
@@ -1118,6 +1182,8 @@ function installTour() {
     art.innerHTML = filmArtwork;
     cinema = createCinema(document);
     cinema.hidden = true;
+    illustration = createIllustration(document);
+    illustration.hidden = true;
     const watermark = element("img", "tour-watermark");
     watermark.src = new URL("./brand/kingsley-watermark.webp", import.meta.url).href;
     watermark.alt = "";
@@ -1141,7 +1207,7 @@ function installTour() {
     retry.classList.add("tour-retry");
     feedback = element("div", "tour-feedback");
     feedback.append(status);
-    stage.append(screen, art, cinema, reticle, watermark, stageToggle, feedback);
+    stage.append(screen, art, illustration, cinema, reticle, watermark, stageToggle, feedback);
     // The artwork is painted after the dialog is attached.
     const story = element("section", "tour-story");
     sceneTitle = element("h3", "tour-chapter");
@@ -1311,7 +1377,7 @@ function installTour() {
       stageObserver = new ResizeObserver(alignViewport);
       stageObserver.observe(stage);
     }
-    paintFilm(art, filmAt(0, reduced.matches));
+    updateCamera(true, true);
     alignViewport();
     playButton.focus();
     status.textContent = t("loading");
