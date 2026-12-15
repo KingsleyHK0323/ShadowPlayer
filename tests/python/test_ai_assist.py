@@ -773,6 +773,152 @@ class ProviderTests(unittest.TestCase):
         with self.assertRaises(ProviderError):
             client.inspect(png(), {}, confirmed=True)
 
+    def test_offline_provider_task_matrix_keeps_prepared_bytes_and_gates(self):
+        # OpenAI-Codex
+        providers = ("deepseek", "anthropic", "openai", "openrouter", "moonshot",
+                     "ollama_cloud", "ollama_local", "custom")
+        images = (png(), png((64, 48)))
+        advice = {"suggestion": {"action": "stay", "reason": "Synthetic marker.", "confidence": .9}}
+        for provider in providers:
+            mode, endpoint = provider_defaults(provider)
+            key = "offline-test-key" if mode == "cloud" else ""
+            model = "deepseek-flash" if provider == "deepseek" else "offline-model"
+            for modality, purpose, image in (("text", "signal_review", None),
+                                             ("vision", "signal_review", images[0]),
+                                             ("vision", "scope_reading", images[1])):
+                with self.subTest(provider=provider, modality=modality, purpose=purpose):
+                    config = ProviderConfig(mode, endpoint, model, key, provider=provider, modality=modality)
+                    content = {"text": [], "events": []} if purpose == "scope_reading" else advice
+                    if provider == "anthropic":
+                        response = {"content": [{"type": "text", "text": json.dumps(content)}]}
+                    elif provider in ("ollama_cloud", "ollama_local"):
+                        response = {"message": {"content": json.dumps(content)}}
+                    else:
+                        response = {"choices": [{"error": None, "message": {"content": json.dumps(content)}}]}
+                    transport = Mock(return_value=FakeResponse(json.dumps(response).encode()))
+                    client = MultimodalClient(config, transport)
+                    context = {} if purpose == "scope_reading" else {"dx": 1, "dy": 2}
+                    prepared = client.prepare_request(image, context, purpose=purpose)
+                    with self.assertRaises(PermissionError):
+                        client.inspect(image, context, purpose=purpose, prepared_request=prepared)
+                    transport.assert_not_called()
+                    result = client.inspect(image, context, purpose=purpose, confirmed=True,
+                                            prepared_request=prepared, authorize_send=lambda: True)
+                    request = transport.call_args.args[0]
+                    self.assertEqual(request.data, prepared.body)
+                    self.assertEqual(hashlib.sha256(request.data).hexdigest(), prepared.preview()["body_sha256"])
+                    self.assertEqual(result.suggestion is None, purpose == "scope_reading")
+                    transport.assert_called_once()
+                    with self.assertRaises(ProviderError):
+                        client.inspect(image, context, purpose=purpose, confirmed=True, prepared_request=prepared)
+                    transport.assert_called_once()
+
+    def test_mixed_choice_and_message_signals_are_rejected(self):
+        # OpenAI-Codex
+        content = json.dumps({
+            "suggestion": {"action": "stay", "reason": "Synthetic marker.", "confidence": .9},
+        })
+        message = {"content": content}
+        cases = (
+            ("openrouter", {"choices": [{"message": message, "finish_reason": "stop",
+                                       "error": {"message": "private detail"}}]}),
+            ("openrouter", {"choices": [{"message": message, "error": {"message": "private detail"}}]}),
+            ("deepseek", {"choices": [{"message": dict(message, server_tool_calls=[{"id": "private"}]),
+                                      "finish_reason": "stop"}]}),
+            ("openai", {"choices": [{"message": message},
+                                    {"error": {"message": "private detail"},
+                                     "message": {"refusal": "private refusal"}}]}),
+            ("openai", {"choices": []}),
+            ("openai", {"choices": {"0": {"message": message}}}),
+            ("openai", {"choices": [None]}),
+            ("openai", {"choices": [{"message": dict(message, error={"message": "private detail"})}]}),
+            ("openai", {"choices": [{"message": {"content": [
+                {"type": "text", "text": content, "refusal": "private refusal"},
+            ]}}]}),
+        )
+        for provider, response in cases:
+            mode, endpoint = provider_defaults(provider)
+            config = ProviderConfig(mode, endpoint, "offline-model", "offline-test-key",
+                                    provider=provider, modality="text")
+            transport = Mock(return_value=FakeResponse(json.dumps(response).encode()))
+            with self.subTest(provider=provider, response=response):
+                with self.assertRaises(ProviderError) as caught:
+                    MultimodalClient(config, transport).inspect(None, {"dx": 0, "dy": 1}, confirmed=True)
+                self.assertNotIn("private", str(caught.exception))
+                transport.assert_called_once()
+
+    def test_optional_empty_signals_and_metadata_remain_compatible(self):
+        # OpenAI-Codex
+        content = json.dumps({
+            "suggestion": {"action": "stay", "reason": "Synthetic marker.", "confidence": .9},
+        })
+        response = {"metadata": {"error": "unrelated"}, "choices": [{
+            "error": None, "message": {"content": content, "tool_calls": [],
+                                       "server_tool_calls": [], "refusal": None},
+        }]}
+        for provider in ("deepseek", "openai", "openrouter", "moonshot", "custom"):
+            mode, endpoint = provider_defaults(provider)
+            key = "offline-test-key" if mode == "cloud" else ""
+            config = ProviderConfig(mode, endpoint, "offline-model", key, provider=provider, modality="text")
+            transport = Mock(return_value=FakeResponse(json.dumps(response).encode()))
+            with self.subTest(provider=provider):
+                result = MultimodalClient(config, transport).inspect(None, {"dx": 0, "dy": 1}, confirmed=True)
+                self.assertEqual(result.suggestion.action, "stay")
+                transport.assert_called_once()
+
+    def test_response_json_numeric_limits_and_duplicate_keys(self):
+        # OpenAI-Codex
+        digits = "9" * 5000
+        inner = ('{"suggestion":{"action":"stay","reason":"Synthetic marker.",'
+                 '"confidence":' + digits + '}}')
+        inner_duplicate = ('{"suggestion":{"action":"stay","reason":"Synthetic marker.",'
+                           '"confidence":0.9,"confidence":0.8}}')
+        outer = json.dumps({"choices": [{"message": {"content": inner}}]}).encode()
+        duplicate = json.dumps({"choices": [{"message": {"content": inner_duplicate}}]}).encode()
+        outer_number = b'{"metadata":' + digits.encode() + b',"choices":[]}'
+        outer_duplicate = b'{"choices":[],"choices":[]}'
+        nonfinite = (b'{"choices":[{"message":{"content":"unused"}}],"metadata":1e999}',
+                     b'{"choices":[{"message":{"content":"unused"}}],"metadata":NaN}')
+        for raw, duplicate_key in ((outer, False), (duplicate, True), (outer_number, False),
+                                   (outer_duplicate, True), *((item, False) for item in nonfinite)):
+            mode, endpoint = provider_defaults("openai")
+            config = ProviderConfig(mode, endpoint, "offline-model", "offline-test-key",
+                                    provider="openai", modality="text")
+            transport = Mock(return_value=FakeResponse(raw))
+            with self.subTest(size=len(raw), duplicate_key=duplicate_key):
+                with self.assertRaises(ProviderError) as caught:
+                    MultimodalClient(config, transport).inspect(None, {"dx": 0, "dy": 1}, confirmed=True)
+                if duplicate_key:
+                    self.assertEqual(str(caught.exception), "The model response contains duplicate JSON keys")
+                self.assertNotIn(digits[:30], str(caught.exception))
+                transport.assert_called_once()
+
+    def test_inner_nonfinite_and_oversized_numeric_values_are_rejected(self):
+        # OpenAI-Codex
+        mode, endpoint = provider_defaults("openai")
+        config = ProviderConfig(mode, endpoint, "offline-model", "offline-test-key",
+                                provider="openai", modality="vision")
+        for literal in ("NaN", "Infinity", "-Infinity", "1e999", "1" + "0" * 101, "9" * 5000):
+            inner = ('{"text":[{"text":"Score","language":"en","confidence":0.9,'
+                     '"bounds":[0,0,0.5,0.5],"value":' + literal + '}],"events":[]}')
+            raw = json.dumps({"choices": [{"message": {"content": inner}}]}).encode()
+            transport = Mock(return_value=FakeResponse(raw))
+            with self.subTest(length=len(literal), prefix=literal[:8]), self.assertRaises(ProviderError):
+                MultimodalClient(config, transport).inspect(png(), {}, confirmed=True)
+            transport.assert_called_once()
+
+    def test_unexpected_transport_error_is_not_retried_or_reclassified(self):
+        # OpenAI-Codex
+        mode, endpoint = provider_defaults("openai")
+        config = ProviderConfig(mode, endpoint, "offline-model", "offline-test-key",
+                                provider="openai", modality="text")
+        failure = RuntimeError("synthetic transport failure")
+        transport = Mock(side_effect=failure)
+        with self.assertRaises(RuntimeError) as caught:
+            MultimodalClient(config, transport).inspect(None, {"dx": 0}, confirmed=True)
+        self.assertIs(caught.exception, failure)
+        transport.assert_called_once()
+
     def test_payload_preview_and_review_ledger_exclude_credentials(self):
         preview = payload_preview(png(), {"dx": 12, "dy": 55})
         self.assertEqual(preview["image_size"], "480x300")

@@ -1,5 +1,11 @@
 # Change Log
 
+## 2026-12-15 — AI response checks (#35 B22, development code only)
+
+- Reject chat replies with multiple choices or explicit errors, refusals and tool calls in the response, choice, message or text block. Accept omitted optional status fields and empty tool lists where supported.
+- Bound JSON number parsing and reject non-finite values. Keep duplicate-key errors distinct and avoid showing raw provider content. Preserve the one-request consent gate and prepared request bytes.
+- Run the focused AI and scope preview suites with synthetic replies and an in-memory transport. All 47 AI tests and 132 scope preview tests passed. Live providers and real devices remain unverified. <!-- OpenAI-Codex -->
+
 ## 2026-12-15 — Signal Catch Teach input alignment (#35 B21, development code only)
 
 - Skip uncertain keyboard intervals and conflicting simultaneous inputs, including opposing touch contacts, before recording learning rows. Advance each Teach step with the aligned input. Keep clear turns, single-direction taps, explicit neutral values and continuous input values with their original types.

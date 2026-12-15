@@ -384,6 +384,44 @@ def _unique_object(pairs):
     return result
 
 
+def _response_json(value, message):
+    # OpenAI-Codex
+    def bounded_int(token):
+        if len(token.lstrip("-")) > 1000:
+            raise ValueError
+        return int(token)
+
+    def finite_float(token):
+        if len(token) > 1000:
+            raise ValueError
+        result = float(token)
+        if not math.isfinite(result):
+            raise ValueError
+        return result
+
+    def reject_constant(_token):
+        raise ValueError
+
+    try:
+        return json.loads(value, object_pairs_hook=_unique_object,
+                          parse_int=bounded_int, parse_float=finite_float,
+                          parse_constant=reject_constant)
+    except ProviderError:
+        raise
+    except (ValueError, OverflowError, RecursionError):
+        raise ProviderError(message) from None
+
+
+def _reject_response_signals(value):
+    # OpenAI-Codex
+    if (value.get("error") is not None
+            or value.get("refusal") not in (None, "")
+            or value.get("tool_calls") not in (None, [])
+            or value.get("server_tool_calls") not in (None, [])
+            or value.get("function_call") not in (None, {})):
+        raise ProviderError("The provider response was incomplete or refused; no advice was applied")
+
+
 def _confidence(value) -> float:
     if type(value) not in (int, float):
         raise ProviderError("The model returned an invalid confidence")
@@ -422,10 +460,7 @@ def _parse_content(value, modality: str = "vision", *, allow_suggestion: bool = 
         raise ProviderError("The model response contains invalid Unicode") from error
     if response_size > MAX_RESPONSE_BYTES:
         raise ProviderError("The model response is empty or too large")
-    try:
-        payload = json.loads(value, object_pairs_hook=_unique_object)
-    except (json.JSONDecodeError, RecursionError) as error:
-        raise ProviderError("The model response is not valid JSON") from error
+    payload = _response_json(value, "The model response is not valid JSON")
     allowed_keys = {"suggestion"} if modality == "text" else {"text", "events", "suggestion"}
     if not allow_suggestion:
         allowed_keys = {"text", "events"}
@@ -637,6 +672,7 @@ class MultimodalClient:
         try:
             if not isinstance(envelope, dict) or "error" in envelope:
                 raise ProviderError("The provider reported an error; no advice was applied")
+            _reject_response_signals(envelope)
             if protocol == "anthropic-messages":
                 if "role" in envelope and envelope["role"] != "assistant":
                     raise ProviderError("The provider response was incomplete or refused; no advice was applied")
@@ -650,6 +686,7 @@ class MultimodalClient:
                 for block in blocks:
                     if not isinstance(block, dict):
                         raise TypeError
+                    _reject_response_signals(block)
                     block_type = block.get("type")
                     if block_type == "text":
                         if not isinstance(block.get("text"), str):
@@ -668,21 +705,27 @@ class MultimodalClient:
                 message = envelope["message"]
                 if not isinstance(message, dict):
                     raise TypeError
+                _reject_response_signals(message)
                 if ("role" in message and message["role"] != "assistant"
                         or message.get("refusal") not in (None, "")
                         or message.get("tool_calls") not in (None, [])):
                     raise ProviderError("The provider response was incomplete or refused; no advice was applied")
                 content = message["content"]
             else:
-                choice = envelope["choices"][0]
+                choices = envelope["choices"]
+                if not isinstance(choices, list) or len(choices) != 1:
+                    raise TypeError
+                choice = choices[0]
                 if not isinstance(choice, dict):
                     raise TypeError
+                _reject_response_signals(choice)
                 finish_reason = choice.get("finish_reason")
                 if finish_reason not in (None, "stop"):
                     raise ProviderError("The provider response was incomplete or refused; no advice was applied")
                 message = choice["message"]
                 if not isinstance(message, dict):
                     raise TypeError
+                _reject_response_signals(message)
                 if ("role" in message and message["role"] != "assistant"
                         or message.get("refusal") not in (None, "")
                         or message.get("tool_calls") not in (None, [])
@@ -697,6 +740,7 @@ class MultimodalClient:
                             raise ProviderError(
                                 "The provider response was incomplete or refused; no advice was applied"
                             )
+                        _reject_response_signals(block)
                         text_parts.append(block["text"])
                     content = "".join(text_parts)
             if not isinstance(content, str):
@@ -903,9 +947,10 @@ class MultimodalClient:
         if len(raw) > MAX_RESPONSE_BYTES:
             raise ProviderError("The model response exceeded 256 KiB")
         try:
-            envelope = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object)
-        except (UnicodeError, json.JSONDecodeError, KeyError, IndexError, TypeError, RecursionError) as error:
-            raise ProviderError("The endpoint returned an unsupported chat response") from error
+            decoded = raw.decode("utf-8")
+        except UnicodeError:
+            raise ProviderError("The endpoint returned an unsupported chat response") from None
+        envelope = _response_json(decoded, "The endpoint returned an unsupported chat response")
         return _parse_content(
             self._response_content(protocol, envelope),
             "scope_reading" if purpose == "scope_reading" else self.config.modality,
