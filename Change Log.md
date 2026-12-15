@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Adapt the tour to short landscape screens with side-by-side previews and captions, compact 44px controls and camera realignment on resize. Keep the page link reachable with enlarged text, bound and scroll long headings, and reset the story, heading, caption and link scroll positions between scenes. Add a hosted landscape geometry probe and offline checks. Deployment and hosted verification remain pending. <!-- OpenAI-Codex -->
+
+- Fix sandboxed tour previews in Firefox by using a validated, project-path HTTPS content security policy for styles, images, fonts and the base URL. Preserve the sandbox and add offline source validation plus hosted checks for applied CSS and the visible banner. Deployment and hosted verification remain pending. <!-- OpenAI-Codex -->
+
 - Clarify the tour's player benefits and current page position in all 18 languages. Pause on preview failure, preserve query boundaries for in-page links, and coordinate localized preview loading. Extend the hosted Chromium tour probe to verify every route after first-party resources settle. <!-- OpenAI-Codex -->
 
 - Add an explicitly started, seven-chapter product tour covering all 29 public content pages. Show sanitized, read-only page previews with timed camera targets, localized captions, chapter seeking, pause, replay, exit and direct page links. Pause on tab hiding, respect reduced motion, and keep previews free of live controls, tracking and consent actions. Add offline route, locale and timeline checks and targeted deployed-browser probes. <!-- OpenAI-Codex -->

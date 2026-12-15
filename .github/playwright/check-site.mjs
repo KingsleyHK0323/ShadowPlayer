@@ -361,6 +361,26 @@ async function inspectTour(page, engine, route, viewport) {
     }, null, { timeout: 16000 });
     if (await dialog.locator("[data-tour-failure]").count()) throw new Error("Tour preview failed.");
     probe(engine, route, viewport, category, true, "Tour preview did not open.");
+    category = "tour-assets";
+    await page.waitForFunction(() => {
+      if (document.querySelector(".tour-dialog [data-tour-failure]")) return true;
+      const doc = document.querySelector(".tour-dialog iframe[data-tour-preview]")?.contentDocument;
+      const sheet = [...(doc?.querySelectorAll('link[rel="stylesheet"]') || [])]
+        .find((link) => new URL(link.href).pathname.endsWith("/assets/system.css"));
+      const logo = doc?.querySelector(".nav__logo");
+      const image = doc?.querySelector('img[src$="/assets/brand/shadowplayer-banner-1600.jpg"]');
+      if (!sheet?.sheet || !logo || !image?.complete || !image.naturalWidth) return false;
+      try {
+        const style = doc.defaultView.getComputedStyle(logo);
+        const imageStyle = doc.defaultView.getComputedStyle(image);
+        const rect = image.getBoundingClientRect();
+        return sheet.sheet.cssRules.length > 0 && ["flex", "inline-flex"].includes(style.display) &&
+          doc.defaultView.getComputedStyle(doc.documentElement).boxSizing === "border-box" &&
+          imageStyle.visibility !== "hidden" && rect.width > 0 && rect.height > 0;
+      } catch { return false; }
+    }, null, { timeout: 16000 });
+    if (await dialog.locator("[data-tour-failure]").count()) throw new Error("Tour preview failed.");
+    probe(engine, route, viewport, category, true, "Preview CSS or the visible banner did not load.");
     category = "tour-progress";
     const initial = Number(await dialog.locator("[data-tour-progress]").inputValue());
     await page.waitForFunction((value) => Number(document.querySelector(".tour-dialog [data-tour-progress]")?.value) > value,
@@ -369,6 +389,35 @@ async function inspectTour(page, engine, route, viewport) {
     await page.waitForFunction(() => document.querySelector(".tour-dialog")?.dataset.tourPlaying === "false", null, { timeout: 2000 });
     probe(engine, route, viewport, category, true, "Tour did not advance and pause.");
     await activity.idle();
+    category = "tour-landscape";
+    await activity.idle();
+    const originalViewport = page.viewportSize();
+    try {
+      await page.setViewportSize({ width: 568, height: 320 });
+      await page.waitForFunction(() => {
+        const dialog = document.querySelector(".tour-dialog");
+        const rect = (selector) => dialog?.querySelector(selector)?.getBoundingClientRect();
+        const stage = rect(".tour-stage"), story = rect(".tour-story");
+        const caption = rect(".tour-caption"), link = rect("[data-tour-open]");
+        const controls = [...(dialog?.querySelectorAll(".tour-button, .tour-select, .tour-range") || [])];
+        const frame = dialog?.querySelector("iframe[data-tour-preview]");
+        const focus = frame?.contentDocument?.querySelector("[data-tour-focus]")?.getBoundingClientRect();
+        const visible = (r) => r && r.width > 0 && r.height > 0 &&
+          r.top >= 0 && r.bottom <= innerHeight && r.left >= 0 && r.right <= innerWidth;
+        return dialog?.dataset.tourPlaying === "false" && dialog.scrollWidth <= dialog.clientWidth &&
+          visible(stage) && stage.height >= 110 && visible(story) &&
+          (stage.right <= story.left || story.right <= stage.left) &&
+          visible(caption) && caption.height >= 40 && visible(link) && link.height >= 44 &&
+          controls.length >= 6 && controls.every((node) => {
+            const r = node.getBoundingClientRect();
+            return visible(r) && r.height >= 44;
+          }) && focus && focus.bottom > 0 && focus.top < frame.contentWindow.innerHeight;
+      }, null, { timeout: 4000 });
+      probe(engine, route, viewport, category, true, "Landscape tour controls or preview are clipped.");
+      await activity.idle();
+    } finally {
+      if (originalViewport) await page.setViewportSize(originalViewport);
+    }
     category = "tour-chapter";
     await dialog.locator("[data-tour-chapter]").selectOption({ index: 2 }, { timeout: 3000 });
     await page.waitForFunction(() => {
@@ -544,7 +593,7 @@ function markdownSummary(routeSource, expectedPages) {
       const probeStats = stats.probes[key] || { passed: 0, total: 0 };
       return `${probeStats.passed}/${probeStats.total}`;
     };
-    return `| ${name} ${stats.browserVersion} | ${stats.pageRuns}/${expectedPages * VIEWPORTS.length} | ${probeCell("http-200")} | ${probeCell("page-title")} | ${probeCell("visible-content")} | ${probeCell("horizontal-overflow")} | ${stats.assetResponses}/${stats.assetFailures} | ${stats.pageErrors} | ${stats.consoleErrors} | ${probeCell("app-navigation")} | ${probeCell("guide-replay-complete")} | ${probeCell("locale-return-to-english")} | ${probeCell("tour-entry")} | ${probeCell("tour-progress")} | ${probeCell("tour-chapter")} | ${probeCell("tour-return")} | ${probeCell("tour-route-coverage")} |`;
+    return `| ${name} ${stats.browserVersion} | ${stats.pageRuns}/${expectedPages * VIEWPORTS.length} | ${probeCell("http-200")} | ${probeCell("page-title")} | ${probeCell("visible-content")} | ${probeCell("horizontal-overflow")} | ${stats.assetResponses}/${stats.assetFailures} | ${stats.pageErrors} | ${stats.consoleErrors} | ${probeCell("app-navigation")} | ${probeCell("guide-replay-complete")} | ${probeCell("locale-return-to-english")} | ${probeCell("tour-entry")} | ${probeCell("tour-assets")} | ${probeCell("tour-landscape")} | ${probeCell("tour-progress")} | ${probeCell("tour-chapter")} | ${probeCell("tour-return")} | ${probeCell("tour-route-coverage")} |`;
   });
 
   const lines = [
@@ -554,8 +603,8 @@ function markdownSummary(routeSource, expectedPages) {
     `Route source: ${routeSource}`,
     `Route count: ${expectedPages}; viewport sizes: 1366×768 and 390×844; engines: Chromium, Firefox, WebKit.`,
     "",
-    "| Engine | Page loads | HTTP 200 | Title | Visible content | No horizontal overflow | Assets checked/failed | Page errors | Console errors | App navigation | Guide replay | Locale round trip | Tour entry | Tour playback | Tour chapter | Tour return | Tour routes |",
-    "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    "| Engine | Page loads | HTTP 200 | Title | Visible content | No horizontal overflow | Assets checked/failed | Page errors | Console errors | App navigation | Guide replay | Locale round trip | Tour entry | Tour assets | Tour landscape | Tour playback | Tour chapter | Tour return | Tour routes |",
+    "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ...rows,
     "",
     `Result: ${failures.length === 0 ? "PASS" : `FAIL (${failures.length} issue(s))`}.`,

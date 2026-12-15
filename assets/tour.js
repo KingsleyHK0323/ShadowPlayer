@@ -1,14 +1,40 @@
 // Read-only product tour. Updated by OpenAI-Codex.
 import { scenes, sceneDuration, cameraTargets, chapterStarts, sceneAt, cameraAt, advancePosition, policyParts, createTourRequests, isLocalGuideJump } from "./tour-scenes.mjs?v=20261215-1";
 
-const root = new URL("../", import.meta.url);
+// Only the published project may supply preview resources or CSP sources.
+const projectUrl = "https://kingsleyhk0323.github.io/ShadowPlayer/";
+export function previewRoot(moduleHref) {
+  try {
+    const url = new URL(moduleHref);
+    if (url.username || url.password || url.hash || url.origin !== new URL(projectUrl).origin ||
+        url.protocol !== "https:" || url.pathname !== "/ShadowPlayer/assets/tour.js") return null;
+    return new URL("../", url);
+  } catch { return null; }
+}
+export function previewResourceAllowed(value, base) {
+  try {
+    if (!(base instanceof URL) || base.href !== projectUrl) return false;
+    const url = new URL(value);
+    return url.protocol === "https:" && !url.username && !url.password &&
+      url.origin === base.origin && url.pathname.startsWith(base.pathname) &&
+      /^\/ShadowPlayer\/(?:[A-Za-z0-9._~-]+\/)*[A-Za-z0-9._~-]*$/.test(url.pathname);
+  } catch { return false; }
+}
+export function previewCsp(base) {
+  if (!(base instanceof URL) || base.href !== projectUrl) throw new Error("Untrusted preview root");
+  // A path-qualified HTTPS source also matches resources in sandboxed srcdoc.
+  const source = base.href;
+  return "default-src 'none'; style-src " + source + " 'unsafe-inline'; img-src " + source +
+    " data:; font-src " + source + "; base-uri " + source + "; form-action 'none'";
+}
+const root = previewRoot(import.meta.url);
 const version = "20261215-1";
 const chapterKeys = ["Overview", "Game Monitor", "Teach", "Imitate", "AI assist, optional", "Learning data", "Architecture"];
 const controlKeys = ["Play replay", "Pause replay", "Previous step", "Next step", "Reset replay"];
 const normalize = (value) => (value || "").replace(/\s+/g, " ").trim();
 const format = (text, values) => text.replace(/\{([a-zA-Z]+)\}/g, (match, key) => String(values[key] ?? match));
 const localUrl = (path) => new URL(path, root);
-const allowed = (url) => url.origin === root.origin && url.pathname.startsWith(root.pathname);
+const allowed = (url) => previewResourceAllowed(url, root);
 const getLocale = () => window.shadowPlayerI18n?.requestedLocale || document.documentElement.lang || "en";
 const fallback = {
   watch: "Watch tour", title: "ShadowPlayer tour", open: "Open this page",
@@ -73,6 +99,7 @@ function seedPreview(doc, messages) {
 
 // Preview documents have no executable scripts, live forms, navigation or external resources.
 export function preparePreview(html, pageUrl, messages, policies, locale) {
+  if (!allowed(pageUrl)) throw new Error("Untrusted preview page");
   const doc = new DOMParser().parseFromString(html, "text/html");
   doc.querySelectorAll("script, noscript, iframe, frame, object, embed, audio, video, base, meta, dialog").forEach((node) => node.remove());
   doc.querySelectorAll("form").forEach((node) => {
@@ -137,7 +164,7 @@ export function preparePreview(html, pageUrl, messages, policies, locale) {
   doc.documentElement.dir = locale === "ar" ? "rtl" : "ltr";
   const csp = doc.createElement("meta");
   csp.httpEquiv = "Content-Security-Policy";
-  csp.content = "default-src 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; base-uri 'self'; form-action 'none'";
+  csp.content = previewCsp(root);
   const base = doc.createElement("base");
   base.href = pageUrl.href;
   const style = doc.createElement("style");
@@ -402,7 +429,7 @@ function installTour() {
       });
     }
   }
-  function updateCamera(force = false) {
+  function updateCamera(force = false, immediate = false) {
     if (!frame?.contentDocument || !ready) return;
     const targetIndex = cameraAt(position);
     if (!force && lastTarget === targetIndex) return;
@@ -412,7 +439,11 @@ function installTour() {
     updatePageArt(doc, targetIndex);
     const targets = cameraTargets(scenes[sceneIndex]);
     const candidate = doc.querySelector(targets[targetIndex]);
-    const target = candidate?.getClientRects().length ? candidate : doc.querySelector("main h1");
+    let target = candidate?.getClientRects().length ? candidate : doc.querySelector("main h1");
+    if (target?.getBoundingClientRect().height > frame.clientHeight * .7) {
+      const heading = target.querySelector("h1, h2, h3, [role='heading']");
+      if (heading?.getClientRects().length) target = heading;
+    }
     doc.querySelectorAll("[data-tour-focus]").forEach((node) => node.removeAttribute("data-tour-focus"));
     if (target) {
       target.setAttribute("data-tour-focus", "");
@@ -420,7 +451,7 @@ function installTour() {
       const top = bounds.top + frame.contentWindow.scrollY;
       frame.contentWindow.scrollTo({
         top: Math.max(0, bounds.height > frame.clientHeight * .7 ? top - 16 : top - (frame.clientHeight - bounds.height) / 2),
-        behavior: reduced.matches ? "auto" : "smooth"
+        behavior: reduced.matches || immediate ? "auto" : "smooth"
       });
     }
   }
@@ -440,6 +471,13 @@ function installTour() {
       if (localeIncomplete) void refreshLocale(true, true);
       else void renderScene();
     }));
+  }
+  function resetStoryScroll() {
+    if (!sceneTitle || !caption || !openLink) return;
+    sceneTitle.parentElement.scrollTop = 0;
+    sceneTitle.scrollTop = 0;
+    caption.scrollTop = 0;
+    openLink.scrollTop = 0;
   }
   function updateSceneTitle() {
     const chapter = scenes[sceneIndex]?.chapter;
@@ -470,6 +508,7 @@ function installTour() {
     const startsChapter = index === 0 || scenes[index - 1].chapter !== scene.chapter;
     const introduction = startsChapter ? t("story" + scene.chapter) : "";
     caption.textContent = introduction;
+    resetStoryScroll();
     openLink.textContent = t("open");
     const url = localUrl(scene.path);
     if (locale !== "en") url.searchParams.set("lang", locale);
@@ -489,6 +528,7 @@ function installTour() {
         : normalize(summaryNode?.dataset.policy ? policies[summaryNode.dataset.policy] : summaryNode?.textContent);
       lastSummary = summary;
       caption.textContent = startsChapter ? introduction : summary || introduction;
+      resetStoryScroll();
       const nextFrame = element("iframe", "tour-frame");
       nextFrame.title = title || t("title");
       nextFrame.dataset.tourPreview = "";
@@ -679,17 +719,34 @@ function installTour() {
     position = 0; sceneIndex = 0; ready = false; failed = false;
     buildDialog();
     dialog.showModal();
+    alignViewport();
     playButton.focus();
     status.textContent = t("loading");
     stage.replaceChildren(status);
     play();
     void refreshLocale(true, true);
   });
+  let resizeFrame = 0;
+  const shortLandscape = window.matchMedia("(max-height: 500px) and (min-width: 520px)");
+  function alignViewport() {
+    if (!dialog?.open) return;
+    for (const node of [sceneTitle, caption]) {
+      if (shortLandscape.matches) node.tabIndex = 0;
+      else node.removeAttribute("tabindex");
+    }
+    cancelAnimationFrame(resizeFrame);
+    resizeFrame = requestAnimationFrame(() => {
+      resizeFrame = requestAnimationFrame(() => updateCamera(true, true));
+    });
+  }
+  window.addEventListener("resize", alignViewport);
   document.addEventListener("visibilitychange", () => { if (document.hidden && dialog?.open) pause(); });
   reduced.addEventListener?.("change", () => { if (dialog?.open) updateCamera(true); });
   window.addEventListener("shadowplayer:localechange", () => { void refreshLocale(Boolean(dialog?.open)); });
   void refreshLocale();
 }
 
-if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", installTour, { once: true });
-else installTour();
+if (root && typeof document !== "undefined") {
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", installTour, { once: true });
+  else installTour();
+}

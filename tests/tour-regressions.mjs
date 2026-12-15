@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { scenes, sceneDuration, cameraTargets, chapterStarts, sceneAt, cameraAt, advancePosition, policyParts, createTourRequests, isLocalGuideJump } from "../assets/tour-scenes.mjs";
 import { createWorkspace } from "../app-ui/learning-data-model.mjs";
+import { previewRoot, previewResourceAllowed, previewCsp, preparePreview } from "../assets/tour.js";
 
 const root = new URL("../", import.meta.url);
 const read = (path) => readFile(new URL(path, root), "utf8");
@@ -17,6 +18,37 @@ const hasToken = (html, token) => {
   if (token.startsWith("[")) return html.includes(token.slice(1, -1));
   return new RegExp("<" + token + "(?:\\s|>)", "i").test(html);
 };
+
+// The published project is the only CSP source, including in sandboxed srcdoc.
+const moduleUrl = "https://kingsleyhk0323.github.io/ShadowPlayer/assets/tour.js?v=20261215-2";
+const trustedRoot = previewRoot(moduleUrl);
+assert.equal(trustedRoot?.href, "https://kingsleyhk0323.github.io/ShadowPlayer/");
+for (const url of [
+  "https://evil.test/ShadowPlayer/assets/tour.js",
+  "https://user@kingsleyhk0323.github.io/ShadowPlayer/assets/tour.js",
+  "http://kingsleyhk0323.github.io/ShadowPlayer/assets/tour.js",
+  "https://kingsleyhk0323.github.io/other/assets/tour.js",
+  moduleUrl + "#fragment", "not a URL"
+]) assert.equal(previewRoot(url), null, url);
+for (const path of ["assets/system.css?v=1", "assets/brand/shadowplayer-banner-1600.jpg", "assets/font.woff2"]) {
+  assert.equal(previewResourceAllowed(new URL(path, trustedRoot), trustedRoot), true, path);
+}
+for (const url of [
+  "https://evil.test/ShadowPlayer/assets/system.css",
+  "https://user:pass@kingsleyhk0323.github.io/ShadowPlayer/assets/system.css",
+  "https://kingsleyhk0323.github.io/other/system.css",
+  "https://kingsleyhk0323.github.io/ShadowPlayer/%2foutside",
+  "https://kingsleyhk0323.github.io/ShadowPlayer/../outside",
+  "javascript:alert(1)", "data:image/png;base64,AA", "not a URL"
+]) assert.equal(previewResourceAllowed(url, trustedRoot), false, url);
+assert.equal(previewResourceAllowed(moduleUrl, new URL("https://evil.test/ShadowPlayer/")), false);
+assert.throws(() => previewCsp(new URL("https://evil.test/ShadowPlayer/")), /Untrusted/);
+assert.throws(() => preparePreview("", new URL("https://evil.test/"), {}, {}, "en"), /Untrusted/);
+const csp = previewCsp(trustedRoot);
+const sourceUrl = trustedRoot.href;
+assert.equal(csp, "default-src 'none'; style-src " + sourceUrl + " 'unsafe-inline'; img-src " + sourceUrl +
+  " data:; font-src " + sourceUrl + "; base-uri " + sourceUrl + "; form-action 'none'");
+assert.doesNotMatch(csp, /\*|'self'|script-src|https:\s/);
 
 assert.equal(scenes.length, 29);
 assert.equal(new Set(scenes.map((scene) => scene.path)).size, 29);
@@ -93,8 +125,8 @@ const svgLabels = [];
 for (const scene of scenes) {
   assert.match(scene.path, /^(?:[a-z-]+\/)?[a-z-]+\.html$/);
   const html = await read(scene.path);
-  assert.equal((html.match(/assets\/tour\.js\?v=20261215-1/g) || []).length, 1, scene.path);
-  assert.equal((html.match(/assets\/tour\.css\?v=20261215-1/g) || []).length, 1, scene.path);
+  assert.equal((html.match(/assets\/tour\.js\?v=20261215-2/g) || []).length, 1, scene.path);
+  assert.equal((html.match(/assets\/tour\.css\?v=20261215-2/g) || []).length, 1, scene.path);
   for (const selector of cameraTargets(scene)) {
     for (const token of selector.split(/\s+/)) assert.ok(hasToken(html, token), scene.path + " missing " + token);
   }
@@ -143,4 +175,16 @@ assert.match(source, /\(sceneIndex \+ 1\) \+ "\/" \+ scenes\.length/);
 const css = await read("assets/tour.css");
 assert.match(css, /min-block-size: 44px/);
 assert.match(css, /prefers-reduced-motion: reduce/);
+assert.match(css, /max-height: 500px\) and \(min-width: 520px/);
+assert.match(css, /grid-template-columns: minmax\(0, 1\.35fr\) minmax\(0, 1fr\)/);
+assert.match(css, /grid-template-rows: minmax\(36px, \.8fr\) minmax\(44px, 1\.7fr\) minmax\(44px, \.65fr\)/);
+assert.match(css, /\.tour-chapter \{ min-block-size: 0; overflow: auto/);
+assert.match(source, /sceneTitle\.parentElement\.scrollTop = 0/);
+assert.match(source, /sceneTitle\.scrollTop = 0/);
+assert.match(source, /openLink\.scrollTop = 0/);
+assert.match(css, /repeat\(4, 44px\)/);
+assert.match(source, /updateCamera\(true, true\)/);
+assert.match(source, /target = heading/);
+assert.match(source, /caption\.scrollTop = 0/);
+assert.match(source, /for \(const node of \[sceneTitle, caption\]\)/);
 console.log("Tour offline checks passed: 29 routes, 7 chapters, 18 locales, timeline and safety guards.");
