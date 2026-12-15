@@ -3,12 +3,12 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { scenes, sceneDuration, cameraTargets, chapterStarts, sceneAt, cameraAt, advancePosition, policyParts, createTourRequests, isLocalGuideJump } from "../assets/tour-scenes.mjs";
-import { filmAt, filmPoint, filmSegment, filmPose, filmArtwork, filmViewport, filmBrand, filmFocus, framingPlan, visualBudget, paintFilm, cinemaCue, illustrationLayout, cameraMotion, cameraTransform, closingOpacity, teachMotion } from "../assets/tour-film.mjs";
+import { filmAt, filmPoint, filmSegment, filmPose, filmArtwork, filmViewport, fullBleedViewport, filmBrand, filmFocus, framingPlan, visualBudget, paintFilm, cinemaCue, illustrationLayout, cameraMotion, cameraTransform, closingOpacity, teachMotion } from "../assets/tour-film.mjs";
 import { createCinema, paintCinema } from "../assets/tour-cinema.mjs";
 import { createIllustration, paintIllustration } from "../assets/tour-illustration.mjs";
 import { createTourScore } from "../assets/tour-score.mjs";
 import { createWorkspace } from "../app-ui/learning-data-model.mjs";
-import { previewRoot, previewResourceAllowed, previewCsp, preparePreview, tourPageLink, resumeAfterScrub, healthFlowPosition, framePreview, fitPreview } from "../assets/tour.js";
+import { previewRoot, previewResourceAllowed, previewCsp, preparePreview, tourPageLink, resumeAfterScrub, healthFlowPosition, framePreview, fitPreview, previewSourceClipped } from "../assets/tour.js";
 
 const root = new URL("../", import.meta.url);
 const read = (path) => readFile(new URL(path, root), "utf8");
@@ -25,7 +25,7 @@ const hasToken = (html, token) => {
 };
 
 // The published project is the only CSP source, including in sandboxed srcdoc.
-const moduleUrl = "https://kingsleyhk0323.github.io/ShadowPlayer/assets/tour.js?v=20261215-7";
+const moduleUrl = "https://kingsleyhk0323.github.io/ShadowPlayer/assets/tour.js?v=20261215-8";
 const trustedRoot = previewRoot(moduleUrl);
 assert.equal(trustedRoot?.href, "https://kingsleyhk0323.github.io/ShadowPlayer/");
 for (const url of [
@@ -130,8 +130,8 @@ const svgLabels = [];
 for (const scene of scenes) {
   assert.match(scene.path, /^(?:[a-z-]+\/)?[a-z-]+\.html$/);
   const html = await read(scene.path);
-  assert.equal((html.match(/assets\/tour\.js\?v=20261215-7/g) || []).length, 1, scene.path);
-  assert.equal((html.match(/assets\/tour\.css\?v=20261215-7/g) || []).length, 1, scene.path);
+  assert.equal((html.match(/assets\/tour\.js\?v=20261215-8/g) || []).length, 1, scene.path);
+  assert.equal((html.match(/assets\/tour\.css\?v=20261215-8/g) || []).length, 1, scene.path);
   for (const selector of cameraTargets(scene)) {
     for (const token of selector.split(/\s+/)) assert.ok(hasToken(html, token), scene.path + " missing " + token);
   }
@@ -262,7 +262,7 @@ assert.match(source, /function beginPending\(index\)[\s\S]*?retry\.remove\(\)/);
 assert.match(source, /status\.hidden = true;\s*retry\.remove\(\)/);
 assert.match(source, /retry = button[\s\S]*?playButton\.focus\(\)[\s\S]*?renderScene/);
 assert.doesNotMatch(source, /retry\.hidden|append\(status, retry\)/);
-assert.match(css, /grid-template-rows: minmax\(32px, \.8fr\) minmax\(40px, 1\.7fr\) 44px/);
+assert.match(css, /grid-template-rows: auto minmax\(40px, 1fr\) 44px/);
 assert.match(css, /repeat\(4, 44px\)/);
 assert.match(source, /sceneTitle\.scrollTop = 0/);
 assert.match(source, /updateCamera\(true, true\)/);
@@ -328,17 +328,62 @@ for (const [stageWidth, height] of [[300, 245], [355, 418], [390, 530], [768, 75
   }
   assert.deepEqual(projection(1425), projection(1425), "Repeated seeks use the same projection");
 }
+// The full-stage SVG preserves the safe composition's scale and extends the world.
+for (const [fullWidth, height, rail] of [[320, 209, 64], [390, 420, 64], [568, 160, 60],
+  [844, 240, 60], [1280, 480, 106], [1366, 600, 112]]) {
+  const usable = fullWidth - rail;
+  for (let time = 0; time < 12000; time += 25) {
+    const pose = filmPose(filmAt(time)), view = filmViewport(usable, height, pose);
+    const bleed = fullBleedViewport(view, usable, height, fullWidth);
+    const scale = fullWidth / bleed.width;
+    assert.ok(Math.abs(scale - height / bleed.height) < 1e-9, "No stretching");
+    assert.ok(Math.abs(scale - Math.min(usable / view.width, height / view.height)) < 1e-9);
+    assert.ok(bleed.left >= -5000 && bleed.left + bleed.width <= 6000 &&
+      bleed.top >= -7000 && bleed.top + bleed.height <= 7500, "Within the extended artwork");
+    for (const x of [pose.player.x - 32, pose.player.x + 32, pose.shadow.x - 32, pose.shadow.x + 32, 872]) {
+      const projected = (x - bleed.left) * scale;
+      assert.ok(projected >= -1e-6 && projected <= usable + 1e-6, "Reserved rail stays clear");
+    }
+  }
+}
+assert.equal(fullBleedViewport(null, 0, 0, 0), null);
+assert.match(source, /color-scheme:dark!important;background:transparent!important/);
+assert.match(source, /\[data-tour-branch\]\[data-tour-branch\]:not\(body\)[^\n]*background:transparent!important;box-shadow:none!important/);
+assert.match(source, /text-align:start!important;hyphens:none!important/);
+assert.match(source, /word-break:break-word!important;overflow:visible!important/);
+assert.doesNotMatch(source, /\[data-export-result\][^\n]*>p\{display:none/);
+assert.deepEqual(framingPlan(26, 1, true), ['[data-flow-step="2"]', "#process-architecture > h2"]);
+// A contained PRE can still overflow through a nested CODE element.
+const clippedPreview = (codeWidth, right = 200) => ({
+  documentElement: { clientWidth: 240, clientHeight: 209 },
+  querySelectorAll: () => [{
+    getBoundingClientRect: () => ({ left: 8, right, top: 8, bottom: 100 }),
+    querySelectorAll: () => [{ clientWidth: 180, scrollWidth: codeWidth }]
+  }]
+});
+assert.equal(previewSourceClipped(clippedPreview(180)), false);
+assert.equal(previewSourceClipped(clippedPreview(406)), true);
+assert.equal(previewSourceClipped(clippedPreview(180, 241)), true);
+assert.match(css, /grid-template-rows: auto minmax\(40px, 1fr\) 44px/);
+const healthSource = await read("architecture.html");
+assert.match(healthSource, /<li data-flow-step="2">The host checks protocol version, worker identity, and availability\.<\/li>/);
+const exportSource = await read("app-ui/learning-data.html");
+assert.match(exportSource, /This is a visual demonstration only\. No file is created by this button\./);
+
 // A seek must frame and measure the current source after applying its caption.
 const cameraUpdate = source.slice(source.indexOf("function updateCamera("), source.indexOf("function pageText("));
 assert.ok(cameraUpdate.indexOf("caption.textContent = line") < cameraUpdate.indexOf("stage.clientWidth"));
 assert.ok(cameraUpdate.indexOf("framePreview(doc, framingPlan(") < cameraUpdate.indexOf("getBoundingClientRect()).filter"));
 assert.ok(cameraUpdate.indexOf("getBoundingClientRect()).filter") < cameraUpdate.indexOf("cameraTransform(screenSize.width"));
-assert.match(source, /artworkSize = \{ width: artworkSvg\.clientWidth, height: artworkSvg\.clientHeight \}/);
+assert.match(source, /artworkSize = \{ width: safe\.clientWidth, height: safe\.clientHeight, fullWidth: artworkSvg\.clientWidth \}/);
 assert.match(source, /paintFilm\(art, state, artworkSize\)/);
 assert.match(source, /paintIllustration\(illustration, \{ \.\.\.state, \.\.\.illustrationSize \}\)/);
 assert.match(source, /shortResult && sourceClipped\(\)[\s\S]*?framingPlan\(state.index, shot, true\)/);
 assert.match(source, /state.index === 20 && shot === 2[\s\S]*?state.index === 26 && shot === 1/);
-assert.match(css, /\.tour-artwork \{[\s\S]*?right: 0;[\s\S]*?z-index: 1;[\s\S]*?background: linear-gradient/);
+assert.match(css, /\.tour-artwork \{[\s\S]*?right: 0;[\s\S]*?z-index: 1;/);
+assert.match(css, /\.tour-artwork svg \{[\s\S]*?inline-size: 100%;[\s\S]*?block-size: 100%;/);
+assert.doesNotMatch(css, /mask-image:/);
+assert.match(css, /\.tour-art-safe \{[\s\S]*?inset: 0 var\(--tour-safe-rail\) 0 0/);
 assert.match(css, /\.tour-stage\[data-composition="split"\] \.tour-illustration \{[\s\S]*?width: [^;]+ !important/);
 assert.match(css, /\.tour-stage\[data-composition="stack"\] \.tour-illustration \{[\s\S]*?height: [^;]+ !important/);
 for (let index = 0; index < 29; index++) {
@@ -352,7 +397,7 @@ for (let index = 0; index < 29; index++) {
   }
 }
 assert.deepEqual(framingPlan(20, 2, true), ["[data-export-result]", "#ld-export-heading"]);
-assert.deepEqual(framingPlan(26, 1, true), [".health-flow-response", "#process-architecture > h2"]);
+assert.deepEqual(framingPlan(26, 1, true), ['[data-flow-step="2"]', "#process-architecture > h2"]);
 assert.equal(illustrationLayout(filmAt(343000), 1000, 500), "split");
 assert.equal(illustrationLayout(filmAt(343999), 390, 500), "stack");
 assert.equal(illustrationLayout(filmAt(344000), 1000, 500), "text");
@@ -549,7 +594,7 @@ assert.equal(budgetStyle.get("--tour-visual-height"), "100px");
 assert.ok(budgetAttrs.has("data-tour-visual-budget"));
 assert.match(source, /white-space:pre-wrap!important;overflow-wrap:anywhere!important;overflow:visible!important/);
 assert.match(source, /\.ld-line-numbers\{display:none!important/);
-assert.match(source, /\.health-flow-response\[data-tour-keep\] code\{white-space:pre-wrap!important;overflow-wrap:anywhere!important/);
+assert.match(source, /\.health-flow-response:is\(\[data-tour-focus\],\[data-tour-keep\]\) :is\(pre,code\)\{[^}]*white-space:pre-wrap!important;overflow-wrap:anywhere!important/);
 assert.match(source, /\.imitate-stage \.imitate-legend\[data-tour-keep\]\{position:static!important/);
 assert.match(source, /\.ld-export-options\[data-tour-keep\]\{display:flex!important;flex-direction:column/);
 assert.match(css, /\.tour-screen \{ opacity: 1; right: var\(--tour-safe-rail\)/);

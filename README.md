@@ -63,7 +63,7 @@ The `Website` branch hosts the static project site and documentation. Applicatio
 
 ## Product tour
 
-The film pairs original illustrations with focused, read-only excerpts of the actual pages when space allows. On small or text-heavy screens it prioritizes the source text and uses a compact excerpt for export results and health checks. The opening and closing artwork covers the underlying preview. <!-- OpenAI-Codex -->
+The film pairs original illustrations with focused, read-only excerpts of the actual pages when space allows. On small or text-heavy screens it prioritizes the source text and uses a compact excerpt for export results and health checks. The opening and closing artwork fills the stage without stretching the original composition. Source previews share the stage's dark color scheme, and long code lines wrap within the available space. <!-- OpenAI-Codex -->
 
 The opening camera keeps the landing ring, both actors and the wordmark in frame. Seeking or resizing the stage refits the current source even while playback is paused. <!-- OpenAI-Codex -->
 

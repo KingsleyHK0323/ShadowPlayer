@@ -1,7 +1,7 @@
 // Deterministic film timing and original route artwork. OpenAI-Codex.
 import { scenes, sceneDuration, sceneAt } from "./tour-scenes.mjs?v=20261215-1";
 
-export const filmVersion = "20261215-6";
+export const filmVersion = "20261215-7";
 const clamp = (n, a, b) => Math.min(b, Math.max(a, n));
 const ease = (n) => n * n * (3 - 2 * n);
 const beats = {
@@ -125,7 +125,7 @@ export function filmFocus(state) {
 export function framingPlan(index, shot, compact = false) {
   const docs = (id) => ["#" + id + " > h2", "#" + id + " > p:not(.topic-label)"];
   if (compact && index === 20 && shot === 2) return ["[data-export-result]", "#ld-export-heading"];
-  if (compact && index === 26 && shot === 1) return [".health-flow-response", "#process-architecture > h2"];
+  if (compact && index === 26 && shot === 1) return ["[data-flow-step=\"2\"]", "#process-architecture > h2"];
   const plans = {
     1: [["#home-title", ".home-tabs"], [".home-overview-copy > h2", ".home-overview-copy > p:not(.eyebrow):not(.home-boundary-note)"],
       [".home-global-actions > a", "#home-title"]],
@@ -186,7 +186,7 @@ export function filmPose(state) {
     zoom: 1 + .22 * camera.push,
     matte: 0 };
 }
-export { identityArtwork as filmArtwork } from "./tour-identity.mjs?v=20261215-1";
+export { identityArtwork as filmArtwork } from "./tour-identity.mjs?v=20261215-2";
 
 // Frame the moving pair without distorting the original artwork on portrait screens.
 export function filmViewport(width, height, pose) {
@@ -218,11 +218,26 @@ export function filmBrand(view) {
     bottom: view.top + pad + 48 * scale };
 }
 
+// Extend the world around the safe composition without changing its scale.
+export function fullBleedViewport(view, usableWidth, height, fullWidth) {
+  if (!view || ![view.left, view.top, view.width, view.height, usableWidth, height, fullWidth].every(Number.isFinite) ||
+      !(view.width > 0 && view.height > 0 && usableWidth > 0 && height > 0 && fullWidth >= usableWidth)) return view;
+  const scale = Math.min(usableWidth / view.width, height / view.height);
+  return {
+    left: view.left - (usableWidth / scale - view.width) / 2,
+    top: view.top - (height / scale - view.height) / 2,
+    width: fullWidth / scale,
+    height: height / scale
+  };
+}
+
 export function paintFilm(art, state, size = null) {
   const pose = filmPose(state);
   if (!state.art) return pose;
-  const viewport = filmViewport(size?.width ?? art.clientWidth, size?.height ?? art.clientHeight, pose);
-  art.querySelector("svg").setAttribute("viewBox", viewport.left + " " + viewport.top + " " + viewport.width + " " + viewport.height);
+  const width = size?.width ?? art.clientWidth, height = size?.height ?? art.clientHeight;
+  const viewport = filmViewport(width, height, pose);
+  const bleed = fullBleedViewport(viewport, width, height, size?.fullWidth ?? width);
+  art.querySelector("svg").setAttribute("viewBox", bleed.left + " " + bleed.top + " " + bleed.width + " " + bleed.height);
   const line = art.querySelector("[data-film-line]"), trail = art.querySelector("[data-film-trail]");
   const segment = filmSegment(pose.progress);
   for (const node of [line, trail]) {

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Extend the opening and closing artwork across the full stage while preserving the subject's safe area. Make isolated source backgrounds transparent, align split-view text, and use the concise host validation step when a health response cannot fit. Keep the export demonstration's limitations visible. <!-- OpenAI-Codex -->
+
 - Compose the tour's original illustrations beside or above focused source excerpts when space permits. Prioritize readable source content on short or text-heavy screens, and give the opening and closing artwork an opaque full-stage backdrop. <!-- OpenAI-Codex -->
 
 - Keep the tour's landing target and wordmark within the continuous camera frame. Refit the current source after seeking, caption changes and stage resizing, including while paused. Add adjacent-frame projection and camera lifecycle regressions. <!-- OpenAI-Codex -->

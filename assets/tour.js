@@ -1,6 +1,6 @@
 // Read-only product tour. Updated by OpenAI-Codex.
 import { scenes, sceneDuration, cameraTargets, chapterStarts, sceneAt, advancePosition, policyParts, createTourRequests, isLocalGuideJump } from "./tour-scenes.mjs?v=20261215-1";
-import { filmAt, filmArtwork, framingPlan, visualBudget, paintFilm, cinemaCue, illustrationLayout, cameraMotion, cameraTransform, closingOpacity, teachMotion } from "./tour-film.mjs?v=20261215-6";
+import { filmAt, filmArtwork, framingPlan, visualBudget, paintFilm, cinemaCue, illustrationLayout, cameraMotion, cameraTransform, closingOpacity, teachMotion } from "./tour-film.mjs?v=20261215-7";
 import { createCinema, paintCinema } from "./tour-cinema.mjs?v=20261215-1";
 import { createIllustration, paintIllustration } from "./tour-illustration.mjs?v=20261215-1";
 import { createTourScore } from "./tour-score.mjs?v=20261215-1";
@@ -98,6 +98,17 @@ export function framePreview(doc, selectors) {
   return selected[0];
 }
 
+// Check nested text overflow as well as the selected source rectangles.
+export function previewSourceClipped(doc) {
+  const { clientWidth: width, clientHeight: height } = doc.documentElement;
+  return [...doc.querySelectorAll("[data-tour-focus], [data-tour-keep]")].some((node) => {
+    const box = node.getBoundingClientRect();
+    if (box.top < 0 || box.bottom > height || box.left < 0 || box.right > width) return true;
+    return [node, ...node.querySelectorAll("pre,code")].some((text) =>
+      text.clientWidth > 0 && text.scrollWidth > text.clientWidth + 1);
+  });
+}
+
 // Size the illustration after source text has wrapped at the actual iframe width.
 export function fitPreview(doc) {
   const root = doc.documentElement;
@@ -128,9 +139,10 @@ export function fitPreview(doc) {
 }
 
 const framingStyles = `
-html,body{box-sizing:border-box!important;width:100%!important;height:100%!important;min-width:0!important;min-height:0!important;overflow:hidden!important;scrollbar-width:none!important;background:transparent!important}
+html,body{box-sizing:border-box!important;width:100%!important;height:100%!important;min-width:0!important;min-height:0!important;overflow:hidden!important;scrollbar-width:none!important;color-scheme:dark!important;background:transparent!important;hyphens:none!important;word-break:normal!important;overflow-wrap:break-word!important}
 body[data-tour-branch]{display:flex!important;flex-direction:column!important;justify-content:center!important;align-items:stretch!important;margin:0!important;padding:clamp(8px,2vw,24px)!important}
-[data-tour-branch][data-tour-branch]:not(body){display:block!important;position:static!important;inset:auto!important;box-sizing:border-box!important;width:100%!important;max-width:none!important;min-width:0!important;height:auto!important;min-height:0!important;max-height:none!important;margin:0!important;padding:0!important;overflow:visible!important;transform:none!important;border:0!important}
+[data-tour-branch][data-tour-branch]:not(body){display:block!important;position:static!important;inset:auto!important;box-sizing:border-box!important;width:100%!important;max-width:none!important;min-width:0!important;height:auto!important;min-height:0!important;max-height:none!important;margin:0!important;padding:0!important;overflow:visible!important;transform:none!important;border:0!important;background:transparent!important;box-shadow:none!important}
+[data-tour-branch]:not(body)::before,[data-tour-branch]:not(body)::after{content:none!important;display:none!important}
 [data-tour-branch]>:not([data-tour-branch]):not([data-tour-focus]):not([data-tour-keep]){display:none!important}
 [data-tour-focus],[data-tour-keep]{box-sizing:border-box!important;min-width:0!important;max-width:100%!important;margin:0!important;overflow-wrap:anywhere}
 [data-tour-focus]:is(h1,h2,h3,p),[data-tour-keep]:is(h1,h2,h3,p){width:100%!important;max-width:42rem!important;align-self:center!important}
@@ -175,7 +187,7 @@ body[data-tour-branch]{display:flex!important;flex-direction:column!important;ju
 [data-editor-content][data-tour-keep]{display:block!important;min-width:0!important;min-height:0!important;height:auto!important;overflow:visible!important}
 [data-editor-content][data-tour-keep] .ld-line-numbers{display:none!important}
 [data-editor-content][data-tour-keep] .ld-editor-text{display:block!important;width:100%!important;min-width:0!important;min-height:0!important;height:auto!important;max-height:none!important;box-sizing:border-box!important;white-space:pre-wrap!important;overflow-wrap:anywhere!important;overflow:visible!important;font-size:15px!important;line-height:1.4!important}
-.health-flow-response[data-tour-keep] code{white-space:pre-wrap!important;overflow-wrap:anywhere!important;word-break:break-word!important;font-size:14px!important}
+.health-flow-response:is([data-tour-focus],[data-tour-keep]) :is(pre,code){display:block!important;box-sizing:border-box!important;width:100%!important;max-width:100%!important;min-width:0!important;white-space:pre-wrap!important;overflow-wrap:anywhere!important;word-break:break-word!important;overflow:visible!important;font-size:14px!important}
 .imitate-stage[data-tour-branch]{overflow:visible!important}
 .imitate-stage .imitate-legend[data-tour-keep]{position:static!important;inset:auto!important;display:flex!important;flex-wrap:wrap!important;max-width:100%!important;font-size:15px!important;line-height:1.35!important}
 .scene-frame:is([data-tour-focus],[data-tour-keep]){width:min(100%,calc(var(--tour-visual-height, 120px) * 16 / 9))!important;max-height:var(--tour-visual-height, 120px)!important}
@@ -190,11 +202,12 @@ body[data-tour-branch]{display:flex!important;flex-direction:column!important;ju
 [data-session-stop][data-tour-focus]{display:block!important;min-height:44px!important;white-space:normal!important}
 .ld-export-options[data-tour-keep]{display:flex!important;flex-direction:column!important;align-items:start!important;gap:4px!important;padding:4px!important}
 .ld-export-options[data-tour-keep] label{min-height:0!important;font-size:16px!important;line-height:1.35!important;white-space:normal!important}
-[data-export-result][data-tour-keep]:has([data-tour-example])>p{display:none!important}
 /* Center bounded source blocks even when their ancestors are block containers. */
 [data-tour-focus]:is(h1,h2,h3,p,.teach-scene),[data-tour-keep]:is(h1,h2,h3,p,.teach-scene){margin-inline:auto!important}
-body[data-tour-composition=split] :is([data-tour-focus],[data-tour-keep]):is(h1,h2,h3){font-size:clamp(24px,5.5vw,36px)!important;line-height:1.18!important;max-width:22ch!important}
-body[data-tour-composition=split] :is([data-tour-focus],[data-tour-keep]):is(p){font-size:clamp(17px,3.2vw,20px)!important;line-height:1.5!important;max-width:42ch!important}
+body[data-tour-composition=split] :is([data-tour-focus],[data-tour-keep]):is(h1,h2,h3,p){width:100%!important;max-width:36rem!important;margin-inline:0!important;text-align:start!important;hyphens:none!important;overflow-wrap:break-word!important}
+body[data-tour-composition=split] :is([data-tour-focus],[data-tour-keep]):is(h1,h2,h3){font-size:clamp(26px,5.5vw,36px)!important;line-height:1.18!important}
+body[data-tour-composition=split] :is([data-tour-focus],[data-tour-keep]):is(p){font-size:clamp(17px,3.2vw,20px)!important;line-height:1.5!important}
+body[data-tour-composition=split] :is([data-tour-focus],[data-tour-keep]):is(h1,h2,h3)+[data-tour-keep]{margin-block-start:.65rem!important}
 body[data-tour-composition=split]{text-align:start!important}
 body[data-tour-composition=split] [data-tour-focus]:is(h1,h2,h3,p){outline:none!important}
 body[data-tour-composition=stack] :is([data-tour-focus],[data-tour-keep]):is(h1,h2,h3){font-size:clamp(18px,5vw,26px)!important;line-height:1.2!important}
@@ -357,7 +370,7 @@ function installTour() {
   let activeIndex = -1, filmCopy = {};
   let cameraBox = null, stageSize = { width: 0, height: 0 }, screenSize = { width: 0, height: 0 };
   let illustrationSize = { width: 0, height: 0 };
-  let artworkSize = { width: 0, height: 0 };
+  let artworkSize = { width: 0, height: 0, fullWidth: 0 };
   let compositionFallback = "";
   let warm = null, promoting = null, stageObserver = null;
   let position = 0, sceneIndex = -1, playing = false, ready = false, lastTick = 0, raf = 0, generation = 0;
@@ -841,7 +854,8 @@ function installTour() {
     if (changed) {
       screenSize = { width: screen.clientWidth, height: screen.clientHeight };
       const artworkSvg = art.firstElementChild;
-      artworkSize = { width: artworkSvg.clientWidth, height: artworkSvg.clientHeight };
+      const safe = art.querySelector(".tour-art-safe");
+      artworkSize = { width: safe.clientWidth, height: safe.clientHeight, fullWidth: artworkSvg.clientWidth };
       if (layout !== "text") illustrationSize = { width: illustration.clientWidth, height: illustration.clientHeight };
     }
     paintFilm(art, state, artworkSize);
@@ -872,12 +886,7 @@ function installTour() {
         let focus = framePreview(doc, framingPlan(state.index, shot, screenSize.height < 235));
         fitPreview(doc);
         if (layout !== "text") {
-          const height = doc.documentElement.clientHeight;
-          const clipped = [...doc.querySelectorAll("[data-tour-focus], [data-tour-keep]")].some((node) => {
-            const box = node.getBoundingClientRect();
-            return box.top < 0 || box.bottom > height;
-          });
-          if (clipped) {
+          if (previewSourceClipped(doc)) {
             // Long translations take priority over the illustration. Remember this
             // layout only for the current shot and size to avoid repeated reflow.
             compositionFallback = layoutKey;
@@ -891,26 +900,16 @@ function installTour() {
           }
         }
         const shortResult = (state.index === 20 && shot === 2) || (state.index === 26 && shot === 1);
-        const sourceClipped = () => {
-          const height = doc.documentElement.clientHeight;
-          return [...doc.querySelectorAll("[data-tour-focus], [data-tour-keep]")].some((node) => {
-            const box = node.getBoundingClientRect();
-            return box.top < 0 || box.bottom > height;
-          });
-        };
+        const sourceClipped = () => previewSourceClipped(doc);
         if (shortResult && sourceClipped()) {
           focus = framePreview(doc, framingPlan(state.index, shot, true));
           fitPreview(doc);
           if (sourceClipped()) {
-            focus = framePreview(doc, [state.index === 20 ? "[data-export-result]" : ".health-flow-response"]);
+            focus = framePreview(doc, [state.index === 20 ? "[data-export-result]" : '[data-flow-step="2"]']);
           }
         }
         if (state.index >= 24 && focus) {
-          const height = doc.documentElement.clientHeight;
-          const clipped = [...doc.querySelectorAll("[data-tour-focus], [data-tour-keep]")].some((node) => {
-            const box = node.getBoundingClientRect();
-            return box.top < 0 || box.bottom > height;
-          });
+          const clipped = previewSourceClipped(doc);
           if (clipped && !shortResult && focus.parentElement?.id) {
             const id = focus.parentElement.id;
             framePreview(doc, ["#" + id + " > h2", "#" + id + " > .topic-label", "main h1"]);
@@ -1180,6 +1179,9 @@ function installTour() {
     screen = element("div", "tour-screen");
     art = element("div", "tour-artwork");
     art.innerHTML = filmArtwork;
+    const artSafe = element("div", "tour-art-safe");
+    artSafe.setAttribute("aria-hidden", "true");
+    art.append(artSafe);
     cinema = createCinema(document);
     cinema.hidden = true;
     illustration = createIllustration(document);
