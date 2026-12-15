@@ -4574,6 +4574,204 @@ class ScopeTests(unittest.TestCase):
             env["review_ai"](True)
             candidate.assert_called_once()
 
+    def test_ai_key_manager_model_choices_are_session_scoped_and_explicit(self):
+        from shadowplayer_worker.ai_assist import (
+            OPENROUTER_FREE_LABEL, PROVIDER_LABELS, ProviderConfig, ProviderError,
+            default_model_selection, model_selection_display, model_selection_value,
+            provider_defaults, provider_supports_vision,
+        )
+
+        path = Path(__file__).resolve().parents[2] / "src/python/shadowplayer_worker/scope_preview.py"
+        module = ast.parse(path.read_text(encoding="utf-8"))
+        main = next(n for n in module.body if isinstance(n, ast.FunctionDef) and n.name == "main")
+        configure = next(n for n in main.body if isinstance(n, ast.FunctionDef) and n.name == "configure_ai")
+        widgets = []
+
+        class FakeVar:
+            def __init__(self, value=""):
+                self.value, self.callbacks, self.tracing = value, [], False
+
+            def get(self):
+                return self.value
+
+            def set(self, value):
+                self.value = value
+                if self.tracing:
+                    return
+                self.tracing = True
+                try:
+                    for callback in self.callbacks:
+                        callback()
+                finally:
+                    self.tracing = False
+
+            def trace_add(self, _mode, callback):
+                self.callbacks.append(callback)
+
+        class Widget:
+            def __init__(self, *_args, **kwargs):
+                self.options = kwargs
+                self.exists = True
+                self.protocols = {}
+                widgets.append(self)
+
+            def grid(self, **_kwargs):
+                pass
+
+            def pack(self, **_kwargs):
+                pass
+
+            def columnconfigure(self, *_args, **_kwargs):
+                pass
+
+            def configure(self, **kwargs):
+                self.options.update(kwargs)
+
+            def title(self, _text):
+                pass
+
+            def transient(self, _root):
+                pass
+
+            def bind(self, *_args, **_kwargs):
+                pass
+
+            def protocol(self, name, callback):
+                self.protocols[name] = callback
+
+            def winfo_exists(self):
+                return self.exists
+
+            def lift(self):
+                pass
+
+            def focus_set(self):
+                pass
+
+            def destroy(self):
+                self.exists = False
+
+        def widget_with(**options):
+            return next(w for w in reversed(widgets)
+                        if all(w.options.get(k) == v for k, v in options.items()))
+
+        fake_ttk = SimpleNamespace(Frame=Widget, Label=Widget, Combobox=Widget, Entry=Widget, Button=Widget)
+        env = dict(
+            tk=SimpleNamespace(Toplevel=Widget, StringVar=FakeVar, TclError=RuntimeError), ttk=fake_ttk,
+            root=object(), PROVIDER_LABELS=PROVIDER_LABELS, OPENROUTER_FREE_LABEL=OPENROUTER_FREE_LABEL,
+            ProviderConfig=ProviderConfig, ProviderError=ProviderError, provider_defaults=provider_defaults,
+            default_model_selection=default_model_selection, model_selection_display=model_selection_display,
+            model_selection_value=model_selection_value, provider_supports_vision=provider_supports_vision,
+            invalidate_analysis=Mock(), ai_config_label=FakeVar(), status=FakeVar(),
+            messagebox=SimpleNamespace(showerror=Mock()),
+        )
+        factory = ast.parse(
+            "def factory():\n"
+            "    ai_config = None\n"
+            "    ai_model_selections = {}\n"
+            "    ai_model_history = {}\n"
+            "    ai_provider_selection = ['ollama_local']\n"
+            "    ai_config_dialog = [None]\n"
+            "    pass\n"
+            "    return configure_ai, lambda: ai_config, ai_model_selections, ai_model_history, ai_config_dialog\n"
+        )
+        factory.body[0].body[5] = configure
+        exec(compile(ast.fix_missing_locations(factory), str(path), "exec"), env)
+        open_dialog, config, selections, history, dialog_ref = env["factory"]()
+        open_dialog()
+        first_dialog = dialog_ref[0]
+        open_dialog()
+        self.assertIs(dialog_ref[0], first_dialog)
+        provider = widget_with(values=tuple(PROVIDER_LABELS.values())).options["textvariable"]
+        model = widget_with(width=38).options["textvariable"]
+        key = widget_with(show="•").options["textvariable"]
+        self.assertEqual(provider.get(), PROVIDER_LABELS["ollama_local"])
+        self.assertEqual(model.get(), "")
+        next(w for w in reversed(widgets) if w.options.get("text") == "Keep in memory").options["command"]()
+        env["messagebox"].showerror.assert_called_once()
+        key.set("synthetic-local-key")
+        provider.set(PROVIDER_LABELS["openrouter"])
+        self.assertEqual(key.get(), "")
+        self.assertEqual(model.get(), "Any Free model")
+        self.assertIsNone(config())
+        model.set("vendor/manual")
+        key.set("synthetic-router-key")
+        provider.set(PROVIDER_LABELS["deepseek"])
+        self.assertEqual((model.get(), key.get()), ("", ""))
+        model.set("deepseek-flash")
+        provider.set(PROVIDER_LABELS["openrouter"])
+        self.assertEqual((model.get(), key.get()), ("vendor/manual", ""))
+        # The clear button must clear the draft and never restore the free router.
+        next(w for w in reversed(widgets) if w.options.get("text") == "Clear model").options["command"]()
+        provider.set(PROVIDER_LABELS["anthropic"])
+        self.assertEqual(model.get(), "")
+        provider.set(PROVIDER_LABELS["openrouter"])
+        self.assertEqual(model.get(), "")
+        next(w for w in reversed(widgets) if w.options.get("text") == "Keep in memory").options["command"]()
+        self.assertIsNone(config())
+        self.assertEqual(selections["openrouter"], "")
+        self.assertNotIn("openrouter", history)
+        open_dialog()
+        provider = widget_with(values=tuple(PROVIDER_LABELS.values())).options["textvariable"]
+        model = widget_with(width=38).options["textvariable"]
+        key = widget_with(show="•").options["textvariable"]
+        self.assertEqual((provider.get(), model.get()), (PROVIDER_LABELS["openrouter"], ""))
+        model.set("Any Free model")
+        key.set("synthetic-router-key")
+        next(w for w in reversed(widgets) if w.options.get("text") == "Keep in memory").options["command"]()
+        self.assertEqual((config().provider, config().model), ("openrouter", "openrouter/free"))
+        self.assertNotIn("deepseek", selections)
+        self.assertEqual(history["openrouter"], ("openrouter/free",))
+        self.assertIsNone(dialog_ref[0])
+        open_dialog()
+        provider = widget_with(values=tuple(PROVIDER_LABELS.values())).options["textvariable"]
+        model = widget_with(width=38).options["textvariable"]
+        key = widget_with(show="•").options["textvariable"]
+        provider.set(PROVIDER_LABELS["ollama_cloud"])
+        self.assertEqual((model.get(), key.get()), ("", ""))
+        self.assertIsNone(config())
+        self.assertEqual(widget_with(width=38).options["values"], ())
+        model.set("unconfirmed/partial")
+        cancel = dialog_ref[0].protocols["WM_DELETE_WINDOW"]
+        old_save = next(w for w in reversed(widgets) if w.options.get("text") == "Keep in memory").options["command"]
+        cancel()
+        old_save()
+        self.assertNotIn("ollama_cloud", history)
+        open_dialog()
+        provider = widget_with(values=tuple(PROVIDER_LABELS.values())).options["textvariable"]
+        model = widget_with(width=38).options["textvariable"]
+        self.assertEqual((provider.get(), model.get()), (PROVIDER_LABELS["openrouter"], "Any Free model"))
+        provider.set(PROVIDER_LABELS["ollama_cloud"])
+        self.assertEqual(model.get(), "")
+        provider.set(PROVIDER_LABELS["openrouter"])
+        model.set("")
+        provider.set(PROVIDER_LABELS["ollama_cloud"])
+        provider.set(PROVIDER_LABELS["openrouter"])
+        self.assertEqual(model.get(), "")
+        self.assertEqual(widget_with(width=38).options["values"], ("Any Free model",))
+        for name in ("deepseek", "anthropic", "openai", "moonshot", "ollama_cloud", "ollama_local"):
+            provider.set(PROVIDER_LABELS[name])
+            self.assertEqual(model.get(), "")
+            self.assertEqual(key.get(), "")
+            self.assertEqual(widget_with(width=38).options["values"], ())
+        provider.set(PROVIDER_LABELS["openrouter"])
+        for index in range(9):
+            model.set(f"vendor/model-{index}")
+            key.set("synthetic-router-key")
+            next(w for w in reversed(widgets) if w.options.get("text") == "Keep in memory").options["command"]()
+            if index != 8:
+                open_dialog()
+                model = widget_with(width=38).options["textvariable"]
+                key = widget_with(show="•").options["textvariable"]
+        self.assertEqual(len(history["openrouter"]), 8)
+        self.assertNotIn("vendor/model-0", history["openrouter"])
+        open_dialog()
+        choices = widget_with(width=38).options["values"]
+        self.assertEqual(choices[0], "Any Free model")
+        self.assertEqual(len(choices), 9)
+        self.assertNotIn("vendor/model-0", choices)
+        self.assertEqual(widget_with(width=38).options["textvariable"].get(), "vendor/model-8")
+
     def test_ai_configuration_edits_revoke_prior_consent_and_bind_exact_preview(self):
         source_path = (
             Path(__file__).resolve().parents[2]
@@ -4597,7 +4795,7 @@ class ScopeTests(unittest.TestCase):
         self.assertNotIn("api_key.set", ast.unparse(configure_functions["api_key_changed"]))
         self.assertNotIn("clear_key=True", ast.unparse(configure_functions["api_key_changed"]))
         self.assertIn(
-            "provider_supports_vision(provider_id, model_name.get())",
+            "provider_supports_vision(provider_id, model_selection_value(provider_id, model_name.get()))",
             ast.unparse(configure_functions["update_fields"]),
         )
         self.assertIn("deepseek-flash", configure_text)

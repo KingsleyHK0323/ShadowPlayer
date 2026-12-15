@@ -120,6 +120,26 @@ def provider_supports_vision(provider: str, model: str) -> bool:
     return provider == "deepseek" and model == "deepseek-flash"
 
 
+OPENROUTER_FREE_MODEL = "openrouter/free"
+OPENROUTER_FREE_LABEL = "Any Free model"
+
+
+def default_model_selection(provider: str) -> str:
+    """Return the initial model ID without selecting a provider."""
+    provider_defaults(provider)
+    return OPENROUTER_FREE_MODEL if provider == "openrouter" else ""
+
+
+def model_selection_display(provider: str, model: str) -> str:
+    """Present the OpenRouter free router with a readable label."""
+    return OPENROUTER_FREE_LABEL if provider == "openrouter" and model == OPENROUTER_FREE_MODEL else model
+
+
+def model_selection_value(provider: str, text: str) -> str:
+    """Resolve the displayed free router label to its request model ID."""
+    return OPENROUTER_FREE_MODEL if provider == "openrouter" and text == OPENROUTER_FREE_LABEL else text
+
+
 def provider_defaults(provider: str) -> tuple[str, str]:
     try:
         return PROVIDER_DEFAULTS[provider]

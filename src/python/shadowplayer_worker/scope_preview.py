@@ -4607,7 +4607,8 @@ def main(argv=None, *, _dpi_context_active=False):
         )
         from .ai_assist import (
             MultimodalClient, ProviderConfig, ProviderError, ReviewLedger,
-            PROVIDER_LABELS, add_accepted_action_label, provider_defaults,
+            PROVIDER_LABELS, OPENROUTER_FREE_LABEL, add_accepted_action_label, provider_defaults,
+            default_model_selection, model_selection_display, model_selection_value,
             provider_supports_vision,
         )
         from .play_style import PlayStyle
@@ -4677,7 +4678,8 @@ def main(argv=None, *, _dpi_context_active=False):
         )
         from ai_assist import (
             MultimodalClient, ProviderConfig, ProviderError, ReviewLedger,
-            PROVIDER_LABELS, add_accepted_action_label, provider_defaults,
+            PROVIDER_LABELS, OPENROUTER_FREE_LABEL, add_accepted_action_label, provider_defaults,
+            default_model_selection, model_selection_display, model_selection_value,
             provider_supports_vision,
         )
         from play_style import PlayStyle
@@ -6156,6 +6158,10 @@ def main(argv=None, *, _dpi_context_active=False):
         "write", lambda *_args: ai_review_epoch.invalidate(),
     )
     ai_config = None
+    ai_model_selections = {}
+    ai_model_history = {}
+    ai_provider_selection = ["ollama_local"]
+    ai_config_dialog = [None]
     ai_inspection = ai_observation = None
     ai_visual_verification = None
     ai_signal_binding = None
@@ -13749,7 +13755,17 @@ def main(argv=None, *, _dpi_context_active=False):
 
     def configure_ai():
         nonlocal ai_config
+        existing = ai_config_dialog[0]
+        if existing is not None:
+            try:
+                if existing.winfo_exists():
+                    existing.lift()
+                    existing.focus_set()
+                    return
+            except tk.TclError:
+                pass
         dialog = tk.Toplevel(root)
+        ai_config_dialog[0] = dialog
         dialog.title("Configure AI provider")
         dialog.transient(root)
         panel = ttk.Frame(dialog, padding=12)
@@ -13760,11 +13776,14 @@ def main(argv=None, *, _dpi_context_active=False):
                 "Text is the default and sends numeric observations only. Vision requires an explicit "
                 "per-request review. DeepSeek vision is available only for the exact model name "
                 "deepseek-flash after you select Vision. A local endpoint can still forward data, "
-                "which this app cannot verify."
+                "which this app cannot verify. Changing the model or provider clears the session key "
+                "and revokes the previous configuration. Re-enter the cloud key and choose Keep in memory. "
+                "Cancelling edits does not restore the previous configuration. When returning to Custom, "
+                "check the connection mode and endpoint."
             ),
             wraplength=540,
         ).grid(row=0, column=0, columnspan=2, sticky="w")
-        initial_provider = ai_config.provider if ai_config else "ollama_local"
+        initial_provider = ai_config.provider if ai_config else ai_provider_selection[0]
         provider = tk.StringVar(value=PROVIDER_LABELS[initial_provider])
         provider_ids = {label: key for key, label in PROVIDER_LABELS.items()}
 
@@ -13774,7 +13793,11 @@ def main(argv=None, *, _dpi_context_active=False):
         default_mode, default_endpoint = provider_defaults(initial_provider)
         mode = tk.StringVar(value=ai_config.mode if ai_config else default_mode)
         endpoint = tk.StringVar(value=ai_config.endpoint if ai_config else default_endpoint)
-        model_name = tk.StringVar(value=ai_config.model if ai_config else "")
+        model_drafts = dict(ai_model_selections)
+        cleared_drafts = set()
+        initial_model = model_drafts.setdefault(initial_provider, default_model_selection(initial_provider))
+        model_name = tk.StringVar(value=model_selection_display(initial_provider, initial_model))
+        model_help = tk.StringVar()
         api_key = tk.StringVar(value=ai_config.api_key if ai_config else "")
         modality = tk.StringVar(value=ai_config.modality if ai_config else "text")
         ttk.Label(panel, text="Provider").grid(row=1, column=0, sticky="w", pady=(8, 2))
@@ -13794,7 +13817,22 @@ def main(argv=None, *, _dpi_context_active=False):
         ttk.Label(panel, text="Endpoint").grid(row=4, column=0, sticky="w", pady=2)
         ttk.Entry(panel, textvariable=endpoint, width=52).grid(row=4, column=1, sticky="ew", pady=2)
         ttk.Label(panel, text="Model").grid(row=5, column=0, sticky="w", pady=2)
-        ttk.Entry(panel, textvariable=model_name).grid(row=5, column=1, sticky="ew", pady=2)
+        model_panel = ttk.Frame(panel)
+        model_panel.grid(row=5, column=1, sticky="ew", pady=2)
+        model_panel.columnconfigure(0, weight=1)
+        model_box = ttk.Combobox(model_panel, textvariable=model_name, width=38)
+        model_box.grid(row=0, column=0, sticky="ew")
+        def clear_model():
+            if dialog_is_current():
+                cleared_drafts.add(last_provider[0])
+                model_name.set("")
+
+        ttk.Button(model_panel, text="Clear model", command=clear_model).grid(
+            row=0, column=1, padx=(6, 0),
+        )
+        ttk.Label(model_panel, textvariable=model_help, wraplength=390).grid(
+            row=1, column=0, columnspan=2, sticky="w",
+        )
         ttk.Label(panel, text="API key (session only)").grid(row=6, column=0, sticky="w", pady=2)
         key_entry = ttk.Entry(panel, textvariable=api_key, show="•")
         key_entry.grid(row=6, column=1, sticky="ew", pady=2)
@@ -13807,6 +13845,25 @@ def main(argv=None, *, _dpi_context_active=False):
         last_api_key = [api_key.get()]
         suppress_config_traces = [False]
 
+        def dialog_is_current():
+            if ai_config_dialog[0] is not dialog:
+                return False
+            try:
+                return bool(dialog.winfo_exists())
+            except tk.TclError:
+                return False
+
+        def close_config():
+            if not dialog_is_current():
+                return
+            ai_config_dialog[0] = None
+            api_key.set("")
+            dialog.destroy()
+
+        def dialog_destroyed(event):
+            if event.widget is dialog and ai_config_dialog[0] is dialog:
+                ai_config_dialog[0] = None
+
         def invalidate_config_edit(message, *, clear_key=False):
             nonlocal ai_config
             if clear_key:
@@ -13818,6 +13875,8 @@ def main(argv=None, *, _dpi_context_active=False):
             status.set(message)
 
         def endpoint_changed(*_args):
+            if not dialog_is_current():
+                return
             selected = endpoint.get()
             if suppress_config_traces[0]:
                 last_endpoint[0] = selected
@@ -13830,12 +13889,19 @@ def main(argv=None, *, _dpi_context_active=False):
                 )
 
         def model_changed(*_args):
+            if not dialog_is_current():
+                return
             selected = model_name.get()
             if suppress_config_traces[0]:
                 last_model[0] = selected
                 return
             if selected != last_model[0]:
                 last_model[0] = selected
+                model_drafts[last_provider[0]] = model_selection_value(last_provider[0], selected)
+                if selected:
+                    cleared_drafts.discard(last_provider[0])
+                else:
+                    cleared_drafts.add(last_provider[0])
                 invalidate_config_edit(
                     "Model changed. The previous API key, request consent, and AI result were cleared.",
                     clear_key=True,
@@ -13843,6 +13909,8 @@ def main(argv=None, *, _dpi_context_active=False):
                 update_fields()
 
         def api_key_changed(*_args):
+            if not dialog_is_current():
+                return
             selected = api_key.get()
             if suppress_config_traces[0]:
                 last_api_key[0] = selected
@@ -13854,11 +13922,30 @@ def main(argv=None, *, _dpi_context_active=False):
                 )
 
         def update_fields(_event=None):
+            if not dialog_is_current():
+                return
             provider_id = selected_provider()
             if provider_id != "custom":
                 mode.set(provider_defaults(provider_id)[0])
             mode_box.configure(state="readonly" if provider_id == "custom" else "disabled")
-            vision_allowed = provider_supports_vision(provider_id, model_name.get())
+            choices = [OPENROUTER_FREE_LABEL] if provider_id == "openrouter" else []
+            for model_id in ai_model_history.get(provider_id, ()):
+                label = model_selection_display(provider_id, model_id)
+                if label not in choices:
+                    choices.append(label)
+            model_box.configure(values=tuple(choices))
+            if not model_name.get():
+                model_help.set("No model selected. Choose a saved model or type a model ID." if choices
+                               else "No model selected. Type a model ID.")
+            elif provider_id == "openrouter":
+                model_help.set("Any Free model uses openrouter/free. Choose a saved model or type a model ID.")
+            elif choices:
+                model_help.set("Choose a saved model or type a model ID.")
+            else:
+                model_help.set("You can edit or clear this provider's model ID.")
+            vision_allowed = provider_supports_vision(
+                provider_id, model_selection_value(provider_id, model_name.get()),
+            )
             modality_box.configure(values=("text", "vision") if vision_allowed else ("text",))
             if not vision_allowed:
                 modality.set("text")
@@ -13866,18 +13953,23 @@ def main(argv=None, *, _dpi_context_active=False):
             key_entry.configure(state="normal" if cloud else "disabled")
 
         def provider_changed(*_args):
+            if not dialog_is_current():
+                return
             selected = selected_provider()
             if suppress_config_traces[0]:
                 last_provider[0] = selected
                 return
             if selected != last_provider[0]:
+                previous = last_provider[0]
+                model_drafts[previous] = model_selection_value(previous, model_name.get())
                 last_provider[0] = selected
                 new_mode, default_url = provider_defaults(selected)
                 suppress_config_traces[0] = True
                 try:
                     mode.set(new_mode)
                     endpoint.set(default_url)
-                    model_name.set("")
+                    selected_model = model_drafts.setdefault(selected, default_model_selection(selected))
+                    model_name.set(model_selection_display(selected, selected_model))
                     api_key.set("")
                     modality.set("text")
                 finally:
@@ -13894,6 +13986,8 @@ def main(argv=None, *, _dpi_context_active=False):
             update_fields()
 
         def mode_changed(*_args):
+            if not dialog_is_current():
+                return
             selected = mode.get()
             if suppress_config_traces[0]:
                 last_mode[0] = selected
@@ -13907,6 +14001,8 @@ def main(argv=None, *, _dpi_context_active=False):
             update_fields()
 
         def modality_changed(*_args):
+            if not dialog_is_current():
+                return
             selected = modality.get()
             if suppress_config_traces[0]:
                 last_modality[0] = selected
@@ -13919,8 +14015,20 @@ def main(argv=None, *, _dpi_context_active=False):
 
         def save_config():
             nonlocal ai_config
+            if not dialog_is_current():
+                return
+            selected = selected_provider()
+            if not model_name.get() and selected in cleared_drafts:
+                ai_config = None
+                ai_model_selections[selected] = ""
+                ai_provider_selection[0] = selected
+                invalidate_analysis()
+                ai_config_label.set("AI model: not configured (offline by default)")
+                status.set("No model is selected. Choose a model before configuring AI.")
+                close_config()
+                return
             candidate = ProviderConfig(
-                mode.get(), endpoint.get(), model_name.get(),
+                mode.get(), endpoint.get(), model_selection_value(selected, model_name.get()),
                 api_key.get() if mode.get() == "cloud" else "",
                 selected_provider(), modality.get(),
             )
@@ -13931,12 +14039,16 @@ def main(argv=None, *, _dpi_context_active=False):
                 return
             invalidate_analysis()
             ai_config = candidate
+            ai_model_selections[candidate.provider] = candidate.model
+            history = ai_model_history.get(candidate.provider, ())
+            ai_model_history[candidate.provider] = (candidate.model, *(m for m in history if m != candidate.model))[:8]
+            ai_provider_selection[0] = candidate.provider
             ai_config_label.set(
                 f"AI model: {PROVIDER_LABELS[candidate.provider]} · {candidate.model} · "
                 f"{candidate.modality} (session only; no connection yet)"
             )
             status.set("AI endpoint configured in memory. No model request has been sent.")
-            dialog.destroy()
+            close_config()
 
         provider.trace_add("write", provider_changed)
         mode.trace_add("write", mode_changed)
@@ -13948,7 +14060,9 @@ def main(argv=None, *, _dpi_context_active=False):
         ttk.Button(panel, text="Privacy & data use…",
                    command=lambda: open_about(dialog)).grid(row=7, column=0, sticky="w", pady=(10, 0))
         ttk.Button(panel, text="Keep in memory", command=save_config).grid(row=7, column=1, sticky="e", pady=(10, 0))
-        dialog.bind("<Escape>", lambda _event: dialog.destroy())
+        dialog.protocol("WM_DELETE_WINDOW", close_config)
+        dialog.bind("<Destroy>", dialog_destroyed, add="+")
+        dialog.bind("<Escape>", lambda _event: close_config())
 
     def render_ai_result(result, *, visual_verification=None, source_size=None,
                          png_size=None, frame_change_summary=None,

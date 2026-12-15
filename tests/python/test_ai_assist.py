@@ -20,6 +20,7 @@ from shadowplayer_worker.ai_assist import (
     add_accepted_action_label,
     payload_preview,
     provider_defaults,
+    default_model_selection, model_selection_display, model_selection_value,
 )
 from shadowplayer_worker.play_style import PlayStyle
 from shadowplayer_worker.scope_preview import AnalysisSession, OneShotSendGate
@@ -57,8 +58,61 @@ def envelope(content):
     return json.dumps({"choices": [{"message": {"content": json.dumps(content)}}]}).encode()
 
 
+class ModelSelectionTests(unittest.TestCase):
+    def test_defaults_and_explicit_models_never_fall_back(self):
+        providers = ("deepseek", "anthropic", "openai", "openrouter", "moonshot",
+                     "ollama_cloud", "ollama_local", "custom")
+        for provider in providers:
+            with self.subTest(provider=provider):
+                expected = "openrouter/free" if provider == "openrouter" else ""
+                self.assertEqual(default_model_selection(provider), expected)
+                display = model_selection_display(provider, expected)
+                self.assertEqual(model_selection_value(provider, display), expected)
+                self.assertEqual(model_selection_value(provider, ""), "")
+                self.assertEqual(model_selection_value(provider, "vendor/manual"), "vendor/manual")
+                mode, endpoint = provider_defaults(provider)
+                key = "offline-test-key" if mode == "cloud" else ""
+                transport = Mock()
+                with self.assertRaises(ProviderError):
+                    MultimodalClient(ProviderConfig(mode, endpoint, "", key, provider), transport)
+                transport.assert_not_called()
+                model = expected or "vendor/manual"
+                config = ProviderConfig(mode, endpoint, model, key, provider)
+                client = MultimodalClient(config, transport)
+                prepared = client.prepare_request(None, {"dx": 0, "dy": 1})
+                self.assertEqual(json.loads(prepared.body)["model"], model)
+                transport.assert_not_called()
+                manual = ProviderConfig(mode, endpoint, "vendor/manual", key, provider)
+                prepared = MultimodalClient(manual, transport).prepare_request(None, {"dx": 0, "dy": 1})
+                self.assertEqual(json.loads(prepared.body)["model"], "vendor/manual")
+                transport.assert_not_called()
+
+
 @unittest.skipIf(Image is None, "Image checks require Pillow")
 class ProviderTests(unittest.TestCase):
+    def test_explicit_models_in_text_and_vision_do_not_retry_on_failure(self):
+        for provider in ("openrouter", "ollama_cloud", "ollama_local"):
+            mode, endpoint = provider_defaults(provider)
+            key = "offline-test-key" if mode == "cloud" else ""
+            for modality in ("text", "vision"):
+                for model in ((default_model_selection(provider), "vendor/manual")
+                              if provider == "openrouter" else ("vendor/manual",)):
+                    with self.subTest(provider=provider, modality=modality, model=model):
+                        transport = Mock(side_effect=RuntimeError("synthetic failure"))
+                        client = MultimodalClient(ProviderConfig(
+                            mode, endpoint, model, key, provider, modality,
+                        ), transport)
+                        image = png() if modality == "vision" else None
+                        prepared = client.prepare_request(image, {"dx": 0, "dy": 1})
+                        with self.assertRaises(RuntimeError):
+                            client.inspect(image, {"dx": 0, "dy": 1}, confirmed=True,
+                                           prepared_request=prepared)
+                        transport.assert_called_once()
+                        request = transport.call_args.args[0]
+                        self.assertEqual(json.loads(request.data)["model"], model)
+                        self.assertEqual(request.full_url, endpoint)
+                        self.assertEqual(request.data, prepared.body)
+
     def test_seven_provider_protocols_use_offline_fake_responses(self):
         suggestion = {"suggestion": {
             "action": "right", "reason": "The bounded signal offset is positive.", "confidence": .9,

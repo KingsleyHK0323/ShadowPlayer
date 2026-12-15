@@ -1,5 +1,11 @@
 # Change Log
 
+## 2026-12-15 — Explicit AI model selection (#35 B37, development code only)
+
+- Show **Any Free model** for the initial OpenRouter selection and send `openrouter/free` when selected. Leave other providers without a model until the user enters one.
+- Manage provider and model on the existing session-only key page. Offer up to eight successfully confirmed model IDs per provider during the session. Keep drafts separate and clear the key on provider changes.
+- Require explicit model selection and request consent. Do not retry with another model or provider. Offline tests use fake interfaces and transports. <!-- OpenAI-Codex -->
+
 ## 2026-12-15 — Teach timing comparison (#35 B36, development code only)
 
 - Compare adjacent transitions into zero, out of zero and directly between opposite directions for each frozen strategy.
