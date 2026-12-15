@@ -14,6 +14,7 @@ import json
 from pathlib import Path
 from queue import Queue
 import sys
+import stat
 import tempfile
 from threading import Event, Lock, Thread
 from types import SimpleNamespace
@@ -60,6 +61,8 @@ from shadowplayer_worker.scope_preview import (
     visual_response_contains_configured_secret,
     selection_outward, format_package_preview, analyze_retained_scope,
     prepare_monitor_log_bytes,
+    typed_export_state_digest, learning_export_rows_align,
+    temporal_export_mapping, read_export_bytes_bounded, verify_exported_bytes,
     format_analysis, format_model_action,
     target_identity_matches, thread_dpi_awareness_context,
     _practice_model_digest,
@@ -92,6 +95,7 @@ from shadowplayer_worker.teach_rounds import (
     RoundState, TeachRoundOutcome, prepare_round_append,
 )
 from shadowplayer_worker.visual_teaching import VisualExample, VisualFeature
+from shadowplayer_worker.visual_teaching_runtime import VisualTeachingProject
 from shadowplayer_worker.learning_review import (
     append_reviewed_ai_example, examples_from_rows, rebuild_after_removal,
 )
@@ -620,8 +624,16 @@ class ScopeTests(unittest.TestCase):
         keywords = {item.arg: item.value for item in package_call.keywords}
         self.assertIsInstance(keywords["sample_sources"], ast.Name)
         self.assertEqual(keywords["sample_sources"].id, "sample_sources")
-        self.assertIsInstance(keywords["temporal_indices"], ast.Tuple)
-        self.assertEqual(keywords["temporal_indices"].elts, [])
+        self.assertIsInstance(keywords["temporal_indices"], ast.Name)
+        self.assertEqual(keywords["temporal_indices"].id, "temporal_indices")
+        empty_temporal_mapping = next(
+            node for node in ast.walk(export)
+            if isinstance(node, ast.Assign)
+            and any(isinstance(target, ast.Name)
+                    and target.id == "temporal_indices" for target in node.targets)
+            and isinstance(node.value, ast.Tuple) and not node.value.elts
+        )
+        self.assertIsNotNone(empty_temporal_mapping)
 
     def test_supplement_transactions_commit_before_nonfatal_ui_updates(self):
         source_path = (
@@ -1635,7 +1647,7 @@ class ScopeTests(unittest.TestCase):
         self.assertIn("hashlib.sha256(log_bytes).hexdigest()", exporter_source)
         self.assertIn("write_verified_exclusive(log_path, log_bytes)", exporter_source)
         self.assertNotIn("save_monitor_log(", exporter_source)
-        self.assertIn("The learning ZIP was saved. The JSON log was not added", exporter_source)
+        self.assertIn("The learning ZIP was saved and byte-verified. The JSON log was not added", exporter_source)
         self.assertIn("current_configured_secrets()", exporter_source)
 
     def test_monitor_log_rejects_unbounded_entries(self):
@@ -2302,6 +2314,272 @@ class ScopeTests(unittest.TestCase):
         self.assertIn("elapsed_seconds, dx, dy, action", text)
         self.assertIn("sample preview (first 3 row(s) only)", text.lower())
         self.assertIn("not encrypted", text)
+
+    def test_export_digest_handles_512_valid_visual_rows_and_stable_project_identity(self):
+        feature = VisualFeature(
+            (128,) * 384, (80, 80) * 24, 1000, 128, 30, None,
+        )
+        rows = tuple(
+            VisualExample(
+                index, feature, 1, "marker", index - 1, 1, None,
+                (0.0, 0.0, 1.0, 1.0), "no_action",
+            )
+            for index in range(1, 513)
+        )
+        project = VisualTeachingProject()
+        project.recorder.replace_examples(rows)
+        first_examples = project.examples
+        second_examples = project.examples
+        self.assertIs(first_examples, second_examples)
+        digest = typed_export_state_digest(first_examples)
+        self.assertEqual(len(digest), 64)
+        self.assertEqual(digest, typed_export_state_digest(second_examples))
+        changed = rows[:-1] + (replace(rows[-1], relative_time_ms=512),)
+        self.assertNotEqual(digest, typed_export_state_digest(changed))
+
+    def test_learning_export_alignment_accepts_2048_rows_and_rejects_typed_or_stale_rows(self):
+        recorded = tuple(
+            (index / 1000, float(index % 97 - 48), float(index % 301),
+             -1 if index < 1024 else 1)
+            for index in range(2048)
+        )
+        trained = recorded
+        examples = tuple(
+            SimpleNamespace(example_id=f"synthetic-{index}", row=row)
+            for index, row in enumerate(recorded)
+        )
+        self.assertTrue(learning_export_rows_align(recorded, trained, examples))
+
+        mixed_action = list(trained)
+        mixed_action[100] = (*mixed_action[100][:3], float(mixed_action[100][3]))
+        self.assertFalse(learning_export_rows_align(recorded, tuple(mixed_action), examples))
+        reordered = list(examples)
+        reordered[0], reordered[1] = reordered[1], reordered[0]
+        self.assertFalse(learning_export_rows_align(recorded, trained, tuple(reordered)))
+        duplicate_ids = (
+            examples[0],
+            SimpleNamespace(example_id=examples[0].example_id, row=examples[1].row),
+        ) + examples[2:]
+        self.assertFalse(learning_export_rows_align(recorded, trained, duplicate_ids))
+
+        normalized = ((0, 1, 2, 1),)
+        normalized_float = ((0.0, 1.0, 2.0, 1),)
+        one_example = (SimpleNamespace(example_id="one", row=normalized_float[0]),)
+        self.assertTrue(learning_export_rows_align(normalized, normalized_float, one_example))
+        zero_int = ((0, 0, 0, 0),)
+        zero_float = ((0, 0, 0, 0.0),)
+        self.assertFalse(learning_export_rows_align(
+            zero_int, zero_float,
+            (SimpleNamespace(example_id="zero", row=zero_float[0]),),
+        ))
+        self.assertFalse(learning_export_rows_align(
+            ((True, 1, 2, 1),), ((True, 1, 2, 1),),
+            (SimpleNamespace(example_id="bool", row=(True, 1, 2, 1)),),
+        ))
+        oversized = 10 ** 5000
+        self.assertFalse(learning_export_rows_align(
+            ((oversized, 0, 0, 1),), ((oversized, 0, 0, 1),),
+            (SimpleNamespace(example_id="oversized", row=(oversized, 0, 0, 1)),),
+        ))
+
+    def test_temporal_export_mapping_requires_ordered_typed_rows_and_segments(self):
+        rows = ((100.0, -12, 30, -1), (100.1, 0, 30, 0), (100.2, 12, 30, 1))
+        trained = tuple((row[0] - rows[0][0], *row[1:]) for row in rows)
+        examples = tuple(
+            SimpleNamespace(
+                example_id=f"temporal-{index}", row=row,
+                temporal_order=index, temporal_segment=4,
+            )
+            for index, row in enumerate(rows)
+        )
+        checkpoint = {
+            "samples": [list(row) for row in trained],
+            "segments": [4, 4, 4],
+        }
+        self.assertEqual(temporal_export_mapping(checkpoint, trained, examples), (0, 1, 2))
+        out_of_order = (
+            examples[1],
+            SimpleNamespace(
+                example_id=examples[0].example_id, row=examples[0].row,
+                temporal_order=1, temporal_segment=examples[0].temporal_segment,
+            ),
+            examples[2],
+        )
+        self.assertIsNone(temporal_export_mapping(checkpoint, trained, out_of_order))
+        wrong_action_type = [list(row) for row in trained]
+        wrong_action_type[1][3] = 0.0
+        self.assertIsNone(temporal_export_mapping(
+            {"samples": wrong_action_type, "segments": [4, 4, 4]},
+            trained, examples,
+        ))
+
+    def test_export_readback_is_bounded_and_distinguishes_mismatch_from_read_failure(self):
+        class ReadSpy:
+            def __init__(self, wrapped, requests):
+                self.wrapped = wrapped
+                self.requests = []
+                self.requests_sink = requests
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                self.wrapped.close()
+                return False
+
+            def fileno(self):
+                return self.wrapped.fileno()
+
+            def read(self, size):
+                self.requests.append(size)
+                self.requests_sink.extend(self.requests[-1:])
+                return self.wrapped.read(size)
+
+        expected = b"zip"
+        real_open = Path.open
+        for actual, expected_result in (
+                (expected, "verified"), (b"zix", "mismatch"),
+                (b"zip-extra", "mismatch"), (b"zi", "mismatch")):
+            with tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "synthetic.zip"
+                path.write_bytes(actual)
+                read_sizes = []
+
+                def open_spy(target, *args, **kwargs):
+                    return ReadSpy(real_open(target, *args, **kwargs), read_sizes)
+
+                with patch.object(Path, "open", open_spy):
+                    self.assertEqual(verify_exported_bytes(path, expected), expected_result)
+                self.assertEqual(read_sizes, [len(expected) + 1])
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "synthetic.zip"
+            path.write_bytes(expected)
+            with patch.object(Path, "open", side_effect=OSError("synthetic readback failure")):
+                self.assertEqual(verify_exported_bytes(path, expected), "unreadable")
+
+            before = path.lstat()
+            replaced_identity = SimpleNamespace(
+                st_mode=before.st_mode, st_dev=before.st_dev,
+                st_ino=before.st_ino + 1,
+                st_file_attributes=getattr(before, "st_file_attributes", 0),
+            )
+            with patch.object(Path, "lstat", side_effect=(before, replaced_identity)):
+                self.assertEqual(verify_exported_bytes(path, expected), "unreadable")
+
+        unsafe_metadata = (
+            SimpleNamespace(
+                st_mode=stat.S_IFREG, st_dev=1, st_ino=1,
+                st_file_attributes=0x400,
+            ),
+            SimpleNamespace(st_mode=stat.S_IFLNK, st_dev=1, st_ino=2,
+                            st_file_attributes=0),
+            SimpleNamespace(st_mode=stat.S_IFDIR, st_dev=1, st_ino=3,
+                            st_file_attributes=0),
+        )
+        for metadata in unsafe_metadata:
+            with patch.object(Path, "lstat", return_value=metadata), \
+                    patch.object(Path, "open") as blocked_open:
+                self.assertEqual(
+                    verify_exported_bytes("synthetic.zip", expected), "unreadable",
+                )
+            blocked_open.assert_not_called()
+        with self.assertRaises(ValueError):
+            read_export_bytes_bounded("synthetic.zip", True)
+
+    def test_export_callbacks_gate_success_on_bounded_verification_and_selected_context(self):
+        source_path = (
+            Path(__file__).resolve().parents[2]
+            / "src" / "python" / "shadowplayer_worker" / "scope_preview.py"
+        )
+        module = ast.parse(source_path.read_text(encoding="utf-8"))
+        main = next(node for node in module.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        nested = {node.name: node for node in ast.walk(main)
+                  if isinstance(node, ast.FunctionDef)}
+        for name in ("export_selected", "export_visual_project", "export_comparison_set"):
+            function = nested[name]
+            self.assertIn("run_one_export_at_a_time", {
+                decorator.id for decorator in function.decorator_list
+                if isinstance(decorator, ast.Name)
+            })
+            self.assertTrue(any(
+                isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                and node.func.id == "verify_exported_bytes"
+                for node in ast.walk(function)
+            ))
+            self.assertFalse(any(
+                isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "read_bytes"
+                for node in ast.walk(function)
+            ))
+
+        exporter = nested["export_selected"]
+        exporter_source = ast.unparse(exporter)
+        data_watch = next(
+            node for node in ast.walk(exporter)
+            if isinstance(node, ast.Assign)
+            and any(isinstance(target, ast.Name) and target.id == "data_watch"
+                    for target in node.targets)
+        ).value
+        data_watch_values = {
+            key.value: value for key, value in zip(data_watch.keys, data_watch.values)
+            if isinstance(key, ast.Constant) and isinstance(key.value, str)
+        }
+        self.assertEqual(ast.unparse(data_watch_values["watch_visual_tree"]), "bool(selected_visual_snapshot)")
+        self.assertIs(ast.literal_eval(data_watch_values["watch_export_options"]), True)
+        self.assertIn("package_writer_returned", exporter_source)
+        self.assertIn("package_verified", exporter_source)
+        state_gate = next(
+            node for node in ast.walk(exporter)
+            if isinstance(node, ast.If)
+            and isinstance(node.test, ast.Name)
+            and node.test.id == "package_state_current"
+        )
+        gate_calls = [node for node in ast.walk(state_gate)
+                      if isinstance(node, ast.Call)
+                      and isinstance(node.func, ast.Name)
+                      and node.func.id == "record_recent_project"]
+        gate_assignments = [node for node in ast.walk(state_gate)
+                            if isinstance(node, ast.Assign)
+                            and any(isinstance(target, ast.Name)
+                                    and target.id == "model_source"
+                                    for target in node.targets)]
+        self.assertEqual(len(gate_calls), 1)
+        self.assertEqual(len(gate_assignments), 1)
+
+        capture = nested["capture_export_context"]
+        gated_review = next(
+            node for node in ast.walk(capture)
+            if isinstance(node, ast.If)
+            and "watch_examples or watch_model" in ast.unparse(node.test)
+        )
+        self.assertIn("review_tree.selection()", ast.unparse(gated_review))
+        log_branch = next(
+            node for node in ast.walk(capture)
+            if isinstance(node, ast.If)
+            and isinstance(node.test, ast.Name) and node.test.id == "watch_log"
+        )
+        self.assertNotIn("review_tree.selection()", ast.unparse(log_branch))
+        export_options_branch = next(
+            node for node in ast.walk(capture)
+            if isinstance(node, ast.If)
+            and isinstance(node.test, ast.Name)
+            and node.test.id == "watch_export_options"
+        )
+        export_options_source = ast.unparse(export_options_branch)
+        self.assertIn("visual_export_tree.selection()", export_options_source)
+        self.assertIn("else ()", export_options_source)
+        self.assertNotIn("visual_projects", export_options_source)
+        visual_watch = next(
+            node for node in ast.walk(capture)
+            if isinstance(node, ast.If)
+            and isinstance(node.test, ast.Name)
+            and node.test.id == "watch_visual_tree"
+        )
+        self.assertIn("visual_project_export_snapshot", ast.unparse(visual_watch))
+        self.assertIn("learning_tabs.select()", ast.unparse(capture))
+        self.assertIn("visual_export_button", ast.unparse(nested["run_one_export_at_a_time"]))
 
     def test_learning_zip_export_requires_preview_confirmation_before_exact_plan_save(self):
         source_path = (
@@ -3015,21 +3293,22 @@ class ScopeTests(unittest.TestCase):
 
         exporter = nested["export_selected"]
         calls = [node for node in ast.walk(exporter) if isinstance(node, ast.Call)]
-        append_zip = next(node for node in calls
-                          if isinstance(node.func, ast.Attribute)
-                          and node.func.attr == "append"
-                          and len(node.args) == 1
-                          and isinstance(node.args[0], ast.Constant)
-                          and node.args[0].value == "learning ZIP")
+        verify = next(node for node in calls
+                      if isinstance(node.func, ast.Name)
+                      and node.func.id == "verify_exported_bytes")
         record = next(node for node in calls
                       if isinstance(node.func, ast.Name)
                       and node.func.id == "record_recent_project")
         log_write = next(node for node in calls
                          if isinstance(node.func, ast.Name)
                          and node.func.id == "write_verified_exclusive")
-        self.assertLess(append_zip.lineno, record.lineno)
-        self.assertLess(record.lineno, log_write.lineno)
-        self.assertIn("The learning ZIP was saved. The JSON log was not added", ast.unparse(exporter))
+        package_write = next(node for node in calls
+                             if isinstance(node.func, ast.Name)
+                             and node.func.id == "save_package_preview")
+        self.assertLess(package_write.lineno, verify.lineno)
+        self.assertLess(verify.lineno, record.lineno)
+        self.assertLess(log_write.lineno, record.lineno)
+        self.assertIn("The learning ZIP was saved and byte-verified. The JSON log was not added", ast.unparse(exporter))
 
     def test_monitor_scroll_container_and_ttk_checkbox_options_are_static_safe(self):
         source = Path(__file__).resolve().parents[2] / "src" / "python" / "shadowplayer_worker" / "scope_preview.py"

@@ -1,5 +1,12 @@
 # Change Log
 
+## 2026-12-15 — Confirmed local learning exports (#35 B19, development code only)
+
+- Freeze the exact selected ZIP, visual-project, comparison-set, or operation/review-log bytes before confirmation. Recheck the relevant data, provenance, selection keys (including an empty visual selection), export options, page and source after each dialog; allow only one export operation at a time.
+- Verify new output with a bounded read-back against the reviewed bytes and the same regular-file identity. Distinguish writer return from verified storage, preserve every output in place, and report partial two-file outcomes accurately. These checks reduce path-substitution risk but do not eliminate all operating-system races.
+- Keep the existing ZIP versions and comparison format. Exclude pending Teach rows; disclose that per-round completion flags are not stored in ZIP versions 1–7 and reload as unknown, and that ordinary ZIPs reload reviewed AI local/cloud mode as unknown. The comparison-set export preserves known modes without saving a model.
+- Run `python3.14 -B -I tests/python/test_scope_preview.py -q`. The focused offline module passed 131/131 tests with synthetic data, temporary files and fake callbacks. AST parsing and `git diff --check` passed. No GUI, real screen, game, device, live provider, network, runner or workflow was used. <!-- OpenAI-Codex -->
+
 ## 2026-12-15 — Local bar-fill estimates (#35 B18, development code only)
 
 - Add an explicit Game Monitor panel for estimating fill length inside a selected, unmasked bar rectangle. Require a paused, authorized selected-window frame, explicit direction, same-frame endpoint-color confirmation, and a separate user-triggered measurement of a later frame. Keep one-shot screen-region capture, AI, OCR, and action sending out of this path.

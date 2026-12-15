@@ -11,7 +11,7 @@ import ctypes as ct
 from ctypes import wintypes as wt
 from contextlib import contextmanager
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, is_dataclass
 from datetime import datetime
 from functools import wraps
 import hashlib
@@ -471,6 +471,269 @@ def learning_model_row_snapshot(model):
             raise ValueError("The ready learning model cannot provide its trained rows")
         trained = tuple(trained_samples())
     return ready, recorded, trained
+
+
+def typed_export_state_digest(value):
+    """Fingerprint bounded export state without Python's bool/int/float equality shortcuts."""
+    visited = [0]
+    encoded_bytes = [0]
+    digest = hashlib.sha256()
+    buffer = bytearray()
+    buffer_limit = 64 * 1024
+
+    def emit(data):
+        encoded_bytes[0] += len(data)
+        if encoded_bytes[0] > 64 * 1024 * 1024:
+            raise ValueError("Export state exceeds the bounded digest limit")
+        prefix = len(data).to_bytes(8, "big")
+        if len(prefix) + len(data) > buffer_limit:
+            if buffer:
+                digest.update(buffer)
+                buffer.clear()
+            digest.update(prefix)
+            digest.update(data)
+            return
+        if len(buffer) + len(prefix) + len(data) > buffer_limit:
+            digest.update(buffer)
+            buffer.clear()
+        buffer.extend(prefix)
+        buffer.extend(data)
+
+    def visit(item, depth=0):
+        visited[0] += 1
+        if visited[0] > 1_000_000 or depth > 32:
+            raise ValueError("Export state exceeds the bounded snapshot limit")
+        if item is None:
+            emit(b"none")
+            return
+        if type(item) is bool:
+            emit(b"bool:true" if item else b"bool:false")
+            return
+        if type(item) is int:
+            if item.bit_length() > 1_000_000:
+                raise ValueError("Export state contains an oversized integer")
+            emit(b"int")
+            emit(str(item).encode("ascii"))
+            return
+        if type(item) is float:
+            emit(b"float")
+            emit(item.hex().encode("ascii"))
+            return
+        if type(item) is str:
+            if len(item) > 1_048_576:
+                raise ValueError("Export state contains an oversized text value")
+            emit(b"str")
+            emit(item.encode("utf-8", "surrogatepass"))
+            return
+        if type(item) is bytes:
+            if len(item) > 8 * 1024 * 1024:
+                raise ValueError("Export state contains an oversized byte value")
+            emit(b"bytes")
+            emit(item)
+            return
+        if is_dataclass(item) and not isinstance(item, type):
+            emit(b"dataclass")
+            emit(type(item).__module__.encode("utf-8", "backslashreplace"))
+            emit(type(item).__qualname__.encode("utf-8", "backslashreplace"))
+            item_fields = fields(item)
+            emit(str(len(item_fields)).encode("ascii"))
+            for field in item_fields:
+                emit(field.name.encode("utf-8", "backslashreplace"))
+                visit(getattr(item, field.name), depth + 1)
+            return
+        if type(item) in (tuple, list):
+            if (type(item) is tuple and len(item) >= 16
+                    and all(type(child) is int and 0 <= child <= 255 for child in item)):
+                visited[0] += len(item)
+                if visited[0] > 1_000_000:
+                    raise ValueError("Export state exceeds the bounded snapshot limit")
+                emit(b"tuple:byte-int")
+                emit(str(len(item)).encode("ascii"))
+                emit(bytes(item))
+                return
+            emit(b"tuple" if type(item) is tuple else b"list")
+            emit(str(len(item)).encode("ascii"))
+            for child in item:
+                visit(child, depth + 1)
+            return
+        if type(item) is dict:
+            emit(b"dict")
+            emit(str(len(item)).encode("ascii"))
+            for key, child in item.items():
+                visit(key, depth + 1)
+                visit(child, depth + 1)
+            return
+        if type(item) in (set, frozenset):
+            emit(b"set" if type(item) is set else b"frozenset")
+            emit(str(len(item)).encode("ascii"))
+            for child in item:
+                visit(child, depth + 1)
+            return
+        emit(b"identity")
+        emit(type(item).__module__.encode("utf-8", "backslashreplace"))
+        emit(type(item).__qualname__.encode("utf-8", "backslashreplace"))
+        emit(str(id(item)).encode("ascii"))
+
+    visit(value)
+    if buffer:
+        digest.update(buffer)
+    return digest.hexdigest()
+
+
+def read_export_bytes_bounded(path, expected_length):
+    """Read at most the confirmed byte count plus one to verify a new export."""
+    if (type(expected_length) is not int or expected_length < 0
+            or expected_length > 64 * 1024 * 1024):
+        raise ValueError("The expected export length is invalid")
+    target = Path(path)
+
+    def regular_non_reparse(details):
+        attributes = getattr(details, "st_file_attributes", 0)
+        reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+        return stat.S_ISREG(details.st_mode) and not attributes & reparse_flag
+
+    def identity(details):
+        return details.st_dev, details.st_ino
+
+    before = target.lstat()
+    if not regular_non_reparse(before):
+        raise OSError("The export output is not a regular file")
+    before_identity = identity(before)
+    with target.open("rb") as stream:
+        opened = os.fstat(stream.fileno())
+        if not regular_non_reparse(opened) or identity(opened) != before_identity:
+            raise OSError("The export output identity changed before readback")
+        actual = stream.read(expected_length + 1)
+        after_handle = os.fstat(stream.fileno())
+    after = target.lstat()
+    if (not regular_non_reparse(after_handle) or not regular_non_reparse(after)
+            or identity(after_handle) != before_identity
+            or identity(after) != before_identity):
+        raise OSError("The export output identity changed during readback")
+    return actual
+
+
+def verify_exported_bytes(path, expected):
+    """Return a small result code after bounded readback of a confirmed output."""
+    if type(expected) is not bytes:
+        raise ValueError("The expected export must be bytes")
+    try:
+        actual = read_export_bytes_bounded(path, len(expected))
+    except (OSError, ValueError, TypeError, RuntimeError, MemoryError):
+        return "unreadable"
+    return "verified" if len(actual) == len(expected) and actual == expected else "mismatch"
+
+
+def learning_export_rows_align(recorded, trained, examples):
+    """Require exact row order and typed actions before a learning ZIP is offered."""
+    try:
+        recorded = tuple(recorded)
+        trained = tuple(trained)
+        examples = tuple(examples)
+        if not recorded or len(recorded) != len(trained) or len(recorded) != len(examples):
+            return False
+        example_ids = tuple(item.example_id for item in examples)
+        if (any(type(value) is not str or not value for value in example_ids)
+                or len(set(example_ids)) != len(example_ids)):
+            return False
+
+        def number(value):
+            if type(value) not in (int, float):
+                return None
+            try:
+                result = float(value)
+            except OverflowError:
+                return None
+            return result if isfinite(result) else None
+
+        previous_timestamp = None
+        for recorded_row, trained_row, example in zip(recorded, trained, examples):
+            if (len(recorded_row) != 4 or len(trained_row) != 4
+                    or len(example.row) != 4):
+                return False
+            for column in range(3):
+                values = tuple(number(row[column]) for row in
+                               (recorded_row, trained_row, example.row))
+                if any(value is None for value in values) or not values[0] == values[1] == values[2]:
+                    return False
+            timestamp, dx, dy = number(recorded_row[0]), number(recorded_row[1]), number(recorded_row[2])
+            if (timestamp is None or timestamp < 0 or dx is None or dy is None or dy < 0
+                    or (previous_timestamp is not None and timestamp < previous_timestamp)):
+                return False
+            previous_timestamp = timestamp
+            actions = (recorded_row[3], trained_row[3], example.row[3])
+            if (type(actions[0]) not in (int, float)
+                    or any(type(action) is not type(actions[0]) for action in actions)
+                    or any(type(action) is bool for action in actions)
+                    or not actions[0] == actions[1] == actions[2]):
+                return False
+            try:
+                action_value = float(actions[0])
+            except OverflowError:
+                return False
+            if not isfinite(action_value) or not -1 <= action_value <= 1:
+                return False
+        return True
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return False
+
+
+def temporal_export_mapping(checkpoint, trained_rows, examples):
+    """Match a frozen temporal checkpoint to its ordered, reviewed integer rows."""
+    try:
+        temporal_examples = tuple(
+            (index, item) for index, item in enumerate(examples)
+            if item.temporal_order is not None
+        )
+        if checkpoint is None:
+            return () if not temporal_examples else None
+        if type(checkpoint) is not dict:
+            return None
+        rows = checkpoint.get("samples")
+        segments = checkpoint.get("segments")
+        if (type(rows) is not list or type(segments) is not list
+                or len(rows) != len(segments) or len(rows) != len(temporal_examples)):
+            return None
+        indices = tuple(index for index, _item in temporal_examples)
+        if tuple(item.temporal_order for _index, item in temporal_examples) != tuple(range(len(rows))):
+            return None
+        if any(type(item.temporal_segment) is not int
+               or item.temporal_segment != segments[order]
+               for order, (_index, item) in enumerate(temporal_examples)):
+            return None
+        if not rows:
+            return None
+
+        def number(value):
+            if type(value) not in (int, float):
+                return None
+            try:
+                converted = float(value)
+            except OverflowError:
+                return None
+            return converted if isfinite(converted) else None
+
+        first_time = number(trained_rows[indices[0]][0])
+        if first_time is None:
+            return None
+        for temporal_row, (index, item) in zip(rows, temporal_examples):
+            source_row = trained_rows[index]
+            if type(temporal_row) not in (list, tuple) or len(temporal_row) != 4:
+                return None
+            values = tuple(number(value) for value in temporal_row)
+            source_values = tuple(number(value) for value in source_row[:3])
+            if (any(value is None for value in values + source_values)
+                    or not values[0] == source_values[0] - first_time
+                    or not values[1:3] == source_values[1:3]
+                    or type(temporal_row[3]) is not int
+                    or type(source_row[3]) is not int
+                    or temporal_row[3] != source_row[3]
+                    or item.row[3] != source_row[3]
+                    or type(item.row[3]) is not int):
+                return None
+        return indices
+    except (AttributeError, IndexError, TypeError, ValueError, OverflowError):
+        return None
 
 
 @dataclass(frozen=True)
@@ -6591,6 +6854,143 @@ def main(argv=None, *, _dpi_context_active=False):
         update_local_change_controls()
         update_bar_measurement_controls()
 
+    export_operation_active = [False]
+
+    def run_one_export_at_a_time(callback):
+        @wraps(callback)
+        def guarded_export():
+            if export_operation_active[0]:
+                return None
+            export_operation_active[0] = True
+            for button in (
+                    export_button, learning_export_button, export_comparison_button,
+                    visual_export_button):
+                try:
+                    button.configure(state="disabled")
+                except Exception:
+                    pass
+            try:
+                return callback()
+            finally:
+                export_operation_active[0] = False
+                try:
+                    update_export_button()
+                except Exception:
+                    pass
+                try:
+                    update_review_selection_controls(invalidate=False)
+                except Exception:
+                    pass
+                try:
+                    visual_export_button.configure(
+                        state="normal" if tuple(visual_project.examples) else "disabled",
+                    )
+                except Exception:
+                    pass
+        return guarded_export
+
+    def capture_export_context(*, watch_model=False, require_model_alignment=False,
+                               watch_visual_tree=False, watch_visual_project=False,
+                               watch_examples=False, watch_log=False,
+                               watch_export_options=False, watch_pending_teach=False,
+                               watch_strategy=False):
+        """Return a digest of the exact live selection without retaining source content."""
+        try:
+            if root.winfo_exists() != 1:
+                return None
+            state = {
+                "root_identity": id(root),
+                "active_page": active_page,
+                "learning_tab": learning_tabs.select(),
+                "configured_secrets": typed_export_state_digest(
+                    tuple(current_configured_secrets()),
+                ),
+            }
+            if watch_export_options:
+                state["export_options"] = (
+                    export_training.get(), export_model.get(), export_log.get(),
+                    tuple(visual_export_tree.selection())
+                    if visual_export_tree is not None else (),
+                )
+            if watch_examples or watch_model:
+                state["review_examples_identity"] = id(review_examples)
+                state["review_example_identities"] = tuple(id(item) for item in review_examples)
+                state["review_examples"] = typed_export_state_digest(tuple(review_examples))
+                state["review_selection"] = tuple(review_tree.selection())
+            if watch_model:
+                if model is None:
+                    return None
+                model_rows = learning_model_row_snapshot(model)
+                ready, recorded, trained = model_rows
+                if require_model_alignment and (
+                        ready is not True
+                        or not learning_export_rows_align(recorded, trained, review_examples)):
+                    return None
+                state.update({
+                    "model_identity": id(model),
+                    "model_type": (type(model).__module__, type(model).__qualname__),
+                    "model_rows": typed_export_state_digest(model_rows),
+                    "model_quality": typed_export_state_digest(
+                        getattr(model, "teach_quality", None),
+                    ),
+                    "model_source": typed_export_state_digest(
+                        (model_source, model_source_category),
+                    ),
+                    "teach_revision": teach_round_revision,
+                    "strategy": imitation_strategy.get() if watch_strategy else None,
+                    "review_ledger_identity": id(ai_reviews),
+                    "review_ledger": typed_export_state_digest(ai_reviews.records),
+                })
+                if watch_pending_teach:
+                    state["pending_teach"] = typed_export_state_digest((
+                        teach_round_active, teach_round_active_id,
+                        teach_round_base_revision, pending_teach_outcome,
+                        pending_teach_plan, pending_teach_stale,
+                    ))
+                if watch_strategy and imitation_strategy.get() == "Temporal":
+                    if temporal_policy is None:
+                        state["temporal_policy_identity"] = None
+                        state["temporal_checkpoint"] = None
+                    else:
+                        state["temporal_policy_identity"] = id(temporal_policy)
+                        state["temporal_checkpoint"] = typed_export_state_digest(
+                            temporal_policy.to_dict(),
+                        )
+            if watch_visual_tree:
+                selected_names = tuple(visual_export_tree.selection())
+                selected_snapshot = visual_project_export_snapshot(
+                    visual_projects, selected_names,
+                )
+                project_rows = []
+                for name, rows in selected_snapshot:
+                    project = visual_projects[name]
+                    project_examples = project.examples
+                    if id(project_examples) != id(rows):
+                        return None
+                    project_rows.append((
+                        name, id(project), id(project_examples),
+                        typed_export_state_digest(project_examples),
+                    ))
+                state["visual_tree_identity"] = id(visual_projects)
+                state["visual_selection"] = selected_names
+                state["visual_projects"] = tuple(project_rows)
+            if watch_visual_project:
+                project_examples = visual_project.examples
+                state["visual_project_identity"] = id(visual_project)
+                state["visual_examples_identity"] = id(project_examples)
+                state["visual_examples"] = typed_export_state_digest(project_examples)
+            if watch_log:
+                state["log_lines_identity"] = id(log_lines)
+                state["log_lines"] = typed_export_state_digest(tuple(log_lines))
+                state["log_review_ledger_identity"] = id(ai_reviews)
+                state["log_review_ledger"] = typed_export_state_digest(ai_reviews.records)
+            return typed_export_state_digest(state)
+        except Exception:
+            return None
+
+    def export_context_is_current(watch, expected):
+        return expected is not None and capture_export_context(**watch) == expected
+
     def update_export_button():
         wants_package = export_training.get() or export_model.get()
         package_ready = model is not None and model.ready
@@ -6791,6 +7191,7 @@ def main(argv=None, *, _dpi_context_active=False):
             selected_snapshot=selected_ids,
         )
 
+    @run_one_export_at_a_time
     def export_comparison_set():
         if comparison_busy:
             comparison_status_hint.set("Wait for the current comparison to finish before exporting.")
@@ -6798,33 +7199,67 @@ def main(argv=None, *, _dpi_context_active=False):
         if active_page != "learning_data" or learning_tabs.select() != str(learning_content):
             comparison_status_hint.set("Open the Learning data workspace before exporting a comparison set.")
             return
+        watch = {"watch_examples": True}
+        before_preflight = capture_export_context(**watch)
         if not prepare_learning_file_dialog():
             return
+        if not export_context_is_current(watch, before_preflight):
+            comparison_status_hint.set(
+                "The selected examples or workspace changed while capture was stopped; no comparison file was exported."
+            )
+            return
+        selected_ids = tuple(review_tree.selection())
         try:
             dataset, summary = build_comparison_dataset(
-                review_examples, tuple(review_tree.selection()),
+                review_examples, selected_ids,
             )
             plan = prepare_comparison_preview(dataset)
             preview_text = format_comparison_package_preview(plan, summary)
         except (OSError, ValueError, TypeError, RuntimeError, MemoryError) as error:
             comparison_status_hint.set("Comparison data preview failed; no file was written. " + str(error))
             return
+        context = capture_export_context(**watch)
+        if not export_context_is_current(watch, context):
+            comparison_status_hint.set(
+                "The selected examples changed during preview; no comparison file was exported."
+            )
+            return
         path = filedialog.asksaveasfilename(
             parent=root, title="Export offline comparison data",
             defaultextension=".spcompare.json", confirmoverwrite=False,
             filetypes=[("ShadowPlayer comparison data", "*.spcompare.json")],
         )
+        if not export_context_is_current(watch, context):
+            comparison_status_hint.set(
+                "The selected examples or workspace changed after file selection; no comparison file was exported."
+            )
+            return
         if not path:
             comparison_status_hint.set("Comparison data export cancelled; no file was written.")
             return
         if Path(path).exists():
             comparison_status_hint.set("That comparison file already exists. Choose a new name; existing files were preserved.")
             return
-        if not messagebox.askokcancel(
+        confirmed = messagebox.askokcancel(
                 "Review comparison data export",
                 f"Destination: {Path(path).name}\n\n{preview_text}", parent=root,
-        ):
+        )
+        if not export_context_is_current(watch, context):
+            comparison_status_hint.set(
+                "The selected examples or workspace changed during confirmation; no comparison file was written."
+            )
+            return
+        if confirmed is not True:
             comparison_status_hint.set("Comparison data export declined; no file was written.")
+            return
+        if (Path(path).exists()
+                or not isinstance(getattr(plan, "data", None), bytes)
+                or type(getattr(plan, "size_bytes", None)) is not int
+                or len(plan.data) != plan.size_bytes
+                or hashlib.sha256(plan.data).hexdigest() != getattr(plan, "sha256", None)):
+            comparison_status_hint.set(
+                "The confirmed comparison snapshot or destination is no longer valid; no file was written."
+            )
             return
         try:
             save_comparison_preview(plan, path)
@@ -6832,7 +7267,23 @@ def main(argv=None, *, _dpi_context_active=False):
             comparison_status_hint.set("Export refused because the destination already exists; no file was overwritten.")
             return
         except (OSError, ValueError, TypeError, RuntimeError, MemoryError) as error:
-            comparison_status_hint.set("Comparison data export failed; in-memory examples were preserved. " + str(error))
+            comparison_status_hint.set("Comparison data export failed; in-memory examples were preserved.")
+            return
+        readback = verify_exported_bytes(path, plan.data)
+        if readback == "unreadable":
+            comparison_status_hint.set(
+                "The comparison writer returned, but its output could not be read back; it was left untouched."
+            )
+            return
+        if readback == "mismatch":
+            comparison_status_hint.set(
+                "The comparison writer returned, but its output did not match the reviewed snapshot; it was left untouched."
+            )
+            return
+        if not export_context_is_current(watch, context):
+            comparison_status_hint.set(
+                "The confirmed comparison file was byte-verified, but the selected examples changed during writing."
+            )
             return
         comparison_status_hint.set(
             f"Saved a new local comparison set ({plan.size_bytes:,} bytes). Existing files were not overwritten."
@@ -8214,27 +8665,28 @@ def main(argv=None, *, _dpi_context_active=False):
             return False
         return True
 
+    @run_one_export_at_a_time
     def export_visual_project():
+        if (active_page != "learning_data"
+                or learning_tabs.select() != str(visual_data_content)):
+            status.set("Open the visual teaching projects tab before exporting its reviewed examples.")
+            return
         rows = tuple(visual_project.examples)
         if not rows:
             status.set("Record or load visual examples before exporting a visual bundle.")
             return
+        watch = {"watch_visual_project": True}
+        before_preflight = capture_export_context(**watch)
         if not prepare_learning_file_dialog():
             return
-        path = filedialog.asksaveasfilename(
-            parent=root, title="Export reviewed visual examples",
-            defaultextension=".zip", confirmoverwrite=False,
-            filetypes=[("ShadowPlayer learning ZIP", "*.zip")],
-        )
-        if not path:
-            status.set("Visual bundle export cancelled; no file was written. Preview remains paused.")
+        if not export_context_is_current(watch, before_preflight):
+            status.set("The selected visual project or workspace changed while capture was stopped; no file was exported.")
             return
+        context = capture_export_context(**watch)
         try:
             if _contains_configured_secret(
                     [row.confirmed_label for row in rows], current_configured_secrets()):
-                raise ValueError(
-                    "A reviewed visual label matches a currently configured secret; remove or relabel it before export."
-                )
+                raise ValueError("A reviewed visual label matches configured sensitive data")
             plan = prepare_learning_bundle_preview(
                 None, source_category="unknown", consent_scope="this_local_export_only",
                 sample_sources=(), visual_examples=rows,
@@ -8242,27 +8694,61 @@ def main(argv=None, *, _dpi_context_active=False):
             preview = format_visual_bundle_preview(
                 plan, rows, configured_secrets=current_configured_secrets(),
             )
-        except (OSError, ValueError, TypeError, MemoryError) as error:
-            status.set("Visual bundle preview failed; no file was written. " + str(error))
+        except (OSError, ValueError, TypeError, RuntimeError, MemoryError):
+            status.set("Visual bundle preview failed; no file was written. Review the selected labels and try again.")
             return
-        if not messagebox.askokcancel(
+        if not export_context_is_current(watch, context):
+            status.set("The visual project changed during preview; no file was exported.")
+            return
+        path = filedialog.asksaveasfilename(
+            parent=root, title="Export reviewed visual examples",
+            defaultextension=".zip", confirmoverwrite=False,
+            filetypes=[("ShadowPlayer learning ZIP", "*.zip")],
+        )
+        if not export_context_is_current(watch, context):
+            status.set("The visual project or workspace changed after file selection; no file was exported.")
+            return
+        if not path:
+            status.set("Visual bundle export cancelled; no file was written. Preview remains paused.")
+            return
+        if Path(path).exists():
+            status.set("That visual bundle already exists. Existing files were preserved; choose a new name.")
+            return
+        confirmed = messagebox.askokcancel(
                 "Confirm local visual bundle export",
                 f"Destination: {Path(path).name}\n\n{preview}", parent=root,
-        ):
+        )
+        if not export_context_is_current(watch, context):
+            status.set("The visual project or workspace changed during confirmation; no file was written.")
+            return
+        if confirmed is not True:
             status.set("Visual bundle export declined; no file was written.")
             return
-        if (tuple(visual_project.examples) != rows
-                or _contains_configured_secret(
-                    [row.confirmed_label for row in rows], current_configured_secrets())):
-            status.set("Visual project data or configured privacy values changed after preview; no file was written.")
+        if (_contains_configured_secret(
+                    [row.confirmed_label for row in rows], current_configured_secrets())
+                or Path(path).exists()
+                or not isinstance(getattr(plan, "data", None), bytes)
+                or len(plan.data) != plan.size_bytes
+                or hashlib.sha256(plan.data).hexdigest() != plan.sha256):
+            status.set("The confirmed visual snapshot, privacy check, or destination is no longer valid; no file was written.")
             return
         try:
             save_package_preview(plan, path)
         except FileExistsError:
             status.set("Export refused because the destination already exists; no file was overwritten.")
             return
-        except (OSError, ValueError, TypeError, MemoryError) as error:
-            status.set("Visual bundle export failed; the source project was preserved. " + str(error))
+        except (OSError, ValueError, TypeError, RuntimeError, MemoryError):
+            status.set("Visual bundle export failed; the source project was preserved.")
+            return
+        readback = verify_exported_bytes(path, plan.data)
+        if readback == "mismatch":
+            status.set("The visual bundle writer returned, but its output did not match the reviewed snapshot; the output was left untouched and recent projects were not updated.")
+            return
+        if readback == "unreadable":
+            status.set("The visual bundle writer returned, but its output could not be read back; recent projects were not updated.")
+            return
+        if not export_context_is_current(watch, context):
+            status.set("The confirmed visual bundle was written and byte-verified, but the active visual project changed during writing; recent projects were not updated.")
             return
         record_recent_project(path, 0)
         status.set(f"Exported the confirmed v6 visual bundle ({plan.size_bytes:,} bytes). Existing files were not overwritten.")
@@ -13072,40 +13558,59 @@ def main(argv=None, *, _dpi_context_active=False):
                 except Exception:
                     pass
 
+    @run_one_export_at_a_time
     def export_selected():
         nonlocal model_source
         import hashlib
         from pathlib import Path
+
         try:
             selected_visual_snapshot = visual_project_export_snapshot(
                 visual_projects,
                 visual_export_tree.selection() if visual_export_tree is not None else (),
             )
-        except ValueError as error:
-            status.set("Visual project selection is invalid; no files were saved. " + str(error))
+        except ValueError:
+            status.set("Visual project selection is invalid; no files were saved.")
             return
         selected_visual_names = tuple(name for name, _rows in selected_visual_snapshot)
         visual_groups = tuple(rows for _name, rows in selected_visual_snapshot)
-        wants_play_style = export_training.get() or export_model.get()
+        wants_play_style = bool(export_training.get() or export_model.get())
         include_play_style = bool(wants_play_style and model is not None and model.ready)
         wants_package = bool(wants_play_style or selected_visual_snapshot)
-        wants_log = export_log.get()
+        wants_log = bool(export_log.get())
         if not wants_package and not wants_log:
             status.set("Select at least one export type.")
             return
         if wants_package and not include_play_style and not selected_visual_snapshot:
-            status.set("Learning data and the KNN model share one ZIP; load a model or accept enough varied labels first.")
+            status.set("Learning data and the KNN model share one ZIP; load or train a supported model first.")
             return
         if (include_play_style and imitation_strategy.get() == "Temporal"
                 and temporal_policy is None):
-            status.set("Temporal remains selected but unavailable. No KNN fallback package was prepared.")
+            status.set("Temporal remains selected but unavailable. No fallback package was prepared.")
             return
         if wants_log and not (log_lines or ai_reviews.records):
             status.set("There is no monitor or AI review activity to export.")
             return
 
+        data_watch = {
+            "watch_model": wants_play_style,
+            "require_model_alignment": include_play_style,
+            "watch_visual_tree": bool(selected_visual_snapshot),
+            "watch_examples": wants_play_style,
+            "watch_export_options": True,
+            "watch_pending_teach": wants_play_style,
+            "watch_strategy": include_play_style,
+        }
+        before_preflight = capture_export_context(**data_watch)
+        if before_preflight is None:
+            status.set("The selected learning or visual data could not be validated; no file was exported.")
+            return
         if not prepare_learning_file_dialog():
             return
+        if not export_context_is_current(data_watch, before_preflight):
+            status.set("Learning data or export choices changed while capture was stopped; no file was exported.")
+            return
+
         log_entries_snapshot = tuple(log_lines) if wants_log else ()
         log_reviews_snapshot = tuple(ai_reviews.records) if wants_log else ()
         log_secret_snapshot = tuple(current_configured_secrets()) if wants_log else ()
@@ -13118,75 +13623,69 @@ def main(argv=None, *, _dpi_context_active=False):
                     configured_secrets=log_secret_snapshot,
                 )
                 log_preview = (
-                    f"Separate JSON operation/review log: {len(log_entries_snapshot)} status event(s), "
-                    f"{len(log_reviews_snapshot)} reviewed AI decision(s). "
+                    f"Selected output: operation/review log (.json) · "
+                    f"{len(log_entries_snapshot)} status event(s) · "
+                    f"{len(log_reviews_snapshot)} review record(s) · "
                     f"{len(log_bytes):,} bytes · SHA-256 {hashlib.sha256(log_bytes).hexdigest()}.\n"
-                    "It contains only the frozen status events and reviewed AI decisions shown by those counts. "
-                    "It is separate from the learning ZIP."
+                    "This is separate from the learning ZIP and contains only the frozen entries above."
                 )
-            except (OSError, ValueError, TypeError, RuntimeError) as error:
-                status.set(
-                    "Operation log preview failed; no files were saved. "
-                    + _safe_configured_text(str(error), log_secret_snapshot)
-                )
+            except (OSError, ValueError, TypeError, RuntimeError, MemoryError):
+                status.set("Operation log preview failed; no files were saved. Check the selected log data and try again.")
                 return
-        package_path = None
-        log_path = None
-        if wants_package:
-            selected = filedialog.asksaveasfilename(
-                parent=root, title="Export selected learning data",
-                filetypes=[("ShadowPlayer learning ZIP", "*.zip")],
-                defaultextension=".zip", confirmoverwrite=False,
-            )
-            if not selected:
-                return
-            package_path = Path(selected)
-        if wants_log:
-            selected = filedialog.asksaveasfilename(
-                parent=root, title="Export monitor operation and review log",
-                filetypes=[("JSON", "*.json")], defaultextension=".json",
-                confirmoverwrite=False,
-            )
-            if not selected:
-                return
-            log_path = Path(selected)
-        requested_paths = [path.resolve() for path in (package_path, log_path) if path is not None]
-        if len(set(requested_paths)) != len(requested_paths):
-            status.set("Choose separate paths for the ZIP and JSON log.")
-            return
-        if any(path.exists() for path in requested_paths):
-            status.set("An export path already exists. Choose new names; existing files were preserved.")
+
+        log_watch = dict(data_watch, watch_log=wants_log)
+        data_context = capture_export_context(**data_watch)
+        context = capture_export_context(**log_watch)
+        if data_context is None or context is None:
+            status.set("The selected export state is not valid; no files were saved.")
             return
 
         package_plan = None
-        if package_path is not None:
+        package_review = ""
+        sample_sources = ()
+        category = "unknown"
+        temporal_indices = ()
+        selected_temporal_policy = None
+        known_interrupted = 0
+        known_round_flags = 0
+        contains_ai_rows = False
+        if wants_package:
             try:
-                if visual_groups:
-                    if (not visual_project_export_snapshot_is_current(
-                            visual_projects, selected_visual_snapshot)
-                            or set(visual_export_tree.selection()) != set(selected_visual_names)):
-                        raise ValueError("Selected visual projects changed before package preparation")
-                    if include_play_style:
-                        sample_sources = tuple(item.source_category for item in review_examples)
-                        if len(sample_sources) != model.sample_count:
-                            raise ValueError("Reviewed sample provenance no longer matches the model rows")
-                        category = aggregate_source_categories(sample_sources)
-                        if imitation_strategy.get() == "Temporal":
-                            temporal_indices = tuple(
-                                index for index, item in enumerate(review_examples)
-                                if item.temporal_order is not None
-                            )
-                            selected_temporal_policy = temporal_policy
-                        else:
-                            temporal_indices = ()
-                            selected_temporal_policy = None
-                        selected_model = model
+                if include_play_style:
+                    ready, recorded_rows, trained_rows = learning_model_row_snapshot(model)
+                    if (ready is not True
+                            or not learning_export_rows_align(
+                                recorded_rows, trained_rows, review_examples,
+                            )):
+                        raise ValueError("Recorded, trained and reviewed rows do not align")
+                    sample_sources = tuple(item.source_category for item in review_examples)
+                    if len(sample_sources) != model.sample_count:
+                        raise ValueError("Sample provenance does not match the model rows")
+                    category = aggregate_source_categories(sample_sources)
+                    contains_ai_rows = "reviewed_ai_annotation" in sample_sources
+                    known_interrupted = sum(
+                        item.round_completed is False
+                        and item.source_category != "reviewed_ai_annotation"
+                        for item in review_examples
+                    )
+                    known_round_flags = sum(
+                        item.round_completed is not None
+                        and item.source_category != "reviewed_ai_annotation"
+                        for item in review_examples
+                    )
+                    if imitation_strategy.get() == "Temporal":
+                        selected_temporal_policy = temporal_policy
+                        checkpoint = temporal_policy.to_dict()
+                        temporal_indices = temporal_export_mapping(
+                            checkpoint, trained_rows, review_examples,
+                        )
+                        if temporal_indices is None or not temporal_indices:
+                            raise ValueError("Temporal checkpoint rows or ordering do not match reviewed provenance")
                     else:
-                        sample_sources = ()
-                        category = "unknown"
                         temporal_indices = ()
-                        selected_temporal_policy = None
-                        selected_model = None
+
+                if visual_groups:
+                    selected_model = model if include_play_style else None
                     if len(visual_groups) == 1:
                         package_plan = prepare_learning_bundle_preview(
                             selected_model, source_category=category,
@@ -13207,132 +13706,276 @@ def main(argv=None, *, _dpi_context_active=False):
                                 visual_examples_to_dict(rows) for rows in visual_groups
                             ),
                         )
-                    review_text = format_visual_bundle_preview(
+                    package_review = format_visual_bundle_preview(
                         package_plan,
                         visual_groups if len(visual_groups) > 1 else visual_groups[0],
                         configured_secrets=current_configured_secrets(),
                     )
                     if not include_play_style and wants_play_style:
-                        review_text += (
-                            "\n\nNo trained PlayStyle model was available, so this selected bundle "
-                            "contains only the reviewed visual projects."
+                        package_review += (
+                            "\n\nThe selected ZIP contains only the reviewed visual projects; "
+                            "no trained PlayStyle model was included."
                         )
                 else:
-                    sample_sources = tuple(item.source_category for item in review_examples)
-                    if len(sample_sources) != model.sample_count:
-                        raise ValueError("Reviewed sample provenance no longer matches the model rows")
-                    category = aggregate_source_categories(sample_sources)
-                    if imitation_strategy.get() == "Temporal":
-                        temporal_indices = tuple(
-                            index for index, item in enumerate(review_examples)
-                            if item.temporal_order is not None
-                        )
+                    if not include_play_style:
+                        raise ValueError("No trained numeric model was selected")
+                    if imitation_strategy.get() == "Temporal" or sample_sources_require_v5(sample_sources):
                         package_plan = prepare_package_preview(
                             model, source_category=category,
                             consent_scope="this_local_export_only",
-                            temporal_policy=temporal_policy, sample_sources=sample_sources,
+                            temporal_policy=selected_temporal_policy,
+                            sample_sources=sample_sources,
                             temporal_indices=temporal_indices,
-                        )
-                    elif sample_sources_require_v5(sample_sources):
-                        package_plan = prepare_package_preview(
-                            model, source_category=category,
-                            consent_scope="this_local_export_only",
-                            sample_sources=sample_sources, temporal_indices=(),
                         )
                     else:
                         package_plan = prepare_package_preview(
                             model, source_category=category,
                             consent_scope="this_local_export_only",
                         )
-                    review_text = format_package_preview(package_plan)
-            except (OSError, ValueError, RuntimeError) as error:
-                status.set("Learning ZIP preview failed; no files were saved: " + str(error))
+                    package_review = format_package_preview(package_plan)
+            except (OSError, ValueError, TypeError, RuntimeError, MemoryError):
+                status.set("Learning ZIP preview failed; no files were saved. Recorded, trained and reviewed rows must match.")
                 return
-            if log_path is not None:
-                review_text += (
-                    "\n\nA separate JSON log is also selected. It may contain timestamps, "
-                    "status, selected rectangle coordinates, model names, and user or AI review "
-                    "reasons. Inspect it before sharing; it is not part of the learning ZIP.\n"
-                    + log_preview
+
+            if include_play_style:
+                package_review += (
+                    "\n\nSelected output: learning ZIP (.zip). The current ZIP format keeps the trained "
+                    "model and numeric learning rows together; they cannot be separated. "
+                    "Pending or unreviewed Teach rows are excluded and must be reviewed separately."
                 )
-        elif log_path is not None:
-            review_text = (
-                "Save a separate local JSON operation/review log? It may contain timestamps, "
-                "status, selected rectangle coordinates, model names, and user or AI review "
-                "reasons. Inspect it before sharing.\n\n"
+                if known_round_flags:
+                    package_review += (
+                        f"\nKnown Teach round-status rows: {known_round_flags} "
+                        f"({known_interrupted} known interrupted). ZIP versions 1–7 do not store each "
+                        "row's round-completion flag; completion status is unknown after reload."
+                    )
+                if contains_ai_rows:
+                    package_review += (
+                        "\nReviewed AI annotations retain their source category in an ordinary learning ZIP, "
+                        "but their local/cloud mode reloads as unknown. Use Learning data > Preview and export "
+                        "comparison set to preserve known modes for comparison; that file does not save a model."
+                    )
+            if log_bytes is not None:
+                package_review += (
+                    "\n\nA separate operation/review log (.json) is also selected. It may contain "
+                    "timestamps, status, selected rectangle coordinates, model names, and review reasons. "
+                    "Inspect it before sharing; it is not part of the learning ZIP.\n" + log_preview
+                )
+        elif log_bytes is not None:
+            package_review = (
+                "Save only the separate local operation/review log (.json)? It may contain timestamps, "
+                "status, selected rectangle coordinates, model names, and review reasons. Inspect it before sharing.\n\n"
                 + log_preview
             )
-        if (package_plan is not None
-                and package_plan.manifest.get("version") == 7):
+
+        if not export_context_is_current(log_watch, context):
+            status.set("The selected export content changed during preview; no files were saved.")
+            return
+        package_data = getattr(package_plan, "data", None) if package_plan is not None else None
+        if package_plan is not None and (
+                type(package_data) is not bytes
+                or type(package_plan.size_bytes) is not int
+                or len(package_data) != package_plan.size_bytes
+                or hashlib.sha256(package_data).hexdigest() != package_plan.sha256):
+            status.set("The prepared learning ZIP did not match its displayed preview; no files were saved.")
+            return
+        package_sample_count = len(sample_sources) if include_play_style else 0
+
+        package_path = None
+        log_path = None
+        if wants_package:
+            selected = filedialog.asksaveasfilename(
+                parent=root, title="Export selected learning data",
+                filetypes=[("ShadowPlayer learning ZIP", "*.zip")],
+                defaultextension=".zip", confirmoverwrite=False,
+            )
+            if not export_context_is_current(log_watch, context):
+                status.set("The selected learning data or workspace changed after ZIP path selection; no files were saved.")
+                return
+            if not selected:
+                status.set("Learning ZIP path selection was cancelled; no files were saved.")
+                return
+            package_path = Path(selected)
+        if wants_log:
+            selected = filedialog.asksaveasfilename(
+                parent=root, title="Export monitor operation and review log",
+                filetypes=[("JSON", "*.json")], defaultextension=".json",
+                confirmoverwrite=False,
+            )
+            if not export_context_is_current(log_watch, context):
+                status.set("The selected export data or workspace changed after JSON path selection; no files were saved.")
+                return
+            if not selected:
+                status.set("The JSON log path was cancelled; neither selected file was written. Choose both paths again to continue.")
+                return
+            log_path = Path(selected)
+
+        try:
+            requested_paths = [
+                path.resolve() for path in (package_path, log_path) if path is not None
+            ]
+        except (OSError, RuntimeError):
+            status.set("An export destination could not be validated; no files were saved.")
+            return
+        if len(set(requested_paths)) != len(requested_paths):
+            status.set("Choose separate paths for the ZIP and JSON log; no files were saved.")
+            return
+        if any(path.exists() for path in requested_paths):
+            status.set("An export path already exists. Choose new names; existing files were preserved.")
+            return
+
+        if package_path is not None:
+            package_review = (
+                f"Destination: {package_path.name} (.zip)\n\n" + package_review
+            )
+        if log_path is not None and package_path is None:
+            package_review = f"Destination: {log_path.name} (.json)\n\n" + package_review
+        elif log_path is not None:
+            package_review += f"\nSelected JSON destination: {log_path.name} (.json)."
+        if not export_context_is_current(log_watch, context):
+            status.set("The selected export data or workspace changed before confirmation; no files were saved.")
+            return
+        if (package_plan is not None and package_plan.manifest.get("version") == 7):
             confirmed = confirm_scrolled_preview(
-                tk, ttk, root, "Review multi-project learning export", review_text,
+                tk, ttk, root, "Review multi-project learning export", package_review,
             )
         else:
             confirmed = messagebox.askokcancel(
-                "Review local export", review_text, parent=root,
+                "Review local export", package_review, parent=root,
             )
-        if not confirmed:
+        if not export_context_is_current(log_watch, context):
+            status.set("The selected export data, review ledger, or workspace changed during confirmation; no files were saved.")
+            return
+        if confirmed is not True:
             status.set("Export cancelled. No files were saved.")
             return
 
-        if selected_visual_snapshot and (
-                not visual_project_export_snapshot_is_current(
-                    visual_projects, selected_visual_snapshot,
-                )
-                or set(visual_export_tree.selection()) != set(selected_visual_names)):
-            status.set("Selected visual project data changed after preview; no files were saved.")
-            return
-        if selected_visual_snapshot and _contains_configured_secret(
+        if package_path is not None and _contains_configured_secret(
                 [row.confirmed_label for rows in visual_groups for row in rows],
                 current_configured_secrets()):
             status.set("A visual label matches configured sensitive data; no files were saved.")
             return
-        if log_bytes is not None:
+
+        def log_snapshot_is_current():
+            if log_bytes is None:
+                return True
             try:
-                current_log_bytes = prepare_monitor_log_bytes(
+                current = prepare_monitor_log_bytes(
                     log_entries_snapshot, log_reviews_snapshot,
                     configured_secrets=current_configured_secrets(),
                 )
-            except (OSError, ValueError, TypeError, RuntimeError):
-                status.set("The operation log now matches configured sensitive data; no files were saved.")
-                return
-            if current_log_bytes != log_bytes:
-                status.set("The operation log snapshot changed after preview; no files were saved.")
-                return
+            except (OSError, ValueError, TypeError, RuntimeError, MemoryError):
+                return False
+            return current == log_bytes
 
-        saved = []
+        if (not export_context_is_current(log_watch, context)
+                or not log_snapshot_is_current()):
+            status.set("The confirmed export snapshot is stale or sensitive values changed; no files were saved.")
+            return
+
+        package_writer_returned = False
+        package_verified = False
+        log_writer_returned = False
+        log_verified = False
+        failure_status = None
         try:
             if package_path is not None:
+                if (not export_context_is_current(log_watch, context)
+                        or Path(package_path).exists()):
+                    raise ValueError("The selected package destination or data changed before writing")
                 save_package_preview(package_plan, package_path)
-                saved.append("learning ZIP")
-                if include_play_style:
-                    model_source = str(package_path)
-                package_counts = package_plan.manifest.get("counts", {})
-                package_sample_count = package_counts.get(
-                    "play_style", model.sample_count if include_play_style else 0,
-                )
-                record_recent_project(package_path, package_sample_count)
-            if log_path is not None:
-                write_verified_exclusive(log_path, log_bytes)
-                saved.append("operation log")
-            status.set("Saved new " + " and ".join(saved) + ". The learning ZIP and operation log are separate files.")
+                package_writer_returned = True
+                package_readback = verify_exported_bytes(package_path, package_data)
+                if package_readback == "mismatch":
+                    failure_status = "The learning ZIP writer returned, but its output did not match the reviewed bytes. The JSON log was not written; the ZIP output was left untouched."
+                elif package_readback == "unreadable":
+                    failure_status = "The learning ZIP writer returned, but its output could not be read back. The JSON log was not written; the ZIP output was left untouched."
+                else:
+                    package_verified = True
+                    if not export_context_is_current(data_watch, data_context):
+                        failure_status = "The confirmed learning ZIP was byte-verified, but learning data changed during writing; the JSON log and model provenance were not updated."
+            if (failure_status is None and log_path is not None):
+                if (not export_context_is_current(log_watch, context)
+                        or not log_snapshot_is_current()):
+                    failure_status = (
+                        "The learning ZIP was saved and byte-verified, but the JSON log was not written because its confirmed snapshot changed."
+                        if package_verified else
+                        "The confirmed JSON log snapshot changed before writing; no file was written."
+                    )
+                elif Path(log_path).exists():
+                    failure_status = (
+                        "The learning ZIP was saved and byte-verified. The JSON log destination already exists; the existing file was preserved."
+                        if package_verified else
+                        "The JSON log destination already exists; the existing file was preserved."
+                    )
+                else:
+                    write_verified_exclusive(log_path, log_bytes)
+                    log_writer_returned = True
+                    log_readback = verify_exported_bytes(log_path, log_bytes)
+                    if log_readback == "mismatch":
+                        failure_status = (
+                            "The learning ZIP was saved and byte-verified. The JSON log writer returned, but its output "
+                            "did not match the reviewed bytes; the log output was left untouched."
+                            if package_verified else
+                            "The JSON log writer returned, but its output did not match the reviewed bytes; the output was left untouched."
+                        )
+                    elif log_readback == "unreadable":
+                        failure_status = (
+                            "The learning ZIP was saved and byte-verified. The JSON log writer returned, but its output "
+                            "could not be read back; both outputs were left in place."
+                            if package_verified else
+                            "The JSON log writer returned, but its output could not be read back; the output was left untouched."
+                        )
+                    else:
+                        log_verified = True
+                        if (not export_context_is_current(log_watch, context)
+                                or not log_snapshot_is_current()):
+                            failure_status = (
+                                "The JSON log was byte-verified from the reviewed snapshot, but live log or export state "
+                                "changed during writing. No output was removed."
+                            )
         except FileExistsError:
-            if "learning ZIP" in saved and log_path is not None:
-                status.set(
-                    "The learning ZIP was saved. The JSON log was not added because its destination "
-                    "already exists; existing files were preserved."
+            failure_status = (
+                "The learning ZIP was saved and byte-verified. The JSON log was not added because its destination already exists; existing files were preserved."
+                if package_verified and log_path is not None else
+                "An export path already exists; existing files were preserved."
+            )
+        except (OSError, ValueError, TypeError, RuntimeError, MemoryError):
+            if package_verified and log_path is not None and not log_writer_returned:
+                failure_status = "The learning ZIP was saved and byte-verified. The JSON log writer did not return successfully; no rollback was attempted, and its selected destination was left as found."
+            elif package_writer_returned and not package_verified:
+                failure_status = "The learning ZIP writer returned, but its output could not be verified. The JSON log was not written; the output was left untouched."
+            elif log_writer_returned and not log_verified:
+                failure_status = (
+                    "The learning ZIP was saved and byte-verified. The JSON log writer returned, but its output could not be verified; both outputs were left in place."
+                    if package_verified else
+                    "The JSON log writer returned, but its output could not be verified; the output was left untouched."
                 )
             else:
-                status.set("An export path already exists; existing files were preserved.")
-        except (OSError, ValueError, TypeError, RuntimeError):
-            if "learning ZIP" in saved and log_path is not None:
-                status.set(
-                    "The learning ZIP was saved. The JSON log was not added because verified writing "
-                    "failed; existing files and in-memory data were preserved."
-                )
-            else:
-                detail = " Previously saved: " + ", ".join(saved) + "." if saved else ""
-                status.set("Export failed; in-memory data remains available." + detail)
+                failure_status = "Export failed; in-memory data remains available. No output was removed."
+
+        package_state_current = (
+            package_verified and export_context_is_current(data_watch, data_context)
+        )
+        if package_state_current:
+            if include_play_style:
+                model_source = str(package_path)
+            record_recent_project(package_path, package_sample_count)
+        elif package_verified:
+            if failure_status is None:
+                failure_status = "The learning ZIP was byte-verified, but live learning data changed during writing; model provenance and recent-project status were not updated."
+            elif "provenance" not in failure_status.casefold():
+                failure_status += " Model provenance and recent-project status were not updated."
+
+        if failure_status is not None:
+            status.set(failure_status)
+        else:
+            saved = []
+            if package_verified:
+                saved.append("learning ZIP")
+            if log_verified:
+                saved.append("operation/review log")
+            status.set("Saved new " + " and ".join(saved) + ". Each file contains only its confirmed snapshot.")
         update_ai_buttons()
 
     def check():
