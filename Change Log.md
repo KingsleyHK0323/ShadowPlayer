@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Clarify the tour's player benefits and current page position in all 18 languages. Pause on preview failure, preserve query boundaries for in-page links, and coordinate localized preview loading. Extend the hosted Chromium tour probe to verify every route after first-party resources settle. <!-- OpenAI-Codex -->
+
+- Add an explicitly started, seven-chapter product tour covering all 29 public content pages. Show sanitized, read-only page previews with timed camera targets, localized captions, chapter seeking, pause, replay, exit and direct page links. Pause on tab hiding, respect reduced motion, and keep previews free of live controls, tracking and consent actions. Add offline route, locale and timeline checks and targeted deployed-browser probes. <!-- OpenAI-Codex -->
+
 - Fix the homepage Settings cookie-policy link's 32px override with a cookie-specific 44px, vertically centered, wrap-safe target. Bump the homepage stylesheet cache version and add a regression that checks the actual cascade and selector specificity. <!-- OpenAI-Codex -->
 - Add four indexed Windows app policy sections for terms, privacy, intellectual property and accessibility, with direct links in Settings on all six browser-only app-preview screens. Keep Website cookie and storage choices scoped to the Website, distinguish the development prototype from the UI-only `v0.0.1` package, and clarify independent consent, file, capture, input and AI boundaries. Localize the policies and Settings labels in all 18 languages, correct the DeepSeek Open Platform Terms URL, and add offline policy regressions. The preview itself does not collect Windows consent or contact Windows app services. <!-- OpenAI-Codex -->
 - Raise Learning data disclosure controls to 44px, add a translated mobile link to the file tree, and give the Game Monitor sample-view selector a contained, full-row layout at every breakpoint. Give coarse-pointer scope selection a 44px target and apply narrow-screen sizing to app selectors and search fields. <!-- OpenAI-Codex -->

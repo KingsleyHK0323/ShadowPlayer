@@ -288,6 +288,151 @@ async function switchLocaleAndReturn(page, engine, route) {
   }
 }
 
+// Track first-party requests during the tour without suppressing any diagnostics.
+function trackTourRequests(page) {
+  const pending = new Set();
+  const listeners = new Set();
+  const notify = () => { for (const listener of listeners) listener(); };
+  const started = (request) => {
+    const url = new URL(request.url());
+    if (url.origin !== BASE_URL.origin || !url.pathname.startsWith(BASE_URL.pathname)) return;
+    pending.add(request);
+    notify();
+  };
+  const finished = (request) => { if (pending.delete(request)) notify(); };
+  page.on("request", started);
+  page.on("requestfinished", finished);
+  page.on("requestfailed", finished);
+  return {
+    idle() {
+      return new Promise((resolve, reject) => {
+        let quiet;
+        const limit = setTimeout(() => {
+          clearTimeout(quiet);
+          listeners.delete(check);
+          reject(new Error("Tour resources did not settle within 16 seconds."));
+        }, 16000);
+        const check = () => {
+          clearTimeout(quiet);
+          if (pending.size) return;
+          quiet = setTimeout(() => {
+            clearTimeout(limit);
+            listeners.delete(check);
+            resolve();
+          }, 250);
+        };
+        listeners.add(check);
+        check();
+      });
+    },
+    dispose() {
+      page.off("request", started);
+      page.off("requestfinished", finished);
+      page.off("requestfailed", finished);
+    }
+  };
+}
+
+async function inspectTour(page, engine, route, viewport) {
+  const entry = page.locator("[data-tour-start]");
+  const count = await entry.count();
+  const reachable = count === 1 && await entry.evaluate((node) => {
+    const rect = node.getBoundingClientRect();
+    const style = getComputedStyle(node);
+    if (rect.width && rect.height && style.visibility !== "hidden" && style.display !== "none") return true;
+    const details = node.closest("details");
+    const panel = node.closest("[id]");
+    return Boolean(details?.querySelector("summary") ||
+      (panel && document.querySelector('[aria-controls="' + CSS.escape(panel.id) + '"]')));
+  });
+  probe(engine, route, viewport, "tour-entry", reachable, "Expected one reachable tour entry.");
+  if (!reachable || route !== "./") return;
+  const originalUrl = page.url();
+  const dialog = page.locator("dialog.tour-dialog");
+  const activity = trackTourRequests(page);
+  let category = "tour-open";
+  try {
+    await entry.click({ timeout: 4000 });
+    await dialog.waitFor({ state: "visible", timeout: 4000 });
+    await page.waitForFunction(() => {
+      const frame = document.querySelector(".tour-dialog iframe[data-tour-preview]");
+      return Boolean(document.querySelector(".tour-dialog [data-tour-failure]") ||
+        frame?.contentDocument?.querySelector("[data-tour-focus]"));
+    }, null, { timeout: 16000 });
+    if (await dialog.locator("[data-tour-failure]").count()) throw new Error("Tour preview failed.");
+    probe(engine, route, viewport, category, true, "Tour preview did not open.");
+    category = "tour-progress";
+    const initial = Number(await dialog.locator("[data-tour-progress]").inputValue());
+    await page.waitForFunction((value) => Number(document.querySelector(".tour-dialog [data-tour-progress]")?.value) > value,
+      initial, { timeout: 4000 });
+    await dialog.locator('[data-tour-action="play"]').click({ timeout: 3000 });
+    await page.waitForFunction(() => document.querySelector(".tour-dialog")?.dataset.tourPlaying === "false", null, { timeout: 2000 });
+    probe(engine, route, viewport, category, true, "Tour did not advance and pause.");
+    await activity.idle();
+    category = "tour-chapter";
+    await dialog.locator("[data-tour-chapter]").selectOption({ index: 2 }, { timeout: 3000 });
+    await page.waitForFunction(() => {
+      const link = document.querySelector(".tour-dialog [data-tour-open]");
+      const frame = document.querySelector(".tour-dialog iframe[data-tour-preview]");
+      return document.querySelector(".tour-dialog [data-tour-failure]") ||
+        link && new URL(link.href).pathname.endsWith("/app-ui/teach.html") &&
+        Boolean(frame?.contentDocument?.querySelector("#teach-title[data-tour-focus]")) &&
+        Boolean(frame?.contentDocument?.querySelector("[data-tour-synthetic]")) &&
+        Boolean(frame?.contentDocument?.querySelector("[data-teach-list] li")) &&
+        !/[{][a-zA-Z]+[}]/.test(frame?.contentDocument?.querySelector("[data-teach-status]")?.textContent || "");
+    }, null, { timeout: 16000 });
+    if (await dialog.locator("[data-tour-failure]").count()) throw new Error("Tour preview failed.");
+    probe(engine, route, viewport, category, true, "The Teach chapter did not show its matching page.");
+    category = "tour-route-coverage";
+    if (engine === "Chromium") {
+      await activity.idle();
+      await dialog.locator("[data-tour-chapter]").selectOption({ index: 0 }, { timeout: 3000 });
+      const seen = new Set();
+      let previous = "";
+      for (let index = 0; index < expectedRouteKeys.size; index++) {
+        const remaining = SUITE_TIME_LIMIT_MS - (Date.now() - startedAt);
+        if (remaining <= 0) throw new Error("Suite time limit reached during tour coverage.");
+        await page.waitForFunction((prior) => {
+          if (document.querySelector(".tour-dialog [data-tour-failure]")) return true;
+          const link = document.querySelector(".tour-dialog [data-tour-open]");
+          const doc = document.querySelector(".tour-dialog iframe[data-tour-preview]")?.contentDocument;
+          const focus = doc?.querySelector("[data-tour-focus]");
+          const rect = focus?.getBoundingClientRect();
+          return Boolean(link && new URL(link.href).pathname !== prior && doc &&
+            new URL(doc.baseURI).pathname === new URL(link.href).pathname &&
+            new URL(link.href).origin === location.origin && doc.title.includes("ShadowPlayer") &&
+            doc.querySelector("main h1")?.textContent.trim() &&
+            rect?.width > 0 && rect.height > 0 && doc.body.innerText.trim().length >= 30);
+        }, previous, { timeout: Math.min(16000, remaining) });
+        if (await dialog.locator("[data-tour-failure]").count()) throw new Error("Tour preview failed.");
+        const href = await dialog.locator("[data-tour-open]").evaluate((link) => link.href);
+        const url = new URL(href);
+        const key = routeKey(url);
+        if (url.origin !== BASE_URL.origin || !url.pathname.startsWith(BASE_URL.pathname) ||
+          !expectedRouteKeys.has(key) || seen.has(key)) throw new Error("Unexpected tour route: " + key);
+        seen.add(key);
+        previous = url.pathname;
+        await activity.idle();
+        if (index + 1 < expectedRouteKeys.size) {
+          await dialog.locator('[data-tour-action="next"]').click({ timeout: 3000 });
+        }
+      }
+      probe(engine, route, viewport, category, seen.size === expectedRouteKeys.size,
+        "Expected all public pages in the tour.");
+    }
+    await activity.idle();
+    category = "tour-return";
+    await dialog.locator("[data-tour-exit]").click({ timeout: 3000 });
+    await dialog.waitFor({ state: "detached", timeout: 3000 });
+    const restored = await entry.evaluate((node) => document.activeElement === node);
+    probe(engine, route, viewport, category, restored && page.url() === originalUrl, "Tour did not restore focus and the original URL.");
+  } catch (error) {
+    probe(engine, route, viewport, category, false, error.message);
+  } finally {
+    activity.dispose();
+  }
+}
+
 function attachPageDiagnostics(page, engine, route, viewport) {
   const stats = results.get(engine);
   page.on("pageerror", (error) => {
@@ -367,6 +512,8 @@ async function checkPage(context, engine, viewport, route) {
   probe(engine, route, viewport.name, "page-title", initialContent.title.length > 0, "Document title is empty.", page.url());
   probe(engine, route, viewport.name, "visible-content", initialContent.heading.length > 0 && initialContent.bodyTextLength >= 30, "Expected a visible H1 and at least 30 characters of page text.", page.url());
 
+  await inspectTour(page, engine, route, viewport.name);
+
   await scrollForLazyAssets(page);
   const layout = await page.evaluate(() => ({
     clientWidth: document.documentElement.clientWidth,
@@ -397,7 +544,7 @@ function markdownSummary(routeSource, expectedPages) {
       const probeStats = stats.probes[key] || { passed: 0, total: 0 };
       return `${probeStats.passed}/${probeStats.total}`;
     };
-    return `| ${name} ${stats.browserVersion} | ${stats.pageRuns}/${expectedPages * VIEWPORTS.length} | ${probeCell("http-200")} | ${probeCell("page-title")} | ${probeCell("visible-content")} | ${probeCell("horizontal-overflow")} | ${stats.assetResponses}/${stats.assetFailures} | ${stats.pageErrors} | ${stats.consoleErrors} | ${probeCell("app-navigation")} | ${probeCell("guide-replay-complete")} | ${probeCell("locale-return-to-english")} |`;
+    return `| ${name} ${stats.browserVersion} | ${stats.pageRuns}/${expectedPages * VIEWPORTS.length} | ${probeCell("http-200")} | ${probeCell("page-title")} | ${probeCell("visible-content")} | ${probeCell("horizontal-overflow")} | ${stats.assetResponses}/${stats.assetFailures} | ${stats.pageErrors} | ${stats.consoleErrors} | ${probeCell("app-navigation")} | ${probeCell("guide-replay-complete")} | ${probeCell("locale-return-to-english")} | ${probeCell("tour-entry")} | ${probeCell("tour-progress")} | ${probeCell("tour-chapter")} | ${probeCell("tour-return")} | ${probeCell("tour-route-coverage")} |`;
   });
 
   const lines = [
@@ -407,8 +554,8 @@ function markdownSummary(routeSource, expectedPages) {
     `Route source: ${routeSource}`,
     `Route count: ${expectedPages}; viewport sizes: 1366×768 and 390×844; engines: Chromium, Firefox, WebKit.`,
     "",
-    "| Engine | Page loads | HTTP 200 | Title | Visible content | No horizontal overflow | Assets checked/failed | Page errors | Console errors | App navigation | Guide replay | Locale round trip |",
-    "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    "| Engine | Page loads | HTTP 200 | Title | Visible content | No horizontal overflow | Assets checked/failed | Page errors | Console errors | App navigation | Guide replay | Locale round trip | Tour entry | Tour playback | Tour chapter | Tour return | Tour routes |",
+    "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ...rows,
     "",
     `Result: ${failures.length === 0 ? "PASS" : `FAIL (${failures.length} issue(s))`}.`,

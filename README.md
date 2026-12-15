@@ -61,6 +61,14 @@ The `Website` branch hosts the static project site and documentation. Applicatio
   </tr>
 </table>
 
+## Product tour
+
+Select **Watch tour** on any public content page to start a seven-chapter, read-only walkthrough of all 29 pages. The full-screen player shows a bounded, same-origin preview of the actual page and focuses on its controls and examples. Pause, seek, select a chapter, replay, exit, or explicitly open the current page. Playback stops when the tab is hidden and never loops automatically.
+
+The player identifies each scene with its page title and position in the tour. A failed preview pauses playback and can be retried or skipped. The tour supports the 18 site languages, keyboard navigation, touch targets and reduced motion. Preview scripts and forms are disabled, and no consent, game input, model request, download or external navigation is triggered by playback. The Website is a simulation of the development prototype; the 0.0.1 package contains UI only. If a preview cannot load, use the page link to continue exploring. The tour does not store preferences or add tracking.
+
+<!-- OpenAI-Codex -->
+
 ## Website pages
 
 | Page | Contents |
@@ -118,7 +126,7 @@ The [Website Pages workflow](.github/workflows/website-pages.yml) runs checks on
 
 The 29 tracked public HTML pages include unique English titles and descriptions, absolute HTTPS canonicals, 18 `hreflang` alternates, Open Graph and Twitter previews, and static `WebSite`/`WebPage` JSON-LD. The shared locale flow updates the visible language's title, description, social tags, and canonical only when the URL carries that locale; returning to English restores the authored English metadata. `sitemap.xml` lists the 29 public pages with their update date, `robots.txt` points to it without blocking site assets, and `404.html` is marked `noindex`. Ownership-verification files are excluded from the sitemap. Run `node tests/ui-navigation-regressions.mjs`, `node tests/website-seo-regressions.mjs`, `node tests/website-issues-regressions.mjs`, and `node tests/app-policy-regressions.mjs` for offline page, SEO, task-specific and app-policy regressions; these checks do not start a server or browser.
 
-The planned `[browser-check]` job is intended to run after an eligible public Website push has been deployed. It will use GitHub-hosted Playwright to check the public site in Chromium, Firefox, and WebKit at desktop and narrow-screen sizes. No browser pass is claimed until that job succeeds against a deployed revision.
+The planned `[browser-check]` job is intended to run after an eligible public Website push has been deployed. It will use GitHub-hosted Playwright to check the public site in Chromium, Firefox, and WebKit at desktop and narrow-screen sizes. The Chromium checks also visit each tour scene at desktop and narrow sizes and verify its preview before advancing. No browser pass is claimed until that job succeeds against a deployed revision.
 
 Original v4 branding assets are kept in `assets/brand/`: the PNG/ICO app icon, homepage banner, and shared Open Graph/Twitter preview. The site uses a 96 × 96 transparent PNG for in-page icons and favicons and a 1600 × 533 JPEG for the homepage banner; the original PNG artwork remains unchanged, and the full-size PNG remains available for the Apple touch icon. The repository-root Pages artifact includes this directory.
 

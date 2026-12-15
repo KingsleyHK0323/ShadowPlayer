@@ -1,0 +1,695 @@
+// Read-only product tour. Updated by OpenAI-Codex.
+import { scenes, sceneDuration, cameraTargets, chapterStarts, sceneAt, cameraAt, advancePosition, policyParts, createTourRequests, isLocalGuideJump } from "./tour-scenes.mjs?v=20261215-1";
+
+const root = new URL("../", import.meta.url);
+const version = "20261215-1";
+const chapterKeys = ["Overview", "Game Monitor", "Teach", "Imitate", "AI assist, optional", "Learning data", "Architecture"];
+const controlKeys = ["Play replay", "Pause replay", "Previous step", "Next step", "Reset replay"];
+const normalize = (value) => (value || "").replace(/\s+/g, " ").trim();
+const format = (text, values) => text.replace(/\{([a-zA-Z]+)\}/g, (match, key) => String(values[key] ?? match));
+const localUrl = (path) => new URL(path, root);
+const allowed = (url) => url.origin === root.origin && url.pathname.startsWith(root.pathname);
+const getLocale = () => window.shadowPlayerI18n?.requestedLocale || document.documentElement.lang || "en";
+const fallback = {
+  watch: "Watch tour", title: "ShadowPlayer tour", open: "Open this page",
+  loading: "Loading preview", unavailable: "Preview unavailable. Open the page to explore it.",
+  chapter: "Chapter", progress: "Tour progress", exit: "Exit tour",
+  story1: "Want to reuse your own play? Demonstrate it once, review the actions step by step, and choose what to keep. AI is optional and you decide what to observe.",
+  story2: "Start at Home to choose a workspace or try a preview. In Game Monitor, you decide what to observe and when to stop.",
+  story3: "Teach breaks a demonstration into actions that can be inspected before reuse.",
+  story4: "Imitate lets you compare the player example with a separate, illustrative route.",
+  story5: "Optional AI review can suggest labels. A person accepts or rejects them; no takeover is demonstrated.",
+  story6: "Learning data can be inspected and organized. The learning ZIP pairs samples with the model; logs are separate.",
+  story7: "Use the guides to check the current boundaries. The website is a simulation, the development app is a prototype, and 0.0.1 is UI only."
+};
+
+function seedPreview(doc, messages) {
+  const t = (key) => messages?.[key] || key;
+  const tree = doc.querySelector("[data-tree]");
+  if (tree) {
+    // Match the fixed Signal Catch workspace example. No file handles are opened.
+    const rows = [
+      ["Signal Catch", 0], ["Learning", 1], ["manifest.json", 2],
+      ["Sessions", 2], ["samples.jsonl", 3], ["session-01.json", 3],
+      ["Logs", 1], ["operation-log.json", 2], ["learning-package.zip", 1]
+    ];
+    tree.replaceChildren(...rows.map(([name, depth]) => {
+      const row = doc.createElement("div");
+      row.className = depth ? "ld-tree-item" : "ld-root-button";
+      row.style.paddingInlineStart = (depth * .65 + .4) + "rem";
+      row.textContent = name;
+      return row;
+    }));
+    tree.children[2].setAttribute("aria-current", "true");
+    const tabs = doc.querySelector("[data-tabs]");
+    if (tabs) {
+      const tab = doc.createElement("span");
+      tab.className = "ld-tab";
+      tab.dataset.active = "true";
+      tab.textContent = "manifest.json";
+      tabs.replaceChildren(tab);
+    }
+    const editor = doc.querySelector("[data-editor-content]");
+    if (editor) {
+      const code = doc.createElement("pre");
+      code.className = "ld-editor-text";
+      code.textContent = JSON.stringify({ schema: "shadowplayer.learning.v1", game: "Signal Catch", examples: 2 }, null, 2);
+      editor.replaceChildren(code);
+    }
+    const count = doc.querySelector("[data-tab-count]");
+    if (count) count.textContent = format(t("Open tabs: {count}"), { count: 1 });
+    const stats = doc.querySelector("[data-statistics]");
+    if (stats) stats.textContent = format(t("Example sample records: {count}"), { count: 2 }) + " · " + t("Model status: Not trained · example only");
+  }
+  const main = doc.querySelector("main.feature-main");
+  if (main) {
+    const note = doc.createElement("p");
+    note.className = "feature-boundary-note";
+    note.dataset.tourSynthetic = "";
+    note.textContent = t("Demo only · no game input or model request");
+    main.prepend(note);
+  }
+}
+
+// Preview documents have no executable scripts, live forms, navigation or external resources.
+export function preparePreview(html, pageUrl, messages, policies, locale) {
+  const doc = new DOMParser().parseFromString(html, "text/html");
+  doc.querySelectorAll("script, noscript, iframe, frame, object, embed, audio, video, base, meta, dialog").forEach((node) => node.remove());
+  doc.querySelectorAll("form").forEach((node) => {
+    const replacement = doc.createElement("div");
+    replacement.append(...node.childNodes);
+    node.replaceWith(replacement);
+  });
+  doc.querySelectorAll("link").forEach((node) => {
+    const href = node.getAttribute("href");
+    let url;
+    try { url = new URL(href || "", pageUrl); } catch { node.remove(); return; }
+    if (node.rel !== "stylesheet" || !href || !allowed(url)) node.remove();
+    else node.href = url.href;
+  });
+  doc.querySelectorAll("*").forEach((node) => {
+    for (const attr of [...node.attributes]) {
+      const name = attr.name.toLowerCase();
+      if (name.startsWith("on") || ["srcset", "action", "formaction", "srcdoc", "ping", "target", "autofocus"].includes(name)) node.removeAttribute(attr.name);
+      else if (name === "href" || name === "xlink:href") {
+        if (node.tagName.toLowerCase() === "use" && !attr.value.startsWith("#")) {
+          try {
+            const url = new URL(attr.value, pageUrl);
+            if (allowed(url)) node.setAttribute(attr.name, url.href);
+            else node.removeAttribute(attr.name);
+          } catch { node.removeAttribute(attr.name); }
+        } else if (node.tagName.toLowerCase() !== "link" && !attr.value.startsWith("#")) node.removeAttribute(attr.name);
+        if (node.tagName.toLowerCase() === "a") node.removeAttribute(attr.name);
+      } else if (name === "src") {
+        try {
+          const url = new URL(attr.value, pageUrl);
+          if (node.tagName.toLowerCase() === "img" && allowed(url)) node.setAttribute(attr.name, url.href);
+          else node.removeAttribute(attr.name);
+        } catch { node.removeAttribute(attr.name); }
+      }
+    }
+  });
+  const translations = new Map(Object.entries(messages || {}).map(([key, value]) => [normalize(key), value]));
+  doc.querySelectorAll("[data-policy]").forEach((node) => {
+    const parts = policyParts(policies?.[node.dataset.policy], node.children.length);
+    if (!parts) return;
+    const children = [...node.children];
+    node.replaceChildren(...parts.map((part) => {
+      if (part.index === undefined) return doc.createTextNode(part.text);
+      const original = children[part.index];
+      const copy = original.cloneNode(false);
+      copy.textContent = original.matches("code") ? original.textContent : part.text;
+      return copy;
+    }));
+  });
+  const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT);
+  let text;
+  while ((text = walker.nextNode())) {
+    if (text.parentElement?.closest("style, code, pre, [data-policy]")) continue;
+    const translated = translations.get(normalize(text.textContent));
+    if (translated) {
+      const filled = translated.replace(/\{(current|total|count)\}/g, (_, key) => key === "total" ? "6" : "1");
+      text.textContent = text.textContent.replace(text.textContent.trim(), filled);
+    }
+  }
+  seedPreview(doc, messages);
+  doc.documentElement.lang = locale;
+  doc.documentElement.dir = locale === "ar" ? "rtl" : "ltr";
+  const csp = doc.createElement("meta");
+  csp.httpEquiv = "Content-Security-Policy";
+  csp.content = "default-src 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; base-uri 'self'; form-action 'none'";
+  const base = doc.createElement("base");
+  base.href = pageUrl.href;
+  const style = doc.createElement("style");
+  style.textContent = "html,body{scroll-behavior:auto!important}header{position:static!important}[data-enter]{opacity:1!important;transform:none!important}[data-tour-focus]{outline:3px solid #50e3e6!important;outline-offset:4px!important;scroll-margin:24px!important}*{animation:none!important;transition:none!important}.route-grid{grid-template-columns:repeat(6,minmax(0,1fr))!important}.route-cell{min-width:0!important;min-height:clamp(20px,4vw,38px)!important}";
+  const grid = doc.querySelector("[data-route-grid]");
+  if (grid) {
+    // Match the fixed board geometry in route-demo.js without executing its input handlers.
+    grid.hidden = false;
+    doc.querySelector("[data-route-fallback]")?.setAttribute("hidden", "");
+    for (let index = 0; index < 30; index++) {
+      const cell = doc.createElement("span");
+      cell.className = "route-cell";
+      if ([8, 14, 20].includes(index)) cell.classList.add("is-wall");
+      if (index === 12) cell.classList.add("is-start", "is-player");
+      if (index === 17) cell.classList.add("is-goal");
+      cell.textContent = [8, 14, 20].includes(index) ? "×" : index === 12 ? "●" : index === 17 ? "◎" : "·";
+      cell.removeAttribute("tabindex");
+      grid.append(cell);
+    }
+  }
+  doc.head.prepend(csp, base);
+  doc.head.append(style);
+  return doc;
+}
+
+function installTour() {
+  let strings = { en: fallback };
+  let locale = getLocale();
+  let dictionary = {};
+  let policies = {};
+  let dialog, opener, frame, stage, caption, sceneTitle, chapterSelect, range, timeLabel, playButton, openLink, status;
+  let position = 0, sceneIndex = -1, playing = false, ready = false, lastTick = 0, raf = 0, generation = 0;
+  const requests = createTourRequests();
+  let lastTarget = -1, localeRequest = 0, localeIncomplete = false, localeLoading = false, failed = false, lastSummary = "", lastTitle = "";
+  const t = (key) => strings[locale]?.[key] || fallback[key] || dictionary[key] || key;
+  const total = scenes.length * sceneDuration;
+  const reduced = window.matchMedia("(prefers-reduced-motion: reduce)");
+  const entry = document.querySelector("[data-tour-start]") || document.createElement("button");
+  if (!entry.isConnected) {
+    entry.type = "button";
+    entry.className = "tour-entry tour-entry--page";
+    entry.dataset.tourStart = "";
+    const heading = document.querySelector("main h1");
+    if (heading) heading.insertAdjacentElement("afterend", entry);
+    else return;
+  }
+  entry.hidden = false;
+  entry.textContent = t("watch");
+
+  function updateEntry() { entry.textContent = t("watch"); }
+  function element(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text) node.textContent = text;
+    return node;
+  }
+  function button(label, action) {
+    const node = element("button", "tour-button", label);
+    node.type = "button";
+    node.addEventListener("click", action);
+    return node;
+  }
+  const icons = {
+    play: "M8 5l12 7-12 7z", pause: "M8 5v14M16 5v14",
+    previous: "M6 5v14M19 5L8 12l11 7z", next: "M18 5v14M5 5l11 7-11 7z",
+    reset: "M4 11a8 8 0 1 1 2 6M4 4v7h7", exit: "M6 6l12 12M18 6L6 18"
+  };
+  function labelControl(node, label, icon) {
+    if (node.dataset.controlLabel === label && node.dataset.controlIcon === icon) return;
+    node.dataset.controlLabel = label;
+    node.dataset.controlIcon = icon;
+    node.replaceChildren();
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("aria-hidden", "true");
+    const path = document.createElementNS(svg.namespaceURI, "path");
+    path.setAttribute("d", icons[icon]);
+    svg.append(path);
+    node.append(svg, element("span", "tour-control-label", label));
+    node.setAttribute("aria-label", label);
+    node.title = label;
+  }
+  function control(label, icon, action) {
+    const node = button("", action);
+    node.classList.add("tour-control");
+    labelControl(node, label, icon);
+    return node;
+  }
+  function clock(ms) {
+    const seconds = Math.floor(ms / 1000);
+    return Math.floor(seconds / 60) + ":" + String(seconds % 60).padStart(2, "0");
+  }
+  function updateControls() {
+    if (!dialog) return;
+    dialog.dataset.tourPlaying = String(playing);
+    labelControl(playButton, position >= total ? t("Replay") : playing ? t("Pause replay") : t("Play replay"), playing ? "pause" : "play");
+    range.value = String(Math.floor(position));
+    range.setAttribute("aria-valuetext", clock(position) + " / " + clock(total));
+    timeLabel.textContent = clock(position) + " / " + clock(total);
+    chapterSelect.value = String(chapterStarts().filter((start) => start <= sceneIndex).at(-1) ?? 0);
+  }
+  function pause() {
+    playing = false;
+    lastTick = 0;
+    cancelAnimationFrame(raf);
+    updateControls();
+  }
+  function play() {
+    if (failed) void renderScene();
+    if (position >= total) {
+      position = 0;
+      renderScene();
+      if (localeIncomplete) void refreshLocale(true);
+    }
+    playing = true;
+    lastTick = 0;
+    updateControls();
+    cancelAnimationFrame(raf);
+    raf = requestAnimationFrame(tick);
+  }
+  function tick(now) {
+    if (!playing || !dialog?.open) return;
+    if (document.hidden) { pause(); return; }
+    if (lastTick) position = advancePosition(position, now - lastTick, ready, playing, document.hidden);
+    lastTick = ready ? now : 0;
+    const index = sceneAt(position);
+    if (index !== sceneIndex) renderScene();
+    else updateCamera();
+    updateControls();
+    if (position >= total) { pause(); return; }
+    raf = requestAnimationFrame(tick);
+  }
+  function seek(value) {
+    position = Math.max(0, Math.min(total, value));
+    lastTick = 0;
+    const index = sceneAt(position);
+    if (index !== sceneIndex) renderScene();
+    else updateCamera(true);
+    updateControls();
+  }
+  function move(delta) {
+    seek(Math.max(0, Math.min(scenes.length - 1, sceneIndex + delta)) * sceneDuration);
+  }
+  // Only the inert copy is changed. These states mirror the existing guide illustrations.
+  function updateArt(doc, step) {
+    const art = doc.querySelector("[data-sim-visual]");
+    if (!art) return;
+    art.dataset.step = String(step);
+    const stepLabel = doc.querySelector('[data-sim-step="' + step + '"] strong')?.textContent;
+    const status = doc.querySelector("[data-sim-status]");
+    if (status && stepLabel) {
+      status.textContent = format(dictionary["Step {current} of {total}"] || "Step {current} of {total}", { current: step + 1, total: 3 }) + " · " + stepLabel;
+    }
+    const one = (selector) => art.querySelector(selector);
+    const visible = (selector, value) => one(selector)?.classList.toggle("is-visible", value);
+    switch (art.dataset.sceneKind) {
+      case "scope":
+        visible("[data-art-options]", step === 0);
+        visible("[data-art-scope]", step >= 1);
+        visible("[data-art-content]", step >= 2);
+        break;
+      case "teach": {
+        const point = [{ x: 80, y: 132, paddle: 62 }, { x: 238, y: 104, paddle: 205 }, { x: 390, y: 128, paddle: 354 }][step];
+        const ball = one("[data-art-ball]");
+        ball?.setAttribute("cx", point.x); ball?.setAttribute("cy", point.y);
+        one("[data-art-paddle]")?.setAttribute("x", point.paddle);
+        visible("[data-art-trace]", step >= 1);
+        break;
+      }
+      case "path": {
+        const point = [{ x: 86, y: 133 }, { x: 230, y: 106 }, { x: 368, y: 77 }][step];
+        one("[data-art-marker]")?.setAttribute("cx", point.x);
+        one("[data-art-marker]")?.setAttribute("cy", point.y);
+        visible("[data-art-route]", step >= 1);
+        break;
+      }
+      case "ai":
+        one("[data-art-text-card]")?.classList.toggle("is-selected", step === 0);
+        one("[data-art-vision-card]")?.classList.toggle("is-selected", step >= 1);
+        one("[data-art-text-check]")?.classList.toggle("is-visible", step === 0);
+        one("[data-art-vision-check]")?.classList.toggle("is-visible", step >= 1);
+        one("[data-art-vision-check]")?.classList.toggle("is-hidden", step < 1);
+        visible("[data-art-confirm]", step >= 2);
+        break;
+      case "package":
+        visible("[data-art-files]", step >= 1 || art.dataset.simKind !== "load-learning-package");
+        visible("[data-art-zip]", art.dataset.simKind === "export-learning-package" ? step >= 1 : step === 0);
+        visible("[data-art-validation]", art.dataset.simKind === "load-learning-package" && step >= 1);
+        visible("[data-art-arrow]", art.dataset.simKind === "export-learning-package" && step >= 1);
+        art.querySelectorAll("[data-art-file]").forEach((node, i) => node.classList.toggle("is-current", i === Math.min(step, 1)));
+        break;
+      case "safety":
+        ["[data-art-key-card]", "[data-art-stop-card]", "[data-art-focus-card]"].forEach((selector, i) =>
+          one(selector)?.classList.toggle("is-current", i === step));
+        visible("[data-art-stopped]", step >= 1);
+        break;
+      case "manual":
+        art.querySelectorAll("[data-art-mode]").forEach((node) =>
+          node.classList.toggle("is-current", step >= 1 && node.dataset.artMode === "manual"));
+        visible("[data-art-overlay]", step === 0);
+        one("[data-art-input]")?.classList.toggle("is-blocked", step >= 2);
+        break;
+      case "rule":
+        visible("[data-art-rule]", step >= 1); visible("[data-art-learned]", step >= 2);
+        break;
+      case "boundary":
+        visible("[data-art-overlap]", step >= 1);
+        visible("[data-art-mask]", step >= 2); visible("[data-art-crop]", step >= 2);
+        art.querySelectorAll(".art-handle").forEach((node) => node.classList.toggle("is-visible", step >= 2));
+        break;
+    }
+  }
+  function updatePageArt(doc, step) {
+    const player = doc.querySelector("[data-teach-player]");
+    if (player) {
+      player.style.setProperty("--teach-x", [18, 40, 62][step] + "%");
+      player.classList.toggle("is-jumping", step === 1);
+      const list = doc.querySelector("[data-teach-list]");
+      const actions = [...doc.querySelectorAll("[data-teach-action]")];
+      if (list && actions.length) {
+        list.replaceChildren(...actions.slice(0, step + 1).map((action) => {
+          const item = doc.createElement("li");
+          item.textContent = action.textContent;
+          return item;
+        }));
+      }
+      const status = doc.querySelector("[data-teach-status]");
+      const action = actions[step];
+      if (status && action) status.textContent = format(dictionary["Sample action: {action}"] || "Sample action: {action}", { action: action.textContent });
+    }
+    const marker = doc.querySelector("[data-imitate-marker]");
+    const route = doc.querySelector(".imitate-route--player");
+    if (marker && route?.getTotalLength) {
+      try {
+        const point = route.getPointAtLength(route.getTotalLength() * [0, .5, 1][step]);
+        marker.setAttribute("cx", point.x);
+        marker.setAttribute("cy", point.y);
+      } catch { /* Keep the initial marker if SVG geometry is unavailable. */ }
+      const status = doc.querySelector("[data-imitate-status]");
+      if (status) status.textContent = format(dictionary["Step {current} of {total}"] || "Step {current} of {total}", { current: [1, 3, 6][step], total: 6 });
+    }
+    const monitor = doc.querySelector("[data-scene-frame]");
+    if (monitor) {
+      monitor.classList.add("has-preview-cursor");
+      monitor.style.setProperty("--preview-x", [30, 46, 58][step] + "%");
+      monitor.style.setProperty("--preview-y", [68, 55, 40][step] + "%");
+    }
+    const grid = doc.querySelector("[data-route-grid]");
+    if (grid) {
+      const path = [12, 6, 0, 1, 2, 3, 4, 5, 11, 17];
+      [...grid.children].forEach((cell, index) => {
+        cell.classList.toggle("is-path", path.slice(0, [1, 5, 10][step]).includes(index));
+      });
+    }
+    const workspace = doc.querySelector(".ld-split-workspace");
+    if (workspace) {
+      workspace.dataset.activePane = step === 1 ? "editor" : "tree";
+      const tree = doc.querySelector("[data-tree]");
+      if (tree) [...tree.children].forEach((node, index) => {
+        if (index === 2) node.setAttribute("aria-current", "true");
+        else node.removeAttribute("aria-current");
+      });
+    }
+  }
+  function updateCamera(force = false) {
+    if (!frame?.contentDocument || !ready) return;
+    const targetIndex = cameraAt(position);
+    if (!force && lastTarget === targetIndex) return;
+    lastTarget = targetIndex;
+    const doc = frame.contentDocument;
+    updateArt(doc, targetIndex);
+    updatePageArt(doc, targetIndex);
+    const targets = cameraTargets(scenes[sceneIndex]);
+    const candidate = doc.querySelector(targets[targetIndex]);
+    const target = candidate?.getClientRects().length ? candidate : doc.querySelector("main h1");
+    doc.querySelectorAll("[data-tour-focus]").forEach((node) => node.removeAttribute("data-tour-focus"));
+    if (target) {
+      target.setAttribute("data-tour-focus", "");
+      const bounds = target.getBoundingClientRect();
+      const top = bounds.top + frame.contentWindow.scrollY;
+      frame.contentWindow.scrollTo({
+        top: Math.max(0, bounds.height > frame.clientHeight * .7 ? top - 16 : top - (frame.clientHeight - bounds.height) / 2),
+        behavior: reduced.matches ? "auto" : "smooth"
+      });
+    }
+  }
+  function pageText(path) {
+    const url = localUrl(path);
+    if (!allowed(url) || !scenes.some((scene) => scene.path === path)) return Promise.reject(new Error("Invalid route"));
+    return requests.get(url.href, "pages");
+  }
+  function showFailure(token) {
+    if (token !== generation || !dialog?.open) return;
+    failed = true;
+    pause();
+    ready = true;
+    status.textContent = t("unavailable");
+    status.dataset.tourFailure = "";
+    stage.replaceChildren(status, button(t("Replay"), () => {
+      if (localeIncomplete) void refreshLocale(true, true);
+      else void renderScene();
+    }));
+  }
+  function updateSceneTitle() {
+    const chapter = scenes[sceneIndex]?.chapter;
+    if (!chapter || !sceneTitle) return;
+    sceneTitle.textContent = [
+      t("chapter") + " " + chapter + " · " + t(chapterKeys[chapter - 1]),
+      (sceneIndex + 1) + "/" + scenes.length, lastTitle
+    ].filter(Boolean).join(" · ");
+  }
+  async function renderScene() {
+    const index = sceneAt(position);
+    if (localeLoading) { sceneIndex = index; return; }
+    sceneIndex = index;
+    const scene = scenes[index];
+    requests.retain("pages", [scene, scenes[index + 1]].filter(Boolean).map((item) => localUrl(item.path).href));
+    const token = ++generation;
+    ready = false;
+    failed = false;
+    frame = null;
+    lastSummary = ""; lastTitle = "";
+    delete status.dataset.tourFailure;
+    lastTarget = -1;
+    lastTick = 0;
+    stage.replaceChildren();
+    status.textContent = t("loading");
+    stage.append(status);
+    updateSceneTitle();
+    const startsChapter = index === 0 || scenes[index - 1].chapter !== scene.chapter;
+    const introduction = startsChapter ? t("story" + scene.chapter) : "";
+    caption.textContent = introduction;
+    openLink.textContent = t("open");
+    const url = localUrl(scene.path);
+    if (locale !== "en") url.searchParams.set("lang", locale);
+    if (scene.path.startsWith("features/")) url.hash = "control-details";
+    openLink.href = url.href;
+    updateControls();
+    try {
+      const html = await pageText(scene.path);
+      if (token !== generation || !dialog?.open) return;
+      const page = preparePreview(html, localUrl(scene.path), dictionary, policies, locale);
+      const title = normalize(page.querySelector("main h1")?.textContent);
+      lastTitle = title;
+      updateSceneTitle();
+      const summaryNode = page.querySelector("[data-seo-summary]");
+      const summary = scene.captionKey
+        ? dictionary[scene.captionKey] || scene.captionKey
+        : normalize(summaryNode?.dataset.policy ? policies[summaryNode.dataset.policy] : summaryNode?.textContent);
+      lastSummary = summary;
+      caption.textContent = startsChapter ? introduction : summary || introduction;
+      const nextFrame = element("iframe", "tour-frame");
+      nextFrame.title = title || t("title");
+      nextFrame.dataset.tourPreview = "";
+      nextFrame.setAttribute("sandbox", "allow-same-origin");
+      nextFrame.setAttribute("tabindex", "-1");
+      nextFrame.setAttribute("aria-hidden", "true");
+      nextFrame.inert = true;
+      frame = nextFrame;
+      const timeout = setTimeout(() => {
+        if (token === generation && !ready) showFailure(token);
+      }, 6000);
+      nextFrame.addEventListener("load", () => {
+        clearTimeout(timeout);
+        if (token !== generation || !nextFrame.isConnected || ready) return;
+        ready = true;
+        updateCamera(true);
+      }, { once: true });
+      nextFrame.srcdoc = "<!doctype html>" + page.documentElement.outerHTML;
+      stage.replaceChildren(nextFrame);
+      if (index + 1 < scenes.length) void pageText(scenes[index + 1].path).catch(() => {});
+    } catch {
+      if (token !== generation || !dialog?.open) return;
+      showFailure(token);
+    }
+  }
+  function finish(instance) {
+    if (dialog !== instance) return;
+    pause();
+    generation++;
+    localeRequest++;
+    localeLoading = false;
+    requests.cancel("pages");
+    requests.cancel("locale");
+    frame = null;
+    dialog = null;
+    instance.remove();
+    if (opener?.isConnected) opener.focus();
+  }
+  function close(instance = dialog) {
+    if (!instance || instance !== dialog) return;
+    if (instance.open) instance.close();
+    finish(instance);
+  }
+  function buildDialog() {
+    dialog = element("dialog", "tour-dialog");
+    dialog.setAttribute("aria-labelledby", "tour-title");
+    const shell = element("div", "tour-shell");
+    const header = element("header", "tour-header");
+    const title = element("h2", "tour-title", t("title"));
+    title.id = "tour-title";
+    const exit = control(t("exit"), "exit", () => close());
+    exit.dataset.tourExit = "";
+    header.append(title, exit);
+    const body = element("div", "tour-body");
+    stage = element("div", "tour-stage");
+    status = element("p", "tour-stage-status");
+    const story = element("section", "tour-story");
+    sceneTitle = element("h3", "tour-chapter");
+    caption = element("p", "tour-caption");
+    caption.setAttribute("aria-live", "polite");
+    caption.setAttribute("aria-atomic", "true");
+    openLink = element("a", "tour-open", t("open"));
+    openLink.dataset.tourOpen = "";
+    openLink.addEventListener("click", (event) => {
+      const target = document.getElementById("control-details");
+      if (!target || !isLocalGuideJump(location.href, openLink.href, event)) return;
+      event.preventDefault();
+      close();
+      location.hash = "control-details";
+      target.focus({ preventScroll: true });
+      target.scrollIntoView({ block: "start", behavior: reduced.matches ? "auto" : "smooth" });
+    });
+    story.append(sceneTitle, caption, openLink);
+    body.append(stage, story);
+    const controls = element("footer", "tour-controls");
+    chapterSelect = element("select", "tour-select");
+    chapterSelect.dataset.tourChapter = "";
+    chapterSelect.setAttribute("aria-label", t("chapter"));
+    for (const start of chapterStarts()) {
+      const option = element("option", "", t("chapter") + " " + scenes[start].chapter + " · " + t(chapterKeys[scenes[start].chapter - 1]));
+      option.value = String(start);
+      chapterSelect.append(option);
+    }
+    chapterSelect.addEventListener("change", () => seek(Number(chapterSelect.value) * sceneDuration));
+    range = element("input", "tour-range");
+    range.dataset.tourProgress = "";
+    range.type = "range";
+    range.min = "0"; range.max = String(total); range.step = "100";
+    range.setAttribute("aria-label", t("progress"));
+    range.addEventListener("input", () => seek(Number(range.value)));
+    timeLabel = element("span", "tour-time");
+    const timeline = element("div", "tour-timeline");
+    timeline.append(range, timeLabel);
+    const actions = element("div", "tour-actions");
+    playButton = control(t("Play replay"), "play", () => playing ? pause() : play());
+    playButton.dataset.tourAction = "play";
+    const next = control(t("Next step"), "next", () => move(1));
+    next.dataset.tourAction = "next";
+    actions.append(control(t("Previous step"), "previous", () => move(-1)), playButton,
+      next, control(t("Reset replay"), "reset", () => {
+        seek(0);
+        if (localeIncomplete) void refreshLocale(true);
+      }));
+    controls.append(chapterSelect, timeline, actions);
+    shell.append(header, body, controls);
+    dialog.append(shell);
+    document.body.append(dialog);
+    const instance = dialog;
+    instance.addEventListener("close", () => finish(instance), { once: true });
+    instance.addEventListener("cancel", (event) => {
+      event.preventDefault();
+      close(instance);
+    }, { once: true });
+    dialog.addEventListener("keydown", (event) => {
+      if (event.target.matches("input, select, button, a")) return;
+      if (event.key === "ArrowRight" || event.key === "ArrowLeft") {
+        event.preventDefault();
+        move((event.key === "ArrowRight") !== (locale === "ar") ? 1 : -1);
+      }
+    });
+  }
+  function refreshLocaleView() {
+    updateEntry();
+    if (dialog?.open) {
+      dialog.querySelector("#tour-title").textContent = t("title");
+      labelControl(dialog.querySelector("[data-tour-exit]"), t("exit"), "exit");
+      chapterSelect.setAttribute("aria-label", t("chapter"));
+      range.setAttribute("aria-label", t("progress"));
+      for (const option of chapterSelect.options) {
+        const chapter = scenes[Number(option.value)].chapter;
+        option.textContent = t("chapter") + " " + chapter + " · " + t(chapterKeys[chapter - 1]);
+      }
+      const buttons = dialog.querySelectorAll(".tour-actions button");
+      [buttons[0], buttons[2], buttons[3]].forEach((node, i) =>
+        labelControl(node, t([controlKeys[2], controlKeys[3], controlKeys[4]][i]), ["previous", "next", "reset"][i]));
+      updateControls();
+      updateSceneTitle();
+      const chapter = scenes[sceneIndex]?.chapter;
+      const startsChapter = sceneIndex === 0 || scenes[sceneIndex - 1]?.chapter !== chapter;
+      if (startsChapter && chapter) caption.textContent = t("story" + chapter);
+      else if (lastSummary) caption.textContent = lastSummary;
+    }
+  }
+  async function refreshLocale(loadContent = false, startPreview = false) {
+    const requested = getLocale();
+    const next = /^[A-Za-z-]+$/.test(requested) && window.shadowPlayerI18n?.locales?.some((item) => item.code === requested) ? requested : "en";
+    const changed = next !== locale;
+    if (changed) { dictionary = {}; policies = {}; }
+    locale = next;
+    const current = locale;
+    const request = ++localeRequest;
+    localeIncomplete = false;
+    if (changed) requests.cancel("locale");
+    updateEntry();
+    const pendingPreview = Boolean(dialog?.open && (changed || startPreview || localeLoading));
+    if (pendingPreview) {
+      localeLoading = true;
+      generation++;
+      ready = false;
+      frame = null;
+      status.textContent = t("loading");
+      stage.replaceChildren(status);
+    }
+    const resources = [["assets/tour-strings.json?v=" + version, (value) => { strings = value; }, "strings"]];
+    if (loadContent) resources.push(
+      ["assets/locales/" + current + ".json", (value) => { dictionary = value; }],
+      ["assets/policies/" + current + ".json", (value) => { policies = value; }]
+    );
+    await Promise.allSettled(resources.map(async ([path, apply, group = "locale"]) => {
+      try {
+        const data = JSON.parse(await requests.get(localUrl(path).href, group));
+        if (!data?.messages) throw new Error("Invalid locale resource");
+        if (request !== localeRequest) return;
+        apply(data.messages);
+        refreshLocaleView();
+      } catch {
+        if (request === localeRequest) localeIncomplete = true;
+      }
+    }));
+    if (request === localeRequest && pendingPreview && dialog?.open) {
+      localeLoading = false;
+      void renderScene();
+    }
+  }
+  entry.addEventListener("click", () => {
+    if (dialog?.open || typeof HTMLDialogElement === "undefined") return;
+    opener = entry;
+    position = 0; sceneIndex = 0; ready = false; failed = false;
+    buildDialog();
+    dialog.showModal();
+    playButton.focus();
+    status.textContent = t("loading");
+    stage.replaceChildren(status);
+    play();
+    void refreshLocale(true, true);
+  });
+  document.addEventListener("visibilitychange", () => { if (document.hidden && dialog?.open) pause(); });
+  reduced.addEventListener?.("change", () => { if (dialog?.open) updateCamera(true); });
+  window.addEventListener("shadowplayer:localechange", () => { void refreshLocale(Boolean(dialog?.open)); });
+  void refreshLocale();
+}
+
+if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", installTour, { once: true });
+else installTour();
