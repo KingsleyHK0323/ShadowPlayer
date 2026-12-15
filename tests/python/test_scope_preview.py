@@ -3903,6 +3903,124 @@ class ScopeTests(unittest.TestCase):
             scope_module.format_screen_review_item(supported), ("Supported", "Confirmed"),
         )
 
+    def test_screen_review_appearance_callback_lifetime(self):
+        # OpenAI-Codex
+        path = Path(__file__).resolve().parents[2] / "src/python/shadowplayer_worker/scope_preview.py"
+        main = next(node for node in ast.parse(path.read_text(encoding="utf-8")).body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+
+        def standalone(name):
+            node = next(n for n in main.body if isinstance(n, ast.FunctionDef) and n.name == name)
+            node.body = [
+                ast.copy_location(ast.Global(names=child.names), child)
+                if isinstance(child, ast.Nonlocal) else child for child in node.body
+            ]
+            return node
+
+        env = dict(vars(scope_module))
+        sessions = []
+
+        class FakeAppearance:
+            def __init__(self):
+                self.previous = False
+                self.cleared = False
+                sessions.append(self)
+
+            def clear(self):
+                self.previous = False
+                self.cleared = True
+
+            def review(self, _frame, _masks, _selected, *, scope_token, is_current, **_metadata):
+                self.assert_current = is_current()
+                if env.get("revoke_during_review"):
+                    env["authorized"] = False
+                result = SimpleNamespace(items=(SimpleNamespace(
+                    slot=1, changed=False if self.previous else None, review_status="supported",
+                ),))
+                changes = ((1, True if self.previous else None),)
+                self.previous = True
+                return result, changes
+
+        def context(number, revision=1):
+            return scope_module.ScreenReviewContext(
+                1, number, number * 10, revision, number, (256, 128), (),
+                ((1, (32, 32, 96, 96), (0.125, 0.25, 0.375, 0.75), (1, (2,))),),
+            )
+
+        api = SimpleNamespace(
+            ScreenAppearanceSession=FakeAppearance,
+            compare_authorized_frames=lambda _old, new: new,
+        )
+        render = Mock()
+        env.update(
+            screen_review_plan=None, screen_review_last_attempted_frame=None,
+            screen_review_appearance_session=None, screen_review_appearance_scope=object(),
+            screen_review_snapshots=[], screen_review_confirmed=Mock(),
+            screen_review_result_tree=Mock(), screen_review_status=Mock(),
+            frame=object(), vision_masks=(), authorized=True, _render_screen_review_snapshot=render,
+            _selected_screen_review_projects=lambda _api: (1,),
+            _current_screen_review_context=lambda _selected: env["context"],
+            _live_screen_review_context=lambda _api: env["context"],
+            _screen_review_is_authorized=lambda: env["authorized"],
+            _visual_scope_is_current=lambda **_: True,
+            validate_screen_review_snapshot=Mock(), _screen_review_snapshot_secrets=lambda _: False,
+            update_screen_review_controls=Mock(), invalidate_screen_review=Mock(),
+            current_configured_secrets=lambda: (),
+        )
+        env["screen_review_confirmed"].get.return_value = True
+        env["screen_review_result_tree"].get_children.return_value = ()
+        module = ast.fix_missing_locations(ast.Module(
+            body=[standalone("clear_screen_review_appearance"), standalone("review_screen_frame_once")],
+            type_ignores=[],
+        ))
+        exec(compile(module, str(path), "exec"), env)
+
+        def run(number, revision=1):
+            env["context"] = context(number, revision)
+            env["screen_review_plan"] = (env["context"], (1,), api)
+            return env["review_screen_frame_once"]()
+
+        self.assertTrue(run(1))
+        self.assertEqual(render.call_args.args[2], ((1, None),))
+        self.assertTrue(run(2))
+        self.assertEqual(render.call_args.args[2], ((1, True),))
+        env["revoke_during_review"] = True
+        self.assertFalse(run(3))
+        self.assertTrue(sessions[0].cleared)
+        self.assertEqual(env["screen_review_snapshots"], [])
+        self.assertEqual(render.call_count, 2)
+        env["authorized"], env["revoke_during_review"] = True, False
+        self.assertTrue(run(4))
+        self.assertEqual(render.call_args.args[2], ((1, None),))
+        self.assertTrue(run(5, revision=2))
+        self.assertTrue(sessions[1].cleared)
+        self.assertEqual(render.call_args.args[2], ((1, None),))
+        self.assertFalse(run(4, revision=2))
+        self.assertTrue(sessions[2].cleared)
+        self.assertEqual(render.call_count, 4)
+        env["screen_review_confirmed"].get.return_value = False
+        self.assertFalse(run(6, revision=2))
+        env["invalidate_screen_review"].assert_called_once()
+        self.assertEqual(render.call_count, 4)
+
+    def test_screen_review_comparison_keeps_labels_and_pixels_separate(self):
+        # OpenAI-Codex
+        for changed, pixels, label, detail in (
+            (False, True, "Same label", "different visible pixels"),
+            (True, False, "Different label", "same visible pixels"),
+            (None, None, "Not comparable", "cannot be compared"),
+        ):
+            actual, appearance = scope_module.format_screen_review_comparison(
+                SimpleNamespace(changed=changed), pixels,
+            )
+            self.assertEqual(actual, label)
+            self.assertIn(detail, appearance)
+        snapshot = SimpleNamespace(items=(SimpleNamespace(slot=1, review_status="blocked"),))
+        scope_module.validate_screen_review_appearance(((1, None),), snapshot, False)
+        for changes in (((1, True),), ((2, None),), ((1, 0),), ()):
+            with self.assertRaises(ValueError):
+                scope_module.validate_screen_review_appearance(changes, snapshot, True)
+
     def test_screen_review_callbacks_are_manual_and_clear_visible_stale_results(self):
         source = Path(__file__).resolve().parents[2] / "src" / "python" / "shadowplayer_worker" / "scope_preview.py"
         module = ast.parse(source.read_text(encoding="utf-8"))

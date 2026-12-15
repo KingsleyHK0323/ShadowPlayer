@@ -1,5 +1,11 @@
 # Change Log
 
+## 2026-12-15 — Local screen review comparisons (#35 B32, development code only)
+
+- Show whether two supported classifications have the same label or a different label. Show the selected region's visible pixel comparison separately in the status details.
+- Keep one short-lived keyed comparison baseline in memory. Clear it when the scope changes or authorization ends. Block masked regions and reject stale frames.
+- Add synthetic checks for pixel changes, hidden pixels, scope changes and review callbacks. The comparison does not establish the meaning of changes between frames. <!-- OpenAI-Codex -->
+
 ## 2026-12-15 — Signal Catch vision evidence (#35 B31, development code only)
 
 - Require one located signal event and one located paddle event before accepting a vision suggestion as a training label. Check confidence, marker centers and overlap on the same authorized image.

@@ -422,6 +422,130 @@ class VisualScreenReviewTests(unittest.TestCase):
         finally:
             frame.close()
 
+    def test_appearance_session_separates_label_and_visible_pixels(self):
+        # OpenAI-Codex
+        region = (32, 32, 96, 96)
+        selection = self.selection(1, region)
+        session = screen_review.ScreenAppearanceSession()
+        scope = object()
+        frames = [
+            self.frame((region,)),
+            self.frame((region,)),
+            self.frame((region,)),
+            self.frame((region,), kind="cross", color=(25, 90, 220)),
+        ]
+        frames[1].putpixel((33, 33), (21, 20, 20))
+        frames[2].putpixel((33, 33), (21, 20, 20))
+
+        def review(index):
+            return session.review(
+                frames[index], (), (selection,), source_generation=1, frame_id=index + 1,
+                captured_at_ms=index + 1, scope_token=scope, is_current=lambda: True,
+            )
+
+        try:
+            first, appearance = review(0)
+            self.assertIsNone(first.items[0].changed)
+            self.assertEqual(appearance, ((1, None),))
+            second, appearance = review(1)
+            self.assertIs(second.items[0].changed, False)
+            self.assertEqual(appearance, ((1, True),))
+            third, appearance = review(2)
+            self.assertIs(third.items[0].changed, False)
+            self.assertEqual(appearance, ((1, False),))
+            fourth, appearance = review(3)
+            self.assertIs(fourth.items[0].changed, True)
+            self.assertEqual(appearance, ((1, True),))
+            self.assertNotIn("digest", repr(session))
+            import pickle
+            with self.assertRaises(TypeError):
+                pickle.dumps(session)
+        finally:
+            session.clear()
+            for frame in frames:
+                frame.close()
+
+    def test_appearance_session_excludes_masked_and_hidden_pixels(self):
+        # OpenAI-Codex
+        region = (32, 32, 96, 96)
+        blocked = (128, 32, 192, 96)
+        selections = (self.selection(1, region), self.selection(2, blocked))
+        base = self.frame((region, blocked))
+        first, second = base.convert("RGBA"), base.convert("RGBA")
+        first.putpixel((33, 33), (255, 0, 0, 0))
+        second.putpixel((33, 33), (0, 255, 0, 0))
+        second.putpixel((130, 34), (255, 255, 255, 255))
+        second.putpixel((1, 1), (255, 255, 255, 255))
+        session, scope = screen_review.ScreenAppearanceSession(), object()
+        try:
+            with patch.object(screen_review, "_appearance_digest",
+                              wraps=screen_review._appearance_digest) as digest:
+                for index, frame in enumerate((first, second), 1):
+                    snapshot, changes = session.review(
+                        frame, ((128, 32, 140, 45),), selections,
+                        source_generation=1, frame_id=index, captured_at_ms=index,
+                        scope_token=scope, is_current=lambda: True,
+                    )
+                self.assertEqual(digest.call_count, 2)
+                self.assertTrue(all(call.args[1] == region for call in digest.call_args_list))
+            self.assertEqual(snapshot.items[1].review_status, "blocked")
+            self.assertEqual(changes, ((1, False), (2, None)))
+        finally:
+            session.clear()
+            first.close()
+            second.close()
+            base.close()
+
+    def test_appearance_session_clears_on_stale_scope_failure_and_revocation(self):
+        # OpenAI-Codex
+        region = (32, 32, 96, 96)
+        selection = self.selection(1, region)
+        frame = self.frame((region,))
+        session, scope = screen_review.ScreenAppearanceSession(), object()
+
+        def review(frame_id, token=scope, generation=1, masks=(), current=lambda: True, selected=None):
+            return session.review(
+                frame, masks, selected or (selection,), source_generation=generation,
+                frame_id=frame_id, captured_at_ms=frame_id, scope_token=token, is_current=current,
+            )
+
+        try:
+            review(1)
+            with patch.object(screen_review, "analyze_authorized_frame",
+                              wraps=screen_review.analyze_authorized_frame) as analyze:
+                with self.assertRaises(ValueError):
+                    review(1)
+                analyze.assert_not_called()
+            self.assertEqual(review(2)[1], ((1, None),))
+            with patch.object(screen_review, "analyze_authorized_frame",
+                              wraps=screen_review.analyze_authorized_frame) as analyze:
+                with self.assertRaises(ValueError):
+                    review(3, generation=2)
+                analyze.assert_not_called()
+            self.assertEqual(review(4)[1], ((1, None),))
+            with self.assertRaises(ValueError):
+                review(5, masks=((0, 0, 2, 2),))
+            self.assertEqual(review(6)[1], ((1, None),))
+            other = self.selection(1, (40, 32, 104, 96))
+            with self.assertRaises(ValueError):
+                review(7, selected=(other,))
+            self.assertEqual(review(8, token=object())[1], ((1, None),))
+            with self.assertRaises(PermissionError):
+                review(9, token="not an opaque token")
+            self.assertEqual(review(9)[1], ((1, None),))
+            calls = iter((True, True, False))
+            with self.assertRaises(PermissionError):
+                review(10, current=lambda: next(calls))
+            self.assertEqual(review(11)[1], ((1, None),))
+            with self.assertRaises(PermissionError):
+                review(12, current=lambda: False)
+            self.assertEqual(review(13)[1], ((1, None),))
+            session.clear()
+            self.assertEqual(review(14)[1], ((1, None),))
+        finally:
+            session.clear()
+            frame.close()
+
     def test_single_pixel_translation_can_recover_using_one_shift_direction(self):
         region = (32, 32, 96, 96)
         selection = self.selection(1, region)

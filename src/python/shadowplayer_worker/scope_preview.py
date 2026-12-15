@@ -1290,6 +1290,32 @@ def format_screen_review_item(item):
     return "Unknown · no label", ""
 
 
+def format_screen_review_comparison(item, appearance_changed):
+    """Keep supported label changes separate from local appearance changes."""
+    changed = getattr(item, "changed", None)
+    label = ("Different label" if changed is True else
+             "Same label" if changed is False else "Not comparable")
+    appearance = (
+        "The selected region has different visible pixels." if appearance_changed is True else
+        "The selected region has the same visible pixels." if appearance_changed is False else
+        "The selected region's appearance cannot be compared."
+    )
+    return label, appearance
+
+
+def validate_screen_review_appearance(changes, snapshot, comparison_available):
+    """Require one local appearance result per reviewed slot."""
+    if not isinstance(changes, tuple) or len(changes) != len(snapshot.items):
+        raise ValueError("The local appearance comparison is incomplete")
+    for change, item in zip(changes, snapshot.items, strict=True):
+        if (not isinstance(change, tuple) or len(change) != 2
+                or type(change[0]) is not int or change[0] != item.slot
+                or (change[1] is not None and type(change[1]) is not bool)
+                or (change[1] is not None and
+                    (not comparison_available or item.review_status == "blocked"))):
+            raise ValueError("The local appearance comparison does not match the review")
+
+
 def _screen_review_model_revision(model):
     """Identify the fitted model and its immutable example rows without copying them."""
     if model is None:
@@ -1371,8 +1397,8 @@ def screen_review_context_is_current(expected, current):
     return isinstance(expected, ScreenReviewContext) and expected == current
 
 
-def screen_review_contexts_are_comparable(previous, current):
-    """Allow only a later real capture within an unchanged authorized review scope."""
+def screen_review_contexts_share_scope(previous, current):
+    """Check the source generation, selection, models and masks without comparing time."""
     if not isinstance(previous, ScreenReviewContext) or not isinstance(current, ScreenReviewContext):
         return False
     stable_previous = (
@@ -1383,7 +1409,12 @@ def screen_review_contexts_are_comparable(previous, current):
         current.source_generation, current.scope_revision, current.frame_size,
         current.masks, current.projects,
     )
-    return stable_previous == stable_current and (
+    return stable_previous == stable_current
+
+
+def screen_review_contexts_are_comparable(previous, current):
+    """Allow only a later real capture within an unchanged authorized review scope."""
+    return screen_review_contexts_share_scope(previous, current) and (
         current.frame_id > previous.frame_id
         and current.captured_at_ms > previous.captured_at_ms
     )
@@ -4907,6 +4938,8 @@ def main(argv=None, *, _dpi_context_active=False):
     visual_project_number = 1
     screen_review_plan = None
     screen_review_snapshots = []
+    screen_review_appearance_session = None
+    screen_review_appearance_scope = object()
     screen_review_last_attempted_frame = None
     screen_review_project_signature = None
     screen_review_projects_by_slot = {}
@@ -5336,7 +5369,7 @@ def main(argv=None, *, _dpi_context_active=False):
         ("support", "Calibrated examples", 120),
         ("distance", "Feature distance", 100),
         ("label", "Confirmed label", 170),
-        ("change", "Compared frame", 110),
+        ("change", "Compared frame", 145),
     ):
         screen_review_result_tree.heading(name, text=title)
         screen_review_result_tree.column(name, width=width, anchor="w", stretch=name in ("label", "region"))
@@ -8488,12 +8521,20 @@ def main(argv=None, *, _dpi_context_active=False):
                    or screen_review_result_tree.get_children("") else "disabled"),
         )
 
+    def clear_screen_review_appearance():
+        nonlocal screen_review_appearance_session, screen_review_appearance_scope
+        if screen_review_appearance_session is not None:
+            screen_review_appearance_session.clear()
+        screen_review_appearance_session = None
+        screen_review_appearance_scope = object()
+
     def invalidate_screen_review(message, *, clear_selection=True, clear_history=True):
         nonlocal visual_scope_revision, screen_review_plan
         nonlocal screen_review_updating_choices
         clear_location_preview()
         screen_review_plan = None
         visual_scope_revision += 1
+        clear_screen_review_appearance()
         screen_review_confirmed.set(False)
         screen_review_bounds_text.set(
             "No pixel bounds are confirmed. Preview selected project bounds first."
@@ -8795,7 +8836,7 @@ def main(argv=None, *, _dpi_context_active=False):
         ]
         return _contains_configured_secret(labels, current_configured_secrets())
 
-    def _render_screen_review_snapshot(snapshot, comparison_available):
+    def _render_screen_review_snapshot(snapshot, comparison_available, appearance_changes=()):
         for item_id in screen_review_result_tree.get_children(""):
             screen_review_result_tree.delete(item_id)
         counts = (
@@ -8805,15 +8846,15 @@ def main(argv=None, *, _dpi_context_active=False):
             f"unreviewed {snapshot.unreviewed_pixels:,}"
         )
         lines = [counts]
+        appearance_by_slot = dict(appearance_changes)
         for item in snapshot.items:
             status_text, label = format_screen_review_item(item)
             if item.distance is None:
                 distance = ""
             else:
                 distance = f"{item.distance:.3f}"
-            changed = (
-                "Changed" if item.changed is True else
-                "No change" if item.changed is False else "Not compared"
+            changed, appearance = format_screen_review_comparison(
+                item, appearance_by_slot.get(item.slot),
             )
             screen_review_result_tree.insert(
                 "", "end", iid=str(item.slot),
@@ -8823,8 +8864,9 @@ def main(argv=None, *, _dpi_context_active=False):
                 ),
             )
             lines.append(
-                f"Project {item.slot}: {status_text}; calibrated examples {item.support_count}; "
-                f"feature distance {distance or 'unavailable'}; {changed.lower()}."
+                f"Project {item.slot}. {status_text}. {item.support_count} calibrated examples. "
+                f"Feature distance {distance or 'unavailable'}. {changed}. {appearance} "
+                "The meaning of any pixel change is unknown."
             )
             if status_text == "Manual review · small color detail":
                 lines.append(
@@ -8836,9 +8878,9 @@ def main(argv=None, *, _dpi_context_active=False):
                     f"Project {item.slot}: pause and check the important content manually before relying on it."
                 )
         comparison = (
-            "Compared with the previous explicit review of the same projects and scope."
+            "These two explicit reviews compare only the selected regions. Label and appearance are checked separately."
             if comparison_available else
-            "First review for this scope. No change claim is available until a later captured frame is reviewed."
+            "No earlier comparable review is available. Review a later authorized frame to compare."
         )
         screen_review_status.set("\n".join(lines + [comparison]))
         update_screen_review_controls()
@@ -8887,9 +8929,11 @@ def main(argv=None, *, _dpi_context_active=False):
 
     def review_screen_frame_once():
         nonlocal screen_review_plan, screen_review_last_attempted_frame
+        nonlocal screen_review_appearance_session
         if screen_review_plan is None or screen_review_confirmed.get() is not True:
-            screen_review_status.set(
-                "Preview exact pixel bounds and confirm them before inspecting one retained frame."
+            invalidate_screen_review(
+                "Preview exact pixel bounds and confirm them before inspecting one retained frame.",
+                clear_selection=False,
             )
             return False
         context, selections, review_api = screen_review_plan
@@ -8897,7 +8941,7 @@ def main(argv=None, *, _dpi_context_active=False):
         if screen_review_last_attempted_frame == attempted:
             invalidate_screen_review(
                 "This retained frame was already reviewed. Wait for a later captured frame or select a new authorized image.",
-                clear_selection=False, clear_history=False,
+                clear_selection=False,
             )
             return False
         try:
@@ -8921,8 +8965,39 @@ def main(argv=None, *, _dpi_context_active=False):
         screen_review_confirmed.set(False)
         update_screen_review_controls()
         try:
+            if screen_review_snapshots:
+                _previous_snapshot, previous_context = screen_review_snapshots[-1]
+                if not screen_review_contexts_share_scope(previous_context, context):
+                    screen_review_snapshots.clear()
+                    clear_screen_review_appearance()
+                elif not screen_review_contexts_are_comparable(previous_context, context):
+                    raise PermissionError("The reviewed frame and capture time must both be newer")
+            if screen_review_appearance_session is None:
+                screen_review_appearance_session = review_api.ScreenAppearanceSession()
+            appearance_session = screen_review_appearance_session
+            appearance_scope = screen_review_appearance_scope
+            appearance_changes = ()
+
+            def appearance_is_current():
+                return (
+                    screen_review_appearance_session is appearance_session
+                    and screen_review_appearance_scope is appearance_scope
+                    and _screen_review_is_authorized()
+                    and screen_review_context_is_current(
+                        context, _live_screen_review_context(review_api),
+                    )
+                )
+
+            def analyze_with_appearance(image, masks, selected, **metadata):
+                nonlocal appearance_changes
+                result, appearance_changes = appearance_session.review(
+                    image, masks, selected, **metadata, scope_token=appearance_scope,
+                    is_current=appearance_is_current,
+                )
+                return result
+
             snapshot_result = analyze_authorized_frame_checked(
-                review_api.analyze_authorized_frame, frame, tuple(vision_masks), selections,
+                analyze_with_appearance, frame, tuple(vision_masks), selections,
                 context, lambda: _live_screen_review_context(review_api),
                 _screen_review_is_authorized,
             )
@@ -8950,7 +9025,14 @@ def main(argv=None, *, _dpi_context_active=False):
                     or not screen_review_context_is_current(
                         context, _live_screen_review_context(review_api))):
                 raise PermissionError("The current source changed before review results could be shown")
-        except (OSError, ValueError, TypeError, RuntimeError, MemoryError, PermissionError) as error:
+            validate_screen_review_appearance(appearance_changes, snapshot_result, comparison_available)
+            screen_review_snapshots.append((snapshot_result, context))
+            del screen_review_snapshots[:-2]
+            _render_screen_review_snapshot(snapshot_result, comparison_available, appearance_changes)
+            if not appearance_is_current():
+                raise PermissionError("The current source changed while showing the review")
+        except Exception as error:
+            clear_screen_review_appearance()
             screen_review_snapshots.clear()
             for item_id in screen_review_result_tree.get_children(""):
                 screen_review_result_tree.delete(item_id)
@@ -8963,9 +9045,6 @@ def main(argv=None, *, _dpi_context_active=False):
             update_screen_review_controls()
             return False
 
-        screen_review_snapshots.append((snapshot_result, context))
-        del screen_review_snapshots[:-2]
-        _render_screen_review_snapshot(snapshot_result, comparison_available)
         return True
 
     def update_visual_export_selection_status():

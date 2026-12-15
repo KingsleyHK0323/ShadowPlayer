@@ -5,8 +5,10 @@ from __future__ import annotations
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
 import hashlib
+import hmac
 import json
 import math
+import secrets
 from typing import Literal
 
 from . import visual_teaching as _visual
@@ -645,11 +647,135 @@ def compare_authorized_frames(previous: FrameReviewSnapshot,
     return replace(current, items=tuple(compared))
 
 
+def _appearance_digest(frame, region: Rect, key: bytes) -> bytes:
+    """Hash only visible RGB in one mask-disjoint region using a session key."""
+    from PIL import Image
+
+    left, top, right, bottom = region
+    digest = hmac.new(key, b"screen-review-appearance-v1", hashlib.sha256)
+    for y in range(top, bottom, 64):
+        with ExitStack() as stack:
+            strip = frame.crop((left, y, right, min(bottom, y + 64)))
+            stack.callback(strip.close)
+            rgba = strip.convert("RGBA")
+            stack.callback(rgba.close)
+            black = Image.new("RGBA", rgba.size, (0, 0, 0, 255))
+            stack.callback(black.close)
+            composite = Image.alpha_composite(black, rgba)
+            stack.callback(composite.close)
+            visible = composite.convert("RGB")
+            stack.callback(visible.close)
+            digest.update(visible.tobytes())
+    return digest.digest()
+
+
+class ScreenAppearanceSession:
+    """Keep one private, keyed appearance baseline for explicit local reviews.
+
+    The caller supplies a fresh opaque scope token after every source, scope,
+    model or selection change, including changes back to a prior value. Clear
+    the session on revocation. The authorization callback must check the exact
+    current frame and scope. No image or digest is returned.
+    """
+
+    __slots__ = ("_key", "_previous", "_scope_token")
+
+    def __init__(self):
+        self.clear()
+
+    def __reduce_ex__(self, protocol):
+        raise TypeError("Screen appearance sessions cannot be serialized")
+
+    def clear(self):
+        self._key = None
+        self._previous = None
+        self._scope_token = None
+
+    def _check_previous_scope(self, frame, masks, selections, source_generation,
+                              frame_id, captured_at_ms):
+        previous = self._previous[0]
+        size = _frame_size(getattr(frame, "size", None))
+        if (source_generation != previous.source_generation
+                or type(source_generation) is not int
+                or type(frame_id) is not int or not previous.frame_id < frame_id <= 2_147_483_647
+                or type(captured_at_ms) is not int
+                or not previous.captured_at_ms < captured_at_ms <= MAX_CAPTURED_AT_MS
+                or size != previous.frame_size or _validate_masks(masks, size) != previous.masks):
+            raise ValueError("The reviewed frame scope or capture order changed")
+        if (not isinstance(selections, (tuple, list))
+                or not 1 <= len(selections) <= MAX_SELECTIONS
+                or any(not isinstance(row, ScreenReviewSelection) for row in selections)):
+            raise ValueError("The reviewed project selection changed")
+        current = tuple(sorted(
+            (row.slot, row.pixel_region, row.normalized_region, _model_revision(row.model.examples))
+            for row in selections
+        ))
+        expected = tuple(
+            (row.slot, row.pixel_region, row.normalized_region, row.model_revision)
+            for row in previous.items
+        )
+        if current != expected:
+            raise ValueError("The reviewed project selection changed")
+
+    def review(self, masked_frame, masks, selections, *, source_generation,
+               frame_id, captured_at_ms, scope_token, is_current):
+        """Review one confirmed frame and return labels and per-slot appearance changes."""
+        try:
+            if type(scope_token) is not object or is_current() is not True:
+                raise PermissionError("The confirmed screen review is no longer current")
+            if self._scope_token is not scope_token:
+                self.clear()
+            if self._previous is not None:
+                self._check_previous_scope(
+                    masked_frame, masks, selections, source_generation, frame_id, captured_at_ms,
+                )
+            snapshot = analyze_authorized_frame(
+                masked_frame, masks, selections, source_generation=source_generation,
+                frame_id=frame_id, captured_at_ms=captured_at_ms,
+            )
+            if is_current() is not True:
+                raise PermissionError("The confirmed screen review changed during analysis")
+            previous = self._previous
+            if previous is not None:
+                snapshot = compare_authorized_frames(previous[0], snapshot)
+            key = self._key if self._key is not None else secrets.token_bytes(32)
+            digests = []
+            for item in snapshot.items:
+                if is_current() is not True:
+                    raise PermissionError("The confirmed screen review changed before comparison")
+                digests.append(
+                    None if item.review_status == "blocked" else
+                    _appearance_digest(masked_frame, item.pixel_region, key)
+                )
+            digests = tuple(digests)
+            if is_current() is not True:
+                raise PermissionError("The confirmed screen review changed before publication")
+            changes = tuple(
+                (item.slot, None if previous is None or digest is None or old is None
+                 else not hmac.compare_digest(old, digest))
+                for item, digest, old in zip(
+                    snapshot.items, digests,
+                    previous[1] if previous is not None else (None,) * len(digests),
+                    strict=True,
+                )
+            )
+            self._key = key
+            self._previous = (snapshot, digests)
+            self._scope_token = scope_token
+            return snapshot, changes
+        except Exception:
+            self.clear()
+            raise
+
+
 __all__ = [
     "FrameReviewItem",
     "FrameReviewSnapshot",
     "ScreenReviewSelection",
+    "ScreenAppearanceSession",
     "analyze_authorized_frame",
     "compare_authorized_frames",
     "project_region",
 ]
+
+# OpenAI-Codex

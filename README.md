@@ -164,6 +164,12 @@ Direction changes use adjacent observed signs. A direct reversal requires opposi
 
 Review the whole completed round before comparing or confirming an append. Filters affect the displayed rows only. Interrupted and stale rounds remain available for inspection or discard. Capacity can prevent appending a whole round. The temporal option requires explicit selection. This review does not replay input or train the model by itself. <!-- OpenAI-Codex -->
 
+#### Compare local screen reviews
+
+In **Game Monitor**, preview and confirm the selected project bounds for one paused frame. Use the existing preview controls to obtain a later authorized frame, pause it, then preview and confirm the same bounds again. **Compared frame** shows **Same label**, **Different label** or **Not comparable** for the supported classifications. The status details separately report whether the selected region has the same visible pixels. A label can stay the same while the region changes. The meaning and order of any changes remain unknown.
+
+The comparison covers only the two explicitly reviewed regions on matching authorized frames. Masks block intersecting regions. Changing the source, projects, selection or masks, clearing the review, or losing authorization discards the local baseline. The app keeps a short-lived keyed summary in memory for comparison. It does not save or send the summary. The review cannot identify arbitrary screen content or events between frames. <!-- OpenAI-Codex -->
+
 #### Locate a reviewed result
 
 In **Game Monitor**, select one row under the local screen review results and choose **Locate on frame**. For a verified vision response, select a Text or Event observation beside the AI result and use the same button. The AI assist page also provides this preview. Choose **Close preview** when finished. The outline appears only on a temporary, read-only copy of the current paused, authorized frame. Small regions may use a closer view. The pixel coordinates refer to the original selected frame.
