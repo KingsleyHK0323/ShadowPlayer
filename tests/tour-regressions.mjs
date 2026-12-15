@@ -3,9 +3,11 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { scenes, sceneDuration, cameraTargets, chapterStarts, sceneAt, cameraAt, advancePosition, policyParts, createTourRequests, isLocalGuideJump } from "../assets/tour-scenes.mjs";
-import { filmAt, filmPoint, filmSegment, filmPose, filmArtwork, filmViewport, filmFocus, framingPlan, paintFilm } from "../assets/tour-film.mjs";
+import { filmAt, filmPoint, filmSegment, filmPose, filmArtwork, filmViewport, filmBrand, filmFocus, framingPlan, visualBudget, paintFilm, cinemaCue, cameraMotion, cameraTransform, closingOpacity, teachMotion } from "../assets/tour-film.mjs";
+import { createCinema, paintCinema } from "../assets/tour-cinema.mjs";
+import { createTourScore } from "../assets/tour-score.mjs";
 import { createWorkspace } from "../app-ui/learning-data-model.mjs";
-import { previewRoot, previewResourceAllowed, previewCsp, preparePreview, tourPageLink, resumeAfterScrub, healthFlowPosition, framePreview } from "../assets/tour.js";
+import { previewRoot, previewResourceAllowed, previewCsp, preparePreview, tourPageLink, resumeAfterScrub, healthFlowPosition, framePreview, fitPreview } from "../assets/tour.js";
 
 const root = new URL("../", import.meta.url);
 const read = (path) => readFile(new URL(path, root), "utf8");
@@ -22,7 +24,7 @@ const hasToken = (html, token) => {
 };
 
 // The published project is the only CSP source, including in sandboxed srcdoc.
-const moduleUrl = "https://kingsleyhk0323.github.io/ShadowPlayer/assets/tour.js?v=20261215-3";
+const moduleUrl = "https://kingsleyhk0323.github.io/ShadowPlayer/assets/tour.js?v=20261215-6";
 const trustedRoot = previewRoot(moduleUrl);
 assert.equal(trustedRoot?.href, "https://kingsleyhk0323.github.io/ShadowPlayer/");
 for (const url of [
@@ -127,8 +129,8 @@ const svgLabels = [];
 for (const scene of scenes) {
   assert.match(scene.path, /^(?:[a-z-]+\/)?[a-z-]+\.html$/);
   const html = await read(scene.path);
-  assert.equal((html.match(/assets\/tour\.js\?v=20261215-4/g) || []).length, 1, scene.path);
-  assert.equal((html.match(/assets\/tour\.css\?v=20261215-4/g) || []).length, 1, scene.path);
+  assert.equal((html.match(/assets\/tour\.js\?v=20261215-6/g) || []).length, 1, scene.path);
+  assert.equal((html.match(/assets\/tour\.css\?v=20261215-6/g) || []).length, 1, scene.path);
   for (const selector of cameraTargets(scene)) {
     for (const token of selector.split(/\s+/)) assert.ok(hasToken(html, token), scene.path + " missing " + token);
   }
@@ -173,8 +175,8 @@ assert.match(source, /localeLoading\) \{ sceneIndex = index; return; \}/);
 assert.match(source, /if \(changed\) requests\.cancel\("locale"\)/);
 assert.match(source, /framePreview\(doc, plan\)/);
 assert.doesNotMatch(source, /reticle\.style\.(left|top|width|height)/);
-assert.match(source, /pendingFrame !== nextFrame/);
-assert.match(source, /frame\?\.remove\(\);[\s\S]*?frame = nextFrame/);
+assert.match(source, /promoting !== candidate[\s\S]*?candidate\.cancel\(\)/);
+assert.match(source, /frame\?\.remove\(\);[\s\S]*?frame = candidate\.frame/);
 assert.match(source, /data-tour-imitator|tourImitator/);
 assert.match(source, /data-tour-model|tourModel/);
 assert.match(source, /data-tour-example|tourExample/);
@@ -250,7 +252,13 @@ assert.match(css, /\.tour-stage\.is-failed \.tour-screen[\s\S]*?visibility: hidd
 assert.match(css, /\.tour-feedback \{[\s\S]*?z-index: 4;[\s\S]*?overflow: auto/);
 assert.match(css, /\.tour-retry \{[\s\S]*?min-block-size: 44px/);
 assert.match(source, /feedback\.tabIndex = 0/);
-assert.match(source, /feedback\.append\(status, retry\)/);
+assert.match(source, /feedback\.append\(status\)/);
+assert.match(source, /function showFailure\(token\)[\s\S]*?feedback\.append\(retry\)/);
+assert.equal((source.match(/feedback\.append\(retry\)/g) || []).length, 1);
+assert.match(source, /function beginPending\(index\)[\s\S]*?retry\.remove\(\)/);
+assert.match(source, /status\.hidden = true;\s*retry\.remove\(\)/);
+assert.match(source, /retry = button[\s\S]*?playButton\.focus\(\)[\s\S]*?renderScene/);
+assert.doesNotMatch(source, /retry\.hidden|append\(status, retry\)/);
 assert.match(css, /grid-template-rows: minmax\(36px, \.8fr\) minmax\(44px, 1\.7fr\) minmax\(44px, \.65fr\)/);
 assert.match(css, /repeat\(4, 44px\)/);
 assert.match(source, /sceneTitle\.scrollTop = 0/);
@@ -275,9 +283,63 @@ for (const [width, height] of [[320, 240], [390, 300], [568, 160], [1366, 600]])
     assert.ok(view.width >= 360 && view.width <= 1000 && view.left >= 0);
     for (const actor of [pose.player, pose.shadow]) {
       assert.ok(actor.x >= view.left && actor.x <= view.left + view.width, "Actor remains in frame");
+      assert.ok(actor.x - 32 >= view.left && actor.x + 32 <= view.left + view.width);
+      assert.ok(actor.y - 92 >= view.top - 1e-6 && actor.y + 8 <= view.top + view.height + 1e-6);
     }
+    assert.ok(view.left <= 770 && view.left + view.width >= 872, "Landing ring stays in frame");
+    assert.ok(view.top >= 0 && view.top + view.height <= 500);
   }
 }
+// Compare adjacent projected frames, including the former 1425 ms threshold and
+// the closing sequence. The physical control rail is outside the artwork area.
+for (const [stageWidth, height] of [[300, 245], [355, 418], [390, 530], [768, 750],
+  [1040, 330], [288, 165], [1366, 600]]) {
+  const rail = stageWidth >= 520 && height <= 350 ? 60 : Math.min(96, Math.max(48, stageWidth * .07)) + 16;
+  const width = stageWidth - rail;
+  function projection(time) {
+    const pose = filmPose(filmAt(time)), view = filmViewport(width, height, pose), brand = filmBrand(view);
+    const scale = Math.min(width / view.width, height / view.height);
+    const ox = (width - view.width * scale) / 2, oy = (height - view.height * scale) / 2;
+    const point = (x, y) => [ox + (x - view.left) * scale, oy + (y - view.top) * scale];
+    for (const [left, top, right, bottom] of [
+      [pose.player.x - 32, pose.player.y - 92, pose.player.x + 32, pose.player.y + 8],
+      [pose.shadow.x - 32, pose.shadow.y - 92, pose.shadow.x + 32, pose.shadow.y + 8],
+      [770, 302, 872, 334], [brand.left, brand.top, brand.right, brand.bottom]
+    ]) {
+      const [x1, y1] = point(left, top), [x2, y2] = point(right, bottom);
+      assert.ok(x1 >= -1e-6 && y1 >= -1e-6 && x2 <= width + 1e-6 && y2 <= height + 1e-6,
+        `Safe projection at ${stageWidth}×${height}, ${time} ms`);
+    }
+    assert.ok(brand.bottom < Math.min(pose.player.y, pose.shadow.y) - 92, "Brand stays above actors");
+    return [...point(pose.player.x, pose.player.y), ...point(pose.shadow.x, pose.shadow.y),
+      ...point(821, 314), ...point(brand.left, brand.top), ...point(brand.right, brand.bottom)];
+  }
+  for (const [start, end] of [[0, 11999], [343000, 348000]]) {
+    let previous = projection(start);
+    for (let time = start + 1; time <= end; time++) {
+      const current = projection(time);
+      assert.ok(current.every((value, i) => Math.abs(value - previous[i]) < 2),
+        `Continuous camera at ${stageWidth}×${height}, ${time} ms`);
+      previous = current;
+    }
+  }
+  assert.deepEqual(projection(1425), projection(1425), "Repeated seeks use the same projection");
+}
+// A seek must frame and measure the current source after applying its caption.
+const cameraUpdate = source.slice(source.indexOf("function updateCamera("), source.indexOf("function pageText("));
+assert.ok(cameraUpdate.indexOf("caption.textContent = line") < cameraUpdate.indexOf("stage.clientWidth"));
+assert.ok(cameraUpdate.indexOf("framePreview(doc, plan)") < cameraUpdate.indexOf("getBoundingClientRect()).filter"));
+assert.ok(cameraUpdate.indexOf("getBoundingClientRect()).filter") < cameraUpdate.indexOf("cameraTransform(screenSize.width"));
+assert.match(source, /new ResizeObserver\(alignViewport\)[\s\S]*?stageObserver\.observe\(stage\)/);
+assert.match(source, /stageObserver\?\.disconnect\(\)/);
+assert.match(source, /function alignViewport\(\)[\s\S]*?updateCamera\(true, true\)/);
+const lensBox = { left: 20, top: 20, right: 180, bottom: 100 };
+assert.notDeepEqual(cameraTransform(320, 200, lensBox, 1.04),
+  cameraTransform(320, 200, { ...lensBox, top: 130, bottom: 190 }, 1.04));
+assert.deepEqual(cameraTransform(320, 200, lensBox, 1.04), cameraTransform(320, 200, lensBox, 1.04));
+assert.ok(filmPose(filmAt(6000)).camera.push > filmPose(filmAt(1000)).camera.push);
+assert.ok(filmPose(filmAt(11999)).camera.wide > .99);
+assert.equal(filmPose(filmAt(6000, true)).camera.push, 0);
 const nodes = new Map();
 const artwork = {
   clientWidth: 320, clientHeight: 240,
@@ -340,7 +402,7 @@ for (const change of [{ open: false }, { failed: true }, { hidden: true }, { loc
 assert.match(source, /range\.addEventListener\("pointerdown"[\s\S]*?pause\(false\)/);
 assert.match(source, /"pointercancel"[\s\S]*?finishScrub\(event, true\)/);
 assert.match(source, /"blur"[\s\S]*?if \(scrub\) pause\(\)/);
-assert.match(source, /stage\.append\(screen, art, reticle, watermark, stageToggle, feedback\)/);
+assert.match(source, /stage\.append\(screen, art, cinema, reticle, watermark, stageToggle, feedback\)/);
 assert.match(source, /openLink\.href = tourPageLink\(scenes\[index\]\.path, locale, root, location\.href\)/);
 assert.match(css, /\.tour-stage-toggle \{[\s\S]*?inset: 0/);
 assert.match(css, /\.tour-chapter-mark/);
@@ -380,6 +442,46 @@ assert.ok(scene.attrs.has("data-tour-focus"));
 assert.equal(framePreview(fakeDoc, ["missing"]), null);
 assert.equal(body.attrs.size, 0);
 
+// Reported frames retain the relevant source subtree and readable context.
+for (const [ms, expected] of [
+  [18000, ".home-overview-copy > h2"], [32600, "[data-session-stop]"],
+  [158100, ".imitate-stage svg"], [166300, ".imitate-legend"],
+  [226300, ".feature-summary"], [238300, ".feature-summary"],
+  [246000, "[data-editor-content]"], [250300, ".ld-export-options"],
+  [318000, ".health-flow-response"], [342000, "#app-privacy > h2"]
+]) {
+  const state = filmAt(ms);
+  assert.ok(framingPlan(state.index, Math.min(2, state.shot)).includes(expected), ms + ": " + expected);
+}
+for (const scene of scenes.filter((item) => item.path.startsWith("features/"))) {
+  const html = await read(scene.path);
+  const summary = html.match(/<p\b(?=[^>]*\bfeature-summary\b)(?=[^>]*\bdata-seo-summary\b)[^>]*>([\s\S]*?)<\/p>/i);
+  assert.ok(summary && normalize(summary[1]).length >= 30, scene.path + ": source summary");
+  for (const shot of [0, 1, 2]) assert.ok(framingPlan(scenes.indexOf(scene), shot).includes(".feature-summary"));
+}
+assert.equal(visualBudget(180, [48, 24]), 84);
+assert.equal(visualBudget(240, [32, 42]), 142);
+assert.equal(visualBudget(80, [70]), 48);
+const budgetStyle = new Map(), budgetAttrs = new Set();
+const budgetRoot = {
+  clientHeight: 200,
+  style: { removeProperty: (key) => budgetStyle.delete(key), setProperty: (key, value) => budgetStyle.set(key, value) },
+  removeAttribute: (key) => budgetAttrs.delete(key), setAttribute: (key) => budgetAttrs.add(key)
+};
+const budgetVisual = { contains: () => false, querySelector: () => ({ getBoundingClientRect: () => ({ height: 24 }) }) };
+const budgetText = { contains: () => false, getBoundingClientRect: () => ({ height: 52 }) };
+fitPreview({ documentElement: budgetRoot, querySelector: () => budgetVisual, querySelectorAll: () => [budgetVisual, budgetText] });
+assert.equal(budgetStyle.get("--tour-visual-height"), "100px");
+assert.ok(budgetAttrs.has("data-tour-visual-budget"));
+assert.match(source, /white-space:pre-wrap!important;overflow-wrap:anywhere!important;overflow:visible!important/);
+assert.match(source, /\.ld-line-numbers\{display:none!important/);
+assert.match(source, /\.health-flow-response\[data-tour-keep\] code\{white-space:pre-wrap!important;overflow-wrap:anywhere!important/);
+assert.match(source, /\.imitate-stage \.imitate-legend\[data-tour-keep\]\{position:static!important/);
+assert.match(source, /\.ld-export-options\[data-tour-keep\]\{display:flex!important;flex-direction:column/);
+assert.match(css, /\.tour-screen \{ opacity: 1; right: var\(--tour-safe-rail\)/);
+assert.doesNotMatch(css, /\.tour-screen \{ inset: 0 0 64px/);
+assert.match(css, /\.tour-dialog \.tour-stage-toggle svg \{\s*position: absolute;\s*top: \.5rem;\s*right: \.5rem/);
+
 // No stale or external watermark layer can cover controls or capture input.
 const watermark = await readFile(new URL("assets/brand/kingsley-watermark.webp", root));
 assert.equal(watermark.length, 42428);
@@ -413,4 +515,190 @@ for (let time = 0; time < sceneDuration; time += 25) {
 }
 assert.equal(previousPlayer, 1);
 assert.equal(previousShadow, 1);
-console.log("Tour offline checks passed: 29 routes, 7 chapters, 18 locales, 87 cues, deterministic poses and safety guards.");
+
+// The six bridges and the source lens share the same reversible film clock.
+const bridges = new Map([[1, 2550], [9, 1800], [13, 2550], [17, 2550], [20, 2550], [24, 2550]]);
+for (let index = 0; index < 29; index++) {
+  const duration = bridges.get(index);
+  for (const time of [0, 300, 1799, 1800, 2091, 2549, 2550, 11999]) {
+    const state = filmAt(index * sceneDuration + time);
+    const cue = cinemaCue(state);
+    assert.equal(cue.visible, Boolean(duration && time < duration));
+    assert.ok(cue.opacity >= 0 && cue.opacity <= 1);
+    assert.deepEqual(cinemaCue(state), cue, "Reverse and repeated seeks are deterministic");
+    const still = cinemaCue(filmAt(index * sceneDuration + time, true));
+    if (duration) assert.equal(still.t, .72);
+    assert.equal(cameraMotion(filmAt(index * sceneDuration + time, true)), 1);
+    assert.equal(closingOpacity(filmAt(index * sceneDuration + time, true)),
+      index === 0 || (index === 28 && time >= 8000) ? 1 : 0);
+  }
+  if (duration) {
+    assert.equal(cinemaCue(filmAt(index * sceneDuration)).opacity, 1);
+    assert.equal(cinemaCue(filmAt(index * sceneDuration + duration)).opacity, 0);
+  }
+}
+for (const time of [0, 2000, 5500, 6750, 8000, 8999, 9000, 11999]) {
+  const pose = teachMotion(time);
+  assert.equal(pose.step, time < 5500 ? 0 : time < 9000 ? 1 : 2);
+  assert.ok(pose.travel >= 0 && pose.travel <= 1 && pose.jump >= 0 && pose.jump <= 1);
+  assert.equal(teachMotion(time, true).jump, 0);
+}
+assert.equal(teachMotion(5500).travel, .55);
+assert.ok(teachMotion(6750).jump > .99);
+assert.equal(teachMotion(8000).travel, 1);
+assert.equal(teachMotion(9000).step, 2);
+for (const [w, h] of [[320, 200], [568, 150], [844, 320], [1366, 600]]) {
+  const box = { left: 12, top: 12, right: w - 12, bottom: h - 12 };
+  const lens = cameraTransform(w, h, box, 1.025);
+  assert.ok(lens.x <= 0 && lens.x >= w * (1 - lens.scale));
+  assert.ok(lens.y <= 0 && lens.y >= h * (1 - lens.scale));
+  assert.ok(box.left * lens.scale + lens.x >= 4 && box.right * lens.scale + lens.x <= w - 4);
+  assert.ok(box.top * lens.scale + lens.y >= 4 && box.bottom * lens.scale + lens.y <= h - 4);
+}
+assert.deepEqual(cameraTransform(0, 100, null, 1.1), { scale: 1, x: 0, y: 0 });
+assert.deepEqual(cameraTransform(100, 100, { left: 0, top: 0, right: 100, bottom: 100 }, 1.1),
+  { scale: 1, x: 0, y: 0 });
+
+// A nearly full-width or full-height focus must hold at its feasible limit,
+// never snap back to the neutral lens when the requested scale exceeds it.
+for (const box of [
+  { left: 20, right: 980, top: 60, bottom: 540 },
+  { left: 120, right: 800, top: 20, bottom: 580 },
+  { left: 170, right: 970, top: 35, bottom: 550 }
+]) {
+  const limit = Math.min(992 / (box.right - box.left), 592 / (box.bottom - box.top));
+  let previous = cameraTransform(1000, 600, box, 1);
+  for (let i = 1; i <= 14000; i++) {
+    const requested = 1 + (i <= 7000 ? i : 14000 - i) / 100000;
+    const lens = cameraTransform(1000, 600, box, requested);
+    assert.ok(Math.abs(lens.scale - Math.min(requested, limit)) < 1e-9);
+    assert.ok(lens.x <= 1e-8 && lens.x >= 1000 * (1 - lens.scale) - 1e-8);
+    assert.ok(lens.y <= 1e-8 && lens.y >= 600 * (1 - lens.scale) - 1e-8);
+    assert.ok(box.left * lens.scale + lens.x >= 4 - 1e-8 && box.right * lens.scale + lens.x <= 996 + 1e-8);
+    assert.ok(box.top * lens.scale + lens.y >= 4 - 1e-8 && box.bottom * lens.scale + lens.y <= 596 + 1e-8);
+    assert.ok(Math.abs(lens.x - previous.x) < .03 && Math.abs(lens.y - previous.y) < .03 &&
+      Math.abs(lens.scale - previous.scale) < .00002, "Continuous lens through the safe limit");
+    previous = lens;
+  }
+}
+const fullWidth = { left: 20, right: 980, top: 60, bottom: 540 };
+assert.ok(Math.abs(cameraTransform(1000, 600, fullWidth, 1.07).scale - 992 / 960) < 1e-9);
+let previousTeach = null;
+for (let time = 0; time < 12000; time++) {
+  const state = filmAt(9 * sceneDuration + time);
+  const lens = cameraTransform(1000, 600, fullWidth, cameraMotion(state));
+  if (previousTeach) assert.ok(Math.abs(lens.x - previousTeach.x) < .1 &&
+    Math.abs(lens.y - previousTeach.y) < .1, "Teach lens remains continuous");
+  previousTeach = lens;
+  assert.deepEqual(cameraTransform(1000, 600, fullWidth, cameraMotion(filmAt(9 * sceneDuration + time, true))),
+    { scale: 1, x: 0, y: 0 });
+}
+for (const invalid of [null, { ...fullWidth, left: NaN }, { ...fullWidth, right: 1001 },
+  { ...fullWidth, top: 550 }, { ...fullWidth, left: 0 }]) {
+  assert.deepEqual(cameraTransform(1000, 600, invalid, 1.07), { scale: 1, x: 0, y: 0 });
+}
+assert.deepEqual(cameraTransform(1000, 600, fullWidth, Infinity), { scale: 1, x: 0, y: 0 });
+
+// Exercise the artwork against a minimal SVG document without a browser.
+function artDocument() {
+  const make = () => ({ attrs: {}, setAttribute(k, v) { this.attrs[k] = String(v); } });
+  const layer = make(), svg = make();
+  let parts, groups;
+  Object.defineProperty(layer, "innerHTML", { set(html) {
+    parts = [...html.matchAll(/data-part="([^"]+)"/g)].map((m) => ({ ...make(), getAttribute: () => m[1] }));
+    groups = [...html.matchAll(/data-scene="([^"]+)"/g)].map(make);
+  } });
+  svg.querySelectorAll = (selector) => selector === "[data-part]" ? parts : groups;
+  layer.querySelector = () => svg;
+  return { createElement: () => layer, snapshot: () => JSON.stringify([svg.attrs, parts, groups]) };
+}
+const artDoc = artDocument(), layer = createCinema(artDoc);
+for (const [width, height] of [[320, 200], [568, 150], [1280, 600]]) {
+  for (const index of bridges.keys()) {
+    const state = { index, chapter: scenes[index].chapter, time: 1000, t: .4, still: false, width, height };
+    paintCinema(layer, state);
+    const first = artDoc.snapshot();
+    paintCinema(layer, { ...state, t: .9 });
+    paintCinema(layer, state);
+    assert.equal(artDoc.snapshot(), first, "Cinema is reversible without rebuilding");
+  }
+}
+
+// Fake Web Audio only. No context is constructed until explicit enable.
+function fakeAudio(resume = async () => {}) {
+  const log = { starts: [], stops: 0, closes: 0, gains: [], peaks: [], releases: [] };
+  const ctx = {
+    state: "running", currentTime: 2, destination: {},
+    async resume() { await resume(); },
+    async close() { log.closes++; this.state = "closed"; },
+    createOscillator() { return {
+      frequency: { setValueAtTime: (v) => log.gains.push(v) }, connect() {}, disconnect() {},
+      start: (t) => log.starts.push(t), stop: () => log.stops++
+    }; },
+    createGain() { return { gain: { setValueAtTime() {},
+      linearRampToValueAtTime: (v) => log.peaks.push(v),
+      exponentialRampToValueAtTime: (_, t) => log.releases.push(t) },
+      connect() {}, disconnect() {} }; }
+  };
+  return { ctx, log };
+}
+let created = 0;
+const audio = fakeAudio();
+const score = createTourScore({ createContext: () => { created++; return audio.ctx; } });
+score.sync({ position: 850, playing: true });
+assert.equal(created, 0);
+assert.equal(await score.enable(), true);
+assert.equal(created, 1);
+assert.equal(audio.log.starts.length, 0, "Enabling sound never starts playback");
+score.sync({ position: 800, playing: true });
+score.sync({ position: 850, playing: true });
+assert.equal(audio.log.starts.length, 2);
+assert.ok(audio.log.starts[1] > audio.log.starts[0], "The opening rises in two phrases");
+assert.ok(audio.log.peaks.every((peak) => peak <= .03));
+assert.ok(audio.log.peaks.reduce((sum, peak) => sum + peak, 0) <= .075);
+score.sync({ position: 850, playing: true });
+assert.equal(audio.log.starts.length, 2, "Repeated timestamps do not retrigger");
+score.silence();
+assert.ok(audio.log.stops >= 4, "Active voices are stopped on seek or pause");
+score.sync({ position: 4700, playing: true });
+score.sync({ position: 4800, playing: true, seeking: true });
+score.sync({ position: 4900, playing: true });
+assert.equal(audio.log.starts.length, 2, "Seeking does not catch up missed cues");
+score.sync({ position: 8300, playing: true, visible: false });
+score.sync({ position: 8400, playing: true });
+assert.equal(audio.log.starts.length, 2);
+score.disable();
+assert.equal(audio.log.closes, 1);
+assert.equal(score.enabled, false);
+const broken = createTourScore({ createContext: () => { throw new Error("Unsupported"); } });
+assert.equal(await broken.enable(), false);
+assert.equal(broken.enabled, false);
+let finishResume;
+const delayed = fakeAudio(() => new Promise((resolve) => { finishResume = resolve; }));
+const racing = createTourScore({ createContext: () => delayed.ctx });
+const enabling = racing.enable();
+racing.disable();
+finishResume();
+assert.equal(await enabling, false);
+assert.equal(racing.enabled, false);
+assert.equal(delayed.log.closes, 1);
+const fullAudio = fakeAudio(), fullScore = createTourScore({ createContext: () => fullAudio.ctx });
+await fullScore.enable();
+for (let time = 0; time <= 348000; time += 100) fullScore.sync({ position: time, playing: true });
+assert.equal(fullAudio.log.starts.length, 24, "Only the authored beats sound");
+assert.ok(fullAudio.log.peaks.every((peak) => peak > 0 && peak <= .03));
+assert.ok(Math.max(...fullAudio.log.releases) - fullAudio.ctx.currentTime >= .7, "Closing chord has a tail");
+fullScore.disable();
+assert.match(source, /soundButton\.setAttribute\("aria-pressed", "false"\)/);
+assert.match(source, /score\?\.sync\(\{ position, playing/);
+assert.match(source, /function warmNext\(index\)/);
+assert.match(source, /sandbox", "allow-same-origin"/);
+for (const locale of locales) {
+  const tourStrings = strings.messages[locale];
+  assert.ok(tourStrings.filmSound?.trim(), locale + ": film sound");
+  assert.deepEqual(Object.keys(tourStrings).sort(), Object.keys(strings.messages.en).sort());
+}
+assert.equal(copy.messages.en.s01a, "Can a shadow learn your jump?");
+assert.equal(copy.messages.en.s10b, "Move right, then jump.");
+assert.equal(copy.messages.en.s10c, "Interact. Now review all three steps.");
+console.log("Tour offline checks passed: 29 routes, 7 chapters, 18 locales, 87 cues, cinematic geometry, preloading and fake audio.");

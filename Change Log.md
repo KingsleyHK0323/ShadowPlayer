@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Keep the tour's landing target and wordmark within the continuous camera frame. Refit the current source after seeking, caption changes and stage resizing, including while paused. Add adjacent-frame projection and camera lifecycle regressions. <!-- OpenAI-Codex -->
+
+- Shape the tour around a continuous jump, six short visual bridges and subject-specific camera moves. Prepare one isolated preview ahead, refine the player controls and captions, and add an opt-in synthesized score driven by the film clock. Keep sound off by default and stop it during seeking, loading or pause. <!-- OpenAI-Codex -->
+
+- Reserve a safe area beside tour previews for the watermark and playback symbol. Reframe source summaries, editor text, export choices and diagram legends, and attach the retry button only on failure. Add offline checks for these frames and control states. <!-- OpenAI-Codex -->
+
 - Refine the silent tour film with continuous opening motion, compact source-page framing and readable landscape captions. Keep the decorative stage watermark above previews and below controls, and pause at the opening hold if the first preview is still loading. Add offline framing, timing and watermark checks. <!-- OpenAI-Codex -->
 
 - Recast Watch tour as a silent, seekable product film with original opening and closing artwork, localized shot captions, focused synthetic examples and bounded sandbox previews. Add stage playback, drag-to-seek pause and resume, chapter marks, safe page links on failure and reduced-motion key frames. Offline checks cover timing, framing, links and 18 languages. Browser behavior requires hosted verification. <!-- OpenAI-Codex -->
