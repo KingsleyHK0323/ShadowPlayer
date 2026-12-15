@@ -959,3 +959,227 @@ def summarize_frame_changes(
 # Signature: OpenAI-Codex_beta_reading
 # Signature: OpenAI-Codex_beta_vision_bounds
 # Signature: OpenAI-Codex
+
+
+# Numeric history keeps only keyed field identifiers and bounded numeric facts.
+from collections import Counter
+from dataclasses import field
+import hashlib
+import hmac
+import secrets
+
+
+@dataclass(frozen=True, slots=True)
+class NumericReadingDifference:
+    index: int
+    field_name: str | None
+    unit: str | None
+    previous: Decimal | None
+    current: Decimal | None
+    difference: Decimal | None
+    status: str
+
+
+@dataclass(frozen=True, slots=True)
+class NumericReadingHistory:
+    previous_frame: int | None
+    current_frame: int
+    previous_ms: int | None
+    current_ms: int
+    rows: tuple[NumericReadingDifference, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _NumericReadingPoint:
+    key: bytes = field(repr=False)
+    box: PixelBox
+    unit: str | None
+    value: Decimal = field(repr=False)
+
+
+def _history_unit(value):
+    if value in ("HP", "FPS"):
+        value = value.lower()
+    if value != "%" and not (value.isascii() and value.isalpha() and value.islower()):
+        return None
+    return _numeric_unit(value)
+
+
+def _history_number(value):
+    if type(value) is int:
+        if value.bit_length() > 40:
+            return None
+        value = str(value)
+    elif type(value) is float:
+        if not math.isfinite(value):
+            return None
+        value = repr(value)
+    elif type(value) is not str:
+        return None
+    if len(value) > 64:
+        return None
+    value = value.strip().replace("−", "-")
+    match = re.fullmatch(r"([+-]?(?:0|[1-9][0-9]{0,11})(?:\.[0-9]{1,6})?)(?:\s*([A-Za-z]+|%))?", value)
+    if not match:
+        return None
+    suffix = match.group(2)
+    unit = _history_unit(suffix) if suffix else None
+    if suffix and unit is None:
+        return None
+    number = Decimal(match.group(1))
+    return (Decimal(0) if number == 0 else number), unit
+
+
+def _history_field(row):
+    text = getattr(row, "text", None)
+    if type(text) is not str or len(text) > 80:
+        return None
+    if any(c.isnumeric() and c not in "0123456789" for c in text):
+        return None
+    text = unicodedata.normalize("NFC", text).strip()
+    parts = re.split(r"\s*[:=]\s*", text)
+    if len(parts) > 2:
+        return None
+    name = parts[0].strip()
+    unit = None
+    suffix = re.fullmatch(r"(.+?)\s*\(([A-Za-z]+|%)\)", name)
+    if suffix:
+        name, raw_unit = suffix.groups()
+        unit = _history_unit(raw_unit)
+        if unit is None:
+            return None
+    name = " ".join(name.split())
+    if not 1 <= len(name) <= 32 or any(
+            not (c.isalpha() or unicodedata.category(c).startswith("M") or c == " ")
+            for c in name):
+        return None
+    parsed = []
+    if len(parts) == 2:
+        parsed.append(_history_number(parts[1]))
+    value = getattr(row, "value", None)
+    if value is not None:
+        parsed.append(_history_number(value))
+    if not parsed or any(item is None for item in parsed):
+        return name, None
+    numbers = {number for number, _ in parsed}
+    units = {value_unit for _, value_unit in parsed if value_unit is not None}
+    if unit is not None:
+        units.add(unit)
+    if len(numbers) != 1 or len(units) > 1:
+        return name, None
+    return name, (parsed[0][0], next(iter(units), None))
+
+
+def _history_overlap(a, b):
+    intersection = max(0, min(a[2], b[2]) - max(a[0], b[0])) * max(
+        0, min(a[3], b[3]) - max(a[1], b[1]))
+    union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - intersection
+    return union > 0 and intersection * 10 >= union * 9
+
+
+class StaleNumericReading(ValueError):
+    """A late reading cannot replace the newest confirmed baseline."""
+
+
+class NumericReadingSession:
+    """Compare two explicitly approved readings without retaining recognized text."""
+
+    def __init__(self):
+        self.clear()
+
+    def clear(self):
+        self._key = None
+        self._scope = None
+        self._points = ()
+        self._frame = self._time = None
+
+    def _digest(self, domain, value):
+        return hmac.digest(self._key, domain + value.encode("utf-8"), hashlib.sha256)
+
+    def review(self, text_rows, verification, *, scope, frame_id, captured_at_ms, is_current):
+        """Use verified text only. A failed currentness check destroys the baseline."""
+        try:
+            if (is_current() is not True or not isinstance(verification, ScopeReadingVerification)
+                    or type(frame_id) is not int or frame_id < 0
+                    or type(captured_at_ms) is not int or captured_at_ms < 0
+                    or type(scope) is not tuple or len(repr(scope)) > 8192
+                    or not isinstance(text_rows, (tuple, list)) or len(text_rows) > 32):
+                raise ValueError("The reading is no longer available")
+            if self._key is None:
+                self._key = secrets.token_bytes(32)
+            scope_digest = self._digest(b"scope\0", repr(scope))
+            same_scope = self._scope == scope_digest
+            if same_scope and self._frame is not None and (
+                    frame_id <= self._frame or captured_at_ms <= self._time):
+                if is_current() is not True:
+                    raise ValueError("The reading is no longer available")
+                raise StaleNumericReading("A newer reading is already available")
+            newer = (self._frame is not None and frame_id > self._frame
+                     and captured_at_ms > self._time
+                     and captured_at_ms - self._time <= 30_000)
+            comparable = same_scope and newer
+            old_points = self._points if comparable else ()
+            old_frame = self._frame if comparable else None
+            old_time = self._time if comparable else None
+            candidates = []
+            observations = [o for o in verification.observations if o.kind == "text"]
+            if len(observations) != len(text_rows) or len(observations) > 32:
+                raise ValueError("The reading is no longer available")
+            for i, (row, obs) in enumerate(zip(text_rows, observations)):
+                if obs.index != i:
+                    raise ValueError("The reading is no longer available")
+                parsed = _history_field(row)
+                key = self._digest(b"field\0", parsed[0].casefold()) if parsed else None
+                value = parsed[1] if parsed else None
+                valid = (obs.adoptable is True and not obs.reasons and not verification.conflicts
+                         and obs.confidence >= SCOPE_EVIDENCE_THRESHOLD and value is not None)
+                candidates.append((i, parsed[0] if parsed else None, key, value, obs.source_box, valid))
+            counts = Counter(item[2] for item in candidates if item[2] is not None)
+            points = tuple(_NumericReadingPoint(key, box, value[1], value[0])
+                           for _, _, key, value, box, valid in candidates
+                           if valid and counts[key] == 1)
+            results = []
+            for i, name, key, value, box, valid in candidates:
+                if not valid or counts[key] != 1:
+                    results.append(NumericReadingDifference(i, None, None, None, None, None, "unconfirmed"))
+                    continue
+                matches = [p for p in old_points if p.key == key]
+                match = matches[0] if len(matches) == 1 else None
+                if match is None or match.unit != value[1] or not _history_overlap(match.box, box):
+                    results.append(NumericReadingDifference(
+                        i, name, value[1], None, value[0], None,
+                        "needs earlier matching reading" if comparable else "needs a later frame"))
+                else:
+                    results.append(NumericReadingDifference(
+                        i, name, value[1], match.value, value[0], value[0] - match.value, "compared"))
+            if is_current() is not True:
+                raise ValueError("The reading is no longer available")
+            self._scope, self._points = scope_digest, points
+            self._frame, self._time = frame_id, captured_at_ms
+            return NumericReadingHistory(old_frame, frame_id, old_time, captured_at_ms, tuple(results))
+        except StaleNumericReading:
+            raise
+        except Exception:
+            self.clear()
+            raise ValueError("The reading is no longer available") from None
+
+
+def format_numeric_reading_history(history):
+    """Format only validated current field names and numeric facts for local review."""
+    lines = ["Local numeric comparison · confirmed readings only"]
+    if history.previous_frame is None:
+        lines.append("A later confirmed frame is needed for comparison.")
+    else:
+        lines.append(f"Frames {history.previous_frame} → {history.current_frame} · "
+                     f"capture time {history.previous_ms} → {history.current_ms} ms")
+    for row in history.rows:
+        if row.status == "compared":
+            unit = f" {row.unit}" if row.unit else ""
+            lines.append(f"{row.field_name} · {row.previous:f} → {row.current:f}{unit} "
+                         f"· difference {row.difference:+f}{unit}")
+        else:
+            lines.append(f"Text observation {row.index + 1} · {row.status}.")
+    if not history.rows:
+        lines.append("No text observations were available.")
+    lines.append("Values are model-reported and may be incorrect. No action was taken.")
+    return "\n".join(lines)

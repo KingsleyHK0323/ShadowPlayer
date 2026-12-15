@@ -1,5 +1,11 @@
 # Change Log
 
+## 2026-12-15 — Confirmed numeric reading comparison (#35 B40, development code only)
+
+- Add an opt-in local comparison of two separately confirmed region readings. Show matching values, differences and capture times.
+- Require the same authorized scope, a unique field and unit, matching location and increasing capture order within 30 seconds. Recognize the explicit uppercase units HP and FPS.
+- Discard temporary comparison data on scope or permission changes. Keep unknown and conflicting readings unconfirmed. Synthetic tests do not establish live OCR accuracy. <!-- OpenAI-Codex -->
+
 ## 2026-12-15 — Screen review label history (#35 B39, development code only)
 
 - Show the earlier and later supported labels for each selected project with frame numbers and capture clock times.

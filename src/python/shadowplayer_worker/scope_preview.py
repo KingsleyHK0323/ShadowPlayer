@@ -4670,8 +4670,9 @@ def main(argv=None, *, _dpi_context_active=False):
         )
         from .temporal_imitation import TemporalImitation
         from .scope_reading import (
-            ScopeMaskIntersectionError, prepare_masked_png,
-            summarize_frame_changes, verify_scope_reading, verify_signal_review_evidence,
+            NumericReadingSession, ScopeMaskIntersectionError, StaleNumericReading,
+            format_numeric_reading_history,
+            prepare_masked_png, summarize_frame_changes, verify_scope_reading, verify_signal_review_evidence,
         )
         from .bar_measurement import (
             BarRefusal, calibrate as calibrate_bar,
@@ -4739,8 +4740,9 @@ def main(argv=None, *, _dpi_context_active=False):
         )
         from temporal_imitation import TemporalImitation
         from scope_reading import (
-            ScopeMaskIntersectionError, prepare_masked_png,
-            summarize_frame_changes, verify_scope_reading, verify_signal_review_evidence,
+            NumericReadingSession, ScopeMaskIntersectionError, StaleNumericReading,
+            format_numeric_reading_history,
+            prepare_masked_png, summarize_frame_changes, verify_scope_reading, verify_signal_review_evidence,
         )
         from bar_measurement import (
             BarRefusal, calibrate as calibrate_bar,
@@ -5416,6 +5418,8 @@ def main(argv=None, *, _dpi_context_active=False):
     toolbar_top.pack(fill="x", pady=(0, 4))
     toolbar_bottom = ttk.Frame(center, style="Panel.TFrame")
     toolbar_bottom.pack(fill="x", pady=(0, 4))
+    numeric_reading_opt_in = tk.BooleanVar(value=False)
+    numeric_history_text = tk.StringVar(value="")
     vision_scope_reviewed = tk.BooleanVar(value=False)
     vision_scope_review_check = ttk.Checkbutton(
         toolbar_bottom,
@@ -5608,6 +5612,10 @@ def main(argv=None, *, _dpi_context_active=False):
         command=lambda: inspect_with_ai("scope_reading"), state="disabled",
     )
     ai_read_button.pack(fill="x", pady=2)
+    ttk.Checkbutton(
+        ai_toolbar_top, text="Compare confirmed numeric readings locally",
+        variable=numeric_reading_opt_in,
+    ).pack(anchor="w", pady=2)
     ai_accept_button = ttk.Button(ai_toolbar_bottom, text="Accept training label…",
                                   command=lambda: review_ai(True), state="disabled")
     ai_accept_button.pack(side="left", expand=True, fill="x", padx=(0, 2), pady=2)
@@ -5636,6 +5644,10 @@ def main(argv=None, *, _dpi_context_active=False):
         command=lambda: inspect_with_ai("scope_reading"), state="disabled",
     )
     ai_page_read_button.pack(side="left", padx=5)
+    ttk.Checkbutton(
+        ai_content, text="Compare confirmed numeric readings locally",
+        variable=numeric_reading_opt_in,
+    ).pack(anchor="w", pady=(0, 4), before=ai_page_toolbar)
     ai_page_vision_check = ttk.Checkbutton(
         ai_page_toolbar,
         text="Reviewed selected image and blacked-out exclusions; allow one vision request",
@@ -5685,10 +5697,13 @@ def main(argv=None, *, _dpi_context_active=False):
 
     def sync_ai_detail(*_args):
         text = ai_text.get() or "No AI result. Configure a provider and explicitly confirm each request."
+        if numeric_history_text.get():
+            text += "\n\n" + numeric_history_text.get()
         replace_text_contents(ai_detail_text, text)
         replace_text_contents(ai_result_text, text)
 
     ai_text.trace_add("write", sync_ai_detail)
+    numeric_history_text.trace_add("write", sync_ai_detail)
     sync_ai_detail()
 
     footer = ttk.Frame(monitor_content, style="Panel.TFrame", padding=(12, 8))
@@ -6180,9 +6195,60 @@ def main(argv=None, *, _dpi_context_active=False):
     session = AnalysisSession()
     ai_send_gate = OneShotSendGate()
     ai_review_epoch = ReviewEpoch()
-    vision_review_trace = vision_scope_reviewed.trace_add(
-        "write", lambda *_args: ai_review_epoch.invalidate(),
-    )
+    numeric_reading_session = NumericReadingSession()
+    numeric_reading_revision = [0]
+    numeric_reading_ticket = [None]
+    numeric_reading_expiry = [None]
+
+    def clear_numeric_reading():
+        numeric_reading_revision[0] += 1
+        if numeric_reading_expiry[0] is not None:
+            try:
+                root.after_cancel(numeric_reading_expiry[0][0])
+            except Exception:
+                pass
+            numeric_reading_expiry[0] = None
+        numeric_reading_ticket[0] = None
+        numeric_reading_session.clear()
+        numeric_history_text.set("")
+
+    def schedule_numeric_reading_expiry(token):
+        previous = numeric_reading_expiry[0]
+        if previous is not None:
+            root.after_cancel(previous[0])
+        numeric_reading_expiry[0] = None
+
+        def expire():
+            if numeric_reading_expiry[0] is not None and numeric_reading_expiry[0][1] == token:
+                numeric_reading_expiry[0] = None
+                clear_numeric_reading()
+
+        timer = root.after(30_000, expire)
+        numeric_reading_expiry[0] = (timer, token)
+
+    def discard_numeric_reading_request(token):
+        if numeric_reading_ticket[0] is not None and numeric_reading_ticket[0][0] == token:
+            clear_numeric_reading()
+
+    def numeric_opt_in_changed(*_args):
+        clear_numeric_reading()
+        ai_review_epoch.invalidate()
+
+    numeric_review_trace = numeric_reading_opt_in.trace_add("write", numeric_opt_in_changed)
+    vision_review_consuming = [False]
+
+    def vision_review_changed(*_args):
+        if not vision_review_consuming[0]:
+            ai_review_epoch.invalidate()
+
+    def consume_vision_review():
+        vision_review_consuming[0] = True
+        try:
+            vision_scope_reviewed.set(False)
+        finally:
+            vision_review_consuming[0] = False
+
+    vision_review_trace = vision_scope_reviewed.trace_add("write", vision_review_changed)
     ai_config = None
     ai_model_selections = {}
     ai_model_history = {}
@@ -8754,6 +8820,9 @@ def main(argv=None, *, _dpi_context_active=False):
         update_export_button()
 
     def invalidate_analysis():
+        if numeric_reading_ticket[0] is not None:
+            clear_numeric_reading()
+        numeric_history_text.set("")
         nonlocal ai_location_context
         ai_review_epoch.invalidate()
         clear_location_preview()
@@ -11760,6 +11829,7 @@ def main(argv=None, *, _dpi_context_active=False):
             export_review_epoch[0] += 1
         clear_location_preview()
         previous_page = active_page
+        clear_numeric_reading()
         ai_review_epoch.invalidate()
         if previous_page == "monitor" and page != "monitor":
             stop_active_practice("page", close_window=True)
@@ -12173,7 +12243,9 @@ def main(argv=None, *, _dpi_context_active=False):
         else:
             home_feedback.set("The recent project was not loaded. Preview remains paused.")
 
-    def clear_reading_baseline(*, invalidate_pending=True):
+    def clear_reading_baseline(*, invalidate_pending=True, preserve_numeric=False):
+        if not preserve_numeric:
+            clear_numeric_reading()
         nonlocal reading_baseline, reading_baseline_scope
         nonlocal reading_baseline_frame_id, reading_baseline_captured_at_ms
         nonlocal reading_baseline_revision
@@ -13930,6 +14002,7 @@ def main(argv=None, *, _dpi_context_active=False):
 
         def invalidate_config_edit(message, *, clear_key=False):
             nonlocal ai_config
+            clear_numeric_reading()
             if clear_key:
                 last_api_key[0] = ""
                 api_key.set("")
@@ -14141,11 +14214,14 @@ def main(argv=None, *, _dpi_context_active=False):
         ))
         update_ai_buttons()
 
-    def finish_ai_request(mailbox):
+    def finish_ai_request(mailbox, *, delivered=False):
         nonlocal ai_active_mailbox, ai_worker_busy, ai_worker_token
         nonlocal ai_worker_after, ai_worker_scope
         if ai_active_mailbox is not mailbox:
             return False
+        if not delivered and numeric_reading_ticket[0] is not None:
+            if numeric_reading_ticket[0][0] == mailbox.request_token:
+                clear_numeric_reading()
         ai_review_epoch.invalidate()
         mailbox.cancel()
         ai_active_mailbox = None
@@ -14195,10 +14271,12 @@ def main(argv=None, *, _dpi_context_active=False):
         if token != request_token or ai_active_mailbox is not mailbox:
             return
         request_scope = ai_worker_scope
-        if not finish_ai_request(mailbox):
+        if not finish_ai_request(mailbox, delivered=True):
+            discard_numeric_reading_request(request_token)
             return
         if request_scope is None:
             clear("AI result discarded because its authorized source snapshot expired.")
+            discard_numeric_reading_request(request_token)
             return
         (request_target, request_source, request_frame, request_rect,
          request_source_size, request_frame_size, request_masks, request_config,
@@ -14214,10 +14292,12 @@ def main(argv=None, *, _dpi_context_active=False):
                 tuple(source_size) if source_size is not None else None, request_source_size,
                 tuple(vision_masks), request_masks, ai_config, request_config):
             clear("AI result discarded because foreground, source, or request scope changed.")
+            discard_numeric_reading_request(request_token)
             return
         if (visual_frame_id != request_frame_id
                 or visual_frame_captured_at_ms != request_frame_captured_at_ms):
             clear("AI result discarded because its captured frame is no longer current.")
+            discard_numeric_reading_request(request_token)
             return
         if (request_purpose == "scope_reading"
                 and request_baseline_revision != reading_baseline_revision):
@@ -14230,6 +14310,7 @@ def main(argv=None, *, _dpi_context_active=False):
             ai_text.set("AI request failed closed: " + safe_error)
             status.set("No suggestion was applied. Check configuration and the selected image.")
             update_ai_buttons()
+            discard_numeric_reading_request(request_token)
             return
         if result is not None:
             configured_secrets = (request_config.api_key,) if request_config.api_key else ()
@@ -14241,6 +14322,7 @@ def main(argv=None, *, _dpi_context_active=False):
                 ai_text.set("AI response contained configured sensitive data; no result was shown or applied.")
                 status.set("The response was rejected before it could be displayed or reviewed.")
                 update_ai_buttons()
+                discard_numeric_reading_request(request_token)
                 return
         verification = None
         signal_evidence = None
@@ -14280,6 +14362,7 @@ def main(argv=None, *, _dpi_context_active=False):
                 )
                 status.set("No masked or mixed-boundary model text was displayed or saved. No automatic retry occurred.")
                 update_ai_buttons()
+                discard_numeric_reading_request(request_token)
                 return
             except Exception:
                 ai_inspection = ai_observation = None
@@ -14292,6 +14375,7 @@ def main(argv=None, *, _dpi_context_active=False):
                 )
                 status.set("No unverified visual content was displayed or saved. No automatic retry occurred.")
                 update_ai_buttons()
+                discard_numeric_reading_request(request_token)
                 return
         elif request_config.modality == "vision":
             ai_inspection = ai_observation = None
@@ -14301,6 +14385,7 @@ def main(argv=None, *, _dpi_context_active=False):
             ai_text.set("No visual result was returned. The selected area remains unknown and requires manual review.")
             status.set("No result was applied or retried.")
             update_ai_buttons()
+            discard_numeric_reading_request(request_token)
             return
         ai_inspection, ai_observation = result, observation
         ai_visual_verification = verification
@@ -14343,9 +14428,54 @@ def main(argv=None, *, _dpi_context_active=False):
                     update_ai_buttons()
                 except Exception:
                     pass
+            discard_numeric_reading_request(request_token)
             return
         if ai_result_request_token != request_token:
+            discard_numeric_reading_request(request_token)
             return
+        ticket = numeric_reading_ticket[0]
+        if ticket is not None and ticket[0] == request_token:
+            def numeric_is_current():
+                return (
+                    numeric_reading_ticket[0] == ticket and numeric_reading_opt_in.get() is True
+                    and numeric_reading_revision[0] == ticket[1]
+                    and visual_scope_generation == ticket[2] and active_page == ticket[3]
+                    and ai_result_request_token == request_token and ai_config is request_config
+                    and visual_frame_id == request_frame_id
+                    and visual_frame_captured_at_ms == request_frame_captured_at_ms
+                    and current_reading_scope_key() == request_numeric_scope
+                    and ai_result_scope_is_current(
+                        session, scope_generation, api, request_target, target,
+                        request_source, source_label, frame, request_frame,
+                        tuple(source_rect) if source_rect is not None else None, request_rect,
+                        tuple(source_size) if source_size is not None else None, request_source_size,
+                        tuple(vision_masks), request_masks, ai_config, request_config,
+                    )
+                )
+
+            request_numeric_scope = current_reading_scope_key()
+            try:
+                if request_purpose != "scope_reading" or verification is None or not numeric_is_current():
+                    raise ValueError("Reading unavailable")
+                history = numeric_reading_session.review(
+                    text_rows, verification,
+                    scope=(request_numeric_scope, ticket[2], ticket[3], id(request_config)),
+                    frame_id=request_frame_id, captured_at_ms=request_frame_captured_at_ms,
+                    is_current=numeric_is_current,
+                )
+                rendered = format_numeric_reading_history(history)
+                if _contains_configured_secret(rendered, configured_secrets) or not numeric_is_current():
+                    raise ValueError("Reading unavailable")
+                schedule_numeric_reading_expiry(request_token)
+                numeric_history_text.set(rendered)
+                numeric_reading_ticket[0] = None
+            except StaleNumericReading:
+                if numeric_reading_ticket[0] == ticket:
+                    numeric_reading_ticket[0] = None
+                numeric_history_text.set("This reading is older than the latest confirmed reading. The newer baseline was kept.")
+            except Exception:
+                discard_numeric_reading_request(request_token)
+                numeric_history_text.set("Local numeric comparison is unavailable. Review a new frame to start again.")
         if (verification is not None and active_page == result_page
                 and ai_result_scope_is_current(
                     session, scope_generation, api, request_target, target,
@@ -14444,9 +14574,10 @@ def main(argv=None, *, _dpi_context_active=False):
         request_change_summary = None
         scope_key = current_reading_scope_key()
         if purpose == "scope_reading":
-            if (local_change_reference is not None
-                    or (reading_baseline is not None and reading_baseline_scope != scope_key)):
+            if reading_baseline is not None and reading_baseline_scope != scope_key:
                 clear_reading_baseline()
+            elif local_change_reference is not None:
+                clear_reading_baseline(preserve_numeric=True)
         request_baseline_revision = reading_baseline_revision
         request_had_manual_reference = local_change_reference is not None
         request_baseline_frame_id = None
@@ -14463,6 +14594,12 @@ def main(argv=None, *, _dpi_context_active=False):
                 request_baseline_captured_at_ms = reading_baseline_captured_at_ms
         ai_request_serial += 1
         request_token = ai_request_serial
+        if purpose == "scope_reading" and numeric_reading_opt_in.get() is True:
+            numeric_reading_ticket[0] = (
+                request_token, numeric_reading_revision[0], request_scope_generation, request_page,
+            )
+        else:
+            clear_numeric_reading()
         mailbox = AIRequestMailbox(request_token)
         ai_active_mailbox = mailbox
         review_ticket = ai_review_epoch.begin()
@@ -14805,9 +14942,10 @@ def main(argv=None, *, _dpi_context_active=False):
                 clear_reading_baseline(invalidate_pending=False)
         if request_config.modality == "vision":
             try:
-                vision_scope_reviewed.set(False)
+                consume_vision_review()
             except Exception:
-                pass
+                clear_numeric_reading()
+                ai_review_epoch.invalidate()
         try:
             update_ai_buttons()
         except Exception:
@@ -16165,6 +16303,7 @@ def main(argv=None, *, _dpi_context_active=False):
             imitate_controller.stop("Application closed; Imitate session stopped.")
         clear("Application closed.")
         try:
+            numeric_reading_opt_in.trace_remove("write", numeric_review_trace)
             vision_scope_reviewed.trace_remove("write", vision_review_trace)
         except tk.TclError:
             pass

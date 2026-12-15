@@ -4474,14 +4474,34 @@ class ScopeTests(unittest.TestCase):
                         reading_baseline_captured_at_ms=None, preview_running=False,
                         current_reading_scope_key=lambda: ("synthetic",),
                         status=Mock(), ai_text=Mock(), analysis_text=Mock(), update_ai_buttons=Mock(),
+                        numeric_reading_opt_in=SimpleNamespace(get=lambda: False),
+                        numeric_reading_ticket=[None], numeric_reading_revision=[0],
+                        clear_numeric_reading=Mock(), discard_numeric_reading_request=Mock(),
+                        consume_vision_review=Mock(),
                         clear_location_preview=Mock(), refresh_ai_location_choices=Mock(),
                         root=SimpleNamespace(after=lambda *_a: "timer", after_cancel=lambda *_a: None),
                         authorized_source_is_current=lambda *_a: True, clear=Mock(),
                         Thread=Scheduled, MultimodalClient=lambda config: MultimodalClient(config, transport),
                         analyze_retained_scope=lambda *_a: SimpleNamespace(dx=2, dy=8),
                     )
+                    manual_history = purpose == "scope_reading" and decision == "send"
+                    if manual_history:
+                        from shadowplayer_worker.scope_reading import NumericReadingSession, verify_scope_reading
+                        history = NumericReadingSession()
+                        row = SimpleNamespace(text="Health: 80%", value=80, language="en",
+                                              confidence=.9, bounds=(.1, .1, .2, .2))
+                        verified = verify_scope_reading((row,), (), source_size=(480, 300), png_size=(480, 300))
+                        history.review((row,), verified, scope=("synthetic",), frame_id=1,
+                                       captured_at_ms=10, is_current=lambda: True)
+                        env.update(
+                            numeric_reading_session=history, numeric_reading_opt_in=SimpleNamespace(get=lambda: True),
+                            numeric_history_text=SimpleNamespace(set=Mock()), local_change_reference=object(),
+                        )
+                        extra = [standalone("clear_numeric_reading"), standalone("clear_reading_baseline")]
+                    else:
+                        extra = []
                     module = ast.fix_missing_locations(ast.Module(
-                        body=[standalone("finish_ai_request"), standalone("inspect_with_ai")],
+                        body=extra + [standalone("finish_ai_request"), standalone("inspect_with_ai")],
                         type_ignores=[],
                     ))
                     exec(compile(module, str(path), "exec"), env)
@@ -4512,6 +4532,13 @@ class ScopeTests(unittest.TestCase):
                     self.assertEqual(len(sent), int(decision in ("send", "reenter")))
                     if sent:
                         self.assertEqual(hashlib.sha256(sent[0]).hexdigest(), env["reviewed_digest"])
+                    if manual_history:
+                        self.assertEqual(history._frame, 1)
+                        row.value, row.text = 75, "Health: 75%"
+                        verified = verify_scope_reading((row,), (), source_size=(480, 300), png_size=(480, 300))
+                        result = history.review((row,), verified, scope=("synthetic",), frame_id=2,
+                                                captured_at_ms=20, is_current=lambda: True)
+                        self.assertEqual(result.rows[0].difference, -5)
                     if Image:
                         image.close()
 
@@ -4581,7 +4608,8 @@ class ScopeTests(unittest.TestCase):
             authorized_source_is_current=lambda *_: True,
             PlayStyle=object, ReviewLedger=object, add_accepted_action_label=object,
             can_append_reviewed_ai_example=object, append_reviewed_ai_example=object,
-            append_log_event=Mock(),
+            append_log_event=Mock(), numeric_reading_ticket=[None],
+            discard_numeric_reading_request=Mock(),
         )
         module = ast.fix_missing_locations(ast.Module(
             body=[standalone(name) for name in ("finish_ai_request", "current_signal_evidence", "poll_ai", "review_ai")],
@@ -4603,6 +4631,109 @@ class ScopeTests(unittest.TestCase):
             self.assertTrue(env["ai_reviewed"])
             env["review_ai"](True)
             candidate.assert_called_once()
+
+        # Confirmed scope reads compare locally without accepting a training label.
+        from shadowplayer_worker.scope_reading import (
+            NumericReadingSession, StaleNumericReading, format_numeric_reading_history,
+        )
+        env.update(
+            NumericReadingSession=NumericReadingSession, StaleNumericReading=StaleNumericReading,
+            format_numeric_reading_history=format_numeric_reading_history,
+            numeric_reading_session=NumericReadingSession(), numeric_reading_revision=[0],
+            numeric_reading_ticket=[None], numeric_reading_expiry=[None],
+            numeric_history_text=SimpleNamespace(set=Mock()), root=SimpleNamespace(
+                after=Mock(return_value="timer"), after_cancel=Mock()),
+            numeric_reading_opt_in=SimpleNamespace(get=lambda: True),
+            current_reading_scope_key=lambda: ("same authorized scope",),
+            reading_baseline_revision=0, reading_baseline=None, reading_baseline_scope=None,
+            reading_baseline_frame_id=None, reading_baseline_captured_at_ms=None,
+            local_change_reference=object(),
+        )
+        helpers = ast.fix_missing_locations(ast.Module(
+            body=[standalone(name) for name in ("clear_numeric_reading", "discard_numeric_reading_request",
+                                                "clear_reading_baseline", "schedule_numeric_reading_expiry")],
+            type_ignores=[],
+        ))
+        exec(compile(helpers, str(path), "exec"), env)
+        with patch.object(scope_module, "authorized_source_is_current", return_value=True):
+            for token, frame_id, value in ((8, 2, 5), (9, 3, 8)):
+                env["clear_reading_baseline"](preserve_numeric=True)
+                reading = InspectionResult(
+                    (TextObservation("Score", "en", .9, (.1, .1, .2, .2), value),),
+                    (), None, "scope_reading",
+                )
+                current_scope = list(scope)
+                current_scope[8] = "scope_reading"
+                current_scope[12:15] = [frame_id, frame_id * 10, env["reading_baseline_revision"]]
+                current_scope[17:19] = [None, None]
+                box = scope_module.AIRequestMailbox(token)
+                self.assertTrue(box.claim_worker())
+                self.assertTrue(box.publish((token, reading, None, None)))
+                env.update(ai_active_mailbox=box, ai_worker_token=token, ai_worker_busy=True,
+                           ai_worker_scope=tuple(current_scope), visual_frame_id=frame_id,
+                           visual_frame_captured_at_ms=frame_id * 10)
+                env["numeric_reading_ticket"][0] = (token, 0, 2, "monitor")
+                env["poll_ai"](box, 1, env["ai_review_epoch"].begin())
+                self.assertIsNone(env["numeric_reading_ticket"][0])
+            shown = env["numeric_history_text"].set.call_args.args[0]
+            self.assertIn("5 → 8", shown)
+            self.assertIn("difference +3", shown)
+            self.assertIsNone(env["ai_signal_binding"])
+            env["clear_reading_baseline"]()
+            self.assertIsNone(env["numeric_reading_session"]._frame)
+
+    def test_numeric_opt_in_and_consumed_vision_consent_are_separate(self):
+        # OpenAI-Codex
+        from shadowplayer_worker.ai_request_preview import ReviewEpoch
+        from shadowplayer_worker.scope_reading import NumericReadingSession
+        path = Path(__file__).resolve().parents[2] / "src/python/shadowplayer_worker/scope_preview.py"
+        main = next(n for n in ast.parse(path.read_text(encoding="utf-8")).body
+                    if isinstance(n, ast.FunctionDef) and n.name == "main")
+        names = ("clear_numeric_reading", "numeric_opt_in_changed", "schedule_numeric_reading_expiry",
+                 "vision_review_changed", "consume_vision_review")
+        functions = [n for n in main.body if isinstance(n, ast.FunctionDef) and n.name in names]
+        self.assertEqual(len(functions), len(names))
+
+        class Variable:
+            def __init__(self):
+                self.callback = lambda: None
+                self.value = True
+
+            def set(self, value):
+                self.value = value
+                self.callback()
+
+        consent = Variable()
+        epoch = ReviewEpoch()
+        history = NumericReadingSession()
+        history._frame = 10
+        env = dict(vision_scope_reviewed=consent, vision_review_consuming=[False],
+                   ai_review_epoch=epoch, numeric_reading_session=history,
+                   numeric_reading_revision=[0], numeric_reading_ticket=[(7, 0, 1, "monitor")],
+                   numeric_reading_expiry=[None], root=SimpleNamespace(after=Mock(side_effect=["a", "b"]),
+                   after_cancel=Mock()), numeric_history_text=SimpleNamespace(set=Mock()))
+        exec(compile(ast.fix_missing_locations(ast.Module(body=functions, type_ignores=[])),
+                     str(path), "exec"), env)
+        consent.callback = env["vision_review_changed"]
+        ticket = epoch.begin()
+        env["consume_vision_review"]()
+        self.assertFalse(consent.value)
+        self.assertTrue(epoch.current(ticket))
+        consent.set(True)
+        self.assertFalse(epoch.current(ticket))
+        env["schedule_numeric_reading_expiry"](7)
+        old_expiry = env["root"].after.call_args.args[1]
+        env["schedule_numeric_reading_expiry"](8)
+        new_expiry = env["root"].after.call_args.args[1]
+        old_expiry()
+        self.assertEqual(history._frame, 10)
+        new_expiry()
+        self.assertIsNone(history._frame)
+        ticket = epoch.begin()
+        env["numeric_opt_in_changed"]()
+        self.assertFalse(epoch.current(ticket))
+        self.assertIsNone(history._frame)
+        self.assertIsNone(env["numeric_reading_ticket"][0])
 
     def test_ai_key_manager_model_choices_are_session_scoped_and_explicit(self):
         from shadowplayer_worker.ai_assist import (
@@ -4692,7 +4823,8 @@ class ScopeTests(unittest.TestCase):
             ProviderConfig=ProviderConfig, ProviderError=ProviderError, provider_defaults=provider_defaults,
             default_model_selection=default_model_selection, model_selection_display=model_selection_display,
             model_selection_value=model_selection_value, provider_supports_vision=provider_supports_vision,
-            invalidate_analysis=Mock(), ai_config_label=FakeVar(), status=FakeVar(),
+            invalidate_analysis=Mock(), clear_numeric_reading=Mock(),
+            ai_config_label=FakeVar(), status=FakeVar(),
             messagebox=SimpleNamespace(showerror=Mock()),
         )
         factory = ast.parse(

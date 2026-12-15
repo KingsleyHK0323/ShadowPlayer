@@ -680,6 +680,134 @@ class ScopeReadingTests(unittest.TestCase):
         after.close()
 
 
+
+
+class NumericReadingHistoryTests(unittest.TestCase):
+    # OpenAI-Codex
+    def setUp(self):
+        from shadowplayer_worker.scope_reading import NumericReadingSession
+        self.session = NumericReadingSession()
+
+    def read(self, rows, frame, ms, scope=("scope",), current=lambda: True):
+        verified = verify_scope_reading(rows, (), source_size=(100, 100), png_size=(100, 100))
+        return self.session.review(rows, verified, scope=scope, frame_id=frame,
+                                   captured_at_ms=ms, is_current=current)
+
+    @staticmethod
+    def row(name="Score", value=0, confidence=.9, bounds=(.1, .1, .2, .2)):
+        return SimpleNamespace(text=name, value=value, confidence=confidence,
+                               language="en", bounds=bounds)
+
+    def test_signed_decimal_and_zero_are_exact(self):
+        from decimal import Decimal
+        from shadowplayer_worker.scope_reading import format_numeric_reading_history
+        first = self.read([self.row("Score (points)", "-0.0")], 1, 100)
+        self.assertIsNone(first.rows[0].previous)
+        second = self.read([self.row("Score (points)", "-2.25")], 2, 200)
+        self.assertEqual(second.rows[0].previous, Decimal(0))
+        self.assertEqual(second.rows[0].difference, Decimal("-2.25"))
+        third = self.read([self.row("Score (points)", "+3.5")], 3, 300)
+        self.assertEqual(third.rows[0].difference, Decimal("5.75"))
+        self.assertIn("difference +5.75 point", format_numeric_reading_history(third))
+
+    def test_unknown_formats_duplicates_low_confidence_and_units(self):
+        for value in ("1,000", "1e3", "1k", "01", "1.1234567", "1/2"):
+            with self.subTest(value=value):
+                self.session.clear()
+                result = self.read([self.row(value=value)], 1, 100)
+                self.assertEqual(result.rows[0].status, "unconfirmed")
+        self.session.clear()
+        self.read([self.row("Score (ms)", 10)], 1, 100)
+        result = self.read([self.row("Score (s)", 1)], 2, 200)
+        self.assertIsNone(result.rows[0].difference)
+        self.session.clear()
+        result = self.read([self.row(value=2), self.row(value=2)], 1, 100)
+        self.assertTrue(all(row.status == "unconfirmed" for row in result.rows))
+        result = self.read([self.row(value=3, confidence=.74)], 2, 200)
+        self.assertEqual(result.rows[0].status, "unconfirmed")
+
+    def test_scope_position_time_and_expiry_do_not_reuse_old_values(self):
+        for change in ("scope", "position", "expiry"):
+            with self.subTest(change=change):
+                self.session.clear()
+                self.read([self.row(value=4)], 10, 100)
+                row = self.row(value=5, bounds=(.6, .6, .2, .2)) if change == "position" else self.row(value=5)
+                result = self.read([row], 11, 30101 if change == "expiry" else 200,
+                                   scope=("other",) if change == "scope" else ("scope",))
+                self.assertIsNone(result.rows[0].difference)
+
+    def test_late_frames_never_move_the_baseline_backwards(self):
+        from shadowplayer_worker.scope_reading import StaleNumericReading
+        self.read([self.row(value=10)], 10, 100)
+        for frame, ms in ((8, 80), (9, 90), (10, 110), (11, 100)):
+            with self.subTest(frame=frame, ms=ms):
+                with self.assertRaises(StaleNumericReading):
+                    self.read([self.row(value=frame)], frame, ms)
+        result = self.read([self.row(value=11)], 11, 110)
+        self.assertEqual(result.rows[0].previous, 10)
+        self.assertEqual(result.rows[0].difference, 1)
+
+    def test_units_and_compatibility_numbers_are_not_guessed(self):
+        for value in ("10ms%", "5%px", "5%%", "1M", "1MS", "²", "①", "１", "1㎳"):
+            with self.subTest(value=value):
+                self.session.clear()
+                result = self.read([self.row(value=value)], 1, 100)
+                self.assertEqual(result.rows[0].status, "unconfirmed")
+        for label in ("Score (ms%)", "Score (%px)", "Score (%%)", "Score (M)", "Score ①"):
+            with self.subTest(label=label):
+                self.session.clear()
+                result = self.read([self.row(label, 5)], 1, 100)
+                self.assertEqual(result.rows[0].status, "unconfirmed")
+        self.session.clear()
+        self.read([self.row("Score (%)", "10%")], 1, 100)
+        result = self.read([self.row("Score (%)", "12%")], 2, 200)
+        self.assertEqual(result.rows[0].difference, 2)
+
+    def test_revocation_clears_and_no_text_is_retained(self):
+        self.read([self.row("PrivateLabel", 7)], 1, 100)
+        self.assertNotIn("PrivateLabel", repr(self.session.__dict__))
+        calls = iter((True, False))
+        with self.assertRaisesRegex(ValueError, "reading is no longer available"):
+            self.read([self.row("PrivateLabel", 8)], 2, 200, current=lambda: next(calls))
+        result = self.read([self.row("PrivateLabel", 9)], 3, 300)
+        self.assertIsNone(result.rows[0].previous)
+
+    def test_uppercase_units_are_limited_to_hp_and_fps(self):
+        for field, upper, lower in (("Health", "HP", "hp"), ("Framerate", "FPS", "fps")):
+            with self.subTest(unit=upper):
+                self.session.clear()
+                self.read([self.row(f"{field} ({upper})", 80)], 1, 100)
+                result = self.read([self.row(f"{field}: 75 {upper}", 75)], 2, 200)
+                self.assertEqual(result.rows[0].unit, lower)
+                self.assertEqual(result.rows[0].difference, -5)
+        for unit in ("M", "MS", "Hp", "Fps", "hP", "HP%", "ＦＰＳ"):
+            with self.subTest(unit=unit):
+                self.session.clear()
+                self.read([self.row("Health (hp)", 80)], 1, 100)
+                result = self.read([self.row(f"Health ({unit})", 75)], 2, 200)
+                self.assertEqual(result.rows[0].status, "unconfirmed")
+                self.assertIsNone(result.rows[0].difference)
+
+    def test_explicit_unit_is_inherited_only_for_equal_values(self):
+        self.read([self.row("Health: 80%", 80)], 1, 100)
+        result = self.read([self.row("Health: 75%", 75)], 2, 200)
+        self.assertEqual(result.rows[0].unit, "%")
+        self.assertEqual(result.rows[0].difference, -5)
+        for label, value in (("Health: 80%", 81), ("Health: 80%", "80 ms"),
+                             ("Health (ms): 80%", 80), ("Health: 80%", "0.8")):
+            with self.subTest(label=label, value=value):
+                self.session.clear()
+                result = self.read([self.row(label, value)], 1, 100)
+                self.assertEqual(result.rows[0].status, "unconfirmed")
+
+    def test_text_and_numeric_claims_must_agree(self):
+        for name, value in (("Score: 12", 13), ("Player 1", 2), ("Score: 3: 4", 4),
+                            ("X" * 81, 1), ("Score (ms)", "2 s")):
+            with self.subTest(name=name):
+                self.session.clear()
+                result = self.read([self.row(name, value)], 1, 100)
+                self.assertEqual(result.rows[0].status, "unconfirmed")
+
 if __name__ == "__main__":
     unittest.main()
 
