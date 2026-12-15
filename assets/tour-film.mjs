@@ -1,7 +1,7 @@
 // Deterministic film timing and original route artwork. OpenAI-Codex.
 import { scenes, sceneDuration, sceneAt } from "./tour-scenes.mjs?v=20261215-1";
 
-export const filmVersion = "20261215-7";
+export const filmVersion = "20261215-8";
 const clamp = (n, a, b) => Math.min(b, Math.max(a, n));
 const ease = (n) => n * n * (3 - 2 * n);
 const beats = {
@@ -21,7 +21,7 @@ export function filmAt(position, reduced = false) {
   const index = sceneAt(time);
   const local = time >= end ? sceneDuration : time - index * sceneDuration;
   const kind = kinds[index];
-  const marks = beats[kind] || beats.default;
+  const marks = index >= 10 && index <= 12 ? beats.default : beats[kind] || beats.default;
   let shot = marks.length - 1;
   while (shot > 0 && local < marks[shot]) shot--;
   const stop = marks[shot + 1] ?? sceneDuration;
@@ -114,6 +114,52 @@ export function teachMotion(time, still = false) {
   const jump = clamp((time - 5500) / 2500, 0, 1);
   return { step, travel: .55 * right + .45 * ease(jump), jump: Math.sin(Math.PI * jump) };
 }
+// Guide shots use distinct action beats while sharing the same illustrated route.
+export function teachGuideMotion(index, time, still = false) {
+  const step = time < 4000 ? 0 : time < 8000 ? 1 : 2;
+  const ramp = (a, b) => ease(clamp((time - a) / (b - a), 0, 1));
+  if (still) return { step, travel: index === 10 ? [0, .78, 1][step] : [.55, .78, 1][step], jump: 0 };
+  const start = index === 10 ? 4000 : index === 11 ? 200 : 500;
+  const turn = index === 10 ? 5700 : 4000;
+  const land = index === 10 ? 7800 : 7600;
+  const jump = clamp((time - turn) / (land - turn), 0, 1);
+  return { step, travel: .55 * ramp(start, turn) + .45 * ease(jump), jump: Math.sin(Math.PI * jump) };
+}
+
+// Each comparison has its own emphasis. Both traces always share the origin.
+const comparisonKeys = {
+  14: [[0, 0, 0], [4000, .78, 0], [8000, 1, .65], [10000, 1, 1]],
+  15: [[0, 0, 0], [3500, .28, .28], [7800, .55, .39], [12000, .55, .39]],
+  16: [[0, 0, 0], [4000, .8, 0], [8000, 1, .65], [10500, 1, 1]]
+};
+export function comparisonMotion(index, time, still = false) {
+  const keys = comparisonKeys[index];
+  if (!keys) return null;
+  const t = clamp(time, 0, 12000);
+  if (still) {
+    const key = keys.filter(([at]) => at <= (t < 4000 ? 0 : t < 8000 ? 4000 : 11000)).at(-1);
+    return { player: key[1], model: key[2], split: key[1] - key[2] > .08 };
+  }
+  let a = keys[0], b = keys.at(-1);
+  for (let i = 1; i < keys.length; i++) {
+    if (t <= keys[i][0]) { a = keys[i - 1]; b = keys[i]; break; }
+    a = keys[i];
+  }
+  const f = ease(clamp((t - a[0]) / Math.max(1, b[0] - a[0]), 0, 1));
+  const player = a[1] + (b[1] - a[1]) * f;
+  const model = a[2] + (b[2] - a[2]) * f;
+  return { player, model, split: player - model > .08 };
+}
+
+// The package illustration has overlapping source coordinates. Show one result
+// at a time so a checkmark or archive never covers a filename.
+export function packageFrame(index, step) {
+  if (index === 21) return { files: true, zip: false, validation: false, arrow: false, log: false };
+  if (index === 22) return { files: step === 0, zip: step === 1, validation: step === 2, arrow: false, log: false };
+  if (index === 23) return { files: step === 0, zip: step === 1, validation: false, arrow: false, log: step === 2 };
+  return null;
+}
+
 // The first Teach shot introduces the workspace before the scene and sequence.
 export function filmFocus(state) {
   if (state.index === 9) return ["#teach-title", ".teach-scene", "[data-teach-list]"][state.shot];
@@ -128,7 +174,7 @@ export function framingPlan(index, shot, compact = false) {
   if (compact && index === 26 && shot === 1) return ["[data-flow-step=\"2\"]", "#process-architecture > h2"];
   const plans = {
     1: [["#home-title", ".home-tabs"], [".home-overview-copy > h2", ".home-overview-copy > p:not(.eyebrow):not(.home-boundary-note)"],
-      [".home-global-actions > a", "#home-title"]],
+      [".home-open-monitor", "#home-title"]],
     2: [["#session-controls-title", ".sample-view-field", "[data-view-allow]"],
       ["#observation-title", "[data-scene-frame]"], ["[data-session-stop]", "[data-scene-frame]"]],
     9: [["#teach-title", "[data-teach-list]"], [".teach-scene", "[data-teach-list]"],

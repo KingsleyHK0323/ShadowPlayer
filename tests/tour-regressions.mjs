@@ -3,12 +3,12 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { scenes, sceneDuration, cameraTargets, chapterStarts, sceneAt, cameraAt, advancePosition, policyParts, createTourRequests, isLocalGuideJump } from "../assets/tour-scenes.mjs";
-import { filmAt, filmPoint, filmSegment, filmPose, filmArtwork, filmViewport, fullBleedViewport, filmBrand, filmFocus, framingPlan, visualBudget, paintFilm, cinemaCue, illustrationLayout, cameraMotion, cameraTransform, closingOpacity, teachMotion } from "../assets/tour-film.mjs";
+import { filmAt, filmPoint, filmSegment, filmPose, filmArtwork, filmViewport, fullBleedViewport, filmBrand, filmFocus, framingPlan, visualBudget, paintFilm, cinemaCue, illustrationLayout, cameraMotion, cameraTransform, closingOpacity, teachMotion, teachGuideMotion, comparisonMotion, packageFrame } from "../assets/tour-film.mjs";
 import { createCinema, paintCinema } from "../assets/tour-cinema.mjs";
 import { createIllustration, paintIllustration } from "../assets/tour-illustration.mjs";
 import { createTourScore } from "../assets/tour-score.mjs";
 import { createWorkspace } from "../app-ui/learning-data-model.mjs";
-import { previewRoot, previewResourceAllowed, previewCsp, preparePreview, tourPageLink, resumeAfterScrub, healthFlowPosition, framePreview, fitPreview, previewSourceClipped } from "../assets/tour.js";
+import { previewRoot, previewResourceAllowed, previewCsp, preparePreview, tourPageLink, resumeAfterScrub, healthFlowPosition, framePreview, fitPreview, fitFeaturePreview, previewSourceClipped } from "../assets/tour.js";
 
 const root = new URL("../", import.meta.url);
 const read = (path) => readFile(new URL(path, root), "utf8");
@@ -25,7 +25,7 @@ const hasToken = (html, token) => {
 };
 
 // The published project is the only CSP source, including in sandboxed srcdoc.
-const moduleUrl = "https://kingsleyhk0323.github.io/ShadowPlayer/assets/tour.js?v=20261215-8";
+const moduleUrl = "https://kingsleyhk0323.github.io/ShadowPlayer/assets/tour.js?v=20261215-9";
 const trustedRoot = previewRoot(moduleUrl);
 assert.equal(trustedRoot?.href, "https://kingsleyhk0323.github.io/ShadowPlayer/");
 for (const url of [
@@ -130,8 +130,8 @@ const svgLabels = [];
 for (const scene of scenes) {
   assert.match(scene.path, /^(?:[a-z-]+\/)?[a-z-]+\.html$/);
   const html = await read(scene.path);
-  assert.equal((html.match(/assets\/tour\.js\?v=20261215-8/g) || []).length, 1, scene.path);
-  assert.equal((html.match(/assets\/tour\.css\?v=20261215-8/g) || []).length, 1, scene.path);
+  assert.equal((html.match(/assets\/tour\.js\?v=20261215-9/g) || []).length, 1, scene.path);
+  assert.equal((html.match(/assets\/tour\.css\?v=20261215-9/g) || []).length, 1, scene.path);
   for (const selector of cameraTargets(scene)) {
     for (const token of selector.split(/\s+/)) assert.ok(hasToken(html, token), scene.path + " missing " + token);
   }
@@ -150,6 +150,7 @@ for (const locale of locales) {
     assert.ok(typeof value === "string" && value.trim() && !/\{\w+\}/.test(value), locale);
   }
   const catalog = await json("assets/locales/" + locale + ".json");
+  assert.ok(catalog.messages["Illustrative visual state"], locale + ": compact illustration caption");
   const policy = await json("assets/policies/" + locale + ".json");
   assert.ok(policyParts(policy.messages.p5, 2), locale + ": policy links");
   for (const key of controlKeys) assert.ok(catalog.messages[key], locale + ": " + key);
@@ -263,6 +264,10 @@ assert.match(source, /status\.hidden = true;\s*retry\.remove\(\)/);
 assert.match(source, /retry = button[\s\S]*?playButton\.focus\(\)[\s\S]*?renderScene/);
 assert.doesNotMatch(source, /retry\.hidden|append\(status, retry\)/);
 assert.match(css, /grid-template-rows: auto minmax\(40px, 1fr\) 44px/);
+// In short landscape, chapter metadata and the page title share line boxes.
+assert.match(css, /\.tour-chapter \{ display: block; font-size: 1rem; line-height: 1\.15; \}/);
+assert.match(css, /\.tour-chapter-meta \{ display: inline; margin-inline-end: \.4rem; \}/);
+assert.match(css, /\.tour-scene-name \{ display: inline; \}/);
 assert.match(css, /repeat\(4, 44px\)/);
 assert.match(source, /sceneTitle\.scrollTop = 0/);
 assert.match(source, /updateCamera\(true, true\)/);
@@ -587,11 +592,51 @@ const budgetRoot = {
   style: { removeProperty: (key) => budgetStyle.delete(key), setProperty: (key, value) => budgetStyle.set(key, value) },
   removeAttribute: (key) => budgetAttrs.delete(key), setAttribute: (key) => budgetAttrs.add(key)
 };
-const budgetVisual = { contains: () => false, querySelector: () => ({ getBoundingClientRect: () => ({ height: 24 }) }) };
+const budgetVisual = { contains: () => false, querySelector: (selector) =>
+  selector === "[data-tour-example]" ? { getBoundingClientRect: () => ({ height: 24 }) } : null };
 const budgetText = { contains: () => false, getBoundingClientRect: () => ({ height: 52 }) };
 fitPreview({ documentElement: budgetRoot, querySelector: () => budgetVisual, querySelectorAll: () => [budgetVisual, budgetText] });
 assert.equal(budgetStyle.get("--tour-visual-height"), "100px");
 assert.ok(budgetAttrs.has("data-tour-visual-budget"));
+// Exercise the measured fallback and its reversal without a browser.
+function featureFitFixture(summaryBottom) {
+  const styles = new Map(), attrs = () => {
+    const values = new Set();
+    return { values, hasAttribute: (k) => values.has(k), setAttribute: (k) => values.add(k), removeAttribute: (k) => values.delete(k) };
+  };
+  const body = attrs();
+  const visual = { ...attrs(), parentElement: body, contains: () => false,
+    getBoundingClientRect: () => ({ top: 8, bottom: 131, height: 123, left: 8, right: 232 }),
+    querySelectorAll: () => [],
+    querySelector: (selector) => selector === "[data-tour-example]" ? { getBoundingClientRect: () => ({ height: 75 }) } :
+      selector === "[data-sim-caption]" ? { getBoundingClientRect: () => ({ height: body.values.has("data-tour-feature-compact") ? 20 : 0 }) } : null };
+  const summary = { ...attrs(), parentElement: body, contains: () => false, querySelectorAll: () => [],
+    getBoundingClientRect: () => ({ top: 131, bottom: summaryBottom, height: summaryBottom - 131, left: 8, right: 232 }) };
+  const nodes = [visual, summary, body];
+  const doc = { body, documentElement: { clientWidth: 240, clientHeight: 170,
+    style: { setProperty: (k, v) => styles.set(k, v), removeProperty: (k) => styles.delete(k) },
+    setAttribute() {}, removeAttribute() {} },
+    defaultView: { getComputedStyle: () => ({ paddingTop: "8px", paddingBottom: "8px" }) },
+    querySelectorAll: (selector) => nodes.filter(n => selector.includes("[data-tour-branch]") ? n.values.size :
+      n.values.has("data-tour-focus") || n.values.has("data-tour-keep")),
+    querySelector: (selector) => selector === ".sim-visual" ? visual : selector === ".feature-summary" ? summary :
+      selector === ".feature-summary[data-tour-keep]" ? (summary.values.has("data-tour-keep") ? summary : null) :
+      selector.startsWith(".sim-visual[data-tour-focus]") && visual.values.has("data-tour-focus") ? visual : null };
+  framePreview(doc, [".sim-visual", ".feature-summary"]);
+  return { doc, body, summary, visual, styles };
+}
+const shortFeature = featureFitFixture(243);
+assert.equal(fitFeaturePreview(shortFeature.doc), true);
+assert.ok(shortFeature.body.values.has("data-tour-feature-compact"));
+assert.ok(!shortFeature.summary.values.has("data-tour-keep"));
+assert.equal(shortFeature.styles.get("--tour-visual-height"), "51px", "Reserve example and caption");
+framePreview(shortFeature.doc, [".sim-visual", ".feature-summary"]);
+assert.ok(!shortFeature.body.values.has("data-tour-feature-compact"), "Re-evaluate after resize or locale change");
+const fittingFeature = featureFitFixture(150);
+assert.equal(fitFeaturePreview(fittingFeature.doc), false);
+assert.ok(fittingFeature.summary.values.has("data-tour-keep"), "Keep the full summary when it fits");
+assert.match(source, /scenes\[state.index\]\.path\.startsWith\("features\/"\)[\s\S]*?fitFeaturePreview\(doc\)/);
+assert.match(css, /body\[data-tour-feature-compact\] \.sim-visual\[data-tour-focus\] > figcaption/);
 assert.match(source, /white-space:pre-wrap!important;overflow-wrap:anywhere!important;overflow:visible!important/);
 assert.match(source, /\.ld-line-numbers\{display:none!important/);
 assert.match(source, /\.health-flow-response:is\(\[data-tour-focus\],\[data-tour-keep\]\) :is\(pre,code\)\{[^}]*white-space:pre-wrap!important;overflow-wrap:anywhere!important/);
@@ -820,4 +865,65 @@ for (const locale of locales) {
 assert.equal(copy.messages.en.s01a, "Can a shadow learn your jump?");
 assert.equal(copy.messages.en.s10b, "Move right, then jump.");
 assert.equal(copy.messages.en.s10c, "Interact. Now review all three steps.");
+// Shot-specific continuity and source semantics survive seeking in either direction.
+for (const index of [10, 11, 12]) {
+  let last = -1;
+  for (let time = 0; time <= 12000; time += 25) {
+    const pose = teachGuideMotion(index, time);
+    assert.ok(pose.travel >= last - 1e-9 && pose.travel <= 1 && pose.jump >= -1e-9);
+    assert.deepEqual(teachGuideMotion(index, time), pose);
+    assert.equal(teachGuideMotion(index, time, true).jump, 0);
+    last = pose.travel;
+  }
+  assert.equal(teachGuideMotion(index, 9000).travel, 1);
+}
+assert.equal(teachGuideMotion(10, 4000).travel, 0);
+assert.ok(teachGuideMotion(10, 5100).travel > 0 && teachGuideMotion(10, 5100).jump === 0);
+assert.ok(teachGuideMotion(11, 5800).jump > .9);
+assert.ok(teachGuideMotion(12, 5800).jump > .9);
+for (const index of [14, 15, 16]) {
+  let player = 0, model = 0;
+  for (let time = 0; time <= 12000; time += 25) {
+    const pose = comparisonMotion(index, time);
+    assert.ok(pose.player >= player - 1e-9 && pose.model >= model - 1e-9);
+    assert.ok(pose.model <= pose.player + 1e-9 && pose.player <= 1);
+    assert.deepEqual(comparisonMotion(index, time), pose);
+    const still = comparisonMotion(index, time, true);
+    assert.ok(still.model <= still.player && still.player <= 1);
+    player = pose.player; model = pose.model;
+  }
+}
+assert.equal(comparisonMotion(15, 0).split, false);
+assert.equal(comparisonMotion(15, 10000).split, true);
+assert.deepEqual(comparisonMotion(16, 11000), { player: 1, model: 1, split: false });
+for (const index of [21, 22, 23]) for (const step of [0, 1, 2]) {
+  const frame = packageFrame(index, step);
+  assert.equal(Number(frame.files) + Number(frame.zip) + Number(frame.validation) + Number(frame.log), 1);
+}
+assert.equal(packageFrame(23, 2).log, true);
+assert.equal(packageFrame(22, 2).validation, true);
+assert.deepEqual([0, 2000, 4000, 8000, 9000].map(t => filmAt(10 * sceneDuration + t).key),
+  ["s11a", "s11a", "s11b", "s11c", "s11c"]);
+assert.deepEqual([0, 2000, 4000, 8000, 9000].map(t => filmAt(9 * sceneDuration + t).key),
+  ["s10a", "s10b", "s10b", "s10b", "s10c"]);
+for (const index of [22, 23]) {
+  const frames = [0, 1, 2].map(step => packageFrame(index, step));
+  assert.equal(frames[0].files, true);
+  assert.equal(frames[1].zip, true);
+  assert.equal(index === 22 ? frames[2].validation : frames[2].log, true);
+}
+assert.match(source, /dot\.style\.visibility = !square/);
+assert.equal(packageFrame(21, 2).log, false);
+for (const locale of Object.keys(copy.messages)) {
+  const catalog = await json("assets/locales/" + locale + ".json");
+  for (const key of ["manifest.json", "samples.json", "Learning ZIP (samples + KNN model)",
+    "Validate sample structure", "Operation log JSON (separate)", "Accept as training label", "Reject suggestion"]) {
+    assert.ok(catalog.messages[key], locale + ": " + key);
+  }
+}
+assert.ok(teachGuideMotion(11, 4000, true).travel > teachGuideMotion(11, 0, true).travel);
+assert.ok(framingPlan(1, 2).includes(".home-open-monitor"));
+assert.ok(!framingPlan(1, 2).includes(".home-global-actions > a"));
+assert.match(source, /\"Accept as training label\"[\s\S]*\"Reject suggestion\"/);
+assert.ok(!source.includes('tr("Suggestion accepted as a synthetic training label.")'));
 console.log("Tour offline checks passed: 29 routes, 7 chapters, 18 locales, 87 cues, cinematic geometry, preloading and fake audio.");

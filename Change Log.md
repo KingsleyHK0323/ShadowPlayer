@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Align the tour’s Home, Teach, Imitate, AI and learning-data shots with their captions. Show distinct comparison rhythms, leave AI review undecided, and separate the ZIP and log illustrations. <!-- OpenAI-Codex -->
+
+- Fit feature illustrations and summaries to the measured preview. When the full composition cannot fit, retain the illustrated example and its localized caption, then reassess after resizing or changing language. Let chapter metadata and page titles share lines in short landscape layouts. <!-- OpenAI-Codex -->
+
 - Extend the opening and closing artwork across the full stage while preserving the subject's safe area. Make isolated source backgrounds transparent, align split-view text, and use the concise host validation step when a health response cannot fit. Keep the export demonstration's limitations visible. <!-- OpenAI-Codex -->
 
 - Compose the tour's original illustrations beside or above focused source excerpts when space permits. Prioritize readable source content on short or text-heavy screens, and give the opening and closing artwork an opaque full-stage backdrop. <!-- OpenAI-Codex -->

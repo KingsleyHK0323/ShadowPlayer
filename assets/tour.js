@@ -1,6 +1,6 @@
 // Read-only product tour. Updated by OpenAI-Codex.
 import { scenes, sceneDuration, cameraTargets, chapterStarts, sceneAt, advancePosition, policyParts, createTourRequests, isLocalGuideJump } from "./tour-scenes.mjs?v=20261215-1";
-import { filmAt, filmArtwork, framingPlan, visualBudget, paintFilm, cinemaCue, illustrationLayout, cameraMotion, cameraTransform, closingOpacity, teachMotion } from "./tour-film.mjs?v=20261215-7";
+import { filmAt, filmArtwork, framingPlan, visualBudget, paintFilm, cinemaCue, illustrationLayout, cameraMotion, cameraTransform, closingOpacity, teachMotion, teachGuideMotion, comparisonMotion, packageFrame } from "./tour-film.mjs?v=20261215-8";
 import { createCinema, paintCinema } from "./tour-cinema.mjs?v=20261215-1";
 import { createIllustration, paintIllustration } from "./tour-illustration.mjs?v=20261215-1";
 import { createTourScore } from "./tour-score.mjs?v=20261215-1";
@@ -82,6 +82,7 @@ const fallback = {
 // Mark only the selected source nodes and their ancestor paths. The preview
 // stylesheet removes unrelated siblings from layout without changing the page.
 export function framePreview(doc, selectors) {
+  doc.body.removeAttribute("data-tour-feature-compact");
   doc.querySelectorAll("[data-tour-focus], [data-tour-keep], [data-tour-branch]").forEach((node) => {
     for (const attr of ["data-tour-focus", "data-tour-keep", "data-tour-branch"]) node.removeAttribute(attr);
   });
@@ -125,7 +126,12 @@ export function fitPreview(doc) {
   const heights = context.map((node) => node.getBoundingClientRect().height);
   const annotation = visual.querySelector("[data-tour-example]");
   if (annotation) heights.push(annotation.getBoundingClientRect().height);
-  root.style.setProperty("--tour-visual-height", visualBudget(root.clientHeight, heights) + "px");
+  const caption = visual.querySelector("[data-sim-caption]");
+  if (caption) heights.push(caption.getBoundingClientRect().height);
+  const budget = doc.body?.hasAttribute("data-tour-feature-compact")
+    ? Math.max(24, Math.floor(root.clientHeight - heights.reduce((sum, value) => sum + value, 0) - 24))
+    : visualBudget(root.clientHeight, heights);
+  root.style.setProperty("--tour-visual-height", budget + "px");
   root.setAttribute("data-tour-visual-budget", "");
   const legend = visual.querySelector(".scene-legend");
   if (legend) {
@@ -136,6 +142,24 @@ export function fitPreview(doc) {
       root.style.setProperty("--tour-legend-height", reserved + "px");
     }
   }
+}
+
+// Keep the full summary whenever the measured composition fits. On short
+// feature previews, give the illustration and its complete example priority.
+export function fitFeaturePreview(doc) {
+  const visual = doc.querySelector(".sim-visual[data-tour-focus]");
+  const summary = doc.querySelector(".feature-summary[data-tour-keep]");
+  if (!visual || !summary) return false;
+  const a = visual.getBoundingClientRect(), b = summary.getBoundingClientRect();
+  const height = doc.documentElement.clientHeight;
+  const padding = doc.defaultView?.getComputedStyle(doc.body);
+  const inset = (parseFloat(padding?.paddingTop) || 0) + (parseFloat(padding?.paddingBottom) || 0);
+  const occupied = Math.max(a.bottom, b.bottom) - Math.min(a.top, b.top);
+  if (!previewSourceClipped(doc) && occupied <= height - inset) return false;
+  framePreview(doc, [".sim-visual"]);
+  doc.body.setAttribute("data-tour-feature-compact", "");
+  fitPreview(doc);
+  return true;
 }
 
 const framingStyles = `
@@ -149,7 +173,7 @@ body[data-tour-branch]{display:flex!important;flex-direction:column!important;ju
 [data-tour-focus]{outline:1px solid #50e3e688!important;outline-offset:2px!important}
 [data-tour-focus] h2,[data-tour-keep] h2,[data-tour-focus] h3,[data-tour-keep] h3{margin:0 0 .35em!important}
 [data-tour-focus] svg,[data-tour-keep] svg{display:block;max-width:100%!important;max-height:calc(100vh - 32px)!important}
-.sim-visual[data-tour-focus]{display:block!important;padding:0!important;border:0!important;background:transparent!important}
+.sim-visual[data-tour-focus]{display:block!important;padding:0!important;border:0!important;background:transparent!important;height:auto!important;max-height:none!important;overflow:visible!important}
 .sim-visual[data-tour-focus]>figcaption{display:none!important}
 .sim-visual[data-tour-focus]>svg,.imitate-stage svg{width:100%!important;height:auto!important;max-height:calc(100vh - 32px)!important}
 .sim-visual[data-tour-focus]:has([data-tour-example])>svg{max-height:calc(100vh - 108px)!important}
@@ -514,7 +538,7 @@ function installTour() {
     seek(Math.max(0, Math.min(scenes.length - 1, sceneIndex + delta)) * sceneDuration);
   }
   // Only the inert copy is changed. These states mirror the existing guide illustrations.
-  function updateArt(doc, step) {
+  function updateArt(doc, step, state) {
     const art = doc.querySelector("[data-sim-visual]");
     if (!art) return;
     art.dataset.step = String(step);
@@ -547,11 +571,12 @@ function installTour() {
         break;
       }
       case "ai":
-        one("[data-art-text-card]")?.classList.toggle("is-selected", step === 0);
-        one("[data-art-vision-card]")?.classList.toggle("is-selected", step >= 1);
-        one("[data-art-text-check]")?.classList.toggle("is-visible", step === 0);
-        one("[data-art-vision-check]")?.classList.toggle("is-visible", step >= 1);
-        one("[data-art-vision-check]")?.classList.toggle("is-hidden", step < 1);
+        // Text is the example default. Reviewing a suggestion never opts into vision.
+        one("[data-art-text-card]")?.classList.toggle("is-selected", true);
+        one("[data-art-vision-card]")?.classList.toggle("is-selected", false);
+        one("[data-art-text-check]")?.classList.toggle("is-visible", true);
+        one("[data-art-vision-check]")?.classList.toggle("is-visible", false);
+        one("[data-art-vision-check]")?.classList.toggle("is-hidden", true);
         visible("[data-art-confirm]", step >= 2);
         break;
       case "package":
@@ -560,6 +585,34 @@ function installTour() {
         visible("[data-art-validation]", art.dataset.simKind === "load-learning-package" && step >= 1);
         visible("[data-art-arrow]", art.dataset.simKind === "export-learning-package" && step >= 1);
         art.querySelectorAll("[data-art-file]").forEach((node, i) => node.classList.toggle("is-current", i === Math.min(step, 1)));
+        {
+          const frame = packageFrame(state.index, step);
+          if (!frame) break;
+          // These source groups overlap in the SVG. Switch them without cross-fading.
+          for (const [selector, show] of [["[data-art-files]", frame.files], ["[data-art-zip]", frame.zip],
+            ["[data-art-validation]", frame.validation], ["[data-art-arrow]", frame.arrow]]) {
+            const node = one(selector);
+            if (node) {
+              node.style.transition = "none";
+              node.style.visibility = show ? "visible" : "hidden";
+              node.classList.toggle("is-visible", show);
+            }
+          }
+          let log = art.querySelector("[data-tour-log]");
+          if (!log && frame.log) {
+            const ns = "http://www.w3.org/2000/svg";
+            log = doc.createElementNS(ns, "g");
+            log.dataset.tourLog = "";
+            const box = doc.createElementNS(ns, "rect");
+            for (const [key, value] of Object.entries({ x: 153, y: 68, width: 174, height: 86, rx: 8, class: "art-panel" })) box.setAttribute(key, value);
+            const label = doc.createElementNS(ns, "text");
+            label.setAttribute("x", "211"); label.setAttribute("y", "117"); label.setAttribute("class", "art-text");
+            label.textContent = "JSON";
+            log.append(box, label);
+            art.querySelector("svg")?.append(log);
+          }
+          if (log) log.style.visibility = frame.log ? "visible" : "hidden";
+        }
         break;
       case "safety":
         ["[data-art-key-card]", "[data-art-stop-card]", "[data-art-focus-card]"].forEach((selector, i) =>
@@ -658,12 +711,12 @@ function installTour() {
     if (state.kind === "teach") {
       const list = doc.querySelector("[data-teach-list]");
       if (visual) {
-        const labels = ["Move right", "Jump", "Interact"].map((key, i) =>
+        const labels = (state.index >= 10 && state.index <= 12 ? ["Move right", "Jump"] : ["Move right", "Jump", "Interact"]).map((key, i) =>
           ["00.0", "00.4", "00.8"][i] + "s · " + tr(key));
         const panel = examplePanel(doc, visual, labels);
         [...panel.children].forEach((row, i) => {
-          row.hidden = i > step;
-          row.classList.toggle("is-current", i === step);
+          row.hidden = i > Math.min(step, labels.length - 1);
+          row.classList.toggle("is-current", i === Math.min(step, labels.length - 1));
         });
       }
       if (list) list.dataset.tourSequence = String(step + 1);
@@ -687,7 +740,7 @@ function installTour() {
       if (anchor) {
         const panel = examplePanel(doc, anchor, [
           tr("Review sample suggestion"), tr("Sample suggestion: move toward the gold signal."),
-          tr("Suggestion accepted as a synthetic training label.")
+          tr("Accept as training label") + " / " + tr("Reject suggestion")
         ]);
         [...panel.children].forEach((row, i) => {
           row.hidden = i > step;
@@ -695,10 +748,10 @@ function installTour() {
         });
       }
       const output = doc.querySelector("[data-ai-output]");
-      if (output && step > 0) output.textContent = tr(step === 1
-        ? "Sample suggestion: move toward the gold signal."
-        : "Suggestion accepted as a synthetic training label.");
-      for (const [selector, current] of [["[data-ai-accept]", step === 2], ["[data-ai-reject]", false]]) {
+      if (output) output.textContent = tr(step > 0 ? "Sample suggestion: move toward the gold signal."
+        : "Choose a provider and mode, then preview a synthetic sample analysis.");
+      // The film shows the pending choice without making it for the viewer.
+      for (const [selector, current] of [["[data-ai-accept]", false], ["[data-ai-reject]", false]]) {
         const node = doc.querySelector(selector);
         if (node) {
           node.disabled = step === 0;
@@ -706,7 +759,17 @@ function installTour() {
         }
       }
     }
-    if (state.kind === "data") {
+    if (state.index >= 21 && state.index <= 23 && visual) {
+      const labels = state.index === 21 ? ["manifest.json", "samples.json", "Learning ZIP (samples + KNN model)"] :
+        state.index === 22 ? ["samples.json", "Learning ZIP (samples + KNN model)", "Validate sample structure"] :
+        ["samples.json", "Learning ZIP (samples + KNN model)", "Operation log JSON (separate)"];
+      const panel = examplePanel(doc, visual, labels.map(tr));
+      [...panel.children].forEach((row, i) => {
+        const current = step;
+        row.hidden = i !== current;
+        row.classList.toggle("is-current", !row.hidden);
+      });
+    } else if (state.kind === "data") {
       const anchor = visual || doc.querySelector("[data-export-result]") || doc.querySelector(".ld-export");
       if (anchor) {
         const panel = examplePanel(doc, anchor, [
@@ -722,7 +785,8 @@ function installTour() {
   // Synthetic examples follow the same playhead as the film, including when paused.
   function animateExample(doc, state, step) {
     const clampUnit = (n) => Math.max(0, Math.min(1, n));
-    const teaching = teachMotion(state.time, state.still);
+    const teaching = state.index >= 10 && state.index <= 12
+      ? teachGuideMotion(state.index, state.time, state.still) : teachMotion(state.time, state.still);
     const progress = state.kind === "teach" ? teaching.travel :
       state.still ? (step / 2) : clampUnit((state.time - 2000) / 7000);
     if (state.index === 26) {
@@ -755,43 +819,73 @@ function installTour() {
           const length = trace.getTotalLength(), point = trace.getPointAtLength(length * progress);
           trace.style.strokeDasharray = String(length);
           trace.style.strokeDashoffset = String(length * (1 - progress));
+          trace.style.opacity = progress > 0 ? "1" : "0";
+          const paddle = visual.querySelector("[data-art-paddle]");
+          paddle?.setAttribute("x", Math.max(40, Math.min(370, point.x - 31)));
           ball.setAttribute("cx", point.x);
           ball.setAttribute("cy", point.y);
         } catch { /* Keep the original illustration if geometry is unavailable. */ }
       }
     }
     if (state.kind === "imitate") {
+      const comparison = comparisonMotion(state.index, state.time, state.still);
+      const playerProgress = comparison?.player ?? progress;
+      const modelProgress = comparison?.model ?? clampUnit((progress - .10) / .90);
+      const draw = (route, dot, p, square = false) => {
+        try {
+          const length = route.getTotalLength(), point = route.getPointAtLength(length * p);
+          route.style.strokeDasharray = String(length);
+          route.style.strokeDashoffset = String(length * (1 - p));
+          route.style.opacity = p > 0 ? "1" : "0";
+          route.style.transition = "none";
+          route.style.visibility = p > 0 ? "visible" : "hidden";
+          dot.style.visibility = !square || (p > 0 && Math.abs(playerProgress - modelProgress) > .025) ? "visible" : "hidden";
+          dot.setAttribute(square ? "x" : "cx", square ? point.x - 6 : point.x);
+          dot.setAttribute(square ? "y" : "cy", square ? point.y - 6 : point.y);
+        } catch { /* Keep the static route if SVG geometry is unavailable. */ }
+      };
       const visual = doc.querySelector('[data-sim-visual][data-scene-kind="path"]');
       const trace = visual?.querySelector("[data-art-route]");
       const ball = visual?.querySelector("[data-art-marker]");
       if (trace && ball) {
-        const ns = "http://www.w3.org/2000/svg";
+        const ns = "http://www.w3.org/2000/svg", svg = visual.querySelector("svg");
         let model = visual.querySelector("[data-tour-model]");
         let follower = visual.querySelector("[data-tour-follower]");
         if (!model) {
           model = doc.createElementNS(ns, "path");
           model.dataset.tourModel = "";
-          model.setAttribute("d", "M86 135 Q145 144 230 106 T368 78");
+          // Follow the player's first curve before taking a different line.
+          model.setAttribute("d", "M86 135 Q106.7 95.85 138.52 86.04 Q176.1 146 230 119 T368 78");
           model.setAttribute("fill", "none");
           model.setAttribute("stroke", "#ffc77d");
           model.setAttribute("stroke-width", "4");
-          visual.querySelector("svg").append(model);
+          svg.append(model);
           follower = doc.createElementNS(ns, "rect");
           follower.dataset.tourFollower = "";
-          follower.setAttribute("width", "12");
-          follower.setAttribute("height", "12");
-          follower.setAttribute("rx", "2");
-          follower.setAttribute("fill", "#ffc77d");
-          visual.querySelector("svg").append(follower);
+          follower.setAttribute("width", "12"); follower.setAttribute("height", "12");
+          follower.setAttribute("rx", "2"); follower.setAttribute("fill", "#ffc77d");
+          svg.append(follower);
         }
-        for (const [route, dot, p, square] of [[trace, ball, progress, false], [model, follower, clampUnit((progress - .10) / .90), true]]) {
-          try {
-            const length = route.getTotalLength(), point = route.getPointAtLength(length * p);
-            route.style.strokeDasharray = String(length);
-            route.style.strokeDashoffset = String(length * (1 - p));
-            dot.setAttribute(square ? "x" : "cx", square ? point.x - 6 : point.x);
-            dot.setAttribute(square ? "y" : "cy", square ? point.y - 6 : point.y);
-          } catch { /* Keep the static illustration if geometry is unavailable. */ }
+        draw(trace, ball, playerProgress);
+        draw(model, follower, modelProgress, true);
+        let gap = visual.querySelector("[data-tour-gap]");
+        if (comparison && !gap) {
+          gap = doc.createElementNS(ns, "line");
+          gap.dataset.tourGap = "";
+          gap.setAttribute("stroke", "#e8e9cc"); gap.setAttribute("stroke-width", "2");
+          gap.setAttribute("stroke-dasharray", "3 4"); svg.append(gap);
+        }
+        if (gap) {
+          gap.style.visibility = "hidden";
+          if (comparison?.split && state.index !== 14 && modelProgress > .25) {
+            try {
+              const at = Math.min(modelProgress, .55);
+              const a = trace.getPointAtLength(trace.getTotalLength() * at);
+              const b = model.getPointAtLength(model.getTotalLength() * at);
+              for (const [key, value] of Object.entries({ x1: a.x, y1: a.y, x2: b.x, y2: b.y })) gap.setAttribute(key, value);
+              gap.style.visibility = "visible";
+            } catch { /* Leave the guide hidden without SVG geometry. */ }
+          }
         }
       }
       const svg = doc.querySelector(".imitate-stage svg");
@@ -803,27 +897,12 @@ function installTour() {
       if (!follower) {
         follower = doc.createElementNS("http://www.w3.org/2000/svg", "rect");
         follower.dataset.tourImitator = "";
-        follower.setAttribute("width", "14");
-        follower.setAttribute("height", "14");
-        follower.setAttribute("rx", "2");
-        follower.setAttribute("fill", "#ffc77d");
-        shadow.style.stroke = "#ffc77d";
-        svg.append(follower);
+        follower.setAttribute("width", "14"); follower.setAttribute("height", "14");
+        follower.setAttribute("rx", "2"); follower.setAttribute("fill", "#ffc77d");
+        shadow.style.stroke = "#ffc77d"; svg.append(follower);
       }
-      for (const [route, dot, p] of [[player, marker, progress], [shadow, follower, clampUnit((progress - .10) / .90)]]) {
-        try {
-          const length = route.getTotalLength(), point = route.getPointAtLength(length * p);
-          route.style.strokeDasharray = String(length);
-          route.style.strokeDashoffset = String(length * (1 - p));
-          if (dot === follower) {
-            dot.setAttribute("x", point.x - 7);
-            dot.setAttribute("y", point.y - 7);
-          } else {
-            dot.setAttribute("cx", point.x);
-            dot.setAttribute("cy", point.y);
-          }
-        } catch { /* Keep the static route if SVG geometry is unavailable. */ }
-      }
+      draw(player, marker, playerProgress);
+      draw(shadow, follower, modelProgress, true);
     }
   }
   function updateCamera(force = false, immediate = false) {
@@ -831,7 +910,8 @@ function installTour() {
     if (failed) return;
     const opening = state.index === 0 && state.art;
     if (!opening && (!ready || !frame?.contentDocument || state.index !== activeIndex)) return;
-    const step = state.kind === "teach" ? teachMotion(state.time, state.still).step : Math.min(2, state.shot);
+    const step = state.index >= 10 && state.index <= 12 ? teachGuideMotion(state.index, state.time, state.still).step :
+      state.kind === "teach" ? teachMotion(state.time, state.still).step : Math.min(2, state.shot);
     const targetKey = state.shot * 10 + step;
     const line = filmCopy[locale]?.[state.key] || filmCopy.en?.[state.key] ||
       (opening ? ["Can a shadow learn your jump?", "Watch how it lands.", "An illustrated preview of ShadowPlayer."][state.cue] : lastSummary);
@@ -876,7 +956,7 @@ function installTour() {
     if (changed) {
       lastTarget = targetKey;
       doc.body.dataset.tourComposition = layout;
-      updateArt(doc, step);
+      updateArt(doc, step, state);
       updatePageArt(doc, step);
       annotateExample(doc, state, step);
       if (state.index === 0) {
@@ -898,6 +978,9 @@ function installTour() {
             focus = framePreview(doc, framingPlan(state.index, shot, true));
             fitPreview(doc);
           }
+        }
+        if (scenes[state.index].path.startsWith("features/")) {
+          fitFeaturePreview(doc);
         }
         const shortResult = (state.index === 20 && shot === 2) || (state.index === 26 && shot === 1);
         const sourceClipped = () => previewSourceClipped(doc);
