@@ -4,6 +4,7 @@ import { filmAt, filmArtwork, framingPlan, visualBudget, paintFilm, cinemaCue, i
 import { createCinema, paintCinema } from "./tour-cinema.mjs?v=20261215-1";
 import { createIllustration, paintIllustration } from "./tour-illustration.mjs?v=20261215-1";
 import { createTourScore } from "./tour-score.mjs?v=20261215-1";
+import { createTourMusic } from "./tour-music.mjs?v=20261215-1";
 import { paintScopeArt } from "./tour-scope-art.mjs?v=20261215-1";
 import { paintCompactSymbols } from "./tour-symbols.mjs?v=20261215-1";
 
@@ -55,23 +56,37 @@ export function healthFlowPosition(time, still = false) {
   const left = still ? [95, 0, 0][part] : part === 0 ? fraction * 95 : part === 1 ? 95 - fraction * 95 : 0;
   return { part, left };
 }
+export function tourMoveTarget(index, delta, count = scenes.length, duration = sceneDuration) {
+  const next = index + delta;
+  return Number.isInteger(index) && Number.isInteger(delta) && index >= 0 && index < count && next >= 0 && next < count ? next * duration : null;
+}
+export function useWideBoard(index, layout, width, height) {
+  return (index === 9 || index === 13) && layout === "text" && width > 0 && width <= 600 && height >= 340;
+}
 export function resumeAfterScrub(scrub, state) {
   return Boolean(scrub?.resume && state.open && !state.failed && !state.hidden &&
     !state.localeLoading && state.position < state.total);
 }
 const root = previewRoot(import.meta.url);
-const version = "20261215-2";
+const version = "20261215-3";
 const chapterKeys = ["Overview", "Game Monitor", "Teach", "Imitate", "AI assist, optional", "Learning data", "Architecture"];
+const fallbackOpening = ["Can a shadow learn your jump?", "Watch how it lands.", "An illustrated preview of ShadowPlayer."];
 const controlKeys = ["Play replay", "Pause replay", "Previous step", "Next step", "Reset replay"];
 const normalize = (value) => (value || "").replace(/\s+/g, " ").trim();
 const format = (text, values) => text.replace(/\{([a-zA-Z]+)\}/g, (match, key) => String(values[key] ?? match));
 const localUrl = (path) => new URL(path, root);
 const allowed = (url) => previewResourceAllowed(url, root);
-const getLocale = () => window.shadowPlayerI18n?.requestedLocale || document.documentElement.lang || "en";
+const tourLocales = new Set(["en", "zh-Hant", "zh-Hans", "ja", "ko", "fr", "de", "es", "pt-BR", "it", "ru", "pl", "tr", "ar", "hi", "id", "th", "vi"]);
+const getLocale = () => {
+  const query = new URLSearchParams(window.location.search).get("lang");
+  if (tourLocales.has(query)) return query;
+  const requested = window.shadowPlayerI18n?.requestedLocale;
+  return tourLocales.has(requested) ? requested : "en";
+};
 const fallback = {
   watch: "Watch tour", title: "ShadowPlayer tour", open: "Open this page",
   loading: "Loading preview", unavailable: "Preview unavailable. Open the page to explore it.",
-  chapter: "Chapter", progress: "Tour progress", exit: "Exit tour", filmSound: "Film sound",
+  chapter: "Chapter", progress: "Tour progress", exit: "Exit tour", filmSound: "Action sounds", backgroundMusic: "Background music",
   story1: "Want to reuse your own play? Demonstrate it once, review the actions step by step, and choose what to keep. AI is optional and you decide what to observe.",
   story2: "Start at Home to choose a workspace or try a preview. In Game Monitor, you decide what to observe and when to stop.",
   story3: "Teach breaks a demonstration into actions that can be inspected before reuse.",
@@ -456,6 +471,11 @@ body[data-tour-composition=split] :is([data-tour-focus],[data-tour-keep]):is(p){
 body[data-tour-composition=split] :is([data-tour-focus],[data-tour-keep]):is(h1,h2,h3)+[data-tour-keep]{margin-block-start:.65rem!important}
 body[data-tour-composition=split]{text-align:start!important}
 body[data-tour-composition=split] [data-tour-focus]:is(h1,h2,h3,p){outline:none!important}
+@media (max-width:600px) and (min-height:235px){
+  body[data-tour-board] :is(.teach-scene,.imitate-stage)[data-tour-focus],
+  body[data-tour-board] .imitate-stage[data-tour-branch]{box-sizing:border-box!important;width:min(100%,calc(var(--tour-visual-height, 180px) * 2))!important;max-width:100%!important;margin-inline:auto!important;align-self:center!important}
+  body[data-tour-board] .imitate-stage[data-tour-branch]>svg{display:block!important;width:100%!important;height:auto!important;margin-inline:auto!important}
+}
 body[data-tour-composition=stack] :is([data-tour-focus],[data-tour-keep]):is(h1,h2,h3){font-size:clamp(18px,5vw,26px)!important;line-height:1.2!important}
 body[data-tour-composition=stack] :is([data-tour-focus],[data-tour-keep]):is(p){font-size:16px!important;line-height:1.4!important}
 `;
@@ -607,12 +627,14 @@ export function preparePreview(html, pageUrl, messages, policies, locale) {
 function installTour() {
   let strings = { en: fallback };
   let locale = getLocale();
+  let localeResolved = !window.shadowPrivacy?.preferences || Boolean(new URLSearchParams(location.search).get("lang")) ||
+    Boolean(document.querySelector("[data-locale-picker]")) || locale !== "en";
   let dictionary = {};
   let policies = {};
   let dialog, opener, frame, stage, screen, art, cinema, illustration, reticle, retry;
-  let caption, sceneTitle, chapterSelect, range, timeLabel, playButton, openLink, status;
+  let caption, sceneTitle, chapterSelect, range, timeLabel, playButton, openLink, routeLink, status;
   let stageToggle, feedback, scrub = null, pendingNoticeTimer = 0;
-  let score, soundButton;
+  let score, soundButton, music, musicButton, waitingForIntro = false;
   let activeIndex = -1, filmCopy = {};
   let cameraBox = null, stageSize = { width: 0, height: 0 }, screenSize = { width: 0, height: 0 };
   let illustrationSize = { width: 0, height: 0 };
@@ -655,6 +677,8 @@ function installTour() {
     play: "M8 5l12 7-12 7z", pause: "M8 5v14M16 5v14",
     previous: "M6 5v14M19 5L8 12l11 7z", next: "M18 5v14M5 5l11 7-11 7z",
     reset: "M4 11a8 8 0 1 1 2 6M4 4v7h7", exit: "M6 6l12 12M18 6L6 18",
+    musicOff: "M9 17V5l11-2v12M9 8l11-2M5 21l16-16M5 17a3 3 0 1 0 0 6 3 3 0 0 0 0-6z",
+    musicOn: "M9 17V5l11-2v12M9 8l11-2M5 17a3 3 0 1 0 0 6 3 3 0 0 0 0-6zM16 15a3 3 0 1 0 0 6 3 3 0 0 0 0-6z",
     muted: "M4 9h4l5-4v14l-5-4H4zM17 9l5 6m0-6l-5 6",
     sound: "M4 9h4l5-4v14l-5-4H4zM16 9a4 4 0 0 1 0 6m2-9a8 8 0 0 1 0 12"
   };
@@ -690,6 +714,11 @@ function installTour() {
     const playIcon = playing ? "pause" : "play";
     labelControl(playButton, playLabel, playIcon);
     if (stageToggle) labelControl(stageToggle, playLabel, playIcon);
+    const previous = dialog.querySelector("[data-tour-previous]");
+    const next = dialog.querySelector("[data-tour-action=next]");
+    previous?.setAttribute("aria-disabled", String(sceneIndex <= 0));
+    next?.setAttribute("aria-disabled", String(sceneIndex >= scenes.length - 1));
+    if (routeLink) routeLink.hidden = position < total - 5000;
     range.value = String(Math.floor(position));
     range.style.setProperty("--tour-progress", (100 * position / total) + "%");
     range.setAttribute("aria-valuetext", clock(position) + " / " + clock(total));
@@ -700,10 +729,12 @@ function installTour() {
   }
   function pause(cancelScrub = true) {
     if (cancelScrub) scrub = null;
+    waitingForIntro = false;
     playing = false;
     lastTick = 0;
     cancelAnimationFrame(raf);
     score?.silence();
+    music?.silence();
     updateControls();
   }
   function play() {
@@ -731,6 +762,7 @@ function installTour() {
         position = 9000;
         updateCamera();
         pause();
+        waitingForIntro = true;
         status.hidden = false;
         return;
       }
@@ -740,6 +772,8 @@ function installTour() {
     if (openLink) openLink.href = tourPageLink(scenes[index].path, locale, root, location.href);
     if (index !== sceneIndex) renderScene();
     else updateCamera();
+    music?.sync({ position, playing, visible: !document.hidden, seeking: Boolean(scrub),
+      ready: ready || Boolean(promoting?.loaded && promoting.index === index) });
     score?.sync({ position, playing, visible: !document.hidden, seeking: Boolean(scrub),
       ready: ready || (sceneIndex === 0 && !failed) });
     updateControls();
@@ -747,6 +781,8 @@ function installTour() {
     raf = requestAnimationFrame(tick);
   }
   function seek(value) {
+    waitingForIntro = false;
+    music?.silence();
     score?.silence();
     position = Math.max(0, Math.min(total, value));
     lastTick = 0;
@@ -757,7 +793,8 @@ function installTour() {
     updateControls();
   }
   function move(delta) {
-    seek(Math.max(0, Math.min(scenes.length - 1, sceneIndex + delta)) * sceneDuration);
+    const target = tourMoveTarget(sceneIndex, delta);
+    if (target !== null) seek(target);
   }
   // Only the inert copy is changed. These states mirror the existing guide illustrations.
   function updateArt(doc, step, state) {
@@ -1152,10 +1189,12 @@ function installTour() {
     const step = state.index >= 10 && state.index <= 12 ? teachGuideMotion(state.index, state.time, state.still).step :
       state.kind === "teach" ? teachMotion(state.time, state.still).step : Math.min(2, state.shot);
     const targetKey = state.shot * 10 + step;
-    const line = filmCopy[locale]?.[state.key] || filmCopy.en?.[state.key] ||
-      (opening ? ["Can a shadow learn your jump?", "Watch how it lands.", "An illustrated preview of ShadowPlayer."][state.cue] : lastSummary);
-    const captionChanged = caption.textContent !== line;
-    if (captionChanged) { caption.textContent = line; resetStoryScroll(); }
+    const openingLine = opening ? strings[locale]?.[["openingA", "openingB", "openingC"][state.cue]] : "";
+    const line = filmCopy[locale]?.[state.key] || openingLine ||
+      (locale === "en" ? filmCopy.en?.[state.key] || (opening ? fallbackOpening[state.cue] : lastSummary) : "");
+    const visibleLine = localeResolved ? line : "";
+    const captionChanged = caption.textContent !== visibleLine;
+    if (captionChanged) { caption.textContent = visibleLine; resetStoryScroll(); }
 
     // Content changes can resize the stage even when the window does not.
     // Measure after text is applied, and only at a layout or shot boundary.
@@ -1168,6 +1207,11 @@ function installTour() {
     if (stage.dataset.composition !== layout) {
       stage.dataset.composition = layout;
       illustration.hidden = layout === "text";
+      changed = true;
+    }
+    const boardWide = useWideBoard(state.index, layout, stageSize.width, stageSize.height);
+    if (stage.hasAttribute("data-board-wide") !== boardWide) {
+      stage.toggleAttribute("data-board-wide", boardWide);
       changed = true;
     }
     if (changed) {
@@ -1195,6 +1239,7 @@ function installTour() {
     if (changed) {
       lastTarget = targetKey;
       doc.body.dataset.tourComposition = layout;
+      doc.body.toggleAttribute("data-tour-board", state.index === 9 || state.index === 13);
       doc.body.toggleAttribute("data-tour-document-context", [24, 25, 27, 28].includes(state.index));
       updateArt(doc, step, state);
       updatePageArt(doc, step);
@@ -1310,7 +1355,7 @@ function installTour() {
     const scene = scenes[index], currentLocale = locale;
     let settle, timer = 0;
     const job = {
-      index, locale: currentLocale, frame: null, cancelled: false,
+      index, locale: currentLocale, frame: null, cancelled: false, loaded: false,
       promise: new Promise((resolve) => { settle = resolve; }),
       cancel() {
         this.cancelled = true;
@@ -1339,7 +1384,7 @@ function installTour() {
         timer = setTimeout(() => job.cancel(), 6000);
         nextFrame.addEventListener("load", () => {
           clearTimeout(timer);
-          if (!job.cancelled && nextFrame.isConnected) settle(job);
+          if (!job.cancelled && nextFrame.isConnected) { job.loaded = true; settle(job); }
           else job.cancel();
         }, { once: true });
         nextFrame.srcdoc = "<!doctype html>" + page.documentElement.outerHTML;
@@ -1447,6 +1492,10 @@ function installTour() {
         });
         resetStoryScroll();
         warmNext(index + 1);
+        if (waitingForIntro && index === 0 && !document.hidden && !failed && !scrub) {
+          waitingForIntro = false;
+          play();
+        }
     } catch {
       if (token === generation && dialog?.open) showFailure(token);
     }
@@ -1459,6 +1508,8 @@ function installTour() {
     pause();
     score?.disable();
     score = null;
+    music?.disable();
+    music = null;
     generation++;
     localeRequest++;
     localeLoading = false;
@@ -1502,7 +1553,20 @@ function installTour() {
       soundControl.setAttribute("aria-pressed", String(enabled));
       soundControl.setAttribute("aria-busy", String(pending));
     } });
-    headerActions.append(soundButton, exit);
+    musicButton = control(t("backgroundMusic"), "musicOff", () => {
+      if (music?.enabled || music?.pending) music.disable();
+      else if (music) void music.enable();
+    });
+    musicButton.dataset.tourMusic = "";
+    musicButton.setAttribute("aria-pressed", "false");
+    const musicControl = musicButton;
+    music = createTourMusic({ onChange(enabled, pending) {
+      if (dialog !== soundInstance) return;
+      labelControl(musicControl, t("backgroundMusic"), enabled ? "musicOn" : "musicOff");
+      musicControl.setAttribute("aria-pressed", String(enabled));
+      musicControl.setAttribute("aria-busy", String(pending));
+    } });
+    headerActions.append(musicButton, soundButton, exit);
     header.append(title, headerActions);
     const body = element("div", "tour-body");
     stage = element("div", "tour-stage is-art");
@@ -1558,7 +1622,29 @@ function installTour() {
       target.focus({ preventScroll: true });
       target.scrollIntoView({ block: "start", behavior: reduced.matches ? "auto" : "smooth" });
     });
-    story.append(sceneTitle, caption, openLink);
+    routeLink = element("a", "tour-open tour-route-link", t("Train your shadow"));
+    const routeUrl = new URL(tourPageLink("index.html", locale, root, location.href));
+    routeUrl.hash = "route-demo";
+    routeLink.href = routeUrl.href;
+    routeLink.hidden = true;
+    routeLink.addEventListener("click", (event) => {
+      const current = new URL(location.href), destination = new URL(routeLink.href);
+      const homePaths = [root.pathname, new URL("index.html", root).pathname];
+      if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey ||
+          current.origin !== destination.origin || !homePaths.includes(current.pathname) || current.search !== destination.search) return;
+      const target = document.getElementById("route-demo");
+      if (!target) return;
+      event.preventDefault();
+      close();
+      location.hash = "route-demo";
+      const heading = document.getElementById("route-demo-h") || target;
+      heading.setAttribute("tabindex", "-1");
+      heading.focus({ preventScroll: true });
+      target.scrollIntoView({ behavior: reduced.matches ? "auto" : "smooth" });
+    });
+    const links = element("div", "tour-links");
+    links.append(openLink, routeLink);
+    story.append(sceneTitle, caption, links);
     body.append(stage, story);
     const controls = element("footer", "tour-controls");
     chapterSelect = element("select", "tour-select");
@@ -1606,7 +1692,9 @@ function installTour() {
     playButton.dataset.tourAction = "play";
     const next = control(t("Next step"), "next", () => move(1));
     next.dataset.tourAction = "next";
-    actions.append(control(t("Previous step"), "previous", () => move(-1)), playButton,
+    const previous = control(t("Previous step"), "previous", () => move(-1));
+    previous.dataset.tourPrevious = "";
+    actions.append(previous, playButton,
       next, control(t("Reset replay"), "reset", () => {
         seek(0);
         if (localeIncomplete) void refreshLocale(true);
@@ -1635,6 +1723,11 @@ function installTour() {
       dialog.querySelector("#tour-title").textContent = t("title");
       labelControl(dialog.querySelector("[data-tour-exit]"), t("exit"), "exit");
       labelControl(soundButton, t("filmSound"), score?.enabled ? "sound" : "muted");
+      labelControl(musicButton, t("backgroundMusic"), music?.enabled ? "musicOn" : "musicOff");
+      routeLink.textContent = t("Train your shadow");
+      const routeUrl = new URL(tourPageLink("index.html", locale, root, location.href));
+      routeUrl.hash = "route-demo";
+      routeLink.href = routeUrl.href;
       chapterSelect.setAttribute("aria-label", t("chapter"));
       retry.textContent = t(retryKey());
       openLink.textContent = t("open");
@@ -1650,12 +1743,12 @@ function installTour() {
       if (!stage.classList.contains("is-pending")) updateSceneTitle();
       const chapter = scenes[sceneIndex]?.chapter;
       const startsChapter = sceneIndex === 0 || scenes[sceneIndex - 1]?.chapter !== chapter;
-      if (ready) updateCamera(true, true);
+      if (ready || sceneIndex === 0) updateCamera(true, true);
     }
   }
   async function refreshLocale(loadContent = false, startPreview = false) {
     const requested = getLocale();
-    const next = /^[A-Za-z-]+$/.test(requested) && window.shadowPlayerI18n?.locales?.some((item) => item.code === requested) ? requested : "en";
+    const next = tourLocales.has(requested) ? requested : "en";
     const changed = next !== locale;
     if (changed) { dictionary = {}; policies = {}; }
     locale = next;
@@ -1668,6 +1761,7 @@ function installTour() {
     updateEntry();
     const pendingPreview = Boolean(dialog?.open && (changed || startPreview || localeLoading));
     if (pendingPreview) {
+      music?.silence();
       localeLoading = true;
       generation++;
       ready = false;
@@ -1744,7 +1838,7 @@ function installTour() {
   window.addEventListener("resize", alignViewport);
   document.addEventListener("visibilitychange", () => { if (document.hidden && dialog?.open) pause(); });
   reduced.addEventListener?.("change", () => { if (dialog?.open) updateCamera(true); });
-  window.addEventListener("shadowplayer:localechange", () => { void refreshLocale(Boolean(dialog?.open)); });
+  window.addEventListener("shadowplayer:localechange", () => { localeResolved = true; void refreshLocale(Boolean(dialog?.open)); });
   void refreshLocale();
 }
 

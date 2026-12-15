@@ -9,7 +9,7 @@ import { createIllustration, paintIllustration } from "../assets/tour-illustrati
 import { createTourScore } from "../assets/tour-score.mjs";
 import { paintCompactSymbols } from "../assets/tour-symbols.mjs";
 import { createWorkspace } from "../app-ui/learning-data-model.mjs";
-import { previewRoot, previewResourceAllowed, previewCsp, preparePreview, tourPageLink, resumeAfterScrub, healthFlowPosition, framePreview, fitPreview, fitFeaturePreview, previewSourceClipped, measuredPreviewBudget, monitorPreviewPlan, paintTourScope, previewFramingPlan, fitDocumentContext, previewCompositionGroup, svgLabelRegion, svgLabelFit, fitTourSvgLabels, positionRuleChips } from "../assets/tour.js";
+import { previewRoot, previewResourceAllowed, previewCsp, preparePreview, tourPageLink, resumeAfterScrub, healthFlowPosition, framePreview, fitPreview, fitFeaturePreview, previewSourceClipped, measuredPreviewBudget, monitorPreviewPlan, paintTourScope, previewFramingPlan, fitDocumentContext, previewCompositionGroup, svgLabelRegion, svgLabelFit, fitTourSvgLabels, positionRuleChips, tourMoveTarget, useWideBoard } from "../assets/tour.js";
 
 const root = new URL("../", import.meta.url);
 const read = (path) => readFile(new URL(path, root), "utf8");
@@ -26,7 +26,7 @@ const hasToken = (html, token) => {
 };
 
 // The published project is the only CSP source, including in sandboxed srcdoc.
-const moduleUrl = "https://kingsleyhk0323.github.io/ShadowPlayer/assets/tour.js?v=20261215-11";
+const moduleUrl = "https://kingsleyhk0323.github.io/ShadowPlayer/assets/tour.js?v=20261215-12";
 const trustedRoot = previewRoot(moduleUrl);
 assert.equal(trustedRoot?.href, "https://kingsleyhk0323.github.io/ShadowPlayer/");
 for (const url of [
@@ -131,8 +131,8 @@ const svgLabels = [];
 for (const scene of scenes) {
   assert.match(scene.path, /^(?:[a-z-]+\/)?[a-z-]+\.html$/);
   const html = await read(scene.path);
-  assert.equal((html.match(/assets\/tour\.js\?v=20261215-11/g) || []).length, 1, scene.path);
-  assert.equal((html.match(/assets\/tour\.css\?v=20261215-11/g) || []).length, 1, scene.path);
+  assert.equal((html.match(/assets\/tour\.js\?v=20261215-12/g) || []).length, 1, scene.path);
+  assert.equal((html.match(/assets\/tour\.css\?v=20261215-12/g) || []).length, 1, scene.path);
   for (const selector of cameraTargets(scene)) {
     for (const token of selector.split(/\s+/)) assert.ok(hasToken(html, token), scene.path + " missing " + token);
   }
@@ -270,7 +270,7 @@ assert.match(source, /function beginPending\(index\)[\s\S]*?retry\.remove\(\)/);
 assert.match(source, /status\.hidden = true;\s*retry\.remove\(\)/);
 assert.match(source, /retry = button[\s\S]*?playButton\.focus\(\)[\s\S]*?renderScene/);
 assert.doesNotMatch(source, /retry\.hidden|append\(status, retry\)/);
-assert.match(css, /grid-template-rows: auto minmax\(40px, 1fr\) 44px/);
+assert.match(css, /grid-template-rows: auto minmax\(40px, 1fr\) auto/);
 // In short landscape, chapter metadata and the page title share line boxes.
 assert.match(css, /\.tour-chapter \{ display: block; font-size: 1rem; line-height: max\(24px, 1\.5em\); \}/);
 assert.match(css, /\.tour-chapter-meta \{ display: inline; margin-inline-end: \.4rem; \}/);
@@ -376,7 +376,7 @@ const clippedPreview = (codeWidth, right = 200) => ({
 assert.equal(previewSourceClipped(clippedPreview(180)), false);
 assert.equal(previewSourceClipped(clippedPreview(406)), true);
 assert.equal(previewSourceClipped(clippedPreview(180, 241)), true);
-assert.match(css, /grid-template-rows: auto minmax\(40px, 1fr\) 44px/);
+assert.match(css, /grid-template-rows: auto minmax\(40px, 1fr\) auto/);
 const healthSource = await read("architecture.html");
 assert.match(healthSource, /<li data-flow-step="2">The host checks protocol version, worker identity, and availability\.<\/li>/);
 const exportSource = await read("app-ui/learning-data.html");
@@ -959,7 +959,7 @@ assert.ok(layerZ(/\.tour-watermark \{[^}]+\}/) < layerZ(/\.tour-dialog \.tour-st
 assert.ok(layerZ(/\.tour-stage-toggle \{[^}]+\}/) < layerZ(/\.tour-feedback \{[^}]+\}/));
 assert.doesNotMatch(css.match(/\.tour-watermark \{[^}]+\}/)[0], /inline-start|inline-end|transform/);
 assert.match(css, /\.tour-caption \{ min-block-size: 40px; max-block-size: none/);
-assert.match(css, /\.tour-open \{ display: flex; align-items: center; min-block-size: 44px/);
+assert.match(css, /\.tour-open\s*\{[^}]*display: flex; align-items: center;[^}]*min-block-size: 44px/);
 assert.match(css, /html:has\(\.tour-dialog\[open\]\), body:has\(\.tour-dialog\[open\]\) \{ overflow: hidden/);
 assert.match(source, /!ready && sceneIndex === 0 && position >= 9000[\s\S]*?pause\(\)/);
 assert.equal(filmPose(filmAt(9000, true)).shadowProgress, 1);
@@ -1220,3 +1220,37 @@ assert.ok(!framingPlan(1, 2).includes(".home-global-actions > a"));
 assert.match(source, /\"Accept as training label\"[\s\S]*\"Reject suggestion\"/);
 assert.ok(!source.includes('tr("Suggestion accepted as a synthetic training label.")'));
 console.log("Tour offline checks passed: 29 routes, 7 chapters, 18 locales, 87 cues, cinematic geometry, preloading and fake audio.");
+
+// Boundary navigation never rewinds the final page or moves before the first.
+assert.equal(tourMoveTarget(28, 1), null);
+assert.equal(tourMoveTarget(0, -1), null);
+for (let i = 0; i < 29; i++) {
+  if (i < 28) assert.equal(tourMoveTarget(i, 1), (i + 1) * sceneDuration);
+  if (i > 0) assert.equal(tourMoveTarget(i, -1), (i - 1) * sceneDuration);
+}
+assert.equal(useWideBoard(9, "text", 390, 340), true);
+assert.equal(useWideBoard(13, "text", 320, 339), false);
+assert.equal(useWideBoard(9, "stack", 390, 500), false);
+assert.equal(useWideBoard(2, "text", 390, 500), false);
+for (const locale of Object.keys(copy.messages)) {
+  const m = strings.messages[locale];
+  assert.ok(m.backgroundMusic?.trim());
+  for (const [i, key] of ["openingA", "openingB", "openingC"].entries())
+    assert.equal(m[key], copy.messages[locale]["s01" + "abc"[i]]);
+}
+assert.match(source, /waitingForIntro && index === 0 && !document\.hidden/);
+assert.match(source, /music\?\.sync\(\{ position, playing/);
+assert.match(source, /routeUrl\.hash = "route-demo"/);
+assert.match(css, /data-board-wide.*tour-screen/);
+
+// Short landscape lets both closing links wrap without a fixed-height grid row.
+const landscapeRules = css.slice(css.indexOf("@media (max-height: 500px) and (min-width: 520px)"));
+assert.match(landscapeRules, /grid-template-rows: auto minmax\(40px, 1fr\) auto/);
+assert.match(landscapeRules, /:has\(\.tour-route-link:not\(\[hidden\]\)\)\s*\{\s*grid-template-columns: repeat\(2, minmax\(0, 1fr\)\)/);
+assert.match(landscapeRules, /\.tour-open\s*\{[^}]*min-inline-size: 0;[^}]*min-block-size: 44px;[^}]*overflow-wrap: anywhere;/);
+assert.equal(scenes.at(-1).path, "legal.html");
+assert.match(source, /if \(routeLink\) routeLink\.hidden = position < total - 5000/);
+const pendingSource = source.slice(source.indexOf("function beginPending("), source.indexOf("function showFailure("));
+const failureSource = source.slice(source.indexOf("function showFailure("), source.indexOf("function resetStoryScroll("));
+assert.match(pendingSource, /openLink\.href = tourPageLink\(scenes\[index\]\.path/);
+assert.ok(!/openLink\.(hidden|remove|href)/.test(failureSource));

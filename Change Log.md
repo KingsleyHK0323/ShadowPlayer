@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add an independent, opt-in synthesized background track and keep action sounds separate. Restore playback after a slow opening preview only when playback was still intended. Guard navigation at the ends, link the closing artwork to the route demonstration, and give narrow portrait Teach and Imitate boards more room. <!-- OpenAI-Codex -->
+
 - Align session controls, editor and export content in a shared tour column on larger frames. Center the Teach sequence below its scene and retain compact layouts on short screens. <!-- OpenAI-Codex -->
 
 - Keep the page title and current section heading together in document tour shots. Drop the optional topic label when the measured preview is too short. <!-- OpenAI-Codex -->

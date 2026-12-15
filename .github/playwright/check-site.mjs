@@ -76,6 +76,7 @@ const results = new Map(ENGINES.map(({ name }) => [name, {
   assetFailures: 0,
   pageErrors: 0,
   consoleErrors: 0,
+  audioMeasurements: [],
   probes: Object.create(null),
 }]));
 
@@ -482,6 +483,208 @@ async function inspectTour(page, engine, route, viewport) {
   }
 }
 
+// Run only after all 29 page checks have finished, so navigation cannot cancel their requests.
+async function inspectTourAudioAndEnding(context, engine, viewport) {
+  const route = "./", page = await context.newPage();
+  attachPageDiagnostics(page, engine, route, viewport.name);
+  const activity = trackTourRequests(page);
+  let category = "tour-audio-controls";
+  try {
+    const response = await page.goto(asUrl(route), { waitUntil: "load", timeout: NAVIGATION_TIMEOUT_MS });
+    if (response?.status() !== 200) throw new Error("Tour check could not load the homepage.");
+    const entry = page.locator("[data-tour-start]");
+    const dialog = page.locator("dialog.tour-dialog");
+    const music = dialog.locator("[data-tour-music]");
+    const sound = dialog.locator("[data-tour-sound]");
+    const play = dialog.locator('[data-tour-action="play"]');
+    const progress = dialog.locator("[data-tour-progress]");
+    const next = dialog.locator('[data-tour-action="next"]');
+    const waitPressed = async (selector, value) => {
+      await page.waitForFunction(({ selector, value }) => {
+        const node = document.querySelector(".tour-dialog " + selector);
+        return node?.getAttribute("aria-pressed") === String(value) &&
+          node.getAttribute("aria-busy") !== "true";
+      }, { selector, value }, { timeout: 5000 });
+    };
+    const open = async () => {
+      await entry.click({ timeout: 4000 });
+      await dialog.waitFor({ state: "visible", timeout: 4000 });
+      await page.waitForFunction(() => Boolean(document.querySelector(".tour-dialog [data-tour-failure]") ||
+        document.querySelector(".tour-dialog iframe[data-tour-preview]")?.contentDocument?.querySelector("[data-tour-focus]")),
+        null, { timeout: 16000 });
+      if (await dialog.locator("[data-tour-failure]").count()) throw new Error("Tour preview failed.");
+      // Opening starts playback. Pause before checking controls or seeking.
+      if (await dialog.getAttribute("data-tour-playing") === "true") {
+        await play.click({ timeout: 3000 });
+      }
+      await page.waitForFunction(() => document.querySelector(".tour-dialog")?.dataset.tourPlaying === "false",
+        null, { timeout: 3000 });
+      await activity.idle();
+    };
+    const controlsOff = async () => {
+      await waitPressed("[data-tour-music]", false);
+      await waitPressed("[data-tour-sound]", false);
+    };
+    await open();
+    await controlsOff();
+    const sizes = await Promise.all([music, sound].map(async (control) => {
+      if (await control.count() !== 1) throw new Error("Expected exactly one music and sound control.");
+      return control.evaluate((node) => {
+        const r = node.getBoundingClientRect();
+        const style = getComputedStyle(node);
+        return r.width >= 44 && r.height >= 44 && style.visibility !== "hidden" && style.display !== "none";
+      });
+    }));
+    if (!sizes.every(Boolean)) throw new Error("Music and sound controls must be visible and at least 44×44px.");
+    await music.click({ timeout: 4000 });
+    await waitPressed("[data-tour-music]", true);
+    await waitPressed("[data-tour-sound]", false);
+    await sound.click({ timeout: 4000 });
+    await waitPressed("[data-tour-sound]", true);
+    await waitPressed("[data-tour-music]", true);
+    await music.click({ timeout: 4000 });
+    await waitPressed("[data-tour-music]", false);
+    await waitPressed("[data-tour-sound]", true);
+    await play.click({ timeout: 3000 });
+    await page.waitForFunction(() => document.querySelector(".tour-dialog")?.dataset.tourPlaying === "true",
+      null, { timeout: 3000 });
+    await play.click({ timeout: 3000 });
+    await page.waitForFunction(() => document.querySelector(".tour-dialog")?.dataset.tourPlaying === "false",
+      null, { timeout: 3000 });
+    await waitPressed("[data-tour-sound]", true);
+    await music.click({ timeout: 4000 });
+    await waitPressed("[data-tour-music]", true);
+    await activity.idle();
+    await dialog.locator("[data-tour-exit]").click({ timeout: 3000 });
+    await dialog.waitFor({ state: "detached", timeout: 3000 });
+    await open();
+    await controlsOff();
+    probe(engine, route, viewport.name, category, true, "Audio controls failed.");
+
+    category = "tour-ending";
+    if (await dialog.getAttribute("data-tour-playing") !== "false") throw new Error("Tour must be paused before seeking.");
+    // Use the range's input handler to seek without waiting six minutes.
+    const seek = async (milliseconds) => {
+      await progress.evaluate((node, value) => {
+        node.value = String(value);
+        node.dispatchEvent(new Event("input", { bubbles: true }));
+      }, milliseconds);
+      await activity.idle();
+    };
+    const end = Number(await progress.getAttribute("max"));
+    if (end !== 348000) throw new Error("Unexpected tour duration: " + end);
+    const nearEnd = 345000;
+    await seek(nearEnd);
+    const before = Number(await progress.inputValue());
+    if (before !== nearEnd) throw new Error("Near-end seek did not reach the requested position.");
+    if (await next.getAttribute("aria-disabled") !== "true") throw new Error("Next should be unavailable in the final scene.");
+    await next.focus();
+    await page.keyboard.press("Enter");
+    if (Number(await progress.inputValue()) < before) throw new Error("Next step rewound the near-end position.");
+    await seek(end);
+    await page.waitForFunction(() => {
+      const dialog = document.querySelector(".tour-dialog");
+      if (dialog?.querySelector("[data-tour-failure]")) return true;
+      const link = dialog?.querySelector("[data-tour-open]");
+      const doc = dialog?.querySelector("iframe[data-tour-preview]")?.contentDocument;
+      return dialog?.dataset.tourPlaying === "false" && link && doc &&
+        new URL(link.href).pathname.endsWith("/legal.html") &&
+        new URL(doc.baseURI).pathname === new URL(link.href).pathname &&
+        Boolean(doc.querySelector("[data-tour-focus]"));
+    }, null, { timeout: 16000 });
+    if (await dialog.locator("[data-tour-failure]").count()) throw new Error("Final tour preview failed.");
+    await activity.idle();
+    await next.focus();
+    await page.keyboard.press("Enter");
+    if (Number(await progress.inputValue()) !== end) throw new Error("Next step moved away from the end.");
+    const replay = await play.getAttribute("aria-label");
+    if (replay !== "Replay") throw new Error("Expected the English Replay control at the end; got " + replay);
+    const legalLink = dialog.locator("[data-tour-open]");
+    await legalLink.waitFor({ state: "visible", timeout: 4000 });
+    const legalDestination = await legalLink.evaluate((a) => {
+      const url = new URL(a.href), rect = a.getBoundingClientRect();
+      return url.origin === location.origin && url.pathname.endsWith("/legal.html") &&
+        rect.width > 0 && rect.height > 0 && getComputedStyle(a).visibility !== "hidden";
+    });
+    if (!legalDestination) throw new Error("The final scene must offer a visible legal-page link.");
+    const links = await page.evaluate(() => ({
+      route: [...document.querySelectorAll(".tour-dialog a")].some((a) =>
+        !a.hidden && new URL(a.href).origin === location.origin && new URL(a.href).hash === "#route-demo" &&
+        Boolean(document.getElementById("route-demo"))),
+      legal: ["terms", "privacy"].every((id) => [...document.querySelectorAll("a[href]")].some((a) => {
+        const url = new URL(a.href);
+        return url.origin === location.origin && url.pathname.endsWith("/legal.html") && url.hash === "#" + id;
+      }))
+    }));
+    if (!links.route || !links.legal) throw new Error("Missing route-demo or legal terms/privacy links.");
+    await play.click({ timeout: 3000 });
+    await page.waitForFunction(() => Number(document.querySelector(".tour-dialog [data-tour-progress]")?.value) < 3000 &&
+      document.querySelector(".tour-dialog")?.dataset.tourPlaying === "true", null, { timeout: 3000 });
+    await play.click({ timeout: 3000 });
+    await activity.idle();
+    probe(engine, route, viewport.name, category, true, "Tour ending failed.");
+
+    category = "tour-music-offline";
+    const measurement = await page.evaluate(async () => {
+      // Render the production graph using an offline clock for its look-ahead scheduler.
+      // No microphone, system audio, live output device, or replacement synthesis is used.
+      const Offline = globalThis.OfflineAudioContext || globalThis.webkitOfflineAudioContext;
+      if (!Offline) throw new Error("OfflineAudioContext is unavailable.");
+      const { createTourMusic } = await import(new URL("assets/tour-music.mjs?v=20261215-1", location.href).href);
+      const rate = 44100, seconds = 1.5;
+      const offline = new Offline(2, Math.ceil(rate * seconds), rate);
+      let clock = 0;
+      const adapter = {
+        state: "running", destination: offline.destination,
+        get currentTime() { return clock; },
+        createGain: () => offline.createGain(),
+        createOscillator: () => offline.createOscillator(),
+        resume: async () => {}, close: async () => {}
+      };
+      const music = createTourMusic({ createContext: () => adapter });
+      if (!await music.enable()) throw new Error("Production music scheduler could not be enabled.");
+      for (let ms = 0; ms < seconds * 1000; ms += 50) {
+        clock = ms / 1000;
+        music.sync({ position: ms, playing: true, visible: true, ready: true });
+        if (!music.enabled) throw new Error("Production music scheduler stopped at " + ms + "ms.");
+      }
+      let timer;
+      try {
+        const buffer = await Promise.race([offline.startRendering(), new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error("Offline music rendering timed out.")), 8000);
+        })]);
+        let peak = 0, sum = 0, samples = 0, nonfinite = 0, clipped = 0;
+        for (let channel = 0; channel < buffer.numberOfChannels; channel++) {
+          for (const value of buffer.getChannelData(channel)) {
+            samples++;
+            if (!Number.isFinite(value)) { nonfinite++; continue; }
+            const magnitude = Math.abs(value);
+            peak = Math.max(peak, magnitude);
+            sum += value * value;
+            if (magnitude >= 1) clipped++;
+          }
+        }
+        return { peak, rms: Math.sqrt(sum / samples), samples, nonfinite, clipped };
+      } finally {
+        clearTimeout(timer);
+        music.disable();
+      }
+    });
+    results.get(engine).audioMeasurements.push({ viewport: viewport.name, ...measurement });
+    probe(engine, route, viewport.name, category,
+      measurement.samples > 0 && measurement.nonfinite === 0 && measurement.clipped === 0 &&
+      measurement.rms > 0.00001 && measurement.peak < 1,
+      "Offline production music was silent, nonfinite, or clipped: " + JSON.stringify(measurement));
+    await activity.idle();
+  } catch (error) {
+    console.error("Tour check failed for", engine, viewport.name, category, error);
+    probe(engine, route, viewport.name, category, false, error.message);
+  } finally {
+    activity.dispose();
+    await page.close();
+  }
+}
+
 function attachPageDiagnostics(page, engine, route, viewport) {
   const stats = results.get(engine);
   page.on("pageerror", (error) => {
@@ -612,6 +815,21 @@ function markdownSummary(routeSource, expectedPages) {
     "",
   ];
 
+  for (const { name } of ENGINES) {
+    const stats = results.get(name);
+    const checks = ["tour-audio-controls", "tour-ending", "tour-music-offline"].map((key) => {
+      const value = stats.probes[key] || { passed: 0, total: 0 };
+      return key + " " + value.passed + "/" + value.total;
+    });
+    lines.push(name + ": " + checks.join("; ") + ".");
+    for (const m of stats.audioMeasurements) {
+      lines.push("Offline music " + m.viewport + ": peak=" + m.peak.toFixed(6) +
+        ", RMS=" + m.rms.toFixed(6) + ", samples=" + m.samples +
+        ", nonfinite=" + m.nonfinite + ", clipped=" + m.clipped + ".");
+    }
+  }
+  lines.push("");
+
   if (failures.length) {
     lines.push("### Failures", "", "| Engine | Viewport | Check | URL | Details |", "| --- | --- | --- | --- | --- |");
     for (const failure of failures.slice(0, 160)) {
@@ -668,12 +886,19 @@ async function main() {
       for (const viewport of VIEWPORTS) {
         const context = await browser.newContext({ viewport: { width: viewport.width, height: viewport.height } });
         try {
+          let checkedPages = 0;
           for (const route of routePlan.routes) {
             if (Date.now() - startedAt >= SUITE_TIME_LIMIT_MS) {
               recordFailure(name, route, viewport.name, "suite-time-limit", "Stopped remaining pages because the 22-minute suite limit was reached.");
               break;
             }
             await checkPage(context, name, viewport, route);
+            checkedPages++;
+          }
+          if (checkedPages === routePlan.routes.length && Date.now() - startedAt < SUITE_TIME_LIMIT_MS) {
+            await inspectTourAudioAndEnding(context, name, viewport);
+          } else if (checkedPages === routePlan.routes.length) {
+            recordFailure(name, "./", viewport.name, "suite-time-limit", "Stopped before the tour audio and ending checks at the 22-minute suite limit.");
           }
         } finally {
           await context.close();
