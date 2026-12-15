@@ -1366,6 +1366,149 @@ class PackageTests(unittest.TestCase):
                     package.load_learning_project(self.path)
 
 
+    def test_v8_review_provenance_round_trip_and_legacy_bytes(self):
+        from shadowplayer_worker.learning_review import examples_from_rows
+
+        rows, segments = self._temporal_demonstrations()
+        policy = package.PlayStyle()
+        for row in rows:
+            policy.record(*row)
+        self.assertTrue(policy.train())
+        temporal = TemporalImitation.fit(rows, segments)
+        sources = ("manual_keyboard",) * len(rows)
+        options = dict(source_category="manual_keyboard", consent_scope="this_local_export_only")
+        legacy = package.prepare_package_preview(policy, **options)
+        self.assertEqual(legacy.manifest["version"], 4)
+        base = package.prepare_package_preview(
+            policy, **options, sample_sources=sources, temporal_policy=temporal,
+            temporal_indices=tuple(range(len(rows))),
+        )
+        examples = examples_from_rows(rows, sources, tuple(range(len(rows))), tuple(segments))
+        examples = tuple(replace(item, round_completed=(True, False, None)[i % 3])
+                         for i, item in enumerate(examples))
+        plan = package.prepare_review_provenance_preview(base, examples)
+        loaded = package.load_learning_project_bytes(plan.data)
+        self.assertEqual(loaded.package_version, 8)
+        self.assertEqual(loaded.review_base_version, 5)
+        self.assertEqual(loaded.review_provenance, tuple((item.round_completed, None) for item in examples))
+        self.assertEqual(loaded.sample_sources, sources)
+        self.assertEqual(loaded.trained_samples(), policy.trained_samples())
+        self.assertEqual(loaded.temporal_model.to_dict(), temporal.to_dict())
+        self.assertEqual(loaded.model.predict(80, 5), policy.predict(80, 5))
+        self.assertEqual(base.data, package.prepare_package_preview(
+            policy, **options, sample_sources=sources, temporal_policy=temporal,
+            temporal_indices=tuple(range(len(rows))),
+        ).data)
+        package.save_package_preview(plan, self.path)
+        self.assertEqual(self.path.read_bytes(), plan.data)
+        with self.assertRaises(FileExistsError):
+            package.save_package_preview(plan, self.path)
+        with self.assertRaises(ValueError):
+            package.load_package(self.path)
+
+    def test_v8_full_capacity_keeps_order_and_unknown_status(self):
+        from shadowplayer_worker.learning_review import examples_from_rows
+
+        policy = package.PlayStyle()
+        for i in range(package.PlayStyle.CAPACITY):
+            policy.record(i / 50, -50 if i % 2 else 50, 5, -1 if i % 2 else 1)
+        self.assertTrue(policy.train())
+        rows = policy.trained_samples()
+        sources = ("manual_keyboard",) * len(rows)
+        examples = list(examples_from_rows(rows, sources))
+        examples[-1] = replace(examples[-1], round_completed=True)
+        base = package.prepare_package_preview(
+            policy, source_category="manual_keyboard", consent_scope="this_local_export_only",
+            sample_sources=sources,
+        )
+        plan = package.prepare_review_provenance_preview(base, examples)
+        loaded = package.load_learning_project_bytes(plan.data)
+        self.assertEqual(len(loaded.review_provenance), 2048)
+        self.assertEqual(loaded.review_provenance[0], (None, None))
+        self.assertEqual(loaded.review_provenance[-1], (True, None))
+        self.assertEqual(loaded.trained_samples(), rows)
+
+    def test_v8_visual_projects_and_ai_modes_remain_separate(self):
+        from shadowplayer_worker.learning_review import examples_from_rows
+
+        rows = self.policy.trained_samples()
+        sources = ("manual_pointer",) * (len(rows) - 3) + ("reviewed_ai_annotation",) * 3
+        examples = list(examples_from_rows(rows, sources))
+        examples[0] = replace(examples[0], round_completed=True)
+        examples[1] = replace(examples[1], round_completed=False)
+        for index, mode in zip(range(len(rows) - 3, len(rows)), ("local", "cloud", "unknown")):
+            examples[index] = replace(examples[index], ai_mode=mode)
+        options = dict(source_category="mixed", consent_scope="this_local_export_only",
+                       sample_sources=sources)
+        visual_rows = self._visual_examples(1)
+        single = package.prepare_learning_bundle_preview(self.policy, **options, visual_examples=visual_rows)
+        projects = self._separate_visual_projects()
+        multi = package.prepare_multi_visual_bundle_preview(self.policy, **options, visual_projects=projects)
+        for base, version in ((single, 6), (multi, 7)):
+            with self.subTest(version=version):
+                plan = package.prepare_review_provenance_preview(base, tuple(examples))
+                loaded = package.load_learning_project_bytes(plan.data)
+                self.assertEqual(loaded.review_base_version, version)
+                self.assertEqual(loaded.review_provenance[-3:], ((None, "local"), (None, "cloud"), (None, "unknown")))
+                self.assertEqual(loaded.play_style.trained_samples(), rows)
+                original = package.load_learning_project_bytes(base.data)
+                from shadowplayer_worker.scope_preview import format_visual_bundle_preview
+                displayed_rows = (original.visual_examples if version == 6
+                                  else original.visual_projects)
+                preview_text = format_visual_bundle_preview(plan, displayed_rows)
+                self.assertIn("v8", preview_text)
+                self.assertIn(plan.sha256, preview_text)
+                self.assertIn("1 local, 1 cloud", preview_text)
+                if version == 6:
+                    self.assertEqual(loaded.visual_examples, original.visual_examples)
+                else:
+                    self.assertEqual(loaded.visual_projects, original.visual_projects)
+                self.assertIsNone(original.review_provenance)
+
+    def test_v8_rejects_misaligned_or_modified_review_and_noncanonical_archives(self):
+        from shadowplayer_worker.learning_review import examples_from_rows
+
+        rows = self.policy.trained_samples()
+        sources = ("manual_keyboard",) * len(rows)
+        base = package.prepare_package_preview(
+            self.policy, source_category="manual_keyboard", consent_scope="this_local_export_only",
+            sample_sources=sources,
+        )
+        examples = examples_from_rows(rows, sources, round_completed=True)
+        for changed in (
+            (replace(examples[0], row=(*rows[0][:3], float(rows[0][3]))), *examples[1:]),
+            (replace(examples[0], source_category="unknown"), *examples[1:]),
+            (replace(examples[0], round_completed=1), *examples[1:]),
+            (replace(examples[0], ai_mode="cloud"), *examples[1:]),
+            (replace(examples[0], temporal_order=0, temporal_segment=0), *examples[1:]),
+            (replace(examples[0], example_id=examples[1].example_id), *examples[1:]),
+            tuple(reversed(examples)),
+        ):
+            with self.subTest(changed=changed[0].example_id), self.assertRaises(ValueError):
+                package.prepare_review_provenance_preview(base, changed)
+        plan = package.prepare_review_provenance_preview(base, examples)
+        manifest, payload = package._read_archive(plan.data, limit=package.LEARNING_BUNDLE_LIMIT)
+        for mutate in (
+            lambda doc: doc["review_rows"][0].__setitem__(0, False),
+            lambda doc: doc["review_rows"][0].__setitem__(0, 1),
+            lambda doc: doc["review_rows"][0].__setitem__(1, "cloud"),
+            lambda doc: doc.__setitem__("extra", True),
+            lambda doc: doc.__setitem__("base_sha256", "0" * 64),
+        ):
+            doc = json.loads(manifest)
+            mutate(doc)
+            data = package._archive_bytes(package._encode(doc), payload, limit=package.LEARNING_BUNDLE_LIMIT)
+            with self.assertRaises(ValueError):
+                package.load_learning_project_bytes(data)
+        with self.assertRaises(ValueError):
+            package.load_learning_project_bytes(plan.data + b"extra")
+        with self.assertRaises(ValueError):
+            package.prepare_review_provenance_preview(
+                package.prepare_package_preview(self.policy, source_category="manual_keyboard",
+                                                consent_scope="this_local_export_only"), examples,
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
 

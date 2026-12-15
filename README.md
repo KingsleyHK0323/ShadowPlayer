@@ -135,6 +135,17 @@ In **Game Monitor**, select one already authorized window and choose **Use curre
 
 <!-- OpenAI-Codex -->
 
+#### Optional round status in learning ZIPs
+
+In **Learning data**, select a trained PlayStyle model and choose **Include round status and AI mode in the learning ZIP** if you want to keep these recorded fields. The option starts off. Review the version, counts, size and SHA-256 before confirming the export. The option clears after the export attempt.
+
+This creates a v8 ZIP when the selected rows contain recorded status or AI mode. Older app versions cannot read v8. The ordinary export remains available with the option off. Older ZIPs do not record these per-row fields, so their completion status and AI mode remain unknown after loading.
+
+Manual rows qualify for human holdout or manual comparison training only when marked completed. Interrupted and unknown rows remain available for supported imitation uses. Loading does not grant capture, input or AI permission or select Temporal. The saved status is a local claim and does not prove who produced a row.
+
+<!-- OpenAI-Codex -->
+
+
 #### Review a supplementary Teach round
 
 Open the pending round in **Teach** to inspect its original rows. Use the view and source selectors to find direction changes, direct reversals or zero observations. Use **Previous shown row**, **Next shown row** and **Show all rows** to navigate. The detail below the table compares the selected observation with its original predecessor. A segment boundary prevents movement comparisons across a skipped interval.

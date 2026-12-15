@@ -357,6 +357,35 @@ class TestSafeExport(unittest.TestCase):
                 self.assertEqual(self.invoke("--verify-learning-zip", path, "--sha256", "0" * 64)[0], 1)
                 self.assertEqual(path.read_bytes(), data)
 
+    def test_v8_learning_check_reports_full_archive_without_review_values(self):
+        import hashlib
+        from dataclasses import replace
+        from shadowplayer_worker import learning_package as package
+        from shadowplayer_worker.learning_review import examples_from_rows
+
+        policy = package.PlayStyle()
+        for i in range(20):
+            policy.record(i / 32, -50 if i < 10 else 50, 5, -1 if i < 10 else 1)
+        self.assertTrue(policy.train())
+        sources = ("manual_keyboard",) * 19 + ("reviewed_ai_annotation",)
+        examples = list(examples_from_rows(policy.trained_samples(), sources))
+        examples[0] = replace(examples[0], round_completed=False)
+        examples[-1] = replace(examples[-1], ai_mode="cloud")
+        base = package.prepare_package_preview(
+            policy, source_category="mixed", consent_scope="this_local_export_only",
+            sample_sources=sources,
+        )
+        plan = package.prepare_review_provenance_preview(base, examples)
+        self.target.write_bytes(plan.data)
+        status, out, err = self.invoke("--verify-learning-zip", self.target, "--sha256", plan.sha256)
+        self.assertEqual((status, err), (0, ""))
+        result = json.loads(out)
+        self.assertEqual((result["version"], result["demonstration_count"]), (8, 20))
+        self.assertEqual(result["sha256"], hashlib.sha256(plan.data).hexdigest())
+        self.assertNotIn("cloud", out)
+        self.assertNotIn(str(self.target), out)
+        self.assertEqual(self.target.read_bytes(), plan.data)
+
     def test_single_bounded_read_and_short_read_rejected(self):
         from unittest.mock import patch
         from shadowplayer_worker import learning_package

@@ -32,6 +32,33 @@ def temporal_demonstrations():
 
 
 class LearningReviewTests(unittest.TestCase):
+    def test_review_coordinates_match_playstyle_without_loss_or_action_conversion(self):
+        from shadowplayer_worker.learning_review import review_provenance_for_export
+
+        row = (0, 22, 50, 1)
+        manual = examples_from_rows((row,), "manual_keyboard", round_completed=True)
+        ai = append_reviewed_ai_example(manual, (1, 23, 51, 1.0), ai_mode="local")
+        self.assertEqual(tuple(type(value) for value in manual[0].row), (float, float, float, int))
+        self.assertEqual(tuple(type(value) for value in ai[-1].row), (float, float, float, float))
+        for invalid in (True, float("nan"), float("inf"), 2 ** 53 + 1, 10 ** 1000):
+            for column in range(3):
+                values = list(row)
+                values[column] = invalid
+                with self.subTest(column=column, kind=type(invalid)):
+                    with self.assertRaises(ValueError):
+                        examples_from_rows((values,), "manual_keyboard")
+                    with self.assertRaises(ValueError):
+                        append_reviewed_ai_example((), values)
+        rounded = (0.0, float(2 ** 53), 50.0, 1)
+        changed = (0.0, 2 ** 53 + 1, 50.0, 1)
+        from dataclasses import replace
+        for bad in (changed, (0.0, 2 ** 53 - 1, 50.0, 1), (*rounded[:3], 1.0)):
+            with self.assertRaises(ValueError):
+                review_provenance_for_export(
+                    (rounded,), (rounded,), (replace(manual[0], row=bad),),
+                    sample_sources=("manual_keyboard",),
+                )
+
     def _models_and_examples(self):
         rows, segments = temporal_demonstrations()
         policy = PlayStyle()
@@ -322,6 +349,44 @@ class LearningReviewTests(unittest.TestCase):
         self.assertEqual(after.temporal_order, before.temporal_order + 1)
         self.assertEqual(second.temporal.to_dict()["segments"],
                          [item.temporal_segment for item in second.examples[:-1]])
+
+
+class ReviewProvenanceTests(unittest.TestCase):
+    def test_bounded_typed_and_aligned_review_fields(self):
+        from dataclasses import replace
+        from shadowplayer_worker.learning_review import (
+            review_provenance_for_export, validate_review_provenance,
+        )
+
+        rows = tuple((i / 50, 20.0, 40.0, -1 if i % 2 else 1) for i in range(2048))
+        sources = ("manual_keyboard",) * len(rows)
+        examples = examples_from_rows(rows, sources, round_completed=True)
+        fields = review_provenance_for_export(rows, rows, examples, sample_sources=sources)
+        self.assertEqual(len(fields), 2048)
+        self.assertTrue(all(field == (True, None) for field in fields))
+        for changed in (
+            replace(examples[0], row=(*rows[0][:3], float(rows[0][3]))),
+            replace(examples[0], row=(True, *rows[0][1:])),
+            replace(examples[0], row=(10 ** 1000, *rows[0][1:])),
+            replace(examples[0], source_category="mixed"),
+            replace(examples[0], round_completed=1),
+            replace(examples[0], ai_mode="local"),
+            replace(examples[0], temporal_order=False, temporal_segment=0),
+        ):
+            with self.subTest(changed=changed.example_id), self.assertRaises(ValueError):
+                review_provenance_for_export(
+                    rows, rows, (changed, *examples[1:]), sample_sources=sources,
+                )
+        with self.assertRaises(ValueError):
+            validate_review_provenance((*fields, (True, None)), (*sources, "manual_keyboard"))
+        for fields, sources in (
+            (((True, "local"),), ("reviewed_ai_annotation",)),
+            (((None, "cloud"),), ("manual_pointer",)),
+            (((1, None),), ("manual_keyboard",)),
+            (((None, "other"),), ("reviewed_ai_annotation",)),
+        ):
+            with self.assertRaises(ValueError):
+                validate_review_provenance(fields, sources)
 
 
 if __name__ == "__main__":

@@ -11,7 +11,7 @@ import re
 import sys
 import struct
 import zlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from zipfile import BadZipFile, ZipFile, ZipInfo, ZIP_STORED
 
 if __package__:
@@ -38,6 +38,8 @@ PACKAGE_V4 = 4
 PACKAGE_V5 = 5
 PACKAGE_V6 = 6
 PACKAGE_V7 = 7
+PACKAGE_V8 = 8
+REVIEW_PROJECT_SCHEMA = "shadowplayer-learning-project/8"
 PACKAGE_SCHEMA_V4 = "shadowplayer-learning-package/4"
 PACKAGE_SCHEMA_V5 = "shadowplayer-learning-package/5"
 LEARNING_BUNDLE_SCHEMA_V6 = "shadowplayer-learning-bundle/6"
@@ -101,6 +103,8 @@ class LearningPackage:
     source_category: str
     consent_scope: str
     package_version: int = PACKAGE_V5
+    review_provenance: tuple | None = None
+    review_base_version: int | None = None
 
     @property
     def ready(self):
@@ -148,6 +152,8 @@ class LearningBundle:
     temporal_indices: tuple[int, ...]
     visual_examples: tuple[object, ...]
     provenance: BundleProvenance
+    review_provenance: tuple | None = None
+    review_base_version: int | None = None
 
     @property
     def ready(self):
@@ -173,6 +179,8 @@ class MultiVisualBundle:
     temporal_indices: tuple[int, ...]
     visual_projects: tuple[tuple[object, ...], ...]
     provenance: BundleProvenance
+    review_provenance: tuple | None = None
+    review_base_version: int | None = None
 
     @property
     def ready(self):
@@ -1295,7 +1303,7 @@ def _learning_project_manifest(data):
         document = json.loads(manifest.decode("ascii"))
         if (type(document) is not dict or type(document.get("version")) is not int
                 or document["version"] not in (
-                    1, 2, 3, PACKAGE_V4, PACKAGE_V5, PACKAGE_V6, PACKAGE_V7,
+                    1, 2, 3, PACKAGE_V4, PACKAGE_V5, PACKAGE_V6, PACKAGE_V7, PACKAGE_V8,
                 )):
             raise ValueError("Unsupported learning project version")
         return document
@@ -1305,11 +1313,108 @@ def _learning_project_manifest(data):
 
 def _load_learning_project_bytes(data):
     document = _learning_project_manifest(data)
+    if document["version"] == PACKAGE_V8:
+        return _load_review_project_bytes(data)
     if document["version"] == PACKAGE_V7:
         return _load_multi_visual_bundle_bytes(data)
     if document["version"] == PACKAGE_V6:
         return _load_learning_bundle_bytes(data)
     return _load_package_bytes(data)
+
+
+def _review_project_parts(project):
+    if type(project) is LearningPackage:
+        policy, temporal = project.model, project.temporal_model
+    elif type(project) in (LearningBundle, MultiVisualBundle):
+        policy, temporal = project.play_style, project.temporal_policy
+    else:
+        raise ValueError("A source-aligned learning project is required")
+    if policy is None or not policy.ready:
+        raise ValueError("Review provenance requires trained numeric rows")
+    segments = tuple(temporal.to_dict()["segments"]) if temporal is not None else ()
+    return policy, project.sample_sources, project.temporal_indices, segments
+
+
+def _review_manifest(base_manifest, base_sha256, fields):
+    binding = {"base_sha256": base_sha256, "rows": fields}
+    return _encode({
+        "version": PACKAGE_V8,
+        "package_schema": REVIEW_PROJECT_SCHEMA,
+        "base_manifest": base_manifest,
+        "base_sha256": base_sha256,
+        "review_rows": fields,
+        "review_sha256": hashlib.sha256(_encode(binding)).hexdigest(),
+    })
+
+
+def _load_review_project_bytes(data):
+    if __package__:
+        from .learning_review import validate_review_provenance
+    else:
+        from learning_review import validate_review_provenance
+    try:
+        manifest, payload = _read_archive(data, limit=LEARNING_BUNDLE_LIMIT)
+        document = json.loads(manifest.decode("ascii"))
+        if (type(document) is not dict or set(document) != {
+                "version", "package_schema", "base_manifest", "base_sha256",
+                "review_rows", "review_sha256",
+        } or type(document["version"]) is not int or document["version"] != PACKAGE_V8
+                or document["package_schema"] != REVIEW_PROJECT_SCHEMA
+                or type(document["base_manifest"]) is not dict
+                or type(document["base_manifest"].get("version")) is not int
+                or document["base_manifest"]["version"] not in (PACKAGE_V5, PACKAGE_V6, PACKAGE_V7)
+                or type(document["base_sha256"]) is not str
+                or not re.fullmatch(r"[0-9a-f]{64}", document["base_sha256"])):
+            raise ValueError("Invalid review project manifest")
+        base_manifest = document["base_manifest"]
+        base = _archive_bytes(_encode(base_manifest), payload, limit=LEARNING_BUNDLE_LIMIT)
+        digest = hashlib.sha256(base).hexdigest()
+        if digest != document["base_sha256"]:
+            raise ValueError("Review project base digest does not match")
+        project = _load_learning_project_bytes(base)
+        _policy, sources, _indices, _segments = _review_project_parts(project)
+        fields = validate_review_provenance(document["review_rows"], sources)
+        expected = _review_manifest(base_manifest, digest, fields)
+        if manifest != expected or data != _archive_bytes(expected, payload, limit=LEARNING_BUNDLE_LIMIT):
+            raise ValueError("Review project is not canonical or its digest does not match")
+        base_version = base_manifest["version"]
+        if type(project) is LearningPackage:
+            return replace(project, package_version=PACKAGE_V8, review_provenance=fields,
+                           review_base_version=base_version)
+        return replace(project, provenance=replace(project.provenance, package_version=PACKAGE_V8),
+                       review_provenance=fields, review_base_version=base_version)
+    except (KeyError, IndexError, TypeError, *_ARCHIVE_DECODE_ERRORS) as exc:
+        raise ValueError("Invalid review project") from exc
+
+
+def prepare_review_provenance_preview(base_preview, examples) -> PackagePreview:
+    """Opt in to the two local review fields on an already validated v5, v6 or v7 preview."""
+    if __package__:
+        from .learning_review import review_provenance_for_export
+    else:
+        from learning_review import review_provenance_for_export
+    if type(base_preview) is not PackagePreview or type(base_preview.data) is not bytes:
+        raise ValueError("A validated base preview is required")
+    document = _learning_project_manifest(base_preview.data)
+    if document["version"] not in (PACKAGE_V5, PACKAGE_V6, PACKAGE_V7):
+        raise ValueError("Review provenance requires a v5, v6 or v7 numeric project")
+    project = _load_learning_project_bytes(base_preview.data)
+    checked = _preview_from_package_bytes(base_preview.data, validate=False)
+    if base_preview != checked:
+        raise ValueError("The base preview changed")
+    policy, sources, indices, segments = _review_project_parts(project)
+    fields = review_provenance_for_export(
+        policy.recorded_samples(), policy.trained_samples(), examples,
+        sample_sources=sources, temporal_indices=indices, temporal_segments=segments,
+    )
+    if not any(completed is not None or mode in ("local", "cloud")
+               for completed, mode in fields):
+        raise ValueError("No recorded round status or AI mode is available")
+    manifest, payload = _read_archive(base_preview.data, limit=LEARNING_BUNDLE_LIMIT)
+    outer = _review_manifest(json.loads(manifest.decode("ascii")), checked.sha256, fields)
+    data = _archive_bytes(outer, payload, limit=LEARNING_BUNDLE_LIMIT)
+    _load_review_project_bytes(data)
+    return _preview_from_package_bytes(data, validate=False)
 
 
 def load_learning_project_bytes(data: bytes) -> PlayStyle | LearningPackage | LearningBundle | MultiVisualBundle:
@@ -1405,7 +1510,10 @@ def _preview_from_package_bytes(data, *, validate=True):
         return _preview_from_learning_bundle_bytes(data, validate=False)
     if document.get("version") == PACKAGE_V7:
         return _preview_from_multi_visual_bundle_bytes(data, validate=False)
-    if document.get("version") != PACKAGE_V5 or data != _archive_bytes(manifest, payload):
+    if document.get("version") == PACKAGE_V8:
+        if data != _archive_bytes(manifest, payload, limit=LEARNING_BUNDLE_LIMIT):
+            raise ValueError("Review project ZIP is not canonical")
+    elif document.get("version") != PACKAGE_V5 or data != _archive_bytes(manifest, payload):
         raise ValueError("A canonical v4, v5, v6 or v7 package is required for export preview")
     entries = tuple(
         PackageEntryPreview(name, len(content), hashlib.sha256(content).hexdigest(),
@@ -1417,7 +1525,7 @@ def _preview_from_package_bytes(data, *, validate=True):
 
 
 def save_package_preview(preview: PackagePreview, path: str | Path) -> None:
-    """Validate an immutable v4-v7 preview again and publish its exact bytes exclusively."""
+    """Validate an immutable preview again and publish its exact bytes exclusively."""
     if (type(preview) is not PackagePreview or type(preview.data) is not bytes
             or type(preview.size_bytes) is not int or type(preview.entries) is not tuple
             or any(type(entry) is not PackageEntryPreview

@@ -11,7 +11,7 @@ import ctypes as ct
 from ctypes import wintypes as wt
 from contextlib import contextmanager
 from copy import deepcopy
-from dataclasses import dataclass, fields, is_dataclass
+from dataclasses import dataclass, fields, is_dataclass, replace
 from datetime import datetime
 from functools import wraps
 import hashlib
@@ -2202,6 +2202,9 @@ def format_package_preview(plan, *, maximum_rows=3):
         raise ValueError("The preview row limit must be from one through five")
     try:
         manifest = plan.manifest
+        review_manifest = manifest if manifest.get("version") == 8 else None
+        if review_manifest is not None:
+            manifest = review_manifest["base_manifest"]
         entries = {entry.name: entry for entry in plan.entries}
         sample_entry = entries["samples.json"]
         payload = json.loads(sample_entry.content_preview)
@@ -2217,6 +2220,19 @@ def format_package_preview(plan, *, maximum_rows=3):
         "Review the exact local ZIP snapshot below. Nothing is saved until you confirm.",
         f"Archive: {plan.size_bytes:,} bytes · SHA-256 {plan.sha256}",
     ]
+    if review_manifest is not None:
+        lines.append(f"Format v8 preserves the numeric project from v{manifest['version']}.")
+        review_rows = review_manifest["review_rows"]
+        lines.append(
+            "Round status and AI mode will be included. "
+            f"{sum(row[0] is True for row in review_rows)} completed, "
+            f"{sum(row[0] is False for row in review_rows)} interrupted, "
+            f"{sum(row[0] is None for row in review_rows)} not recorded. "
+            f"AI modes include {sum(row[1] == 'local' for row in review_rows)} local, "
+            f"{sum(row[1] == 'cloud' for row in review_rows)} cloud and "
+            f"{sum(row[1] == 'unknown' for row in review_rows)} not recorded. "
+            "Older app versions cannot read v8."
+        )
     for name in ("manifest.json", "samples.json"):
         entry = entries.get(name)
         if entry is None:
@@ -2357,6 +2373,10 @@ def format_visual_bundle_preview(plan, examples=None, *, configured_secrets=()):
     try:
         data = plan.data
         manifest = plan.manifest
+        outer_version = manifest.get("version")
+        review_manifest = manifest if outer_version == 8 else None
+        if review_manifest is not None:
+            manifest = review_manifest["base_manifest"]
         entries = tuple(plan.entries)
         entry_map = {entry.name: entry for entry in entries}
         provenance = manifest["provenance"]
@@ -2413,10 +2433,22 @@ def format_visual_bundle_preview(plan, examples=None, *, configured_secrets=()):
             "A reviewed visual label matches a currently configured secret; remove or relabel it before export."
         )
     lines = [
-        f"Review this exact v{version} local ZIP snapshot. It is not saved until you confirm.",
+        f"Review this exact v{outer_version} local ZIP snapshot. It is not saved until you confirm.",
         f"Archive: {plan.size_bytes:,} bytes · SHA-256 {plan.sha256}",
         "Entries:",
     ]
+    if review_manifest is not None:
+        review_rows = review_manifest["review_rows"]
+        lines.append(
+            "Round status and AI mode will be included. "
+            f"{sum(row[0] is True for row in review_rows)} completed, "
+            f"{sum(row[0] is False for row in review_rows)} interrupted, "
+            f"{sum(row[0] is None for row in review_rows)} not recorded. "
+            f"AI modes include {sum(row[1] == 'local' for row in review_rows)} local, "
+            f"{sum(row[1] == 'cloud' for row in review_rows)} cloud and "
+            f"{sum(row[1] == 'unknown' for row in review_rows)} not recorded. "
+            "Older app versions cannot read v8."
+        )
     for name in ("manifest.json", "samples.json"):
         entry = entry_map[name]
         content = actual_entries[name]
@@ -2480,6 +2512,21 @@ def format_learning_candidate_preview(
         candidate, filename, selected_strategy, *, configured_secrets=()):
     """Describe a validated v1-v7 package before active model or scope changes."""
     name = Path(filename).name
+    review_notice = ""
+    review_rows = getattr(candidate, "review_provenance", None)
+    if review_rows is not None:
+        review_notice = (
+            f"Review validated v8 from v{candidate.review_base_version}. "
+            f"{sum(row[0] is True for row in review_rows)} completed, "
+            f"{sum(row[0] is False for row in review_rows)} interrupted and "
+            f"{sum(row[0] is None for row in review_rows)} with unknown round status. "
+            f"AI modes include {sum(row[1] == 'local' for row in review_rows)} local, "
+            f"{sum(row[1] == 'cloud' for row in review_rows)} cloud and "
+            f"{sum(row[1] == 'unknown' for row in review_rows)} not recorded. "
+            "These fields are unverified claims from the saved file.\n\n"
+        )
+    else:
+        review_notice = "Per-row round status and AI mode were not recorded in this format.\n\n"
     if (hasattr(candidate, "visual_projects")
             and hasattr(candidate, "play_style")
             and hasattr(candidate, "temporal_policy")
@@ -2500,8 +2547,8 @@ def format_learning_candidate_preview(
             project_lines.append(
                 f"Visual project {index}: {len(rows)} reviewed row(s), {labels} confirmed label(s)."
             )
-        return "\n".join((
-            f"Review validated v7 multi-project learning bundle: {name}",
+        return review_notice + "\n".join((
+            f"Review validated {'v8 with v7 projects' if review_rows is not None else 'v7 multi-project'} learning bundle: {name}",
             f"PlayStyle: {play_style.sample_count if play_style is not None else 0} row(s).",
             f"Temporal mapping: {len(temporal_rows)} row(s); temporal policy: "
             f"{'included' if candidate.temporal_policy is not None else 'not included'}.",
@@ -2534,8 +2581,8 @@ def format_learning_candidate_preview(
         groups = group_visual_examples(visual_rows) if visual_rows else ()
         labels = sorted({row.confirmed_label for row in visual_rows})
         algorithms = tuple(getattr(provenance, "algorithms", ()))
-        return "\n".join((
-            f"Review validated v6 learning bundle: {name}",
+        return review_notice + "\n".join((
+            f"Review validated {'v8 with v6 visual data' if review_rows is not None else 'v6'} learning bundle: {name}",
             f"PlayStyle: {play_style.sample_count if play_style is not None else 0} row(s).",
             f"Temporal mapping: {len(temporal_rows)} row(s); temporal policy: "
             f"{'included' if candidate.temporal_policy is not None else 'not included'}.",
@@ -2554,7 +2601,7 @@ def format_learning_candidate_preview(
     sample_count = getattr(candidate, "sample_count", None)
     if type(sample_count) is not int or sample_count < 0:
         raise ValueError("The validated learning package has no supported PlayStyle data")
-    return "\n".join((
+    return review_notice + "\n".join((
         f"Review validated local learning package: {name} · {version_text}",
         f"PlayStyle: {sample_count} sample(s).",
         f"Current selected imitation strategy remains {selected_strategy}; loading will not switch it.",
@@ -4372,7 +4419,7 @@ def main(argv=None, *, _dpi_context_active=False):
         from .learning_package import (
             SOURCE_CATEGORIES, load_learning_project,
             prepare_learning_bundle_preview, prepare_multi_visual_bundle_preview,
-            prepare_package_preview,
+            prepare_package_preview, prepare_review_provenance_preview,
             save_package_preview,
         )
         from .learning_review import (
@@ -4438,7 +4485,7 @@ def main(argv=None, *, _dpi_context_active=False):
         from learning_package import (
             SOURCE_CATEGORIES, load_learning_project,
             prepare_learning_bundle_preview, prepare_multi_visual_bundle_preview,
-            prepare_package_preview,
+            prepare_package_preview, prepare_review_provenance_preview,
             save_package_preview,
         )
         from learning_review import (
@@ -5402,6 +5449,8 @@ def main(argv=None, *, _dpi_context_active=False):
     export_training = tk.BooleanVar(value=True)
     export_model = tk.BooleanVar(value=True)
     export_log = tk.BooleanVar(value=False)
+    export_review_provenance = tk.BooleanVar(value=False)
+    export_review_epoch = [0]
     ttk.Checkbutton(footer, text="Learning data", variable=export_training).pack(side="left", padx=5)
     ttk.Checkbutton(footer, text="Model (included in learning ZIP)", variable=export_model).pack(side="left", padx=5)
     ttk.Checkbutton(footer, text="AI operation / review log", variable=export_log).pack(side="left", padx=5)
@@ -5538,6 +5587,11 @@ def main(argv=None, *, _dpi_context_active=False):
     ttk.Checkbutton(learning_export_choices, text="Learning data", variable=export_training).pack(side="left", padx=(0, 10))
     ttk.Checkbutton(learning_export_choices, text="Model (included in learning ZIP)", variable=export_model).pack(side="left", padx=10)
     ttk.Checkbutton(learning_export_choices, text="AI operation / review log", variable=export_log).pack(side="left", padx=10)
+    review_provenance_choice = ttk.Checkbutton(
+        learning_content, text="Include round status and AI mode in the learning ZIP",
+        variable=export_review_provenance, state="disabled",
+    )
+    review_provenance_choice.pack(anchor="w", pady=(0, 6))
     learning_actions = ttk.Frame(learning_content, style="Panel.TFrame")
     learning_actions.pack(anchor="w", pady=(0, 10))
     ttk.Button(learning_actions, text="Load local learning ZIP…",
@@ -5634,7 +5688,11 @@ def main(argv=None, *, _dpi_context_active=False):
     load_comparison_button.pack(side="left", padx=6)
     review_tree.bind(
         "<<TreeviewSelect>>",
-        lambda _event: update_review_selection_controls(),
+        lambda _event: (
+            export_review_epoch.__setitem__(0, export_review_epoch[0] + 1)
+            if export_review_provenance.get() else None,
+            update_review_selection_controls(),
+        ),
     )
     workspace_panel = LearningWorkspacePanel(
         learning_content, tk, ttk, messagebox, filedialog, simpledialog,
@@ -5782,7 +5840,8 @@ def main(argv=None, *, _dpi_context_active=False):
     ).grid(row=3, column=2, sticky="e", padx=4, pady=(5, 2))
     visual_export_tree.bind(
         "<<TreeviewSelect>>",
-        lambda _event: update_visual_export_selection_status(),
+        lambda _event: (export_review_epoch.__setitem__(0, export_review_epoch[0] + 1),
+                        update_visual_export_selection_status()),
     )
     imitate_strategy_panel = ttk.Frame(feature_page_content["imitate"], style="Panel.TFrame")
     imitate_strategy_panel.pack(fill="x", pady=(0, 8))
@@ -7322,6 +7381,11 @@ def main(argv=None, *, _dpi_context_active=False):
                 return callback()
             finally:
                 export_operation_active[0] = False
+                if callback.__name__ == "export_selected":
+                    try:
+                        export_review_provenance.set(False)
+                    except Exception:
+                        pass
                 try:
                     update_export_button()
                 except Exception:
@@ -7358,6 +7422,7 @@ def main(argv=None, *, _dpi_context_active=False):
             if watch_export_options:
                 state["export_options"] = (
                     export_training.get(), export_model.get(), export_log.get(),
+                    export_review_provenance.get(), export_review_epoch[0],
                     tuple(visual_export_tree.selection())
                     if visual_export_tree is not None else (),
                 )
@@ -7446,6 +7511,13 @@ def main(argv=None, *, _dpi_context_active=False):
         log_ready = bool(log_lines or ai_reviews.records)
         visual_ready = bool(
             visual_export_tree is not None and visual_export_tree.selection()
+        )
+        review_provenance_choice.configure(
+            state="normal" if (wants_package and package_ready and any(
+                item.round_completed is not None or item.ai_mode in ("local", "cloud")
+                for item in review_examples
+            )) or export_review_provenance.get()
+            else "disabled",
         )
         requested_ready = (
             (wants_package and package_ready)
@@ -7774,6 +7846,8 @@ def main(argv=None, *, _dpi_context_active=False):
         start_comparison_worker(dataset, summary, "saved comparison data")
 
     def render_review_examples():
+        if export_review_provenance.get():
+            export_review_epoch[0] += 1
         invalidate_comparison_view()
         for iid in review_tree.get_children(""):
             review_tree.delete(iid)
@@ -8189,7 +8263,16 @@ def main(argv=None, *, _dpi_context_active=False):
             source = (category,) * len(rows)
             temporal_indices = ()
             temporal_segments = ()
-        return examples_from_rows(rows, source, temporal_indices, temporal_segments)
+        examples = examples_from_rows(rows, source, temporal_indices, temporal_segments)
+        fields = getattr(candidate, "review_provenance", None)
+        if fields is not None:
+            if len(fields) != len(examples):
+                raise ValueError("Loaded review provenance does not match the learning rows")
+            examples = tuple(
+                replace(item, round_completed=field[0], ai_mode=field[1])
+                for item, field in zip(examples, fields)
+            )
+        return examples
 
     def update_ai_scope_summary():
         if frame is None or source_rect is None or source_label is None:
@@ -9550,7 +9633,8 @@ def main(argv=None, *, _dpi_context_active=False):
             project_rows = visual_bundle_project_groups(candidate)
             if not project_rows:
                 raise ValueError("This ZIP contains no visual teaching projects")
-            is_v7 = getattr(getattr(candidate, "provenance", None), "package_version", None) == 7
+            is_v7 = (getattr(candidate, "review_base_version", None) == 7
+                     or getattr(getattr(candidate, "provenance", None), "package_version", None) == 7)
             rows_count = sum(len(rows) for rows in project_rows)
             if is_v7:
                 prepared = _prepare_visual_project_import(project_rows)
@@ -10839,6 +10923,8 @@ def main(argv=None, *, _dpi_context_active=False):
             return
         if active_page == "learning_data" and not workspace_panel.confirm_pending_changes():
             return
+        if export_review_provenance.get():
+            export_review_epoch[0] += 1
         clear_location_preview()
         previous_page = active_page
         ai_review_epoch.invalidate()
@@ -11183,11 +11269,15 @@ def main(argv=None, *, _dpi_context_active=False):
             )
             if hasattr(candidate, "visual_projects"):
                 confirmed = confirm_scrolled_preview(
-                    tk, ttk, root, "Review validated v7 learning bundle", preview,
+                    tk, ttk, root,
+                    "Review validated v8 learning bundle" if getattr(candidate, "review_provenance", None) is not None
+                    else "Review validated v7 learning bundle", preview,
                 )
             else:
                 confirmed = messagebox.askokcancel(
-                    "Review validated v6 learning bundle", preview, parent=root,
+                    "Review validated v8 learning bundle"
+                    if getattr(candidate, "review_provenance", None) is not None
+                    else "Review validated v6 learning bundle", preview, parent=root,
                 )
         else:
             confirmed = messagebox.askokcancel(
@@ -14230,8 +14320,17 @@ def main(argv=None, *, _dpi_context_active=False):
         visual_groups = tuple(rows for _name, rows in selected_visual_snapshot)
         wants_play_style = bool(export_training.get() or export_model.get())
         include_play_style = bool(wants_play_style and model is not None and model.ready)
+        include_review = bool(export_review_provenance.get())
         wants_package = bool(wants_play_style or selected_visual_snapshot)
         wants_log = bool(export_log.get())
+        if include_review and not include_play_style:
+            status.set("Round status and AI mode require a selected, trained PlayStyle. Clear the option or select a trained model.")
+            return
+        if include_review and not any(
+                item.round_completed is not None or item.ai_mode in ("local", "cloud")
+                for item in review_examples):
+            status.set("No recorded round status or AI mode is available. Clear the option to export the ordinary ZIP.")
+            return
         if not wants_package and not wants_log:
             status.set("Select at least one export type.")
             return
@@ -14373,7 +14472,8 @@ def main(argv=None, *, _dpi_context_active=False):
                 else:
                     if not include_play_style:
                         raise ValueError("No trained numeric model was selected")
-                    if imitation_strategy.get() == "Temporal" or sample_sources_require_v5(sample_sources):
+                    if (include_review or imitation_strategy.get() == "Temporal"
+                            or sample_sources_require_v5(sample_sources)):
                         package_plan = prepare_package_preview(
                             model, source_category=category,
                             consent_scope="this_local_export_only",
@@ -14387,6 +14487,16 @@ def main(argv=None, *, _dpi_context_active=False):
                             consent_scope="this_local_export_only",
                         )
                     package_review = format_package_preview(package_plan)
+                if include_review:
+                    package_plan = prepare_review_provenance_preview(package_plan, review_examples)
+                    if visual_groups:
+                        package_review = format_visual_bundle_preview(
+                            package_plan,
+                            visual_groups if len(visual_groups) > 1 else visual_groups[0],
+                            configured_secrets=current_configured_secrets(),
+                        )
+                    else:
+                        package_review = format_package_preview(package_plan)
             except (OSError, ValueError, TypeError, RuntimeError, MemoryError):
                 status.set("Learning ZIP preview failed; no files were saved. Recorded, trained and reviewed rows must match.")
                 return
@@ -14397,13 +14507,13 @@ def main(argv=None, *, _dpi_context_active=False):
                     "model and numeric learning rows together; they cannot be separated. "
                     "Pending or unreviewed Teach rows are excluded and must be reviewed separately."
                 )
-                if known_round_flags:
+                if known_round_flags and not include_review:
                     package_review += (
                         f"\nKnown Teach round-status rows: {known_round_flags} "
                         f"({known_interrupted} known interrupted). ZIP versions 1–7 do not store each "
                         "row's round-completion flag; completion status is unknown after reload."
                     )
-                if contains_ai_rows:
+                if contains_ai_rows and not include_review:
                     package_review += (
                         "\nReviewed AI annotations retain their source category in an ordinary learning ZIP, "
                         "but their local/cloud mode reloads as unknown. Use Learning data > Preview and export "
@@ -14489,9 +14599,11 @@ def main(argv=None, *, _dpi_context_active=False):
         if not export_context_is_current(log_watch, context):
             status.set("The selected export data or workspace changed before confirmation; no files were saved.")
             return
-        if (package_plan is not None and package_plan.manifest.get("version") == 7):
+        if (package_plan is not None and package_plan.manifest.get("version") in (7, 8)):
             confirmed = confirm_scrolled_preview(
-                tk, ttk, root, "Review multi-project learning export", package_review,
+                tk, ttk, root,
+                "Review v8 learning export" if package_plan.manifest["version"] == 8
+                else "Review multi-project learning export", package_review,
             )
         else:
             confirmed = messagebox.askokcancel(
@@ -14931,8 +15043,17 @@ def main(argv=None, *, _dpi_context_active=False):
         feature_page_content["imitate"], model, embedded_mode="Imitation",
         policy_changed=game_policy_changed,
     )
-    for selection_var in (export_training, export_model, export_log):
-        selection_var.trace_add("write", lambda *_args: update_export_button())
+    def export_selection_changed(*_args):
+        export_review_epoch[0] += 1
+        update_export_button()
+
+    for selection_var in (export_training, export_model, export_log, export_review_provenance):
+        selection_var.trace_add("write", export_selection_changed)
+    def export_strategy_changed(*_args):
+        if export_review_provenance.get():
+            export_review_epoch[0] += 1
+
+    imitation_strategy.trace_add("write", export_strategy_changed)
     render_visual_examples()
     update_ai_buttons()
     update_monitor_buttons()
@@ -14987,13 +15108,13 @@ def main(argv=None, *, _dpi_context_active=False):
 
     root.bind("<Escape>", handle_escape)
     root.bind("<FocusOut>", handle_focus_loss)
-    learning_tabs.bind(
-        "<<NotebookTabChanged>>",
-        lambda _event: (
+    def learning_tab_changed(_event):
+        if export_review_provenance.get():
+            export_review_epoch[0] += 1
+        if learning_tabs.select() != str(learning_content):
             invalidate_comparison_view()
-            if learning_tabs.select() != str(learning_content) else None
-        ),
-    )
+
+    learning_tabs.bind("<<NotebookTabChanged>>", learning_tab_changed)
     root.protocol("WM_DELETE_WINDOW", close_app)
     show_home_section("overview")
     show_home_panel()

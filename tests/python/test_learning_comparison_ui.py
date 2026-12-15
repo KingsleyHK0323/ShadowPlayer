@@ -24,6 +24,98 @@ def reviewed(example_id, row, source, *, ai_mode=None, completed=True):
 
 
 class LearningComparisonUiTests(unittest.TestCase):
+    def test_mixed_coordinate_types_round_trip_comparison_bytes_and_predictions(self):
+        from dataclasses import replace
+        from shadowplayer_worker import learning_package as package
+        from shadowplayer_worker.learning_comparison_package import (
+            load_comparison_bytes, prepare_comparison_preview,
+        )
+        from shadowplayer_worker.learning_review import (
+            append_reviewed_ai_example, examples_from_rows,
+        )
+
+        for actions in ((-1, 0, 1), (-0.75, 0.0, 0.75)):
+            with self.subTest(actions=actions):
+                rows = tuple(
+                    (i * 2 if i % 2 == 0 else i * 2 + 0.5,
+                     20 + i if i % 2 == 0 else 20.5 + i,
+                     40 if i % 2 == 0 else 40.25, actions[i % 3])
+                    for i in range(18)
+                )
+                policy = package.PlayStyle()
+                for row in rows:
+                    policy.record(*row)
+                self.assertTrue(policy.train())
+                examples = examples_from_rows(rows[:16], "manual_keyboard", round_completed=True)
+                examples = append_reviewed_ai_example(examples, rows[16], ai_mode="local")
+                examples = append_reviewed_ai_example(examples, rows[17], ai_mode="cloud")
+                selection = (examples[0].example_id,)
+                dataset, summary = build_comparison_dataset(examples, selection)
+                comparison = prepare_comparison_preview(dataset)
+                report = compare_learning_data(dataset)
+                sources = ("manual_keyboard",) * 16 + ("reviewed_ai_annotation",) * 2
+                base = package.prepare_package_preview(
+                    policy, source_category="mixed", consent_scope="this_local_export_only",
+                    sample_sources=sources,
+                )
+                plan = package.prepare_review_provenance_preview(base, examples)
+                loaded = package.load_learning_project_bytes(plan.data)
+                restored = tuple(
+                    replace(item, round_completed=field[0], ai_mode=field[1])
+                    for item, field in zip(
+                        examples_from_rows(loaded.trained_samples(), loaded.sample_sources),
+                        loaded.review_provenance,
+                    )
+                )
+                after, after_summary = build_comparison_dataset(restored, selection)
+                self.assertEqual((after, after_summary), (dataset, summary))
+                self.assertEqual(prepare_comparison_preview(after).data, comparison.data)
+                self.assertEqual(load_comparison_bytes(comparison.data), dataset)
+                self.assertEqual(compare_learning_data(after), report)
+                for row in rows:
+                    self.assertEqual(loaded.model.predict_supported(row[1], row[2]),
+                                     policy.predict_supported(row[1], row[2]))
+                legacy = package.load_learning_project_bytes(base.data)
+                self.assertEqual(legacy.package_version, 5)
+                self.assertIsNone(legacy.review_provenance)
+                self.assertTrue(all(item.round_completed is None for item in
+                                    examples_from_rows(legacy.trained_samples(), legacy.sample_sources)))
+
+    def test_v8_round_trip_preserves_comparison_partitions(self):
+        from dataclasses import replace
+        from shadowplayer_worker import learning_package as package
+        from shadowplayer_worker.learning_review import examples_from_rows
+
+        policy = package.PlayStyle()
+        for i in range(20):
+            policy.record(i / 32, -50 if i < 10 else 50, 5, -1 if i < 10 else 1)
+        self.assertTrue(policy.train())
+        sources = ("manual_keyboard",) * 17 + ("reviewed_ai_annotation",) * 3
+        examples = list(examples_from_rows(policy.trained_samples(), sources))
+        for i, completed in enumerate((True, False, None)):
+            examples[i] = replace(examples[i], round_completed=completed)
+        for i, mode in zip(range(17, 20), ("local", "cloud", "unknown")):
+            examples[i] = replace(examples[i], ai_mode=mode)
+        base = package.prepare_package_preview(
+            policy, source_category="mixed", consent_scope="this_local_export_only",
+            sample_sources=sources,
+        )
+        plan = package.prepare_review_provenance_preview(base, examples)
+        loaded = package.load_learning_project_bytes(plan.data)
+        restored = tuple(
+            replace(item, round_completed=fields[0], ai_mode=fields[1])
+            for item, fields in zip(
+                examples_from_rows(loaded.trained_samples(), loaded.sample_sources),
+                loaded.review_provenance,
+            )
+        )
+        selection = (examples[0].example_id,)
+        self.assertEqual(build_comparison_dataset(restored, selection),
+                         build_comparison_dataset(examples, selection))
+        for index in (1, 2, 17, 18, 19):
+            self.assertIsNotNone(comparison_holdout_error(restored, (examples[index].example_id,)))
+        self.assertEqual(loaded.model.predict(-50, 5), policy.predict(-50, 5))
+
     def test_manual_completion_requires_explicit_true_for_every_source(self):
         # OpenAI-Codex
         for source in ("manual_keyboard", "manual_pointer", "manual_game_controller"):

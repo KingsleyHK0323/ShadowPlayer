@@ -800,6 +800,7 @@ class ScopeTests(unittest.TestCase):
                                selection=lambda: ("sample-0003",))
         sink = SimpleNamespace(set=messages.append)
         env = dict(HUMAN_SOURCE_CATEGORIES=HUMAN_SOURCE_CATEGORIES, review_examples=examples,
+                   export_review_provenance=SimpleNamespace(get=lambda: False), export_review_epoch=[0],
                    review_tree=tree, review_count=sink, comparison_status_hint=sink,
                    comparison_selection_hint=sink, invalidate_comparison_view=lambda: None,
                    remove_examples_button=SimpleNamespace(configure=lambda **_: None),
@@ -5550,6 +5551,93 @@ class TeachReviewTableTests(unittest.TestCase):
         detail = scope_module._teach_review_detail(review, 2)
         self.assertIn("new segment", detail)
         self.assertNotIn("Position change", detail)
+
+
+class ReviewProvenanceCallbackTests(unittest.TestCase):
+    def callback(self, name, namespace):
+        tree = ast.parse(inspect.getsource(scope_module.main))
+        node = next(node for node in ast.walk(tree)
+                    if isinstance(node, ast.FunctionDef) and node.name == name)
+        exec(compile(ast.Module(body=[node], type_ignores=[]), "<scope callback>", "exec"), namespace)
+        return namespace[name]
+
+    def test_loaded_review_and_preview_keep_explicit_status(self):
+        from shadowplayer_worker import learning_package as package
+        from shadowplayer_worker.learning_review import examples_from_rows
+
+        policy = package.PlayStyle()
+        for i in range(20):
+            policy.record(i / 32, 50 if i >= 10 else -50, 5, 1 if i >= 10 else -1)
+        self.assertTrue(policy.train())
+        rows = policy.trained_samples()
+        sources = ("manual_keyboard",) * 18 + ("reviewed_ai_annotation",) * 2
+        examples = list(examples_from_rows(rows, sources))
+        examples[0] = replace(examples[0], round_completed=True)
+        examples[1] = replace(examples[1], round_completed=False)
+        examples[-2] = replace(examples[-2], ai_mode="local")
+        examples[-1] = replace(examples[-1], ai_mode="cloud")
+        base = package.prepare_package_preview(
+            policy, source_category="mixed", consent_scope="this_local_export_only",
+            sample_sources=sources,
+        )
+        plan = package.prepare_review_provenance_preview(base, examples)
+        loaded = package.load_learning_project_bytes(plan.data)
+        restore = self.callback("review_examples_for_candidate", {
+            "replace": replace, "examples_from_rows": examples_from_rows,
+            "SOURCE_CATEGORIES": package.SOURCE_CATEGORIES,
+        })
+        self.assertEqual(restore(loaded), tuple(examples))
+        preview = scope_module.format_package_preview(plan)
+        self.assertIn(plan.sha256, preview)
+        self.assertIn("1 completed, 1 interrupted", preview)
+        self.assertIn("1 local, 1 cloud", preview)
+        self.assertIn("Older app versions cannot read v8", preview)
+        notice = format_learning_candidate_preview(loaded, "synthetic.zip", "PlayStyle")
+        self.assertIn("unverified claims", notice)
+        self.assertIn("unknown round status", notice)
+        self.assertIn("does not restore capture", notice)
+        self.assertIsNone(restore(package.load_learning_project_bytes(base.data))[0].round_completed)
+        from shadowplayer_worker.learning_comparison_ui import (
+            build_comparison_dataset, comparison_holdout_error,
+        )
+        before, summary = build_comparison_dataset(examples, (examples[0].example_id,))
+        after, restored_summary = build_comparison_dataset(
+            restore(loaded), (examples[0].example_id,),
+        )
+        self.assertEqual((after, restored_summary), (before, summary))
+        self.assertIsNotNone(comparison_holdout_error(restore(loaded), (examples[1].example_id,)))
+        self.assertIsNotNone(comparison_holdout_error(restore(loaded), (examples[2].example_id,)))
+        with self.assertRaises(ValueError):
+            restore(replace(loaded, review_provenance=loaded.review_provenance[:-1]))
+
+    def test_export_option_change_and_restore_invalidates_snapshot(self):
+        class Variable:
+            def __init__(self, value):
+                self.value = value
+
+            def get(self):
+                return self.value
+
+        option = Variable(False)
+        namespace = {
+            "root": SimpleNamespace(winfo_exists=lambda: 1),
+            "active_page": "learning", "learning_tabs": SimpleNamespace(select=lambda: "learning"),
+            "current_configured_secrets": lambda: (),
+            "typed_export_state_digest": scope_module.typed_export_state_digest,
+            "export_training": Variable(True), "export_model": Variable(True),
+            "export_log": Variable(False), "export_review_provenance": option,
+            "export_review_epoch": [0], "visual_export_tree": None,
+            "update_export_button": lambda: None,
+        }
+        capture = self.callback("capture_export_context", namespace)
+        changed = self.callback("export_selection_changed", namespace)
+        original = capture(watch_export_options=True)
+        self.assertIsNotNone(original)
+        option.value = True
+        changed()
+        option.value = False
+        changed()
+        self.assertNotEqual(capture(watch_export_options=True), original)
 
 
 if __name__ == "__main__":

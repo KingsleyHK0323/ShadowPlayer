@@ -1,5 +1,13 @@
 # Change Log
 
+## 2026-12-15 — Optional learning round status (#35 B29, development code only)
+
+- Add an opt-in v8 learning ZIP with per-row round status and AI mode. Keep the ordinary export and older package readers unchanged.
+- Check the review ledger against the trained rows and preserve unknown values. Show the version, counts, size and archive hash before export. Loading does not restore permissions or select a strategy.
+- Check completed manual rows for comparison eligibility. Verify v8 through the local learning ZIP checker and preserve independent visual projects.
+- Add synthetic offline round-trip and rejection checks. Windows rendering and real model behavior remain unverified. <!-- OpenAI-Codex -->
+
+
 ## 2026-12-15 — Teach round observation review (#35 B28, development code only)
 
 - Add read-only navigation for direction changes, direct reversals and zero observations in the existing supplementary Teach review. Show original row numbers, sources, elapsed time and position changes.
