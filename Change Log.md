@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Hide the duplicate stage icon in lower-band previews while retaining the full-stage button, keyboard focus and separate playback control. <!-- OpenAI-Codex -->
+
 - Reserve separate source and cinema artwork bands across illustrated scenes. Fall back to the full source frame when the available space is insufficient. <!-- OpenAI-Codex -->
 
 - Separate document artwork from source text in tour previews. Remove the legacy illustration when the cinema artwork has a reserved band, and use the full source frame when text does not fit. <!-- OpenAI-Codex -->

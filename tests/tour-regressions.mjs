@@ -132,7 +132,7 @@ for (const scene of scenes) {
   assert.match(scene.path, /^(?:[a-z-]+\/)?[a-z-]+\.html$/);
   const html = await read(scene.path);
   assert.equal((html.match(/assets\/tour\.js\?v=20261215-18/g) || []).length, 1, scene.path);
-  assert.equal((html.match(/assets\/tour\.css\?v=20261215-18/g) || []).length, 1, scene.path);
+  assert.equal((html.match(/assets\/tour\.css\?v=20261215-19/g) || []).length, 1, scene.path);
   for (const selector of cameraTargets(scene)) {
     for (const token of selector.split(/\s+/)) assert.ok(hasToken(html, token), scene.path + " missing " + token);
   }
@@ -1329,3 +1329,8 @@ for (const ms of [25300, 29300, 32500, 123100, 135100, 147100, 154100, 171100, 1
 // The opening bridge owns its cut and the final brand scene stays full frame.
 assert.equal(cinemaArtBand(filmAt(204000), 1100, 500), "");
 assert.equal(cinemaArtBand(filmAt(348000), 1100, 500), "");
+
+// Lower-band artwork must not place the duplicate play icon over source text.
+assert.match(css, /\.tour-stage:is\(\[data-cinema-art-reserved="bottom"\], \[data-document-art-reserved="bottom"\]\) \.tour-stage-toggle svg \{\s*visibility: hidden;/);
+assert.match(css, /\.tour-dialog \.tour-stage-toggle:focus-visible \{ outline-offset: -4px; \}/);
+assert.match(source, /stageToggle = control\(t\("Play replay"\), "play", \(\) => playing \? pause\(\) : play\(\)\)/);

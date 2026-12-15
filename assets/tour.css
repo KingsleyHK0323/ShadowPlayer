@@ -622,3 +622,9 @@ body[data-tour-feature-compact] .sim-visual[data-tour-focus] > figcaption {
 .tour-stage[data-cinema-art-reserved="bottom"] .tour-cinema-shots { clip-path: inset(58% 0 0); }
 .tour-stage[data-cinema-art-reserved] > .tour-illustration { display: none !important; }
 .tour-cinema-shots[hidden] { display: none !important; }
+
+/* The full-stage button remains active; its duplicate icon can cover source text
+   in lower-band layouts. Keep the keyboard focus outline. OpenAI-Codex. */
+.tour-stage:is([data-cinema-art-reserved="bottom"], [data-document-art-reserved="bottom"]) .tour-stage-toggle svg {
+  visibility: hidden;
+}
