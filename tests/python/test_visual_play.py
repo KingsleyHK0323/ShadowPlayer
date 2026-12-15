@@ -25,6 +25,69 @@ except ImportError:
 
 
 class EmbeddedControllerTests(unittest.TestCase):
+    def test_learning_guidance_distinguishes_untrained_single_class_and_ready(self):
+        policy = PlayStyle()
+        self.assertIn("0 of at least 12", play.imitation_policy_description(policy))
+        for index in range(policy.MIN_SAMPLES):
+            policy.record(index, 20, 40, 1)
+        self.assertFalse(policy.train())
+        self.assertIn("two different actions", play.imitation_policy_description(policy))
+        policy.record(20, -20, 40, -1)
+        self.assertIn("no trained model", play.imitation_policy_description(policy))
+        self.assertTrue(policy.train())
+        self.assertIn("Start Imitate", play.imitation_policy_description(policy))
+        unavailable = SimpleNamespace(ready=False, strategy_name="Temporal imitation (unavailable)")
+        self.assertIn("Temporal", play.imitation_policy_description(unavailable))
+        self.assertIn("no other strategy", play.imitation_policy_description(unavailable))
+        self.assertIn("whole round", play.embedded_learning_guide("Teach"))
+        self.assertIn("Export selected", play.embedded_learning_guide("Teach"))
+        self.assertIn("load or export", play.embedded_learning_guide("Imitation"))
+
+    def test_imitation_refusal_explains_support_without_fallback(self):
+        for reason, message in (
+                ("untrained", "not been trained"),
+                ("insufficient_support", "too few nearby"),
+                ("conflicting_actions", "conflicting actions")):
+            with self.subTest(reason=reason):
+                policy = SimpleNamespace(
+                    predict_supported_with_reason=Mock(return_value=(None, reason)),
+                    predict_supported=Mock(return_value=0), predict=Mock(return_value=0),
+                )
+                with self.assertRaisesRegex(play.UnsupportedImitationAction, message):
+                    play.resolve_imitation_action(policy, 10, 20)
+                policy.predict_supported_with_reason.assert_called_once_with(10, 20)
+                policy.predict_supported.assert_not_called()
+                policy.predict.assert_not_called()
+        neutral = SimpleNamespace(predict_supported_with_reason=lambda *_: (0.0, "supported"))
+        self.assertIs(type(play.resolve_imitation_action(neutral, 0, 20)), float)
+
+    def test_embedded_navigation_buttons_only_change_pages(self):
+        source = Path(play.__file__).read_text(encoding="utf-8")
+        main = next(node for node in ast.parse(source).body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        loop = next(node for node in ast.walk(main)
+                    if isinstance(node, ast.For) and isinstance(node.iter, ast.Call)
+                    and isinstance(node.iter.func, ast.Name)
+                    and node.iter.func.id == "embedded_learning_links")
+        for mode, expected in (("Teach", ("imitate", "learning_data")),
+                               ("Imitation", ("teach", "learning_data"))):
+            buttons = []
+            navigate = Mock()
+            def button(_parent, **options):
+                buttons.append(options)
+                return SimpleNamespace(pack=lambda **_: None)
+            env = dict(tk=SimpleNamespace(Button=button), navigation=object(),
+                       embedded_learning_links=play.embedded_learning_links,
+                       embedded_mode=mode, navigate_to_page=navigate)
+            exec(compile(ast.Module(body=[loop], type_ignores=[]), "<navigation>", "exec"), env)
+            navigate.assert_not_called()
+            for item in buttons:
+                self.assertTrue(item["takefocus"])
+                item["command"]()
+            self.assertEqual(tuple(call.args[0] for call in navigate.call_args_list), expected)
+        with self.assertRaises(ValueError):
+            play.embedded_learning_links("unknown")
+
     def test_interrupted_teach_rows_are_delivered_once_without_training(self):
         policy = PlayStyle()
         policy.record(10.0, 12.5, 52.0, 1)

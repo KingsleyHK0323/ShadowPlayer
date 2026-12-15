@@ -1888,6 +1888,41 @@ class ScopeTests(unittest.TestCase):
             ("scope", "Safety and scope"),
         ))
 
+    def test_home_signal_catch_opens_teach_without_starting_a_round(self):
+        source = Path(__file__).resolve().parents[2] / "src/python/shadowplayer_worker/scope_preview.py"
+        module = ast.parse(source.read_text(encoding="utf-8"))
+        buttons = [
+            node for node in ast.walk(module)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "Button"
+            and any(keyword.arg == "text" and isinstance(keyword.value, ast.Constant)
+                    and keyword.value.value == "Try Signal Catch" for keyword in node.keywords)
+        ]
+        self.assertEqual(len(buttons), 1)
+        command = next(keyword.value for keyword in buttons[0].keywords if keyword.arg == "command")
+        show_page = Mock()
+        callback = eval(compile(ast.Expression(command), str(source), "eval"), {"show_page": show_page})
+        show_page.assert_not_called()
+        callback()
+        show_page.assert_called_once_with("teach")
+        calls = [node for node in ast.walk(module) if isinstance(node, ast.Call)
+                 and isinstance(node.func, ast.Name) and node.func.id == "create_embedded_play"]
+        self.assertEqual(len(calls), 2)
+        for call in calls:
+            options = {keyword.arg: keyword.value for keyword in call.keywords}
+            if "navigate_to_page" in options:
+                self.assertEqual(ast.unparse(options["navigate_to_page"]), "show_page")
+            else:
+                self.assertEqual(ast.unparse(options[None]), "teach_options")
+        options = [node for node in ast.walk(module) if isinstance(node, ast.Dict)
+                   and any(isinstance(key, ast.Constant) and key.value == "navigate_to_page"
+                           for key in node.keys)]
+        self.assertTrue(any(
+            isinstance(value, ast.Name) and value.id == "show_page"
+            for node in options for key, value in zip(node.keys, node.values)
+            if isinstance(key, ast.Constant) and key.value == "navigate_to_page"
+        ))
+
     def test_cancelled_package_replacement_preserves_model_and_package_hash(self):
         current = PlayStyle()
         for index in range(20):

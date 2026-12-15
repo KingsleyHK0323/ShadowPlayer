@@ -1,5 +1,13 @@
 # Change Log
 
+## 2026-12-15 — First Signal Catch round (#35 B30, development code only)
+
+- Add **Try Signal Catch** to Home. It opens Teach and leaves the round stopped until the user starts it.
+- Explain replacement and supplementary teaching, model readiness, imitation stops and round scores. Add visible links to Teach, Imitate and Learning data.
+- Direct users to **Export selected…** and **Load local learning ZIP…** to keep or reopen a local demonstration. Signal Catch needs no external window or AI setup.
+- Add offline synthetic checks for navigation and readiness guidance. Windows rendering, physical input and real games remain unverified. <!-- OpenAI-Codex -->
+
+
 ## 2026-12-15 — Optional learning round status (#35 B29, development code only)
 
 - Add an opt-in v8 learning ZIP with per-row round status and AI mode. Keep the ordinary export and older package readers unchanged.

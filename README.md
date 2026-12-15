@@ -53,6 +53,16 @@ Run `python src/python/shadowplayer_worker/scope_preview.py`. One window switche
 
 The Home side panel defaults to **Quick links** for the guide, Discord, and issue reporting. **Settings** can switch it to **Recent learning projects**. Windows displays an empty state until a local learning ZIP is loaded or exported. Selecting a recent ZIP opens the same validated package review used by **Load local learning ZIP…**. Version 6 visual bundles contain one visual dataset and may be split into review projects by normalized region on import. Version 7 keeps each visual dataset as its own review project. Import does not switch the selected imitation strategy. The dedicated visual import keeps the current PlayStyle. The general package import replaces PlayStyle only when the reviewed package includes it and the user confirms. By default, the selected panel and recent-project list are kept in memory for the session. If **Save this preference and recent local ZIP metadata on this device** is checked, the app stores the panel choice and up to ten local ZIP paths, names, sample counts, and timestamps in `%LOCALAPPDATA%\ShadowPlayer\app-preferences.json`. It does not copy ZIP contents. Unchecking consent returns to session-only storage. Recent entries pointing to missing files are omitted when Home opens. A Recent-list or preference-save warning does not turn a completed ZIP export or model load into a failed operation. The shared Settings entry opens these Home-panel and storage-consent preferences from any page.
 
+#### First Signal Catch round
+
+On **Home**, choose **Try Signal Catch** to open **Teach**. Choose **Start Teach** and use the left and right keys on the in-app canvas. Complete the round to train PlayStyle. If a demonstration already exists, confirm before replacing it. **Start supplementary Teach…** keeps the current model until you review and confirm the new round.
+
+Open **Imitate** and choose **Start Imitate** when the selected strategy is ready. The page explains missing examples and unavailable strategies. A round score counts catches. If the model cannot support an observation, imitation stops. Return to **Teach** to record more examples.
+
+To keep the demonstration after closing the app, open **Learning data**, select the learning ZIP and choose **Export selected…**. Use **Load local learning ZIP…** there to reopen a saved package. **Game Monitor** and **AI assist** remain separate, explicitly authorized activities. Signal Catch needs no external window or AI setup.
+
+<!-- OpenAI-Codex -->
+
 #### User-directed visual teaching — selected regions only
 
 On **Game Monitor**, retain an explicitly authorized selected-window frame or use **Allow one screen region…** for a single image. Apply any black exclusion masks first, then choose **Select visible teaching region**; the region must be at least 16 × 16 pixels and cannot overlap a mask. Grant the separate session-only teaching consent, select the in-app keyboard, mouse, or controller source, choose a label, and press **Start teaching** and **Record shown example**. The preview is focused before it reads teaching keys; no global keyboard hook or external input injection is used. Controller and keyboard action labels are recorded only when explicitly selected. **No action** remains distinct from an explicit neutral `0`.

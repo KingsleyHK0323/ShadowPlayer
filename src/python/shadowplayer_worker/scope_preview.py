@@ -4723,6 +4723,17 @@ def main(argv=None, *, _dpi_context_active=False):
     ttk.Label(home_learning_card,
               text="Signal Catch examples and per-request AI review are available in the local preview. External-game training and AI takeover are unavailable.",
               wraplength=650, justify="left").pack(anchor="w", pady=(4, 0))
+    ttk.Label(
+        home_learning_card,
+        text="Open Teach and choose Start Teach to record the in-app Signal Catch canvas. "
+             "After a completed round, open Imitate to try the selected model. "
+             "Use Learning data to export or load a local ZIP. No external window or AI setup is needed.",
+        wraplength=650, justify="left",
+    ).pack(anchor="w", pady=(4, 6))
+    ttk.Button(
+        home_learning_card, text="Try Signal Catch", style="Accent.TButton",
+        command=lambda: show_page("teach"),
+    ).pack(anchor="w")
     home_feedback = tk.StringVar(value="Local app preview · no account or cloud connection required to open Home.")
     if notice_storage_warning:
         home_feedback.set(
@@ -4753,7 +4764,7 @@ def main(argv=None, *, _dpi_context_active=False):
     ttk.Label(home_recent_projects, text="RECENT LEARNING PROJECTS", style="Section.TLabel").pack(anchor="w", pady=(3, 8))
     recent_empty_state = ttk.Label(
         home_recent_projects,
-        text="No recent learning projects yet. Load or export a local learning ZIP from Game Monitor to add one.",
+        text="No recent learning projects yet. Load or export a local learning ZIP from Learning data to add one.",
         wraplength=260, justify="left",
     )
     recent_empty_state.pack(anchor="w")
@@ -14992,6 +15003,7 @@ def main(argv=None, *, _dpi_context_active=False):
         ttk.Button(toolbar_bottom, text=label, command=command).pack(side="left", padx=4)
     teach_options = {
         "embedded_mode": "Teach",
+        "navigate_to_page": show_page,
         "policy_changed": game_policy_changed,
         "quality_changed": game_quality_changed,
         "demonstration_changed": game_demonstration_changed,
@@ -15041,7 +15053,7 @@ def main(argv=None, *, _dpi_context_active=False):
     update_teach_supplement_controls()
     imitate_controller = create_embedded_play(
         feature_page_content["imitate"], model, embedded_mode="Imitation",
-        policy_changed=game_policy_changed,
+        policy_changed=game_policy_changed, navigate_to_page=show_page,
     )
     def export_selection_changed(*_args):
         export_review_epoch[0] += 1

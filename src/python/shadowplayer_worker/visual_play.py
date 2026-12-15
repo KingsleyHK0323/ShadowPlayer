@@ -520,6 +520,7 @@ def resolve_imitation_action(policy, dx, dy, timestamp=None):
     """Require supported evidence and preserve explicit neutral or continuous actions."""
     temporal_observe = getattr(policy, "observe", None)
     predict = getattr(policy, "predict", None)
+    reason = None
     if callable(temporal_observe) and not callable(predict):
         if timestamp is None:
             raise UnsupportedImitationAction(
@@ -527,13 +528,23 @@ def resolve_imitation_action(policy, dx, dy, timestamp=None):
             )
         action = temporal_observe(timestamp, dx, dy)
     else:
-        supported_predict = getattr(policy, "predict_supported", None)
-        action = (supported_predict(dx, dy) if callable(supported_predict)
-                  else predict(dx, dy) if callable(predict) else None)
+        explain = getattr(policy, "predict_supported_with_reason", None)
+        if callable(explain):
+            action, reason = explain(dx, dy)
+        else:
+            supported_predict = getattr(policy, "predict_supported", None)
+            action = (supported_predict(dx, dy) if callable(supported_predict)
+                      else predict(dx, dy) if callable(predict) else None)
     if action is None:
+        guidance = {
+            "untrained": "The selected strategy has not been trained.",
+            "insufficient_support": "There are too few nearby examples for this observation.",
+            "conflicting_actions": "Nearby examples suggest conflicting actions.",
+        }.get(reason, "The selected strategy has no evidence for this observation.")
         raise UnsupportedImitationAction(
             "Imitate stopped: the selected model has no supported action for this observation. "
-            "Unknown is not treated as neutral; add relevant examples or choose Manual mode."
+            f"{guidance} Return to Teach to record relevant examples. "
+            "Unknown is not treated as neutral."
         )
     if (type(action) not in (int, float) or not isfinite(action)
             or not -1 <= action <= 1):
@@ -714,13 +725,53 @@ def requires_strategy_aware_import(candidate):
 
 
 def imitation_policy_description(policy):
-    """Describe the selected local policy without implying an automatic fallback."""
+    """Describe the selected strategy and the evidence needed to start it."""
     name = getattr(policy, "strategy_name", None)
     if type(name) is not str or not name:
         name = "PlayStyle nearest-neighbor"
-    if not getattr(policy, "ready", False):
-        return f"{name} is unavailable or untrained; no other strategy is selected automatically."
-    return f"{name} predicts only on this in-app canvas; no external window receives input."
+    if getattr(policy, "ready", False):
+        return (f"{name} is ready for in-app imitation. Choose Start Imitate to begin. "
+                "The round score measures catches. A prediction can still stop when examples do not support it.")
+    if getattr(policy, "strategy_name", None):
+        return (f"{name} has no available compatible model. Load a compatible learning ZIP "
+                "or choose a strategy explicitly. The app selects no other strategy automatically.")
+    count = getattr(policy, "sample_count", 0)
+    minimum = getattr(policy, "MIN_SAMPLES", 12)
+    if type(count) is int and type(minimum) is int and count < minimum:
+        return (f"{name} is untrained. {count} of at least {minimum} examples are recorded. "
+                "Return to Teach and complete a round with varied actions.")
+    samples = getattr(policy, "recorded_samples", None)
+    if callable(samples) and len({row[3] for row in samples()}) < 2:
+        return (f"{name} needs at least two different actions. "
+                "Return to Teach and complete a round with varied actions.")
+    return (f"{name} has no trained model yet. Complete a varied Teach round "
+            "or load a learning ZIP.")
+
+
+def embedded_learning_guide(mode):
+    """Return instructions for the existing in-app learning pages."""
+    if mode == "Teach":
+        return (
+            "Start Teach asks before replacing an existing in-memory demonstration. "
+            "Complete the round to train PlayStyle. The score shows catches for the round. "
+            "Start supplementary Teach… keeps the current model until you review and confirm the whole round. "
+            "Pending examples stay out of the model until confirmation. In Learning data, select the "
+            "learning ZIP and choose Export selected… before closing the app to keep a local copy."
+        )
+    if mode == "Imitation":
+        return ("Imitate uses the selected strategy on the in-app canvas. "
+                "Pending supplementary examples do not change the model until confirmed. "
+                "Return to Teach for more examples or open Learning data to load or export a ZIP.")
+    raise ValueError("Unsupported embedded learning page")
+
+
+def embedded_learning_links(mode):
+    """Return navigation labels and page IDs without starting an operation."""
+    if mode == "Teach":
+        return (("Open Imitate", "imitate"), ("Open Learning data", "learning_data"))
+    if mode == "Imitation":
+        return (("Open Teach", "teach"), ("Open Learning data", "learning_data"))
+    raise ValueError("Unsupported embedded learning page")
 
 
 @dataclass(frozen=True)
@@ -994,7 +1045,8 @@ class Round:
 
 
 def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
-         quality_changed=None, demonstration_changed=None, supplement_finished=None):
+         quality_changed=None, demonstration_changed=None, supplement_finished=None,
+         navigate_to_page=None):
     import tkinter as tk
     from tkinter import messagebox, ttk
     if __package__:
@@ -1046,11 +1098,17 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
              font=("Segoe UI", 16, "bold"), pady=8).pack(anchor="w")
     status = tk.StringVar(value="Catch the gold signals  •  Choose a mode")
     if embedded_mode == "Teach":
-        status.set("Synthetic in-app practice. Starting a new Teach round replaces the current in-memory demonstration.")
+        status.set("Ready to choose a Teach round on the in-app canvas.")
     elif embedded_mode == "Imitation":
-        status.set(imitation_policy_description(policy))
+        status.set("Choose Start Imitate when the selected strategy is ready.")
     tk.Label(surface, textvariable=status, fg="white", bg="#101c28",
              font=("Segoe UI", 11, "bold"), pady=8, wraplength=950, justify="left").pack(anchor="w")
+    guidance_status = None
+    if not standalone:
+        guidance_status = tk.StringVar(value=(
+            embedded_learning_guide(embedded_mode) if embedded_mode == "Teach"
+            else imitation_policy_description(policy) + "\n" + embedded_learning_guide(embedded_mode)
+        ))
     canvas = tk.Canvas(surface, width=WIDTH, height=HEIGHT, bg="#08121e",
                        highlightthickness=0, bd=0)
     canvas.pack(anchor="w", pady=(4, 0))
@@ -1618,7 +1676,13 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
                 print(json.dumps(asdict(game)), flush=True)
             except Exception as error:
                 print(f"Signal Catch result display failed: {error}", file=sys.stderr)
-            stop("Round complete. Replay the same course in either mode.",
+            completion = "Round complete. The score shows catches for this round."
+            if game.mode == "Teach":
+                completion += (
+                    " PlayStyle is ready. Open Imitate to try it."
+                    if trained else " PlayStyle is not ready. " + imitation_policy_description(policy)
+                )
+            stop(completion,
                  teach_round_completed=game.mode == "Teach")
             return
         draw()
@@ -1641,7 +1705,7 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
                 status.set("Visual modes require Pillow with window capture.")
                 return
         if mode == "Imitation" and not policy.ready:
-            status.set("Complete a Teach round with varied moves first.")
+            status.set(imitation_policy_description(policy))
             return
         if mode == "Teach":
             if policy.sample_count and not messagebox.askokcancel(
@@ -1917,6 +1981,16 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
         tk.Label(surface, textvariable=quality_status, bg="#101c28", fg="#87f4ef",
                  wraplength=950, justify="left").pack(anchor="w", pady=(0, 4))
     else:
+        guidance_label = tk.Label(
+            surface, textvariable=guidance_status, bg="#101c28", fg="#b7cbd8",
+            wraplength=480, justify="left",
+        )
+        guidance_label.pack(fill="x", anchor="w", pady=(0, 4))
+        guidance_label.bind(
+            "<Configure>", lambda event: guidance_label.configure(
+                wraplength=max(160, event.width - 8),
+            ),
+        )
         selected_label = "Teach" if embedded_mode == "Teach" else "Imitate"
         embedded_start_button = tk.Button(
             controls, text=f"Start {selected_label}", command=start_embedded_play,
@@ -1928,13 +2002,15 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
         if embedded_mode == "Teach":
             tk.Button(controls, text="Input device settings…", command=open_input_settings,
                       padx=10, pady=6).pack(side="left", padx=4)
-        explainer = (
-            "Teach records actions delivered to this in-app canvas. Selected local inputs are released on stop or focus loss; the image observer reads this canvas only."
-            if embedded_mode == "Teach" else
-            imitation_policy_description(policy)
-        )
-        tk.Label(surface, text=explainer, bg="#101c28", fg="#b7cbd8",
-                 wraplength=950, justify="left").pack(anchor="w", pady=(0, 4))
+        if callable(navigate_to_page):
+            navigation = tk.Frame(surface, bg="#101c28")
+            navigation.pack(anchor="w", pady=(0, 4))
+            for label, page in embedded_learning_links(embedded_mode):
+                tk.Button(navigation, text=label, command=lambda target=page: navigate_to_page(target),
+                          takefocus=True).pack(anchor="w", pady=1)
+        tk.Label(surface, text="Round scores show catches. Local model readiness is shown above.",
+                 bg="#101c28", fg="#b7cbd8", wraplength=480,
+                 justify="left").pack(anchor="w", pady=(0, 4))
         tk.Label(surface, textvariable=results, height=4, bg="#101c28", fg=PAD, pady=8).pack(anchor="w")
         if embedded_mode == "Teach":
             tk.Label(surface, textvariable=input_status, bg="#101c28", fg="#87f4ef",
@@ -1947,6 +2023,11 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
             usable = controller is None or not controller._policy_transaction_failed
             enabled = usable and (policy.ready or embedded_mode == "Teach")
             embedded_start_button.configure(state="normal" if enabled else "disabled")
+        if guidance_status is not None:
+            guidance_status.set(
+                embedded_learning_guide(embedded_mode) if embedded_mode == "Teach"
+                else imitation_policy_description(policy) + "\n" + embedded_learning_guide(embedded_mode)
+            )
 
     def replace_policy(candidate):
         nonlocal policy
