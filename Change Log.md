@@ -1,5 +1,12 @@
 # Change Log
 
+## 2026-12-16 — One-request local history wait choice (#35 B47B, development code only)
+
+- Keep the local historical review at a 20-second transport timeout and a 30-second app wait by default. Add an unchecked per-request choice for a 60-second transport timeout and a 70-second app wait.
+- Bind the choice to the exact preview, verified local model, request epoch and one-send permission. Reset it after the request ends, fails, is cancelled, is revoked or a new preview starts.
+- Keep the existing 3-second model metadata check. Explain that a timed-out request may already have reached the local service. Discard late replies and do not retry.
+- Verify the choice with synthetic transports, model metadata and fake review widgets. No model service, network, cloud provider or rendered interface was used. <!-- OpenAI-Codex -->
+
 ## 2026-12-16 — Local historical review outcomes (#35 B47A, development code only)
 
 - Add fixed local-only outcomes for unverified pre-send state, cancellation or busy state, transport timeouts, connection or HTTP failures, oversized replies, unverifiable replies, and unknown failures.

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import hashlib
 import math
 import re
 from threading import Lock
@@ -31,12 +32,17 @@ else:
 HISTORICAL_REVIEW_PURPOSE = "historical_review"
 HISTORICAL_REVIEW_SCHEMA = "shadowplayer-historical-review/1"
 MIN_CONFIDENCE = 0.75
+HISTORICAL_WAIT_DEFAULT_TRANSPORT_SECONDS = 20
+HISTORICAL_WAIT_DEFAULT_APP_SECONDS = 30.0
+HISTORICAL_WAIT_EXTENDED_TRANSPORT_SECONDS = 60
+HISTORICAL_WAIT_EXTENDED_APP_SECONDS = 70.0
 _MANUAL_SOURCES = frozenset({
     "manual_keyboard", "manual_pointer", "manual_game_controller",
 })
 _ACTIONS = {"left": -1, "stay": 0, "right": 1}
 _PLAN_OWNER = object()
 _SUGGESTION_OWNER = object()
+_WAIT_SELECTION_AUTHORITY = object()
 _REASON_MAX = 500
 _SAMPLE_ID = re.compile(r"sample-([0-9]{4})\Z", re.ASCII)
 
@@ -113,10 +119,50 @@ class HistoricalRequestSnapshot:
     body_sha256: str = field(repr=False)
 
 
+@dataclass(frozen=True, slots=True, init=False)
+class HistoricalWaitSelection:
+    """One preview-bound wait choice, active only for a single local request."""
+
+    transport_timeout_seconds: int
+    app_wait_limit_seconds: float
+    started_at: float | None
+    _permit: object = field(repr=False, compare=False)
+    _snapshot: HistoricalRequestSnapshot = field(repr=False, compare=False)
+    _review: object = field(repr=False, compare=False)
+    _owner: object = field(repr=False, compare=False)
+
+    def __init__(self, authority, permit, snapshot, review, owner,
+                 transport_timeout_seconds, app_wait_limit_seconds, started_at):
+        if authority is not _WAIT_SELECTION_AUTHORITY:
+            raise ValueError("The local wait choice could not be bound safely.")
+        allowed = (
+            (HISTORICAL_WAIT_DEFAULT_TRANSPORT_SECONDS, HISTORICAL_WAIT_DEFAULT_APP_SECONDS),
+            (HISTORICAL_WAIT_EXTENDED_TRANSPORT_SECONDS, HISTORICAL_WAIT_EXTENDED_APP_SECONDS),
+        )
+        if (type(transport_timeout_seconds) is not int
+                or type(app_wait_limit_seconds) is not float
+                or (transport_timeout_seconds, app_wait_limit_seconds) not in allowed
+                or type(snapshot) is not HistoricalRequestSnapshot
+                or type(owner) is not object
+                or type(started_at) not in (float, type(None))
+                or started_at is not None and (not math.isfinite(started_at) or started_at < 0)):
+            raise ValueError("The local wait choice could not be bound safely.")
+        object.__setattr__(self, "transport_timeout_seconds", transport_timeout_seconds)
+        object.__setattr__(self, "app_wait_limit_seconds", app_wait_limit_seconds)
+        object.__setattr__(self, "started_at", started_at)
+        object.__setattr__(self, "_permit", permit)
+        object.__setattr__(self, "_snapshot", snapshot)
+        object.__setattr__(self, "_review", review)
+        object.__setattr__(self, "_owner", owner)
+
+
 class HistoricalRequestPermit:
     """Thread-safe revocation and one-send claim for a frozen local request."""
 
-    __slots__ = ("_snapshot", "_lock", "_revoked", "_send_authorized")
+    __slots__ = (
+        "_snapshot", "_lock", "_revoked", "_send_authorized",
+        "_wait_selection", "_wait_owner",
+    )
 
     def __init__(self, snapshot):
         if (type(snapshot) is not HistoricalRequestSnapshot
@@ -132,6 +178,8 @@ class HistoricalRequestPermit:
         self._lock = Lock()
         self._revoked = False
         self._send_authorized = False
+        self._wait_selection = None
+        self._wait_owner = object()
 
     @staticmethod
     def _configuration_matches(snapshot, epoch, current_config, current_proof):
@@ -154,11 +202,95 @@ class HistoricalRequestPermit:
         except Exception:
             return False
 
-    def current(self, snapshot, epoch, current_config, current_proof):
+    @staticmethod
+    def _review_matches_snapshot(snapshot, review):
+        try:
+            return (
+                type(review.purpose) is str
+                and review.purpose == HISTORICAL_REVIEW_PURPOSE
+                and review.recipient == "Ollama local"
+                and review.mode == "local"
+                and review.modality == "text"
+                and review.model == getattr(snapshot.config, "model", None)
+                and review.endpoint == getattr(snapshot.config, "endpoint", None)
+                and review.context_json == snapshot.context_json
+                and review.body_sha256 == snapshot.body_sha256
+                and type(review.body_bytes) is int and review.body_bytes > 0
+                and review.image_png is None
+                and type(review.image_bytes) is int and review.image_bytes == 0
+                and review.image_sha256 is None
+            )
+        except Exception:
+            return False
+
+    def select_wait(self, snapshot, review, epoch, current_config, current_proof, *, extended):
+        """Mint a pending selection only from the active explicit request preview."""
+        if type(extended) is not bool:
+            return None
+        with self._lock:
+            if (self._snapshot is not snapshot or self._revoked or self._wait_selection is not None
+                    or not self._configuration_matches(
+                        snapshot, epoch, current_config, current_proof,
+                    ) or not self._review_matches_snapshot(snapshot, review)):
+                return None
+            timeout, app_limit = (
+                (HISTORICAL_WAIT_EXTENDED_TRANSPORT_SECONDS,
+                 HISTORICAL_WAIT_EXTENDED_APP_SECONDS)
+                if extended else
+                (HISTORICAL_WAIT_DEFAULT_TRANSPORT_SECONDS,
+                 HISTORICAL_WAIT_DEFAULT_APP_SECONDS)
+            )
+            selection = HistoricalWaitSelection(
+                _WAIT_SELECTION_AUTHORITY, self, snapshot, review, self._wait_owner,
+                timeout, app_limit, None,
+            )
+            self._wait_selection = selection
+            return selection
+
+    def activate_wait(self, selection, snapshot, review, epoch, current_config,
+                      current_proof, started_at):
+        """Bind the post-confirm monotonic start to the one preview choice."""
+        if type(started_at) is not float or not math.isfinite(started_at) or started_at < 0:
+            return None
+        with self._lock:
+            if (self._snapshot is not snapshot or self._wait_selection is not selection
+                    or self._revoked or self._send_authorized
+                    or type(selection) is not HistoricalWaitSelection
+                    or selection._permit is not self or selection._owner is not self._wait_owner
+                    or selection._snapshot is not snapshot or selection._review is not review
+                    or selection.started_at is not None
+                    or not self._configuration_matches(
+                        snapshot, epoch, current_config, current_proof,
+                    ) or not self._review_matches_snapshot(snapshot, review)):
+                return None
+            active = HistoricalWaitSelection(
+                _WAIT_SELECTION_AUTHORITY, self, snapshot, review, self._wait_owner,
+                selection.transport_timeout_seconds, selection.app_wait_limit_seconds,
+                started_at,
+            )
+            self._wait_selection = active
+            return active
+
+    def wait_selection_current(self, selection, snapshot, review, epoch,
+                               current_config, current_proof, *, require_started=True):
+        with self._lock:
+            return (
+                self._snapshot is snapshot and self._wait_selection is selection
+                and not self._revoked and type(selection) is HistoricalWaitSelection
+                and selection._permit is self and selection._owner is self._wait_owner
+                and selection._snapshot is snapshot and selection._review is review
+                and (selection.started_at is not None if require_started else True)
+                and self._configuration_matches(
+                    snapshot, epoch, current_config, current_proof,
+                ) and self._review_matches_snapshot(snapshot, review)
+            )
+
+    def current(self, snapshot, epoch, current_config, current_proof, *, wait_selection=None):
         """Check frozen state and revocation without consulting any UI object."""
         with self._lock:
             return (
                 self._snapshot is snapshot and not self._revoked
+                and self._wait_selection is wait_selection
                 and self._configuration_matches(snapshot, epoch, current_config, current_proof)
             )
 
@@ -168,12 +300,20 @@ class HistoricalRequestPermit:
             self._revoked = True
             return True
 
-    def authorize_once(self, snapshot, epoch, current_config, current_proof, send_gate):
+    def authorize_once(self, snapshot, epoch, current_config, current_proof, send_gate,
+                       *, wait_selection=None):
         """Consume the already armed request gate once, without calling the UI."""
         if not callable(getattr(send_gate, "authorize", None)):
             return False
         with self._lock:
             if (self._snapshot is not snapshot or self._revoked or self._send_authorized
+                    or self._wait_selection is not wait_selection
+                    or self._wait_selection is not None
+                    and (type(wait_selection) is not HistoricalWaitSelection
+                         or wait_selection._permit is not self
+                         or wait_selection._owner is not self._wait_owner
+                         or wait_selection._snapshot is not snapshot
+                         or wait_selection.started_at is None)
                     or not self._configuration_matches(
                         snapshot, epoch, current_config, current_proof,
                     )):
@@ -182,6 +322,72 @@ class HistoricalRequestPermit:
                 return False
             self._send_authorized = True
             return True
+
+    def _active_wait_limits(self, selection):
+        with self._lock:
+            if (type(selection) is not HistoricalWaitSelection
+                    or self._snapshot is not selection._snapshot
+                    or self._wait_selection is not selection or self._revoked
+                    or selection._permit is not self or selection._owner is not self._wait_owner
+                    or type(selection.transport_timeout_seconds) is not int
+                    or type(selection.app_wait_limit_seconds) is not float
+                    or type(selection.started_at) is not float):
+                return None
+            pair = (selection.transport_timeout_seconds, selection.app_wait_limit_seconds)
+            if pair == (
+                    HISTORICAL_WAIT_DEFAULT_TRANSPORT_SECONDS,
+                    HISTORICAL_WAIT_DEFAULT_APP_SECONDS):
+                return pair
+            if pair == (
+                    HISTORICAL_WAIT_EXTENDED_TRANSPORT_SECONDS,
+                    HISTORICAL_WAIT_EXTENDED_APP_SECONDS):
+                return pair
+            return None
+
+    def transport_timeout_for(self, selection, prepared, config, identity, endpoint):
+        limits = self._active_wait_limits(selection)
+        if limits is None:
+            return None
+        snapshot = selection._snapshot
+        review = selection._review
+        try:
+            if (config is not snapshot.config
+                    or identity is not getattr(snapshot.proof, "identity", None)
+                    or endpoint != getattr(snapshot.proof, "endpoint", None)
+                    or endpoint != getattr(config, "endpoint", None)
+                    or type(getattr(prepared, "body", None)) is not bytes
+                    or prepared.purpose != HISTORICAL_REVIEW_PURPOSE
+                    or prepared.provider != "ollama_local"
+                    or prepared.mode != "local" or prepared.modality != "text"
+                    or prepared.model != getattr(config, "model", None)
+                    or prepared.endpoint != endpoint
+                    or prepared.context_json != snapshot.context_json
+                    or prepared.body_sha256 != snapshot.body_sha256
+                    or hashlib.sha256(prepared.body).hexdigest() != snapshot.body_sha256
+                    or not self._review_matches_snapshot(snapshot, review)):
+                return None
+        except Exception:
+            return None
+        return limits[0]
+
+
+def historical_wait_app_limit(selection):
+    """Return only the fixed app deadline bound to an active one-shot selection."""
+    try:
+        limits = selection._permit._active_wait_limits(selection)
+    except Exception:
+        return None
+    return None if limits is None else limits[1]
+
+
+def historical_wait_transport_timeout(selection, prepared, config, identity, endpoint):
+    """Return a fixed transport limit only for its active preview-bound request."""
+    try:
+        return selection._permit.transport_timeout_for(
+            selection, prepared, config, identity, endpoint,
+        )
+    except Exception:
+        return None
 
 
 def _finite_number(value, *, minimum, maximum, message="The selected Teach row cannot be verified."):

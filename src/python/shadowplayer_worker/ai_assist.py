@@ -1077,7 +1077,8 @@ class MultimodalClient:
                 prepared_request: PreparedAIRequest | None = None,
                 preflight_is_current=None,
                 local_expected_identity: LocalModelIdentity | None = None,
-                local_expected_endpoint: str | None = None) -> InspectionResult:
+                local_expected_endpoint: str | None = None,
+                historical_wait_selection=None) -> InspectionResult:
         historical_local = (
             purpose == HISTORICAL_REVIEW_PURPOSE
             and self.config.provider == "ollama_local"
@@ -1102,6 +1103,25 @@ class MultimodalClient:
                     HistoricalReviewFailureCode.PRE_SEND_INVALID,
                 ) from None
             raise
+        transport_timeout = MAX_TIMEOUT_SECONDS
+        if historical_wait_selection is not None:
+            if not historical_local:
+                raise ProviderError("A local historical wait choice is not valid for this request")
+            try:
+                if __package__:
+                    from .historical_review import historical_wait_transport_timeout
+                else:
+                    from historical_review import historical_wait_transport_timeout
+                transport_timeout = historical_wait_transport_timeout(
+                    historical_wait_selection, prepared, self.config,
+                    local_expected_identity, local_expected_endpoint,
+                )
+            except Exception:
+                transport_timeout = None
+            if type(transport_timeout) is not int or transport_timeout not in (20, 60):
+                raise HistoricalReviewFailure(
+                    HistoricalReviewFailureCode.PRE_SEND_INVALID,
+                ) from None
         if self.config.provider == "ollama_local":
             if (self._local_verifier is None or not callable(preflight_is_current)
                     or not callable(authorize_send)
@@ -1179,7 +1199,7 @@ class MultimodalClient:
                 ) from None
             raise PermissionError("The selected scope was revoked before the request was sent")
         try:
-            with self._transport(request, timeout=MAX_TIMEOUT_SECONDS) as response:
+            with self._transport(request, timeout=transport_timeout) as response:
                 raw = response.read(MAX_RESPONSE_BYTES + 1)
         except HTTPError as error:
             if historical_local:

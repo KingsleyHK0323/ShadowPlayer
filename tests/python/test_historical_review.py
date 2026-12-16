@@ -430,8 +430,19 @@ class HistoricalReviewTests(unittest.TestCase):
         self.assertIn("build_request_review", names)
         self.assertIn("prepare_historical_review", names)
         self.assertIn("arm", [node.func.attr for node in calls if isinstance(node.func, ast.Attribute)])
-        self.assertLess(source.index("confirmed = review_ai_request(root, request_review"),
-                        source.index("ai_send_gate.arm(request_token)", source.index("def request_historical_review")))
+        review_call = next(
+            node for node in ast.walk(function)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+            and node.func.id == "review_ai_request"
+        )
+        arm_call = next(
+            node for node in ast.walk(function)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "arm"
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "ai_send_gate"
+        )
+        self.assertLess(review_call.lineno, arm_call.lineno)
         self.assertIn("purpose=HISTORICAL_REVIEW_PURPOSE", source)
         self.assertIn("Review selected row with local AI…", source)
         self.assertIn("Adopt suggestion for comparison…", source)
@@ -490,11 +501,29 @@ class HistoricalReviewTests(unittest.TestCase):
         proof = VerifiedLocalModel(identity, ("completion",), "text", endpoint)
         epoch = ReviewEpoch()
         ticket = epoch.begin()
+        client = MultimodalClient(config)
+        context = plan.context()
+        prepared = client.prepare_request(
+            None, context, purpose=HISTORICAL_REVIEW_PURPOSE,
+        )
+        request_review = build_request_review(
+            prepared, None, config=config, context=context,
+            purpose=HISTORICAL_REVIEW_PURPOSE,
+        )
         snapshot = HistoricalRequestSnapshot(
             7, 91, ticket, plan, config, proof,
-            '{"dx":-22.5,"dy":0.0}', "e" * 64,
+            prepared.context_json, prepared.body_sha256,
         )
         permit = HistoricalRequestPermit(snapshot)
+        pending_wait = permit.select_wait(
+            snapshot, request_review, epoch, config, proof, extended=False,
+        )
+        wait_started_at = monotonic()
+        wait_selection = permit.activate_wait(
+            pending_wait, snapshot, request_review, epoch,
+            config, proof, wait_started_at,
+        )
+        self.assertIsNotNone(wait_selection)
         ui_thread = get_ident()
 
         class ThreadCheckingTree:
@@ -516,10 +545,12 @@ class HistoricalReviewTests(unittest.TestCase):
             "historical_review_epoch": epoch,
             "ai_config": config,
             "ai_local_model_proof": proof,
+            "request_review": request_review,
+            "wait_selection": wait_selection,
             "review_tree": fake_tree,
             "historical_request_wait_remaining": historical_request_wait_remaining,
             "monotonic": monotonic,
-            "wait_started_at": monotonic(),
+            "wait_started_at": wait_started_at,
         }
         exec(compile(ast.fix_missing_locations(ast.Module(
             body=[worker_preflight], type_ignores=[],
@@ -541,7 +572,7 @@ class HistoricalReviewTests(unittest.TestCase):
         permit.revoke()
         self.assertFalse(namespace["worker_request_is_current"]())
         self.assertFalse(mailbox.authorize_send(lambda: permit.authorize_once(
-            snapshot, epoch, config, proof, gate,
+            snapshot, epoch, config, proof, gate, wait_selection=wait_selection,
         )))
         self.assertFalse(mailbox.send_authorized)
         gate.revoke(snapshot.request_token)

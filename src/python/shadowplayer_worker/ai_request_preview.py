@@ -215,31 +215,50 @@ def build_request_review(prepared, image_png, *, config, context, purpose,
     raise RequestReviewError(REVIEW_ERROR) from None
 
 
-def review_ai_request(parent, review, *, is_current):
-    """Show a local review and return True only after an explicit send click.
+def review_ai_request(parent, review, *, is_current,
+                      make_historical_wait_selection=None):
+    """Review one request and return its explicit approval result.
+
+    A normal request returns True only after its send click. Historical review
+    returns the one-shot wait selection created by its send click. Declined,
+    stale, or invalid reviews return False.
 
     Call on the UI thread. The caller must recheck its own authorization after
     this returns and before arming its existing one-shot send gate.
     """
     try:
+        if (not isinstance(review, RequestReview)
+                or review.purpose == "historical_review"
+                and not callable(make_historical_wait_selection)
+                or review.purpose != "historical_review"
+                and make_historical_wait_selection is not None):
+            return False
         import tkinter as tk
         from tkinter import ttk
-        return _show_review(parent, review, is_current, tk, ttk)
+        return _show_review(
+            parent, review, is_current, tk, ttk,
+            make_historical_wait_selection=make_historical_wait_selection,
+        )
     except Exception:
         return False
 
 
-def _show_review(parent, review, is_current, tk, ttk, image_tools=None):
+def _show_review(parent, review, is_current, tk, ttk, image_tools=None, *,
+                 make_historical_wait_selection=None):
     """The toolkit arguments allow lifecycle tests without a Tk window."""
     if not _dialog_lock.acquire(blocking=False):
         return False
     try:
-        return _run_review(parent, review, is_current, tk, ttk, image_tools)
+        return _run_review(
+            parent, review, is_current, tk, ttk, image_tools,
+            make_historical_wait_selection=make_historical_wait_selection,
+        )
     finally:
         _dialog_lock.release()
 
 
-def _run_review(parent, review, is_current, tk, ttk, image_tools):
+def _run_review(parent, review, is_current, tk, ttk, image_tools, *,
+                make_historical_wait_selection=None):
     window = None
     timer = None
     image = None
@@ -251,6 +270,7 @@ def _run_review(parent, review, is_current, tk, ttk, image_tools):
     image_ready = False
     previous_focus = None
     restore_focus = False
+    historical_wait = None
 
     def current():
         try:
@@ -262,7 +282,13 @@ def _run_review(parent, review, is_current, tk, ttk, image_tools):
         nonlocal decision, closed, failed, timer, restore_focus
         if closed:
             return "break"
-        decision = send is True and image_ready and current()
+        if review.purpose == "historical_review":
+            decision = (
+                send if send is not None and send is not True and send is not False
+                and image_ready and current() else False
+            )
+        else:
+            decision = send is True and image_ready and current()
         closed = True
         try:
             focused = window.focus_get()
@@ -424,6 +450,22 @@ def _run_review(parent, review, is_current, tk, ttk, image_tools):
             label("Text mode sends the current numeric offsets with the request instructions. "
                   "No image, OCR text or input history is included. "
                   "Suggestions cannot control the game.", 4)
+        if review.purpose == "historical_review":
+            label(
+                "The default is a 20-second transport timeout and a 30-second app wait. "
+                "The option below changes this request to 60 seconds for transport and "
+                "70 seconds for the app. A timed-out request may already have reached "
+                "the local service. The app will not retry.",
+                9,
+            )
+            historical_wait = tk.BooleanVar(master=window, value=False)
+            wait_choice = ttk.Checkbutton(
+                content,
+                text="Allow more time for this local request only",
+                variable=historical_wait,
+                takefocus=True,
+            )
+            wait_choice.grid(row=10, column=0, sticky="w", pady=3)
         label("Authentication, when required, is sent in a header. "
               "The app does not save API keys in exports, files or logs. "
               "It does not switch providers automatically.", 13)
@@ -542,7 +584,28 @@ def _run_review(parent, review, is_current, tk, ttk, image_tools):
         footer.columnconfigure(0, weight=1)
         cancel = ttk.Button(footer, text="Cancel", command=close, default="active")
         cancel.grid(row=0, column=0, sticky="ew", pady=2)
-        send = ttk.Button(footer, text="Send this request once", command=lambda: close(True))
+        def confirm_send():
+            if closed or not image_ready or not current():
+                close()
+                return
+            if review.purpose != "historical_review":
+                close(True)
+                return
+            try:
+                extended = historical_wait.get()
+                if type(extended) is not bool:
+                    close()
+                    return
+                selection = make_historical_wait_selection(review, extended)
+            except Exception:
+                close()
+                return
+            if selection is None or isinstance(selection, (bool, int, float, str, bytes)):
+                close()
+                return
+            close(selection)
+
+        send = ttk.Button(footer, text="Send this request once", command=confirm_send)
         send.grid(row=1, column=0, sticky="ew", pady=2)
         window.protocol("WM_DELETE_WINDOW", close)
         window.bind("<FocusIn>", reveal_focus)
@@ -553,7 +616,7 @@ def _run_review(parent, review, is_current, tk, ttk, image_tools):
         window.bind("<Button-5>", wheel)
         window.bind("<Escape>", lambda _e: close())
         window.bind("<Return>", lambda _e: close())
-        send.bind("<Return>", lambda _e: close(True))
+        send.bind("<Return>", lambda _e: (confirm_send(), "break")[1])
         if not current():
             return False
         window.deiconify()
@@ -563,7 +626,8 @@ def _run_review(parent, review, is_current, tk, ttk, image_tools):
     except Exception:
         failed = True
     finally:
-        decision = decision and current()
+        if decision and not current():
+            decision = False
         if timer is not None and window is not None:
             try:
                 window.after_cancel(timer)
@@ -586,4 +650,6 @@ def _run_review(parent, review, is_current, tk, ttk, image_tools):
                 previous_focus.focus_set()
             except Exception:
                 failed = True
-    return decision and not failed and current()
+    if failed or not decision or not current():
+        return False
+    return decision
