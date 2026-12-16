@@ -1,5 +1,12 @@
 # Change Log
 
+## Hosted MSI shortcut key-path and failure diagnostics
+
+- Aligned the Start Menu shortcut component's Registry identifier, component key path, and owned HKCU Registry name with the package validator's fixed StartMenuShortcut contract.
+- Added bounded hosted failure summaries containing only the fixed stage, a positive PowerShell invocation line when available, and observed integer exit codes.
+- Limited direct-MSI diagnostic extraction to at most five unique numeric Windows Installer codes from the final 500 log lines; no log text, paths, process output, or exception messages are emitted.
+- GitHub-hosted revalidation of this correction is pending.
+
 ## Hosted payload validation correction
 
 - The PyInstaller spec omits only the verified zero-length Pillow data markers during final TOC merging.

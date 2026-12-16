@@ -15,6 +15,39 @@ Import-Module ([IO.Path]::Combine($PSScriptRoot, 'WindowsCandidate.MsiTools.psm1
 $expectedProductCode = '{C6E1EF7A-153E-5C57-8A1D-EBB732EAC5A0}'
 $expectedUpgradeCode = '{4A5315AC-1648-50E0-A775-EA9B27AE5C70}'
 
+function Get-PositiveInvocationScriptLine {
+    param([Parameter(Mandatory = $true)]$ErrorRecord)
+    try {
+        if ($null -eq $ErrorRecord.InvocationInfo) { return $null }
+        $lineNumber = 0
+        if ([int]::TryParse([string]$ErrorRecord.InvocationInfo.ScriptLineNumber, [ref]$lineNumber) -and $lineNumber -gt 0) {
+            return $lineNumber
+        }
+    }
+    catch { return $null }
+    return $null
+}
+
+function Get-MsiLogErrorCodeSummary {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    try {
+        if ([string]::IsNullOrWhiteSpace($Path) -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
+        $codes = [Collections.Generic.List[string]]::new()
+        $pattern = '^\s*(?:(?:MSI \([sc]\) \([0-9A-Fa-f]+:[0-9A-Fa-f]+\) \[[0-9:.]+\]:)\s*)?(?:Note:\s*1:\s*([0-9]{4})(?:\s|$)|Error\s+([0-9]{4})\.)'
+        foreach ($line in @(Get-Content -LiteralPath $Path -Tail 500 -ErrorAction Stop)) {
+            $regexResult = [regex]::Match([string]$line, $pattern, [Text.RegularExpressions.RegexOptions]::IgnoreCase)
+            if ($regexResult.Success) {
+                $code = if ($regexResult.Groups[1].Success) { $regexResult.Groups[1].Value } else { $regexResult.Groups[2].Value }
+                if (-not $codes.Contains($code)) { $codes.Add($code) }
+                if ($codes.Count -ge 5) { break }
+            }
+        }
+        if ($codes.Count -eq 0) { return $null }
+        return ($codes -join ',')
+    }
+    catch { return $null }
+}
+
 function Assert-HostedCandidateTestEnvironment {
     if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or
         $env:GITHUB_REPOSITORY -cne 'KingsleyHK0323/ShadowPlayer' -or $env:GITHUB_REF -cne 'refs/heads/Source_Code' -or
@@ -73,14 +106,19 @@ function Get-InstallerReturnCode {
     $startInfo.WorkingDirectory = $WorkingDirectory
     $startInfo.UseShellExecute = $false
     $startInfo.CreateNoWindow = $true
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
     Set-MinimalWindowsChildEnvironment -StartInfo $startInfo -TemporaryDirectory $WorkingDirectory
     foreach ($argument in $Arguments) { $startInfo.ArgumentList.Add($argument) }
     $process = [Diagnostics.Process]::new()
     $process.StartInfo = $startInfo
     try {
         if (-not $process.Start()) { throw 'process start failed' }
+        [void]$process.StandardOutput.BaseStream.CopyToAsync([IO.Stream]::Null)
+        [void]$process.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
         if (-not $process.WaitForExit(180000)) {
             try { $process.Kill($true) } catch { }
+
             throw 'process timed out after 180 seconds'
         }
         return [int]$process.ExitCode
@@ -296,8 +334,15 @@ if (-not (Test-Path -LiteralPath $msiexecPath -PathType Leaf)) { throw 'Windows 
 $logPath = Join-Path $runnerTemp ('ShadowPlayer-' + $Kind + '-' + [Guid]::NewGuid().ToString('N') + '.msi.log')
 $failure = $null
 $cleanupFailure = $null
+$failureStage = $null
+$failureScriptLine = $null
+$cleanupFailureStage = $null
+$cleanupFailureScriptLine = $null
+$failureMsiErrorCodes = $null
 $currentStep = 'pre-install state check'
 $installReturnCode = $null
+$selfCheckExitCode = $null
+$uninstallCode = $null
 $installedByThisTest = $false
 
 try {
@@ -308,13 +353,22 @@ try {
         $startInfo.WorkingDirectory = $runnerTemp
         $startInfo.UseShellExecute = $false
         $startInfo.CreateNoWindow = $true
+        $startInfo.RedirectStandardOutput = $true
+        $startInfo.RedirectStandardError = $true
         Set-MinimalWindowsChildEnvironment -StartInfo $startInfo -TemporaryDirectory $runnerTemp
         $startInfo.ArgumentList.Add('--ci-silent')
         $process = [Diagnostics.Process]::new()
         $process.StartInfo = $startInfo
         try {
             if (-not $process.Start()) { throw 'Setup EXE process did not start' }
-            if (-not $process.WaitForExit(180000)) { try { $process.Kill($true) } catch { }; throw 'Setup EXE timed out after 180 seconds' }
+            [void]$process.StandardOutput.BaseStream.CopyToAsync([IO.Stream]::Null)
+            [void]$process.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
+            if (-not $process.WaitForExit(180000)) {
+                try { $process.Kill($true) } catch { }
+
+                throw 'Setup EXE timed out after 180 seconds'
+            }
+
             $installReturnCode = [int]$process.ExitCode
         }
         finally { $process.Dispose() }
@@ -344,6 +398,7 @@ try {
 
     foreach ($application in @(@('GUI',$guiPath),@('Practice',$practicePath))) {
         $currentStep = "$($application[0]) executable self-check"
+        $selfCheckExitCode = $null
         $selfCheck = [Diagnostics.ProcessStartInfo]::new()
         $selfCheck.FileName = [string]$application[1]
         $selfCheck.Arguments = '--self-check'
@@ -351,19 +406,39 @@ try {
         $selfCheck.UseShellExecute = $false
         $selfCheck.CreateNoWindow = $true
         $selfCheck.WindowStyle = [Diagnostics.ProcessWindowStyle]::Hidden
+        $selfCheck.RedirectStandardOutput = $true
+        $selfCheck.RedirectStandardError = $true
         Set-MinimalWindowsChildEnvironment -StartInfo $selfCheck -TemporaryDirectory $runnerTemp
         $appProcess = [Diagnostics.Process]::new()
         $appProcess.StartInfo = $selfCheck
         try {
             if (-not $appProcess.Start()) { throw "$($application[0]) self-check process did not start" }
-            if (-not $appProcess.WaitForExit(120000)) { try { $appProcess.Kill($true) } catch { }; throw "$($application[0]) self-check timed out after 120 seconds" }
-            if ($appProcess.ExitCode -ne 0) { throw "$($application[0]) self-check returned code $($appProcess.ExitCode)" }
+            [void]$appProcess.StandardOutput.BaseStream.CopyToAsync([IO.Stream]::Null)
+            [void]$appProcess.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
+            if (-not $appProcess.WaitForExit(120000)) {
+                try { $appProcess.Kill($true) } catch { }
+                throw "$($application[0]) self-check timed out after 120 seconds"
+            }
+
+            $selfCheckExitCode = [int]$appProcess.ExitCode
+            if ($selfCheckExitCode -ne 0) { throw "$($application[0]) self-check returned code $selfCheckExitCode" }
         }
         finally { $appProcess.Dispose() }
     }
 }
 catch {
-    $failure = "Candidate $Kind validation failed at $currentStep."
+    $failureStage = $currentStep
+    $failureScriptLine = Get-PositiveInvocationScriptLine -ErrorRecord $_
+    $failure = "Candidate $Kind validation failed at $failureStage."
+    if ($null -ne $failureScriptLine) { $failure += " InvocationInfo.ScriptLineNumber=$failureScriptLine." }
+    if ($installReturnCode -is [int]) { $failure += " Installer exit code=$installReturnCode." }
+    if ($failureStage -match ' executable self-check$' -and $selfCheckExitCode -is [int]) {
+        $failure += " Self-check exit code=$selfCheckExitCode."
+    }
+    if ($Kind -eq 'msi' -and $failureStage -ceq 'artifact install' -and $installReturnCode -is [int] -and $installReturnCode -notin @(0,3010)) {
+        $failureMsiErrorCodes = Get-MsiLogErrorCodeSummary -Path $logPath
+        if ($null -ne $failureMsiErrorCodes) { $failure += " MSI log numeric error codes=$failureMsiErrorCodes." }
+    }
 }
 finally {
     if ($installedByThisTest) {
@@ -378,13 +453,32 @@ finally {
             if (Test-Path -LiteralPath $shortcutPath -PathType Leaf) { throw 'Start Menu shortcut remains after uninstall' }
             if (Test-Path -LiteralPath $installRoot -PathType Container) { throw 'application directory remains after uninstall' }
         }
-        catch { $cleanupFailure = 'Candidate cleanup failed; no manual file deletion was attempted.' }
+        catch {
+            $cleanupFailureStage = $currentStep
+            $cleanupFailureScriptLine = Get-PositiveInvocationScriptLine -ErrorRecord $_
+            $cleanupFailure = 'Candidate cleanup failed; no manual file deletion was attempted.'
+        }
     }
 }
 
 if ($null -ne $failure) {
-    if ($null -ne $cleanupFailure) { throw ($failure + ' ' + $cleanupFailure) }
-    throw $failure
+    if ($null -ne $cleanupFailure) {
+        $cleanupSummary = "Cleanup failed at $cleanupFailureStage."
+        if ($null -ne $cleanupFailureScriptLine) { $cleanupSummary += " InvocationInfo.ScriptLineNumber=$cleanupFailureScriptLine." }
+        if ($uninstallCode -is [int]) { $cleanupSummary += " Uninstall exit code=$uninstallCode." }
+        Write-Output $failure
+        Write-Output ($cleanupSummary + ' No manual file deletion was attempted.')
+        exit 1
+    }
+    if ($uninstallCode -is [int]) { $failure += " Uninstall exit code=$uninstallCode." }
+    Write-Output $failure
+    exit 1
 }
-if ($null -ne $cleanupFailure) { throw $cleanupFailure }
+if ($null -ne $cleanupFailure) {
+    $cleanupSummary = "Candidate cleanup failed at $cleanupFailureStage."
+    if ($null -ne $cleanupFailureScriptLine) { $cleanupSummary += " InvocationInfo.ScriptLineNumber=$cleanupFailureScriptLine." }
+    if ($uninstallCode -is [int]) { $cleanupSummary += " Uninstall exit code=$uninstallCode." }
+    Write-Output ($cleanupSummary + ' No manual file deletion was attempted.')
+    exit 1
+}
 Write-Output ("Hosted {0} install, self-check, and identity-scoped uninstall passed (MSI return code {1})." -f $Kind,$installReturnCode)

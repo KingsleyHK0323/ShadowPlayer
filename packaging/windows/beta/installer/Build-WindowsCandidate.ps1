@@ -176,10 +176,10 @@ try {
 
     $shortcutComponent = 'C_' + (Get-Sha256TextHex -Text 'component-key|start-menu-beta').Substring(0, 32).ToUpperInvariant()
     $shortcutComponentGuid = '{E6A2C33C-4F2C-51D0-90A9-9B2D3C927C66}'
-    $shortcutRegistryId = 'R_' + (Get-Sha256TextHex -Text 'component-registry|start-menu-beta').Substring(0, 32).ToUpperInvariant()
+    $shortcutRegistryId = 'StartMenuShortcut'
     $shortcutName = 'SHAD1~1.LNK|ShadowPlayer 1.0.0 Public Beta.lnk'
     Add-MsiRow -Installer $installer -Database $database -Table 'Component' -Columns @('Component','ComponentId','Directory_','Attributes','Condition','KeyPath') -Values @($shortcutComponent,$shortcutComponentGuid,'STARTMENUDIR',260,$null,$shortcutRegistryId)
-    Add-MsiRow -Installer $installer -Database $database -Table 'Registry' -Columns @('Registry','Root','Key','Name','Value','Component_') -Values @($shortcutRegistryId,1,'Software\KingsleyHK0323\ShadowPlayer\1.0.0\Components','StartMenuShortcut','1',$shortcutComponent)
+    Add-MsiRow -Installer $installer -Database $database -Table 'Registry' -Columns @('Registry','Root','Key','Name','Value','Component_') -Values @($shortcutRegistryId,1,'Software\KingsleyHK0323\ShadowPlayer\1.0.0\Components',$shortcutRegistryId,'1',$shortcutComponent)
     Add-MsiRow -Installer $installer -Database $database -Table 'FeatureComponents' -Columns @('Feature_','Component_') -Values @('MainFeature',$shortcutComponent)
     Add-MsiRow -Installer $installer -Database $database -Table 'CreateFolder' -Columns @('Directory_','Component_') -Values @('STARTMENUDIR',$shortcutComponent)
     Add-MsiRow -Installer $installer -Database $database -Table 'Shortcut' -Columns @('Shortcut','Directory_','Name','Component_','Target','Arguments','Description','Hotkey','Icon_','IconIndex','ShowCmd','WkDir','DisplayResourceDLL','DisplayResourceId','DescriptionResourceDLL','DescriptionResourceId') -Values @('ShadowPlayerStartMenu','STARTMENUDIR',$shortcutName,$shortcutComponent,'[APPROOT]ShadowPlayer.exe',$null,'ShadowPlayer 1.0.0 Public Beta',$null,$null,$null,1,'APPROOT',$null,$null,$null,$null)
