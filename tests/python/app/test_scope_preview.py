@@ -450,6 +450,7 @@ class ScopeTests(unittest.TestCase):
                 self.value = value
                 events.append(("offset set", value))
 
+        scene_history_clear_calls = []
         namespace = {
             "ANALYSIS_SIZE": (4, 4),
             "SimpleNamespace": SimpleNamespace,
@@ -461,6 +462,7 @@ class ScopeTests(unittest.TestCase):
             "clear_bar_measurement": lambda *_args, **_kwargs: None,
             "invalidate_analysis": lambda: None,
             "invalidate_local_change_comparison": lambda *_args: None,
+            "clear_scene_history": lambda: scene_history_clear_calls.append(True),
             "stop_visual_teaching": lambda *_args, **_kwargs: True,
             "clear_reading_baseline": lambda: None,
             "invalidate_screen_review": lambda *_args, **_kwargs: None,
@@ -511,7 +513,9 @@ class ScopeTests(unittest.TestCase):
 
         begin(Event(1, 1))
         self.assertIsNotNone(inspect()[6])
+        scene_clear_count = len(scene_history_clear_calls)
         finish(Event(7, 7))
+        self.assertGreater(len(scene_history_clear_calls), scene_clear_count)
         current_state = inspect()
         current, current_rect, current_masks, generation, frame_id, mode, pending = current_state[:7]
         self.assertEqual(current.size, (6, 6))
@@ -5299,6 +5303,9 @@ class ScopeTests(unittest.TestCase):
                         status=Mock(), ai_text=Mock(), analysis_text=Mock(), update_ai_buttons=Mock(),
                         numeric_reading_opt_in=SimpleNamespace(get=lambda: False),
                         numeric_reading_ticket=[None], numeric_reading_revision=[0],
+                        scene_category_history_opt_in=SimpleNamespace(get=lambda: False),
+                        scene_history_ticket=[None], clear_scene_history=Mock(),
+                        discard_scene_history_request=Mock(),
                         clear_numeric_reading=Mock(), discard_numeric_reading_request=Mock(),
                         consume_vision_review=Mock(),
                         clear_location_preview=Mock(), refresh_ai_location_choices=Mock(),
@@ -5434,6 +5441,7 @@ class ScopeTests(unittest.TestCase):
             PlayStyle=object, ReviewLedger=object, add_accepted_action_label=object,
             can_append_reviewed_ai_example=object, append_reviewed_ai_example=object,
             append_log_event=Mock(), numeric_reading_ticket=[None],
+            scene_history_ticket=[None], discard_scene_history_request=Mock(),
             discard_numeric_reading_request=Mock(),
         )
         module = ast.fix_missing_locations(ast.Module(

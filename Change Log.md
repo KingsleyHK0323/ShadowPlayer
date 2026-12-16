@@ -1,5 +1,10 @@
 # Change Log
 
+## 2026-12-17 — Confirmed scene-category comparison (#35)
+
+- Document the opt-in comparison of category reports from two separately confirmed vision requests in the same authorized region and request configuration.
+- Clarify provider-bound requests, capture-time ordering, manual-review cases, and the limits of category labels. <!-- OpenAI-Codex -->
+
 ## 2026-12-16 — Windows workspace path identity (#35)
 
 - Explain how Windows long-name and system-verified short-name paths can identify the same selected workspace root while operations remain inside that root.

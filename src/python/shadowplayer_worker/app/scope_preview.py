@@ -5698,6 +5698,8 @@ def main(argv=None, *, _dpi_context_active=False):
     toolbar_bottom.pack(fill="x", pady=(0, 4))
     numeric_reading_opt_in = tk.BooleanVar(value=False)
     numeric_history_text = tk.StringVar(value="")
+    scene_category_history_opt_in = tk.BooleanVar(value=False)
+    scene_category_history_text = tk.StringVar(value="")
     vision_scope_reviewed = tk.BooleanVar(value=False)
     vision_scope_review_check = ttk.Checkbutton(
         toolbar_bottom,
@@ -5937,6 +5939,10 @@ def main(argv=None, *, _dpi_context_active=False):
         ai_toolbar_top, text="Compare confirmed numeric readings locally",
         variable=numeric_reading_opt_in,
     ).pack(anchor="w", pady=2)
+    ttk.Checkbutton(
+        ai_toolbar_top, text="Compare scene categories locally",
+        variable=scene_category_history_opt_in,
+    ).pack(anchor="w", pady=2)
     ai_accept_button = ttk.Button(ai_toolbar_bottom, text="Accept training label…",
                                   command=lambda: review_ai(True), state="disabled")
     ai_accept_button.pack(side="left", expand=True, fill="x", padx=(0, 2), pady=2)
@@ -5969,6 +5975,15 @@ def main(argv=None, *, _dpi_context_active=False):
         ai_content, text="Compare confirmed numeric readings locally",
         variable=numeric_reading_opt_in,
     ).pack(anchor="w", pady=(0, 4), before=ai_page_toolbar)
+    ttk.Checkbutton(
+        ai_content, text="Compare scene categories locally",
+        variable=scene_category_history_opt_in,
+    ).pack(anchor="w", pady=(0, 4), before=ai_page_toolbar)
+    ttk.Label(
+        ai_content,
+        text="Use a paused frame. Complete both confirmed reads on the Game Monitor page without switching pages. Changing pages clears this comparison.",
+        wraplength=1180, justify="left", style="Muted.TLabel",
+    ).pack(anchor="w", pady=(0, 8), before=ai_page_toolbar)
     ai_page_vision_check = ttk.Checkbutton(
         ai_page_toolbar,
         text="Reviewed selected image and blacked-out exclusions; allow one vision request",
@@ -6020,11 +6035,14 @@ def main(argv=None, *, _dpi_context_active=False):
         text = ai_text.get() or "No AI result. Configure a provider and explicitly confirm each request."
         if numeric_history_text.get():
             text += "\n\n" + numeric_history_text.get()
+        if scene_category_history_text.get():
+            text += "\n\n" + scene_category_history_text.get()
         replace_text_contents(ai_detail_text, text)
         replace_text_contents(ai_result_text, text)
 
     ai_text.trace_add("write", sync_ai_detail)
     numeric_history_text.trace_add("write", sync_ai_detail)
+    scene_category_history_text.trace_add("write", sync_ai_detail)
     sync_ai_detail()
 
     footer = ttk.Frame(monitor_content, style="Panel.TFrame", padding=(12, 8))
@@ -6864,6 +6882,11 @@ def main(argv=None, *, _dpi_context_active=False):
     numeric_reading_revision = [0]
     numeric_reading_ticket = [None]
     numeric_reading_expiry = [None]
+    scene_history_session = [None]
+    scene_history_revision = [0]
+    scene_history_ticket = [None]
+    scene_history_expiry = [None]
+    scene_history_expiry_serial = [0]
 
     def clear_numeric_reading():
         numeric_reading_revision[0] += 1
@@ -6891,15 +6914,93 @@ def main(argv=None, *, _dpi_context_active=False):
         timer = root.after(30_000, expire)
         numeric_reading_expiry[0] = (timer, token)
 
+    def clear_scene_history():
+        """Clear the opt-in category comparison and every callback tied to it. OpenAI-Codex"""
+        scene_history_revision[0] += 1
+        scene_history_expiry_serial[0] += 1
+        if scene_history_expiry[0] is not None:
+            try:
+                root.after_cancel(scene_history_expiry[0][0])
+            except Exception:
+                pass
+            scene_history_expiry[0] = None
+        scene_history_ticket[0] = None
+        session_value = scene_history_session[0]
+        scene_history_session[0] = None
+        if session_value is not None:
+            try:
+                session_value.clear()
+            except Exception:
+                pass
+        try:
+            scene_category_history_text.set("")
+        except Exception:
+            pass
+
+    def scene_history_module():
+        """Load the optional bounded comparison core only when a user opts in. OpenAI-Codex"""
+        from shadowplayer_worker.perception import scene_history
+        return scene_history
+
+    def schedule_scene_history_expiry():
+        """Expire one local scene comparison after its bounded review window. OpenAI-Codex"""
+        previous = scene_history_expiry[0]
+        if previous is not None:
+            try:
+                root.after_cancel(previous[0])
+            except Exception:
+                pass
+        scene_history_expiry[0] = None
+        scene_history_expiry_serial[0] += 1
+        token = object()
+        serial = scene_history_expiry_serial[0]
+
+        def expire():
+            if (scene_history_expiry[0] is not None
+                    and scene_history_expiry[0][1] is token
+                    and scene_history_expiry_serial[0] == serial):
+                scene_history_expiry[0] = None
+                scene_history_revision[0] += 1
+                scene_history_ticket[0] = None
+                session_value = scene_history_session[0]
+                scene_history_session[0] = None
+                if session_value is not None:
+                    try:
+                        session_value.clear()
+                    except Exception:
+                        pass
+                scene_category_history_text.set("")
+
+        try:
+            timer = root.after(30_000, expire)
+        except Exception:
+            clear_scene_history()
+            return False
+        scene_history_expiry[0] = (timer, token)
+        return True
+
+    def discard_scene_history_request(token):
+        ticket = scene_history_ticket[0]
+        if ticket is not None and ticket[0] == token:
+            clear_scene_history()
+
     def discard_numeric_reading_request(token):
         if numeric_reading_ticket[0] is not None and numeric_reading_ticket[0][0] == token:
             clear_numeric_reading()
+        discard_scene_history_request(token)
 
     def numeric_opt_in_changed(*_args):
         clear_numeric_reading()
         ai_review_epoch.invalidate()
 
     numeric_review_trace = numeric_reading_opt_in.trace_add("write", numeric_opt_in_changed)
+
+    def scene_category_history_opt_in_changed(*_args):
+        clear_scene_history()
+
+    scene_category_history_trace = scene_category_history_opt_in.trace_add(
+        "write", scene_category_history_opt_in_changed,
+    )
     vision_review_consuming = [False]
 
     def vision_review_changed(*_args):
@@ -10786,7 +10887,14 @@ def main(argv=None, *, _dpi_context_active=False):
         update_ai_scope_summary()
         update_export_button()
 
-    def invalidate_analysis():
+    def invalidate_analysis(*, preserve_scene_history=False):
+        if (preserve_scene_history is True
+                and scene_category_history_opt_in.get() is True
+                and scene_history_session[0] is not None
+                and scene_history_ticket[0] is None):
+            scene_category_history_text.set("")
+        else:
+            clear_scene_history()
         clear_historical_candidate(
             "AI settings or permission changed. Review the selected row again before sending.",
         )
@@ -13282,7 +13390,12 @@ def main(argv=None, *, _dpi_context_active=False):
             clear_frame_search(
                 "A newer authorized frame arrived. The previous search result was cleared."
             )
-            invalidate_analysis()
+            preserve_scene_history = (
+                scene_category_history_opt_in.get() is True
+                and scene_history_session[0] is not None
+                and scene_history_ticket[0] is None
+            )
+            invalidate_analysis(preserve_scene_history=preserve_scene_history)
             frame = image
             frame_timestamp = captured_at.wall_time
             visual_frame_id += 1
@@ -13424,6 +13537,7 @@ def main(argv=None, *, _dpi_context_active=False):
         close_region_delivery_image_once(region_delivery_images, image)
 
     def clear(message="Preview cleared", *, _from_direction_panel=False):
+        clear_scene_history()
         if not _from_direction_panel and one_direction_action_panel is not None:
             one_direction_clear_message[0] = message
             one_direction_clear_result[0] = None
@@ -14377,6 +14491,7 @@ def main(argv=None, *, _dpi_context_active=False):
             export_review_epoch[0] += 1
         clear_location_preview()
         previous_page = active_page
+        clear_scene_history()
         clear_numeric_reading()
         ai_review_epoch.invalidate()
         if previous_page == "monitor" and page != "monitor":
@@ -16109,6 +16224,7 @@ def main(argv=None, *, _dpi_context_active=False):
             source_label = f"Window {target.title!r}, PID {target.pid}, client area"
             source_rect = (0, 0, target.size[0], target.size[1])
             source_size = target.size
+            clear_scene_history()
             visual_scope_generation += 1
             visual_scope_mode = "selected_window"
             visual_scope_time_origin = captured_at[0]
@@ -16219,6 +16335,7 @@ def main(argv=None, *, _dpi_context_active=False):
             frame_timestamp = None
             visual_scope_display_geometry = None
             narrow_gesture_snapshot = fixed_crop_snapshot = None
+            clear_scene_history()
             visual_scope_generation += 1
             visual_scope_mode = None
             visual_scope_time_origin = None
@@ -16303,6 +16420,7 @@ def main(argv=None, *, _dpi_context_active=False):
             frame = child
             source_rect = child_rect
             vision_masks[:] = child_masks
+            clear_scene_history()
             visual_scope_generation += 1
             crop_mode = False
             mask_mode = False
@@ -16543,6 +16661,7 @@ def main(argv=None, *, _dpi_context_active=False):
                 frame = masked
                 previous.close()
                 vision_masks.append(area)
+                clear_scene_history()
                 if target is not None:
                     visual_scope_generation += 1
                 invalidate_screen_review(
@@ -17403,6 +17522,8 @@ def main(argv=None, *, _dpi_context_active=False):
         nonlocal ai_worker_after, ai_worker_scope
         if ai_active_mailbox is not mailbox:
             return False
+        if not delivered:
+            discard_scene_history_request(mailbox.request_token)
         if not delivered and numeric_reading_ticket[0] is not None:
             if numeric_reading_ticket[0][0] == mailbox.request_token:
                 clear_numeric_reading()
@@ -17625,6 +17746,85 @@ def main(argv=None, *, _dpi_context_active=False):
         if ai_result_request_token != request_token:
             discard_numeric_reading_request(request_token)
             return
+        scene_ticket = scene_history_ticket[0]
+        if scene_ticket is not None and scene_ticket[0] == request_token:
+            scene_api = None
+            expected_scene_scope = scene_ticket[2]
+
+            def scene_history_is_current():
+                try:
+                    return bool(
+                        scene_history_ticket[0] is scene_ticket
+                        and scene_history_revision[0] == scene_ticket[1]
+                        and scene_category_history_opt_in.get() is True
+                        and request_purpose == "scope_reading"
+                        and result_page == active_page
+                        and visual_scope_generation == expected_scene_scope[1]
+                        and active_page == expected_scene_scope[2]
+                        and ai_config is request_config
+                        and id(request_config) == expected_scene_scope[3]
+                        and current_reading_scope_key() == expected_scene_scope[0]
+                        and ai_result_request_token == request_token
+                        and ai_inspection is result
+                        and ai_visual_verification is verification
+                        and scene_review is not None
+                        and scene_review.verification is verification
+                        and visual_frame_id == request_frame_id
+                        and visual_frame_captured_at_ms == request_frame_captured_at_ms
+                        and session.accepts_result(scope_generation)
+                        and ai_result_scope_is_current(
+                            session, scope_generation, api, request_target, target,
+                            request_source, source_label, frame, request_frame,
+                            tuple(source_rect) if source_rect is not None else None, request_rect,
+                            tuple(source_size) if source_size is not None else None, request_source_size,
+                            tuple(vision_masks), request_masks, ai_config, request_config,
+                        )
+                    )
+                except Exception:
+                    return False
+
+            try:
+                if request_purpose != "scope_reading" or scene_review is None:
+                    raise ValueError("Scene review unavailable")
+                if scene_history_is_current() is not True:
+                    raise ValueError("Scene review scope changed")
+                scene_api = scene_history_module()
+                if scene_history_session[0] is None:
+                    scene_history_session[0] = scene_api.SceneHistorySession()
+                history = scene_history_session[0].review(
+                    scene_review,
+                    scope=expected_scene_scope,
+                    frame_id=request_frame_id,
+                    captured_at_ms=request_frame_captured_at_ms,
+                    is_current=scene_history_is_current,
+                )
+                rendered_scene_history = scene_api.format_scene_history(history)
+                if (type(rendered_scene_history) is not str
+                        or len(rendered_scene_history) > 8192
+                        or _contains_configured_secret(rendered_scene_history, configured_secrets)
+                        or scene_history_is_current() is not True):
+                    raise ValueError("Scene history could not be verified")
+                if not schedule_scene_history_expiry():
+                    scene_category_history_text.set(
+                        "Local scene comparison is unavailable. Read a new frame to start again."
+                    )
+                elif scene_history_ticket[0] is scene_ticket:
+                    scene_history_ticket[0] = None
+                    scene_category_history_text.set(rendered_scene_history)
+            except Exception as error:
+                stale_error = getattr(scene_api, "StaleSceneReading", None)
+                if (isinstance(stale_error, type) and isinstance(error, stale_error)
+                        and scene_history_ticket[0] is scene_ticket):
+                    scene_history_ticket[0] = None
+                    scene_category_history_text.set(
+                        "This scene reading is older than the latest confirmed frame. "
+                        "The newer scene reference was kept."
+                    )
+                elif scene_history_ticket[0] is scene_ticket:
+                    clear_scene_history()
+                    scene_category_history_text.set(
+                        "Local scene comparison is unavailable. Read a new frame to start again."
+                    )
         ticket = numeric_reading_ticket[0]
         if ticket is not None and ticket[0] == request_token:
             def numeric_is_current():
@@ -17806,6 +18006,15 @@ def main(argv=None, *, _dpi_context_active=False):
             clear_numeric_reading()
         mailbox = AIRequestMailbox(request_token)
         ai_active_mailbox = mailbox
+        if purpose == "scope_reading" and scene_category_history_opt_in.get() is True:
+            scene_history_ticket[0] = (
+                request_token,
+                scene_history_revision[0],
+                (scope_key, request_scope_generation, request_page, id(request_config)),
+                object(),
+            )
+        else:
+            clear_scene_history()
         review_ticket = ai_review_epoch.begin()
         if review_ticket is None:
             mailbox.cancel()
@@ -19367,6 +19576,7 @@ def main(argv=None, *, _dpi_context_active=False):
                 source_rect = area
                 source_size = primary_size
                 crop_mode = False
+                clear_scene_history()
                 visual_scope_generation += 1
                 visual_scope_mode = "one_shot_region"
                 visual_frame_id += 1
@@ -19604,6 +19814,7 @@ def main(argv=None, *, _dpi_context_active=False):
         clear("Application closed.")
         try:
             numeric_reading_opt_in.trace_remove("write", numeric_review_trace)
+            scene_category_history_opt_in.trace_remove("write", scene_category_history_trace)
             vision_scope_reviewed.trace_remove("write", vision_review_trace)
         except tk.TclError:
             pass

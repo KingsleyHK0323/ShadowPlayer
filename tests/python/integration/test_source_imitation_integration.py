@@ -303,6 +303,7 @@ def _make_context(*, selected_ids=("sample-0001",), current_page="learning_data"
     one_direction_panel = SimpleNamespace(
         state=lambda: SimpleNamespace(pending=False), invalidate=Mock(),
     )
+    clear_scene_history = Mock()
     namespace = {
         "Empty": Empty,
         "Queue": Queue,
@@ -383,6 +384,7 @@ def _make_context(*, selected_ids=("sample-0001",), current_page="learning_data"
         "export_review_provenance": _Value(False),
         "export_review_epoch": [0],
         "clear_location_preview": lambda: None,
+        "clear_scene_history": clear_scene_history,
         "clear_numeric_reading": lambda: None,
         "ai_review_epoch": SimpleNamespace(invalidate=lambda: None),
         "page_transition_actions": lambda *_args: (),
@@ -795,7 +797,9 @@ class SourceImitationIntegrationTests(unittest.TestCase):
         self.assertTrue(context.callbacks["activate_source_policy"]())
         self.assertIsNot(context.controller.policy, context.model)
 
+        clear_count = context.namespace["clear_scene_history"].call_count
         context.callbacks["show_page"]("home")
+        self.assertGreater(context.namespace["clear_scene_history"].call_count, clear_count)
 
         self.assertEqual(context.snapshot()["active_page"], "home")
         self.assertIs(context.controller.policy, context.model)

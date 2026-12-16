@@ -1,0 +1,805 @@
+"""Offline UI callback checks for scene-history wiring. OpenAI-Codex"""
+
+from copy import deepcopy
+import ast
+from pathlib import Path
+from queue import Empty
+from types import SimpleNamespace
+import sys
+import unittest
+import unittest.mock
+
+_REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(_REPOSITORY_ROOT / "src" / "python"))
+
+from shadowplayer_worker.app import scope_preview as scope_preview_module
+from shadowplayer_worker.perception import scene_history, scope_reading
+
+
+class _Variable:
+    def __init__(self, value=None):
+        self.value = value
+
+    def get(self):
+        return self.value
+
+    def set(self, value):
+        self.value = value
+
+
+class _Image:
+    def __init__(self, name, size=(100, 100)):
+        self.name = name
+        self.size = size
+        self.close_calls = 0
+
+    def close(self):
+        self.close_calls += 1
+
+
+class _PreviewResults:
+    def __init__(self):
+        self.items = []
+
+    def put(self, item):
+        self.items.append(item)
+
+    def get_nowait(self):
+        if not self.items:
+            raise Empty
+        return self.items.pop(0)
+
+
+class _Root:
+    def __init__(self):
+        self.next_id = 0
+        self.callbacks = {}
+        self.cancelled = []
+
+    def after(self, _delay, callback):
+        self.next_id += 1
+        timer_id = f"timer-{self.next_id}"
+        self.callbacks[timer_id] = callback
+        return timer_id
+
+    def after_cancel(self, timer_id):
+        self.cancelled.append(timer_id)
+
+
+class _PollLoop:
+    def __init__(self):
+        self.callbacks = []
+
+    def schedule(self, callback):
+        self.callbacks.append(callback)
+
+
+class _Epoch:
+    def __init__(self):
+        self.current_ticket = None
+
+    def begin(self):
+        self.current_ticket = object()
+        return self.current_ticket
+
+    def current(self, ticket):
+        return ticket is self.current_ticket
+
+    def invalidate(self):
+        self.current_ticket = None
+
+
+class _ReviewSession:
+    def __init__(self):
+        self.generation = 4
+
+    def accepts_result(self, generation):
+        return generation == self.generation
+
+    def invalidate(self):
+        self.generation += 1
+
+
+class _MemorySession:
+    def __init__(self):
+        self.clear_calls = 0
+
+    def clear(self):
+        self.clear_calls += 1
+
+
+class _Mailbox:
+    def __init__(self, token, result):
+        self.request_token = token
+        self.result = result
+        self.take_calls = 0
+        self.cancel_calls = 0
+
+    def take(self):
+        self.take_calls += 1
+        return self.request_token, self.result, None, None
+
+    def cancel(self):
+        self.cancel_calls += 1
+        return False
+
+
+class _TrackedSceneHistorySession(scene_history.SceneHistorySession):
+    def __init__(self):
+        super().__init__()
+        self.clear_calls = 0
+        self.review_calls = 0
+
+    def clear(self):
+        self.clear_calls += 1
+        super().clear()
+
+    def review(self, *args, **kwargs):
+        self.review_calls += 1
+        return super().review(*args, **kwargs)
+
+
+class _MainBindings(ast.NodeVisitor):
+    """Collect names local to main without treating nested function locals as cells."""
+
+    def __init__(self, main):
+        self.main = main
+        self.names = set()
+
+    def visit_FunctionDef(self, node):
+        self.names.add(node.name)
+        if node is self.main:
+            for statement in node.body:
+                self.visit(statement)
+
+    def visit_AsyncFunctionDef(self, node):
+        self.names.add(node.name)
+        if node is self.main:
+            for statement in node.body:
+                self.visit(statement)
+
+    def visit_ClassDef(self, node):
+        self.names.add(node.name)
+
+    def visit_Name(self, node):
+        if isinstance(node.ctx, (ast.Store, ast.Param)):
+            self.names.add(node.id)
+
+    def visit_Import(self, node):
+        for alias in node.names:
+            self.names.add(alias.asname or alias.name.split(".")[0])
+
+    def visit_ImportFrom(self, node):
+        for alias in node.names:
+            if alias.name != "*":
+                self.names.add(alias.asname or alias.name)
+
+
+def _compile_main_callbacks(callback_names, source_path, globals_map):
+    tree = ast.parse(source_path.read_text(encoding="utf-8"))
+    main = next(
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "main"
+    )
+    functions = {
+        node.name: node for node in main.body
+        if isinstance(node, ast.FunctionDef)
+    }
+    missing = set(callback_names) - set(functions)
+    if missing:
+        raise AssertionError(f"Missing production callbacks: {sorted(missing)}")
+
+    bindings = _MainBindings(main)
+    bindings.visit(main)
+    referenced = {
+        node.id
+        for name in callback_names
+        for node in ast.walk(functions[name])
+        if isinstance(node, ast.Name)
+    }
+    captured = (bindings.names & referenced) - set(callback_names)
+    for name in callback_names:
+        for statement in functions[name].body:
+            if isinstance(statement, ast.Nonlocal):
+                captured.update(statement.names)
+    captured.difference_update({"initial", "updates"})
+    captured_names = tuple(sorted(captured))
+
+    initial_names = []
+    for name in captured_names:
+        initial_names.append(ast.Assign(
+            targets=[ast.Name(id=name, ctx=ast.Store())],
+            value=ast.Call(
+                func=ast.Attribute(
+                    value=ast.Name(id="initial", ctx=ast.Load()),
+                    attr="get", ctx=ast.Load(),
+                ),
+                args=[ast.Constant(value=name)], keywords=[],
+            ),
+        ))
+
+    set_body = []
+    if captured_names:
+        set_body.append(ast.Nonlocal(names=list(captured_names)))
+    for name in captured_names:
+        set_body.append(ast.If(
+            test=ast.Compare(
+                left=ast.Constant(value=name), ops=[ast.In()],
+                comparators=[ast.Name(id="updates", ctx=ast.Load())],
+            ),
+            body=[ast.Assign(
+                targets=[ast.Name(id=name, ctx=ast.Store())],
+                value=ast.Subscript(
+                    value=ast.Name(id="updates", ctx=ast.Load()),
+                    slice=ast.Constant(value=name), ctx=ast.Load(),
+                ),
+            )],
+            orelse=[],
+        ))
+    set_body.append(ast.Return(value=ast.Constant(value=None)))
+    set_state = ast.FunctionDef(
+        name="_set_state",
+        args=ast.arguments(
+            posonlyargs=[], args=[ast.arg(arg="updates")], vararg=None,
+            kwonlyargs=[], kw_defaults=[], kwarg=None, defaults=[],
+        ),
+        body=set_body, decorator_list=[], returns=None, type_comment=None,
+        type_params=[],
+    )
+    snapshot = ast.FunctionDef(
+        name="_snapshot_state",
+        args=ast.arguments(
+            posonlyargs=[], args=[], vararg=None, kwonlyargs=[],
+            kw_defaults=[], kwarg=None, defaults=[],
+        ),
+        body=[ast.Return(value=ast.Dict(
+            keys=[ast.Constant(value=name) for name in captured_names],
+            values=[ast.Name(id=name, ctx=ast.Load()) for name in captured_names],
+        ))],
+        decorator_list=[], returns=None, type_comment=None, type_params=[],
+    )
+    result_keys = [ast.Constant(value=name) for name in callback_names]
+    result_values = [ast.Name(id=name, ctx=ast.Load()) for name in callback_names]
+    result_keys.extend((ast.Constant(value="_set_state"), ast.Constant(value="_snapshot_state")))
+    result_values.extend((ast.Name(id="_set_state", ctx=ast.Load()),
+                          ast.Name(id="_snapshot_state", ctx=ast.Load())))
+    factory = ast.FunctionDef(
+        name="_make_callbacks",
+        args=ast.arguments(
+            posonlyargs=[], args=[ast.arg(arg="initial")], vararg=None,
+            kwonlyargs=[], kw_defaults=[], kwarg=None, defaults=[],
+        ),
+        body=(
+            initial_names
+            + [deepcopy(functions[name]) for name in callback_names]
+            + [set_state, snapshot, ast.Return(value=ast.Dict(
+                keys=result_keys, values=result_values,
+            ))]
+        ),
+        decorator_list=[], returns=None, type_comment=None, type_params=[],
+    )
+    module = ast.fix_missing_locations(ast.Module(body=[factory], type_ignores=[]))
+    namespace = dict(globals_map)
+    exec(compile(module, str(source_path), "exec"), namespace)
+    initial = {name: globals_map.get(name) for name in captured_names}
+    initial.update(globals_map.get("_callback_state", {}))
+    return namespace["_make_callbacks"](initial)
+
+
+class _UIHarness:
+    CALLBACKS = (
+        "current_reading_scope_key",
+        "clear_numeric_reading",
+        "clear_scene_history",
+        "scene_history_module",
+        "schedule_scene_history_expiry",
+        "discard_scene_history_request",
+        "discard_numeric_reading_request",
+        "numeric_opt_in_changed",
+        "scene_category_history_opt_in_changed",
+        "invalidate_analysis",
+        "poll_preview",
+        "pause_monitoring",
+        "finish_ai_request",
+        "poll_ai",
+    )
+
+    def __init__(self):
+        self.root = _Root()
+        self.poll_loop = _PollLoop()
+        self.preview_results = _PreviewResults()
+        self.scene_opt_in = _Variable(True)
+        self.scene_text = _Variable("")
+        self.numeric_text = _Variable("previous numeric text")
+        self.numeric_opt_in = _Variable(False)
+        self.numeric_session = _MemorySession()
+        self.review_session = _ReviewSession()
+        self.review_epoch = _Epoch()
+        self.config = SimpleNamespace(modality="vision", api_key="", provider="test")
+        self.clear_reasons = []
+        self.scope_current = True
+        stop_hook = {"callback": lambda **_kwargs: None}
+        self.rendered = []
+        self.status = _Variable("")
+        self.ai_text = _Variable("")
+        self.analysis_text = _Variable("")
+        self.vision_consent = _Variable(True)
+        target = SimpleNamespace(
+            handle=101, pid=202, thread=303, title="Synthetic window",
+            kind="window", size=(100, 100), geometry=None,
+        )
+        initial_frame = _Image("frame-10")
+        self.base_globals = {
+            "Empty": Empty,
+            "PreviewCaptureStamp": scope_preview_module.PreviewCaptureStamp,
+            "ScopeMaskIntersectionError": scope_reading.ScopeMaskIntersectionError,
+            "review_scope_reading_scene": scope_reading.review_scope_reading_scene,
+            "visual_response_contains_configured_secret": lambda *_args: False,
+            "_contains_configured_secret": lambda *_args: False,
+            "_safe_configured_text": lambda value, *_args: value,
+            "ai_result_scope_is_current": lambda *_args: self.scope_current,
+            "foreground_scope_is_current": lambda *_args: True,
+            "preview_delivery_is_current": lambda *_args: True,
+            "discard_dimension_mismatch": lambda *_args: False,
+            "clear_frame_search": lambda *_args: None,
+            "clear_visual_prediction": lambda *_args: None,
+            "render_ai_result": lambda result, **kwargs: self.rendered.append((result, kwargs)),
+            "ai_location_fingerprint": lambda: "synthetic-location",
+            "refresh_ai_location_choices": lambda: None,
+            "update_ai_buttons": lambda: None,
+            "update_monitor_buttons": lambda: None,
+            "sync_bar_measurement_frame": lambda: None,
+            "update_bar_measurement_controls": lambda: None,
+            "pause_visual_teaching": lambda: None,
+            "stop_monitoring": lambda **kwargs: stop_hook["callback"](**kwargs),
+            "clear_historical_candidate": lambda *_args, **_kwargs: None,
+            "clear_location_preview": lambda: None,
+            "bind_visual_alignment_frame": lambda: None,
+            "note_local_change_frame_arrived": lambda: None,
+            "show": lambda: None,
+            "preview_poll_loop": self.poll_loop,
+            "preview_results": self.preview_results,
+            "preview_generation": 12,
+            "preview_running": True,
+            "active_page": "monitor",
+            "visual_scope_generation": 7,
+            "visual_scope_mode": "selected_window",
+            "ai_config": self.config,
+            "api": object(),
+            "target": target,
+            "source_label": "synthetic selected window",
+            "source_rect": (0, 0, 100, 100),
+            "source_size": (100, 100),
+            "vision_masks": (),
+            "root": self.root,
+            "session": self.review_session,
+            "ai_review_epoch": self.review_epoch,
+            "ai_send_gate": SimpleNamespace(revoke=lambda *_args: None),
+            "status": self.status,
+            "ai_text": self.ai_text,
+            "analysis_text": self.analysis_text,
+            "vision_scope_reviewed": self.vision_consent,
+            "screen_review_confirmed": _Variable(False),
+            "screen_review_bounds_text": _Variable(""),
+            "screen_review_status": _Variable(""),
+            "screen_review_result_tree": SimpleNamespace(
+                get_children=lambda *_args: (), delete=lambda *_args: None,
+            ),
+            "screen_review_snapshots": [],
+            "visual_alignment_context": None,
+            "visual_project": SimpleNamespace(recorder=SimpleNamespace(state="idle")),
+            "_callback_state": {
+                "frame": initial_frame,
+                "photo": None,
+                "frame_timestamp": "capture-10",
+                "visual_frame_id": 10,
+                "visual_frame_captured_at_ms": 1000,
+                "visual_frame_captured_at_monotonic": 1.0,
+                "screen_review_plan": None,
+                "scene_history_session": [None],
+                "scene_history_revision": [0],
+                "scene_history_ticket": [None],
+                "scene_history_expiry": [None],
+                "scene_history_expiry_serial": [0],
+                "scene_category_history_opt_in": self.scene_opt_in,
+                "scene_category_history_text": self.scene_text,
+                "reading_baseline_revision": 0,
+                "numeric_reading_revision": [0],
+                "numeric_reading_expiry": [None],
+                "numeric_reading_ticket": [None],
+                "numeric_reading_session": self.numeric_session,
+                "numeric_reading_opt_in": self.numeric_opt_in,
+                "numeric_history_text": self.numeric_text,
+                "ai_active_mailbox": None,
+                "ai_worker_busy": False,
+                "ai_worker_token": None,
+                "ai_worker_scope": None,
+                "ai_worker_after": None,
+                "ai_result_request_token": None,
+                "ai_inspection": None,
+                "ai_observation": None,
+                "ai_visual_verification": None,
+                "ai_reviewed": False,
+                "ai_signal_binding": None,
+                "ai_location_context": None,
+                "ai_review_token": None,
+            },
+        }
+        clear_hook = {"callback": lambda *_args, **_kwargs: None}
+        self.base_globals["clear"] = lambda *args, **kwargs: clear_hook["callback"](*args, **kwargs)
+        self.callbacks = _compile_main_callbacks(
+            self.CALLBACKS,
+            Path(scope_preview_module.__file__).resolve(),
+            self.base_globals,
+        )
+
+        def clear_with_reason(*args, **kwargs):
+            reason = args[0] if args else kwargs.get("reason")
+            self.clear_reasons.append(reason)
+            return self.callbacks["clear_scene_history"]()
+
+        clear_hook["callback"] = clear_with_reason
+        stop_hook["callback"] = lambda **_kwargs: self.set_state(preview_running=False)
+        self.base_globals.pop("_callback_state", None)
+
+    @property
+    def state(self):
+        return self.callbacks["_snapshot_state"]()
+
+    def set_state(self, **values):
+        self.callbacks["_set_state"](values)
+
+    def request_scope(self):
+        state = self.state
+        frame = state["frame"]
+        return (
+            state["target"], state["source_label"], frame,
+            tuple(state["source_rect"]), tuple(state["source_size"]), tuple(frame.size),
+            tuple(state["vision_masks"]), state["ai_config"], "scope_reading",
+            tuple(frame.size), f"capture-{state['visual_frame_id']}", None,
+            state["visual_frame_id"], state["visual_frame_captured_at_ms"],
+            0, None, None, False, None, None,
+        )
+
+    def deliver_scene_result(self, category, token):
+        state = self.state
+        frame_id = state["visual_frame_id"]
+        captured_at = state["visual_frame_captured_at_ms"]
+        frame = state["frame"]
+        config = state["ai_config"]
+        scope_key = self.callbacks["current_reading_scope_key"]()
+        expected_scene_scope = (
+            scope_key, state["visual_scope_generation"], state["active_page"], id(config),
+        )
+        ticket = (
+            token, state["scene_history_revision"][0], expected_scene_scope, object(),
+        )
+        state["scene_history_ticket"][0] = ticket
+        event = SimpleNamespace(
+            name="Synthetic region", meaning="Synthetic visible category",
+            confidence=.95, bounds=(.1, .1, .2, .2), order=0,
+            scene_kind=category,
+        )
+        result = SimpleNamespace(modality="scope_reading", text=(), events=(event,))
+        mailbox = _Mailbox(token, result)
+        request_scope = self.request_scope()
+        self.set_state(
+            ai_active_mailbox=mailbox,
+            ai_worker_busy=True,
+            ai_worker_token=token,
+            ai_worker_scope=request_scope,
+            ai_worker_after=None,
+            ai_result_request_token=None,
+            ai_inspection=None,
+            ai_observation=None,
+            ai_visual_verification=None,
+            ai_reviewed=False,
+            ai_signal_binding=None,
+        )
+        review_ticket = self.review_epoch.begin()
+        self.callbacks["poll_ai"](
+            mailbox, self.review_session.generation, review_ticket,
+        )
+        return mailbox, result, ticket
+
+
+class SceneHistoryCallbackTests(unittest.TestCase):
+    """Targets real callbacks, opt-in isolation, stale work, and zero extra sends."""
+
+    def test_poll_preview_keeps_opted_in_baseline_for_the_next_confirmed_read(self):
+        harness = _UIHarness()
+        with unittest.mock.patch.object(
+                scene_history, "SceneHistorySession", _TrackedSceneHistorySession):
+            first_mailbox, _, _ = harness.deliver_scene_result("icon", 41)
+            self.assertEqual(first_mailbox.take_calls, 1)
+            session = harness.state["scene_history_session"][0]
+            self.assertIsInstance(session, _TrackedSceneHistorySession)
+            self.assertIn("A later confirmed frame is needed", harness.scene_text.get())
+
+            previous_frame = harness.state["frame"]
+            next_frame = _Image("frame-11")
+            harness.preview_results.put((
+                12,
+                next_frame,
+                scope_preview_module.PreviewCaptureStamp("capture-11", 2000, 2.0),
+                None,
+            ))
+            harness.callbacks["poll_preview"](12)
+
+            self.assertIs(harness.state["frame"], next_frame)
+            self.assertEqual(harness.state["visual_frame_id"], 11)
+            self.assertEqual(harness.state["visual_frame_captured_at_ms"], 2000)
+            self.assertEqual(previous_frame.close_calls, 1)
+            self.assertIs(harness.state["scene_history_session"][0], session)
+            self.assertEqual(session.clear_calls, 0)
+            self.assertEqual(harness.scene_text.get(), "")
+            self.assertIsNone(harness.state["scene_history_ticket"][0])
+            harness.callbacks["pause_monitoring"]()
+            self.assertFalse(harness.state["preview_running"])
+
+            second_mailbox, _, _ = harness.deliver_scene_result("object", 42)
+            displayed = harness.scene_text.get()
+            self.assertEqual(second_mailbox.take_calls, 1)
+            self.assertIn("Frames 10 → 11 were captured at 1000 → 2000 ms", displayed)
+            self.assertIn("report changed from icon to object", displayed)
+            self.assertIn("Recheck this region", displayed)
+            self.assertIs(harness.state["scene_history_session"][0], session)
+            self.assertEqual(session.review_calls, 2)
+            self.assertEqual(session.clear_calls, 0)
+            self.assertIsNone(harness.state["scene_history_ticket"][0])
+
+    def test_new_frame_clears_a_pending_scene_ticket_and_its_old_baseline(self):
+        harness = _UIHarness()
+        with unittest.mock.patch.object(
+                scene_history, "SceneHistorySession", _TrackedSceneHistorySession):
+            harness.deliver_scene_result("icon", 51)
+            session = harness.state["scene_history_session"][0]
+            harness.scene_text.set("Old comparison details")
+            harness.state["scene_history_ticket"][0] = (
+                52,
+                harness.state["scene_history_revision"][0],
+                (harness.callbacks["current_reading_scope_key"](), 7, "monitor", id(harness.config)),
+                object(),
+            )
+            next_frame = _Image("frame-11")
+            harness.preview_results.put((
+                12,
+                next_frame,
+                scope_preview_module.PreviewCaptureStamp("capture-11", 2000, 2.0),
+                None,
+            ))
+
+            harness.callbacks["poll_preview"](12)
+
+            self.assertIsNone(harness.state["scene_history_session"][0])
+            self.assertIsNone(harness.state["scene_history_ticket"][0])
+            self.assertEqual(harness.scene_text.get(), "")
+            self.assertEqual(session.clear_calls, 1)
+
+    def test_numeric_opt_in_is_independent_and_scene_opt_out_clears_scene_state(self):
+        harness = _UIHarness()
+        with unittest.mock.patch.object(
+                scene_history, "SceneHistorySession", _TrackedSceneHistorySession):
+            harness.deliver_scene_result("icon", 61)
+            session = harness.state["scene_history_session"][0]
+            scene_ticket = (62, 0, ("scope", 7, "monitor", id(harness.config)), object())
+            harness.state["scene_history_ticket"][0] = scene_ticket
+            harness.state["numeric_reading_ticket"][0] = (63, 0, 7, "monitor")
+
+            harness.callbacks["numeric_opt_in_changed"]()
+
+            self.assertEqual(harness.numeric_session.clear_calls, 1)
+            self.assertIsNone(harness.state["numeric_reading_ticket"][0])
+            self.assertEqual(harness.numeric_text.get(), "")
+            self.assertIs(harness.state["scene_history_session"][0], session)
+            self.assertIs(harness.state["scene_history_ticket"][0], scene_ticket)
+            self.assertIn("Frame 10 was captured", harness.scene_text.get())
+            self.assertEqual(session.clear_calls, 0)
+
+            harness.scene_opt_in.set(False)
+            harness.callbacks["scene_category_history_opt_in_changed"]()
+
+            self.assertIsNone(harness.state["scene_history_session"][0])
+            self.assertIsNone(harness.state["scene_history_ticket"][0])
+            self.assertEqual(harness.scene_text.get(), "")
+            self.assertEqual(session.clear_calls, 1)
+
+    def test_expired_scope_and_stale_mailbox_do_not_compare_or_clear_newer_work(self):
+        harness = _UIHarness()
+        with unittest.mock.patch.object(
+                scene_history, "SceneHistorySession", _TrackedSceneHistorySession):
+            harness.deliver_scene_result("icon", 71)
+            session = harness.state["scene_history_session"][0]
+            original_text = harness.scene_text.get()
+            pending_ticket = (
+                73, harness.state["scene_history_revision"][0],
+                (harness.callbacks["current_reading_scope_key"](), 7, "monitor", id(harness.config)),
+                object(),
+            )
+            harness.state["scene_history_ticket"][0] = pending_ticket
+            current_mailbox = _Mailbox(73, SimpleNamespace())
+            harness.set_state(
+                ai_active_mailbox=current_mailbox, ai_worker_token=73,
+                ai_worker_scope=harness.request_scope(),
+            )
+            stale_mailbox = _Mailbox(72, SimpleNamespace())
+            review_ticket = harness.review_epoch.begin()
+            review_calls = session.review_calls
+
+            harness.callbacks["poll_ai"](
+                stale_mailbox, harness.review_session.generation, review_ticket,
+            )
+
+            self.assertEqual(stale_mailbox.take_calls, 0)
+            self.assertEqual(session.review_calls, review_calls)
+            self.assertIs(harness.state["scene_history_ticket"][0], pending_ticket)
+            self.assertEqual(harness.scene_text.get(), original_text)
+
+            result = SimpleNamespace(
+                modality="scope_reading", text=(), events=(),
+            )
+            expired_mailbox = _Mailbox(73, result)
+            harness.scope_current = False
+            expired_scope = harness.request_scope()
+            self.assertIsNotNone(expired_scope)
+            harness.set_state(
+                ai_active_mailbox=expired_mailbox, ai_worker_token=73,
+                ai_worker_scope=expired_scope,
+            )
+
+            harness.callbacks["poll_ai"](
+                expired_mailbox, harness.review_session.generation, review_ticket,
+            )
+
+            self.assertEqual(expired_mailbox.take_calls, 1)
+            self.assertIsNone(harness.state["scene_history_session"][0])
+            self.assertIsNone(harness.state["scene_history_ticket"][0])
+            self.assertEqual(session.review_calls, review_calls)
+            self.assertNotIn("Frames 10 →", harness.scene_text.get())
+            self.assertEqual(
+                harness.clear_reasons[-1],
+                "AI result discarded because foreground, source, or request scope changed.",
+            )
+
+    def test_old_expiry_timer_cannot_clear_a_new_scene_session(self):
+        harness = _UIHarness()
+        callbacks = harness.callbacks
+        old_session = _TrackedSceneHistorySession()
+        harness.state["scene_history_session"][0] = old_session
+        harness.scene_text.set("Old details")
+        self.assertTrue(callbacks["schedule_scene_history_expiry"]())
+        old_timer_id = harness.state["scene_history_expiry"][0][0]
+        old_expire = harness.root.callbacks[old_timer_id]
+
+        callbacks["clear_scene_history"]()
+        new_session = _TrackedSceneHistorySession()
+        harness.state["scene_history_session"][0] = new_session
+        harness.scene_text.set("New details")
+        self.assertTrue(callbacks["schedule_scene_history_expiry"]())
+        new_timer_id = harness.state["scene_history_expiry"][0][0]
+        new_expire = harness.root.callbacks[new_timer_id]
+
+        old_expire()
+        self.assertIs(harness.state["scene_history_session"][0], new_session)
+        self.assertEqual(new_session.clear_calls, 0)
+        self.assertEqual(harness.scene_text.get(), "New details")
+
+        new_expire()
+        self.assertIsNone(harness.state["scene_history_session"][0])
+        self.assertEqual(new_session.clear_calls, 1)
+        self.assertEqual(harness.scene_text.get(), "")
+
+    def test_display_callbacks_do_not_start_or_send_ai_requests(self):
+        source_path = Path(scope_preview_module.__file__).resolve()
+        tree = ast.parse(source_path.read_text(encoding="utf-8"))
+        main = next(
+            node for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name == "main"
+        )
+        functions = {
+            node.name: node for node in main.body
+            if isinstance(node, ast.FunctionDef)
+        }
+        displayed_callbacks = (
+            "clear_scene_history",
+            "schedule_scene_history_expiry",
+            "discard_scene_history_request",
+            "discard_numeric_reading_request",
+            "numeric_opt_in_changed",
+            "scene_category_history_opt_in_changed",
+            "invalidate_analysis",
+            "poll_preview",
+            "pause_monitoring",
+            "finish_ai_request",
+            "poll_ai",
+        )
+        forbidden_direct_calls = {
+            "inspect_with_ai", "MultimodalClient", "request_once",
+        }
+
+        for callback_name in displayed_callbacks:
+            with self.subTest(callback=callback_name):
+                callback = functions[callback_name]
+                for node in ast.walk(callback):
+                    if not isinstance(node, ast.Call):
+                        continue
+                    called = node.func
+                    if isinstance(called, ast.Name):
+                        self.assertNotIn(called.id, forbidden_direct_calls)
+                    elif isinstance(called, ast.Attribute):
+                        self.assertNotIn(called.attr, {"inspect", "request_once"})
+                        if called.attr == "start":
+                            receiver = called.value
+                            starts_thread = (
+                                isinstance(receiver, ast.Name)
+                                and receiver.id in {"Thread", "thread", "request_thread"}
+                            ) or (
+                                isinstance(receiver, ast.Call)
+                                and isinstance(receiver.func, ast.Name)
+                                and receiver.func.id == "Thread"
+                            )
+                            self.assertFalse(starts_thread)
+
+    def test_page_switch_clears_history_and_confirmation_precedes_any_worker(self):
+        source_path = Path(scope_preview_module.__file__).resolve()
+        tree = ast.parse(source_path.read_text(encoding="utf-8"))
+        main = next(
+            node for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name == "main"
+        )
+        functions = {
+            node.name: node for node in main.body
+            if isinstance(node, ast.FunctionDef)
+        }
+        show_page = functions["show_page"]
+        clear_line = min(
+            node.lineno for node in ast.walk(show_page)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "clear_scene_history"
+        )
+        page_assignment_line = min(
+            node.lineno for node in ast.walk(show_page)
+            if isinstance(node, ast.Assign)
+            and any(isinstance(target, ast.Name) and target.id == "active_page"
+                    for target in node.targets)
+            and isinstance(node.value, ast.Name) and node.value.id == "page"
+        )
+        self.assertLess(clear_line, page_assignment_line)
+
+        inspect = functions["inspect_with_ai"]
+        history_gate = next(
+            node for node in ast.walk(inspect)
+            if isinstance(node, ast.If)
+            and "scene_category_history_opt_in.get() is True" in ast.unparse(node.test)
+            and "scope_reading" in ast.unparse(node.test)
+        )
+        self.assertTrue(any(
+            isinstance(node, ast.Assign)
+            and any(isinstance(child, ast.Name) and child.id == "scene_history_ticket"
+                    for target in node.targets for child in ast.walk(target))
+            for node in ast.walk(history_gate)
+        ))
+        review_line = min(
+            node.lineno for node in ast.walk(inspect)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name) and node.func.id == "review_ai_request"
+        )
+        cancel_guard_line = min(
+            node.lineno for node in ast.walk(inspect)
+            if isinstance(node, ast.If) and "confirmed is not True" in ast.unparse(node.test)
+        )
+        worker_start_line = min(
+            node.lineno for node in ast.walk(inspect)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "request_thread"
+            and node.func.attr == "start"
+        )
+        self.assertLess(review_line, cancel_guard_line)
+        self.assertLess(cancel_guard_line, worker_start_line)
+
+
+if __name__ == "__main__":
+    unittest.main()
