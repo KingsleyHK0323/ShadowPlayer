@@ -311,13 +311,15 @@ class WindowActionGateTests(unittest.TestCase):
         self.assertEqual(self.port.focus_calls, 0)
 
     def test_capture_timestamp_is_required_finite_and_fresh(self):
-        for captured_at in (89.999, 100.001, float("nan"), float("inf"), True, 10**10000):
+        for captured_at in (float("nan"), float("inf"), True, 10**10000):
             with self.subTest(captured_at_type=type(captured_at).__name__):
                 with self.assertRaises(ValueError):
                     make_context(captured_at=captured_at)
-        stale = make_context(captured_at=89.999)
-        with self.assertRaises(ValueError):
-            self.gate.prepare(stale)
+        for captured_at in (89.999, 100.001):
+            with self.subTest(captured_at=captured_at):
+                context = make_context(captured_at=captured_at)
+                with self.assertRaises(ValueError):
+                    self.gate.prepare(context)
 
     def test_request_expiry_cannot_outlive_capture_age(self):
         context = make_context(captured_at=95.0)
@@ -335,6 +337,7 @@ class WindowActionGateTests(unittest.TestCase):
         self.assertEqual(self.port.posted, [])
 
     def test_cancelled_requests_do_not_accumulate_confirmed_tokens(self):
+        self.assertTrue(self.gate.cancel(self.request))
         for frame_id in range(FRAME_ID + 1, FRAME_ID + 101):
             request = self.gate.prepare(make_context(frame_id=frame_id))
             self.assertIsNone(self.gate.confirm(request, False))

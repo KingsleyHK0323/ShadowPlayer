@@ -328,13 +328,13 @@ class RegionTests(unittest.TestCase):
             )
             self.root = FakeRoot()
             self.api = FakeDisplayApi()
+            original_tk = sys.modules["tkinter"]
             self.tk = FakeTk()
-            self.tk_patch.stop()
-            self.tk_patch = patch.dict(sys.modules, {"tkinter": self.tk})
-            self.tk_patch.start()
-            with patch.object(region_preview, "capture", return_value=image):
-                self.select()
-                self.choose_reverse_area()()
+            with patch.dict(sys.modules, {"tkinter": self.tk}):
+                with patch.object(region_preview, "capture", return_value=image):
+                    self.select()
+                    self.choose_reverse_area()()
+            self.assertIs(sys.modules["tkinter"], original_tk)
             self.assertEqual(image.closed, 1)
             self.assertEqual(self.root.deiconify_count, 1)
 

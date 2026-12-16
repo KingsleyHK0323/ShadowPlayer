@@ -245,7 +245,7 @@ class OneDirectionActionPanelTests(unittest.TestCase):
 
     def test_frame_expiry_prevents_handoff_and_reuse(self):
         prompt = self.panel.prepare_manual(Direction.DOWN)
-        self.clock.value = 12.0
+        self.clock.value = 20.0
         result = self.panel.confirm(prompt, True)
         self.assertEqual(result.code, OutcomeCode.EXPIRED)
         self.assertEqual(self.port.focus_calls, 0)

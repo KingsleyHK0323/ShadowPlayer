@@ -2,6 +2,7 @@
 
 import json
 import math
+from fractions import Fraction
 from pathlib import Path
 import sys
 import unittest
@@ -112,13 +113,26 @@ def _review(result, *, source_size, png_size=None, masks=()):
 
 
 def _pixels(bounds, size):
-    x, y, width, height = bounds
+    """Project decimal fixture bounds without binary-float endpoint drift."""
+    x, y, width, height = (Fraction(str(value)) for value in bounds)
     image_width, image_height = size
     return (
         math.floor(x * image_width),
         math.floor(y * image_height),
         math.ceil((x + width) * image_width),
         math.ceil((y + height) * image_height),
+    )
+
+
+def _project_half_open_box(box, source_size, target_size):
+    x0, y0, x1, y1 = box
+    source_width, source_height = source_size
+    target_width, target_height = target_size
+    return (
+        max(0, x0 * target_width // source_width),
+        max(0, y0 * target_height // source_height),
+        min(target_width, (x1 * target_width + source_width - 1) // source_width),
+        min(target_height, (y1 * target_height + source_height - 1) // source_height),
     )
 
 
@@ -355,13 +369,15 @@ class SceneGeometryTests(unittest.TestCase):
 
     def test_v07_png_mask_intersection_is_rejected_even_when_source_box_is_clear(self):
         mask = (399, 199, 401, 201)
-        bounds = (0.50125, 0.335, 0.0025, 0.0033333333333333335)
+        bounds = (0.50125, 0.335, 0.0025, 0.003)
         source_box = _pixels(bounds, (800, 600))
         png_box = _pixels(bounds, (400, 300))
+        png_mask = _project_half_open_box(mask, (800, 600), (400, 300))
         self.assertEqual(source_box, (401, 201, 403, 203))
         self.assertEqual(png_box, (200, 100, 202, 102))
+        self.assertEqual(png_mask, (199, 99, 201, 101))
         self.assertFalse(_intersects(source_box, mask))
-        self.assertTrue(_intersects(png_box, (199, 99, 201, 101)))
+        self.assertTrue(_intersects(png_box, png_mask))
         result = _parse(_payload(events=[_event("projected alert", bounds, kind="event")]))
         with self.assertRaises(ScopeMaskIntersectionError):
             _review(result, source_size=(800, 600), png_size=(400, 300), masks=(mask,))
@@ -440,3 +456,4 @@ if __name__ == "__main__":
 
 
 # OpenAI-Codex_ready_scene_qa
+# OpenAI-Codex

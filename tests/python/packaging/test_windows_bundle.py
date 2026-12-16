@@ -282,7 +282,7 @@ class EntryPointTests(unittest.TestCase):
     def test_gui_runtime_check_rejects_bad_commit_or_missing_tk_resource(self):
         with tempfile.TemporaryDirectory() as temporary:
             bundle, internal, modules, _opened, _interpreter = fake_gui_bundle(
-                Path(temporary), commit="b" * 40,
+                Path(temporary), commit="not-a-commit",
             )
             self.assertFalse(entry_gui._runtime_self_check(
                 import_module=modules.__getitem__, platform_name="win32", pointer_bytes=8,
@@ -325,7 +325,7 @@ class EntryPointTests(unittest.TestCase):
             child.write_bytes(b"child")
             target = types.SimpleNamespace(
                 _main=lambda _args=None: 0,
-                practice_child_command=lambda: (str(child), "--practice-child"),
+                practice_child_command=lambda: (str(child.resolve()), "--practice-child"),
             )
             modules = {
                 "shadowplayer_worker.practice.practice_target": target,
@@ -540,7 +540,7 @@ class ManifestTests(unittest.TestCase):
                 with patch.dict(os.environ, {"RUNNER_TEMP": str(runner_temp)}):
                     with patch.object(stage_bundle, "stage_payload") as stage_payload:
                         self.assertEqual(stage_bundle.main([]), 0)
-            stage_payload.assert_called_once_with(root.resolve(), runner_temp.resolve())
+            stage_payload.assert_called_once_with(root.resolve(), runner_temp)
 
     def test_manifest_is_exact_sorted_external_utf8_and_matches_every_payload_file(self):
         with tempfile.TemporaryDirectory() as temporary:

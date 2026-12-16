@@ -10,7 +10,7 @@ import stat
 import sys
 import tempfile
 import unittest
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
@@ -239,6 +239,19 @@ class FakeFont:
 
     def configure(self, **kwargs):
         self.options.update(kwargs)
+
+
+def fake_tkinter_font():
+    """Provide the tkinter.font module imported by the dialog functions."""
+    tkinter_module = ModuleType("tkinter")
+    tkinter_module.__path__ = []
+    font_module = ModuleType("tkinter.font")
+    font_module.Font = FakeFont
+    tkinter_module.font = font_module
+    return patch.dict(
+        sys.modules,
+        {"tkinter": tkinter_module, "tkinter.font": font_module},
+    )
 
 
 class BuildIdentityTests(unittest.TestCase):
@@ -649,7 +662,7 @@ class DialogMockTests(unittest.TestCase):
         tk = FakeTk(action)
         ttk = FakeTtk()
         opened = []
-        with patch("tkinter.font.Font", FakeFont):
+        with fake_tkinter_font():
             result = notice_ui.run_startup_notice(tk, ttk, opened.append)
         return result, tk, ttk, opened
 
@@ -669,7 +682,7 @@ class DialogMockTests(unittest.TestCase):
         ttk = FakeTtk()
         with patch.object(notice_ui, "build_identity_label", return_value=label):
             with patch.object(notice, "build_identity_label", return_value=label):
-                with patch("tkinter.font.Font", FakeFont):
+                with fake_tkinter_font():
                     accepted, _remembered = notice_ui.run_startup_notice(tk, ttk, lambda _url: None)
         self.assertTrue(accepted)
         self.assertIn(notice.PRODUCT_VERSION_LABEL, tk.root.title_value)
@@ -679,7 +692,7 @@ class DialogMockTests(unittest.TestCase):
         about_ttk = FakeTtk()
         with patch.object(notice_ui, "build_identity_label", return_value=label):
             with patch.object(notice, "build_identity_label", return_value=label):
-                with patch("tkinter.font.Font", FakeFont):
+                with fake_tkinter_font():
                     dialog = notice_ui.open_about_dialog(
                         FakeWidget(), about_tk, about_ttk, lambda _url: None, lambda: None,
                     )
@@ -704,7 +717,7 @@ class DialogMockTests(unittest.TestCase):
                         root.protocols["WM_DELETE_WINDOW"]()
                 tk = FakeTk(action)
                 ttk = FakeTtk()
-                with patch("tkinter.font.Font", FakeFont):
+                with fake_tkinter_font():
                     result = notice_ui.run_startup_notice(tk, ttk, lambda _url: None)
                 self.assertEqual(result, (False, False))
                 self.assertTrue(tk.root.destroyed)
@@ -720,7 +733,7 @@ class DialogMockTests(unittest.TestCase):
 
         tk = FakeTk(action)
         ttk = FakeTtk()
-        with patch("tkinter.font.Font", FakeFont):
+        with fake_tkinter_font():
             result = notice_ui.run_startup_notice(tk, ttk, lambda _url: None)
         self.assertEqual(result, (True, False))
 
@@ -733,7 +746,7 @@ class DialogMockTests(unittest.TestCase):
 
         tk = FakeTk(action)
         ttk = FakeTtk()
-        with patch("tkinter.font.Font", FakeFont):
+        with fake_tkinter_font():
             result = notice_ui.run_startup_notice(tk, ttk, lambda _url: None)
         self.assertEqual(result, (True, True))
 
@@ -749,7 +762,7 @@ class DialogMockTests(unittest.TestCase):
         tk = FakeTk(action)
         ttk = FakeTtk()
         opened = []
-        with patch("tkinter.font.Font", FakeFont):
+        with fake_tkinter_font():
             result = notice_ui.run_startup_notice(tk, ttk, opened.append)
         self.assertEqual(result, (True, False))
         self.assertEqual(opened, [url for _label, url in (*notice.LEGAL_LINKS, *notice.DEPENDENCY_LINKS)])
@@ -788,7 +801,7 @@ class DialogMockTests(unittest.TestCase):
         parent = FakeWidget()
         opened = []
         revoked = []
-        with patch("tkinter.font.Font", FakeFont):
+        with fake_tkinter_font():
             dialog = notice_ui.open_about_dialog(parent, tk, ttk, opened.append, lambda: revoked.append(True))
         self.assertEqual(opened, [])
         self.assertEqual(revoked, [])

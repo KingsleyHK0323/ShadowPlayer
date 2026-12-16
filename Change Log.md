@@ -1,5 +1,11 @@
 # Change Log
 
+## 2026-12-16 — Windows workspace path identity (#35)
+
+- Explain how Windows long-name and system-verified short-name paths can identify the same selected workspace root while operations remain inside that root.
+- Keep path traversal and detected reparse point or junction checks in force, and direct users to reselect the folder when path identity cannot be verified.
+- Record the regression-fixture corrections for time and identity checks, dialog-font isolation, projection bounds, packaging path spellings and UI callbacks. No hosted validation, installer result or publication is claimed. <!-- OpenAI-Codex -->
+
 ## 2026-12-16 — Windows acceptance checks and one-time direction action (#35)
 
 - Explain how to select the exact Windows x64 1.0.0 Public Beta release, verify the installer SHA-256 before installation, and compare the full source commit after installation. The package is unsigned and is not described as published or formally accepted.

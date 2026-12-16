@@ -5412,6 +5412,7 @@ class ScopeTests(unittest.TestCase):
         env.update(
             ScopeMaskIntersectionError=ScopeMaskIntersectionError, verify_scope_reading=verify_scope_reading,
             verify_signal_review_evidence=verify_signal_review_evidence,
+            review_scope_reading_scene=review_scope_reading_scene,
             ai_active_mailbox=mailbox, ai_worker_token=7, ai_worker_busy=True, ai_worker_after=None,
             ai_worker_scope=scope, ai_review_epoch=epoch, ai_send_gate=OneShotSendGate(),
             session=SimpleNamespace(generation=1, accepts_result=lambda n: n == 1),
@@ -7036,6 +7037,7 @@ class BarMeasurementCallbackSafetyTests(unittest.TestCase):
     screen_review_status = FakeVar()
     screen_review_result_tree = SimpleNamespace(get_children=lambda *args: ())
     screen_review_snapshots = ()
+    one_direction_action_panel = None
     preview_lock = Lock()
     bar_measurement_generation = 0
     bar_measurement_state = SimpleNamespace(clear_current_values=lambda: None)
@@ -7734,6 +7736,7 @@ class VisualEvaluationCallbackTests(unittest.TestCase):
 
     def test_prediction_source_changes_clear_and_reject_stale_results(self):
         import textwrap
+        from shadowplayer_worker.teaching.visual_teaching import VisualPrediction
 
         tree = ast.parse(Path(scope_module.__file__).read_text(encoding="utf-8"))
         main = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "main")
@@ -7742,11 +7745,15 @@ class VisualEvaluationCallbackTests(unittest.TestCase):
                  if isinstance(node, ast.FunctionDef) and node.name in names}
         self.assertEqual(set(nodes), set(names))
         body = "\n".join(textwrap.indent(ast.unparse(nodes[name]), "    ") for name in names)
-        factory = ("def factory():\n    visual_prediction_token = None\n" + body + "\n    return locals()\n")
+        factory = (
+            "def factory():\n    visual_prediction_token = None\n"
+            "    visual_prediction = None\n    visual_prediction_binding = None\n"
+            + body + "\n    return locals()\n"
+        )
         chosen = ["keyboard"]
         enabled = [frozenset(("keyboard",))]
         prediction_text, status = Mock(), Mock()
-        project = SimpleNamespace(region_selection=object(),
+        project = SimpleNamespace(model=object(), region_selection=object(),
                                   recorder=SimpleNamespace(state="stopped"), predict=Mock(return_value="result"))
         state = dict(
             visual_project=project, frame=object(), visual_frame_id=1,
@@ -7754,6 +7761,7 @@ class VisualEvaluationCallbackTests(unittest.TestCase):
             status=status, _visual_scope_or_clear=lambda **_: True, _visual_scope_is_current=lambda: True,
             _visual_action_source_token=lambda: chosen[0], _visual_enabled_sources=lambda: enabled[0],
             format_visual_prediction=lambda result: result,
+            VisualPrediction=VisualPrediction, update_one_direction_controls=Mock(),
         )
         exec(compile(factory, "<synthetic source preview>", "exec"), state)
         callbacks = state["factory"]()

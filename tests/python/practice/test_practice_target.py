@@ -468,7 +468,7 @@ class PracticeProtocolTests(unittest.TestCase):
             with patch.object(target.sys, "frozen", True, create=True), \
                     patch.object(target.sys, "executable", str(executable)):
                 command = target.practice_child_command()
-            self.assertEqual(command, (str(executable), "--practice-child"))
+            self.assertEqual(command, (str(executable.resolve()), "--practice-child"))
 
     def test_frozen_child_command_rejects_unexpected_executable_name(self):
         with tempfile.TemporaryDirectory() as temporary:

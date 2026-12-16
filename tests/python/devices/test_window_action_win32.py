@@ -9,6 +9,7 @@ from __future__ import annotations
 import sys
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 
 SOURCE_ROOT = Path(__file__).resolve().parents[3]
@@ -52,7 +53,18 @@ class FakeSelectedWindowAPI:
         return self.current_pid
 
     def identify(self, handle):
-        return self.targets.get(handle)
+        snapshot = self.targets.get(handle)
+        if snapshot is None:
+            return None
+        return SimpleNamespace(
+            handle=snapshot.handle,
+            pid=snapshot.pid,
+            thread=snapshot.thread,
+            title=snapshot.title,
+            kind=snapshot.kind,
+            size=snapshot.client_size,
+            geometry=snapshot.geometry,
+        )
 
     def IsWindowVisible(self, handle):
         return self.visible.get(handle, True)

@@ -300,6 +300,9 @@ def _make_context(*, selected_ids=("sample-0001",), current_page="learning_data"
     tree = SimpleNamespace(selection=lambda: selected_ids)
     baseline = model
     controller = _Controller(baseline)
+    one_direction_panel = SimpleNamespace(
+        state=lambda: SimpleNamespace(pending=False), invalidate=Mock(),
+    )
     namespace = {
         "Empty": Empty,
         "Queue": Queue,
@@ -350,6 +353,7 @@ def _make_context(*, selected_ids=("sample-0001",), current_page="learning_data"
         "active_page": current_page,
         "learning_tabs": SimpleNamespace(select=lambda: "learning-content"),
         "learning_content": "learning-content",
+        "one_direction_action_panel": one_direction_panel,
         "review_examples": examples,
         "review_tree": tree,
         "model": model,

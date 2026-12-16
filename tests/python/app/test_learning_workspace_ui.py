@@ -232,7 +232,7 @@ class LearningWorkspaceDatabaseUITests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
-        self.base = Path(self.temporary.name)
+        self.base = Path(self.temporary.name).resolve()
         self.root = self.base / "game"
         self.root.mkdir()
         connection = sqlite3.connect(":memory:")

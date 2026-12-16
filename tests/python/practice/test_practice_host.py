@@ -308,9 +308,9 @@ class PracticeHostTests(unittest.TestCase):
             self.addCleanup(host.stop)
 
             self.assertEqual(
-                captured["command"], [str(child_executable), "--practice-child"]
+                captured["command"], [str(child_executable.resolve()), "--practice-child"]
             )
-            self.assertEqual(captured["kwargs"]["cwd"], str(bundle))
+            self.assertEqual(captured["kwargs"]["cwd"], str(bundle.resolve()))
             self.assertNotIn("-I", captured["command"])
             self.assertNotIn("-B", captured["command"])
             self.assertIs(captured["kwargs"]["shell"], False)

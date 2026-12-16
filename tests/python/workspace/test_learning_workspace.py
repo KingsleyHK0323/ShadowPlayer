@@ -62,7 +62,7 @@ class LearningWorkspaceTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.base = Path(self.temp.name)
+        self.base = Path(self.temp.name).resolve()
         self.root = self.base / "game-data"
         self.root.mkdir()
 
@@ -121,6 +121,86 @@ class LearningWorkspaceTests(unittest.TestCase):
             resolve_in_root(self.root, self.base / "outside.json", allow_missing=True)
         with self.assertRaises(WorkspaceError):
             normalize_root(self.root / "missing")
+
+    # OpenAI-Codex
+    def test_resolve_in_root_accepts_the_unnormalized_temp_name(self):
+        raw_root = Path(self.temp.name) / "Unnormalized Long Root"
+        raw_root.mkdir()
+        canonical_root = normalize_root(raw_root)
+        raw_path = raw_root / "direct.json"
+        raw_path.write_text('{"value":1}', encoding="utf-8")
+
+        resolved = resolve_in_root(canonical_root, raw_path)
+        self.assertEqual(resolved, (canonical_root / raw_path.name).resolve())
+
+    # OpenAI-Codex
+    def test_resolve_in_root_accepts_a_short_spelling_of_the_selected_root(self):
+        if os.name != "nt":
+            self.skipTest("Windows short-path aliases are unavailable")
+        import ctypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        get_short_path_name = kernel32.GetShortPathNameW
+        get_short_path_name.argtypes = (ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint32)
+        get_short_path_name.restype = ctypes.c_uint32
+        buffer = ctypes.create_unicode_buffer(32768)
+        root = self.root.resolve()
+        length = get_short_path_name(str(root), buffer, len(buffer))
+        if length == 0 or length >= len(buffer):
+            self.skipTest("The selected workspace has no short-path spelling")
+        short_root = Path(buffer.value)
+        if os.path.normcase(str(short_root)) == os.path.normcase(str(root)):
+            self.skipTest("This volume does not expose a distinct short-path spelling")
+
+        alias_path = short_root / "short-alias.json"
+        alias_path.write_text('{"alias":true}', encoding="utf-8")
+        self.assertEqual(resolve_in_root(self.root, alias_path), alias_path.resolve())
+
+    # OpenAI-Codex
+    def test_resolve_in_root_matches_one_short_ancestor_with_long_suffix(self):
+        canonical_root = self.base / "Long User Folder" / "game-data"
+        canonical_root.mkdir(parents=True)
+        canonical_root = normalize_root(canonical_root)
+        canonical_path = canonical_root / "mixed-alias.json"
+        canonical_path.write_text('{"value":1}', encoding="utf-8")
+
+        root_parts = list(canonical_root.parts)
+        alias_index = next(
+            index for index, part in enumerate(root_parts)
+            if part.casefold() == "long user folder"
+        )
+        short_components = list(root_parts)
+        short_components[alias_index] = "LONGUS~1"
+        mixed_parts = list(root_parts)
+        mixed_parts[alias_index] = "LONGUS~1"
+        mixed_root = Path(root_parts[0], *mixed_parts[1:])
+        mixed_path = mixed_root / canonical_path.name
+        original_resolve = type(mixed_path).resolve
+
+        def resolve_path(path, *, strict=False):
+            if path == mixed_path:
+                return original_resolve(canonical_path, strict=strict)
+            return original_resolve(path, strict=strict)
+
+        with patch.object(
+            workspace_api, "_windows_short_components",
+            return_value=tuple(short_components),
+        ):
+            with patch.object(type(mixed_path), "resolve", new=resolve_path):
+                resolved = resolve_in_root(canonical_root, mixed_path)
+
+        self.assertEqual(resolved, canonical_path.resolve())
+        self.assertNotEqual(resolved, mixed_path)
+
+        wrong_parts = list(mixed_parts)
+        wrong_parts[alias_index] = "OTHER~1"
+        wrong_path = Path(root_parts[0], *wrong_parts[1:]) / canonical_path.name
+        with patch.object(
+            workspace_api, "_windows_short_components",
+            return_value=tuple(short_components),
+        ):
+            with self.assertRaises(WorkspaceError):
+                resolve_in_root(canonical_root, wrong_path)
 
     def test_scanning_filters_sorts_and_hides_recovery_directories(self):
         folder = self.root / "Run A"
@@ -665,7 +745,8 @@ class LearningWorkspaceTests(unittest.TestCase):
                 undo_last_delete(self.root)
 
     def test_mocked_junctions_are_rejected_without_windows_link_privilege(self):
-        junction = self.root / "synthetic-junction"
+        canonical_root = normalize_root(self.root)
+        junction = canonical_root / "synthetic-junction"
         junction.mkdir()
         (junction / "training.json").write_text("{}", encoding="utf-8")
 

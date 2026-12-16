@@ -151,6 +151,65 @@ def _inside(root: Path, candidate: Path) -> bool:
     return common == os.path.normcase(str(root))
 
 
+# OpenAI-Codex
+def _windows_short_path(path: Path) -> Path | None:
+    """Return the selected root's Windows short spelling when available."""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        get_short_path_name = kernel32.GetShortPathNameW
+        get_short_path_name.argtypes = (ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint32)
+        get_short_path_name.restype = ctypes.c_uint32
+        buffer = ctypes.create_unicode_buffer(32768)
+        length = get_short_path_name(str(path), buffer, len(buffer))
+    except (AttributeError, OSError, TypeError, ValueError):
+        return None
+    if length == 0 or length >= len(buffer):
+        return None
+    return Path(buffer.value)
+
+
+def _windows_short_components(path: Path) -> tuple[str, ...] | None:
+    """Return authenticated short spellings for each selected-root component."""
+    if os.name != "nt" or not path.drive or path.drive.startswith("\\\\"):
+        return None
+    components = [path.anchor]
+    current = Path(path.anchor)
+    for part in path.parts[1:]:
+        current = current / part
+        short_path = _windows_short_path(current)
+        if short_path is None:
+            return None
+        components.append(short_path.name)
+    return tuple(components)
+
+
+def _relative_to_selected_root(root: Path, candidate: Path) -> Path | None:
+    """Match long or confirmed short root components without resolving candidate links."""
+    if _inside(root, candidate):
+        return Path(os.path.relpath(candidate, root))
+    root_parts = root.parts
+    candidate_parts = candidate.parts
+    if len(candidate_parts) < len(root_parts):
+        return None
+    if os.path.normcase(root_parts[0]) != os.path.normcase(candidate_parts[0]):
+        return None
+    short_components = _windows_short_components(root)
+    if short_components is None or len(short_components) != len(root_parts):
+        return None
+    for index in range(1, len(root_parts)):
+        actual = os.path.normcase(candidate_parts[index])
+        long_name = os.path.normcase(root_parts[index])
+        short_name = os.path.normcase(short_components[index])
+        if actual not in (long_name, short_name):
+            return None
+    suffix = candidate_parts[len(root_parts):]
+    return Path(*suffix) if suffix else Path(".")
+
+
 def resolve_in_root(
     root: str | os.PathLike[str],
     path: str | os.PathLike[str],
@@ -166,10 +225,10 @@ def resolve_in_root(
         raw = canonical_root / raw
     raw_absolute = Path(os.path.abspath(raw))
     root_absolute = Path(os.path.abspath(canonical_root))
-    if not _inside(root_absolute, raw_absolute):
+    relative = _relative_to_selected_root(root_absolute, raw_absolute)
+    if relative is None:
         raise WorkspaceError("The path is outside the selected workspace")
 
-    relative = Path(os.path.relpath(raw_absolute, root_absolute))
     current = root_absolute
     for part in (() if str(relative) == "." else relative.parts):
         current = current / part
