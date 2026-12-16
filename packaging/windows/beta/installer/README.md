@@ -23,6 +23,10 @@ Replace the example size and digest with the actual payload values. Paths use fo
 
 The manifest itself must remain outside the payload. Pass its independently calculated SHA-256 as `-ExpectedManifestSha256` so the build is bound to the approved manifest bytes.
 
+## MSI registry build search
+
+The MSI uses `AppSearch` and a 64-bit `RegLocator` row to read `CurrentBuildNumber` into `SPWINDOWSBUILD`. Windows Installer requires the standard `Signature` table for this search. The builder creates its nine-column schema with no rows. It does not add a file-signature row or a fabricated file. After reopening the generated MSI, the package verifier checks the table and all nine required columns and rejects any rows. The existing `VersionNT64` and `LaunchConditions` requirements remain unchanged.
+
 ## Hosted build
 
 From the checkout root on the authorized GitHub-hosted job:

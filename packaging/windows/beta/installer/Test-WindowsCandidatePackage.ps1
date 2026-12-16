@@ -154,6 +154,9 @@ try {
 
     $tables = @(Read-MsiRows -Database $database -Table '_Tables' -Columns @('Name') | ForEach-Object { [string]$_.Name })
     if (@($tables | Where-Object { $_ -ceq 'CustomAction' }).Count -gt 0) { throw 'MSI custom actions are not allowed.' }
+    if (-not ($tables -ccontains 'Signature')) { throw 'MSI Signature table is missing.' }
+    $signatureRows = @(Read-MsiRows -Database $database -Table 'Signature' -Columns @('Signature','FileName','MinVersion','MaxVersion','MinSize','MaxSize','MinDate','MaxDate','Languages'))
+    if ($signatureRows.Count -ne 0) { throw 'MSI Signature table must be empty for the raw Windows build registry search.' }
     $directoryRows = @(Read-MsiRows -Database $database -Table 'Directory' -Columns @('Directory','Directory_Parent','DefaultDir'))
     $directoryMap = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
     foreach ($row in $directoryRows) { $directoryMap.Add([string]$row.Directory, $row) }

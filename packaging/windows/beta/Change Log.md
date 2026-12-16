@@ -1,5 +1,11 @@
 # Change Log
 
+## Hosted MSI AppSearch schema correction
+
+- Added the standard nine-column `Signature` table required by the existing `AppSearch` and raw 64-bit `RegLocator` lookup. The table intentionally has no signature rows.
+- Extended package verification to reopen the MSI, require the `Signature` table and its nine required columns, and reject any rows without weakening the existing launch-condition checks.
+- GitHub-hosted installation jobs exercise both the standalone MSI and the Setup executable.
+
 ## Hosted MSI action failure diagnostics
 
 - Aligned the Start Menu shortcut component's Registry identifier, component key path, and owned HKCU Registry name with the package validator's fixed StartMenuShortcut contract.
