@@ -1,0 +1,817 @@
+"""Offline synthetic checks for bounded local image summaries. OpenAI-Codex_beta_reading."""
+
+from dataclasses import FrozenInstanceError, fields
+from io import BytesIO
+from pathlib import Path
+import random
+import sys
+from types import SimpleNamespace
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
+from shadowplayer_worker.perception.scope_reading import (
+    FrameSummary,
+    MAX_IMAGE_BYTES,
+    PreparedImage,
+    RegionChange,
+    ScopeMaskIntersectionError,
+    ScopeReadingVerification,
+    prepare_masked_png,
+    summarize_frame_changes,
+    verify_scope_reading,
+    verify_signal_review_evidence,
+)
+
+try:
+    from PIL import Image, PngImagePlugin
+except ImportError:
+    Image = PngImagePlugin = None
+
+
+@unittest.skipIf(Image is None, "Pixel checks require Pillow")
+class ScopeReadingTests(unittest.TestCase):
+    def prepare(self, image, **kwargs):
+        return prepare_masked_png(image, mask_applied=True, **kwargs)
+
+    @staticmethod
+    def text(text, bounds=(.1, .1, .2, .2), confidence=.9, value=None):
+        return SimpleNamespace(
+            text=text, language="en", confidence=confidence, bounds=bounds, value=value,
+        )
+
+    @staticmethod
+    def event(name="status", meaning="visible status", bounds=(.1, .1, .2, .2),
+              confidence=.9, order=0):
+        return SimpleNamespace(
+            name=name, meaning=meaning, confidence=confidence, bounds=bounds, order=order,
+        )
+
+    def test_signal_evidence_requires_two_unique_located_visible_roles(self):
+        # OpenAI-Codex
+        signal = (100, 100, 108, 108)
+        paddle = (200, 220, 264, 232)
+
+        def event(name, box, order, confidence=.9):
+            x0, y0, x1, y1 = box
+            return self.event(name, bounds=(x0 / 480, y0 / 300,
+                                            (x1 - x0) / 480, (y1 - y0) / 300),
+                              order=order, confidence=confidence)
+
+        def verify(events, text=(), masks=()):
+            return verify_signal_review_evidence(
+                text, events, signal_box=signal, paddle_box=paddle,
+                source_size=(480, 300), png_size=(480, 300), masks=masks,
+            )
+
+        signal_event = event("signal", (98, 98, 110, 110), 0)
+        paddle_event = event("paddle", (198, 218, 266, 234), 1)
+        valid = verify((signal_event, paddle_event))
+        self.assertTrue(valid.sufficient)
+        self.assertTrue(valid.signal_located and valid.paddle_located)
+        self.assertFalse(verify((), (self.text("Score"),)).sufficient)
+        cases = (
+            (signal_event,),
+            (event("signal", paddle, 0), event("paddle", signal, 1)),
+            (event("signal", (0, 0, 480, 300), 0), paddle_event),
+            (event("signal", (98, 98, 110, 110), 0, .749), paddle_event),
+            (signal_event, event("signal", signal, 1), event("paddle", paddle, 2)),
+            (signal_event, paddle_event, event("other", (10, 10, 20, 20), 2)),
+            (event("Signal", signal, 0), paddle_event),
+            (event("signal", (98, 101, 108, 107), 0), paddle_event),
+        )
+        for events in cases:
+            with self.subTest(events=events):
+                self.assertFalse(verify(events).sufficient)
+        self.assertTrue(verify((event("signal", (98, 101, 110, 107), 0),
+                                paddle_event)).sufficient)
+        with self.assertRaises(ScopeMaskIntersectionError):
+            verify((signal_event, paddle_event), masks=((100, 100, 101, 101),))
+        with self.assertRaises(ValueError):
+            verify_signal_review_evidence((), (), signal_box=signal, paddle_box=paddle,
+                                         source_size=(480, 300), png_size=(240, 150))
+        with self.assertRaises(ValueError):
+            verify_signal_review_evidence((), (), signal_box=(False, 0, 1, 1),
+                                         paddle_box=paddle, source_size=(480, 300),
+                                         png_size=(480, 300))
+
+    def test_empty_masks_preserve_the_unmasked_png_payload(self):
+        image = Image.new("RGB", (11, 7), "#123456")
+        implicit = self.prepare(image)
+        explicit = self.prepare(image, masks=())
+        self.assertEqual(explicit, implicit)
+        image.close()
+
+    def test_masks_are_applied_before_resize_and_reprojected_after_resize(self):
+        image = Image.new("RGB", (128, 80), "white")
+        rng = random.Random(20261214)
+        image.putdata([
+            (rng.randrange(256), rng.randrange(256), rng.randrange(256))
+            for _ in range(128 * 80)
+        ])
+        image.paste("red", (32, 16, 96, 64))
+        original = image.tobytes()
+        prepared = self.prepare(image, masks=((32, 16, 96, 64),), max_bytes=2048)
+        self.assertTrue(prepared.resized)
+        self.assertLessEqual(len(prepared.png_bytes), 2048)
+        self.assertEqual(image.tobytes(), original)
+        with Image.open(BytesIO(prepared.png_bytes)) as output:
+            x0 = 32 * output.width // 128
+            y0 = 16 * output.height // 80
+            x1 = (96 * output.width + 127) // 128
+            y1 = (64 * output.height + 79) // 80
+            for y in range(y0, y1):
+                for x in range(x0, x1):
+                    self.assertEqual(output.getpixel((x, y)), (0, 0, 0, 255))
+            self.assertNotEqual(output.getpixel((0, 0)), (0, 0, 0, 255))
+        image.close()
+
+    def test_rejects_invalid_fully_masked_and_resize_fully_masked_regions(self):
+        image = Image.new("RGB", (8, 5), "white")
+        for mask in ((0, 0, 0, 1), (-1, 0, 2, 2), (0, 0, 9, 5), (False, 0, 1, 1)):
+            with self.subTest(mask=mask), self.assertRaises(ValueError):
+                self.prepare(image, masks=(mask,))
+        with self.assertRaisesRegex(ValueError, "fully masked"):
+            self.prepare(image, masks=((0, 0, 8, 5),))
+        image.close()
+
+        noisy = Image.new("RGB", (128, 128))
+        rng = random.Random(12)
+        noisy.putdata([
+            (rng.randrange(256), rng.randrange(256), rng.randrange(256))
+            for _ in range(128 * 128)
+        ])
+        with self.assertRaisesRegex(ValueError, "fully masked"):
+            self.prepare(noisy, masks=((0, 0, 127, 128),), max_bytes=128)
+        noisy.close()
+
+    def test_scope_boxes_project_to_both_sizes_and_use_half_open_outer_rounding(self):
+        row = self.text("Score", bounds=(.1, .2, .2, .1), value=0)
+        result = verify_scope_reading(
+            (row,), (), source_size=(480, 300), png_size=(240, 150),
+            masks=((144, 60, 160, 90),),
+        )
+        observation = result.observations[0]
+        self.assertEqual(observation.source_box, (48, 60, 144, 90))
+        self.assertEqual(observation.png_box, (24, 30, 72, 45))
+        self.assertTrue(observation.adoptable)
+        self.assertTrue(result.evidence_sufficient)
+
+        subpixel_overlap = self.text("Score", bounds=(.1, .2, .2003125, .1))
+        with self.assertRaises(ScopeMaskIntersectionError) as raised:
+            verify_scope_reading(
+                (subpixel_overlap,), (), source_size=(480, 300), png_size=(240, 150),
+                masks=((144, 60, 160, 90),),
+            )
+        self.assertNotIn("Score", str(raised.exception))
+
+    def test_scope_union_areas_account_for_overlapping_masks_and_observations(self):
+        rows = (self.text("A", bounds=(.5, .5, .2, .2), value=0),)
+        events = (self.event(bounds=(.6, .5, .2, .2)),)
+        result = verify_scope_reading(
+            rows, events, source_size=(10, 10), png_size=(5, 5),
+            masks=((0, 0, 2, 2), (1, 1, 3, 3)),
+        )
+        self.assertEqual(result.mask_union_area_px, 7)
+        self.assertEqual(result.visible_area_px, 93)
+        self.assertEqual(result.observation_union_area_px, 6)
+        self.assertEqual(result.unobserved_visible_area_px, 87)
+        self.assertEqual(result.png_mask_union_area_px, 4)
+        self.assertEqual(result.png_visible_area_px, 21)
+        self.assertEqual(result.png_observation_union_area_px, 4)
+        self.assertEqual(result.png_unobserved_visible_area_px, 17)
+        self.assertEqual(tuple(item.kind for item in result.observations), ("text", "event"))
+        with self.assertRaises(FrozenInstanceError):
+            result.evidence_sufficient = False
+        self.assertIsInstance(result, ScopeReadingVerification)
+
+    def test_mask_intersection_in_any_resolution_rejects_the_entire_reply(self):
+        rows = (self.text("Visible", bounds=(.1, .1, .3, .3)),)
+        with self.assertRaises(ScopeMaskIntersectionError):
+            verify_scope_reading(
+                rows, (), source_size=(10, 10), png_size=(5, 5),
+                masks=((2, 2, 3, 3),),
+            )
+        with self.assertRaisesRegex(ValueError, "fully masked"):
+            verify_scope_reading(
+                (), (), source_size=(4, 4), png_size=(1, 1),
+                masks=((0, 0, 1, 4), (1, 0, 4, 4)),
+            )
+
+    def test_confidence_blank_content_and_zero_are_handled_explicitly(self):
+        rows = (
+            self.text("0", confidence=.75, value=0),
+            self.text("\u200b", confidence=.99),
+            self.text("Low", confidence=.749),
+        )
+        events = (self.event(name="\u200b", meaning="status", order=0),)
+        result = verify_scope_reading(
+            rows, events, source_size=(100, 100), png_size=(100, 100),
+        )
+        self.assertEqual(result.evidence_threshold, .75)
+        self.assertTrue(result.observations[0].adoptable)
+        self.assertIn("blank-content", result.observations[1].reasons)
+        self.assertIn("low-confidence", result.observations[2].reasons)
+        self.assertIn("blank-content", result.observations[3].reasons)
+        self.assertTrue(result.evidence_sufficient)
+
+        only_low = verify_scope_reading(
+            (self.text("Low", confidence=.74),), (),
+            source_size=(20, 20), png_size=(20, 20),
+        )
+        self.assertFalse(only_low.evidence_sufficient)
+
+        invisible_values = (
+            "\ufe0f", "\u034f", "\u2800", "\u3164", "\u115f", "\u1160", "\u17b4",
+        )
+        for invisible in invisible_values:
+            with self.subTest(invisible=ord(invisible)):
+                only_invisible = verify_scope_reading(
+                    (self.text(invisible, confidence=.99),), (),
+                    source_size=(20, 20), png_size=(20, 20),
+                )
+                self.assertFalse(only_invisible.observations[0].adoptable)
+                self.assertIn("blank-content", only_invisible.observations[0].reasons)
+                self.assertFalse(only_invisible.evidence_sufficient)
+
+        visible_sequences = ("❤️", "Cafe\u0301", "繁體中文", "ภาษาไทย", "हिन्दी")
+        for visible in visible_sequences:
+            with self.subTest(visible=visible):
+                result = verify_scope_reading(
+                    (self.text(visible, confidence=.99),), (),
+                    source_size=(20, 20), png_size=(20, 20),
+                )
+                self.assertTrue(result.observations[0].adoptable)
+
+    def test_numeric_conflicts_require_same_normalized_field_and_near_same_position(self):
+        same_bounds = (.1, .1, .2, .2)
+        rows = (
+            self.text("Score", bounds=same_bounds, value=12),
+            self.text(" score ", bounds=same_bounds, value=12.0),
+            self.text("SCORE", bounds=same_bounds, value="12"),
+            self.text("Score", bounds=same_bounds, value=13),
+            self.text("Lives", bounds=same_bounds, value=1),
+        )
+        result = verify_scope_reading(
+            rows, (), source_size=(100, 100), png_size=(100, 100),
+        )
+        self.assertEqual(
+            {(item.first_text_index, item.second_text_index) for item in result.conflicts},
+            {(0, 3), (1, 3), (2, 3)},
+        )
+        self.assertFalse(result.evidence_sufficient)
+        self.assertFalse(result.observations[0].adoptable)
+        self.assertTrue(result.observations[4].adoptable)
+
+        huge = verify_scope_reading(
+            (
+                self.text("Count", bounds=same_bounds, value=9007199254740993),
+                self.text("count", bounds=same_bounds, value=9007199254740992),
+            ), (), source_size=(100, 100), png_size=(100, 100),
+        )
+        self.assertEqual(len(huge.conflicts), 1)
+
+        slight_overlap = verify_scope_reading(
+            (
+                self.text("Score", bounds=(.1, .1, .2, .2), value=12),
+                self.text("score", bounds=(.12, .1, .2, .2), value=13),
+            ), (), source_size=(100, 100), png_size=(100, 100),
+        )
+        self.assertEqual(slight_overlap.conflicts, ())
+
+        normalized_labels = verify_scope_reading(
+            (
+                self.text("SCORE\tNOW", bounds=same_bounds, value=1),
+                self.text("score now", bounds=same_bounds, value=2),
+                self.text("Cafe\u0301", bounds=same_bounds, value=3),
+                self.text("CAFÉ", bounds=same_bounds, value=4),
+                self.text("SCOR\u200bE NOW", bounds=same_bounds, value=5),
+                self.text("SCORE NOW", bounds=same_bounds, value=6),
+            ), (), source_size=(100, 100), png_size=(100, 100),
+        )
+        self.assertEqual(
+            {(item.first_text_index, item.second_text_index)
+             for item in normalized_labels.conflicts},
+            {(0, 1), (0, 4), (0, 5), (1, 4), (1, 5), (2, 3), (4, 5)},
+        )
+
+    def test_embedded_numeric_conflicts_are_conservative_and_unit_aware(self):
+        same_bounds = (.1, .1, .2, .2)
+
+        def result(*rows):
+            return verify_scope_reading(
+                tuple(self.text(label, bounds=same_bounds, value=value)
+                      for label, value in rows), (),
+                source_size=(100, 100), png_size=(100, 100),
+            )
+
+        cases = (
+            (("Score 12", None), ("Score 13", None), True),
+            (("血量：８０", None), ("血量:７９", None), True),
+            (("Score 50%", None), ("Score 51%", None), True),
+            (("Score −12", None), ("Score 12", None), True),
+            (("Score 12", None), ("Score", 13), True),
+            (("Score 12", None), ("Score", 12.0), False),
+            (("Score ＋12", None), ("Score 12", None), False),
+            (("Score 12%", None), ("Score 12", None), False),
+            (("Score 12", None), ("Health 13", None), False),
+            (("Player 1", 42), ("Player 1", 43), True),
+            (("Player 1", 42), ("Player 2", 42), False),
+            (("Player 1", 42), ("Player 2", 43), False),
+            (("Player", 1), ("Player1", 2), True),
+            (("Player", 1), ("Player1", 1), False),
+            (("Player", 1), ("Player1", "2%"), False),
+            (("Player 1", 1), ("Player 1", 1), False),
+            (("丟失：2", 2),),
+            (("HP (%)", 50), ("HP", .5), False),
+            (("Score 12 / 13", None), ("Score 14", None), False),
+        )
+        for case in cases:
+            expected = case[-1] if type(case[-1]) is bool else False
+            input_rows = case[:-1] if type(case[-1]) is bool else case
+            with self.subTest(rows=input_rows):
+                verified = result(*input_rows)
+                self.assertEqual(bool(verified.conflicts), expected)
+                if verified.conflicts:
+                    self.assertFalse(verified.evidence_sufficient)
+
+        player_conflict = result(("Player 1", 42), ("Player 1", 43))
+        self.assertEqual(
+            [(item.first_text_index, item.second_text_index)
+             for item in player_conflict.conflicts],
+            [(0, 1)],
+        )
+        lap_conflict = result(("Lap 1 time", 42), ("Lap 1 time", 43))
+        self.assertEqual(
+            [(item.first_text_index, item.second_text_index)
+             for item in lap_conflict.conflicts],
+            [(0, 1)],
+        )
+        player_score_conflict = result(
+            ("Player 1 Score", 42), ("Player 1 Score", 43),
+        )
+        self.assertEqual(len(player_score_conflict.conflicts), 1)
+        different_player_fields = result(
+            ("Player 1 Score", 42), ("Player 2 Score", 42),
+        )
+        self.assertEqual(different_player_fields.conflicts, ())
+        self_confirmed_embedded = result(
+            ("Score 12", 12), ("Score 13", 13),
+        )
+        self.assertEqual(len(self_confirmed_embedded.conflicts), 1)
+        matching_label_and_numeric_identifier = result(
+            ("Player 1", 1), ("Player 1", 2),
+        )
+        self.assertEqual(
+            [(item.first_text_index, item.second_text_index)
+             for item in matching_label_and_numeric_identifier.conflicts],
+            [(0, 1)],
+        )
+        different_level_labels = result(("Level 2", 42), ("Level 3", 42))
+        self.assertEqual(different_level_labels.conflicts, ())
+        explicit_mismatch = result(("Score: 12", 13))
+        self.assertEqual(
+            [(item.first_text_index, item.second_text_index)
+             for item in explicit_mismatch.conflicts],
+            [(0, 0)],
+        )
+
+    def test_invalid_scope_shapes_fail_without_echoing_response_text(self):
+        secret = "synthetic-private-text"
+        with self.assertRaises(ValueError) as raised:
+            verify_scope_reading(
+                (self.text(secret, bounds=(.9, .9, .2, .2)),), (),
+                source_size=(10, 10), png_size=(10, 10),
+            )
+        self.assertNotIn(secret, str(raised.exception))
+        with self.assertRaises(ValueError):
+            verify_scope_reading((), (), source_size=(0, 10), png_size=(10, 10))
+        with self.assertRaises(ValueError):
+            verify_scope_reading((), (), source_size=(10, 10), png_size=(10, 10),
+                                 masks=((0, 0, 2, 2),) * 65)
+
+    def test_png_preparation_requires_mask_attestation(self):
+        image = Image.new("RGB", (4, 3), "#123456")
+        with self.assertRaises(PermissionError):
+            prepare_masked_png(image, mask_applied=False)
+        prepared = self.prepare(image)
+        self.assertLessEqual(len(prepared.png_bytes), MAX_IMAGE_BYTES)
+        image.close()
+
+    def test_rejects_missing_and_zero_dimension_images(self):
+        with self.assertRaisesRegex(ValueError, "image frame"):
+            self.prepare(None)
+        empty = Image.new("RGB", (1, 1))
+        empty._size = (0, 0)
+        with self.assertRaisesRegex(ValueError, "non-zero"):
+            self.prepare(empty)
+        empty.close()
+
+    def test_rejects_dimension_and_pixel_limits(self):
+        image = Image.new("RGB", (4, 2), "black")
+        with self.assertRaisesRegex(ValueError, "maximum dimension"):
+            self.prepare(image, max_dimension=3)
+        with self.assertRaisesRegex(ValueError, "maximum pixel count"):
+            self.prepare(image, max_pixels=7)
+        image.close()
+
+    def test_png_payload_is_bounded_and_downscaled_without_stretching(self):
+        image = Image.new("RGB", (128, 80))
+        rng = random.Random(20261213)
+        image.putdata([
+            (rng.randrange(256), rng.randrange(256), rng.randrange(256))
+            for _ in range(128 * 80)
+        ])
+        original = image.tobytes()
+        prepared = self.prepare(image, max_bytes=2048)
+        self.assertLessEqual(len(prepared.png_bytes), 2048)
+        self.assertTrue(prepared.resized)
+        self.assertEqual((prepared.source_width, prepared.source_height), (128, 80))
+        self.assertAlmostEqual(prepared.width / prepared.height, 128 / 80, delta=.02)
+        self.assertEqual(image.tobytes(), original)
+        image.close()
+
+    def test_rejects_png_budget_smaller_than_minimum_encoding(self):
+        image = Image.new("RGB", (1, 1), "black")
+        with self.assertRaisesRegex(ValueError, "cannot fit"):
+            self.prepare(image, max_bytes=1)
+        image.close()
+
+    def test_png_strips_metadata_and_transparent_hidden_rgb(self):
+        source = Image.new("RGBA", (3, 2), (10, 20, 30, 255))
+        source.putpixel((0, 0), (255, 1, 200, 0))
+        exif = Image.Exif()
+        exif[270] = "synthetic private description"
+        info = PngImagePlugin.PngInfo()
+        info.add_text("Comment", "synthetic private text")
+        encoded = BytesIO()
+        source.save(
+            encoded, format="PNG", exif=exif, icc_profile=b"synthetic-profile",
+            pnginfo=info,
+        )
+        opened = Image.open(BytesIO(encoded.getvalue()))
+        self.assertTrue({"exif", "icc_profile", "Comment"}.issubset(opened.info))
+        prepared = self.prepare(opened)
+        sanitized = Image.open(BytesIO(prepared.png_bytes))
+        self.assertEqual(sanitized.info, {})
+        self.assertEqual(sanitized.getexif(), {})
+        self.assertEqual(sanitized.getpixel((0, 0)), (0, 0, 0, 0))
+        sanitized.close()
+        opened.close()
+        source.close()
+
+    def test_first_frame_is_unbaselined_not_reported_as_static(self):
+        frame = Image.new("RGB", (13, 7), "white")
+        summary = summarize_frame_changes(None, frame)
+        self.assertEqual(
+            summary,
+            FrameSummary(13, 7, False, 7, 8, None, None, (), 91, None, 0, 12),
+        )
+        frame.close()
+
+    def test_rejects_changed_dimensions_between_frames(self):
+        before = Image.new("RGB", (8, 6), "black")
+        after = Image.new("RGB", (9, 6), "black")
+        with self.assertRaisesRegex(ValueError, "dimensions must match"):
+            summarize_frame_changes(before, after)
+        before.close()
+        after.close()
+
+    def test_local_sentinel_change_reports_only_its_grid_cell(self):
+        before = Image.new("RGB", (16, 16), "black")
+        after = before.copy()
+        for y in range(4, 6):
+            for x in range(8, 10):
+                after.putpixel((x, y), (255, 255, 255))
+        summary = summarize_frame_changes(
+            before, after, grid_rows=4, grid_columns=4, threshold=0,
+        )
+        self.assertEqual(summary.baseline_available, True)
+        self.assertAlmostEqual(summary.changed_ratio, 4 / 256)
+        self.assertAlmostEqual(summary.mean_intensity, 4 / 256)
+        self.assertEqual(len(summary.regions), 1)
+        region = summary.regions[0]
+        self.assertEqual(
+            region, RegionChange(1, 2, 8, 4, 12, 8, .25, .25, 4, 16),
+        )
+        self.assertEqual(summary.visible_pixels, 256)
+        self.assertEqual(summary.changed_pixels, 4)
+        self.assertEqual(summary.masked_pixels, 0)
+        self.assertEqual(
+            {field.name for field in fields(FrameSummary)},
+            {"width", "height", "baseline_available", "grid_rows", "grid_columns",
+             "changed_ratio", "mean_intensity", "regions", "visible_pixels",
+             "changed_pixels", "masked_pixels", "threshold"},
+        )
+        self.assertEqual(
+            {field.name for field in fields(RegionChange)},
+            {"row", "column", "x0", "y0", "x1", "y1", "changed_ratio",
+             "mean_intensity", "changed_pixels", "visible_pixels"},
+        )
+        before.close()
+        after.close()
+
+    def test_edge_cells_cover_non_divisible_multiple_resolutions(self):
+        before = Image.new("RGB", (37, 19), "black")
+        after = before.copy()
+        after.putpixel((36, 18), (255, 255, 255))
+        summary = summarize_frame_changes(
+            before, after, grid_rows=3, grid_columns=4, threshold=0,
+        )
+        self.assertEqual(
+            summary.regions,
+            (RegionChange(2, 3, 27, 12, 37, 19, 1 / 70, 1 / 70, 1, 70),),
+        )
+        self.assertAlmostEqual(summary.changed_ratio, 1 / (37 * 19))
+        before.close()
+        after.close()
+
+    def test_masked_frame_union_denominators_match_independent_pixel_truth(self):
+        sizes = ((16, 16), (257, 129), (480, 300), (833, 551))
+        for width, height in sizes:
+            left = width // 2
+            top = height // 2
+            masks_to_check = (
+                (),
+                ((0, 0, left, height),),
+                ((0, 0, left, height), (0, 0, width, top)),
+                ((0, 0, left, height), (0, 0, left, height)),
+                ((0, 0, left, height), (left, 0, width, height)),
+                ((0, 0, width, height - 1), (0, height - 1, width - 1, height)),
+                ((width // 3, height // 5, width * 2 // 3, height * 4 // 5),
+                 (width // 2, height // 3, width - 1, height - 2)),
+            )
+            for case_index, masks in enumerate(masks_to_check):
+                before = Image.new("RGB", (width, height), "black")
+                after = Image.new("RGB", (width, height), "white")
+                visible = bytearray(b"\x01") * (width * height)
+                for x0, y0, x1, y1 in masks:
+                    for y in range(y0, y1):
+                        start = y * width + x0
+                        visible[start:start + x1 - x0] = b"\x00" * (x1 - x0)
+                expected_visible = visible.count(1)
+                with self.subTest(size=(width, height), masks=masks):
+                    if not expected_visible:
+                        with self.assertRaisesRegex(ValueError, "fully masked"):
+                            summarize_frame_changes(before, after, masks=masks)
+                    else:
+                        summary = summarize_frame_changes(before, after, masks=masks)
+                        self.assertEqual(summary.visible_pixels, expected_visible)
+                        self.assertEqual(summary.masked_pixels, width * height - expected_visible)
+                        self.assertEqual(summary.changed_pixels, expected_visible)
+                        self.assertEqual(summary.changed_ratio, 1.0)
+                        self.assertEqual(
+                            sum(region.changed_pixels for region in summary.regions),
+                            expected_visible,
+                        )
+                        self.assertEqual(
+                            sum(region.visible_pixels for region in summary.regions),
+                            expected_visible,
+                        )
+                        for region in summary.regions:
+                            expected_cell_visible = sum(
+                                visible[y * width + region.x0:y * width + region.x1].count(1)
+                                for y in range(region.y0, region.y1)
+                            )
+                            self.assertEqual(region.visible_pixels, expected_cell_visible)
+                before.close()
+                after.close()
+
+    def test_masked_comparison_supports_all_common_pillow_modes_without_mutation(self):
+        modes = ("RGB", "P", "RGBA", "L", "LA")
+        for mode in modes:
+            with self.subTest(mode=mode):
+                before_rgb = Image.new("RGB", (16, 16), "black")
+                after_rgb = Image.new("RGB", (16, 16), "white")
+                if mode == "P":
+                    palette = [0, 0, 0, 255, 255, 255] + [0, 0, 0] * 254
+                    before = Image.new("P", (16, 16), 0)
+                    after = Image.new("P", (16, 16), 1)
+                    before.putpalette(palette)
+                    after.putpalette(palette)
+                else:
+                    before = before_rgb.convert(mode)
+                    after = after_rgb.convert(mode)
+                before_bytes = before.tobytes()
+                after_bytes = after.tobytes()
+                summary = summarize_frame_changes(
+                    before, after, grid_rows=1, grid_columns=1,
+                    masks=((0, 0, 8, 16),),
+                )
+                self.assertEqual(summary.visible_pixels, 128)
+                self.assertEqual(summary.changed_pixels, 128)
+                self.assertEqual(summary.changed_ratio, 1.0)
+                self.assertEqual(summary.mean_intensity, 1.0)
+                self.assertEqual(before.tobytes(), before_bytes)
+                self.assertEqual(after.tobytes(), after_bytes)
+                before.close()
+                after.close()
+                before_rgb.close()
+                after_rgb.close()
+
+    def test_one_visible_pixel_is_exact_and_transparent_hidden_pixels_are_excluded(self):
+        before = Image.new("RGBA", (16, 16), (0, 0, 0, 0))
+        after = before.copy()
+        after.putpixel((15, 15), (255, 255, 255, 255))
+        summary = summarize_frame_changes(
+            before, after, grid_rows=1, grid_columns=1,
+            masks=((0, 0, 16, 15), (0, 15, 15, 16)),
+            threshold=0,
+        )
+        self.assertEqual(summary.visible_pixels, 1)
+        self.assertEqual(summary.changed_pixels, 1)
+        self.assertEqual(summary.changed_ratio, 1.0)
+        self.assertEqual(summary.regions[0].changed_pixels, 1)
+        self.assertEqual(summary.regions[0].visible_pixels, 1)
+        before.close()
+        after.close()
+
+        before = Image.new("RGBA", (16, 16), (0, 0, 0, 0))
+        after = before.copy()
+        for y in range(8, 16):
+            for x in range(8, 16):
+                after.putpixel((x, y), (255, 255, 255, 255))
+        alpha_summary = summarize_frame_changes(
+            before, after, grid_rows=1, grid_columns=1,
+            masks=((0, 0, 8, 16),), threshold=0,
+        )
+        self.assertEqual(alpha_summary.visible_pixels, 128)
+        self.assertEqual(alpha_summary.changed_pixels, 64)
+        self.assertEqual(alpha_summary.changed_ratio, .5)
+        before.close()
+        after.close()
+
+    def test_mask_validation_and_first_frame_denominator_are_explicit(self):
+        frame = Image.new("RGB", (16, 16), "black")
+        first = summarize_frame_changes(
+            None, frame, masks=((0, 0, 8, 16),),
+        )
+        self.assertFalse(first.baseline_available)
+        self.assertIsNone(first.changed_pixels)
+        self.assertIsNone(first.changed_ratio)
+        self.assertEqual(first.visible_pixels, 128)
+        for invalid in (((0, 0, 16, 16),), ((0, 0, 1, 1), (0, 0, 1, 1)) * 33,
+                        ((False, 0, 1, 1),), ((0, 0, 17, 1),)):
+            with self.subTest(invalid=invalid):
+                with self.assertRaises(ValueError):
+                    summarize_frame_changes(None, frame, masks=invalid)
+        frame.close()
+
+    def test_transparent_hidden_rgb_does_not_count_as_a_visible_change(self):
+        before = Image.new("RGBA", (3, 2), (0, 0, 0, 0))
+        after = before.copy()
+        before.putpixel((1, 1), (255, 0, 0, 0))
+        after.putpixel((1, 1), (0, 255, 255, 0))
+        summary = summarize_frame_changes(before, after, grid_rows=2, grid_columns=3)
+        self.assertEqual(summary.changed_ratio, 0.0)
+        self.assertEqual(summary.mean_intensity, 0.0)
+        self.assertEqual(summary.regions, ())
+        before.close()
+        after.close()
+
+    def test_changed_output_has_no_paths_or_pixel_payload(self):
+        before = Image.new("RGB", (2, 2), "black")
+        after = Image.new("RGB", (2, 2), "white")
+        summary = summarize_frame_changes(before, after, grid_rows=1, grid_columns=1)
+        serialized_fields = repr(summary)
+        self.assertNotIn("sentinel", serialized_fields)
+        self.assertNotIn("path", serialized_fields.lower())
+        self.assertNotIn("png_bytes", serialized_fields)
+        before.close()
+        after.close()
+
+
+
+
+class NumericReadingHistoryTests(unittest.TestCase):
+    # OpenAI-Codex
+    def setUp(self):
+        from shadowplayer_worker.perception.scope_reading import NumericReadingSession
+        self.session = NumericReadingSession()
+
+    def read(self, rows, frame, ms, scope=("scope",), current=lambda: True):
+        verified = verify_scope_reading(rows, (), source_size=(100, 100), png_size=(100, 100))
+        return self.session.review(rows, verified, scope=scope, frame_id=frame,
+                                   captured_at_ms=ms, is_current=current)
+
+    @staticmethod
+    def row(name="Score", value=0, confidence=.9, bounds=(.1, .1, .2, .2)):
+        return SimpleNamespace(text=name, value=value, confidence=confidence,
+                               language="en", bounds=bounds)
+
+    def test_signed_decimal_and_zero_are_exact(self):
+        from decimal import Decimal
+        from shadowplayer_worker.perception.scope_reading import format_numeric_reading_history
+        first = self.read([self.row("Score (points)", "-0.0")], 1, 100)
+        self.assertIsNone(first.rows[0].previous)
+        second = self.read([self.row("Score (points)", "-2.25")], 2, 200)
+        self.assertEqual(second.rows[0].previous, Decimal(0))
+        self.assertEqual(second.rows[0].difference, Decimal("-2.25"))
+        third = self.read([self.row("Score (points)", "+3.5")], 3, 300)
+        self.assertEqual(third.rows[0].difference, Decimal("5.75"))
+        self.assertIn("difference +5.75 point", format_numeric_reading_history(third))
+
+    def test_unknown_formats_duplicates_low_confidence_and_units(self):
+        for value in ("1,000", "1e3", "1k", "01", "1.1234567", "1/2"):
+            with self.subTest(value=value):
+                self.session.clear()
+                result = self.read([self.row(value=value)], 1, 100)
+                self.assertEqual(result.rows[0].status, "unconfirmed")
+        self.session.clear()
+        self.read([self.row("Score (ms)", 10)], 1, 100)
+        result = self.read([self.row("Score (s)", 1)], 2, 200)
+        self.assertIsNone(result.rows[0].difference)
+        self.session.clear()
+        result = self.read([self.row(value=2), self.row(value=2)], 1, 100)
+        self.assertTrue(all(row.status == "unconfirmed" for row in result.rows))
+        result = self.read([self.row(value=3, confidence=.74)], 2, 200)
+        self.assertEqual(result.rows[0].status, "unconfirmed")
+
+    def test_scope_position_time_and_expiry_do_not_reuse_old_values(self):
+        for change in ("scope", "position", "expiry"):
+            with self.subTest(change=change):
+                self.session.clear()
+                self.read([self.row(value=4)], 10, 100)
+                row = self.row(value=5, bounds=(.6, .6, .2, .2)) if change == "position" else self.row(value=5)
+                result = self.read([row], 11, 30101 if change == "expiry" else 200,
+                                   scope=("other",) if change == "scope" else ("scope",))
+                self.assertIsNone(result.rows[0].difference)
+
+    def test_late_frames_never_move_the_baseline_backwards(self):
+        from shadowplayer_worker.perception.scope_reading import StaleNumericReading
+        self.read([self.row(value=10)], 10, 100)
+        for frame, ms in ((8, 80), (9, 90), (10, 110), (11, 100)):
+            with self.subTest(frame=frame, ms=ms):
+                with self.assertRaises(StaleNumericReading):
+                    self.read([self.row(value=frame)], frame, ms)
+        result = self.read([self.row(value=11)], 11, 110)
+        self.assertEqual(result.rows[0].previous, 10)
+        self.assertEqual(result.rows[0].difference, 1)
+
+    def test_units_and_compatibility_numbers_are_not_guessed(self):
+        for value in ("10ms%", "5%px", "5%%", "1M", "1MS", "²", "①", "１", "1㎳"):
+            with self.subTest(value=value):
+                self.session.clear()
+                result = self.read([self.row(value=value)], 1, 100)
+                self.assertEqual(result.rows[0].status, "unconfirmed")
+        for label in ("Score (ms%)", "Score (%px)", "Score (%%)", "Score (M)", "Score ①"):
+            with self.subTest(label=label):
+                self.session.clear()
+                result = self.read([self.row(label, 5)], 1, 100)
+                self.assertEqual(result.rows[0].status, "unconfirmed")
+        self.session.clear()
+        self.read([self.row("Score (%)", "10%")], 1, 100)
+        result = self.read([self.row("Score (%)", "12%")], 2, 200)
+        self.assertEqual(result.rows[0].difference, 2)
+
+    def test_revocation_clears_and_no_text_is_retained(self):
+        self.read([self.row("PrivateLabel", 7)], 1, 100)
+        self.assertNotIn("PrivateLabel", repr(self.session.__dict__))
+        calls = iter((True, False))
+        with self.assertRaisesRegex(ValueError, "reading is no longer available"):
+            self.read([self.row("PrivateLabel", 8)], 2, 200, current=lambda: next(calls))
+        result = self.read([self.row("PrivateLabel", 9)], 3, 300)
+        self.assertIsNone(result.rows[0].previous)
+
+    def test_uppercase_units_are_limited_to_hp_and_fps(self):
+        for field, upper, lower in (("Health", "HP", "hp"), ("Framerate", "FPS", "fps")):
+            with self.subTest(unit=upper):
+                self.session.clear()
+                self.read([self.row(f"{field} ({upper})", 80)], 1, 100)
+                result = self.read([self.row(f"{field}: 75 {upper}", 75)], 2, 200)
+                self.assertEqual(result.rows[0].unit, lower)
+                self.assertEqual(result.rows[0].difference, -5)
+        for unit in ("M", "MS", "Hp", "Fps", "hP", "HP%", "ＦＰＳ"):
+            with self.subTest(unit=unit):
+                self.session.clear()
+                self.read([self.row("Health (hp)", 80)], 1, 100)
+                result = self.read([self.row(f"Health ({unit})", 75)], 2, 200)
+                self.assertEqual(result.rows[0].status, "unconfirmed")
+                self.assertIsNone(result.rows[0].difference)
+
+    def test_explicit_unit_is_inherited_only_for_equal_values(self):
+        self.read([self.row("Health: 80%", 80)], 1, 100)
+        result = self.read([self.row("Health: 75%", 75)], 2, 200)
+        self.assertEqual(result.rows[0].unit, "%")
+        self.assertEqual(result.rows[0].difference, -5)
+        for label, value in (("Health: 80%", 81), ("Health: 80%", "80 ms"),
+                             ("Health (ms): 80%", 80), ("Health: 80%", "0.8")):
+            with self.subTest(label=label, value=value):
+                self.session.clear()
+                result = self.read([self.row(label, value)], 1, 100)
+                self.assertEqual(result.rows[0].status, "unconfirmed")
+
+    def test_text_and_numeric_claims_must_agree(self):
+        for name, value in (("Score: 12", 13), ("Player 1", 2), ("Score: 3: 4", 4),
+                            ("X" * 81, 1), ("Score (ms)", "2 s")):
+            with self.subTest(name=name):
+                self.session.clear()
+                result = self.read([self.row(name, value)], 1, 100)
+                self.assertEqual(result.rows[0].status, "unconfirmed")
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+# Signature: OpenAI-Codex_beta_vision_bounds
+# Signature: OpenAI-Codex
+# Layout: OpenAI-Codex_layout_architect

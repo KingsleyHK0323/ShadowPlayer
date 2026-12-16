@@ -1,0 +1,2109 @@
+"""ShadowPlayer • Signal Catch. Run this file on Windows with Tk and Pillow.
+
+OpenAI-Codex_vision; embedded-page integration OpenAI-Codex. Supplement inputs by OpenAI-Codex_beta_teach_inputs. Only the game's own canvas is observed and controlled.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+import time
+from collections import deque
+from dataclasses import asdict, dataclass
+from inspect import Parameter, signature
+from math import isfinite
+from queue import Empty, Full, Queue
+from threading import Lock, Thread
+
+from shadowplayer_worker.devices.input_devices import SOURCE_SHARED_POINTER, SOURCE_STYLUS, SOURCE_TOUCHSCREEN
+
+WIDTH, HEIGHT = 480, 300
+PAD_Y, HALF, RADIUS = 268, 32, 9
+PAD, SIGNAL = "#87f4ef", "#ffb756"
+COURSE = (80, 391, 185, 359, 41, 274, 441, 100, 354, 65)
+MAX_FRAME_GAP = 0.1
+EMBEDDED_MODES = {"Teach", "Imitation"}
+SUPPLEMENT_SOURCES = {
+    "manual_keyboard", "manual_pointer", "manual_game_controller", "mixed",
+}
+SUPPLEMENT_REASONS = {
+    "complete", "stop", "escape", "focus", "page", "unavailable",
+    "capture", "capacity", "invalid", "close",
+}
+
+
+def _is_finite_number(value):
+    if type(value) not in (int, float):
+        return False
+    try:
+        return isfinite(float(value))
+    except OverflowError:
+        return False
+
+
+def _capture_timestamp_is_valid(requested_at, captured_at, observed_at):
+    """Require a finite capture time inside its request and response interval."""
+    if not all(_is_finite_number(value)
+               for value in (requested_at, captured_at, observed_at)):
+        return False
+    return requested_at <= captured_at <= observed_at
+
+
+class _SupplementRound:
+    """Hold bounded, in-memory rows for one explicitly started Teach supplement."""
+
+    CAPACITY = 2048
+
+    def __init__(self, round_id, base_revision):
+        if type(round_id) is not int or round_id <= 0:
+            raise ValueError("Supplement round ID must be a positive integer")
+        if (type(base_revision) is not int or not 0 <= base_revision <= 2_147_483_647):
+            raise ValueError("Supplement base revision must be a nonnegative integer")
+        self.round_id = round_id
+        self.base_revision = base_revision
+        self.rows = []
+        self.sample_sources = []
+        self.omitted_count = 0
+        self.segment_starts = []
+        self._new_segment = True
+        self._first_capture = None
+        self._last_capture = None
+
+    @property
+    def full(self):
+        return len(self.rows) + self.omitted_count >= self.CAPACITY
+
+    @property
+    def last_capture_at(self):
+        return self._last_capture
+
+    def append(self, captured_at, dx, dy, action, source_category):
+        if not _is_finite_number(captured_at):
+            raise ValueError("Supplement capture time must be finite")
+        if any(not _is_finite_number(value) for value in (dx, dy)):
+            raise ValueError("Supplement coordinates must be finite")
+        if not -WIDTH <= dx <= WIDTH or not 0 <= dy <= HEIGHT:
+            raise ValueError("Supplement coordinates are outside the canvas range")
+        if (type(action) is int and action not in (-1, 0, 1)):
+            raise ValueError("Discrete supplement actions must be -1, 0 or 1")
+        if (type(action) is float
+                and (not isfinite(action) or not -1 <= action <= 1)):
+            raise ValueError("Continuous supplement actions must be finite and between -1 and 1")
+        if type(action) not in (int, float):
+            raise ValueError("Supplement actions must preserve a numeric action type")
+        if type(source_category) is not str or source_category not in SUPPLEMENT_SOURCES:
+            raise ValueError("Supplement rows require a known input source")
+        if self.full:
+            raise OverflowError("Supplement round reached its row capacity")
+
+        capture_time = float(captured_at)
+        if self._first_capture is None:
+            relative_seconds = 0.0
+            self._first_capture = capture_time
+        else:
+            relative_seconds = capture_time - self._first_capture
+            if relative_seconds <= self.rows[-1][0]:
+                raise ValueError("Supplement capture times must increase")
+        if not _is_finite_number(relative_seconds) or relative_seconds > 3600:
+            raise ValueError("Supplement round exceeded one hour")
+
+        if self._new_segment:
+            self.segment_starts.append(len(self.rows))
+            self._new_segment = False
+        self.rows.append((relative_seconds, float(dx), float(dy), action))
+        self.sample_sources.append(source_category)
+        self._last_capture = capture_time
+
+    def omit_observation(self):
+        if self.full:
+            raise OverflowError("Supplement round reached its row capacity")
+        self.omitted_count += 1
+        self._new_segment = True
+
+    def clear(self):
+        self.rows.clear()
+        self.sample_sources.clear()
+        self.omitted_count = 0
+        self.segment_starts.clear()
+        self._new_segment = True
+        self._first_capture = None
+        self._last_capture = None
+
+    def outcome(self, reason, quality=()):
+        if reason not in SUPPLEMENT_REASONS:
+            raise ValueError("Supplement stop reason is unsupported")
+        if reason == "complete":
+            completed = True
+        else:
+            completed = False
+        if self.omitted_count:
+            quality = ()
+        if quality:
+            quality = dict(quality)
+            quality["direction_labels"] = sum(
+                action != 0 for _timestamp, _dx, _dy, action in self.rows
+            )
+            quality = tuple(sorted(quality.items()))
+        else:
+            quality = ()
+        return _make_teach_round_outcome(
+            self.round_id, self.base_revision, tuple(self.rows),
+            tuple(self.sample_sources), completed, reason, quality,
+            self.omitted_count, tuple(self.segment_starts),
+        )
+
+
+def _make_teach_round_outcome(round_id, base_revision, rows, sample_sources,
+                              completed, reason, quality, omitted_count=0,
+                              segment_starts=()):
+    from shadowplayer_worker.teaching.teach_rounds import TeachRoundOutcome
+    return TeachRoundOutcome(
+        round_id, base_revision, rows, sample_sources, completed, reason, quality,
+        omitted_count, segment_starts,
+    )
+
+
+def _supplement_stop_reason(reason):
+    """Map a host stop message to the bounded supplement outcome vocabulary."""
+    value = str(reason).strip().casefold()
+    if "escape" in value or value in {"esc", "stopped by esc"}:
+        return "escape"
+    if "focus" in value or "blur" in value:
+        return "focus"
+    if any(word in value for word in ("page", "navigation", "navigate", "unmount")):
+        return "page"
+    if any(word in value for word in ("close", "closed", "destroy")):
+        return "close"
+    if any(word in value for word in ("unavailable", "no input source", "source invalid")):
+        return "unavailable"
+    if any(word in value for word in ("capacity", "maximum rows", "too many samples")):
+        return "capacity"
+    if any(word in value for word in ("invalid", "corrupt")):
+        return "invalid"
+    if any(word in value for word in ("capture", "frame", "observation")):
+        return "capture"
+    return "stop"
+
+
+class EmbeddedPlayController:
+    """Expose a bounded Teach or Imitate view to the main app shell."""
+
+    def __init__(self, widget, mode, policy, start, stop, replace_policy,
+                 refresh_policy_state=None, start_supplement=None,
+                 get_supplement_active=None, get_policy=None):
+        if mode not in EMBEDDED_MODES:
+            raise ValueError("Embedded Signal Catch pages support Teach or Imitation")
+        self.widget = widget
+        self.mode = mode
+        self.policy = policy
+        self._start = start
+        self._stop = stop
+        self._replace_policy = replace_policy
+        self._refresh_policy_state = refresh_policy_state
+        self._start_supplement = start_supplement
+        self._get_supplement_active = get_supplement_active
+        self._get_policy = get_policy
+        self._policy_transaction_active = False
+        self._policy_transaction_failed = False
+
+    def start(self):
+        self._require_policy_controller_usable()
+        return self._start(self.mode)
+
+    def stop(self, reason="Stopped"):
+        return self._stop(reason)
+
+    def start_supplement(self, round_id: int, base_revision: int) -> bool:
+        if self._policy_transaction_failed:
+            self._require_policy_controller_usable()
+        if self._policy_transaction_active:
+            return False
+        if self.mode != "Teach" or not callable(self._start_supplement):
+            return False
+        return bool(self._start_supplement(round_id, base_revision))
+
+    @property
+    def supplement_active(self):
+        if not callable(self._get_supplement_active):
+            return False
+        return bool(self._get_supplement_active())
+
+    def set_policy(self, policy):
+        if self._policy_transaction_failed:
+            self._require_policy_controller_usable()
+        if self._policy_transaction_active:
+            return False
+        if self.supplement_active:
+            return False
+        if policy is not self.policy and callable(getattr(policy, "reset", None)):
+            policy.reset()
+        self.policy = policy
+        result = self._replace_policy(policy)
+        self.refresh_policy_state()
+        return result
+
+    # OpenAI-Codex_beta_controller
+    def replace_policy_transactionally(self, candidate) -> bool:
+        """Replace the active policy or restore the prior host policy on failure."""
+        if self._policy_transaction_failed:
+            self._require_policy_controller_usable()
+        if self._policy_transaction_active:
+            return False
+        try:
+            if self.supplement_active:
+                return False
+        except Exception:
+            return False
+
+        previous_policy = self.policy
+        has_host_policy_getter = callable(self._get_policy)
+        if has_host_policy_getter:
+            try:
+                host_policy = self._get_policy()
+            except Exception:
+                return False
+            if host_policy is not previous_policy:
+                self._disable_policy_controller(
+                    "The host policy was already out of sync; the controller is disabled."
+                )
+                raise RuntimeError(
+                    "The host policy was already out of sync; the controller is disabled."
+                )
+        if candidate is previous_policy:
+            return True
+
+        self._policy_transaction_active = True
+        try:
+            try:
+                result = self._replace_policy(candidate)
+                if result is not False:
+                    if has_host_policy_getter and self._get_policy() is not candidate:
+                        raise RuntimeError("The host did not publish the candidate policy.")
+                    if self.policy is not previous_policy:
+                        raise RuntimeError("The controller policy changed during replacement.")
+                    if self.supplement_active:
+                        raise RuntimeError("A Teach supplement became active during replacement.")
+                    self.policy = candidate
+                    refreshed = self.refresh_policy_state()
+                    if refreshed is not False:
+                        if has_host_policy_getter and self._get_policy() is not candidate:
+                            raise RuntimeError("The host policy changed during refresh.")
+                        if self.policy is not candidate:
+                            raise RuntimeError("The controller policy changed during refresh.")
+                        return True
+            except Exception:
+                pass
+
+            self.policy = previous_policy
+            try:
+                restored = self._replace_policy(previous_policy)
+                if restored is False:
+                    raise RuntimeError("The host rejected restoration of the previous policy.")
+                if has_host_policy_getter:
+                    if self._get_policy() is not previous_policy:
+                        raise RuntimeError("The host policy reference was not restored.")
+                elif restored is not previous_policy:
+                    raise RuntimeError("The host did not confirm the previous policy reference.")
+                refreshed = self.refresh_policy_state()
+                if refreshed is False:
+                    raise RuntimeError("The previous policy state could not be refreshed.")
+                if has_host_policy_getter and self._get_policy() is not previous_policy:
+                    raise RuntimeError("The host policy changed during restoration refresh.")
+                if self.policy is not previous_policy:
+                    raise RuntimeError("The controller policy changed during restoration.")
+            except Exception as restore_error:
+                self._disable_policy_controller(
+                    "Policy replacement could not be rolled back; the controller is disabled."
+                )
+                raise RuntimeError(
+                    "Policy replacement could not be rolled back; the controller is disabled."
+                ) from restore_error
+            return False
+        finally:
+            self._policy_transaction_active = False
+
+    def _disable_policy_controller(self, reason):
+        self._policy_transaction_failed = True
+        try:
+            self._stop(reason)
+        except Exception:
+            pass
+        try:
+            self.refresh_policy_state()
+        except Exception:
+            pass
+
+    def _require_policy_controller_usable(self):
+        if self._policy_transaction_failed:
+            raise RuntimeError("The policy controller is disabled after a failed replacement.")
+        if self._policy_transaction_active:
+            raise RuntimeError("A policy replacement is still in progress.")
+
+    def refresh_policy_state(self):
+        """Refresh availability controls after an in-place policy update."""
+        if callable(self._refresh_policy_state):
+            return self._refresh_policy_state()
+        return None
+
+
+class _TeachDemonstrationHandoff:
+    """Publish bounded Teach rows and their gaps once when the round stops."""
+
+    def __init__(self):
+        self.begin_round()
+
+    def begin_round(self):
+        self._published = False
+        self.omitted_count = 0
+        self.segment_starts = []
+        self.sample_sources = []
+        self._new_segment = True
+
+    def clear_observations(self):
+        """Release the bounded observation metadata after the round stops."""
+        self.sample_sources.clear()
+        self.segment_starts.clear()
+        self.omitted_count = 0
+        self._new_segment = True
+
+    @property
+    def full(self):
+        return len(self.sample_sources) + self.omitted_count >= 2048
+
+    def observe(self, source_category):
+        if self.full:
+            raise OverflowError("Teach round reached its observation capacity")
+        if source_category is None:
+            self.omitted_count += 1
+            self._new_segment = True
+            return
+        if source_category not in SUPPLEMENT_SOURCES:
+            raise ValueError("Teach observation source is invalid")
+        if self._new_segment:
+            self.segment_starts.append(len(self.sample_sources))
+            self._new_segment = False
+        self.sample_sources.append(source_category)
+
+    @property
+    def counts(self):
+        return (len(self.sample_sources) + self.omitted_count,
+                len(self.sample_sources), self.omitted_count)
+
+    def publish(self, game, policy, callback, source_category, *, completed):
+        if (game is None or game.mode != "Teach" or self._published
+                or not callable(callback)):
+            return False
+        rows = tuple(policy.recorded_samples())
+        observed = len(self.sample_sources) + self.omitted_count
+        if observed and len(rows) != len(self.sample_sources):
+            raise ValueError("Teach rows do not match retained observations")
+        if not rows and not observed:
+            return False
+        options = {"completed": bool(completed)}
+        if observed:
+            metadata = {
+                "sample_sources": tuple(self.sample_sources),
+                "omitted_count": self.omitted_count,
+                "segment_starts": tuple(self.segment_starts),
+            }
+            try:
+                parameters = signature(callback).parameters
+            except (TypeError, ValueError):
+                parameters = {}
+            accepts_keywords = any(p.kind == Parameter.VAR_KEYWORD
+                                   for p in parameters.values())
+            options.update((key, value) for key, value in metadata.items()
+                           if accepts_keywords or key in parameters)
+            if self.omitted_count and not all(key in options for key in metadata):
+                self._published = True
+                raise ValueError("The review callback cannot preserve uncertain intervals")
+            if not rows and "omitted_count" not in options:
+                return False
+        self._published = True
+        callback(policy, rows, source_category, **options)
+        return True
+
+
+def _cleanup_then_notify(cleanup, notify):
+    """Finish stop cleanup before notifying the host; notification errors are contained."""
+    cleanup()
+    if not callable(notify):
+        return True
+    try:
+        notify()
+    except Exception:
+        return False
+    return True
+
+
+def marker_bounds(frame):
+    """Return the same half-open marker bounds used by the canvas observer."""
+    from PIL import Image, ImageChops
+
+    if frame.size != (WIDTH, HEIGHT):
+        raise ValueError("Unexpected canvas size")
+    rgb = frame.convert("RGB")
+
+    def center(color, min_width, max_width, min_height, max_height,
+               min_coverage, max_coverage):
+        target = tuple(int(color[index:index + 2], 16) for index in (1, 3, 5))
+        matches = []
+        for channel, value in zip(rgb.split(), target):
+            difference = ImageChops.difference(
+                channel, Image.new("L", rgb.size, value))
+            matches.append(difference.point(
+                [255 if sample == 0 else 0 for sample in range(256)]))
+        mask = ImageChops.darker(ImageChops.darker(matches[0], matches[1]), matches[2])
+        box = mask.getbbox()
+        if not box:
+            raise ValueError("Missing or malformed marker")
+
+        left, top, right, bottom = box
+        width, height = right - left, bottom - top
+        if (not min_width <= width <= max_width
+                or not min_height <= height <= max_height):
+            raise ValueError("Malformed marker")
+
+        region = mask.crop(box).load()
+        pixels = {
+            (x, y)
+            for y in range(height)
+            for x in range(width)
+            if region[x, y]
+        }
+        pending = [pixels.pop()]
+        component_size = 1
+        while pending:
+            x, y = pending.pop()
+            for neighbor_y in range(max(0, y - 1), min(height, y + 2)):
+                for neighbor_x in range(max(0, x - 1), min(width, x + 2)):
+                    neighbor = (neighbor_x, neighbor_y)
+                    if neighbor in pixels:
+                        pixels.remove(neighbor)
+                        pending.append(neighbor)
+                        component_size += 1
+        if pixels:
+            raise ValueError("Ambiguous or disconnected marker")
+
+        coverage = component_size / (width * height)
+        if not min_coverage <= coverage <= max_coverage:
+            raise ValueError("Malformed marker")
+        return left, top, right, bottom
+
+    return (center(SIGNAL, 14, 22, 14, 22, 0.5, 0.9),
+            center(PAD, 60, 68, 8, 14, 0.75, 1.0))
+
+
+def _marker_centers(frame):
+    """Return marker centers from one canvas image without retaining its pixels."""
+    signal, paddle = marker_bounds(frame)
+    return ((signal[0] + signal[2]) / 2, (signal[1] + signal[3]) / 2,
+            (paddle[0] + paddle[2]) / 2, (paddle[1] + paddle[3]) / 2)
+
+
+def observe(frame):
+    """Return the visible signal-to-paddle offset from one canvas image."""
+    signal_x, signal_y, paddle_x, paddle_y = _marker_centers(frame)
+    return signal_x - paddle_x, max(0, paddle_y - signal_y)
+
+
+def choose_action(distance):
+    return 1 if distance > 9 else -1 if distance < -9 else 0
+
+
+class UnsupportedImitationAction(RuntimeError):
+    """Raised when a model has no evidence-backed action for the observed state."""
+
+
+def resolve_imitation_action(policy, dx, dy, timestamp=None):
+    """Require supported evidence and preserve explicit neutral or continuous actions."""
+    temporal_observe = getattr(policy, "observe", None)
+    predict = getattr(policy, "predict", None)
+    reason = None
+    if callable(temporal_observe) and not callable(predict):
+        if timestamp is None:
+            raise UnsupportedImitationAction(
+                "Imitate stopped: this temporal policy requires sequential observations."
+            )
+        action = temporal_observe(timestamp, dx, dy)
+    else:
+        explain = getattr(policy, "predict_supported_with_reason", None)
+        if callable(explain):
+            action, reason = explain(dx, dy)
+        else:
+            supported_predict = getattr(policy, "predict_supported", None)
+            action = (supported_predict(dx, dy) if callable(supported_predict)
+                      else predict(dx, dy) if callable(predict) else None)
+    if action is None:
+        guidance = {
+            "untrained": "The selected strategy has not been trained.",
+            "insufficient_support": "There are too few nearby examples for this observation.",
+            "conflicting_actions": "Nearby examples suggest conflicting actions.",
+        }.get(reason, "The selected strategy has no evidence for this observation.")
+        raise UnsupportedImitationAction(
+            "Imitate stopped: the selected model has no supported action for this observation. "
+            f"{guidance} Return to Teach to record relevant examples. "
+            "Unknown is not treated as neutral."
+        )
+    if (type(action) not in (int, float) or not isfinite(action)
+            or not -1 <= action <= 1):
+        raise UnsupportedImitationAction("Imitate stopped: the model returned an invalid action.")
+    return action
+
+
+def input_source_category(sources):
+    """Classify selected Teach input without retaining a device identity."""
+    try:
+        selected = frozenset(sources)
+    except TypeError as error:
+        raise ValueError("Input sources must be iterable") from error
+    keyboard = {"Keyboard"}
+    pointer = {"Mouse / touchpad pointer", "Touchscreen", "Stylus / pen"}
+    controller = {
+        "Game controller", "Steering wheel", "Accelerator pedal", "Brake pedal",
+        "Clutch pedal", "Gear shifter", "Flight stick", "Throttle lever",
+        "Rudder pedals", "Arcade stick",
+    }
+    if any(type(source) is not str for source in selected):
+        raise ValueError("Input source labels must be text")
+    families = set()
+    if selected & keyboard:
+        families.add("manual_keyboard")
+    if selected & pointer:
+        families.add("manual_pointer")
+    if selected & controller:
+        families.add("manual_game_controller")
+    if selected - keyboard - pointer - controller:
+        return "unknown"
+    if not families:
+        return "unknown"
+    return next(iter(families)) if len(families) == 1 else "mixed"
+
+
+def _control_contributor_sources(source_values):
+    """Select active input sources, or all valid neutral sources when idle."""
+    try:
+        pairs = tuple(source_values)
+    except TypeError as error:
+        raise ValueError("Control source values must be iterable") from error
+    for pair in pairs:
+        if (type(pair) not in (tuple, list) or len(pair) != 2
+                or type(pair[0]) is not str
+                or type(pair[1]) not in (int, float)
+                or not isfinite(pair[1]) or not -1 <= pair[1] <= 1):
+            raise ValueError("Control source values are invalid")
+    active = frozenset(source for source, value in pairs if value != 0)
+    sources = active or frozenset(source for source, _value in pairs)
+    return sources, active
+
+
+def _supplement_source_category(sources):
+    """Mark simultaneous contributing source types as mixed, even within one family."""
+    try:
+        selected = frozenset(sources)
+    except TypeError as error:
+        raise ValueError("Input sources must be iterable") from error
+    category = input_source_category(selected)
+    if category == "unknown":
+        return category
+    return "mixed" if len(selected) > 1 else category
+
+
+def _selected_continuous_values(values, enabled, unavailable, *, active, has_control):
+    """Include explicit idle values for available selected pointer sources."""
+    values = list(values)
+    if active and has_control:
+        present = {source for source, _value in values}
+        idle = set(enabled).intersection(
+            (SOURCE_SHARED_POINTER, SOURCE_TOUCHSCREEN, SOURCE_STYLUS)
+        ) - set(unavailable) - present
+        values.extend((source, 0.0) for source in sorted(idle))
+    return tuple(values)
+
+
+def _continuous_input_evidence(source_values, *, pointer_conflict=False):
+    """Keep only direction bits and whether a continuous source was observed."""
+    if type(pointer_conflict) is not bool:
+        raise ValueError("Pointer conflict evidence is invalid")
+    directions = 3 if pointer_conflict else 0
+    present = False
+    for source, value in source_values:
+        if source == "Keyboard":
+            continue
+        if not _is_finite_number(value) or not -1 <= value <= 1:
+            raise ValueError("Continuous input evidence is invalid")
+        present = True
+        directions |= 1 if value < 0 else 2 if value > 0 else 0
+    return directions, present
+
+
+def _teach_sample_label(aligned, control, sources, active_sources,
+                        continuous_directions, continuous_present, start_directions,
+                        continuous_overlap=False):
+    """Return a typed label and source only when this observation is supported."""
+    if aligned.ambiguous_short_press_interval_skipped or not sources:
+        return None
+    keyboard_direction = 1 if aligned.action < 0 else 2 if aligned.action > 0 else 0
+    opposite = 2 if keyboard_direction == 1 else 1 if keyboard_direction == 2 else 0
+    if continuous_overlap or (opposite and continuous_directions & opposite):
+        return None
+    continuous_active = bool(set(active_sources) - {"Keyboard"})
+    if continuous_active:
+        if control is None or not _is_finite_number(control) or control == 0:
+            return None
+        contributors = set(sources)
+        if keyboard_direction:
+            contributors.add("Keyboard")
+        category = _supplement_source_category(contributors)
+        return None if category == "unknown" else (float(control), category)
+    if continuous_directions and not start_directions:
+        return None
+    if keyboard_direction:
+        return aligned.action, "manual_keyboard"
+    category = _supplement_source_category(sources)
+    if category == "unknown":
+        return None
+    if continuous_present and set(sources) - {"Keyboard"}:
+        return 0.0, category
+    if "Keyboard" in sources:
+        return 0, "manual_keyboard"
+    return None
+
+
+def format_teach_sampling_status(observations, retained, omitted):
+    """Describe capture and training counts without exposing input events."""
+    return (f"Observed {observations} frames. Kept {retained} learning rows. "
+            f"Skipped {omitted} uncertain intervals.")
+
+
+def _advance_teach_step(game, label, aligned_control, elapsed):
+    """Advance once using the captured label or the selected control at capture."""
+    action = label[0] if label is not None else (
+        aligned_control if aligned_control is not None else 0
+    )
+    game.advance(action, elapsed)
+
+
+def _supplement_action(continuous_control, keyboard_action, *, short_press=False):
+    """Keep continuous values exact; use a keyboard tap only from confirmed neutral."""
+    if continuous_control is None:
+        return keyboard_action
+    if continuous_control != 0:
+        return continuous_control
+    if short_press and keyboard_action in (-1, 1):
+        return float(keyboard_action)
+    return 0.0
+
+
+def _has_unopposed_keyboard_tap(taps, action, previous_capture, captured_at,
+                               control_history):
+    """Accept a completed physical key tap only when no other source was active."""
+    if action not in (-1, 1):
+        return False
+    expected_key = "Right" if action == 1 else "Left"
+    for pressed_at, released_at, key in taps:
+        if key != expected_key or released_at > captured_at:
+            continue
+        if previous_capture is not None and pressed_at <= previous_capture:
+            continue
+        active = control_history.active_sources_between(pressed_at, captured_at)
+        if not (active - {"Keyboard"}):
+            return True
+    return False
+
+
+def requires_strategy_aware_import(candidate):
+    """Keep v5 strategy and row provenance intact in the strategy-aware main app."""
+    return (
+        type(getattr(candidate, "package_version", None)) is int
+        and candidate.package_version >= 5
+        and hasattr(candidate, "model")
+        and hasattr(candidate, "temporal_model")
+        and hasattr(candidate, "sample_sources")
+    )
+
+
+def imitation_policy_description(policy):
+    """Describe the selected strategy and the evidence needed to start it."""
+    name = getattr(policy, "strategy_name", None)
+    if type(name) is not str or not name:
+        name = "PlayStyle nearest-neighbor"
+    if getattr(policy, "ready", False):
+        return (f"{name} is ready for in-app imitation. Choose Start Imitate to begin. "
+                "The round score measures catches. A prediction can still stop when examples do not support it.")
+    if getattr(policy, "strategy_name", None):
+        return (f"{name} has no available compatible model. Load a compatible learning ZIP "
+                "or choose a strategy explicitly. The app selects no other strategy automatically.")
+    count = getattr(policy, "sample_count", 0)
+    minimum = getattr(policy, "MIN_SAMPLES", 12)
+    if type(count) is int and type(minimum) is int and count < minimum:
+        return (f"{name} is untrained. {count} of at least {minimum} examples are recorded. "
+                "Return to Teach and complete a round with varied actions.")
+    samples = getattr(policy, "recorded_samples", None)
+    if callable(samples) and len({row[3] for row in samples()}) < 2:
+        return (f"{name} needs at least two different actions. "
+                "Return to Teach and complete a round with varied actions.")
+    return (f"{name} has no trained model yet. Complete a varied Teach round "
+            "or load a learning ZIP.")
+
+
+def embedded_learning_guide(mode):
+    """Return instructions for the existing in-app learning pages."""
+    if mode == "Teach":
+        return (
+            "Start Teach asks before replacing an existing in-memory demonstration. "
+            "Complete the round to train PlayStyle. The score shows catches for the round. "
+            "Start supplementary Teach… keeps the current model until you review and confirm the whole round. "
+            "Pending examples stay out of the model until confirmation. In Learning data, select the "
+            "learning ZIP and choose Export selected… before closing the app to keep a local copy."
+        )
+    if mode == "Imitation":
+        return ("Imitate uses the selected strategy on the in-app canvas. "
+                "Pending supplementary examples do not change the model until confirmed. "
+                "Return to Teach for more examples or open Learning data to load or export a ZIP.")
+    raise ValueError("Unsupported embedded learning page")
+
+
+def embedded_learning_links(mode):
+    """Return navigation labels and page IDs without starting an operation."""
+    if mode == "Teach":
+        return (("Open Imitate", "imitate"), ("Open Learning data", "learning_data"))
+    if mode == "Imitation":
+        return (("Open Teach", "teach"), ("Open Learning data", "learning_data"))
+    raise ValueError("Unsupported embedded learning page")
+
+
+@dataclass(frozen=True)
+class SignalObservation:
+    """One pixel-derived state and its bounded temporal motion estimate."""
+
+    captured_at: float
+    dx: float
+    dy: float
+    signal_x: float
+    signal_y: float
+    paddle_x: float
+    signal_velocity_x: float
+    signal_velocity_y: float
+    paddle_velocity_x: float
+    relative_velocity_x: float
+    event: str
+
+
+class SignalCatchSession:
+    """Keep only a short in-memory history for an explicitly started canvas run."""
+
+    HISTORY_CAPACITY = 8
+    CONTACT_GAP = RADIUS + 5.5
+    CONTACT_WINDOW = 40.0
+    RESET_RISE = 80.0
+    CONTROL_LOOKAHEAD = 0.05
+
+    def __init__(self):
+        self._history = deque(maxlen=self.HISTORY_CAPACITY)
+        self._active = False
+
+    @property
+    def active(self):
+        return self._active
+
+    @property
+    def memory_size(self):
+        return len(self._history)
+
+    @property
+    def latest(self):
+        return self._history[-1] if self._history else None
+
+    def activate(self):
+        self.clear()
+        self._active = True
+
+    def clear(self):
+        self._history.clear()
+        self._active = False
+
+    def observe(self, frame, captured_at):
+        if not self._active:
+            raise RuntimeError("Start a Signal Catch mode before observing its canvas")
+        if type(captured_at) not in (int, float) or not isfinite(captured_at):
+            self.clear()
+            raise ValueError("Invalid canvas observation timestamp")
+
+        previous = self.latest
+        if previous is not None:
+            elapsed = captured_at - previous.captured_at
+            if elapsed <= 0 or elapsed > MAX_FRAME_GAP:
+                self.clear()
+                raise ValueError("Canvas observation expired; start a new round")
+
+        try:
+            signal_x, signal_y, paddle_x, paddle_y = _marker_centers(frame)
+        except Exception:
+            self.clear()
+            raise
+
+        dx = signal_x - paddle_x
+        dy = max(0, paddle_y - signal_y)
+        signal_velocity_x = 0.0
+        signal_velocity_y = 0.0
+        paddle_velocity_x = 0.0
+        relative_velocity_x = 0.0
+        event = "tracking-started"
+
+        if previous is not None:
+            elapsed = captured_at - previous.captured_at
+            reset = dy > previous.dy + self.RESET_RISE
+            if not reset:
+                signal_velocity_x = (signal_x - previous.signal_x) / elapsed
+                signal_velocity_y = (signal_y - previous.signal_y) / elapsed
+            paddle_velocity_x = (paddle_x - previous.paddle_x) / elapsed
+            relative_velocity_x = signal_velocity_x - paddle_velocity_x
+
+            if reset:
+                if previous.dy <= self.CONTACT_WINDOW:
+                    event = (
+                        "catch-estimated"
+                        if abs(previous.dx) <= HALF + 10
+                        else "miss-estimated"
+                    )
+                else:
+                    event = "signal-reset"
+            elif signal_y > previous.signal_y:
+                event = "signal-falling"
+            elif abs(paddle_velocity_x) > 1:
+                event = "paddle-moving"
+            else:
+                event = "tracking"
+
+        observation = SignalObservation(
+            captured_at=captured_at,
+            dx=dx,
+            dy=dy,
+            signal_x=signal_x,
+            signal_y=signal_y,
+            paddle_x=paddle_x,
+            signal_velocity_x=signal_velocity_x,
+            signal_velocity_y=signal_velocity_y,
+            paddle_velocity_x=paddle_velocity_x,
+            relative_velocity_x=relative_velocity_x,
+            event=event,
+        )
+        self._history.append(observation)
+        return observation
+
+    def control_error(self, observation):
+        if not self._active or self.latest is not observation:
+            raise RuntimeError("A current active canvas observation is required")
+        if self.memory_size < 2:
+            return observation.dx
+
+        seconds_to_contact = max(
+            0.0,
+            (observation.dy - self.CONTACT_GAP)
+            / max(1.0, observation.signal_velocity_y),
+        )
+        lookahead = min(seconds_to_contact, self.CONTROL_LOOKAHEAD)
+        return observation.dx + observation.relative_velocity_x * lookahead
+
+
+class CanvasCaptureWorker:
+    """Capture only a requested canvas handle without blocking the Tk event loop."""
+
+    def __init__(self, capture=None):
+        self._capture = capture or self._capture_window
+        self._requests = Queue(maxsize=1)
+        self._results = Queue(maxsize=1)
+        self._lock = Lock()
+        self._thread = None
+        self._generation = 0
+        self._busy = False
+
+    @staticmethod
+    def _capture_window(window_handle):
+        from PIL import ImageGrab
+
+        return ImageGrab.grab(window=window_handle)
+
+    @staticmethod
+    def _close_frame(frame):
+        close = getattr(frame, "close", None)
+        if callable(close):
+            close()
+
+    def request(self, window_handle):
+        with self._lock:
+            if self._busy:
+                return False
+            self._busy = True
+            generation = self._generation
+            if self._thread is None:
+                self._thread = Thread(target=self._run, daemon=True)
+                try:
+                    self._thread.start()
+                except Exception:
+                    self._busy = False
+                    self._thread = None
+                    raise
+            try:
+                self._requests.put_nowait((generation, window_handle))
+            except Full:
+                self._busy = False
+                return False
+            return True
+
+    @property
+    def generation(self):
+        with self._lock:
+            return self._generation
+
+    @property
+    def busy(self):
+        with self._lock:
+            return self._busy
+
+    def poll(self):
+        try:
+            return self._results.get_nowait()
+        except Empty:
+            return None
+
+    def invalidate(self):
+        with self._lock:
+            self._generation += 1
+            while True:
+                try:
+                    result = self._results.get_nowait()
+                except Empty:
+                    break
+                self._close_frame(result[1])
+
+    def _run(self):
+        while True:
+            generation, window_handle = self._requests.get()
+            with self._lock:
+                current = generation == self._generation
+                if not current:
+                    self._busy = False
+            if not current:
+                continue
+
+            frame = None
+            error = None
+            try:
+                frame = self._capture(window_handle)
+            except Exception as caught:
+                error = f"{type(caught).__name__}: {caught}"
+            captured_at = time.monotonic()
+
+            discard = False
+            with self._lock:
+                self._busy = False
+                if generation != self._generation:
+                    discard = True
+                else:
+                    try:
+                        self._results.put_nowait(
+                            (generation, frame, captured_at, error)
+                        )
+                    except Full:
+                        discard = True
+            if discard:
+                self._close_frame(frame)
+
+
+@dataclass
+class Round:
+    mode: str
+    x: float = WIDTH / 2
+    y: float = 18
+    drops: int = 0
+    catches: int = 0
+    seconds: float = 0
+    travel_px: float = 0
+    reversals: int = 0
+    last_direction: int = 0
+
+    def advance(self, action, dt):
+        if (self.drops == len(COURSE) or type(action) not in (int, float)
+                or not isfinite(action) or not -1 <= action <= 1 or not 0 < dt <= 0.1):
+            raise ValueError("Invalid step")
+        self.seconds += dt
+        old = self.x
+        self.x = min(WIDTH - HALF, max(HALF, old + action * 360 * dt))
+        self.travel_px += abs(self.x - old)
+        if self.x != old:
+            direction = 1 if action > 0 else -1
+            self.reversals += int(self.last_direction == -direction)
+            self.last_direction = direction
+        self.y += (156 + self.drops * 9) * dt
+        if self.y + RADIUS >= PAD_Y:
+            self.catches += int(abs(COURSE[self.drops] - self.x) <= HALF)
+            self.drops += 1
+            self.y = 18
+
+
+def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
+         quality_changed=None, demonstration_changed=None, supplement_finished=None,
+         navigate_to_page=None):
+    import tkinter as tk
+    from tkinter import messagebox, ttk
+    from shadowplayer_worker.learning.play_style import PlayStyle
+    from shadowplayer_worker.devices.human_input import HumanInputTimeline, format_quality_summary
+    from shadowplayer_worker.devices.input_devices import (
+        AxisCalibration, InputDeviceSession, JOYSTICK_AXES, JOYSTICK_SOURCES,
+        JoystickBinding, SOURCE_KEYBOARD, SOURCE_SHARED_POINTER,
+        SOURCE_STYLUS, SOURCE_TOUCHSCREEN, SUPPORTED_SOURCES,
+        TimedControlHistory, Win32CanvasPointerBridge, combine_controls,
+    )
+
+    if parent is None and embedded_mode is not None:
+        raise ValueError("An embedded mode requires its parent frame")
+    if parent is not None and embedded_mode not in EMBEDDED_MODES:
+        raise ValueError("An embedded Teach or Imitation page requires its parent frame")
+    policy = policy if policy is not None else PlayStyle()
+    standalone = parent is None
+    root = tk.Tk() if standalone else parent.winfo_toplevel()
+    def start_embedded_play():
+        try:
+            return controller.start()
+        except RuntimeError:
+            status.set("This controller is disabled because its policy could not be restored safely.")
+            refresh_embedded_start_button()
+            return False
+
+    if standalone:
+        root.title("ShadowPlayer  /  Signal Catch")
+        root.resizable(False, False)
+        root.configure(bg="#101c28")
+        surface = root
+    else:
+        surface = tk.Frame(parent, bg="#101c28", padx=20, pady=18)
+        surface.pack(fill="both", expand=True)
+    mode_title = ("Signal Catch" if standalone else
+                  "Teach · Signal Catch" if embedded_mode == "Teach" else "Imitate · Signal Catch")
+    mode_heading = tk.StringVar(value=mode_title)
+    tk.Label(surface, textvariable=mode_heading, fg="white", bg="#101c28",
+             font=("Segoe UI", 16, "bold"), pady=8).pack(anchor="w")
+    status = tk.StringVar(value="Catch the gold signals  •  Choose a mode")
+    if embedded_mode == "Teach":
+        status.set("Ready to choose a Teach round on the in-app canvas.")
+    elif embedded_mode == "Imitation":
+        status.set("Choose Start Imitate when the selected strategy is ready.")
+    tk.Label(surface, textvariable=status, fg="white", bg="#101c28",
+             font=("Segoe UI", 11, "bold"), pady=8, wraplength=950, justify="left").pack(anchor="w")
+    guidance_status = None
+    if not standalone:
+        guidance_status = tk.StringVar(value=(
+            embedded_learning_guide(embedded_mode) if embedded_mode == "Teach"
+            else imitation_policy_description(policy) + "\n" + embedded_learning_guide(embedded_mode)
+        ))
+    canvas = tk.Canvas(surface, width=WIDTH, height=HEIGHT, bg="#08121e",
+                       highlightthickness=0, bd=0)
+    canvas.pack(anchor="w", pady=(4, 0))
+    for x in range(0, WIDTH, 40):
+        canvas.create_line(x, 0, x, HEIGHT, fill="#132638")
+    for y in range(0, HEIGHT, 40):
+        canvas.create_line(0, y, WIDTH, y, fill="#132638")
+    canvas.create_line(0, PAD_Y, WIDTH, PAD_Y, fill="#376071", dash=(4, 6))
+    pad = canvas.create_rectangle(208, PAD_Y, 272, PAD_Y + 11, fill=PAD, outline="")
+    orb = canvas.create_oval(71, 9, 89, 27, fill=SIGNAL, outline="")
+    controls = tk.Frame(surface, bg="#101c28")
+    controls.pack(pady=8)
+    game = None
+    teach_handoff = _TeachDemonstrationHandoff()
+    supplement_round = None
+    pending = None
+    previous = 0.0
+    session = None
+    input_timeline = HumanInputTimeline()
+    input_session = InputDeviceSession()
+    capture_worker = CanvasCaptureWorker()
+    capture_requested_at = None
+    keys = set()
+    keyboard_keys = set()
+    scores = {}
+    results = tk.StringVar()
+    quality_status = tk.StringVar(value=format_quality_summary(getattr(policy, "teach_quality", None)))
+    controller = None
+    embedded_start_button = None
+    input_status = tk.StringVar(
+        value="Keyboard arrows are available. Additional device inputs are off."
+    )
+    latest_device_control = None
+    last_device_poll_at = 0.0
+    timed_controls = TimedControlHistory()
+
+    def canvas_has_focus():
+        try:
+            return root.focus_get() is canvas
+        except tk.TclError:
+            return False
+
+    def current_continuous_values():
+        return _selected_continuous_values(
+            input_session.last_control_values, input_session.enabled_sources,
+            input_session.unavailable_sources, active=input_session.active,
+            has_control=latest_device_control is not None,
+        )
+
+    def current_teach_state():
+        keyboard = (int("Right" in keys) - int("Left" in keys)
+                    if input_session.keyboard_enabled else 0)
+        source_values = []
+        if input_session.keyboard_enabled:
+            source_values.append((SOURCE_KEYBOARD, keyboard))
+        source_values.extend(input_session.last_control_values if input_session.keyboard_enabled
+                             else current_continuous_values())
+        sources, active_sources = _control_contributor_sources(source_values)
+        if latest_device_control is None:
+            return keyboard, sources, active_sources
+        return combine_controls((keyboard, latest_device_control)), sources, active_sources
+
+    def current_teach_control():
+        return current_teach_state()[0]
+
+    def sync_teach_input(control, timestamp, sources=None, active_sources=None):
+        if sources is None or active_sources is None:
+            _control, current_sources, current_active = current_teach_state()
+            if sources is None:
+                sources = current_sources
+            if active_sources is None:
+                active_sources = current_active
+        directions, present = _continuous_input_evidence(
+            current_continuous_values(), pointer_conflict=input_session.last_pointer_conflict,
+        )
+        timed_controls.record(
+            timestamp, control, sources, active_sources=active_sources,
+            continuous_directions=directions, continuous_present=present,
+        )
+
+    def receive_supplement_pointer(event):
+        nonlocal latest_device_control
+        previous_revision = input_session.pointer_revision
+        input_session.receive_pointer(event)
+        if (input_session.pointer_revision != previous_revision
+                and game is not None
+                and game.mode == "Teach"):
+            latest_device_control = input_session.last_control_value
+            control, sources, active_sources = current_teach_state()
+            sync_teach_input(
+                control, input_session.last_control_at, sources, active_sources,
+            )
+
+    def record_canvas_motion(event):
+        nonlocal latest_device_control
+        previous_revision = input_session.pointer_revision
+        input_session.record_shared_pointer(event.x, event.y)
+        if (input_session.pointer_revision != previous_revision
+                and game is not None
+                and game.mode == "Teach"):
+            latest_device_control = input_session.last_control_value
+            control, sources, active_sources = current_teach_state()
+            sync_teach_input(
+                control, input_session.last_control_at, sources, active_sources,
+            )
+
+    if embedded_mode == "Teach":
+        input_session.pointer_bridge = Win32CanvasPointerBridge(
+            receive_supplement_pointer, canvas_has_focus,
+            lambda: input_session.enabled_sources,
+        )
+
+    def open_input_settings():
+        if embedded_mode != "Teach":
+            return
+        stop("Teach paused while input settings are open.")
+        dialog = tk.Toplevel(root)
+        dialog.title("Teach input devices · this session only")
+        dialog.geometry("1280x730")
+        dialog.minsize(960, 620)
+        dialog.transient(root)
+        dialog.grab_set()
+        content = ttk.Frame(dialog, padding=14)
+        content.pack(fill="both", expand=True)
+        ttk.Label(content, text="Explicitly selected inputs are read only while Teach is running and its Signal Catch canvas has focus.",
+                  wraplength=1100, justify="left").pack(anchor="w", pady=(0, 8))
+        ttk.Label(content, text="Settings stay in memory for this app session. Device names and identifiers are not stored.",
+                  wraplength=1100, justify="left").pack(anchor="w", pady=(0, 10))
+
+        source_frame = ttk.LabelFrame(content, text="Input sources", padding=8)
+        source_frame.pack(fill="x", pady=(0, 10))
+        source_vars = {}
+        for index, source in enumerate(SUPPORTED_SOURCES):
+            variable = tk.BooleanVar(master=dialog, value=source in input_session.enabled_sources)
+            source_vars[source] = variable
+            ttk.Checkbutton(source_frame, text=source, variable=variable).grid(
+                row=index // 4, column=index % 4, sticky="w", padx=6, pady=2,
+            )
+        ttk.Label(source_frame, text="Touchpad cursor movement may be indistinguishable from a mouse. Windows 11 PT_TOUCHPAD support is used only if available.",
+                  wraplength=1080, justify="left").grid(
+            row=(len(SUPPORTED_SOURCES) + 3) // 4, column=0, columnspan=4,
+            sticky="w", padx=6, pady=(7, 0),
+        )
+
+        mapping_frame = ttk.LabelFrame(content, text="WinMM slot and control mapping", padding=8)
+        mapping_frame.pack(fill="both", expand=True)
+        ttk.Label(mapping_frame, text="Each row maps one selected joystick slot to horizontal practice control. Calibrate min/center/max, dead zone, inversion, buttons and POV. For accelerator, brake, clutch or other one-way pedals, select Unipolar and choose whether rest is at min or max.",
+                  wraplength=1080, justify="left").pack(anchor="w", pady=(0, 8))
+        table = ttk.Frame(mapping_frame)
+        table.pack(fill="both", expand=True)
+        headings = ("Source", "Slot", "Axis", "Min", "Center", "Max", "Dead zone", "Invert", "Left button", "Right button", "Unipolar", "Zero at max", "POV")
+        widths = (20, 6, 7, 8, 8, 8, 9, 7, 11, 12, 8, 11, 6)
+        for column, (heading, width) in enumerate(zip(headings, widths)):
+            ttk.Label(table, text=heading, width=width, anchor="w").grid(
+                row=0, column=column, sticky="w", padx=2, pady=(0, 4),
+            )
+        binding_vars = {}
+
+        def entry(parent, variable, width=7):
+            return ttk.Entry(parent, textvariable=variable, width=width)
+
+        for row, source in enumerate(JOYSTICK_SOURCES, 1):
+            binding = input_session.bindings[source]
+            values = {
+                "slot": tk.StringVar(master=dialog, value=str(binding.slot)),
+                "axis": tk.StringVar(master=dialog, value=binding.axis or "None"),
+                "minimum": tk.StringVar(master=dialog, value=str(binding.calibration.minimum)),
+                "center": tk.StringVar(master=dialog, value=str(binding.calibration.center)),
+                "maximum": tk.StringVar(master=dialog, value=str(binding.calibration.maximum)),
+                "deadzone": tk.StringVar(master=dialog, value=f"{binding.calibration.deadzone:.2f}"),
+                "inverted": tk.BooleanVar(master=dialog, value=binding.calibration.inverted),
+                "unipolar": tk.BooleanVar(master=dialog, value=binding.calibration.unipolar),
+                "zero_at_max": tk.BooleanVar(master=dialog, value=binding.calibration.zero_at_max),
+                "left": tk.StringVar(master=dialog, value="off" if binding.left_button is None else str(binding.left_button)),
+                "right": tk.StringVar(master=dialog, value="off" if binding.right_button is None else str(binding.right_button)),
+                "pov": tk.BooleanVar(master=dialog, value=binding.use_pov),
+            }
+            binding_vars[source] = values
+            ttk.Label(table, text=source, width=widths[0]).grid(row=row, column=0, sticky="w", padx=2, pady=2)
+            ttk.Spinbox(table, from_=0, to=15, textvariable=values["slot"], width=widths[1]).grid(row=row, column=1, padx=2)
+            ttk.Combobox(table, values=("None", *JOYSTICK_AXES), state="readonly",
+                         textvariable=values["axis"], width=widths[2] - 1).grid(row=row, column=2, padx=2)
+            for column, name in enumerate(("minimum", "center", "maximum"), 3):
+                entry(table, values[name], widths[column] - 1).grid(row=row, column=column, padx=2)
+            entry(table, values["deadzone"], widths[6] - 1).grid(row=row, column=6, padx=2)
+            ttk.Checkbutton(table, variable=values["inverted"]).grid(row=row, column=7, padx=2)
+            entry(table, values["left"], widths[8] - 1).grid(row=row, column=8, padx=2)
+            entry(table, values["right"], widths[9] - 1).grid(row=row, column=9, padx=2)
+            ttk.Checkbutton(table, variable=values["unipolar"]).grid(row=row, column=10, padx=2)
+            ttk.Checkbutton(table, variable=values["zero_at_max"]).grid(row=row, column=11, padx=2)
+            ttk.Checkbutton(table, variable=values["pov"]).grid(row=row, column=12, padx=2)
+
+        footer = ttk.Frame(content)
+        footer.pack(fill="x", pady=(10, 0))
+        ttk.Label(footer, textvariable=input_status, wraplength=850, justify="left").pack(side="left", fill="x", expand=True)
+
+        def parse_button(value):
+            value = value.get().strip().lower()
+            if value in ("", "off", "none"):
+                return None
+            result = int(value)
+            if not 0 <= result < 32:
+                raise ValueError("Button mappings must be off or 0–31")
+            return result
+
+        def apply_settings():
+            try:
+                selected = {source for source, variable in source_vars.items() if variable.get()}
+                if not selected:
+                    raise ValueError("Select at least one input source before applying Teach settings")
+                bindings = {}
+                for source, values in binding_vars.items():
+                    calibration = AxisCalibration(
+                        int(values["minimum"].get()), int(values["center"].get()),
+                        int(values["maximum"].get()), float(values["deadzone"].get()),
+                        bool(values["inverted"].get()), bool(values["unipolar"].get()),
+                        bool(values["zero_at_max"].get()),
+                    )
+                    axis = values["axis"].get()
+                    if axis == "None":
+                        axis = None
+                    bindings[source] = JoystickBinding(
+                        source=source, slot=int(values["slot"].get()), axis=axis,
+                        calibration=calibration,
+                        left_button=parse_button(values["left"]),
+                        right_button=parse_button(values["right"]),
+                        use_pov=bool(values["pov"].get()),
+                    )
+                input_session.configure(selected, bindings)
+                input_status.set(
+                    "Saved in memory only. Start Teach to enable selected sources; reads stop when its canvas loses focus."
+                    if selected - {SOURCE_KEYBOARD} else
+                    "Keyboard only. Additional device inputs are off."
+                )
+                dialog.destroy()
+            except (ValueError, TypeError, tk.TclError) as error:
+                messagebox.showerror("Invalid input mapping", str(error), parent=dialog)
+
+        ttk.Button(footer, text="Apply", command=apply_settings).pack(side="right", padx=(8, 0))
+        ttk.Button(footer, text="Cancel", command=dialog.destroy).pack(side="right")
+        dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
+
+    def publish_quality(summary, *, sampling=None):
+        policy.teach_quality = summary
+        quality_status.set(
+            format_teach_sampling_status(*sampling) if sampling is not None
+            else format_quality_summary(summary)
+        )
+        if quality_changed is not None:
+            quality_changed(summary)
+
+    def stop(reason, *, teach_round_completed=False, supplement_reason=None):
+        nonlocal game, pending, session, capture_requested_at, latest_device_control, last_device_poll_at
+        stopped_game = game
+        teach_game = stopped_game if getattr(stopped_game, "mode", None) == "Teach" else None
+        teach_policy = policy
+        finishing_supplement = supplement_round
+        supplement_outcome = None
+        if finishing_supplement is not None:
+            outcome_reason = supplement_reason or _supplement_stop_reason(reason)
+            summary = input_timeline.quality_summary
+            if summary.get("observations") != len(finishing_supplement.rows):
+                summary = ()
+            try:
+                supplement_outcome = finishing_supplement.outcome(
+                    outcome_reason, summary,
+                )
+            except (ImportError, TypeError, ValueError, RuntimeError) as error:
+                print(f"Signal Catch supplement outcome rejected: {error}", file=sys.stderr)
+                outcome_reason = "invalid"
+                supplement_outcome = finishing_supplement.outcome(outcome_reason)
+        try:
+            teach_source = input_source_category(input_session.enabled_sources)
+        except Exception:
+            teach_source = "unknown"
+
+        def finish_stop():
+            nonlocal game, pending, session, capture_requested_at, supplement_round
+            nonlocal latest_device_control, last_device_poll_at
+            if pending is not None:
+                try:
+                    root.after_cancel(pending)
+                except tk.TclError:
+                    pass
+                pending = None
+            try:
+                capture_worker.invalidate()
+            except Exception as error:
+                print(f"Signal Catch capture cleanup failed: {error}", file=sys.stderr)
+            capture_requested_at = None
+            keys.clear()
+            keyboard_keys.clear()
+            latest_device_control = None
+            last_device_poll_at = 0.0
+            try:
+                input_session.stop()
+            except Exception as error:
+                print(f"Signal Catch input release failed: {error}", file=sys.stderr)
+            if session is not None:
+                try:
+                    session.clear()
+                except Exception as error:
+                    print(f"Signal Catch observation cleanup failed: {error}", file=sys.stderr)
+                session = None
+            try:
+                input_timeline.clear()
+                timed_controls.clear()
+                if finishing_supplement is None:
+                    if stopped_game is not None:
+                        reset_policy = getattr(policy, "reset", None)
+                        if callable(reset_policy):
+                            reset_policy()
+            except Exception as error:
+                print(f"Signal Catch transient state cleanup failed: {error}", file=sys.stderr)
+            if finishing_supplement is not None:
+                finishing_supplement.clear()
+                if supplement_round is finishing_supplement:
+                    supplement_round = None
+            if embedded_mode == "Teach":
+                try:
+                    input_status.set("Inputs released. Selected sources are idle until a focused Teach round starts.")
+                except tk.TclError:
+                    pass
+            if game is not None or finishing_supplement is not None:
+                try:
+                    status.set(reason)
+                except tk.TclError:
+                    pass
+            game = None
+
+        notify = (
+            (lambda: supplement_finished(supplement_outcome))
+            if finishing_supplement is not None and callable(supplement_finished)
+            else lambda: teach_handoff.publish(
+                teach_game, teach_policy, demonstration_changed, teach_source,
+                completed=bool(teach_round_completed),
+            )
+        )
+        notification_ok = _cleanup_then_notify(finish_stop, notify)
+        teach_handoff.clear_observations()
+        if not notification_ok:
+            try:
+                if finishing_supplement is not None:
+                    status.set(f"{reason} The supplement result callback failed; the active model was kept.")
+                else:
+                    status.set(
+                        f"{reason} Recorded Teach rows remain in memory, but the review list could not refresh. "
+                        "The notification did not change the in-memory policy."
+                    )
+            except tk.TclError:
+                pass
+
+    def draw():
+        x, y = COURSE[game.drops], game.y
+        canvas.coords(orb, x - RADIUS, y - RADIUS, x + RADIUS, y + RADIUS)
+        canvas.coords(pad, game.x - HALF, PAD_Y, game.x + HALF, PAD_Y + 11)
+        if session is not None and session.latest is not None:
+            observation = session.latest
+            activity = (
+                f"Event {observation.event}    /    "
+                f"Memory {session.memory_size}/{session.HISTORY_CAPACITY}"
+            )
+        else:
+            activity = "Canvas observation inactive"
+        status.set(
+            f"{game.mode}    /    Drop {game.drops + 1} of {len(COURSE)}    /    "
+            f"Caught {game.catches}    /    {activity}"
+        )
+
+    def tick():
+        nonlocal pending, previous, capture_requested_at, latest_device_control, last_device_poll_at
+        pending = None
+        teach_step_label = None
+        teach_step_control = None
+        if game is None or root.focus_get() is not canvas:
+            stop("Paused on focus loss. Start a new round.", supplement_reason="focus")
+            return
+        if ((supplement_round is not None and supplement_round.full)
+                or (game.mode == "Teach" and supplement_round is None and teach_handoff.full)):
+            stop("Teach reached its observation capacity.", supplement_reason="capacity")
+            return
+        action = int("Right" in keys) - int("Left" in keys)
+        teach_control = None
+        if embedded_mode == "Teach" and game.mode == "Teach":
+            if not input_session.enabled_sources:
+                stop("Teach stopped because no input source is selected; no neutral action was recorded.",
+                     supplement_reason="unavailable")
+                return
+            try:
+                poll_at = time.monotonic()
+                polled = False
+                if not input_session.active or poll_at - last_device_poll_at >= 0.02:
+                    latest_device_control = input_session.poll(
+                        focused=True, canvas_handle=canvas.winfo_id(),
+                        paddle_x=game.x, canvas_width=WIDTH,
+                    )
+                    last_device_poll_at = time.monotonic()
+                    polled = True
+                if input_session.selected_sources_are_unavailable:
+                    stop("Teach stopped because every selected input source is unavailable; no neutral action was recorded.",
+                         supplement_reason="unavailable")
+                    return
+                teach_control, source_snapshot, active_source_snapshot = current_teach_state()
+                sync_at = last_device_poll_at if polled else time.monotonic()
+                sync_teach_input(
+                    teach_control, sync_at, source_snapshot, active_source_snapshot,
+                )
+                if latest_device_control is not None and input_session.status:
+                    input_status.set("Input status · " + " · ".join(
+                        f"{name}: {value}" for name, value in sorted(input_session.status.items())
+                    ))
+            except Exception as error:
+                stop("Teach stopped after invalid input-device data.",
+                     supplement_reason="invalid")
+                print(f"Signal Catch device input stopped: {error}", file=sys.stderr)
+                return
+        if game.mode != "Human":
+            try:
+                if session is None or not session.active:
+                    raise RuntimeError("Canvas observation is not active")
+                if sys.platform != "win32":
+                    raise RuntimeError("Visual mode requires Windows")
+                result = capture_worker.poll()
+                now = time.monotonic()
+                if capture_requested_at is None:
+                    capture_requested_at = now
+                    if not capture_worker.request(canvas.winfo_id()):
+                        raise RuntimeError("Previous canvas capture has not returned")
+                    pending = root.after(5, tick)
+                    return
+                if result is None:
+                    if now - capture_requested_at > MAX_FRAME_GAP:
+                        raise TimeoutError("Canvas capture exceeded 100 ms")
+                    pending = root.after(5, tick)
+                    return
+
+                generation, frame, captured_at, capture_error = result
+                requested_at = capture_requested_at
+                capture_requested_at = None
+                try:
+                    if generation != capture_worker.generation:
+                        raise RuntimeError("Stale canvas capture response")
+                    if capture_error:
+                        raise RuntimeError(capture_error)
+                    observed_at = time.monotonic()
+                    if not _capture_timestamp_is_valid(
+                            requested_at, captured_at, observed_at):
+                        raise ValueError("Canvas capture timestamp is outside its request interval")
+                    if frame is None or captured_at - requested_at > MAX_FRAME_GAP:
+                        raise TimeoutError("Canvas frame expired before analysis")
+                    if observed_at - captured_at > MAX_FRAME_GAP:
+                        raise TimeoutError("Canvas frame expired before analysis")
+                    observation = session.observe(frame, captured_at)
+                finally:
+                    capture_worker._close_frame(frame)
+
+                if game.mode == "Visual":
+                    action = choose_action(session.control_error(observation))
+                elif game.mode == "Imitation":
+                    action = resolve_imitation_action(
+                        policy, observation.dx, observation.dy, observation.captured_at,
+                    )
+                else:
+                    aligned_inputs = (
+                        timed_controls.at_snapshot(observation.captured_at)
+                        if embedded_mode == "Teach" else None
+                    )
+                    if embedded_mode == "Teach":
+                        aligned_control, aligned_sources, aligned_active = (
+                            aligned_inputs if aligned_inputs is not None
+                            else (None, frozenset(), frozenset())
+                        )
+                        directions, present, start_directions, overlap = timed_controls.teach_evidence_between(
+                            input_timeline.last_sample_at, observation.captured_at,
+                        )
+                    else:
+                        aligned_control = None
+                        aligned_sources = frozenset((SOURCE_KEYBOARD,))
+                        aligned_active = frozenset()
+                        directions, present, start_directions, overlap = 0, False, 0, False
+                    continuous_control = (
+                        aligned_control
+                        if embedded_mode == "Teach"
+                        and bool(input_session.enabled_sources - {SOURCE_KEYBOARD})
+                        else None
+                    )
+                    aligned = input_timeline.sample(
+                        observation.captured_at, observation.dx, observation.dy,
+                        control=(None if supplement_round is not None else continuous_control),
+                    )
+                    label = _teach_sample_label(
+                        aligned, aligned_control, aligned_sources, aligned_active,
+                        directions, present, start_directions, overlap,
+                    )
+                    teach_step_label = label
+                    teach_step_control = aligned_control
+                    if supplement_round is not None:
+                        if label is None:
+                            supplement_round.omit_observation()
+                        else:
+                            label_action, source_category = label
+                            supplement_round.append(
+                                observation.captured_at, observation.dx, observation.dy,
+                                label_action, source_category,
+                            )
+                        quality_status.set(format_teach_sampling_status(
+                            input_timeline.sample_count, len(supplement_round.rows),
+                            supplement_round.omitted_count,
+                        ))
+                    else:
+                        if label is None:
+                            teach_handoff.observe(None)
+                        else:
+                            label_action, source_category = label
+                            policy.record(
+                                observation.captured_at, observation.dx, observation.dy,
+                                label_action,
+                            )
+                            teach_handoff.observe(source_category)
+                        counts = teach_handoff.counts
+                        summary = input_timeline.quality_summary if not counts[2] else None
+                        publish_quality(summary, sampling=counts)
+            except UnsupportedImitationAction as error:
+                stop(str(error))
+                return
+            except Exception as error:
+                stop("Observation stopped. Start a new round.", supplement_reason="capture")
+                print(f"Visual session stopped: {error}", file=sys.stderr)
+                return
+        now = time.monotonic()
+        elapsed = now - previous
+        if not 0 < elapsed <= MAX_FRAME_GAP:
+            stop("Frame expired or delayed over 100 ms. Start a new round.",
+                 supplement_reason="capture")
+            return
+        try:
+            if game.mode == "Teach":
+                _advance_teach_step(game, teach_step_label, teach_step_control, elapsed)
+            else:
+                game.advance(action, elapsed)
+        except Exception as error:
+            stop("Round stopped after an invalid update.", supplement_reason="invalid")
+            print(f"Signal Catch stopped: {error}", file=sys.stderr)
+            return
+        previous = now
+        if game.drops == len(COURSE):
+            if supplement_round is not None:
+                stop("Supplement round complete.", supplement_reason="complete")
+                return
+            scores[game.mode] = (f"{game.catches}/{game.drops}  •  {game.travel_px:.0f} px"
+                                 f"  •  {game.reversals} turns  •  {game.seconds:.1f} s")
+            if game.mode == "Teach":
+                trained = False
+                try:
+                    trained = policy.train()
+                except Exception as error:
+                    print(f"Signal Catch Teach training failed: {error}", file=sys.stderr)
+                if policy_changed is not None:
+                    try:
+                        policy_changed(policy, "teach_trained" if trained else "teach_untrained")
+                    except Exception as error:
+                        print(f"Signal Catch Teach state update failed: {error}", file=sys.stderr)
+            try:
+                results.set("\n".join(f"{m}    {scores.get(m, 'No completed round')}" for m in ("Human", "Teach", "Visual", "Imitation")))
+                print(json.dumps(asdict(game)), flush=True)
+            except Exception as error:
+                print(f"Signal Catch result display failed: {error}", file=sys.stderr)
+            completion = "Round complete. The score shows catches for this round."
+            if game.mode == "Teach":
+                completion += (
+                    " PlayStyle is ready. Open Imitate to try it."
+                    if trained else " PlayStyle is not ready. " + imitation_policy_description(policy)
+                )
+            stop(completion,
+                 teach_round_completed=game.mode == "Teach")
+            return
+        draw()
+        pending = root.after(25, tick)
+
+    def start(mode):
+        nonlocal game, previous, pending, session, latest_device_control, last_device_poll_at
+        if supplement_round is not None:
+            status.set("Stop the active supplement before starting another play mode.")
+            return False
+        if mode == "Teach" and not input_session.enabled_sources:
+            status.set("Select at least one input source before starting Teach. No samples were changed.")
+            return
+        stop("Stopped")
+        # Import capture dependencies before starting the frame deadline.
+        if mode != "Human":
+            try:
+                from PIL import ImageChops, ImageGrab
+            except ImportError:
+                status.set("Visual modes require Pillow with window capture.")
+                return
+        if mode == "Imitation" and not policy.ready:
+            status.set(imitation_policy_description(policy))
+            return
+        if mode == "Teach":
+            if policy.sample_count and not messagebox.askokcancel(
+                "Replace Signal Catch demonstration",
+                f"Starting a new Teach round clears the current {policy.sample_count} in-memory samples and model. "
+                "Export the learning ZIP first if you want to keep them.",
+                parent=root,
+            ):
+                status.set("Teach round cancelled. The current demonstration and model were kept.")
+                return
+            policy.clear()
+            if policy_changed is not None:
+                policy_changed(policy, "teach_reset")
+        canvas.focus_set()
+        game = Round(mode)
+        if mode == "Teach":
+            teach_handoff.begin_round()
+        if mode != "Human":
+            session = SignalCatchSession()
+            session.activate()
+        if mode == "Teach":
+            latest_device_control = None
+            last_device_poll_at = 0.0
+            keyboard_keys.clear()
+            timed_controls.clear()
+            initial_control, initial_sources, initial_active = current_teach_state()
+            sync_teach_input(initial_control, time.monotonic(), initial_sources, initial_active)
+            input_timeline.activate()
+            publish_quality(input_timeline.quality_summary)
+        draw()
+        previous = time.monotonic()
+        pending = root.after(35, tick)
+
+    def begin_supplement_capture():
+        nonlocal game, previous, pending, session
+        if supplement_round is None:
+            return False
+        keys.clear()
+        keyboard_keys.clear()
+        input_timeline.clear()
+        timed_controls.clear()
+        game = Round("Teach")
+        session = SignalCatchSession()
+        session.activate()
+        input_timeline.activate()
+        initial_control, initial_sources, initial_active = current_teach_state()
+        if not initial_sources:
+            game = None
+            session.clear()
+            session = None
+            input_timeline.clear()
+            return False
+        started_at = time.monotonic()
+        sync_teach_input(initial_control, started_at, initial_sources, initial_active)
+        draw()
+        previous = started_at
+        pending = root.after(35, tick)
+        return True
+
+    def await_supplement_source():
+        nonlocal pending, latest_device_control, last_device_poll_at
+        pending = None
+        if supplement_round is None:
+            return
+        if not canvas_has_focus():
+            stop("Supplement stopped after canvas focus was lost.",
+                 supplement_reason="focus")
+            return
+        if not input_session.enabled_sources:
+            stop("Supplement stopped because no input source is selected.",
+                 supplement_reason="unavailable")
+            return
+        try:
+            latest_device_control = input_session.poll(
+                focused=True, canvas_handle=canvas.winfo_id(),
+                paddle_x=240, canvas_width=WIDTH,
+            )
+            last_device_poll_at = time.monotonic()
+            if input_session.selected_sources_are_unavailable:
+                stop("Supplement input sources are unavailable.",
+                     supplement_reason="unavailable")
+                return
+            _control, available_sources, _active = current_teach_state()
+            if not available_sources:
+                status.set(
+                    "Waiting for selected pointer input. Move the mouse on this canvas or keep a touch/pen contact active until capture begins; no frame is being captured."
+                )
+                pending = root.after(25, await_supplement_source)
+                return
+            if not begin_supplement_capture():
+                stop("Supplement input source is unavailable.",
+                     supplement_reason="unavailable")
+        except Exception as error:
+            stop("Supplement stopped after invalid input-device data.",
+                 supplement_reason="invalid")
+            print(f"Signal Catch supplement wait failed: {error}", file=sys.stderr)
+
+    def start_supplement_round(round_id, base_revision):
+        nonlocal pending, latest_device_control, last_device_poll_at, supplement_round
+        if controller is not None:
+            try:
+                controller._require_policy_controller_usable()
+            except RuntimeError:
+                return False
+        if (embedded_mode != "Teach" or not callable(supplement_finished)
+                or game is not None or pending is not None or supplement_round is not None):
+            return False
+        try:
+            candidate = _SupplementRound(round_id, base_revision)
+        except (TypeError, ValueError):
+            return False
+        if not input_session.enabled_sources:
+            status.set("Select an available input source before starting the supplement.")
+            return False
+        if sys.platform != "win32":
+            status.set("The Signal Catch supplement requires Windows canvas capture.")
+            return False
+        try:
+            from PIL import ImageChops, ImageGrab
+        except ImportError:
+            status.set("Visual modes require Pillow with window capture.")
+            return False
+
+        try:
+            canvas.focus_set()
+            if not canvas_has_focus():
+                status.set("Focus the Signal Catch canvas before starting a supplement.")
+                return False
+            capture_worker.invalidate()
+            if capture_worker.busy:
+                status.set("The previous canvas capture has not returned.")
+                return False
+            input_session.stop()
+            latest_device_control = input_session.poll(
+                focused=True, canvas_handle=canvas.winfo_id(),
+                paddle_x=240, canvas_width=WIDTH,
+            )
+            last_device_poll_at = time.monotonic()
+            if input_session.selected_sources_are_unavailable:
+                input_session.stop()
+                status.set("No selected input source is currently available.")
+                return False
+            candidate.outcome("stop")
+        except Exception as error:
+            try:
+                input_session.stop()
+            except Exception:
+                pass
+            status.set("The supplement could not start because its inputs or capture setup are unavailable.")
+            print(f"Signal Catch supplement start failed: {error}", file=sys.stderr)
+            return False
+
+        supplement_round = candidate
+        _control, available_sources, _active = current_teach_state()
+        if available_sources:
+            try:
+                if begin_supplement_capture():
+                    return True
+            except Exception as error:
+                stop("Supplement stopped after invalid capture setup.",
+                     supplement_reason="invalid")
+                print(f"Signal Catch supplement start failed: {error}", file=sys.stderr)
+                return True
+            stop("Supplement input source is unavailable.",
+                 supplement_reason="unavailable")
+            return True
+
+        status.set(
+            "Waiting for selected pointer input. Move the mouse on this canvas or keep a touch/pen contact active until capture begins; no frame is being captured."
+        )
+        try:
+            pending = root.after(25, await_supplement_source)
+        except Exception as error:
+            supplement_round.clear()
+            supplement_round = None
+            input_session.stop()
+            status.set("The supplement could not wait for an input source.")
+            print(f"Signal Catch supplement wait could not start: {error}", file=sys.stderr)
+            return False
+        return True
+
+    def close():
+        stop("Window closed", supplement_reason="close")
+        if standalone:
+            root.destroy()
+
+    def transfer(export):
+        nonlocal policy
+        from tkinter import filedialog, messagebox
+        from pathlib import Path
+        from zipfile import BadZipFile
+
+        from shadowplayer_worker.learning.learning_package import (
+            load_package, prepare_package_preview, save_package_preview,
+        )
+        from shadowplayer_worker.app.scope_preview import format_package_preview
+        stop("Stopped for data transfer")
+        options = dict(parent=root, filetypes=[("Signal Catch ZIP", "*.zip")])
+        try:
+            if export:
+                if not policy.ready:
+                    status.set("Train or load a demonstration before exporting.")
+                    return
+                path = filedialog.asksaveasfilename(
+                    **options, defaultextension=".zip", confirmoverwrite=False,
+                    title="Export to a new ZIP file",
+                )
+                if path:
+                    plan = prepare_package_preview(
+                        policy, source_category="unknown",
+                        consent_scope="this_local_export_only",
+                    )
+                    if not messagebox.askokcancel(
+                        "Review learning ZIP export",
+                        format_package_preview(plan), parent=root,
+                    ):
+                        status.set("Export cancelled. No file was saved.")
+                        return
+                    save_package_preview(plan, Path(path))
+                    status.set("Demonstration exported.")
+            else:
+                path = filedialog.askopenfilename(**options)
+                if not path:
+                    return
+                candidate = load_package(Path(path))
+                if requires_strategy_aware_import(candidate):
+                    messagebox.showinfo(
+                        "Use the main Windows app",
+                        "This v5 ZIP preserves per-example sources and may include an explicitly selected temporal model. "
+                        "The standalone Signal Catch window cannot preserve or choose those strategies. "
+                        "Open the ZIP in the main app under Learning data; the current model was kept.",
+                        parent=root,
+                    )
+                    status.set("Version 5 ZIP was not applied here. Open it in the main app under Learning data.")
+                    return
+                if not messagebox.askokcancel(
+                    "Load demonstration",
+                    f"Replace the current demonstration with {candidate.sample_count} samples? "
+                    "Play will stay stopped.",
+                    parent=root,
+                ):
+                    return
+                policy = candidate
+                publish_quality(getattr(policy, "teach_quality", None))
+                scores.clear()
+                results.set("")
+                status.set("Loaded. Choose Imitate to start a new round.")
+        except FileExistsError:
+            status.set("File exists. Choose a new name.")
+        except (OSError, ValueError, BadZipFile, RuntimeError, EOFError):
+            status.set("Transfer failed. Your current demonstration is unchanged.")
+
+    if standalone:
+        for label, command in (("Manual", lambda: start("Human")),
+                               ("Teach", lambda: start("Teach")),
+                               ("Imitate", lambda: start("Imitation")),
+                               ("Visual rule", lambda: start("Visual")),
+                               ("Stop (Esc)", lambda: stop("Stopped"))):
+            tk.Button(controls, text=label, command=command, padx=8).pack(side="left", padx=4)
+        files = tk.Frame(surface, bg="#101c28")
+        files.pack(pady=4)
+        for label, export in (("Export learning data…", True), ("Load learning data…", False)):
+            tk.Button(files, text=label, command=lambda mode=export: transfer(mode)).pack(side="left", padx=4)
+        tk.Label(surface, text="← / → move   •   Esc stops   •   Only Manual skips canvas capture\nTeach replaces the in-memory demo. Finish a round, then choose Imitate.",
+                 bg="#101c28", fg="#b7cbd8").pack(anchor="w", pady=5)
+        tk.Label(surface, textvariable=results, height=4, bg="#101c28", fg=PAD, pady=8).pack(anchor="w")
+        tk.Label(surface, textvariable=quality_status, bg="#101c28", fg="#87f4ef",
+                 wraplength=950, justify="left").pack(anchor="w", pady=(0, 4))
+    else:
+        guidance_label = tk.Label(
+            surface, textvariable=guidance_status, bg="#101c28", fg="#b7cbd8",
+            wraplength=480, justify="left",
+        )
+        guidance_label.pack(fill="x", anchor="w", pady=(0, 4))
+        guidance_label.bind(
+            "<Configure>", lambda event: guidance_label.configure(
+                wraplength=max(160, event.width - 8),
+            ),
+        )
+        selected_label = "Teach" if embedded_mode == "Teach" else "Imitate"
+        embedded_start_button = tk.Button(
+            controls, text=f"Start {selected_label}", command=start_embedded_play,
+            padx=14, pady=6,
+        )
+        embedded_start_button.pack(side="left", padx=4)
+        tk.Button(controls, text="Stop and clear session", command=lambda: controller.stop(),
+                  padx=10, pady=6).pack(side="left", padx=4)
+        if embedded_mode == "Teach":
+            tk.Button(controls, text="Input device settings…", command=open_input_settings,
+                      padx=10, pady=6).pack(side="left", padx=4)
+        if callable(navigate_to_page):
+            navigation = tk.Frame(surface, bg="#101c28")
+            navigation.pack(anchor="w", pady=(0, 4))
+            for label, page in embedded_learning_links(embedded_mode):
+                tk.Button(navigation, text=label, command=lambda target=page: navigate_to_page(target),
+                          takefocus=True).pack(anchor="w", pady=1)
+        tk.Label(surface, text="Round scores show catches. Local model readiness is shown above.",
+                 bg="#101c28", fg="#b7cbd8", wraplength=480,
+                 justify="left").pack(anchor="w", pady=(0, 4))
+        tk.Label(surface, textvariable=results, height=4, bg="#101c28", fg=PAD, pady=8).pack(anchor="w")
+        if embedded_mode == "Teach":
+            tk.Label(surface, textvariable=input_status, bg="#101c28", fg="#87f4ef",
+                     wraplength=950, justify="left").pack(anchor="w", pady=(0, 4))
+            tk.Label(surface, textvariable=quality_status, bg="#101c28", fg="#87f4ef",
+                     wraplength=950, justify="left").pack(anchor="w", pady=(0, 4))
+
+    def refresh_embedded_start_button():
+        if embedded_start_button is not None:
+            usable = controller is None or not controller._policy_transaction_failed
+            enabled = usable and (policy.ready or embedded_mode == "Teach")
+            embedded_start_button.configure(state="normal" if enabled else "disabled")
+        if guidance_status is not None:
+            guidance_status.set(
+                embedded_learning_guide(embedded_mode) if embedded_mode == "Teach"
+                else imitation_policy_description(policy) + "\n" + embedded_learning_guide(embedded_mode)
+            )
+
+    def replace_policy(candidate):
+        nonlocal policy
+        if supplement_round is not None:
+            return False
+        stop("Loaded learning data; no round is running.")
+        policy = candidate
+        publish_quality(getattr(policy, "teach_quality", None))
+        scores.clear()
+        results.set("")
+        refresh_embedded_start_button()
+        return policy
+
+    def record_supplement_key(key, pressed, timestamp):
+        if supplement_round is None or not input_session.keyboard_enabled:
+            return
+        if pressed == (key in keyboard_keys):
+            return
+        input_timeline.record_key(key, pressed, timestamp)
+        if pressed:
+            keyboard_keys.add(key)
+        else:
+            keyboard_keys.discard(key)
+
+    def key_down(event):
+        if event.keysym not in ("Left", "Right"):
+            return
+        keys.add(event.keysym)
+        event_at = time.monotonic()
+        if game is not None and game.mode == "Teach":
+            try:
+                record_supplement_key(event.keysym, True, event_at)
+                if supplement_round is None and (embedded_mode != "Teach" or input_session.keyboard_enabled):
+                    input_timeline.record_key(event.keysym, True, event_at)
+                if embedded_mode == "Teach":
+                    sync_teach_input(current_teach_control(), event_at)
+            except OverflowError as error:
+                stop("Supplement input event capacity reached.",
+                     supplement_reason="capacity")
+                print(f"Signal Catch input recording stopped: {error}", file=sys.stderr)
+            except ValueError as error:
+                stop("Teaching stopped after an invalid input event.",
+                     supplement_reason="invalid")
+                print(f"Signal Catch input recording stopped: {error}", file=sys.stderr)
+
+    def key_up(event):
+        if event.keysym not in ("Left", "Right"):
+            return
+        keys.discard(event.keysym)
+        event_at = time.monotonic()
+        if game is not None and game.mode == "Teach":
+            try:
+                record_supplement_key(event.keysym, False, event_at)
+                if supplement_round is None and (embedded_mode != "Teach" or input_session.keyboard_enabled):
+                    input_timeline.record_key(event.keysym, False, event_at)
+                if embedded_mode == "Teach":
+                    sync_teach_input(current_teach_control(), event_at)
+            except OverflowError as error:
+                stop("Supplement input event capacity reached.",
+                     supplement_reason="capacity")
+                print(f"Signal Catch input recording stopped: {error}", file=sys.stderr)
+            except ValueError as error:
+                stop("Teaching stopped after an invalid input event.",
+                     supplement_reason="invalid")
+                print(f"Signal Catch input recording stopped: {error}", file=sys.stderr)
+
+    canvas.bind("<KeyPress>", key_down)
+    canvas.bind("<KeyRelease>", key_up)
+    if embedded_mode == "Teach":
+        canvas.bind("<Motion>", record_canvas_motion)
+    canvas.bind("<FocusOut>", lambda _: stop(
+        "Focus lost. Start a new round.", supplement_reason="focus",
+    ))
+    if standalone:
+        root.bind("<Escape>", lambda _: stop("Stopped"))
+        root.protocol("WM_DELETE_WINDOW", close)
+        root.mainloop()
+        return None
+
+    canvas.bind("<Escape>", lambda _event: (
+        stop("Escape", supplement_reason="escape"), "break",
+    )[1])
+    surface.bind("<Escape>", lambda _event: (
+        stop("Escape", supplement_reason="escape"), "break",
+    )[1])
+    controller = EmbeddedPlayController(
+        surface, embedded_mode, policy, start, stop, replace_policy,
+        refresh_embedded_start_button, start_supplement_round,
+        lambda: supplement_round is not None, lambda: policy,
+    )
+    refresh_embedded_start_button()
+    return controller
+
+
+if __name__ == "__main__":
+    main()

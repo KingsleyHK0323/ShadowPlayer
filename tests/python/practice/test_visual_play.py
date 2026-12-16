@@ -1,0 +1,1452 @@
+"""Headless visual play checks.
+
+OpenAI-Codex_vision; supplement inputs by OpenAI-Codex_beta_teach_inputs;
+transactional controller by OpenAI-Codex_beta_controller.
+"""
+
+import ast
+import sys
+import time
+import unittest
+from pathlib import Path
+from threading import Event
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
+from shadowplayer_worker.devices import input_devices as devices
+from shadowplayer_worker.practice import visual_play as play
+from shadowplayer_worker.learning.play_style import PlayStyle
+
+try:
+    from PIL import Image, ImageDraw
+except ImportError:
+    Image = None
+
+
+class EmbeddedControllerTests(unittest.TestCase):
+    def test_learning_guidance_distinguishes_untrained_single_class_and_ready(self):
+        policy = PlayStyle()
+        self.assertIn("0 of at least 12", play.imitation_policy_description(policy))
+        for index in range(policy.MIN_SAMPLES):
+            policy.record(index, 20, 40, 1)
+        self.assertFalse(policy.train())
+        self.assertIn("two different actions", play.imitation_policy_description(policy))
+        policy.record(20, -20, 40, -1)
+        self.assertIn("no trained model", play.imitation_policy_description(policy))
+        self.assertTrue(policy.train())
+        self.assertIn("Start Imitate", play.imitation_policy_description(policy))
+        unavailable = SimpleNamespace(ready=False, strategy_name="Temporal imitation (unavailable)")
+        self.assertIn("Temporal", play.imitation_policy_description(unavailable))
+        self.assertIn("no other strategy", play.imitation_policy_description(unavailable))
+        self.assertIn("whole round", play.embedded_learning_guide("Teach"))
+        self.assertIn("Export selected", play.embedded_learning_guide("Teach"))
+        self.assertIn("load or export", play.embedded_learning_guide("Imitation"))
+
+    def test_imitation_refusal_explains_support_without_fallback(self):
+        for reason, message in (
+                ("untrained", "not been trained"),
+                ("insufficient_support", "too few nearby"),
+                ("conflicting_actions", "conflicting actions")):
+            with self.subTest(reason=reason):
+                policy = SimpleNamespace(
+                    predict_supported_with_reason=Mock(return_value=(None, reason)),
+                    predict_supported=Mock(return_value=0), predict=Mock(return_value=0),
+                )
+                with self.assertRaisesRegex(play.UnsupportedImitationAction, message):
+                    play.resolve_imitation_action(policy, 10, 20)
+                policy.predict_supported_with_reason.assert_called_once_with(10, 20)
+                policy.predict_supported.assert_not_called()
+                policy.predict.assert_not_called()
+        neutral = SimpleNamespace(predict_supported_with_reason=lambda *_: (0.0, "supported"))
+        self.assertIs(type(play.resolve_imitation_action(neutral, 0, 20)), float)
+
+    def test_embedded_navigation_buttons_only_change_pages(self):
+        source = Path(play.__file__).read_text(encoding="utf-8")
+        main = next(node for node in ast.parse(source).body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        loop = next(node for node in ast.walk(main)
+                    if isinstance(node, ast.For) and isinstance(node.iter, ast.Call)
+                    and isinstance(node.iter.func, ast.Name)
+                    and node.iter.func.id == "embedded_learning_links")
+        for mode, expected in (("Teach", ("imitate", "learning_data")),
+                               ("Imitation", ("teach", "learning_data"))):
+            buttons = []
+            navigate = Mock()
+            def button(_parent, **options):
+                buttons.append(options)
+                return SimpleNamespace(pack=lambda **_: None)
+            env = dict(tk=SimpleNamespace(Button=button), navigation=object(),
+                       embedded_learning_links=play.embedded_learning_links,
+                       embedded_mode=mode, navigate_to_page=navigate)
+            exec(compile(ast.Module(body=[loop], type_ignores=[]), "<navigation>", "exec"), env)
+            navigate.assert_not_called()
+            for item in buttons:
+                self.assertTrue(item["takefocus"])
+                item["command"]()
+            self.assertEqual(tuple(call.args[0] for call in navigate.call_args_list), expected)
+        with self.assertRaises(ValueError):
+            play.embedded_learning_links("unknown")
+
+    def test_interrupted_teach_rows_are_delivered_once_without_training(self):
+        policy = PlayStyle()
+        policy.record(10.0, 12.5, 52.0, 1)
+        handoff = play._TeachDemonstrationHandoff()
+        handoff.begin_round()
+        game = SimpleNamespace(mode="Teach")
+        callback = Mock()
+
+        self.assertTrue(handoff.publish(
+            game, policy, callback, "manual_keyboard", completed=False,
+        ))
+        self.assertFalse(handoff.publish(
+            game, policy, callback, "manual_keyboard", completed=False,
+        ))
+        callback.assert_called_once_with(
+            policy, ((0.0, 12.5, 52.0, 1),), "manual_keyboard", completed=False,
+        )
+        self.assertFalse(policy.ready)
+        self.assertEqual(policy.recorded_samples(), ((0.0, 12.5, 52.0, 1),))
+
+    def test_stop_cleanup_completes_before_and_survives_notification_error(self):
+        events = []
+
+        def cleanup():
+            events.append("cleanup")
+
+        def notify():
+            events.append("notify")
+            raise RuntimeError("simulated UI refresh failure")
+
+        self.assertFalse(play._cleanup_then_notify(cleanup, notify))
+        self.assertEqual(events, ["cleanup", "notify"])
+
+    def test_stop_paths_handoff_only_a_teach_round_and_start_resets_delivery(self):
+        source = Path(play.__file__).read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        main = next(node for node in tree.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        nested = {node.name: node for node in ast.walk(main)
+                  if isinstance(node, ast.FunctionDef)}
+
+        def calls(node):
+            return [child for child in ast.walk(node) if isinstance(child, ast.Call)]
+
+        stop_calls = calls(nested["stop"])
+        self.assertTrue(any(
+            isinstance(call.func, ast.Name) and call.func.id == "_cleanup_then_notify"
+            for call in stop_calls
+        ))
+        self.assertTrue(any(
+            isinstance(call.func, ast.Attribute)
+            and call.func.attr == "publish"
+            and isinstance(call.func.value, ast.Name)
+            and call.func.value.id == "teach_handoff"
+            for call in stop_calls
+        ))
+        self.assertTrue(any(
+            isinstance(node, ast.Assign)
+            and any(isinstance(target, ast.Name) and target.id == "teach_source"
+                    for target in node.targets)
+            and any(isinstance(child, ast.Name) and child.id == "input_source_category"
+                    for child in ast.walk(node.value))
+            for node in ast.walk(nested["stop"])
+        ))
+        start_calls = calls(nested["start"])
+        self.assertTrue(any(
+            isinstance(call.func, ast.Attribute)
+            and call.func.attr == "begin_round"
+            and isinstance(call.func.value, ast.Name)
+            and call.func.value.id == "teach_handoff"
+            for call in start_calls
+        ))
+        canvas_focus_bind = next(node for node in ast.walk(main)
+                                 if isinstance(node, ast.Call)
+                                 and isinstance(node.func, ast.Attribute)
+                                 and node.func.attr == "bind"
+                                 and len(node.args) >= 2
+                                 and isinstance(node.args[0], ast.Constant)
+                                 and node.args[0].value == "<FocusOut>")
+        self.assertTrue(any(
+            isinstance(call.func, ast.Name) and call.func.id == "stop"
+            for call in calls(canvas_focus_bind)
+        ))
+        embedded_escape = next(node for node in ast.walk(main)
+                               if isinstance(node, ast.Call)
+                               and isinstance(node.func, ast.Attribute)
+                               and node.func.attr == "bind"
+                               and len(node.args) >= 2
+                               and isinstance(node.args[0], ast.Constant)
+                               and node.args[0].value == "<Escape>")
+        self.assertTrue(any(
+            isinstance(call.func, ast.Name) and call.func.id == "stop"
+            for call in calls(embedded_escape)
+        ))
+
+    def test_same_policy_instance_refreshes_availability_without_stopping(self):
+        policy = PlayStyle()
+        button = Mock()
+        stop = Mock()
+        refresh = lambda: button.configure(
+            state="normal" if policy.ready else "disabled",
+        )
+        controller = play.EmbeddedPlayController(
+            object(), "Imitation", policy, Mock(), stop, Mock(), refresh,
+        )
+        controller.refresh_policy_state()
+        button.configure.assert_called_with(state="disabled")
+
+        for index in range(12):
+            action = -1 if index < 6 else 1
+            policy.record(index / 30, action * 30, 50, action)
+        self.assertTrue(policy.train())
+        controller.refresh_policy_state()
+        button.configure.assert_called_with(state="normal")
+
+        policy.clear()
+        controller.refresh_policy_state()
+        button.configure.assert_called_with(state="disabled")
+        stop.assert_not_called()
+
+    def test_v5_multi_strategy_import_is_reserved_for_main_shell(self):
+        from types import SimpleNamespace
+        package = SimpleNamespace(
+            package_version=5, model=PlayStyle(), temporal_model=None,
+            sample_sources=("reviewed_ai_annotation",),
+        )
+        self.assertTrue(play.requires_strategy_aware_import(package))
+        self.assertFalse(play.requires_strategy_aware_import(PlayStyle()))
+
+        source = Path(play.__file__).read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        main = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "main")
+        transfer = next(node for node in ast.walk(main)
+                        if isinstance(node, ast.FunctionDef) and node.name == "transfer")
+        calls = [node for node in ast.walk(transfer)
+                 if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)]
+        guard_line = min(node.lineno for node in calls
+                         if node.func.id == "requires_strategy_aware_import")
+        replacement_line = min(node.lineno for node in ast.walk(transfer)
+                               if isinstance(node, ast.Assign)
+                               and any(isinstance(target, ast.Name) and target.id == "policy"
+                                       for target in node.targets))
+        self.assertLess(guard_line, replacement_line)
+
+    def test_policy_description_reports_actual_selected_strategy(self):
+        temporal = SimpleNamespace(ready=True, strategy_name="Temporal imitation")
+        unavailable = SimpleNamespace(ready=False, strategy_name="Temporal imitation (unavailable)")
+        self.assertIn("Temporal imitation", play.imitation_policy_description(temporal))
+        self.assertIn("no other strategy", play.imitation_policy_description(unavailable))
+
+    def test_controller_dispatches_only_its_fixed_mode(self):
+        widget = object()
+        policy = PlayStyle()
+        start = Mock(return_value="started")
+        stop = Mock(return_value="stopped")
+        replace_policy = Mock(return_value="replaced")
+        controller = play.EmbeddedPlayController(
+            widget, "Teach", policy, start, stop, replace_policy,
+        )
+
+        self.assertIs(controller.widget, widget)
+        self.assertIs(controller.policy, policy)
+        self.assertEqual(controller.mode, "Teach")
+        self.assertEqual(controller.start(), "started")
+        start.assert_called_once_with("Teach")
+        self.assertEqual(controller.stop("Page left"), "stopped")
+        stop.assert_called_once_with("Page left")
+
+        replacement = PlayStyle()
+        self.assertEqual(controller.set_policy(replacement), "replaced")
+        self.assertIs(controller.policy, replacement)
+        replace_policy.assert_called_once_with(replacement)
+
+    def test_supplement_controller_is_optional_and_teach_only(self):
+        supplement_start = Mock(return_value=True)
+        supplement_active = Mock(return_value=True)
+        current_policy = PlayStyle()
+        replace_policy = Mock()
+        teach = play.EmbeddedPlayController(
+            object(), "Teach", current_policy, Mock(), Mock(), replace_policy,
+            start_supplement=supplement_start,
+            get_supplement_active=supplement_active,
+        )
+        self.assertTrue(teach.start_supplement(12, 4))
+        supplement_start.assert_called_once_with(12, 4)
+        self.assertTrue(teach.supplement_active)
+        supplement_active.assert_called_once_with()
+        candidate = PlayStyle()
+        candidate.reset = Mock()
+        self.assertFalse(teach.set_policy(candidate))
+        self.assertIs(teach.policy, current_policy)
+        candidate.reset.assert_not_called()
+        replace_policy.assert_not_called()
+
+        imitate_start = Mock(return_value=True)
+        imitate = play.EmbeddedPlayController(
+            object(), "Imitation", PlayStyle(), Mock(), Mock(), Mock(),
+            start_supplement=imitate_start,
+        )
+        self.assertFalse(imitate.start_supplement(12, 4))
+        imitate_start.assert_not_called()
+        self.assertFalse(imitate.supplement_active)
+        no_callback = play.EmbeddedPlayController(
+            object(), "Teach", PlayStyle(), Mock(), Mock(), Mock(),
+        )
+        self.assertFalse(no_callback.start_supplement(12, 4))
+        self.assertFalse(no_callback.supplement_active)
+
+    def test_supplement_round_preserves_typed_actions_and_never_drops_capacity_rows(self):
+        supplement = play._SupplementRound(12, 4)
+        supplement.append(80.0, 12.5, 44.0, -1, "manual_keyboard")
+        supplement.append(80.025, 13.0, 44.5, 0.4, "manual_pointer")
+        self.assertEqual(supplement.rows[0], (0.0, 12.5, 44.0, -1))
+        self.assertAlmostEqual(supplement.rows[1][0], 0.025)
+        self.assertEqual(supplement.rows[1][1:], (13.0, 44.5, 0.4))
+        self.assertIs(type(supplement.rows[0][3]), int)
+        self.assertIs(type(supplement.rows[1][3]), float)
+        self.assertEqual(supplement.sample_sources, ["manual_keyboard", "manual_pointer"])
+        stopped = supplement.outcome("stop")
+        self.assertEqual(stopped.reason, "stop")
+        self.assertFalse(stopped.completed)
+        self.assertEqual(stopped.round_id, 12)
+
+        capacity = play._SupplementRound(13, 4)
+        for index in range(capacity.CAPACITY):
+            capacity.append(100.0 + index / 30, 0, 10, 0, "manual_keyboard")
+        self.assertTrue(capacity.full)
+        self.assertEqual(len(capacity.rows), 2048)
+        self.assertEqual(len(capacity.sample_sources), 2048)
+        with self.assertRaises(OverflowError):
+            capacity.append(200.0, 0, 10, 0, "manual_keyboard")
+        self.assertEqual(len(capacity.rows), 2048)
+
+    def test_supplement_start_ids_actions_and_reason_mapping_are_strict(self):
+        for round_id, revision in ((0, 0), (True, 0), (1, -1), (1, False)):
+            with self.subTest(round_id=round_id, revision=revision), self.assertRaises(ValueError):
+                play._SupplementRound(round_id, revision)
+        supplement = play._SupplementRound(1, 0)
+        for action in (True, 2, float("nan"), 1.01):
+            with self.subTest(action=action), self.assertRaises(ValueError):
+                supplement.append(1.0, 0, 10, action, "manual_keyboard")
+        with self.assertRaises(ValueError):
+            supplement.append(1.0, 0, 10, 0, "unknown")
+        for message, reason in (
+                ("complete", "stop"), ("incomplete", "stop"),
+                ("user stopped", "stop"), ("Escape pressed", "escape"),
+                ("Focus lost", "focus"), ("Page navigation", "page"),
+                ("Window closed", "close"), ("Source unavailable", "unavailable"),
+                ("Capture failed", "capture"), ("capacity reached", "capacity"),
+                ("invalid input", "invalid")):
+            with self.subTest(message=message):
+                self.assertEqual(play._supplement_stop_reason(message), reason)
+
+    def test_supplement_input_sources_follow_active_values_and_preserve_cancellation(self):
+        sources, active = play._control_contributor_sources((
+            ("Keyboard", 0), ("Mouse / touchpad pointer", 0.5),
+            ("Game controller", 0),
+        ))
+        self.assertEqual(sources, frozenset({"Mouse / touchpad pointer"}))
+        self.assertEqual(active, sources)
+        self.assertEqual(play.input_source_category(sources), "manual_pointer")
+
+        neutral, active = play._control_contributor_sources((
+            ("Keyboard", 0), ("Game controller", 0),
+        ))
+        self.assertEqual(neutral, frozenset({"Keyboard", "Game controller"}))
+        self.assertEqual(active, frozenset())
+        self.assertEqual(play._supplement_source_category(neutral), "mixed")
+
+        opposing, active = play._control_contributor_sources((
+            ("Keyboard", 1), ("Mouse / touchpad pointer", -1),
+        ))
+        self.assertEqual(devices.combine_controls((1, -1)), 0.0)
+        self.assertEqual(opposing, frozenset({"Keyboard", "Mouse / touchpad pointer"}))
+        self.assertEqual(active, opposing)
+        self.assertEqual(play._supplement_source_category(opposing), "mixed")
+
+        for pointer_value in (-1.0, 0.0, 0.484375, 1.0):
+            contributors, _active = play._control_contributor_sources((
+                ("Keyboard", -1), ("Mouse / touchpad pointer", pointer_value),
+            ))
+            self.assertEqual(
+                devices.combine_controls((-1, pointer_value)),
+                0.0 if pointer_value == 1.0 else -1.0,
+            )
+            self.assertEqual(
+                play._supplement_source_category(contributors),
+                "mixed" if pointer_value not in (0.0,) else "manual_keyboard",
+            )
+
+        control, _active = play._control_contributor_sources((
+            ("Keyboard", 1), ("Mouse / touchpad pointer", -1),
+        ))
+        self.assertEqual(devices.combine_controls((1, -1)), 0.0)
+        self.assertEqual(control, frozenset({"Keyboard", "Mouse / touchpad pointer"}))
+        self.assertEqual(play._supplement_source_category(control), "mixed")
+
+        self.assertEqual(play._supplement_source_category({
+            "Mouse / touchpad pointer", "Stylus / pen",
+        }), "mixed")
+        self.assertEqual(play._supplement_source_category({
+            "Game controller", "Steering wheel",
+        }), "mixed")
+
+    def test_supplement_taps_only_override_confirmed_neutral_control(self):
+        self.assertEqual(play._supplement_action(0.4, 1, short_press=True), 0.4)
+        self.assertIs(type(play._supplement_action(None, 1)), int)
+        self.assertEqual(play._supplement_action(0.0, 1), 0.0)
+        self.assertEqual(play._supplement_action(0.0, 1, short_press=True), 1.0)
+        self.assertEqual(play._supplement_action(0.0, 0, short_press=False), 0.0)
+
+        history = devices.TimedControlHistory()
+        history.record(1.0, 0.0, {"Keyboard", "Game controller"}, active_sources=())
+        self.assertTrue(play._has_unopposed_keyboard_tap(
+            [(1.1, 1.12, "Right")], 1, None, 1.2, history,
+        ))
+        history.record(1.11, 0.4, {"Keyboard", "Game controller"},
+                       active_sources={"Game controller"})
+        self.assertFalse(play._has_unopposed_keyboard_tap(
+            [(1.1, 1.12, "Right")], 1, None, 1.2, history,
+        ))
+
+    def test_capture_timestamps_must_be_finite_and_inside_the_request_interval(self):
+        self.assertTrue(play._capture_timestamp_is_valid(2.0, 2.01, 2.02))
+        self.assertFalse(play._capture_timestamp_is_valid(2.0, 1.999, 2.02))
+        self.assertFalse(play._capture_timestamp_is_valid(2.0, 2.021, 2.02))
+        self.assertFalse(play._capture_timestamp_is_valid(2.0, float("nan"), 2.02))
+        self.assertFalse(play._capture_timestamp_is_valid(2.0, True, 2.02))
+
+        source = Path(play.__file__).read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        main = next(node for node in tree.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        tick = next(node for node in ast.walk(main)
+                    if isinstance(node, ast.FunctionDef) and node.name == "tick")
+        self.assertIn("_capture_timestamp_is_valid", {
+            node.func.id for node in ast.walk(tick)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+        })
+
+    def test_pointer_wait_has_no_round_or_frame_capture_until_a_source_is_available(self):
+        source = Path(play.__file__).read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        main = next(node for node in tree.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        nested = {node.name: node for node in ast.walk(main)
+                  if isinstance(node, ast.FunctionDef)}
+        waiting = nested["await_supplement_source"]
+        calls = [node for node in ast.walk(waiting) if isinstance(node, ast.Call)]
+        call_names = {
+            node.func.id if isinstance(node.func, ast.Name)
+            else node.func.attr if isinstance(node.func, ast.Attribute) else ""
+            for node in calls
+        }
+        self.assertIn("poll", call_names)
+        self.assertIn("after", call_names)
+        self.assertNotIn("request", call_names)
+        self.assertNotIn("Round", call_names)
+        self.assertNotIn("SignalCatchSession", call_names)
+        self.assertTrue(any(
+            isinstance(node, ast.Constant) and isinstance(node.value, str)
+            and "no frame is being captured" in node.value
+            for node in ast.walk(waiting)
+        ))
+        canvas_escape = next(
+            node for node in ast.walk(main)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "bind"
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "canvas"
+            and node.args and isinstance(node.args[0], ast.Constant)
+            and node.args[0].value == "<Escape>"
+        )
+        self.assertTrue(any(
+            isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+            and node.func.id == "stop"
+            for node in ast.walk(canvas_escape)
+        ))
+
+    def test_supplement_path_preserves_policy_and_uses_only_its_completion_callback(self):
+        source = Path(play.__file__).read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        main = next(node for node in tree.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        self.assertIn("supplement_finished", {
+            argument.arg for argument in main.args.kwonlyargs
+        })
+        nested = {node.name: node for node in ast.walk(main)
+                  if isinstance(node, ast.FunctionDef)}
+        start = nested["start_supplement_round"]
+        start_calls = {
+            call.func.attr if isinstance(call.func, ast.Attribute)
+            else call.func.id if isinstance(call.func, ast.Name) else ""
+            for call in ast.walk(start) if isinstance(call, ast.Call)
+        }
+        self.assertNotIn("policy_changed", start_calls)
+        self.assertNotIn("publish_quality", start_calls)
+        self.assertFalse(any(
+            isinstance(call.func, ast.Attribute) and call.func.attr == "clear"
+            and isinstance(call.func.value, ast.Name) and call.func.value.id == "policy"
+            for call in ast.walk(start) if isinstance(call, ast.Call)
+        ))
+        self.assertFalse(any(
+            isinstance(call.func, ast.Attribute) and call.func.attr == "train"
+            and isinstance(call.func.value, ast.Name) and call.func.value.id == "policy"
+            for call in ast.walk(start) if isinstance(call, ast.Call)
+        ))
+
+        stop = nested["stop"]
+        reset_guard = next(
+            node for node in ast.walk(stop)
+            if isinstance(node, ast.If)
+            and isinstance(node.test, ast.Compare)
+            and isinstance(node.test.left, ast.Name)
+            and node.test.left.id == "finishing_supplement"
+            and any(isinstance(operator, ast.Is) for operator in node.test.ops)
+            and any(isinstance(value, ast.Constant) and value.value is None
+                    for value in node.test.comparators)
+        )
+        reset_calls = {
+            call.func.attr if isinstance(call.func, ast.Attribute)
+            else call.func.id if isinstance(call.func, ast.Name) else ""
+            for call in ast.walk(reset_guard) if isinstance(call, ast.Call)
+        }
+        self.assertIn("reset_policy", reset_calls)
+        self.assertTrue(any(
+            isinstance(call.func, ast.Name) and call.func.id == "getattr"
+            and len(call.args) > 1 and isinstance(call.args[1], ast.Constant)
+            and call.args[1].value == "reset"
+            for call in ast.walk(reset_guard) if isinstance(call, ast.Call)
+        ))
+        cleanup_call = next(node for node in ast.walk(stop)
+                            if isinstance(node, ast.Call)
+                            and isinstance(node.func, ast.Name)
+                            and node.func.id == "_cleanup_then_notify")
+        self.assertEqual(ast.unparse(cleanup_call.args[0]), "finish_stop")
+        self.assertEqual(ast.unparse(cleanup_call.args[1]), "notify")
+
+    def test_controller_rejects_unbounded_embedded_modes(self):
+        for mode in ("Human", "Visual", "AI"):
+            with self.subTest(mode=mode), self.assertRaises(ValueError):
+                play.EmbeddedPlayController(object(), mode, PlayStyle(), lambda _: None,
+                                            lambda _reason: None, lambda _policy: None)
+
+    def _transaction_controller(self, policy, replace_policy, *, refresh=None,
+                                get_policy=None, get_supplement_active=None,
+                                start=None, start_supplement=None, stop=None):
+        return play.EmbeddedPlayController(
+            object(), "Imitation", policy,
+            start or (lambda _mode: "started"),
+            stop or (lambda _reason: None),
+            replace_policy,
+            refresh,
+            start_supplement,
+            get_supplement_active,
+            get_policy,
+        )
+
+    def test_transactional_replacement_commits_twice_without_resetting_candidates(self):
+        class Candidate:
+            def __init__(self):
+                self.reset_calls = 0
+
+            def reset(self):
+                self.reset_calls += 1
+
+        original, first, second = Candidate(), Candidate(), Candidate()
+        host_policy = original
+        refreshes = []
+
+        def replace(candidate):
+            nonlocal host_policy
+            host_policy = candidate
+            return host_policy
+
+        controller = self._transaction_controller(
+            original, replace, refresh=lambda: refreshes.append(controller.policy),
+            get_policy=lambda: host_policy,
+        )
+
+        self.assertTrue(controller.replace_policy_transactionally(first))
+        self.assertIs(controller.policy, first)
+        self.assertIs(host_policy, first)
+        self.assertTrue(controller.replace_policy_transactionally(second))
+        self.assertIs(controller.policy, second)
+        self.assertIs(host_policy, second)
+        self.assertEqual(refreshes, [first, second])
+        self.assertEqual((original.reset_calls, first.reset_calls, second.reset_calls), (0, 0, 0))
+
+    def test_transactional_replacement_recovers_after_rejection_and_allows_retry(self):
+        original, candidate = object(), object()
+        host_policy = original
+        rejected = False
+
+        def replace(proposed):
+            nonlocal host_policy, rejected
+            if proposed is candidate and not rejected:
+                rejected = True
+                return False
+            host_policy = proposed
+            return host_policy
+
+        controller = self._transaction_controller(
+            original, replace, get_policy=lambda: host_policy,
+        )
+
+        self.assertFalse(controller.replace_policy_transactionally(candidate))
+        self.assertIs(controller.policy, original)
+        self.assertIs(host_policy, original)
+        self.assertTrue(controller.replace_policy_transactionally(candidate))
+        self.assertIs(controller.policy, candidate)
+        self.assertIs(host_policy, candidate)
+
+    def test_transactional_replacement_restores_host_that_wrote_then_rejected(self):
+        original, candidate = object(), object()
+        host_policy = original
+        rejected = False
+
+        def replace(proposed):
+            nonlocal host_policy, rejected
+            host_policy = proposed
+            if proposed is candidate and not rejected:
+                rejected = True
+                return False
+            return host_policy
+
+        controller = self._transaction_controller(
+            original, replace, get_policy=lambda: host_policy,
+        )
+
+        self.assertFalse(controller.replace_policy_transactionally(candidate))
+        self.assertIs(controller.policy, original)
+        self.assertIs(host_policy, original)
+        self.assertTrue(controller.replace_policy_transactionally(candidate))
+        self.assertIs(host_policy, candidate)
+
+    def test_transactional_replacement_restores_host_that_wrote_then_raised(self):
+        original, candidate = object(), object()
+        host_policy = original
+        raised = False
+
+        def replace(proposed):
+            nonlocal host_policy, raised
+            host_policy = proposed
+            if proposed is candidate and not raised:
+                raised = True
+                raise RuntimeError("failure after host write")
+            return host_policy
+
+        controller = self._transaction_controller(
+            original, replace, get_policy=lambda: host_policy,
+        )
+
+        self.assertFalse(controller.replace_policy_transactionally(candidate))
+        self.assertIs(controller.policy, original)
+        self.assertIs(host_policy, original)
+        self.assertTrue(controller.replace_policy_transactionally(candidate))
+        self.assertIs(host_policy, candidate)
+
+    def test_transactional_replacement_restores_host_that_raised_before_write(self):
+        original, candidate = object(), object()
+        host_policy = original
+        raised = False
+
+        def replace(proposed):
+            nonlocal host_policy, raised
+            if proposed is candidate and not raised:
+                raised = True
+                raise RuntimeError("failure before host write")
+            host_policy = proposed
+            return host_policy
+
+        controller = self._transaction_controller(
+            original, replace, get_policy=lambda: host_policy,
+        )
+
+        self.assertFalse(controller.replace_policy_transactionally(candidate))
+        self.assertIs(controller.policy, original)
+        self.assertIs(host_policy, original)
+
+    def test_transactional_replacement_rolls_back_when_refresh_raises(self):
+        original, candidate = object(), object()
+        host_policy = original
+        refresh_count = 0
+
+        def replace(proposed):
+            nonlocal host_policy
+            host_policy = proposed
+            return host_policy
+
+        def refresh():
+            nonlocal refresh_count
+            refresh_count += 1
+            if refresh_count == 1:
+                raise RuntimeError("refresh failed after host write")
+
+        controller = self._transaction_controller(
+            original, replace, refresh=refresh, get_policy=lambda: host_policy,
+        )
+
+        self.assertFalse(controller.replace_policy_transactionally(candidate))
+        self.assertEqual(refresh_count, 2)
+        self.assertIs(controller.policy, original)
+        self.assertIs(host_policy, original)
+        self.assertTrue(controller.start() == "started")
+
+    def test_transactional_replacement_rolls_back_when_refresh_returns_false(self):
+        original, candidate = object(), object()
+        host_policy = original
+        refresh_count = 0
+
+        def replace(proposed):
+            nonlocal host_policy
+            host_policy = proposed
+            return host_policy
+
+        def refresh():
+            nonlocal refresh_count
+            refresh_count += 1
+            return False if refresh_count == 1 else None
+
+        controller = self._transaction_controller(
+            original, replace, refresh=refresh, get_policy=lambda: host_policy,
+        )
+
+        self.assertFalse(controller.replace_policy_transactionally(candidate))
+        self.assertEqual(refresh_count, 2)
+        self.assertIs(controller.policy, original)
+        self.assertIs(host_policy, original)
+
+    def test_transactional_replacement_detects_host_change_during_success_refresh(self):
+        original, candidate, drift = object(), object(), object()
+        host_policy = original
+        refresh_count = 0
+
+        def replace(proposed):
+            nonlocal host_policy
+            host_policy = proposed
+            return host_policy
+
+        def refresh():
+            nonlocal host_policy, refresh_count
+            refresh_count += 1
+            if refresh_count == 1:
+                host_policy = drift
+
+        controller = self._transaction_controller(
+            original, replace, refresh=refresh, get_policy=lambda: host_policy,
+        )
+
+        self.assertFalse(controller.replace_policy_transactionally(candidate))
+        self.assertEqual(refresh_count, 2)
+        self.assertIs(controller.policy, original)
+        self.assertIs(host_policy, original)
+
+    def test_transactional_replacement_fails_closed_if_restore_refresh_changes_host(self):
+        original, candidate, drift = object(), object(), object()
+        host_policy = original
+        refresh_count = 0
+        stopped = []
+
+        def replace(proposed):
+            nonlocal host_policy
+            host_policy = proposed
+            if proposed is candidate:
+                return False
+            return host_policy
+
+        def refresh():
+            nonlocal host_policy, refresh_count
+            refresh_count += 1
+            host_policy = drift
+
+        controller = self._transaction_controller(
+            original, replace, refresh=refresh, get_policy=lambda: host_policy,
+            stop=lambda reason: stopped.append(reason),
+        )
+
+        with self.assertRaisesRegex(RuntimeError, "controller is disabled"):
+            controller.replace_policy_transactionally(candidate)
+        self.assertEqual(refresh_count, 2)
+        self.assertIs(controller.policy, original)
+        self.assertIs(host_policy, drift)
+        self.assertEqual(len(stopped), 1)
+
+    def test_transactional_replacement_fails_closed_when_host_restore_is_rejected(self):
+        original, candidate = object(), object()
+        host_policy = original
+        stopped = []
+        starts = []
+
+        def replace(proposed):
+            nonlocal host_policy
+            if proposed is candidate:
+                host_policy = candidate
+                raise RuntimeError("candidate write failed")
+            return False
+
+        controller = self._transaction_controller(
+            original, replace,
+            get_policy=lambda: host_policy,
+            start=lambda _mode: starts.append("start"),
+            start_supplement=lambda *_args: starts.append("supplement"),
+            stop=lambda reason: stopped.append(reason),
+        )
+
+        with self.assertRaisesRegex(RuntimeError, "controller is disabled"):
+            controller.replace_policy_transactionally(candidate)
+        self.assertIs(controller.policy, original)
+        self.assertIs(host_policy, candidate)
+        self.assertEqual(len(stopped), 1)
+        with self.assertRaisesRegex(RuntimeError, "disabled"):
+            controller.start()
+        with self.assertRaisesRegex(RuntimeError, "disabled"):
+            controller.start_supplement(1, 0)
+        with self.assertRaisesRegex(RuntimeError, "disabled"):
+            controller.replace_policy_transactionally(original)
+        self.assertEqual(starts, [])
+
+    def test_transactional_replacement_fails_closed_if_restore_writes_then_raises(self):
+        original, candidate = object(), object()
+        host_policy = original
+        refresh_count = 0
+        stopped = []
+
+        def replace(proposed):
+            nonlocal host_policy
+            host_policy = proposed
+            if proposed is original:
+                raise RuntimeError("restore wrote then failed")
+            return host_policy
+
+        def refresh():
+            nonlocal refresh_count
+            refresh_count += 1
+            if refresh_count == 1:
+                raise RuntimeError("candidate refresh failed")
+
+        controller = self._transaction_controller(
+            original, replace, refresh=refresh, get_policy=lambda: host_policy,
+            stop=lambda reason: stopped.append(reason),
+        )
+
+        with self.assertRaisesRegex(RuntimeError, "controller is disabled"):
+            controller.replace_policy_transactionally(candidate)
+        self.assertIs(controller.policy, original)
+        self.assertIs(host_policy, original)
+        self.assertEqual(len(stopped), 1)
+
+    def test_transactional_replacement_fails_closed_if_restore_writes_then_rejects(self):
+        original, candidate = object(), object()
+        host_policy = original
+        refresh_count = 0
+        stopped = []
+
+        def replace(proposed):
+            nonlocal host_policy
+            host_policy = proposed
+            if proposed is candidate:
+                return host_policy
+            return False
+
+        def refresh():
+            nonlocal refresh_count
+            refresh_count += 1
+            if refresh_count == 1:
+                raise RuntimeError("candidate refresh failed")
+
+        controller = self._transaction_controller(
+            original, replace, refresh=refresh, get_policy=lambda: host_policy,
+            stop=lambda reason: stopped.append(reason),
+        )
+
+        with self.assertRaisesRegex(RuntimeError, "controller is disabled"):
+            controller.replace_policy_transactionally(candidate)
+        self.assertIs(controller.policy, original)
+        self.assertIs(host_policy, original)
+        self.assertEqual(len(stopped), 1)
+
+    def test_transactional_replacement_rejects_supplement_and_reentrancy(self):
+        original, candidate, nested_candidate = object(), object(), object()
+        host_policy = original
+        calls = []
+        controller = None
+
+        def replace(proposed):
+            nonlocal host_policy
+            calls.append(proposed)
+            if proposed is candidate:
+                self.assertFalse(controller.replace_policy_transactionally(nested_candidate))
+                host_policy = proposed
+            return host_policy
+
+        active_controller = self._transaction_controller(
+            original, lambda proposed: calls.append(proposed) or proposed,
+            get_policy=lambda: original,
+            get_supplement_active=lambda: True,
+        )
+        self.assertFalse(active_controller.replace_policy_transactionally(candidate))
+        self.assertEqual(calls, [])
+
+        controller = self._transaction_controller(
+            original, replace, get_policy=lambda: host_policy,
+        )
+        self.assertTrue(controller.replace_policy_transactionally(candidate))
+        self.assertIs(controller.policy, candidate)
+        self.assertEqual(calls, [candidate])
+
+    def test_transactional_replacement_without_getter_requires_restore_identity(self):
+        original, candidate = object(), object()
+        host_policy = original
+        rejected = False
+
+        def replace(proposed):
+            nonlocal host_policy, rejected
+            host_policy = proposed
+            if proposed is candidate and not rejected:
+                rejected = True
+                return False
+            return host_policy
+
+        controller = self._transaction_controller(original, replace)
+        self.assertFalse(controller.replace_policy_transactionally(candidate))
+        self.assertIs(controller.policy, original)
+        self.assertIs(host_policy, original)
+
+    def test_embedded_controls_cannot_restart_a_failed_policy_controller(self):
+        source = Path(play.__file__).read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        main = next(node for node in tree.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        nested = {node.name: node for node in ast.walk(main)
+                  if isinstance(node, ast.FunctionDef)}
+
+        refresh = nested["refresh_embedded_start_button"]
+        self.assertIn("_policy_transaction_failed", {
+            node.attr for node in ast.walk(refresh) if isinstance(node, ast.Attribute)
+        })
+
+        start_button_call = next(
+            node for node in ast.walk(main)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "Button"
+            and any(keyword.arg == "command" and isinstance(keyword.value, ast.Name)
+                    and keyword.value.id == "start_embedded_play"
+                    for keyword in node.keywords)
+        )
+        self.assertIsNotNone(start_button_call)
+        embedded_start = nested["start_embedded_play"]
+        self.assertTrue(any(
+            isinstance(node, ast.ExceptHandler)
+            and isinstance(node.type, ast.Name) and node.type.id == "RuntimeError"
+            for node in ast.walk(embedded_start)
+        ))
+
+        supplement_start = nested["start_supplement_round"]
+        self.assertIn("_require_policy_controller_usable", {
+            node.attr for node in ast.walk(supplement_start)
+            if isinstance(node, ast.Attribute)
+        })
+
+    def test_teach_quality_is_published_on_capture_and_reset_without_gui(self):
+        source_path = Path(play.__file__).resolve()
+        module = ast.parse(source_path.read_text(encoding="utf-8"))
+        main = next(node for node in module.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        nested = {node.name: node for node in ast.walk(main)
+                  if isinstance(node, ast.FunctionDef)}
+
+        def call_names(node):
+            return {
+                child.func.id if isinstance(child.func, ast.Name)
+                else child.func.attr if isinstance(child.func, ast.Attribute) else ""
+                for child in ast.walk(node) if isinstance(child, ast.Call)
+            }
+
+        self.assertIn("quality_changed", {arg.arg for arg in main.args.kwonlyargs})
+        self.assertIn("publish_quality", call_names(nested["tick"]))
+        self.assertIn("quality_summary", {
+            node.attr for node in ast.walk(nested["tick"]) if isinstance(node, ast.Attribute)
+        })
+        self.assertIn("publish_quality", call_names(nested["start"]))
+        self.assertIn("activate", call_names(nested["start"]))
+        self.assertIn("clear", call_names(nested["stop"]))
+        self.assertNotIn("publish_quality", call_names(nested["stop"]))
+        self.assertIn("format_quality_summary", call_names(nested["publish_quality"]))
+        start_calls = call_names(nested["start"])
+        self.assertIn("askokcancel", start_calls)
+        start_prompt = min(node.lineno for node in ast.walk(nested["start"])
+                           if isinstance(node, ast.Call)
+                           and isinstance(node.func, ast.Attribute)
+                           and node.func.attr == "askokcancel")
+        start_clear = min(node.lineno for node in ast.walk(nested["start"])
+                          if isinstance(node, ast.Call)
+                          and isinstance(node.func, ast.Attribute)
+                          and node.func.attr == "clear")
+        self.assertLess(start_prompt, start_clear)
+
+        transfer = nested["transfer"]
+        transfer_load = min(node.lineno for node in ast.walk(transfer)
+                            if isinstance(node, ast.Call)
+                            and isinstance(node.func, ast.Name)
+                            and node.func.id == "load_package")
+        transfer_prompt = min(node.lineno for node in ast.walk(transfer)
+                              if isinstance(node, ast.Call)
+                              and isinstance(node.func, ast.Attribute)
+                              and node.func.attr == "askokcancel"
+                              and node.lineno > transfer_load)
+        transfer_replace = min(node.lineno for node in ast.walk(transfer)
+                               if isinstance(node, ast.Assign)
+                               and any(isinstance(target, ast.Name) and target.id == "policy"
+                                       for target in node.targets)
+                               and isinstance(node.value, ast.Name)
+                               and node.value.id == "candidate")
+        self.assertLess(transfer_load, transfer_prompt)
+        self.assertLess(transfer_prompt, transfer_replace)
+
+
+
+@unittest.skipIf(Image is None, "Pixel checks require Pillow")
+class PixelTests(unittest.TestCase):
+    def frame(self, x, y, center):
+        image = Image.new("RGB", (480, 300), "#08121e")
+        draw = ImageDraw.Draw(image)
+        draw.ellipse((x - 9, y - 9, x + 9, y + 9), fill=play.SIGNAL)
+        draw.rectangle((center - 32, 268, center + 31, 278), fill=play.PAD)
+        return image
+
+    def test_direction_from_pixels(self):
+        for x, expected in ((50, -1), (241, 0), (410, 1)):
+            dx, dy = play.observe(self.frame(x, 100, 240))
+            self.assertEqual(play.choose_action(dx), expected)
+            self.assertAlmostEqual(dy, 173, delta=1)
+
+    def test_marker_bounds_match_observation_and_signal_review(self):
+        # OpenAI-Codex
+        from shadowplayer_worker.perception.scope_reading import verify_signal_review_evidence
+        from types import SimpleNamespace
+
+        with self.frame(120, 100, 240) as image:
+            signal, paddle = play.marker_bounds(image)
+            self.assertEqual(signal, (111, 91, 130, 110))
+            self.assertEqual(paddle, (208, 268, 272, 279))
+            self.assertEqual(play.observe(image),
+                             ((111 + 130 - 208 - 272) / 2, (268 + 279 - 91 - 110) / 2))
+            def event(name, box, order):
+                x0, y0, x1, y1 = box
+                return SimpleNamespace(name=name, meaning="Visible marker", confidence=.75,
+                                       bounds=(x0 / 480, y0 / 300, (x1 - x0) / 480,
+                                               (y1 - y0) / 300), order=order)
+            evidence = verify_signal_review_evidence(
+                (), (event("signal", signal, 0), event("paddle", paddle, 1)),
+                signal_box=signal, paddle_box=paddle,
+                source_size=(480, 300), png_size=(480, 300),
+            )
+            self.assertTrue(evidence.sufficient)
+
+    def test_session_requires_explicit_activation_and_clears_on_stop(self):
+        session = play.SignalCatchSession()
+        frame = self.frame(240, 100, 240)
+        with self.assertRaises(RuntimeError):
+            session.observe(frame, 1.0)
+
+        session.activate()
+        session.observe(frame, 1.0)
+        self.assertTrue(session.active)
+        self.assertEqual(session.memory_size, 1)
+
+        session.clear()
+        self.assertFalse(session.active)
+        self.assertEqual(session.memory_size, 0)
+        with self.assertRaises(RuntimeError):
+            session.observe(frame, 1.025)
+
+    def test_session_tracks_motion_in_a_bounded_history(self):
+        session = play.SignalCatchSession()
+        session.activate()
+        observation = None
+        for index in range(10):
+            frame = self.frame(100 + index, 100, 240 + index)
+            observation = session.observe(frame, 1.0 + index * 0.02)
+
+        self.assertEqual(session.memory_size, session.HISTORY_CAPACITY)
+        self.assertAlmostEqual(observation.signal_velocity_x, 50, delta=1)
+        self.assertAlmostEqual(observation.paddle_velocity_x, 50, delta=1)
+        self.assertAlmostEqual(observation.relative_velocity_x, 0, delta=1)
+        self.assertAlmostEqual(session.control_error(observation), observation.dx)
+
+    def test_session_recognizes_visible_catch_and_miss_transitions(self):
+        caught = play.SignalCatchSession()
+        caught.activate()
+        caught.observe(self.frame(240, 255, 240), 1.0)
+        caught_event = caught.observe(self.frame(350, 18, 240), 1.05)
+        self.assertEqual(caught_event.event, "catch-estimated")
+
+        missed = play.SignalCatchSession()
+        missed.activate()
+        missed.observe(self.frame(100, 255, 240), 1.0)
+        miss_event = missed.observe(self.frame(350, 18, 240), 1.05)
+        self.assertEqual(miss_event.event, "miss-estimated")
+
+    def test_expired_or_invalid_observation_clears_session_memory(self):
+        session = play.SignalCatchSession()
+        session.activate()
+        frame = self.frame(200, 100, 240)
+        session.observe(frame, 1.0)
+        with self.assertRaisesRegex(ValueError, "expired"):
+            session.observe(frame, 1.0 + play.MAX_FRAME_GAP + 0.001)
+        self.assertFalse(session.active)
+        self.assertEqual(session.memory_size, 0)
+
+        session.activate()
+        session.observe(frame, 2.0)
+        with self.assertRaisesRegex(ValueError, "Missing or malformed marker"):
+            session.observe(Image.new("RGB", (480, 300)), 2.025)
+        self.assertFalse(session.active)
+        self.assertEqual(session.memory_size, 0)
+
+    def test_capture_failure(self):
+        for size in ((480, 300), (10, 10)):
+            with self.assertRaises(ValueError):
+                play.observe(Image.new("RGB", size))
+        frame = self.frame(50, 100, 240)
+        ImageDraw.Draw(frame).ellipse((140, 90, 158, 108), fill=play.SIGNAL)
+        with self.assertRaises(ValueError):
+            play.observe(frame)
+
+    def test_observe_requires_exact_marker_rgb(self):
+        frame = self.frame(50, 100, 240)
+        ImageDraw.Draw(frame).ellipse((41, 91, 59, 109), fill="#ffb856")
+        with self.assertRaises(ValueError):
+            play.observe(frame)
+
+    def test_observe_rejects_disconnected_marker_pixels(self):
+        frame = self.frame(50, 100, 240)
+        ImageDraw.Draw(frame).point((61, 100), fill=play.SIGNAL)
+        with self.assertRaises(ValueError):
+            play.observe(frame)
+
+    def test_observe_rejects_malformed_marker_shapes(self):
+        signal_line = Image.new("RGB", (480, 300), "#08121e")
+        draw = ImageDraw.Draw(signal_line)
+        draw.line((41, 100, 59, 100), fill=play.SIGNAL)
+        draw.rectangle((208, 268, 271, 278), fill=play.PAD)
+        with self.assertRaises(ValueError):
+            play.observe(signal_line)
+
+        pad_line = Image.new("RGB", (480, 300), "#08121e")
+        draw = ImageDraw.Draw(pad_line)
+        draw.ellipse((41, 91, 59, 109), fill=play.SIGNAL)
+        draw.line((208, 268, 271, 268), fill=play.PAD)
+        with self.assertRaises(ValueError):
+            play.observe(pad_line)
+
+    def test_render_observe_act(self):
+        game = play.Round("Visual")
+        for _ in range(600):
+            image = self.frame(play.COURSE[game.drops], game.y, game.x)
+            dx, _ = play.observe(image)
+            game.advance(play.choose_action(dx), 0.033)
+            if game.drops == len(play.COURSE):
+                break
+        self.assertEqual(game.catches, len(play.COURSE))
+        self.assertGreater(game.reversals, 0)
+        self.assertGreater(game.travel_px, 0)
+
+    def test_imitation_uses_demonstration_not_visual_rule(self):
+        policy = PlayStyle()
+        for tick in range(16):
+            dx, dy = play.observe(self.frame(100 if tick < 8 else 350, 120, 230))
+            # Deliberately move away from each signal in this synthetic fixture.
+            policy.record(tick / 30, dx, dy, 1 if tick < 8 else -1)
+        self.assertTrue(policy.train())
+        dx, dy = play.observe(self.frame(110, 124, 230))
+        self.assertEqual(play.choose_action(dx), -1)
+        self.assertEqual(policy.predict(dx, dy), 1)
+        self.assertIsNone(policy.predict(0, 10))
+
+    def test_imitation_requires_support_but_preserves_explicit_zero(self):
+        class FixedPolicy:
+            def __init__(self, action):
+                self.action = action
+
+            def predict(self, _dx, _dy):
+                return self.action
+
+        self.assertEqual(play.resolve_imitation_action(FixedPolicy(0), 0, 10), 0)
+        self.assertEqual(play.resolve_imitation_action(FixedPolicy(0.0), 0, 10), 0.0)
+        with self.assertRaisesRegex(play.UnsupportedImitationAction, "no supported action"):
+            play.resolve_imitation_action(FixedPolicy(None), 0, 10)
+
+    def test_imitation_uses_supported_prediction_for_continuous_models(self):
+        policy = PlayStyle()
+        for index, action in enumerate([-1.0, 1.0] * 6):
+            policy.record(index / 30, 10, 44, action)
+        self.assertTrue(policy.train())
+        self.assertEqual(policy.predict(10, 44), 0.0)
+        with self.assertRaisesRegex(play.UnsupportedImitationAction, "Unknown is not treated"):
+            play.resolve_imitation_action(policy, 10, 44)
+
+        smooth = PlayStyle()
+        for index, action in enumerate([0.1, 0.2, 0.3, 0.4, 0.5, 0.6] * 2):
+            smooth.record(index / 30, 10 + index % 2, 44, action)
+        self.assertTrue(smooth.train())
+        self.assertIsInstance(play.resolve_imitation_action(smooth, 10, 44), float)
+
+    def test_temporal_imitation_requires_ordered_observations_and_resets_between_runs(self):
+        class TemporalPolicy:
+            def __init__(self):
+                self.calls = []
+                self.reset_count = 0
+
+            def observe(self, timestamp, dx, dy):
+                self.calls.append((timestamp, dx, dy))
+                return 1 if len(self.calls) == 1 else None
+
+            def reset(self):
+                self.calls.clear()
+                self.reset_count += 1
+
+        policy = TemporalPolicy()
+        with self.assertRaisesRegex(play.UnsupportedImitationAction, "requires sequential observations"):
+            play.resolve_imitation_action(policy, 5, 10)
+        self.assertEqual(policy.calls, [])
+        self.assertEqual(play.resolve_imitation_action(policy, 5, 10, 1.25), 1)
+        self.assertEqual(policy.calls, [(1.25, 5, 10)])
+        with self.assertRaisesRegex(play.UnsupportedImitationAction, "Unknown is not treated"):
+            play.resolve_imitation_action(policy, 5, 10, 1.3)
+
+        policy.reset()
+        self.assertEqual(policy.reset_count, 1)
+        self.assertEqual(play.resolve_imitation_action(policy, 5, 10, 8.0), 1)
+
+    def test_teach_input_provenance_is_category_only(self):
+        self.assertEqual(play.input_source_category({"Keyboard"}), "manual_keyboard")
+        self.assertEqual(play.input_source_category({"Mouse / touchpad pointer"}), "manual_pointer")
+        self.assertEqual(play.input_source_category({"Rudder pedals"}), "manual_game_controller")
+        self.assertEqual(play.input_source_category({"Keyboard", "Stylus / pen"}), "mixed")
+        self.assertEqual(play.input_source_category(set()), "unknown")
+        self.assertEqual(play.input_source_category({"private device name"}), "unknown")
+
+    def test_standalone_export_reviews_and_saves_the_same_package_preview(self):
+        source_path = Path(play.__file__).resolve()
+        module = ast.parse(source_path.read_text(encoding="utf-8"))
+        main = next(node for node in module.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        transfer = next(node for node in ast.walk(main)
+                        if isinstance(node, ast.FunctionDef) and node.name == "transfer")
+        calls = sorted(
+            (node for node in ast.walk(transfer) if isinstance(node, ast.Call)),
+            key=lambda node: node.lineno,
+        )
+        prepare = next(node for node in calls
+                       if isinstance(node.func, ast.Name)
+                       and node.func.id == "prepare_package_preview")
+        confirm = next(node for node in calls
+                       if isinstance(node.func, ast.Attribute)
+                       and node.func.attr == "askokcancel")
+        save = next(node for node in calls
+                    if isinstance(node.func, ast.Name)
+                    and node.func.id == "save_package_preview")
+        self.assertLess(prepare.lineno, confirm.lineno)
+        self.assertLess(confirm.lineno, save.lineno)
+        self.assertTrue(any(
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "format_package_preview"
+            for node in ast.walk(confirm)
+        ))
+        self.assertIsInstance(save.args[0], ast.Name)
+        self.assertEqual(save.args[0].id, "plan")
+        preview_call = next(node for node in calls
+                            if isinstance(node.func, ast.Name)
+                            and node.func.id == "prepare_package_preview")
+        keywords = {item.arg: item.value for item in preview_call.keywords}
+        self.assertEqual(ast.literal_eval(keywords["source_category"]), "unknown")
+        self.assertEqual(ast.literal_eval(keywords["consent_scope"]), "this_local_export_only")
+
+
+class RoundTests(unittest.TestCase):
+    def test_limits_and_misses(self):
+        game = play.Round("Idle")
+        with self.assertRaises(ValueError):
+            game.advance(2, .03)
+        while game.drops < len(play.COURSE):
+            game.advance(0, .03)
+        self.assertEqual(game.catches, 0)
+        self.assertEqual(game.travel_px, 0)
+        with self.assertRaises(ValueError):
+            game.advance(0, .03)
+
+
+class CaptureWorkerTests(unittest.TestCase):
+    def test_invalidation_discards_late_frame_and_closes_it(self):
+        started = Event()
+        release = Event()
+        closed = Event()
+
+        class Frame:
+            def close(self):
+                closed.set()
+
+        frame = Frame()
+
+        def capture(window_handle):
+            self.assertEqual(window_handle, 73)
+            started.set()
+            release.wait(1)
+            return frame
+
+        worker = play.CanvasCaptureWorker(capture)
+        self.assertTrue(worker.request(73))
+        self.assertTrue(started.wait(1))
+        worker.invalidate()
+        release.set()
+
+        self.assertTrue(closed.wait(1))
+        deadline = time.monotonic() + 1
+        while worker.busy and time.monotonic() < deadline:
+            time.sleep(0.005)
+        self.assertFalse(worker.busy)
+        self.assertIsNone(worker.poll())
+
+    def test_capture_exception_is_returned_as_an_error(self):
+        worker = play.CanvasCaptureWorker(
+            lambda _handle: (_ for _ in ()).throw(OSError("synthetic capture fault"))
+        )
+        self.assertTrue(worker.request(91))
+
+        deadline = time.monotonic() + 1
+        result = None
+        while result is None and time.monotonic() < deadline:
+            result = worker.poll()
+            if result is None:
+                time.sleep(0.005)
+
+        self.assertIsNotNone(result)
+        self.assertIsNone(result[1])
+        self.assertIn("OSError: synthetic capture fault", result[3])
+        worker.invalidate()
+
+
+class TeachLabelEvidenceTests(unittest.TestCase):
+    def test_advance_receives_aligned_action_once_for_all_teach_routes(self):
+        from shadowplayer_worker.devices.human_input import HumanInputTimeline
+        for route in ("standalone", "ordinary", "supplement"):
+            for label, captured, expected in (((1, "manual_keyboard"), 0.0, 1),
+                                              ((-0.5, "manual_pointer"), 0.75, -0.5),
+                                              ((0.0, "manual_pointer"), 1.0, 0.0),
+                                              (None, -0.25, -0.25), (None, None, 0)):
+                with self.subTest(route=route, label=label):
+                    game = Mock()
+                    play._advance_teach_step(game, label, captured, 0.025)
+                    game.advance.assert_called_once_with(expected, 0.025)
+                    self.assertIs(type(game.advance.call_args.args[0]), type(expected))
+        timeline = HumanInputTimeline()
+        timeline.activate()
+        timeline.sample(1.0, 0, 100)
+        timeline.record_key("Right", True, 1.01)
+        timeline.record_key("Right", False, 1.02)
+        game = Mock()
+        for timestamp in (1.03, 1.05):
+            aligned = timeline.sample(timestamp, 0, 100)
+            label = play._teach_sample_label(aligned, None, ("Keyboard",), (), 0, False, 0)
+            play._advance_teach_step(game, label, None, 0.025)
+        self.assertEqual([call.args[0] for call in game.advance.call_args_list], [1, 0])
+        tree = ast.parse(Path(play.__file__).read_text(encoding="utf-8"))
+        tick = next(node for node in ast.walk(tree)
+                    if isinstance(node, ast.FunctionDef) and node.name == "tick")
+        self.assertTrue(any(isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                            and node.func.id == "_advance_teach_step" for node in ast.walk(tick)))
+
+    def test_touch_conflict_skips_labels_for_both_teach_routes(self):
+        aligned = SimpleNamespace(action=0, ambiguous_short_press_interval_skipped=False)
+        for combined in (0.0, 0.5, -0.5):
+            with self.subTest(combined=combined):
+                directions, present = play._continuous_input_evidence(
+                    ((devices.SOURCE_TOUCHSCREEN, combined),), pointer_conflict=True)
+                self.assertEqual(directions, 3)
+                self.assertIsNone(play._teach_sample_label(
+                    aligned, combined, (devices.SOURCE_TOUCHSCREEN,),
+                    (devices.SOURCE_TOUCHSCREEN,), directions, present, 0, True))
+        source = devices.SOURCE_TOUCHSCREEN
+        idle = play._selected_continuous_values((), (source,), (), active=True, has_control=True)
+        self.assertEqual(idle, ((source, 0.0),))
+        self.assertEqual(play._teach_sample_label(
+            aligned, 0.0, (source,), (), 0, True, 0), (0.0, "manual_pointer"))
+        self.assertEqual(play._selected_continuous_values(
+            (), (source,), (source,), active=True, has_control=True), ())
+
+    def test_observation_capacity_includes_skipped_intervals(self):
+        supplement = play._SupplementRound(1, 0)
+        handoff = play._TeachDemonstrationHandoff()
+        for i in range(2048):
+            if i == 1024:
+                supplement.omit_observation()
+                handoff.observe(None)
+            else:
+                supplement.append(i * 0.025, i % 10, 100, 0, "manual_keyboard")
+                handoff.observe("manual_keyboard")
+        self.assertTrue(supplement.full and handoff.full)
+        self.assertEqual(supplement.segment_starts, [0, 1024])
+        self.assertEqual(handoff.segment_starts, [0, 1024])
+        with self.assertRaises(OverflowError):
+            supplement.omit_observation()
+        with self.assertRaises(OverflowError):
+            handoff.observe(None)
+
+    def test_one_analog_source_keeps_reversals_and_zero_as_float(self):
+        timeline = __import__("shadowplayer_worker.devices.human_input", fromlist=["HumanInputTimeline"]).HumanInputTimeline()
+        timeline.activate()
+        history = devices.TimedControlHistory()
+        source = devices.SOURCE_SHARED_POINTER
+        labels = []
+        for timestamp, value in ((1, -0.5), (2, 0.75), (3, 0.0)):
+            mask, present = play._continuous_input_evidence(((source, value),))
+            history.record(timestamp, value, (source,),
+                           active_sources=(source,) if value else (),
+                           continuous_directions=mask, continuous_present=present)
+            control, sources, active = history.at_snapshot(timestamp)
+            directions, present, start, overlap = history.teach_evidence_between(
+                timeline.last_sample_at, timestamp)
+            aligned = timeline.sample(timestamp, 0, 100)
+            labels.append(play._teach_sample_label(
+                aligned, control, sources, active, directions, present, start, overlap))
+        self.assertEqual([item[0] for item in labels], [-0.5, 0.75, 0.0])
+        self.assertTrue(all(type(item[0]) is float for item in labels))
+
+    def test_simultaneous_and_mixed_conflicts_are_not_labels(self):
+        aligned = SimpleNamespace(action=1, ambiguous_short_press_interval_skipped=False)
+        self.assertIsNone(play._teach_sample_label(
+            aligned, 0.5, ("Keyboard", "Game controller"), ("Keyboard", "Game controller"),
+            1, True, 0, False))
+        aligned.action = 0
+        self.assertIsNone(play._teach_sample_label(
+            aligned, 0.0, ("Game controller", "Steering wheel"), (),
+            3, True, 0, True))
+        self.assertEqual(play._teach_sample_label(
+            aligned, None, ("Keyboard",), (), 0, False, 0), (0, "manual_keyboard"))
+        aligned.ambiguous_short_press_interval_skipped = True
+        self.assertIsNone(play._teach_sample_label(
+            aligned, None, ("Keyboard",), (), 0, False, 0))
+
+    def test_supplement_gaps_keep_indices_and_clear(self):
+        supplement = play._SupplementRound(1, 0)
+        supplement.omit_observation()
+        supplement.append(10, 0, 100, 0, "manual_keyboard")
+        supplement.omit_observation()
+        supplement.omit_observation()
+        supplement.append(10.04, 1, 100, 0.5, "manual_pointer")
+        result = supplement.outcome("complete")
+        self.assertEqual((result.omitted_count, result.segment_starts), (3, (0, 1)))
+        self.assertEqual(len(result.rows), len(result.sample_sources))
+        self.assertAlmostEqual(result.rows[1][0], 0.04)
+        self.assertEqual(result.quality, ())
+        supplement.clear()
+        self.assertEqual((supplement.omitted_count, supplement.segment_starts), (0, []))
+
+if __name__ == "__main__":
+    unittest.main()
+# Layout: OpenAI-Codex_layout_architect

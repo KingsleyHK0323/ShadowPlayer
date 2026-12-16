@@ -1,5 +1,14 @@
 # Change Log
 
+## 2026-12-16 — Organize source and tests by feature
+
+- Group Python code into `app`, `cli`, `devices`, `learning`, `perception`, `practice`, `privacy`, `providers`, `teaching`, and `workspace`. Keep the seven direct command files and their `python -m shadowplayer_worker.<name>` entry points.
+- Move internal imports from the former flat layout to package modules. Group tests by package area plus `integration`; place the scope-analysis, worker-health, historical-local, Host–Worker, Teach round-trip, and visual-frame-search suites in their assigned areas.
+- Place the UI-only preview at `src/dotnet/ShadowPlayer.UiPreview/` and Windows installer sources at `packaging/windows/`. Keep the Host at `src/dotnet/ShadowPlayer.Host/`.
+- See [Architecture](docs/architecture.md) for canonical imports, command forms, and test placement.
+
+<!-- Updated by: OpenAI-Codex_layout_docs -->
+
 ## 2026-12-16 — One-request local history wait choice (#35 B47B, development code only)
 
 - Keep the local historical review at a 20-second transport timeout and a 30-second app wait by default. Add an unchecked per-request choice for a 60-second transport timeout and a 70-second app wait.
