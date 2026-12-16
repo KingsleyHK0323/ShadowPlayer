@@ -204,6 +204,12 @@ In **Game Monitor**, select one row under the local screen review results and ch
 
 The local result shows a confirmed label only when the local review supports it. Unknown, conflicting and manual-review results need your attention. AI confidence is reported by the model and may be incomplete or mistaken. Masked regions and text-only responses cannot be located. Changing the frame, selection, scope or page, resuming preview, or losing authorization closes the view. Locating a result does not capture another frame, send an image, save a file or accept a label. <!-- OpenAI-Codex -->
 
+#### Search for a taught label on one frame
+
+In **Game Monitor**, pause an already authorized source and select exactly one fitted project in the local screen review list. Choose a taught label that has at least two examples, then select **Search on this frame**. The bounded local search checks the current masked frame against the selected label's visual examples. It reports one supported position or explains when the evidence is unknown, conflicting, ambiguous, blocked or incomplete. A box appears only for a supported result. Support counts describe matching examples, and feature distance and margin are model measures rather than probabilities.
+
+The search uses the paused frame and its existing exclusion masks. It does not capture another frame, send an image to AI, send input, change the model or save a result. A newer frame, changed project or label, changed scope, page change, cancellation or lost authorization clears the search. These checks use synthetic images and fake UI callbacks only. No rendered Windows interface or real game screen was tested. <!-- OpenAI-Codex -->
+
 #### Visual response pixel-boundary review
 
 Both read-only image interpretation and Signal Catch vision responses are checked against the exact selected crop and its current exclusion masks before display or review. Masked PNG preparation reapplies projected masks after each resize, and the preview hash and transmitted bytes come from the same prepared image. Any reported text or event box that touches a masked pixel rejects the entire response. Fully masked crops are rejected before confirmation. Signal Catch vision keeps the exact 480 × 300 image size and is rejected before confirmation if preparation changes those dimensions.

@@ -4789,9 +4789,10 @@ def main(argv=None, *, _dpi_context_active=False):
             VisualTeachingFrameLedger, VisualTeachingProject,
             format_visual_prediction, resolve_visual_action,
         )
-        from .visual_teaching import visual_examples_to_dict
+        from .visual_teaching import MIN_PREDICTION_SUPPORT, visual_examples_to_dict
         from .visual_teaching_session import group_visual_examples
         from .visual_teaching_session import validate_confirmed_label
+        from . import visual_frame_search_ui as frame_search_ui
         from .visual_play import main as create_embedded_play
         from .privacy_notice import (
             LEGAL_LINKS, NOTICE_LAST_UPDATED, NOTICE_VERSION, complete_notice_decision,
@@ -4867,9 +4868,10 @@ def main(argv=None, *, _dpi_context_active=False):
             VisualTeachingFrameLedger, VisualTeachingProject,
             format_visual_prediction, resolve_visual_action,
         )
-        from visual_teaching import visual_examples_to_dict
+        from visual_teaching import MIN_PREDICTION_SUPPORT, visual_examples_to_dict
         from visual_teaching_session import group_visual_examples
         from visual_teaching_session import validate_confirmed_label
+        import visual_frame_search_ui as frame_search_ui
         from visual_play import main as create_embedded_play
         from privacy_notice import (
             LEGAL_LINKS, NOTICE_LAST_UPDATED, NOTICE_VERSION, complete_notice_decision,
@@ -5212,6 +5214,24 @@ def main(argv=None, *, _dpi_context_active=False):
         master=root, value="No pixel bounds are confirmed. Preview selected project bounds first."
     )
     screen_review_confirmed = tk.BooleanVar(master=root, value=False)
+    frame_search_label_var = tk.StringVar(master=root, value="")
+    frame_search_status = tk.StringVar(
+        master=root,
+        value="Choose one fitted project and a taught label, then search a paused frame.",
+    )
+    frame_search_coordinator = frame_search_ui.FrameSearchCoordinator()
+    frame_search_label_choices = {}
+    frame_search_token = None
+    frame_search_generation = 0
+    frame_search_page_revision = 0
+    frame_search_after = None
+    frame_search_snapshot = None
+    frame_search_frame = None
+    frame_search_project = None
+    frame_search_model = None
+    frame_search_label = None
+    frame_search_outcome = None
+    frame_search_shutdown = False
     visual_scope_generation = 0
     visual_scope_time_origin = None
     visual_frame_captured_at_ms = None
@@ -5685,6 +5705,49 @@ def main(argv=None, *, _dpi_context_active=False):
     screen_location_panel = make_location_panel(screen_review_panel, "screen")
     screen_location_panel.grid(row=8, column=0, columnspan=3, sticky="ew", pady=3)
     screen_review_result_tree.bind("<<TreeviewSelect>>", lambda _event: clear_location_preview())
+    frame_search_panel = ttk.Labelframe(
+        screen_review_panel, text="Search taught labels on this frame", padding=6,
+    )
+    frame_search_panel.grid(row=9, column=0, columnspan=3, sticky="ew", pady=(3, 1))
+    frame_search_panel.columnconfigure(0, weight=1)
+    ttk.Label(
+        frame_search_panel,
+        text=(
+            "Choose one fitted project and one label. Search uses only this paused, "
+            "authorized frame with its current masks. It does not capture another frame, "
+            "send an image to AI, send input, or change the model."
+        ),
+        wraplength=700, justify="left",
+    ).grid(row=0, column=0, sticky="ew", padx=3, pady=(0, 4))
+    frame_search_actions = ttk.Frame(frame_search_panel, style="Panel.TFrame")
+    frame_search_actions.grid(row=1, column=0, sticky="ew", pady=(1, 3))
+    ttk.Label(frame_search_actions, text="Target label").pack(side="left", padx=(0, 4))
+    frame_search_label_combo = ttk.Combobox(
+        frame_search_actions, textvariable=frame_search_label_var,
+        values=(), state="disabled", width=30,
+    )
+    frame_search_label_combo.pack(side="left", padx=(0, 5))
+    frame_search_run_button = ttk.Button(
+        frame_search_actions, text="Search on this frame",
+        command=lambda: start_frame_search(), state="disabled",
+    )
+    frame_search_run_button.pack(side="left", padx=(0, 5))
+    frame_search_secondary_actions = ttk.Frame(frame_search_panel, style="Panel.TFrame")
+    frame_search_secondary_actions.grid(row=2, column=0, sticky="ew", padx=3, pady=(0, 2))
+    frame_search_cancel_button = ttk.Button(
+        frame_search_secondary_actions, text="Cancel search",
+        command=lambda: cancel_frame_search(), state="disabled",
+    )
+    frame_search_cancel_button.pack(side="left", padx=(0, 5))
+    frame_search_clear_button = ttk.Button(
+        frame_search_secondary_actions, text="Clear result",
+        command=lambda: clear_frame_search("Search result cleared."), state="disabled",
+    )
+    frame_search_clear_button.pack(side="left")
+    ttk.Label(
+        frame_search_panel, textvariable=frame_search_status,
+        wraplength=700, justify="left",
+    ).grid(row=3, column=0, sticky="ew", padx=3, pady=(1, 0))
 
     ttk.Label(right, text="CONTROL / LEARNING LOG", style="Section.TLabel").pack(anchor="w")
     ttk.Label(right, text="Live status and review activity", style="Muted.TLabel").pack(anchor="w", pady=(2, 7))
@@ -9877,6 +9940,8 @@ def main(argv=None, *, _dpi_context_active=False):
             preview_generation += 1
         preview_poll_loop.cancel()
         discard_preview_results()
+        if not paused:
+            clear_frame_search("Monitoring stopped. Search results were cleared.")
         if paused and target is not None:
             live_badge.set("●  PREVIEW PAUSED")
         else:
@@ -9920,6 +9985,377 @@ def main(argv=None, *, _dpi_context_active=False):
             import visual_screen_review
         return visual_screen_review
 
+    def _frame_search_live_binding(expected=None, masked_frame=None):
+        if (active_page != "monitor" or preview_running
+                or not _screen_review_is_authorized() or frame is None
+                or visual_frame_captured_at_ms is None):
+            raise PermissionError("A paused authorized frame is required")
+        if expected is not None and frame is not frame_search_frame:
+            raise PermissionError("The retained frame changed")
+        rows = _screen_review_project_rows()
+        if screen_review_catalog_signature(rows) != screen_review_project_signature:
+            raise PermissionError("The visual project data changed")
+        selected = tuple(screen_review_project_tree.selection())
+        if len(selected) != 1:
+            raise PermissionError("Select exactly one fitted visual project")
+        try:
+            slot = int(selected[0])
+        except (TypeError, ValueError, OverflowError):
+            raise PermissionError("The visual project selection changed") from None
+        row = next((item for item in rows if item[0] == slot), None)
+        if row is None or row[3] is None:
+            raise PermissionError("The selected visual project is unavailable")
+        _slot, _name, project, model, examples, _anchor = row
+        if (not isinstance(examples, tuple) or not examples
+                or not isinstance(getattr(model, "examples", None), tuple)):
+            raise PermissionError("The selected visual project has no fitted examples")
+        display_label = frame_search_label_var.get()
+        label_choice = frame_search_label_choices.get(display_label)
+        if not isinstance(label_choice, tuple) or len(label_choice) != 2:
+            raise PermissionError("Choose one currently taught label")
+        label_id, label_text = label_choice
+        if _contains_configured_secret((label_text,), current_configured_secrets()):
+            raise PermissionError("A sensitive label cannot be shown")
+        if expected is not None and (
+                project is not frame_search_project or model is not frame_search_model
+                or label_id != expected.label_id or display_label != frame_search_label):
+            raise PermissionError("The project or label selection changed")
+        source = target if target is not None else source_label
+        identity_frame = masked_frame if masked_frame is not None else frame
+        if source is None or identity_frame is None:
+            raise PermissionError("The authorized source is unavailable")
+        snapshot = frame_search_ui.make_frame_search_snapshot(
+            source_generation=visual_scope_generation,
+            source=source,
+            scope_revision=visual_scope_revision,
+            page_revision=frame_search_page_revision,
+            frame_id=visual_frame_id,
+            captured_at_ms=visual_frame_captured_at_ms,
+            masked_frame=identity_frame,
+            masks=tuple(vision_masks),
+            project_slot=slot,
+            project=project,
+            model=model,
+            label_id=label_id,
+        )
+        if expected is not None:
+            snapshot = replace(snapshot, frame_identity=expected.frame_identity)
+        return snapshot, project, model, label_text, display_label
+
+    def _cancel_frame_search_after():
+        nonlocal frame_search_after
+        pending = frame_search_after
+        frame_search_after = None
+        if pending is not None:
+            try:
+                root.after_cancel(pending[1])
+            except Exception:
+                pass
+
+    def _schedule_frame_search_idle(generation):
+        nonlocal frame_search_after
+        if frame_search_shutdown or frame_search_after is not None:
+            return
+        ticket = object()
+        try:
+            handle = root.after(
+                50, lambda expected=generation, marker=ticket:
+                poll_frame_search_idle(expected, marker),
+            )
+        except Exception:
+            return
+        frame_search_after = (ticket, handle)
+
+    def _schedule_frame_search_poll(token, generation):
+        nonlocal frame_search_after
+        if frame_search_after is not None:
+            _cancel_frame_search_after()
+        ticket = object()
+        try:
+            handle = root.after(
+                50, lambda expected_token=token, expected=generation, marker=ticket:
+                poll_frame_search(expected_token, expected, marker),
+            )
+        except Exception:
+            clear_frame_search("Search could not be checked safely. No location is shown.")
+            return False
+        frame_search_after = (ticket, handle)
+        return True
+
+    def poll_frame_search_idle(generation, ticket):
+        nonlocal frame_search_after
+        if (generation != frame_search_generation or frame_search_after is None
+                or frame_search_after[0] is not ticket):
+            return False
+        frame_search_after = None
+        try:
+            if frame_search_coordinator.busy:
+                _schedule_frame_search_idle(generation)
+            else:
+                update_screen_review_controls()
+        except Exception:
+            update_screen_review_controls()
+        return False
+
+    def clear_frame_search(message="Search result cleared.", *, expected_token=None,
+                           expected_generation=None):
+        nonlocal frame_search_token, frame_search_generation
+        nonlocal frame_search_snapshot, frame_search_frame
+        nonlocal frame_search_project, frame_search_model, frame_search_label
+        nonlocal frame_search_outcome
+        if expected_token is not None and (
+                frame_search_token != expected_token
+                or frame_search_generation != expected_generation):
+            return False
+        active_token = frame_search_token
+        _cancel_frame_search_after()
+        frame_search_generation += 1
+        frame_search_token = None
+        try:
+            if active_token is not None:
+                frame_search_coordinator.cancel(active_token)
+            else:
+                frame_search_coordinator.cancel()
+        except Exception:
+            pass
+        frame_search_snapshot = None
+        frame_search_frame = None
+        frame_search_project = None
+        frame_search_model = None
+        frame_search_label = None
+        frame_search_outcome = None
+        try:
+            canvas.delete("frame-search-result")
+        except Exception:
+            pass
+        frame_search_status.set(message)
+        try:
+            worker_busy = frame_search_coordinator.busy
+        except Exception:
+            worker_busy = False
+        update_screen_review_controls()
+        if worker_busy and not frame_search_shutdown:
+            _schedule_frame_search_idle(frame_search_generation)
+        return True
+
+    def cancel_frame_search():
+        if frame_search_token is None:
+            return False
+        return clear_frame_search(
+            "Search cancelled. No location is shown.",
+            expected_token=frame_search_token,
+            expected_generation=frame_search_generation,
+        )
+
+    def _finish_frame_search(token, generation):
+        nonlocal frame_search_token, frame_search_generation
+        if (frame_search_token != token or frame_search_generation != generation):
+            return False
+        _cancel_frame_search_after()
+        frame_search_token = None
+        frame_search_generation += 1
+        update_screen_review_controls()
+        try:
+            if frame_search_coordinator.busy and not frame_search_shutdown:
+                _schedule_frame_search_idle(frame_search_generation)
+        except Exception:
+            pass
+        return True
+
+    def start_frame_search():
+        nonlocal frame_search_token, frame_search_generation
+        nonlocal frame_search_snapshot, frame_search_frame
+        nonlocal frame_search_project, frame_search_model, frame_search_label
+        nonlocal frame_search_outcome
+        if frame_search_shutdown or frame_search_coordinator.busy:
+            frame_search_status.set(
+                "The previous bounded search is still stopping. No new search was started."
+            )
+            update_screen_review_controls()
+            return False
+        clear_frame_search("Preparing one local search on the current paused frame.")
+        masked_frame = None
+        try:
+            preflight, preflight_project, preflight_model, preflight_text, preflight_display = (
+                _frame_search_live_binding()
+            )
+            masked_frame = apply_exclusion_masks(frame, tuple(vision_masks))
+            snapshot, project, model, label_text, display_label = _frame_search_live_binding(
+                masked_frame=masked_frame,
+            )
+            if (replace(preflight, frame_identity=snapshot.frame_identity) != snapshot
+                    or preflight_project is not project or preflight_model is not model
+                    or preflight_text != label_text or preflight_display != display_label):
+                raise PermissionError("The frame search selection changed")
+            token = frame_search_coordinator.start(snapshot, masked_frame, project, model)
+        except Exception:
+            if masked_frame is not None:
+                try:
+                    masked_frame.close()
+                except Exception:
+                    pass
+            clear_frame_search(
+                "Search could not start because the frame, project, label or authorization changed. "
+                "No location is shown."
+            )
+            return False
+        try:
+            masked_frame.close()
+        except Exception:
+            frame_search_token = token
+            frame_search_generation += 1
+            generation = frame_search_generation
+            clear_frame_search(
+                "Search stopped because its temporary frame could not be released.",
+                expected_token=token, expected_generation=generation,
+            )
+            return False
+        frame_search_token = token
+        frame_search_generation += 1
+        generation = frame_search_generation
+        frame_search_snapshot = snapshot
+        frame_search_frame = frame
+        frame_search_project = project
+        frame_search_model = model
+        frame_search_label = display_label
+        frame_search_outcome = None
+        frame_search_status.set(
+            f"Searching for {display_label} in this paused frame. No action will be sent."
+        )
+        update_screen_review_controls()
+        return _schedule_frame_search_poll(token, generation)
+
+    def poll_frame_search(token, generation, ticket):
+        nonlocal frame_search_after, frame_search_outcome
+        nonlocal frame_search_snapshot, frame_search_frame
+        nonlocal frame_search_project, frame_search_model, frame_search_label
+        if (token != frame_search_token or generation != frame_search_generation
+                or frame_search_after is None or frame_search_after[0] is not ticket):
+            return False
+        frame_search_after = None
+        expected = frame_search_snapshot
+        try:
+            live, project, model, label_text, display_label = _frame_search_live_binding(expected)
+            if (live != expected or project is not frame_search_project
+                    or model is not frame_search_model or display_label != frame_search_label):
+                raise PermissionError("The frame search selection changed")
+            update = frame_search_coordinator.poll(token, live)
+        except Exception:
+            clear_frame_search(
+                "The frame, project, label or authorization changed. The search result was cleared.",
+                expected_token=token, expected_generation=generation,
+            )
+            return False
+        if update is None:
+            # The worker can publish between poll() returning None and this callback
+            # checking its state. Keep the same live token scheduled and let the
+            # coordinator enforce its deadline and worker-exit handling.
+            _schedule_frame_search_poll(token, generation)
+            return False
+        if update.state != "complete" or update.outcome.status == "stale":
+            outcome = update.outcome
+            if _finish_frame_search(token, generation):
+                frame_search_snapshot = None
+                frame_search_frame = None
+                frame_search_project = None
+                frame_search_model = None
+                frame_search_label = None
+                frame_search_status.set(frame_search_ui.format_outcome_details(outcome))
+            return False
+        try:
+            latest, latest_project, latest_model, _latest_text, latest_display = (
+                _frame_search_live_binding(expected)
+            )
+            if (latest != expected or latest_project is not project
+                    or latest_model is not model or latest_display != display_label):
+                raise PermissionError("The frame search selection changed")
+        except Exception:
+            clear_frame_search(
+                "The frame, project, label or authorization changed. The search result was cleared.",
+                expected_token=token, expected_generation=generation,
+            )
+            return False
+        outcome = update.outcome
+        if not _finish_frame_search(token, generation):
+            return False
+        if outcome.status in ("supported", "unchanged") and outcome.region is not None:
+            frame_search_outcome = outcome
+            left, top, right, bottom = outcome.region
+            frame_search_status.set(
+                f"{label_text} is located in frame pixels {left}, {top}, {right}, {bottom}. "
+                f"{frame_search_ui.format_outcome_details(outcome)}"
+            )
+            show()
+        else:
+            frame_search_snapshot = None
+            frame_search_frame = None
+            frame_search_project = None
+            frame_search_model = None
+            frame_search_label = None
+            frame_search_status.set(frame_search_ui.format_outcome_details(outcome))
+        update_screen_review_controls()
+        return False
+
+    def refresh_frame_search_label_choices():
+        nonlocal frame_search_label_choices
+        clear_frame_search("Project or label choices changed. Choose a label again.")
+        frame_search_label_choices = {}
+        selected = tuple(screen_review_project_tree.selection())
+        if len(selected) == 1:
+            try:
+                slot = int(selected[0])
+            except (TypeError, ValueError, OverflowError):
+                slot = None
+            row = next((item for item in _screen_review_project_rows()
+                        if item[0] == slot), None)
+            model = row[3] if row is not None else None
+            if model is not None:
+                counts = {}
+                texts = {}
+                for example in model.examples:
+                    counts[example.label_id] = counts.get(example.label_id, 0) + 1
+                    texts[example.label_id] = example.confirmed_label
+                hidden_sensitive = False
+                secrets = current_configured_secrets()
+                for label_id in sorted(counts):
+                    label_text = texts[label_id]
+                    if counts[label_id] < MIN_PREDICTION_SUPPORT:
+                        continue
+                    if _contains_configured_secret((label_text,), secrets):
+                        hidden_sensitive = True
+                        continue
+                    display = f"Label {label_id} · {label_text}"
+                    frame_search_label_choices[display] = (label_id, label_text)
+                values = tuple(frame_search_label_choices)
+                frame_search_label_combo.configure(
+                    values=values, state="readonly" if values else "disabled",
+                )
+                frame_search_label_var.set("")
+                if values:
+                    frame_search_status.set(
+                        "Choose a taught label, then press Search on this frame."
+                    )
+                elif hidden_sensitive:
+                    frame_search_status.set(
+                        "A label is unavailable because it matches a configured sensitive value."
+                    )
+                else:
+                    frame_search_status.set(
+                        "This project has no label with enough reviewed examples for search."
+                    )
+                update_screen_review_controls()
+                return
+        frame_search_label_combo.configure(values=(), state="disabled")
+        frame_search_label_var.set("")
+        frame_search_status.set(
+            "Select exactly one fitted project to choose a taught label for this frame."
+        )
+        update_screen_review_controls()
+
+    def frame_search_label_changed(_event=None):
+        clear_frame_search("Target label changed. Search the current frame again.")
+        update_screen_review_controls()
+
     def update_screen_review_controls():
         selected_count = len(screen_review_project_tree.selection())
         frame_ready = frame is not None and visual_frame_captured_at_ms is not None
@@ -9939,6 +10375,22 @@ def main(argv=None, *, _dpi_context_active=False):
             state=("normal" if screen_review_plan is not None or screen_review_snapshots
                    or screen_review_result_tree.get_children("") else "disabled"),
         )
+        search_ready = (
+            active_page == "monitor" and frame_ready and not preview_running
+            and selected_count == 1
+            and frame_search_label_var.get() in frame_search_label_choices
+            and frame_search_token is None and not frame_search_coordinator.busy
+            and not frame_search_shutdown
+        )
+        frame_search_run_button.configure(
+            state="normal" if search_ready else "disabled",
+        )
+        frame_search_cancel_button.configure(
+            state="normal" if frame_search_token is not None else "disabled",
+        )
+        frame_search_clear_button.configure(
+            state="normal" if frame_search_outcome is not None else "disabled",
+        )
 
     def clear_screen_review_appearance():
         nonlocal screen_review_appearance_session, screen_review_appearance_scope
@@ -9950,6 +10402,9 @@ def main(argv=None, *, _dpi_context_active=False):
     def invalidate_screen_review(message, *, clear_selection=True, clear_history=True):
         nonlocal visual_scope_revision, screen_review_plan
         nonlocal screen_review_updating_choices
+        clear_frame_search(
+            "Search cleared because the frame, scope, selection or authorization changed."
+        )
         clear_location_preview()
         screen_review_plan = None
         visual_scope_revision += 1
@@ -10017,6 +10472,7 @@ def main(argv=None, *, _dpi_context_active=False):
         finally:
             screen_review_updating_choices = False
         screen_review_project_signature = signature
+        refresh_frame_search_label_choices()
         update_screen_review_controls()
 
     def screen_review_selection_changed(_event=None):
@@ -10034,6 +10490,7 @@ def main(argv=None, *, _dpi_context_active=False):
                 "Select no more than eight visual projects. The selection was cleared.",
                 clear_selection=False,
             )
+            refresh_frame_search_label_choices()
             return
         unavailable = tuple(
             item_id for item_id in selected
@@ -10053,6 +10510,7 @@ def main(argv=None, *, _dpi_context_active=False):
             "Project selection changed. Preview its exact pixel bounds before review.",
             clear_selection=False,
         )
+        refresh_frame_search_label_choices()
 
     def _selected_screen_review_projects(review_api):
         rows = _screen_review_project_rows()
@@ -11754,6 +12212,9 @@ def main(argv=None, *, _dpi_context_active=False):
                     ),
             ):
                 return
+            clear_frame_search(
+                "A newer authorized frame arrived. The previous search result was cleared."
+            )
             invalidate_analysis()
             frame = image
             frame_timestamp = captured_at.wall_time
@@ -11795,6 +12256,7 @@ def main(argv=None, *, _dpi_context_active=False):
             return
         if preview_running:
             return
+        clear_frame_search("Preview is starting. Search the next paused frame after it stops.")
         clear_location_preview()
         cancel_bar_measurement_gesture()
         bar_measurement_generation += 1
@@ -12821,11 +13283,13 @@ def main(argv=None, *, _dpi_context_active=False):
             button.configure(style="Accent.TButton" if key == section else "TButton")
 
     def show_page(page):
-        nonlocal active_page, ai_signal_binding
+        nonlocal active_page, ai_signal_binding, frame_search_page_revision
         if page not in page_frames or page == active_page:
             return
         if active_page == "learning_data" and not workspace_panel.confirm_pending_changes():
             return
+        frame_search_page_revision += 1
+        clear_frame_search("The page changed. Search results were cleared.")
         numeric_selection_epoch[0] += 1
         if export_review_provenance.get():
             export_review_epoch[0] += 1
@@ -14463,6 +14927,35 @@ def main(argv=None, *, _dpi_context_active=False):
             local_change_details_frame.pack(fill="both", expand=True, pady=(4, 0))
         update_local_change_controls()
 
+    def draw_frame_search_result():
+        outcome = frame_search_outcome
+        expected = frame_search_snapshot
+        if (expected is None or outcome is None or outcome.region is None
+                or outcome.status not in ("supported", "unchanged")):
+            return False
+        try:
+            current, project, model, _label_text, display_label = (
+                _frame_search_live_binding(expected)
+            )
+            if (current != expected or frame is not frame_search_frame
+                    or project is not frame_search_project or model is not frame_search_model
+                    or display_label != frame_search_label or photo is None):
+                raise PermissionError("The displayed frame search result is stale")
+            displayed_rect = (0, 0, photo.width(), photo.height())
+            projected = frame_search_ui.project_half_open_rect(
+                outcome.region, expected.frame_size, displayed_rect,
+            )
+            canvas.create_rectangle(
+                *projected, outline="#FFE28A", width=3,
+                tags=("frame-search-result",),
+            )
+            return True
+        except Exception:
+            clear_frame_search(
+                "Search result cleared because the frame or selection is no longer current."
+            )
+            return False
+
     def show():
         nonlocal photo
         canvas.update_idletasks()
@@ -14502,6 +14995,7 @@ def main(argv=None, *, _dpi_context_active=False):
         update_ai_buttons()
         update_local_change_controls()
         sync_bar_measurement_frame()
+        draw_frame_search_result()
 
     def allow():
         nonlocal frame, target, source_label, source_rect, source_size, frame_timestamp
@@ -17965,6 +18459,9 @@ def main(argv=None, *, _dpi_context_active=False):
     screen_review_project_tree.bind(
         "<<TreeviewSelect>>", screen_review_selection_changed,
     )
+    frame_search_label_combo.bind(
+        "<<ComboboxSelected>>", frame_search_label_changed,
+    )
     screen_review_confirmed.trace_add(
         "write", lambda *_args: update_screen_review_controls(),
     )
@@ -17979,9 +18476,11 @@ def main(argv=None, *, _dpi_context_active=False):
         return "break"
 
     def close_app(skip_unsaved=False):
-        nonlocal comparison_poll_after
+        nonlocal comparison_poll_after, frame_search_shutdown
         if not skip_unsaved and not workspace_panel.confirm_pending_changes():
             return
+        frame_search_shutdown = True
+        clear_frame_search("Application closed. Search results were cleared.")
         clear_visual_evaluation()
         clear_historical_session(
             "The app is closing. Historical review data was cleared.", clear_binding=True,

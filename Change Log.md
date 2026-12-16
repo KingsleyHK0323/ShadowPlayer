@@ -15,6 +15,12 @@
 - Keep the active model and original examples unchanged. Show an unsaved adoption reason only during the current session and export a separate `.spcompare.json` when confirmed.
 - Use synthetic local transports and fake UI boundaries for offline checks. No cloud service, real Ollama service, rendered UI or real-game performance was tested. <!-- OpenAI-Codex -->
 
+## 2026-12-16 — Search taught visual labels on one frame (#35 B46, development code only)
+
+- Add an explicit local search for one taught label on the current paused and authorized frame. Apply existing exclusion masks before the worker receives its temporary copy.
+- Show a location only when the bounded search completes with supported evidence. Explain unresolved results without presenting a stale box.
+- Clear results when the frame, project, label, scope, page or authorization changes. Use synthetic images and fake callbacks for offline checks. No rendered Windows interface or real screen was tested. <!-- OpenAI-Codex -->
+
 ## 2026-12-16 — Verify local Ollama models before sending (#35 B45, development code only)
 
 - Add bounded local metadata checks for installed Ollama models and required capabilities.
