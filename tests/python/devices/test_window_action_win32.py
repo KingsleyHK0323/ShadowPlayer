@@ -230,6 +230,8 @@ class Win32WindowActionAdapterTests(unittest.TestCase):
         self.assertEqual(hidden.code, OutcomeCode.REGION_OBSCURED)
         self.assertEqual(self.calls.posts, [])
 
+        self.api.foreground_handle = APP_HANDLE
+        self.api.current_pid = APP_PID
         self.gate = WindowActionGate(clock=lambda: self.clock_value)
         self.request = self.gate.prepare(self.context)
         self.permit = self.gate.confirm(self.request, True)

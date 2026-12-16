@@ -15,7 +15,7 @@ from pathlib import Path
 from queue import Empty, Queue
 from textwrap import indent
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 SOURCE_ROOT = Path(__file__).resolve().parents[3]
