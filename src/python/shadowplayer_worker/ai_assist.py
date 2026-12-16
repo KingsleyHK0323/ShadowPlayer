@@ -32,6 +32,7 @@ MAX_IMAGE_BYTES = 2 * 1024 * 1024
 MAX_RESPONSE_BYTES = 256 * 1024
 MAX_TIMEOUT_SECONDS = 20
 ALLOWED_ACTIONS = {"left": -1, "stay": 0, "right": 1}
+HISTORICAL_REVIEW_PURPOSE = "historical_review"
 ALLOWED_EVENTS = {
     "tracking-started", "catch-estimated", "miss-estimated", "signal-reset",
     "signal-falling", "paddle-moving", "tracking",
@@ -444,6 +445,21 @@ def _reject_response_signals(value):
         raise ProviderError("The provider response was incomplete or refused; no advice was applied")
 
 
+def _reject_remote_model_markers(value, depth=0):
+    if depth > 24:
+        raise ProviderError("The local model response could not be verified")
+    if isinstance(value, dict):
+        if any(type(key) is str and key.casefold().replace("-", "_")
+               in {"remote_model", "remote_host"}
+               for key in value):
+            raise ProviderError("The selected local model response could not be verified")
+        for child in value.values():
+            _reject_remote_model_markers(child, depth + 1)
+    elif isinstance(value, list):
+        for child in value:
+            _reject_remote_model_markers(child, depth + 1)
+
+
 def _confidence(value) -> float:
     if type(value) not in (int, float):
         raise ProviderError("The model returned an invalid confidence")
@@ -472,7 +488,7 @@ def _bounds(value) -> tuple[float, float, float, float]:
 
 
 def _parse_content(value, modality: str = "vision", *, allow_suggestion: bool = True,
-                   configured_secrets=()) -> InspectionResult:
+                   configured_secrets=(), purpose: str | None = None) -> InspectionResult:
     # OpenAI-Codex_beta_protocol
     if not isinstance(value, str):
         raise ProviderError("The model response is empty or too large")
@@ -483,10 +499,16 @@ def _parse_content(value, modality: str = "vision", *, allow_suggestion: bool = 
     if response_size > MAX_RESPONSE_BYTES:
         raise ProviderError("The model response is empty or too large")
     payload = _response_json(value, "The model response is not valid JSON")
-    allowed_keys = {"suggestion"} if modality == "text" else {"text", "events", "suggestion"}
+    if purpose == HISTORICAL_REVIEW_PURPOSE:
+        if modality != "text":
+            raise ProviderError("Historical review requires text-only numeric input")
+        allowed_keys = {"suggestion"}
+    else:
+        allowed_keys = {"suggestion"} if modality == "text" else {"text", "events", "suggestion"}
     if not allow_suggestion:
         allowed_keys = {"text", "events"}
-    if not isinstance(payload, dict) or set(payload) - allowed_keys:
+    if (not isinstance(payload, dict) or set(payload) - allowed_keys
+            or purpose == HISTORICAL_REVIEW_PURPOSE and set(payload) != {"suggestion"}):
         raise ProviderError("The model response has an unsupported schema")
 
     def require_unicode(text_value, message):
@@ -546,6 +568,8 @@ def _parse_content(value, modality: str = "vision", *, allow_suggestion: bool = 
             raise ProviderError("The model returned an inconsistent event sequence")
 
     suggestion_row = payload.get("suggestion")
+    if purpose == HISTORICAL_REVIEW_PURPOSE and suggestion_row is None:
+        raise ProviderError("The model response has an unsupported schema")
     suggestion = None
     if suggestion_row is not None:
         if (not isinstance(suggestion_row, dict)
@@ -553,7 +577,9 @@ def _parse_content(value, modality: str = "vision", *, allow_suggestion: bool = 
                 or suggestion_row["action"] not in (*ALLOWED_ACTIONS, "unknown")
                 or not isinstance(suggestion_row["reason"], str)
                 or not suggestion_row["reason"].strip()
-                or len(suggestion_row["reason"]) > 1000):
+                or len(suggestion_row["reason"]) > (
+                    500 if purpose == HISTORICAL_REVIEW_PURPOSE else 1000
+                )):
             raise ProviderError("The model returned an invalid action suggestion")
         try:
             suggestion_row["reason"].encode("utf-8")
@@ -608,6 +634,31 @@ class MultimodalClient:
         "text, language, confidence, normalized bounds, and optional value; event rows use "
         "name, meaning, confidence, normalized bounds, and visual order."
     )
+    HISTORICAL_REVIEW_SYSTEM_PROMPT = (
+        "Review one historical Signal Catch Teach position. Use dx = signal_x minus paddle_x in pixels, "
+        "where positive dx means the signal is to the right. Use dy = max(0, paddle_y minus signal_y) in pixels. "
+        "No image, speed, event history, teacher answer, source identity, or label is provided. "
+        "Suggest one discrete action left, stay, right, or unknown that may help align the paddle with the signal. "
+        "Do not infer missing facts, claim certainty, or execute any action. Give a short reason and confidence. "
+        "Return only the required JSON object."
+    )
+    HISTORICAL_REVIEW_RESPONSE_SCHEMA = {
+        "type": "object",
+        "properties": {
+            "suggestion": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["left", "right", "stay", "unknown"]},
+                    "reason": {"type": "string", "minLength": 1, "maxLength": 500},
+                    "confidence": {"type": "number", "minimum": 0, "maximum": 1},
+                },
+                "required": ["action", "reason", "confidence"],
+                "additionalProperties": False,
+            },
+        },
+        "required": ["suggestion"],
+        "additionalProperties": False,
+    }
     TEXT_SYSTEM_PROMPT = (
         "Use only the supplied bounded numeric Signal Catch observation. No image, pixels, "
         "recognized text, OCR, UI events, or hidden game state are supplied. Do not claim "
@@ -779,8 +830,16 @@ class MultimodalClient:
             raise ProviderError("The endpoint returned an unsupported chat response") from error
 
     def _request_facts(self, image_png, context, purpose):
-        if purpose not in ("signal_review", "scope_reading"):
+        if purpose not in ("signal_review", "scope_reading", HISTORICAL_REVIEW_PURPOSE):
             raise ProviderError("Choose a supported vision task")
+        if purpose == HISTORICAL_REVIEW_PURPOSE and (
+                self.config.provider != "ollama_local"
+                or self.config.mode != "local"
+                or self.config.modality != "text"
+                or self.config.api_key
+                or image_png is not None
+                or type(context) is not dict or set(context) != {"dx", "dy"}):
+            raise ProviderError("Historical review requires one local text-only Ollama request with dx and dy")
         if purpose == "scope_reading" and self.config.modality != "vision":
             raise ProviderError("General scope reading requires explicitly configured vision mode")
         self.config.validate()
@@ -798,7 +857,9 @@ class MultimodalClient:
         if purpose == "scope_reading" and context != {}:
             raise ProviderError("General scope reading does not accept game or app metadata")
         normalized_context = self._context(
-            context, allow_events=self.config.modality == "vision" and purpose == "signal_review",
+            context, allow_events=(
+                self.config.modality == "vision" and purpose == "signal_review"
+            ),
         )
         context_json = json.dumps(
             normalized_context, ensure_ascii=False, separators=(",", ":"), allow_nan=False,
@@ -806,10 +867,15 @@ class MultimodalClient:
         return context_json, image_size
 
     def _request_body(self, image_png, context_json, purpose):
-        context_text = "Current bounded observation JSON: " + context_json
+        context_text = (
+            "Historical Teach position JSON: " + context_json
+            if purpose == HISTORICAL_REVIEW_PURPOSE else
+            "Current bounded observation JSON: " + context_json
+        )
         protocol = PROVIDER_PROTOCOLS[self.config.provider]
         system_prompt = (
-            self.SCOPE_READING_SYSTEM_PROMPT if purpose == "scope_reading"
+            self.HISTORICAL_REVIEW_SYSTEM_PROMPT if purpose == HISTORICAL_REVIEW_PURPOSE
+            else self.SCOPE_READING_SYSTEM_PROMPT if purpose == "scope_reading"
             else self.VISION_SYSTEM_PROMPT if self.config.modality == "vision"
             else self.TEXT_SYSTEM_PROMPT
         )
@@ -842,7 +908,10 @@ class MultimodalClient:
                 ],
             }
             if self.config.provider == "ollama_local":
-                body["format"] = "json"
+                body["format"] = (
+                    self.HISTORICAL_REVIEW_RESPONSE_SCHEMA
+                    if purpose == HISTORICAL_REVIEW_PURPOSE else "json"
+                )
             return body
         user_content = context_text
         if self.config.modality == "vision":
@@ -1012,11 +1081,18 @@ class MultimodalClient:
         except UnicodeError:
             raise ProviderError("The endpoint returned an unsupported chat response") from None
         envelope = _response_json(decoded, "The endpoint returned an unsupported chat response")
+        if purpose == HISTORICAL_REVIEW_PURPOSE:
+            _reject_remote_model_markers(envelope)
+            if (not isinstance(envelope, dict)
+                    or type(envelope.get("model")) is not str
+                    or envelope.get("model") != self.config.model):
+                raise ProviderError("The selected local model response could not be verified")
         return _parse_content(
             self._response_content(protocol, envelope),
             "scope_reading" if purpose == "scope_reading" else self.config.modality,
             allow_suggestion=purpose != "scope_reading",
             configured_secrets=(self.config.api_key,) if self.config.api_key else (),
+            purpose=purpose,
         )
 
 

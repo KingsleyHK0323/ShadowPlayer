@@ -83,7 +83,10 @@ class RequestReview:
 
 
 def _context_json(context, modality, purpose):
-    if type(context) is not dict or (purpose == "scope_reading" and context):
+    if (type(context) is not dict
+            or purpose == "scope_reading" and context
+            or purpose == "historical_review" and (
+                modality != "text" or set(context) != {"dx", "dy"})):
         raise ValueError
     result = {}
     for key, value in context.items():
@@ -133,9 +136,14 @@ def build_request_review(prepared, image_png, *, config, context, purpose,
                 "provider", "mode", "endpoint", "model", "modality", "purpose", "protocol",
                 "context_json", "image_size", "image_bytes", "image_sha256", "body_sha256")):
             raise ValueError
-        if purpose not in ("signal_review", "scope_reading"):
+        if purpose not in ("signal_review", "scope_reading", "historical_review"):
             raise ValueError
         if purpose == "scope_reading" and config.modality != "vision":
+            raise ValueError
+        if (purpose == "historical_review"
+                and (config.provider != "ollama_local" or config.mode != "local"
+                     or config.modality != "text" or config.api_key
+                     or image_png is not None)):
             raise ValueError
         if (p["provider"] != config.provider or p["mode"] != config.mode
                 or p["endpoint"] != config.endpoint or p["model"] != config.model
@@ -397,7 +405,13 @@ def _run_review(parent, review, is_current, tk, ttk, image_tools):
             if review.recipient == "Ollama local":
                 label("Check the cloud setting in Ollama. The app does not change that setting.", 14)
         label("What will be sent", 3)
-        if review.purpose == "scope_reading":
+        if review.purpose == "historical_review":
+            label("Historical Teach review · suggestion only\n"
+                  "The request contains only dx and dy from one selected completed Teach row. "
+                  "It does not include the original action, row ID, time, source, image, or history. "
+                  "The local model can suggest a direction or unknown. It cannot control the game. "
+                  "Adoption requires a separate review and reason, and changes only an isolated comparison copy.", 4)
+        elif review.purpose == "scope_reading":
             label("Read-only image reading · no action suggestion\n"
                   "The request includes one authorized masked image and the request instructions. "
                   "Earlier images and comparison summaries stay on this device. "

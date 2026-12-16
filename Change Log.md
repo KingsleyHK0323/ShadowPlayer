@@ -1,5 +1,13 @@
 # Change Log
 
+## 2026-12-16 — Local historical Teach review (#35 B47, development code only)
+
+- Add a text-only review of one completed, unused manual direction through the verified local Ollama model. The reviewed request contains fixed task instructions and only that row's `dx` and `dy` values.
+- Compare the manual baseline, the same manual rows without the selected answer, and one explicitly adopted local annotation against the same human holdout. Keep existing AI rows out of these groups.
+- Report direction outcomes only while preserving other continuous control values, including observed `0.0`, without measuring their magnitude.
+- Keep the active model and original examples unchanged. Show an unsaved adoption reason only during the current session and export a separate `.spcompare.json` when confirmed.
+- Use synthetic local transports and fake UI boundaries for offline checks. No cloud service, real Ollama service, rendered UI or real-game performance was tested. <!-- OpenAI-Codex -->
+
 ## 2026-12-16 — Verify local Ollama models before sending (#35 B45, development code only)
 
 - Add bounded local metadata checks for installed Ollama models and required capabilities.

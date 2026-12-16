@@ -4744,6 +4744,13 @@ def main(argv=None, *, _dpi_context_active=False):
             format_comparison_package_preview, format_comparison_report,
             summarize_comparison_dataset,
         )
+        from .historical_review import (
+            HISTORICAL_REVIEW_PURPOSE, HistoricalRequestPermit,
+            HistoricalRequestSnapshot, HistoricalReviewPlan,
+            build_historical_comparison, compare_historical_variants,
+            format_historical_comparison, prepare_historical_review,
+            validate_historical_adoption_reason, validate_historical_suggestion,
+        )
         from .temporal_imitation import TemporalImitation
         from .scope_reading import (
             NumericReadingSession, ScopeMaskIntersectionError, StaleNumericReading,
@@ -4813,6 +4820,13 @@ def main(argv=None, *, _dpi_context_active=False):
             HUMAN_SOURCE_CATEGORIES, build_comparison_dataset, comparison_holdout_error,
             format_comparison_package_preview, format_comparison_report,
             summarize_comparison_dataset,
+        )
+        from historical_review import (
+            HISTORICAL_REVIEW_PURPOSE, HistoricalRequestPermit,
+            HistoricalRequestSnapshot, HistoricalReviewPlan,
+            build_historical_comparison, compare_historical_variants,
+            format_historical_comparison, prepare_historical_review,
+            validate_historical_adoption_reason, validate_historical_suggestion,
         )
         from temporal_imitation import TemporalImitation
         from scope_reading import (
@@ -5898,6 +5912,24 @@ def main(argv=None, *, _dpi_context_active=False):
     comparison_generation = 0
     comparison_busy = False
     comparison_holdout_snapshot = None
+    historical_comparison_dataset = None
+    historical_comparison_examples = None
+    historical_comparison_examples_digest = None
+    historical_comparison_model = None
+    historical_comparison_model_digest = None
+    historical_comparison_holdout = None
+    historical_review_plan = None
+    historical_review_suggestion = None
+    historical_comparison_result = None
+    historical_review_busy = False
+    historical_review_generation = 0
+    historical_review_busy_kind = None
+    historical_review_epoch = ReviewEpoch()
+    historical_request_permit = None
+    historical_suggestion_adopted = False
+    historical_review_mailbox = None
+    historical_review_after = None
+    historical_review_results = Queue(maxsize=1)
     numeric_selection_epoch = [0]
     numeric_selection_review_choice = tk.BooleanVar(master=root, value=False)
     numeric_selection_review_choice.trace_add(
@@ -6050,10 +6082,60 @@ def main(argv=None, *, _dpi_context_active=False):
         command=lambda: load_comparison_set(),
     )
     load_comparison_button.pack(side="left", padx=6)
+    ttk.Label(
+        review_panel,
+        text=("Before this review, open AI assist and choose Configure AI… to verify a text-only Ollama local model. "
+              "No screen permission or new frame is needed. Return here and compare completed manual rows with at "
+              "least one human holdout. Select one completed, unused manual direction from training. Its dx/dy must "
+              "be unique across training, holdout and accepted AI rows. The full and answer-excluded groups each "
+              "need at least 12 rows and two directions, so keep at least 13 manual training rows. The request sends "
+              "fixed instructions and only dx and dy. It excludes the original action and does not change the active "
+              "model. An adopted suggestion affects a separate comparison copy only."),
+        wraplength=1120, justify="left",
+    ).pack(anchor="w", pady=(10, 4))
+    historical_review_status = tk.StringVar(
+        master=root,
+        value=("First verify a text-only Ollama local model from AI assist with Configure AI… "
+               "Then compare completed manual rows with a human holdout here."),
+    )
+    historical_suggestion_text = tk.StringVar(master=root, value="No local historical suggestion is ready.")
+    ttk.Label(
+        review_panel, textvariable=historical_review_status,
+        wraplength=1120, justify="left",
+    ).pack(anchor="w", pady=(0, 3))
+    ttk.Label(
+        review_panel, textvariable=historical_suggestion_text,
+        wraplength=1120, justify="left",
+    ).pack(anchor="w", pady=(0, 3))
+    historical_review_actions = ttk.Frame(review_panel, style="Panel.TFrame")
+    historical_review_actions.pack(fill="x", pady=(2, 0))
+    historical_review_actions.columnconfigure(0, weight=1)
+    historical_review_actions.columnconfigure(1, weight=1)
+    historical_request_button = ttk.Button(
+        historical_review_actions, text="Review selected row with local AI…",
+        state="disabled", command=lambda: request_historical_review(),
+    )
+    historical_request_button.grid(row=0, column=0, sticky="ew", padx=(0, 4), pady=2)
+    historical_adopt_button = ttk.Button(
+        historical_review_actions, text="Adopt suggestion for comparison…",
+        state="disabled", command=lambda: adopt_historical_suggestion(),
+    )
+    historical_adopt_button.grid(row=0, column=1, sticky="ew", padx=(4, 0), pady=2)
+    historical_reject_button = ttk.Button(
+        historical_review_actions, text="Reject suggestion",
+        state="disabled", command=lambda: reject_historical_suggestion(),
+    )
+    historical_reject_button.grid(row=1, column=0, sticky="ew", padx=(0, 4), pady=2)
+    historical_export_button = ttk.Button(
+        historical_review_actions, text="Preview and export isolated comparison…",
+        state="disabled", command=lambda: export_historical_comparison(),
+    )
+    historical_export_button.grid(row=1, column=1, sticky="ew", padx=(4, 0), pady=2)
     review_tree.bind(
         "<<TreeviewSelect>>",
         lambda _event: (
             numeric_selection_epoch.__setitem__(0, numeric_selection_epoch[0] + 1),
+            clear_historical_candidate("The selected row changed. Review it again before using a suggestion."),
             numeric_selection_review_choice.set(False) if numeric_selection_review_choice.get() else None,
             export_review_epoch.__setitem__(0, export_review_epoch[0] + 1)
             if export_review_provenance.get() else None,
@@ -8156,10 +8238,15 @@ def main(argv=None, *, _dpi_context_active=False):
             comparison_selection_hint.set(
                 "Selected completed rows will be withheld from all training groups and used only as human holdout answers."
             )
+        update_historical_controls()
 
     def poll_comparison_result(token, examples_snapshot, selected_snapshot,
-                               summary, dataset_label):
+                               summary, dataset_label, dataset, holdout_snapshot):
         nonlocal comparison_busy, comparison_poll_after
+        nonlocal historical_comparison_dataset, historical_comparison_examples
+        nonlocal historical_comparison_examples_digest
+        nonlocal historical_comparison_model, historical_comparison_model_digest
+        nonlocal historical_comparison_holdout
         comparison_poll_after = None
         try:
             result_token, report_text, error = comparison_results.get_nowait()
@@ -8169,6 +8256,7 @@ def main(argv=None, *, _dpi_context_active=False):
                     50,
                     lambda: poll_comparison_result(
                         token, examples_snapshot, selected_snapshot, summary, dataset_label,
+                        dataset, holdout_snapshot,
                     ),
                 )
             return
@@ -8181,24 +8269,55 @@ def main(argv=None, *, _dpi_context_active=False):
             and active_page == "learning_data"
             and learning_tabs.select() == str(learning_content)
             and (selected_snapshot is None or tuple(review_tree.selection()) == selected_snapshot)
+            and comparison_holdout_snapshot is holdout_snapshot
         )
         if not current:
             return
         if error:
+            clear_historical_session(
+                "The comparison did not finish. Run a new comparison before requesting historical review.",
+                clear_binding=True,
+            )
             comparison_status_hint.set(
                 "The offline comparison could not be completed. No active model or strategy was changed. "
                 + error
             )
             return
         comparison_status_hint.set("Comparison completed for the current data selection.")
+        try:
+            rows = learning_model_row_snapshot(model)
+            if (model is None or model.ready is not True
+                    or not learning_export_rows_align(rows[1], rows[2], examples_snapshot)):
+                raise ValueError
+            historical_comparison_dataset = dataset
+            historical_comparison_examples = tuple(examples_snapshot)
+            historical_comparison_examples_digest = typed_export_state_digest(
+                tuple(examples_snapshot),
+            )
+            historical_comparison_model = model
+            historical_comparison_model_digest = typed_export_state_digest(rows)
+            historical_comparison_holdout = holdout_snapshot
+            clear_historical_candidate(
+                "A completed comparison is ready. Select one unused completed manual direction to review."
+            )
+        except Exception:
+            clear_historical_session(
+                "The active trained rows could not be matched to the completed comparison. Compare again.",
+                clear_binding=True,
+            )
         show_learning_comparison("Offline learning comparison", report_text)
 
-    def start_comparison_worker(dataset, summary, dataset_label, *, selected_snapshot=None):
+    def start_comparison_worker(dataset, summary, dataset_label, *, selected_snapshot=None,
+                                holdout_snapshot=None):
         nonlocal comparison_generation, comparison_busy, comparison_poll_after
         if comparison_busy:
             comparison_status_hint.set("A comparison is already running. No second calculation was started.")
             return False
         invalidate_comparison_view()
+        clear_historical_session(
+            "A new comparison is starting. Historical review must use its completed holdout.",
+            clear_binding=True,
+        )
         token = comparison_generation
         examples_snapshot = tuple(review_examples)
         selected_snapshot = (
@@ -8235,6 +8354,7 @@ def main(argv=None, *, _dpi_context_active=False):
             50,
             lambda: poll_comparison_result(
                 token, examples_snapshot, selected_snapshot, summary, dataset_label,
+                dataset, holdout_snapshot,
             ),
         )
         return True
@@ -8248,11 +8368,695 @@ def main(argv=None, *, _dpi_context_active=False):
                 "The human holdout could not be verified. The previous export protection remains in place."
             )
             return False
-        if start_comparison_worker(dataset, summary, dataset_label, selected_snapshot=selected_snapshot) is not True:
+        if start_comparison_worker(
+                dataset, summary, dataset_label, selected_snapshot=selected_snapshot,
+                holdout_snapshot=holdout) is not True:
             return False
         comparison_holdout_snapshot = holdout
         numeric_selection_epoch[0] += 1
         return True
+
+    def historical_binding_is_current():
+        try:
+            if (historical_comparison_dataset is None
+                    or historical_comparison_examples is None
+                    or historical_comparison_model is None
+                    or historical_comparison_model_digest is None
+                    or historical_comparison_holdout is None
+                    or historical_comparison_holdout is not comparison_holdout_snapshot
+                    or active_page != "learning_data"
+                    or learning_tabs.select() != str(learning_content)
+                    or model is not historical_comparison_model
+                    or typed_export_state_digest(tuple(review_examples))
+                    != historical_comparison_examples_digest):
+                return False
+            rows = learning_model_row_snapshot(model)
+            return (
+                model.ready is True
+                and typed_export_state_digest(rows) == historical_comparison_model_digest
+                and learning_export_rows_align(rows[1], rows[2], tuple(review_examples))
+            )
+        except Exception:
+            return False
+
+    def historical_local_configuration_is_current(config=None, proof=None):
+        config = ai_config if config is None else config
+        proof = ai_local_model_proof if proof is None else proof
+        return (
+            isinstance(config, ProviderConfig)
+            and config is ai_config
+            and config.provider == "ollama_local"
+            and config.mode == "local"
+            and config.modality == "text"
+            and config.api_key == ""
+            and isinstance(proof, VerifiedLocalModel)
+            and proof is ai_local_model_proof
+            and proof.endpoint == config.endpoint
+            and proof.identity.name == config.model
+            and proof.modality == "text"
+            and "completion" in proof.capabilities
+        )
+
+    def update_historical_controls():
+        selected_ids = tuple(review_tree.selection())
+        current = historical_binding_is_current()
+        configured = historical_local_configuration_is_current()
+        available = current and not comparison_busy and not export_operation_active[0]
+        try:
+            historical_request_button.configure(
+                state="normal" if available and configured and len(selected_ids) == 1
+                and not historical_review_busy else "disabled",
+            )
+            suggestion_current = (
+                available and historical_review_plan is not None
+                and historical_review_suggestion is not None
+                and selected_ids == (historical_review_plan.candidate_id,)
+            )
+            historical_adopt_button.configure(
+                state="normal" if suggestion_current
+                and historical_review_suggestion.eligible_for_adoption
+                and not historical_suggestion_adopted
+                and not historical_review_busy else "disabled",
+            )
+            historical_reject_button.configure(
+                state="normal" if historical_review_suggestion is not None
+                and not historical_review_busy else "disabled",
+            )
+            historical_export_button.configure(
+                state="normal" if suggestion_current
+                and historical_comparison_result is not None
+                and not historical_review_busy else "disabled",
+            )
+        except Exception:
+            pass
+
+    def _cancel_historical_work(message, *, clear_binding=False):
+        nonlocal historical_review_generation, historical_review_busy
+        nonlocal historical_review_busy_kind, historical_review_mailbox
+        nonlocal historical_review_after, historical_review_plan
+        nonlocal historical_review_suggestion, historical_comparison_result
+        nonlocal historical_review_results, historical_request_permit
+        nonlocal historical_suggestion_adopted
+        historical_review_generation += 1
+        historical_review_epoch.invalidate()
+        permit = historical_request_permit
+        historical_request_permit = None
+        if permit is not None:
+            permit.revoke()
+        mailbox = historical_review_mailbox
+        if mailbox is not None:
+            mailbox.cancel()
+            ai_send_gate.revoke(mailbox.request_token)
+        historical_review_mailbox = None
+        if historical_review_after is not None:
+            try:
+                root.after_cancel(historical_review_after)
+            except Exception:
+                pass
+        historical_review_after = None
+        historical_review_busy = False
+        historical_review_busy_kind = None
+        historical_review_plan = None
+        historical_review_suggestion = None
+        historical_comparison_result = None
+        historical_suggestion_adopted = False
+        historical_review_results = Queue(maxsize=1)
+        historical_suggestion_text.set("No local historical suggestion is ready.")
+        if message:
+            historical_review_status.set(message)
+        if clear_binding:
+            clear_historical_binding()
+        update_historical_controls()
+        update_ai_buttons()
+
+    def clear_historical_binding():
+        nonlocal historical_comparison_dataset, historical_comparison_examples
+        nonlocal historical_comparison_examples_digest, historical_comparison_model
+        nonlocal historical_comparison_model_digest, historical_comparison_holdout
+        historical_comparison_dataset = None
+        historical_comparison_examples = None
+        historical_comparison_examples_digest = None
+        historical_comparison_model = None
+        historical_comparison_model_digest = None
+        historical_comparison_holdout = None
+
+    def clear_historical_candidate(message=""):
+        _cancel_historical_work(message)
+
+    def clear_historical_session(message="", *, clear_binding=False):
+        _cancel_historical_work(message, clear_binding=clear_binding)
+
+    def _selected_historical_row_is_current(plan):
+        return (
+            historical_binding_is_current()
+            and type(plan) is HistoricalReviewPlan
+            and historical_review_plan is plan
+            and tuple(review_tree.selection()) == (plan.candidate_id,)
+        )
+
+    def _finish_historical_request(ticket, mailbox, *, message=None):
+        nonlocal historical_review_mailbox, historical_review_busy
+        nonlocal historical_review_busy_kind, historical_review_after
+        nonlocal historical_request_permit
+        if historical_review_mailbox is not mailbox:
+            return False
+        permit = historical_request_permit
+        historical_request_permit = None
+        if permit is not None:
+            permit.revoke()
+        mailbox.cancel()
+        ai_send_gate.revoke(mailbox.request_token)
+        historical_review_mailbox = None
+        historical_review_busy = False
+        historical_review_busy_kind = None
+        if historical_review_after is not None:
+            try:
+                root.after_cancel(historical_review_after)
+            except Exception:
+                pass
+        historical_review_after = None
+        historical_review_epoch.finish(ticket)
+        if message:
+            historical_review_status.set(message)
+        update_historical_controls()
+        update_ai_buttons()
+        return True
+
+    def schedule_historical_request_poll(generation, ticket, mailbox, plan, config, proof,
+                                        current_request_ui):
+        nonlocal historical_review_after
+        callback_id = [None]
+
+        def deliver():
+            nonlocal historical_review_after
+            if (generation != historical_review_generation
+                    or historical_review_after != callback_id[0]):
+                return
+            historical_review_after = None
+            poll_historical_request(
+                generation, ticket, mailbox, plan, config, proof,
+                current_request_ui,
+            )
+
+        callback_id[0] = root.after(100, deliver)
+        historical_review_after = callback_id[0]
+
+    def poll_historical_request(generation, ticket, mailbox, plan, config, proof,
+                                current_request_ui):
+        nonlocal historical_review_after, historical_review_suggestion
+        if (generation != historical_review_generation
+                or historical_review_mailbox is not mailbox
+                or historical_review_epoch.current(ticket) is not True):
+            return
+        try:
+            result_token, result, _observation, error_text = mailbox.take()
+        except Empty:
+            try:
+                schedule_historical_request_poll(
+                    generation, ticket, mailbox, plan, config, proof,
+                    current_request_ui,
+                )
+            except Exception:
+                _finish_historical_request(
+                    ticket, mailbox,
+                    message="The local reply could not be delivered. No data was changed.",
+                )
+            return
+        if (result_token != mailbox.request_token or not current_request_ui()
+                or not _selected_historical_row_is_current(plan)):
+            _finish_historical_request(
+                ticket, mailbox,
+                message="The selected row or local model changed. The reply was discarded.",
+            )
+            return
+        if error_text or result is None:
+            _finish_historical_request(
+                ticket, mailbox,
+                message="The local review did not complete. No data was changed.",
+            )
+            return
+        try:
+            row = result.suggestion
+            if row is None:
+                raise ValueError
+            suggestion = validate_historical_suggestion(
+                row.action, row.reason, row.confidence, plan=plan,
+                configured_secrets=current_configured_secrets(),
+            )
+        except Exception:
+            _finish_historical_request(
+                ticket, mailbox,
+                message="The local reply could not be verified. No data was changed.",
+            )
+            return
+        if not _finish_historical_request(ticket, mailbox):
+            return
+        historical_review_suggestion = suggestion
+        original_action = {-1: "left", 0: "stay", 1: "right"}.get(
+            plan.candidate_row.row[3], "unknown",
+        )
+        suggested_action = suggestion.action or "unknown"
+        threshold = "ready for a separate human adoption decision" if suggestion.eligible_for_adoption else (
+            "not eligible for adoption because the reply is unknown or below 0.75 confidence"
+        )
+        historical_suggestion_text.set(
+            f"Original manual direction: {original_action}. Local suggestion: {suggested_action}. "
+            f"Confidence: {suggestion.confidence:.2f}. {threshold}.\nReason: {suggestion.reason}"
+        )
+        historical_review_status.set(
+            "The suggestion is not a human label. Adopt it only to compare an isolated copy with the same holdout."
+        )
+        update_historical_controls()
+
+    def request_historical_review():
+        nonlocal ai_request_serial, historical_review_generation
+        nonlocal historical_review_busy, historical_review_busy_kind
+        nonlocal historical_review_mailbox, historical_review_plan
+        nonlocal historical_review_suggestion, historical_comparison_result
+        nonlocal historical_review_after, historical_review_results
+        nonlocal historical_request_permit, historical_suggestion_adopted
+        if (comparison_busy or export_operation_active[0] or teach_round_busy
+                or teach_round_active or learning_change_busy[0]
+                or ai_worker_busy or ai_review_busy or historical_review_busy):
+            historical_review_status.set("Another learning or AI operation is active. No request was started.")
+            return
+        if not historical_binding_is_current():
+            historical_review_status.set("Run a successful comparison with the current completed rows first.")
+            update_historical_controls()
+            return
+        selected_ids = tuple(review_tree.selection())
+        if len(selected_ids) != 1:
+            historical_review_status.set("Select exactly one completed manual training row.")
+            return
+        if not historical_local_configuration_is_current():
+            historical_review_status.set(
+                "Configure and verify one text-only Ollama local model in memory. No other provider can be used here."
+            )
+            return
+        config = ai_config
+        proof = ai_local_model_proof
+        try:
+            plan = prepare_historical_review(
+                historical_comparison_dataset, tuple(review_examples), selected_ids[0],
+            )
+        except (ValueError, TypeError, RuntimeError, MemoryError) as error:
+            historical_review_status.set(str(error))
+            return
+        ai_request_serial += 1
+        request_token = ai_request_serial
+        ticket = historical_review_epoch.begin()
+        if ticket is None:
+            historical_review_status.set("A historical review is already open. No second request was started.")
+            return
+        historical_review_generation += 1
+        generation = historical_review_generation
+        historical_review_plan = plan
+        historical_review_suggestion = None
+        historical_comparison_result = None
+        historical_suggestion_adopted = False
+        historical_review_busy = True
+        historical_review_busy_kind = "request"
+        historical_review_results = Queue(maxsize=1)
+        mailbox = AIRequestMailbox(request_token)
+        historical_review_mailbox = mailbox
+        historical_suggestion_text.set("Preparing one text-only local request with dx and dy.")
+        update_ai_buttons()
+
+        def current_request_ui():
+            return (
+                generation == historical_review_generation
+                and historical_review_busy is True
+                and historical_review_busy_kind == "request"
+                and historical_review_mailbox is mailbox
+                and historical_review_epoch.current(ticket) is True
+                and historical_request_permit is request_permit
+                and request_permit.current(
+                    request_snapshot, historical_review_epoch, ai_config,
+                    ai_local_model_proof,
+                )
+                and _selected_historical_row_is_current(plan)
+                and historical_local_configuration_is_current(config, proof)
+            )
+
+        def worker_request_is_current():
+            return request_permit.current(
+                request_snapshot, historical_review_epoch,
+                ai_config, ai_local_model_proof,
+            )
+
+        try:
+            client = MultimodalClient(config)
+            context = plan.context()
+            prepared = client.prepare_request(
+                None, context, purpose=HISTORICAL_REVIEW_PURPOSE,
+            )
+            request_snapshot = HistoricalRequestSnapshot(
+                generation, request_token, ticket, plan, config, proof,
+                prepared.context_json, prepared.body_sha256,
+            )
+            request_permit = HistoricalRequestPermit(request_snapshot)
+            historical_request_permit = request_permit
+            request_review = build_request_review(
+                prepared, None, config=config, context=context,
+                purpose=HISTORICAL_REVIEW_PURPOSE,
+                configured_secrets=current_configured_secrets(),
+            )
+        except Exception:
+            _finish_historical_request(
+                ticket, mailbox,
+                message="The bounded local request could not be prepared. No request was sent.",
+            )
+            return
+        historical_review_status.set(
+            "Review the exact dx and dy request. A separate confirmation is required before one local send."
+        )
+        update_historical_controls()
+        try:
+            confirmed = review_ai_request(root, request_review, is_current=current_request_ui)
+        except Exception:
+            confirmed = False
+        if confirmed is not True or not current_request_ui():
+            _finish_historical_request(
+                ticket, mailbox,
+                message="The request was cancelled or became outdated. No suggestion was applied.",
+            )
+            return
+        try:
+            ai_send_gate.arm(request_token)
+        except Exception:
+            _finish_historical_request(
+                ticket, mailbox,
+                message="The one-request permission could not be prepared. No request was sent.",
+            )
+            return
+
+        def request_once():
+            if not mailbox.claim_worker():
+                return
+            acquired = ai_transport_slots.acquire(blocking=False)
+            if not acquired:
+                ai_send_gate.revoke(request_token)
+                mailbox.publish((request_token, None, None, "busy"))
+                return
+            try:
+                if not worker_request_is_current():
+                    raise PermissionError
+
+                def authorize_once():
+                    return mailbox.authorize_send(lambda: request_permit.authorize_once(
+                        request_snapshot, historical_review_epoch,
+                        ai_config, ai_local_model_proof, ai_send_gate,
+                    ))
+
+                result = client.inspect(
+                    None, context, confirmed=True,
+                    purpose=HISTORICAL_REVIEW_PURPOSE,
+                    prepared_request=prepared,
+                    preflight_is_current=worker_request_is_current,
+                    local_expected_identity=proof.identity,
+                    local_expected_endpoint=proof.endpoint,
+                    authorize_send=authorize_once,
+                )
+                entry = (request_token, result, None, None)
+            except Exception:
+                ai_send_gate.revoke(request_token)
+                entry = (request_token, None, None, "local request failed")
+            finally:
+                ai_transport_slots.release()
+            mailbox.publish(entry)
+
+        try:
+            schedule_historical_request_poll(
+                generation, ticket, mailbox, plan, config, proof,
+                current_request_ui,
+            )
+            Thread(target=request_once, daemon=True).start()
+        except Exception:
+            mailbox.cancel()
+            ai_send_gate.revoke(request_token)
+            _finish_historical_request(
+                ticket, mailbox,
+                message="The local request could not start safely. No result was applied.",
+            )
+
+    def schedule_historical_comparison_poll(generation, plan, suggestion, reason, queue):
+        nonlocal historical_review_after
+        callback_id = [None]
+
+        def deliver():
+            nonlocal historical_review_after
+            if (generation != historical_review_generation
+                    or historical_review_after != callback_id[0]):
+                return
+            historical_review_after = None
+            _poll_historical_comparison(generation, plan, suggestion, reason, queue)
+
+        callback_id[0] = root.after(50, deliver)
+        historical_review_after = callback_id[0]
+
+    def reject_historical_suggestion():
+        if historical_review_suggestion is None:
+            historical_review_status.set("There is no current suggestion to reject.")
+            return
+        clear_historical_candidate("The suggestion was rejected. No learning data changed.")
+
+    def _poll_historical_comparison(generation, plan, suggestion, reason, queue):
+        nonlocal historical_review_after, historical_review_busy
+        nonlocal historical_review_busy_kind, historical_comparison_result
+        nonlocal historical_suggestion_adopted
+        if (generation != historical_review_generation
+                or historical_review_busy is not True
+                or historical_review_busy_kind != "comparison"
+                or historical_review_plan is not plan
+                or historical_review_suggestion is not suggestion
+                or historical_comparison_result is not None
+                or not _selected_historical_row_is_current(plan)):
+            return
+        try:
+            result, error = queue.get_nowait()
+        except Empty:
+            try:
+                schedule_historical_comparison_poll(
+                    generation, plan, suggestion, reason, queue,
+                )
+            except Exception:
+                _cancel_historical_work(
+                    "The comparison result could not be delivered. No source data changed."
+                )
+            return
+        historical_review_busy = False
+        historical_review_busy_kind = None
+        historical_review_after = None
+        if error is not None or not historical_binding_is_current():
+            historical_comparison_result = None
+            historical_review_status.set(
+                "The isolated comparison could not be completed or its data changed. Run a new comparison first."
+            )
+            update_historical_controls()
+            update_ai_buttons()
+            return
+        historical_comparison_result = result
+        historical_suggestion_adopted = True
+        historical_review_status.set(
+            "The accepted local label appears only in this isolated comparison copy. The active model and original rows are unchanged."
+        )
+        historical_suggestion_text.set(
+            historical_suggestion_text.get() + "\n\n" + format_historical_comparison(result)
+        )
+        update_historical_controls()
+        update_ai_buttons()
+
+    def adopt_historical_suggestion():
+        nonlocal historical_review_generation, historical_review_busy
+        nonlocal historical_review_busy_kind, historical_comparison_result
+        nonlocal historical_review_results
+        plan = historical_review_plan
+        suggestion = historical_review_suggestion
+        generation_before = historical_review_generation
+        result_before = historical_comparison_result
+
+        def adoption_is_current():
+            return (
+                generation_before == historical_review_generation
+                and historical_review_busy is False
+                and historical_review_busy_kind is None
+                and historical_review_plan is plan
+                and historical_review_suggestion is suggestion
+                and historical_comparison_result is result_before
+                and historical_suggestion_adopted is False
+                and _selected_historical_row_is_current(plan)
+            )
+
+        if (suggestion is None or plan is None
+                or suggestion.eligible_for_adoption is not True
+                or not adoption_is_current()):
+            historical_review_status.set("The suggestion is unavailable or no longer matches the selected row.")
+            return
+        reason = simpledialog.askstring(
+            "Reason for isolated comparison",
+            "Enter a short reason for comparing this suggestion. The reason stays in memory and is not saved or exported.",
+            parent=root,
+        )
+        if reason is None:
+            historical_review_status.set("Adoption was cancelled. The active model and original rows are unchanged.")
+            return
+        try:
+            validate_historical_adoption_reason(
+                reason, configured_secrets=current_configured_secrets(),
+            )
+        except ValueError:
+            historical_review_status.set("The reason could not be shown safely. Nothing was changed.")
+            return
+        if not adoption_is_current():
+            historical_review_status.set("The selected row changed. No comparison label was added.")
+            return
+        action_text = suggestion.action or "unknown"
+        original_action = {-1: "left", 0: "stay", 1: "right"}.get(
+            plan.candidate_row.row[3], "unknown",
+        )
+        confirmed = messagebox.askokcancel(
+            "Add one local label to an isolated comparison",
+            f"The original manual direction is {original_action}. "
+            f"The local suggestion is {action_text} at {suggestion.confidence:.2f} confidence. "
+            "Confirm to compare a separate copy with the same human holdout. "
+            "The original row, model, strategy and saved learning data will not change.",
+            parent=root,
+        )
+        if confirmed is not True or not adoption_is_current():
+            historical_review_status.set("Adoption was cancelled or became outdated. No data changed.")
+            return
+        try:
+            validate_historical_adoption_reason(
+                reason, configured_secrets=current_configured_secrets(),
+            )
+            # Prepare once before scheduling so invalid provenance cannot enter a worker.
+            build_historical_comparison(
+                plan, suggestion, accepted=True, reason=reason,
+                configured_secrets=current_configured_secrets(),
+            )
+        except (ValueError, TypeError, RuntimeError, MemoryError):
+            historical_review_status.set("The isolated label could not be verified. No comparison was run.")
+            return
+        if not adoption_is_current():
+            historical_review_status.set("The suggestion changed before comparison. No data was changed.")
+            return
+        configured_secrets_snapshot = tuple(current_configured_secrets())
+        historical_review_generation += 1
+        generation = historical_review_generation
+        historical_review_busy = True
+        historical_review_busy_kind = "comparison"
+        historical_comparison_result = None
+        queue = Queue(maxsize=1)
+        historical_review_results = queue
+        historical_review_status.set("Comparing three isolated groups against the same human holdout…")
+        historical_suggestion_text.set(
+            historical_suggestion_text.get()
+            + "\nAdoption reason for this session: " + reason
+        )
+        update_historical_controls()
+        update_ai_buttons()
+
+        def calculate():
+            try:
+                result = compare_historical_variants(
+                    plan, suggestion, accepted=True, reason=reason,
+                    configured_secrets=configured_secrets_snapshot,
+                )
+                entry = (result, None)
+            except Exception:
+                entry = (None, "comparison failed")
+            try:
+                queue.put_nowait(entry)
+            except Exception:
+                pass
+
+        try:
+            schedule_historical_comparison_poll(
+                generation, plan, suggestion, reason, queue,
+            )
+            Thread(target=calculate, daemon=True).start()
+        except Exception:
+            _cancel_historical_work("The isolated comparison could not start. No source data changed.")
+
+    @run_one_export_at_a_time
+    def export_historical_comparison():
+        plan = historical_review_plan
+        suggestion = historical_review_suggestion
+        result = historical_comparison_result
+        generation = historical_review_generation
+
+        def export_is_current():
+            return (
+                plan is not None and suggestion is not None and result is not None
+                and generation == historical_review_generation
+                and historical_review_plan is plan
+                and historical_review_suggestion is suggestion
+                and historical_comparison_result is result
+                and historical_review_busy is False
+                and historical_review_busy_kind is None
+                and historical_suggestion_adopted is True
+                and _selected_historical_row_is_current(plan)
+            )
+
+        if not export_is_current():
+            historical_review_status.set("The isolated result is unavailable or outdated. Nothing was exported.")
+            return
+        try:
+            preview = prepare_comparison_preview(result.dataset)
+            summary = summarize_comparison_dataset(result.dataset)
+            preview_text = format_comparison_package_preview(preview, summary)
+        except Exception:
+            historical_review_status.set("The comparison package could not be prepared safely. Nothing was exported.")
+            return
+        if not export_is_current():
+            historical_review_status.set("The selected row or comparison changed. Nothing was exported.")
+            return
+        full_preview = format_historical_comparison(result) + "\n\n" + preview_text
+        path = filedialog.asksaveasfilename(
+            parent=root, title="Export isolated historical comparison",
+            defaultextension=".spcompare.json", confirmoverwrite=False,
+            filetypes=[("ShadowPlayer comparison data", "*.spcompare.json")],
+        )
+        if not export_is_current():
+            historical_review_status.set("The selected row or comparison changed. Nothing was exported.")
+            return
+        if not path:
+            historical_review_status.set("Comparison export was cancelled. No file was written.")
+            return
+        if Path(path).exists():
+            historical_review_status.set("That file already exists. Existing files were preserved.")
+            return
+        if messagebox.askokcancel(
+                "Review isolated comparison export",
+                f"This file contains the manual training rows, one adopted local label, and the same human holdout.\n\n"
+                f"{full_preview}\n\nThe active model and original Teach rows remain unchanged.",
+                parent=root) is not True:
+            historical_review_status.set("Comparison export was declined. No file was written.")
+            return
+        if (not export_is_current() or Path(path).exists()
+                or hashlib.sha256(preview.data).hexdigest() != preview.sha256
+                or len(preview.data) != preview.size_bytes):
+            historical_review_status.set("The confirmed data changed or the destination already exists. No file was written.")
+            return
+        try:
+            save_comparison_preview(preview, path)
+        except FileExistsError:
+            historical_review_status.set("Export refused because the destination already exists. Nothing was overwritten.")
+            return
+        except Exception:
+            historical_review_status.set("Comparison export failed. The original examples and model were preserved.")
+            return
+        readback = verify_exported_bytes(path, preview.data)
+        if readback != "verified":
+            historical_review_status.set("The new comparison file could not be byte-verified and was left untouched.")
+            return
+        if not export_is_current():
+            historical_review_status.set("The comparison file was verified, but its selection changed during export.")
+            return
+        historical_review_status.set(
+            f"A new isolated comparison file was saved and verified ({preview.size_bytes:,} bytes, SHA-256 {preview.sha256})."
+        )
+        comparison_status_hint.set("Saved one isolated local historical comparison. The active model and original rows were unchanged.")
 
     def compare_selected_examples():
         if comparison_busy or export_operation_active[0]:
@@ -8435,6 +9239,10 @@ def main(argv=None, *, _dpi_context_active=False):
         if export_review_provenance.get():
             export_review_epoch[0] += 1
         invalidate_comparison_view()
+        clear_historical_session(
+            "The learning rows changed. Run a new comparison before historical review.",
+            clear_binding=True,
+        )
         for iid in review_tree.get_children(""):
             review_tree.delete(iid)
         for item in review_examples:
@@ -8883,17 +9691,19 @@ def main(argv=None, *, _dpi_context_active=False):
     def update_ai_buttons():
         inspect_state = (
             "normal" if frame is not None and not ai_worker_busy and not ai_review_busy
+            and not historical_review_busy
             else "disabled"
         )
         ai_inspect_button.configure(state=inspect_state)
         ai_page_inspect_button.configure(state=inspect_state)
         read_state = (
             "normal" if frame is not None and not ai_worker_busy and not ai_review_busy
-            and ai_config is not None and ai_config.modality == "vision" else "disabled"
+            and not historical_review_busy and ai_config is not None
+            and ai_config.modality == "vision" else "disabled"
         )
         ai_read_button.configure(state=read_state)
         ai_page_read_button.configure(state=read_state)
-        busy = ai_worker_busy or ai_review_busy
+        busy = ai_worker_busy or ai_review_busy or historical_review_busy
         vision_scope_review_check.configure(state="disabled" if busy else "normal")
         ai_page_vision_check.configure(state="disabled" if busy else "normal")
         suggestion = getattr(ai_inspection, "suggestion", None)
@@ -8915,6 +9725,9 @@ def main(argv=None, *, _dpi_context_active=False):
         update_export_button()
 
     def invalidate_analysis():
+        clear_historical_candidate(
+            "AI settings or permission changed. Review the selected row again before sending.",
+        )
         if numeric_reading_ticket[0] is not None:
             clear_numeric_reading()
         numeric_history_text.set("")
@@ -11953,6 +12766,10 @@ def main(argv=None, *, _dpi_context_active=False):
                 clear_selection=True,
             )
         if previous_page == "learning_data":
+            clear_historical_session(
+                "Learning data was left. Historical suggestions and comparison copies were cleared.",
+                clear_binding=True,
+            )
             invalidate_comparison_view()
             clear_visual_evaluation()
         for action in page_transition_actions(previous_page, page):
@@ -15205,7 +16022,7 @@ def main(argv=None, *, _dpi_context_active=False):
         if active_page not in ("monitor", "ai_assist"):
             status.set("Open Game Monitor or AI assist to review a request.")
             return
-        if ai_worker_busy or ai_review_busy:
+        if ai_worker_busy or ai_review_busy or historical_review_busy:
             status.set("An AI request or review decision is already being prepared. Wait for it to finish.")
             return
         if not authorized_source_is_current(api, target, source_label):
@@ -15692,7 +16509,7 @@ def main(argv=None, *, _dpi_context_active=False):
         if type(accepted) is not bool:
             status.set("Choose an explicit accept or reject decision.")
             return
-        if ai_worker_busy or ai_review_busy:
+        if ai_worker_busy or ai_review_busy or historical_review_busy:
             status.set("An AI request or review decision is already in progress.")
             return
         if ai_reviewed:
@@ -17083,6 +17900,9 @@ def main(argv=None, *, _dpi_context_active=False):
         if not skip_unsaved and not workspace_panel.confirm_pending_changes():
             return
         clear_visual_evaluation()
+        clear_historical_session(
+            "The app is closing. Historical review data was cleared.", clear_binding=True,
+        )
         stop_active_practice("close", close_window=True)
         close_teach_round_dialog()
         invalidate_comparison_view()
@@ -17111,6 +17931,10 @@ def main(argv=None, *, _dpi_context_active=False):
         if learning_tabs.select() != str(visual_data_content):
             clear_visual_evaluation()
         if learning_tabs.select() != str(learning_content):
+            clear_historical_session(
+                "The Learning data tab was left. Historical suggestions and comparison copies were cleared.",
+                clear_binding=True,
+            )
             invalidate_comparison_view()
 
     learning_tabs.bind("<<NotebookTabChanged>>", learning_tab_changed)
