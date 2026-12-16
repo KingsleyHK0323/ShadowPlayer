@@ -1,5 +1,12 @@
 # Change Log
 
+## 2026-12-16 — Narrow an authorized frame (#35 B44, development code only)
+
+- Allow a retained, already authorized image to be narrowed again through either crop control. Keep every crop inside the current bounds and clip inherited masks to the new area before applying them as opaque black.
+- Keep the original source coordinates for later selected-window captures. A one-shot display image remains a single image and is never recaptured by cropping.
+- Recheck the frame and source before pausing, cropping or clearing. Reject stale gestures without changing a newer image. Keep primary-display region checks on a valid window on that display and use `GetDpiForWindow`.
+- Add offline synthetic image, callback, capture and geometry checks. Windows rendering and real capture remain unverified. <!-- OpenAI-Codex -->
+
 ## 2026-12-16 — Selected review provenance (#35 B43, development code only)
 
 - Add an opt-in selected numeric export of original round status and reviewed AI mode. The default remains v5 and the optional copy uses v8.

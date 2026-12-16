@@ -3793,6 +3793,76 @@ def capture_masked_monitor_snapshot(api, target, source_rect, masks, *, on_captu
         captured.close()
 
 
+def narrow_retained_scope_frame(frame, source_rect, masks, selected_rect):
+    """Crop only a strict half-open child and clip inherited exclusions to it."""
+    from PIL import Image
+
+    if not isinstance(frame, Image.Image):
+        raise ValueError("A retained authorized frame is required")
+    if (type(source_rect) not in (tuple, list) or len(source_rect) != 4
+            or any(type(value) is not int for value in source_rect)):
+        raise ValueError("The authorized source bounds are invalid")
+    left, top, right, bottom = source_rect
+    width, height = frame.size
+    if (type(width) is not int or type(height) is not int
+            or not (1 <= width <= 8192 and 1 <= height <= 8192)
+            or width * height > 16_000_000
+            or (right - left, bottom - top) != (width, height)):
+        raise ValueError("The retained frame no longer matches its authorized source bounds")
+    if (type(selected_rect) not in (tuple, list) or len(selected_rect) != 4
+            or any(type(value) is not int for value in selected_rect)):
+        raise ValueError("Choose integer half-open bounds inside the retained frame")
+    x1, y1, x2, y2 = selected_rect
+    if not (0 <= x1 < x2 <= width and 0 <= y1 < y2 <= height):
+        raise ValueError("The new bounds must stay inside the retained authorized frame")
+    if (x1, y1, x2, y2) == (0, 0, width, height):
+        raise ValueError("Choose a smaller region inside the retained frame")
+    if type(masks) not in (tuple, list) or len(masks) > 64:
+        raise ValueError("The inherited exclusion masks are invalid")
+    translated = []
+    for rect in masks:
+        if (type(rect) not in (tuple, list) or len(rect) != 4
+                or any(type(value) is not int for value in rect)):
+            raise ValueError("An inherited exclusion mask has invalid bounds")
+        mx1, my1, mx2, my2 = rect
+        if not (0 <= mx1 < mx2 <= width and 0 <= my1 < my2 <= height):
+            raise ValueError("An inherited exclusion mask is outside the retained frame")
+        cx1, cy1, cx2, cy2 = max(x1, mx1), max(y1, my1), min(x2, mx2), min(y2, my2)
+        if cx1 < cx2 and cy1 < cy2:
+            translated.append((cx1 - x1, cy1 - y1, cx2 - x1, cy2 - y1))
+    cropped = frame.crop((x1, y1, x2, y2))
+    child = None
+    try:
+        child = apply_exclusion_masks(cropped, translated) if translated else cropped.copy()
+        visible = visible_vision_pixel_count(child.size, tuple(translated))
+        return child, (left + x1, top + y1, left + x2, top + y2), tuple(translated), visible
+    except Exception:
+        if child is not None:
+            child.close()
+        raise
+    finally:
+        cropped.close()
+
+
+def primary_display_scope_is_current(api, dpi_window, expected_geometry, expected_size):
+    """Recheck primary DPI through a live window known to be on that monitor."""
+    try:
+        if (expected_geometry is None or type(expected_size) not in (tuple, list)
+                or len(expected_size) != 2
+                or any(type(value) is not int or value <= 0 for value in expected_size)
+                or getattr(expected_geometry, "primary_size", None) != tuple(expected_size)):
+            return False
+        if not dpi_window:
+            return False
+        current_geometry = api.display_geometry(dpi_window)
+        return (
+            api.primary_size() == tuple(expected_size)
+            and api.same_display_geometry(expected_geometry, current_geometry) is True
+        )
+    except Exception:
+        return False
+
+
 def focus_was_lost(application_pid, foreground_pid):
     """Fail closed when another process owns the foreground window."""
     return foreground_pid != application_pid
@@ -5730,6 +5800,9 @@ def main(argv=None, *, _dpi_context_active=False):
     region_delivery_images = {}
     source_label = source_rect = source_size = None
     frame_timestamp = None
+    visual_scope_display_geometry = None
+    narrow_gesture_snapshot = None
+    fixed_crop_snapshot = None
     crop_mode = False
     mask_mode = False
     vision_masks = []
@@ -9790,6 +9863,7 @@ def main(argv=None, *, _dpi_context_active=False):
 
     def begin_visual_region_selection():
         nonlocal start, crop_mode, mask_mode, visual_region_mode
+        nonlocal narrow_gesture_snapshot, fixed_crop_snapshot
         cancel_bar_measurement_gesture()
         if not _visual_scope_or_clear(require_region=False):
             return
@@ -9804,6 +9878,8 @@ def main(argv=None, *, _dpi_context_active=False):
         crop_mode = False
         mask_mode = False
         start = None
+        narrow_gesture_snapshot = None
+        fixed_crop_snapshot = None
         visual_region_mode = True
         invalidate_analysis()
         canvas.focus_set()
@@ -10894,6 +10970,7 @@ def main(argv=None, *, _dpi_context_active=False):
 
     def cancel_pending_region_selection():
         nonlocal region_selection_token, region_selection_cancel
+        nonlocal visual_scope_display_geometry
         cancel_selection = region_selection_cancel
         region_selection_token = None
         region_selection_cancel = None
@@ -10910,6 +10987,7 @@ def main(argv=None, *, _dpi_context_active=False):
         numeric_selection_epoch[0] += 1
         nonlocal target, frame, photo, start, source_label, source_rect, source_size, crop_mode, mask_mode, frame_timestamp
         nonlocal visual_scope_generation, visual_scope_mode, visual_region_mode
+        nonlocal visual_scope_display_geometry, narrow_gesture_snapshot, fixed_crop_snapshot
         nonlocal visual_scope_time_origin, visual_frame_captured_at_ms, visual_keyboard_focus
         stop_active_practice("page", close_window=True)
         clear_bar_measurement(
@@ -10937,6 +11015,9 @@ def main(argv=None, *, _dpi_context_active=False):
         vision_masks.clear()
         target = frame = photo = start = None
         source_label = source_rect = source_size = None
+        visual_scope_display_geometry = None
+        narrow_gesture_snapshot = None
+        fixed_crop_snapshot = None
         frame_timestamp = None
         crop_mode = False
         mask_mode = False
@@ -13517,6 +13598,7 @@ def main(argv=None, *, _dpi_context_active=False):
     def allow():
         nonlocal frame, target, source_label, source_rect, source_size, frame_timestamp
         nonlocal visual_scope_generation, visual_scope_mode, visual_frame_id
+        nonlocal visual_scope_display_geometry
         nonlocal visual_scope_time_origin, visual_frame_captured_at_ms
         clear()
         index = picker.current()
@@ -13546,58 +13628,273 @@ def main(argv=None, *, _dpi_context_active=False):
         except (OSError, ValueError, RuntimeError, MemoryError) as error:
             clear(str(error))
 
-    def select_crop_at(origin):
-        nonlocal frame, source_rect, crop_mode, mask_mode, visual_scope_generation
-        nonlocal visual_scope_mode
+    def retained_scope_snapshot():
+        return (
+            frame, target, source_label,
+            tuple(source_rect) if source_rect is not None else None,
+            tuple(source_size) if source_size is not None else None,
+            tuple(vision_masks), visual_scope_generation, visual_frame_id,
+            visual_frame_captured_at_ms, visual_scope_mode,
+            visual_scope_display_geometry, frame_timestamp,
+        )
+
+    def retained_scope_snapshot_is_current(expected):
+        if type(expected) is not tuple or len(expected) != 12:
+            return False
+        current = retained_scope_snapshot()
+        return (
+            expected[0] is current[0]
+            and expected[1] is current[1]
+            and expected[2:10] == current[2:10]
+            and expected[11] == current[11]
+            and expected[10] is current[10]
+        )
+
+    def retained_scope_source_is_current():
+        if (active_page != "monitor" or frame is None or source_rect is None
+                or source_size is None or visual_scope_mode not in (
+                    "selected_window", "one_shot_region")
+                or not authorized_source_is_current(api, target, source_label)):
+            return False
+        if target is not None:
+            return api_target_is_current(api, target)
+        return primary_display_scope_is_current(
+            api, root.winfo_id(), visual_scope_display_geometry, source_size,
+        )
+
+    def retained_scope_reauthorization_message():
+        if target is None:
+            return (
+                "The primary display or DPI could not be verified. Move ShadowPlayer to the primary display, "
+                "then select and authorize the region again."
+            )
+        return "The authorized window changed. Select and authorize it again."
+
+    def clear_narrowed_scope_safely(message, owned_frame, expected_generation):
+        nonlocal target, frame, photo, start, source_label, source_rect, source_size
+        nonlocal crop_mode, mask_mode, frame_timestamp, visual_scope_generation
+        nonlocal visual_scope_mode, visual_region_mode, visual_scope_display_geometry
+        nonlocal visual_scope_time_origin, visual_frame_captured_at_ms, visual_keyboard_focus
+        nonlocal narrow_gesture_snapshot, fixed_crop_snapshot
+        try:
+            clear(message)
+            return True
+        except Exception:
+            if (frame is not owned_frame
+                    or visual_scope_generation not in (
+                        expected_generation, expected_generation + 1,
+                    )):
+                return False
+            for cleanup in (
+                lambda: stop_active_practice("page", close_window=True),
+                lambda: clear_bar_measurement(
+                    "Selected source authorization was cleared after a cleanup error.",
+                    require_new_frame=True,
+                ),
+                lambda: invalidate_local_change_comparison(
+                    "The selected source authorization was cleared after a cleanup error."
+                ),
+                cancel_pending_region_selection,
+                lambda: invalidate_screen_review(
+                    "The source or page changed. Select current visual projects and review bounds again.",
+                    clear_selection=True,
+                    clear_history=True,
+                ),
+                lambda: stop_visual_teaching(clear_all_projects=True),
+                stop_monitoring,
+                clear_reading_baseline,
+                invalidate_analysis,
+            ):
+                try:
+                    cleanup()
+                except Exception:
+                    pass
+            try:
+                if owned_frame is not None:
+                    entry = region_delivery_images.get(id(owned_frame))
+                    if entry is not None and entry[0] is owned_frame:
+                        close_region_delivery_image(owned_frame)
+                    else:
+                        owned_frame.close()
+            except Exception:
+                pass
+            vision_masks.clear()
+            target = frame = photo = start = None
+            source_label = source_rect = source_size = None
+            crop_mode = mask_mode = visual_region_mode = False
+            frame_timestamp = None
+            visual_scope_display_geometry = None
+            narrow_gesture_snapshot = fixed_crop_snapshot = None
+            visual_scope_generation += 1
+            visual_scope_mode = None
+            visual_scope_time_origin = None
+            visual_frame_captured_at_ms = None
+            visual_keyboard_focus = False
+            try:
+                status.set("The selected scope was cleared safely after a display cleanup error.")
+                update_monitor_buttons()
+            except Exception:
+                pass
+            return False
+
+    def commit_narrowed_scope(area, expected_snapshot):
+        nonlocal frame, photo, source_rect, crop_mode, mask_mode, visual_region_mode
+        nonlocal start, visual_scope_generation, narrow_gesture_snapshot, fixed_crop_snapshot
+        if (type(expected_snapshot) is not tuple or len(expected_snapshot) != 12
+                or not retained_scope_snapshot_is_current(expected_snapshot)):
+            return False
+        if not retained_scope_source_is_current():
+            clear_narrowed_scope_safely(
+                retained_scope_reauthorization_message(), expected_snapshot[0], expected_snapshot[6],
+            )
+            return False
         if preview_running:
             pause_monitoring()
-        if frame is None or source_rect is None:
-            status.set("Retain a preview before selecting a crop.")
-            return
-        if vision_masks:
-            status.set("A masked image cannot be cropped again. Stop and re-select the source before creating a new crop.")
-            return
+        if not retained_scope_snapshot_is_current(expected_snapshot):
+            return False
+        if not retained_scope_source_is_current():
+            clear_narrowed_scope_safely(
+                retained_scope_reauthorization_message(), expected_snapshot[0], expected_snapshot[6],
+            )
+            return False
+        previous = None
         try:
-            if target is not None and not target_identity_matches(
-                    api, target, api.identify(target.handle)):
-                clear("Window changed. Select it again.")
-                return
-            cropped = fixed_crop(frame, origin)
-            if target is not None and not target_identity_matches(
-                    api, target, api.identify(target.handle)):
-                cropped.close()
-                clear("Window changed. Select it again.")
-                return
+            child, child_rect, child_masks, visible_pixels = narrow_retained_scope_frame(
+                frame, source_rect, tuple(vision_masks), area,
+            )
+        except (OSError, ValueError, TypeError, MemoryError) as error:
+            status.set("The new area could not be verified. The retained frame is unchanged. " + str(error))
+            return False
+        if (not retained_scope_source_is_current()
+                or not retained_scope_snapshot_is_current(expected_snapshot)):
+            child.close()
+            if not retained_scope_source_is_current():
+                clear_narrowed_scope_safely(
+                    retained_scope_reauthorization_message(), expected_snapshot[0], expected_snapshot[6],
+                )
+            else:
+                status.set("The retained frame changed during selection. Choose an area again.")
+            return False
+        try:
             invalidate_analysis()
             invalidate_local_change_comparison(
-                "The selected crop changed. Save a new local reference in this scope."
+                "The retained area changed. A new local reference is required."
             )
-            stop_visual_teaching(clear_all_projects=True)
-            vision_masks.clear()
-            mask_mode = False
+            clear_bar_measurement(
+                "The retained area changed. Bar samples and calibration were cleared.",
+                require_new_frame=True,
+            )
+            if stop_visual_teaching(
+                    "The retained area changed. Stored examples were kept and visual teaching permission was cleared.",
+                    clear_all_projects=True) is not True:
+                raise RuntimeError("Visual teaching permission could not be cleared safely")
             clear_reading_baseline()
-            left, top, _, _ = source_rect
-            source_rect = (left + origin[0], top + origin[1],
-                           left + origin[0] + ANALYSIS_SIZE[0],
-                           top + origin[1] + ANALYSIS_SIZE[1])
-            previous = frame
-            frame = cropped
-            previous.close()
-            if target is not None:
-                visual_scope_generation += 1
             invalidate_screen_review(
-                "The retained crop changed. Select projects and review its new bounds again.",
-                clear_selection=False,
+                "The retained area changed. Screen review results and prior frames were cleared.",
+                clear_selection=True,
+                clear_history=True,
             )
-            visual_scope_mode = "selected_window" if target is not None else "one_shot_region"
+            if (not retained_scope_source_is_current()
+                    or not retained_scope_snapshot_is_current(expected_snapshot)):
+                child.close()
+                if not retained_scope_source_is_current():
+                    clear_narrowed_scope_safely(
+                        retained_scope_reauthorization_message(), expected_snapshot[0], expected_snapshot[6],
+                    )
+                else:
+                    status.set("The retained frame changed during selection. Choose an area again.")
+                return False
+            previous = frame
+            frame = child
+            source_rect = child_rect
+            vision_masks[:] = child_masks
+            visual_scope_generation += 1
             crop_mode = False
+            mask_mode = False
+            visual_region_mode = False
+            narrow_gesture_snapshot = None
+            fixed_crop_snapshot = None
+            start = None
+            canvas.delete("outline")
             show()
-            status.set("Exact 480x300 crop selected and shown. Press Analyze Signal Catch to inspect it.")
-        except (OSError, ValueError, MemoryError) as error:
-            status.set(str(error))
+            committed_snapshot = retained_scope_snapshot()
+            if (frame is not child
+                    or not retained_scope_source_is_current()
+                    or not retained_scope_snapshot_is_current(committed_snapshot)):
+                raise RuntimeError("The narrowed scope changed while it was being displayed")
+            if previous is not None:
+                entry = region_delivery_images.get(id(previous))
+                if entry is not None and entry[0] is previous:
+                    close_region_delivery_image(previous)
+                else:
+                    previous.close()
+            status.set(
+                f"Retained source pixels {source_rect}. {len(child_masks)} inherited black mask(s) remain opaque. "
+                f"{visible_pixels} pixels remain visible. No new image was captured."
+            )
+            return True
+        except Exception:
+            staged_scope_is_owned = (
+                frame is child and target is expected_snapshot[1]
+                and source_label == expected_snapshot[2]
+                and source_rect == child_rect and source_size == expected_snapshot[4]
+                and tuple(vision_masks) == child_masks
+                and visual_scope_generation == expected_snapshot[6] + 1
+                and visual_frame_id == expected_snapshot[7]
+                and visual_scope_mode == expected_snapshot[9]
+                and visual_scope_display_geometry is expected_snapshot[10]
+                and frame_timestamp == expected_snapshot[11]
+            )
+            previous_scope_is_unchanged = (
+                frame is expected_snapshot[0]
+                and retained_scope_snapshot_is_current(expected_snapshot)
+            )
+            try:
+                if frame is not child or staged_scope_is_owned:
+                    child.close()
+            except Exception:
+                pass
+            if previous is not None and previous is not frame:
+                try:
+                    previous.close()
+                except Exception:
+                    pass
+            if staged_scope_is_owned or previous_scope_is_unchanged:
+                owned_frame = child if staged_scope_is_owned else expected_snapshot[0]
+                clear_narrowed_scope_safely(
+                    "The retained area could not be updated safely. The authorized scope was cleared.",
+                    owned_frame, expected_snapshot[6],
+                )
+            else:
+                try:
+                    status.set("The retained scope changed during display. A newer selection was left untouched.")
+                except Exception:
+                    pass
+            return False
+
+    def select_crop_at(origin, expected_snapshot):
+        if (type(expected_snapshot) is not tuple or len(expected_snapshot) != 12
+                or not retained_scope_snapshot_is_current(expected_snapshot)):
+            return False
+        if frame is None or source_rect is None:
+            status.set("Retain an authorized preview before selecting a smaller area.")
+            return False
+        if (type(origin) not in (tuple, list) or len(origin) != 2
+                or any(type(value) is not int for value in origin)):
+            status.set("Crop offsets must be nonnegative integers.")
+            return False
+        x, y = origin
+        if not (0 <= x <= frame.width - ANALYSIS_SIZE[0]
+                and 0 <= y <= frame.height - ANALYSIS_SIZE[1]):
+            status.set("The full 480x300 crop must fit inside the retained frame.")
+            return False
+        return commit_narrowed_scope(
+            (x, y, x + ANALYSIS_SIZE[0], y + ANALYSIS_SIZE[1]), expected_snapshot,
+        )
 
     def begin(event):
         nonlocal start, crop_mode
+        nonlocal narrow_gesture_snapshot
         nonlocal bar_selection_start, bar_selection_snapshot, bar_selection_generation
         nonlocal bar_selection_masks
         if frame is None or photo is None or not (0 <= event.x < photo.width() and 0 <= event.y < photo.height()):
@@ -13623,17 +13920,24 @@ def main(argv=None, *, _dpi_context_active=False):
             start = event.x, event.y
             return
         if crop_mode:
+            if (type(fixed_crop_snapshot) is not tuple
+                    or len(fixed_crop_snapshot) != 12
+                    or not retained_scope_snapshot_is_current(fixed_crop_snapshot)):
+                return
             try:
                 origin = preview_point((event.x, event.y), (photo.width(), photo.height()), frame.size)
                 offset_x.set(str(origin[0]))
                 offset_y.set(str(origin[1]))
-                select_crop_at(origin)
+                select_crop_at(origin, fixed_crop_snapshot)
             except (OSError, ValueError, MemoryError) as error:
                 status.set(str(error) + " Click another upper-left point or clear the preview.")
             return
         if preview_running:
             pause_monitoring()
         invalidate_analysis()
+        narrow_gesture_snapshot = (
+            retained_scope_snapshot() if not mask_mode else None
+        )
         start = event.x, event.y
 
     def drag(event):
@@ -13665,6 +13969,7 @@ def main(argv=None, *, _dpi_context_active=False):
 
     def finish(event):
         nonlocal frame, start, source_rect, mask_mode
+        nonlocal narrow_gesture_snapshot, fixed_crop_snapshot
         nonlocal bar_measurement_mode, bar_selection_start
         nonlocal bar_selection_snapshot, bar_selection_generation, bar_selection_masks
         nonlocal visual_region_mode, visual_region_frame_id, visual_region_generation
@@ -13692,6 +13997,15 @@ def main(argv=None, *, _dpi_context_active=False):
         if not start:
             return
         selecting_visual_region = visual_region_mode
+        expected_narrow_snapshot = narrow_gesture_snapshot
+        if fixed_crop_snapshot is not None and crop_mode:
+            expected_narrow_snapshot = fixed_crop_snapshot
+        if (not selecting_visual_region and not mask_mode
+                and (type(expected_narrow_snapshot) is not tuple
+                     or len(expected_narrow_snapshot) != 12
+                     or not retained_scope_snapshot_is_current(expected_narrow_snapshot))):
+            return
+        narrow_gesture_snapshot = None
         first, start = start, None
         canvas.delete("outline")
         try:
@@ -13749,37 +14063,7 @@ def main(argv=None, *, _dpi_context_active=False):
                     "Review the black overlay, then separately confirm each vision request."
                 )
                 return
-            if vision_masks:
-                status.set("A masked image cannot be cropped again. Stop and re-select the source before creating a new crop.")
-                return
-            stop_visual_teaching("The retained crop changed. Select the visual region and consent again.")
-            invalidate_local_change_comparison(
-                "The selected crop changed. Save a new local reference in this scope."
-            )
-            cropped = frame.crop(area)
-            if target is not None and not target_identity_matches(
-                    api, target, api.identify(target.handle)):
-                cropped.close()
-                clear("Window changed. Select it again.")
-                return
-            left, top, _, _ = source_rect
-            new_rect = (left + area[0], top + area[1], left + area[2], top + area[3])
-            vision_masks.clear()
-            mask_mode = False
-            vision_scope_reviewed.set(False)
-            clear_reading_baseline()
-            frame.close()
-            frame = cropped
-            source_rect = new_rect
-            if target is not None:
-                visual_scope_generation += 1
-            invalidate_screen_review(
-                "The retained crop changed. Select projects and review its new bounds again.",
-                clear_selection=False,
-            )
-            visual_scope_mode = "selected_window" if target is not None else "one_shot_region"
-            show()
-            status.set(f"Kept source pixels {source_rect}. Select an exact 480x300 crop before analysis.")
+            commit_narrowed_scope(area, expected_narrow_snapshot)
         except (OSError, ValueError, RuntimeError, MemoryError) as error:
             if selecting_visual_region:
                 stop_visual_teaching(
@@ -13793,7 +14077,8 @@ def main(argv=None, *, _dpi_context_active=False):
                 status.set(str(error))
 
     def select_fixed_crop():
-        nonlocal crop_mode, start, visual_region_mode
+        nonlocal crop_mode, mask_mode, start, visual_region_mode
+        nonlocal narrow_gesture_snapshot, fixed_crop_snapshot
         cancel_bar_measurement_gesture()
         if preview_running:
             pause_monitoring()
@@ -13807,20 +14092,35 @@ def main(argv=None, *, _dpi_context_active=False):
         visual_region_mode = False
         invalidate_analysis()
         start = None
+        narrow_gesture_snapshot = None
+        fixed_crop_snapshot = retained_scope_snapshot()
         crop_mode = True
+        mask_mode = False
         canvas.delete("outline")
-        status.set("Click the box's upper-left corner, or enter exact x/y offsets below.")
+        status.set(
+            "Click the 480x300 box's upper-left corner, or enter exact x/y offsets below. "
+            "Inherited black masks stay black and are clipped to the smaller area."
+        )
 
     def select_crop_offsets():
+        if (not crop_mode or type(fixed_crop_snapshot) is not tuple
+                or len(fixed_crop_snapshot) != 12
+                or not retained_scope_snapshot_is_current(fixed_crop_snapshot)):
+            return False
         try:
             if not offset_x.get().isdigit() or not offset_y.get().isdigit():
                 raise ValueError("Crop offsets must be nonnegative integers")
-            select_crop_at((int(offset_x.get()), int(offset_y.get())))
+            return select_crop_at(
+                (int(offset_x.get()), int(offset_y.get())),
+                fixed_crop_snapshot,
+            )
         except ValueError as error:
             status.set(str(error))
+            return False
 
     def begin_mask_selection():
         nonlocal mask_mode, crop_mode, start, visual_region_mode
+        nonlocal narrow_gesture_snapshot, fixed_crop_snapshot
         cancel_bar_measurement_gesture()
         if preview_running:
             pause_monitoring()
@@ -13833,6 +14133,8 @@ def main(argv=None, *, _dpi_context_active=False):
         crop_mode = False
         mask_mode = True
         start = None
+        narrow_gesture_snapshot = None
+        fixed_crop_snapshot = None
         canvas.delete("outline")
         status.set("Drag over sensitive content to black it out before local analysis or vision. Masks are shown in black.")
 
@@ -16054,6 +16356,24 @@ def main(argv=None, *, _dpi_context_active=False):
             return
         selection_token = object()
         region_selection_token = selection_token
+        region_geometry_capture = [None, None]
+
+        class DisplayGeometryCapture:
+            def __init__(self, wrapped, capture):
+                self._wrapped = wrapped
+                self._capture = capture
+
+            def __getattr__(self, name):
+                return getattr(self._wrapped, name)
+
+            def display_geometry(self, dpi_window):
+                geometry = self._wrapped.display_geometry(dpi_window)
+                if self._capture[0] is None:
+                    self._capture[0] = geometry
+                    self._capture[1] = dpi_window
+                return geometry
+
+        selector_api = DisplayGeometryCapture(api, region_geometry_capture)
 
         def is_current(candidate):
             return (
@@ -16072,12 +16392,18 @@ def main(argv=None, *, _dpi_context_active=False):
             nonlocal visual_scope_generation, visual_scope_mode, visual_frame_id
             nonlocal visual_scope_time_origin, visual_frame_captured_at_ms
             nonlocal visual_region_frame_id, visual_region_generation, visual_region_mode
+            nonlocal visual_scope_display_geometry
             nonlocal photo
             if not is_current(candidate):
                 return False
             try:
                 primary_size = api.primary_size()
+                expected_geometry, geometry_window = region_geometry_capture
                 if (primary_size != expected_primary_size
+                        or expected_geometry is None or geometry_window is None
+                        or not primary_display_scope_is_current(
+                            api, geometry_window, expected_geometry, expected_primary_size,
+                        )
                         or not is_current(candidate)
                         or not isinstance(area, tuple) or len(area) != 4
                         or any(type(value) is not int for value in area)
@@ -16100,11 +16426,23 @@ def main(argv=None, *, _dpi_context_active=False):
                     and visual_scope_mode == "one_shot_region"
                 )
 
+            def provisional_image_is_owned():
+                return (
+                    frame is image and target is None
+                    and source_label == "Primary display selection"
+                    and source_rect == area and source_size == expected_primary_size
+                    and visual_scope_generation == selection_generation + 1
+                    and visual_scope_mode == "one_shot_region"
+                )
+
+            staged_previous = [None]
+
             def stage():
                 nonlocal frame, target, source_label, source_rect, source_size, crop_mode
                 nonlocal frame_timestamp, visual_scope_generation, visual_scope_mode, visual_frame_id
                 nonlocal visual_scope_time_origin, visual_frame_captured_at_ms
                 nonlocal visual_region_frame_id, visual_region_generation, visual_region_mode
+                nonlocal visual_scope_display_geometry
                 new_timestamp = datetime.now().astimezone().isoformat(timespec="seconds")
                 new_time_origin = monotonic()
                 previous = (
@@ -16112,7 +16450,9 @@ def main(argv=None, *, _dpi_context_active=False):
                     frame_timestamp, visual_scope_generation, visual_scope_mode, visual_frame_id,
                     visual_scope_time_origin, visual_frame_captured_at_ms,
                     visual_region_frame_id, visual_region_generation, visual_region_mode,
+                    visual_scope_display_geometry,
                 )
+                staged_previous[0] = previous
                 region_delivery_images[id(image)] = [image, False]
                 frame = image
                 frame_timestamp = new_timestamp
@@ -16129,6 +16469,7 @@ def main(argv=None, *, _dpi_context_active=False):
                 visual_region_frame_id = None
                 visual_region_generation = None
                 visual_region_mode = False
+                visual_scope_display_geometry = expected_geometry
                 return previous
 
             def rollback(previous):
@@ -16136,10 +16477,12 @@ def main(argv=None, *, _dpi_context_active=False):
                 nonlocal frame_timestamp, visual_scope_generation, visual_scope_mode, visual_frame_id
                 nonlocal visual_scope_time_origin, visual_frame_captured_at_ms
                 nonlocal visual_region_frame_id, visual_region_generation, visual_region_mode
+                nonlocal visual_scope_display_geometry
                 (frame, target, photo, source_label, source_rect, source_size, crop_mode,
                  frame_timestamp, visual_scope_generation, visual_scope_mode, visual_frame_id,
                  visual_scope_time_origin, visual_frame_captured_at_ms,
-                 visual_region_frame_id, visual_region_generation, visual_region_mode) = previous
+                 visual_region_frame_id, visual_region_generation, visual_region_mode,
+                 visual_scope_display_geometry) = previous
                 try:
                     canvas.delete("all")
                     update_monitor_buttons()
@@ -16153,15 +16496,28 @@ def main(argv=None, *, _dpi_context_active=False):
                 )
 
             def verify_display_size():
-                if (api.primary_size() != expected_primary_size
+                if (not primary_display_scope_is_current(
+                            api, region_geometry_capture[1], region_geometry_capture[0],
+                            expected_primary_size,
+                        )
                         or not provisional_current()):
                     raise PermissionError("Primary display selection is no longer current")
 
+            def verify_final_display_size():
+                if (not provisional_current()
+                        or not primary_display_scope_is_current(
+                            api, region_geometry_capture[1], region_geometry_capture[0],
+                            expected_primary_size,
+                        )):
+                    raise PermissionError("Primary display selection changed before it could be kept")
+
             if not run_region_selection_ui_transaction(
                     stage, provisional_current,
-                    (show, publish_status, update_monitor_buttons, verify_display_size), rollback):
-                return False
-            if not provisional_current():
+                    (show, publish_status, update_monitor_buttons,
+                     verify_display_size, verify_final_display_size), rollback):
+                previous = staged_previous[0]
+                if previous is not None and provisional_image_is_owned():
+                    rollback(previous)
                 return False
             region_delivery_images.pop(id(image), None)
             return True
@@ -16181,7 +16537,7 @@ def main(argv=None, *, _dpi_context_active=False):
 
         try:
             cancel_selection = select_region(
-                root, api, receive, status,
+                root, selector_api, receive, status,
                 selection_token=selection_token,
                 is_current=is_current,
                 on_finished=selection_finished,

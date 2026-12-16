@@ -73,6 +73,8 @@ from shadowplayer_worker.scope_preview import (
     _bar_measurement_frame_token, BarMeasurementReviewState,
     _bar_measurement_clear_frame_barrier,
     bar_measurement_context_is_current,
+    narrow_retained_scope_frame, primary_display_scope_is_current,
+    capture_masked_monitor_snapshot,
     run_region_selection_ui_transaction, close_region_delivery_image_once,
     release_region_delivery_image,
 )
@@ -108,6 +110,578 @@ except ImportError:
 
 
 class ScopeTests(unittest.TestCase):
+    @unittest.skipIf(Image is None, "Image checks require Pillow")
+    def test_narrow_retained_scope_frame_preserves_nested_masks_and_source_bounds(self):
+        image = Image.new("RGB", (10, 8))
+        for y in range(image.height):
+            for x in range(image.width):
+                image.putpixel((x, y), (x * 20, y * 30, 77))
+        original_bytes = image.tobytes()
+        masks = ((1, 1, 6, 6), (4, 3, 9, 7), (0, 6, 3, 8))
+        first = second = direct = None
+        try:
+            first, first_source, first_masks, _visible = narrow_retained_scope_frame(
+                image, (-20, 5, -10, 13), masks, (1, 0, 9, 8),
+            )
+            second, second_source, second_masks, _visible = narrow_retained_scope_frame(
+                first, first_source, first_masks, (2, 2, 7, 7),
+            )
+            direct, direct_source, direct_masks, visible = narrow_retained_scope_frame(
+                image, (-20, 5, -10, 13), masks, (3, 2, 8, 7),
+            )
+            self.assertEqual(second.size, (5, 5))
+            self.assertEqual(second_source, (-17, 7, -12, 12))
+            self.assertEqual(second_source, direct_source)
+            self.assertEqual(second_masks, ((0, 0, 3, 4), (1, 1, 5, 5)))
+            self.assertEqual(second_masks, direct_masks)
+            self.assertEqual(second.tobytes(), direct.tobytes())
+            self.assertEqual(visible, 3)
+            self.assertEqual(second.getpixel((1, 1)), (0, 0, 0))
+            self.assertEqual(second.getpixel((4, 4)), (0, 0, 0))
+            self.assertEqual(second.getpixel((4, 0)), image.getpixel((7, 2)))
+            self.assertEqual(image.tobytes(), original_bytes)
+        finally:
+            for child in (first, second, direct):
+                if child is not None:
+                    child.close()
+            image.close()
+
+    @unittest.skipIf(Image is None, "Image checks require Pillow")
+    def test_narrow_retained_scope_frame_rejects_invalid_or_fully_masked_regions(self):
+        image = Image.new("RGB", (8, 8), (20, 30, 40))
+        cases = (
+            ((True, 0, 8, 8), (), (0, 0, 2, 2)),
+            ((0, 0, 8, 8), (), (False, 0, 2, 2)),
+            ((0, 0, 8, 8), (), (-1, 0, 2, 2)),
+            ((0, 0, 8, 7), (), (0, 0, 2, 2)),
+            ((0, 0, 8, 8), ((-1, 0, 1, 1),), (0, 0, 2, 2)),
+            ((0, 0, 8, 8), ((0, 0, 8, 4), (0, 4, 8, 8)), (1, 1, 7, 7)),
+            ((0, 0, 8, 8), (), (0, 0, 8, 8)),
+        )
+        try:
+            for source_rect, masks, selected_rect in cases:
+                with self.subTest(source_rect=source_rect, masks=masks, selected=selected_rect):
+                    with self.assertRaises(ValueError):
+                        narrow_retained_scope_frame(image, source_rect, masks, selected_rect)
+            edge, edge_source, edge_masks, visible = narrow_retained_scope_frame(
+                image, (-8, -4, 0, 4), (), (7, 7, 8, 8),
+            )
+            try:
+                self.assertEqual(edge.size, (1, 1))
+                self.assertEqual(edge_source, (-1, 3, 0, 4))
+                self.assertEqual(edge_masks, ())
+                self.assertEqual(visible, 1)
+            finally:
+                edge.close()
+        finally:
+            image.close()
+
+    @unittest.skipIf(Image is None, "Image checks require Pillow")
+    def test_narrow_retained_scope_frame_keeps_inherited_rgba_exclusions_opaque(self):
+        image = Image.new("RGBA", (8, 8), (121, 207, 33, 0))
+        child = None
+        try:
+            child, source, masks, _visible = narrow_retained_scope_frame(
+                image, (2, 3, 10, 11), ((2, 2, 6, 6),), (1, 1, 7, 7),
+            )
+            self.assertEqual(source, (3, 4, 9, 10))
+            self.assertEqual(masks, ((1, 1, 5, 5),))
+            self.assertEqual(child.getpixel((1, 1)), (0, 0, 0, 255))
+            self.assertEqual(child.getpixel((0, 0)), (121, 207, 33, 0))
+        finally:
+            if child is not None:
+                child.close()
+            image.close()
+
+    @unittest.skipIf(Image is None, "Image checks require Pillow")
+    def test_narrowed_scope_next_capture_uses_original_bounds_and_clipped_masks(self):
+        topology = (MonitorGeometry(7, (0, 0, 1920, 1080), True),)
+        geometry = make_window_geometry(
+            client_size=(8, 8), client_origin=(100, 100), client_end=(108, 108),
+            dpi=96, monitor_handle=7, monitor_bounds=(0, 0, 1920, 1080),
+            topology=topology,
+        )
+        target = Target(11, 22, 33, "Synthetic window", "SyntheticClass", (8, 8), geometry)
+        pixels = Image.new("RGB", (8, 8))
+        for y in range(8):
+            for x in range(8):
+                pixels.putpixel((x, y), (x + 20, y + 30, x + y + 40))
+        child = None
+        later = None
+        try:
+            child, source_rect, masks, _visible = narrow_retained_scope_frame(
+                pixels, (0, 0, 8, 8), ((2, 2, 6, 6),), (1, 1, 7, 7),
+            )
+            self.assertEqual(source_rect, (1, 1, 7, 7))
+            self.assertEqual(masks, ((1, 1, 5, 5),))
+
+            class FakeCapture:
+                def __init__(self):
+                    self.calls = []
+
+                def identify(self, handle):
+                    self.assert_handle = handle
+                    return target
+
+                def render(self, handle, size):
+                    self.calls.append((handle, size))
+                    return pixels.copy()
+
+            api = FakeCapture()
+            later = capture_masked_monitor_snapshot(api, target, source_rect, masks)
+            self.assertEqual(api.calls, [(target.handle, target.size)])
+            self.assertEqual(later.size, (6, 6))
+            self.assertEqual(later.getpixel((1, 1)), (0, 0, 0))
+            self.assertEqual(later.getpixel((4, 4)), (0, 0, 0))
+            self.assertEqual(later.getpixel((5, 5)), pixels.getpixel((6, 6)))
+            self.assertNotEqual(later.getpixel((0, 0)), pixels.getpixel((0, 0)))
+        finally:
+            if later is not None:
+                later.close()
+            if child is not None:
+                child.close()
+            pixels.close()
+
+    def test_primary_display_scope_requires_same_size_dpi_and_monitor_geometry(self):
+        expected = SimpleNamespace(primary_size=(1920, 1080), dpi=96, topology=(1,))
+        current = SimpleNamespace(primary_size=(1920, 1080), dpi=96, topology=(1,))
+        api = Mock()
+        api.primary_size.return_value = (1920, 1080)
+        api.display_geometry.return_value = current
+        api.same_display_geometry.side_effect = lambda left, right: left == right
+        self.assertTrue(primary_display_scope_is_current(api, 10, expected, (1920, 1080)))
+        api.display_geometry.assert_called_with(10)
+        api.display_geometry.return_value = SimpleNamespace(
+            primary_size=(1920, 1080), dpi=144, topology=(1,),
+        )
+        self.assertFalse(primary_display_scope_is_current(api, 10, expected, (1920, 1080)))
+        self.assertFalse(primary_display_scope_is_current(api, None, expected, (1920, 1080)))
+        api.display_geometry.side_effect = OSError("geometry unavailable")
+        self.assertFalse(primary_display_scope_is_current(api, 10, expected, (1920, 1080)))
+        self.assertFalse(primary_display_scope_is_current(api, 10, None, (1920, 1080)))
+
+        source = Path(scope_module.__file__).read_text(encoding="utf-8")
+        module = ast.parse(source)
+        windows = next(node for node in module.body
+                       if isinstance(node, ast.ClassDef) and node.name == "Windows")
+        display_geometry = next(node for node in windows.body
+                                if isinstance(node, ast.FunctionDef)
+                                and node.name == "display_geometry")
+        geometry_source = ast.unparse(display_geometry)
+        self.assertIn("GetDpiForWindow", geometry_source)
+        self.assertIn("MonitorFromWindow", geometry_source)
+        self.assertIn("handle != primary.handle", geometry_source)
+        self.assertNotIn("GetDpiForMonitor", source)
+        main = next(node for node in module.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        nested = {node.name: node for node in ast.walk(main)
+                  if isinstance(node, ast.FunctionDef)}
+        self.assertIn("root.winfo_id()", ast.unparse(nested["retained_scope_source_is_current"]))
+        self.assertIn("Move ShadowPlayer to the primary display", ast.unparse(
+            nested["retained_scope_reauthorization_message"]
+        ))
+
+    @unittest.skipIf(Image is None, "Image checks require Pillow")
+    def test_retained_crop_callbacks_narrow_once_and_fail_closed_without_gui(self):
+        import textwrap
+
+        source = (
+            Path(__file__).resolve().parents[2]
+            / "src" / "python" / "shadowplayer_worker" / "scope_preview.py"
+        )
+        module = ast.parse(source.read_text(encoding="utf-8"))
+        main = next(node for node in module.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        nodes = {node.name: node for node in ast.walk(main)
+                 if isinstance(node, ast.FunctionDef)}
+        callbacks = [nodes[name] for name in (
+            "begin", "finish", "retained_scope_snapshot",
+            "retained_scope_snapshot_is_current", "retained_scope_source_is_current",
+            "retained_scope_reauthorization_message", "clear_narrowed_scope_safely",
+            "commit_narrowed_scope",
+            "select_crop_at", "select_fixed_crop", "select_crop_offsets",
+        )]
+        nonlocals = sorted({
+            name for callback in callbacks for child in ast.walk(callback)
+            if isinstance(child, ast.Nonlocal) for name in child.names
+        })
+        declarations = "\n".join(f"    {name} = None" for name in nonlocals)
+        setup = """\
+    frame = image
+    target = SimpleNamespace(handle=1)
+    source_label = "Window fixture"
+    source_rect = (0, 0, 8, 8)
+    source_size = (8, 8)
+    frame_timestamp = "fixture"
+    visual_scope_generation = 4
+    visual_frame_id = 7
+    visual_frame_captured_at_ms = 250
+    visual_scope_mode = "selected_window"
+    visual_scope_display_geometry = None
+    vision_masks = [(2, 2, 6, 6)]
+    preview_running = False
+    active_page = "monitor"
+    crop_mode = False
+    mask_mode = False
+    visual_region_mode = False
+    bar_measurement_mode = False
+    bar_selection_start = None
+    bar_selection_snapshot = None
+    bar_selection_generation = None
+    bar_selection_masks = ()
+    narrow_gesture_snapshot = None
+    fixed_crop_snapshot = None
+    start = None
+    photo = FakePhoto()
+    canvas = FakeCanvas()
+    status = FakeStatus()
+    offset_x = FakeEntry("1")
+    offset_y = FakeEntry("1")
+    api = SimpleNamespace(identify=lambda _handle: object())
+    region_delivery_images = {}
+    events = []
+    shown = []
+    cleared = []
+    def pause_monitoring():
+        events.append("paused")
+    def invalidate_analysis():
+        events.append("analysis cleared")
+    def invalidate_local_change_comparison(_message):
+        events.append("local comparison cleared")
+    def clear_bar_measurement(_message, *, require_new_frame=False):
+        events.append(("bar measurement cleared", require_new_frame))
+    def stop_visual_teaching(_message=None, *, clear_all_projects=False):
+        events.append(("visual permission cleared", clear_all_projects))
+        return True
+    def clear_reading_baseline():
+        events.append("reading baseline cleared")
+    def invalidate_screen_review(_message, *, clear_selection=True, clear_history=True):
+        events.append(("screen review cleared", clear_selection, clear_history))
+    def close_region_delivery_image(_image):
+        _image.close()
+    def cancel_bar_measurement_gesture():
+        return None
+    def preview_point(point, _display_size, _frame_size):
+        return point
+    def show():
+        nonlocal frame, source_label, source_rect, source_size, visual_scope_generation, visual_frame_id
+        shown.append((frame, tuple(vision_masks), source_rect))
+        if revoke_after_show:
+            source_live[0] = False
+        if replace_after_show:
+            frame = newer_frame
+            source_label = "Newer authorized fixture"
+            source_rect = (0, 0, 8, 8)
+            source_size = (8, 8)
+            visual_scope_generation += 1
+            visual_frame_id += 1
+        if fail_show:
+            raise RuntimeError("synthetic display failure")
+    def clear(_message):
+        cleared.append(_message)
+        if fail_clear:
+            raise RuntimeError("synthetic clear failure")
+        if frame is not None:
+            frame.close()
+    def replace_state(new_frame, source_live, crop_snapshot=None, enable_crop=False):
+        nonlocal frame, target, source_label, source_rect, source_size
+        nonlocal visual_scope_generation, visual_frame_id, preview_running
+        nonlocal fixed_crop_snapshot, crop_mode
+        frame = new_frame
+        target = SimpleNamespace(handle=2)
+        source_label = "Newer authorized fixture"
+        source_rect = (0, 0, 8, 8)
+        source_size = (8, 8)
+        visual_scope_generation += 1
+        visual_frame_id += 1
+        preview_running = True
+        fixed_crop_snapshot = crop_snapshot
+        crop_mode = enable_crop
+        source_live[0] = True
+    def inspect_state():
+        return (frame, source_rect, tuple(vision_masks), visual_scope_generation,
+                visual_frame_id, visual_scope_mode, narrow_gesture_snapshot,
+                crop_mode, fixed_crop_snapshot)
+"""
+        function_source = "\n\n".join(ast.unparse(node) for node in callbacks)
+        factory_source = (
+            "def _factory(image, fail_show, fail_clear, revoke_after_show, replace_after_show, "
+            "newer_frame, source_live, narrower):\n"
+            + declarations + "\n"
+            + setup
+            + textwrap.indent(function_source, "    ")
+            + "\n    return (begin, finish, select_crop_at, retained_scope_snapshot, "
+              "select_fixed_crop, select_crop_offsets, commit_narrowed_scope, "
+              "replace_state, inspect_state, events, shown, cleared, status)\n"
+        )
+
+        class FakePhoto:
+            def width(self):
+                return 8
+
+            def height(self):
+                return 8
+
+        class FakeCanvas:
+            def delete(self, _tag):
+                return None
+
+        class FakeStatus:
+            def __init__(self):
+                self.values = []
+
+            def set(self, value):
+                self.values.append(value)
+
+        class FakeEntry:
+            def __init__(self, value):
+                self.value = value
+
+            def get(self):
+                return self.value
+
+            def set(self, value):
+                self.value = value
+                events.append(("offset set", value))
+
+        namespace = {
+            "ANALYSIS_SIZE": (4, 4),
+            "SimpleNamespace": SimpleNamespace,
+            "selection": selection,
+            "narrow_retained_scope_frame": narrow_retained_scope_frame,
+            "authorized_source_is_current": lambda *_args: True,
+            "api_target_is_current": lambda _api, _target: namespace["source_live"][0],
+            "target_identity_matches": lambda *_args: True,
+            "clear_bar_measurement": lambda *_args, **_kwargs: None,
+            "invalidate_analysis": lambda: None,
+            "invalidate_local_change_comparison": lambda *_args: None,
+            "stop_visual_teaching": lambda *_args, **_kwargs: True,
+            "clear_reading_baseline": lambda: None,
+            "invalidate_screen_review": lambda *_args, **_kwargs: None,
+            "stop_active_practice": lambda *_args, **_kwargs: None,
+            "cancel_pending_region_selection": lambda: None,
+            "stop_monitoring": lambda: None,
+            "update_monitor_buttons": lambda: None,
+            "visible_vision_pixel_count": visible_vision_pixel_count,
+            "apply_exclusion_masks": scope_module.apply_exclusion_masks,
+            "close_region_delivery_image_once": close_region_delivery_image_once,
+            "FakePhoto": FakePhoto,
+            "FakeCanvas": FakeCanvas,
+            "FakeStatus": FakeStatus,
+            "FakeEntry": FakeEntry,
+        }
+
+        def build(image, *, fail_show=False, fail_clear=False, revoke_after_show=False,
+                  replace_after_show=False, newer_frame=None, source_live=None, narrower=None):
+            source_live = [True] if source_live is None else source_live
+            namespace["source_live"] = source_live
+            namespace["fail_clear"] = fail_clear
+            namespace["narrow_retained_scope_frame"] = (
+                narrow_retained_scope_frame if narrower is None else narrower
+            )
+            exec(factory_source, namespace)
+            return namespace["_factory"](
+                image, fail_show, fail_clear, revoke_after_show, replace_after_show,
+                newer_frame, source_live,
+                namespace["narrow_retained_scope_frame"],
+            )
+
+        original = Image.new("RGB", (8, 8), (80, 90, 100))
+        original_bytes = original.tobytes()
+        original_close = original.close
+        closed_source_bytes = []
+
+        def record_original_before_close():
+            closed_source_bytes.append(original.tobytes())
+            original_close()
+
+        original.close = record_original_before_close
+        (begin, finish, _select_crop, _snapshot, _fixed, _offsets,
+         _commit, _replace, inspect, events, shown, cleared, status) = build(original)
+
+        class Event:
+            def __init__(self, x, y):
+                self.x, self.y = x, y
+
+        begin(Event(1, 1))
+        self.assertIsNotNone(inspect()[6])
+        finish(Event(7, 7))
+        current_state = inspect()
+        current, current_rect, current_masks, generation, frame_id, mode, pending = current_state[:7]
+        self.assertEqual(current.size, (6, 6))
+        self.assertEqual(current_rect, (1, 1, 7, 7))
+        self.assertEqual(current_masks, ((1, 1, 5, 5),))
+        self.assertEqual(generation, 5)
+        self.assertEqual(frame_id, 7)
+        self.assertEqual(mode, "selected_window")
+        self.assertIsNone(pending)
+        self.assertEqual(current.getpixel((1, 1)), (0, 0, 0))
+        self.assertEqual(shown[-1][1:], (current_masks, current_rect))
+        self.assertIn("analysis cleared", events)
+        self.assertIn("reading baseline cleared", events)
+        self.assertIn(("visual permission cleared", True), events)
+        self.assertIn("No new image was captured", status.values[-1])
+        with self.assertRaises(ValueError):
+            original.getpixel((0, 0))
+        self.assertEqual(closed_source_bytes, [original_bytes])
+        self.assertEqual(current.getpixel((0, 0)), (80, 90, 100))
+        current.close()
+
+        fixed_original = Image.new("RGB", (8, 8), (30, 40, 50))
+        (begin, finish, _select_crop, _snapshot, select_fixed_crop, select_crop_offsets,
+         _commit, _replace, inspect, _events, shown, cleared, status) = build(fixed_original)
+        select_fixed_crop()
+        select_crop_offsets()
+        fixed_child = inspect()[0]
+        self.assertEqual(fixed_child.size, (4, 4))
+        self.assertEqual(inspect()[1], (1, 1, 5, 5))
+        self.assertEqual(inspect()[2], ((1, 1, 4, 4),))
+        self.assertEqual(shown[-1][1:], (inspect()[2], inspect()[1]))
+        fixed_child.close()
+
+        click_original = Image.new("RGB", (8, 8), (31, 41, 51))
+        (begin, finish, _select_crop, _snapshot, select_fixed_crop, _offsets,
+         _commit, _replace, inspect, _events, shown, cleared, _status) = build(click_original)
+        select_fixed_crop()
+        begin(Event(2, 1))
+        click_child = inspect()[0]
+        self.assertEqual(click_child.size, (4, 4))
+        self.assertEqual(inspect()[1], (2, 1, 6, 5))
+        self.assertEqual(click_child.getpixel((0, 0)), (31, 41, 51))
+        self.assertEqual(shown[-1][1:], (inspect()[2], inspect()[1]))
+        click_child.close()
+
+        stale_original = Image.new("RGB", (8, 8), (1, 2, 3))
+        stale_child = []
+        source_live = [True]
+
+        def revoke_after_crop(*args):
+            result = narrow_retained_scope_frame(*args)
+            stale_child.append(result[0])
+            source_live[0] = False
+            return result
+
+        (_begin, _finish, select_crop_at, snapshot, _fixed, _offsets,
+         _commit, _replace, inspect, _events, _shown, cleared, _status) = build(
+            stale_original, source_live=source_live, narrower=revoke_after_crop,
+        )
+        self.assertFalse(select_crop_at((1, 1), snapshot()))
+        self.assertTrue(cleared)
+        with self.assertRaises(ValueError):
+            stale_child[0].getpixel((0, 0))
+        stale_original.close()
+
+        failed_original = Image.new("RGB", (8, 8), (3, 4, 5))
+        captured_child = []
+
+        def capture_child(*args):
+            result = narrow_retained_scope_frame(*args)
+            captured_child.append(result[0])
+            return result
+
+        (_begin, _finish, select_crop_at, snapshot, _fixed, _offsets,
+         _commit, _replace, inspect, _events, _shown, cleared, _status) = build(
+            failed_original, fail_show=True, narrower=capture_child,
+        )
+        self.assertFalse(select_crop_at((1, 1), snapshot()))
+        self.assertTrue(cleared)
+        with self.assertRaises(ValueError):
+            failed_original.getpixel((0, 0))
+        with self.assertRaises(ValueError):
+            captured_child[0].getpixel((0, 0))
+
+        clear_failure_original = Image.new("RGB", (8, 8), (5, 6, 7))
+        captured_after_show_error = []
+
+        def capture_after_show_error(*args):
+            result = narrow_retained_scope_frame(*args)
+            captured_after_show_error.append(result[0])
+            return result
+
+        (_begin, _finish, select_crop_at, snapshot, _fixed, _offsets,
+         _commit, _replace, inspect, _events, _shown, _cleared, _status) = build(
+            clear_failure_original, fail_show=True, fail_clear=True,
+            narrower=capture_after_show_error,
+        )
+        self.assertFalse(select_crop_at((1, 1), snapshot()))
+        with self.assertRaises(ValueError):
+            clear_failure_original.getpixel((0, 0))
+        with self.assertRaises(ValueError):
+            captured_after_show_error[0].getpixel((0, 0))
+        self.assertIsNone(inspect()[0])
+        self.assertIsNone(inspect()[1])
+        self.assertIsNone(inspect()[5])
+
+        stale_original = Image.new("RGB", (8, 8), (21, 22, 23))
+        newer_frame = Image.new("RGB", (8, 8), (24, 25, 26))
+        (begin, finish, select_crop_at, snapshot, _fixed, _offsets, commit,
+         replace, inspect, events, _shown, cleared, _status) = build(stale_original)
+        begin(Event(1, 1))
+        stale_snapshot = snapshot()
+        replace(newer_frame, [True], stale_snapshot, True)
+        self.assertFalse(commit((1, 1, 7, 7), stale_snapshot))
+        self.assertFalse(select_crop_at((1, 1), stale_snapshot))
+        self.assertFalse(select_crop_at((1, 1), None))
+        self.assertFalse(commit((1, 1, 7, 7), None))
+        self.assertFalse(commit((1, 1, 7, 7), stale_snapshot + ("extra",)))
+        self.assertFalse(select_crop_offsets())
+        begin(Event(2, 2))
+        finish(Event(7, 7))
+        self.assertFalse(cleared)
+        self.assertNotIn("paused", events)
+        self.assertNotIn("offset set", [event[0] for event in events if isinstance(event, tuple)])
+        self.assertIs(inspect()[0], newer_frame)
+        self.assertEqual(newer_frame.getpixel((0, 0)), (24, 25, 26))
+        replace(newer_frame, [True], None, True)
+        self.assertFalse(select_crop_offsets())
+        begin(Event(2, 2))
+        self.assertNotIn("paused", events)
+        newer_frame.close()
+        stale_original.close()
+
+        revoked_on_show_original = Image.new("RGB", (8, 8), (8, 9, 10))
+        revoked_child = []
+
+        def capture_revoked_child(*args):
+            result = narrow_retained_scope_frame(*args)
+            revoked_child.append(result[0])
+            return result
+
+        (_begin, _finish, select_crop_at, snapshot, _fixed, _offsets,
+         _commit, _replace, _inspect, _events, _shown, cleared, _status) = build(
+            revoked_on_show_original, revoke_after_show=True,
+            narrower=capture_revoked_child,
+        )
+        self.assertFalse(select_crop_at((1, 1), snapshot()))
+        self.assertTrue(cleared)
+        with self.assertRaises(ValueError):
+            revoked_on_show_original.getpixel((0, 0))
+        with self.assertRaises(ValueError):
+            revoked_child[0].getpixel((0, 0))
+
+        replaced_original = Image.new("RGB", (8, 8), (11, 12, 13))
+        newer_frame = Image.new("RGB", (8, 8), (14, 15, 16))
+        replaced_child = []
+
+        def capture_replaced_child(*args):
+            result = narrow_retained_scope_frame(*args)
+            replaced_child.append(result[0])
+            return result
+
+        (_begin, _finish, select_crop_at, snapshot, _fixed, _offsets,
+         _commit, _replace, inspect, _events, _shown, cleared, status) = build(
+            replaced_original, replace_after_show=True, newer_frame=newer_frame,
+            narrower=capture_replaced_child,
+        )
+        self.assertFalse(select_crop_at((1, 1), snapshot()))
+        self.assertFalse(cleared)
+        self.assertIs(inspect()[0], newer_frame)
+        self.assertEqual(newer_frame.getpixel((0, 0)), (14, 15, 16))
+        self.assertIn("newer selection was left untouched", status.values[-1])
+        with self.assertRaises(ValueError):
+            replaced_child[0].getpixel((0, 0))
+        newer_frame.close()
+
     def test_ai_reading_baseline_requires_newer_same_scope_frame_and_no_manual_reference(self):
         baseline = object()
         common = dict(
@@ -370,11 +944,12 @@ class ScopeTests(unittest.TestCase):
 
         clear = ast.unparse(nested["clear"])
         self.assertIn("invalidate_local_change_comparison", clear)
-        for callback_name in ("select_crop_at", "finish"):
-            self.assertIn(
-                "invalidate_local_change_comparison",
-                ast.unparse(nested[callback_name]),
-            )
+        self.assertIn(
+            "invalidate_local_change_comparison",
+            ast.unparse(nested["commit_narrowed_scope"]),
+        )
+        self.assertIn("commit_narrowed_scope", ast.unparse(nested["select_crop_at"]))
+        self.assertIn("commit_narrowed_scope", ast.unparse(nested["finish"]))
 
     def test_scope_summary_runs_in_package_and_direct_import_modes(self):
         source_path = (
@@ -957,6 +1532,46 @@ class ScopeTests(unittest.TestCase):
         self.assertEqual(state["scope"], "empty")
         self.assertEqual(rollbacks, [{"scope": "empty"}])
 
+    def test_region_selection_final_geometry_failure_rolls_back_and_releases_image(self):
+        class Image:
+            def __init__(self):
+                self.close_count = 0
+
+            def close(self):
+                self.close_count += 1
+
+        image = Image()
+        registry = {}
+        state = {"frame": None, "generation": 12}
+        previous = {"frame": None, "generation": 12}
+
+        def stage():
+            registry[id(image)] = [image, False]
+            state["frame"] = image
+            state["generation"] += 1
+            return previous
+
+        def provisional_current():
+            return state["frame"] is image and state["generation"] == 13
+
+        def show_and_recheck_geometry():
+            raise PermissionError("synthetic primary display geometry changed")
+
+        def rollback(snapshot):
+            state.update(snapshot)
+
+        accepted = run_region_selection_ui_transaction(
+            stage, provisional_current, (show_and_recheck_geometry,), rollback,
+        )
+        if not accepted and state["frame"] is image and state["generation"] == 13:
+            rollback(previous)
+        released = release_region_delivery_image(registry, image, state["frame"])
+        self.assertFalse(accepted)
+        self.assertTrue(released)
+        self.assertEqual(state, previous)
+        self.assertEqual(image.close_count, 1)
+        self.assertNotIn(id(image), registry)
+
     def test_region_delivery_closes_rejected_image_once_and_preserves_reused_owner(self):
         class Image:
             def __init__(self):
@@ -1000,6 +1615,18 @@ class ScopeTests(unittest.TestCase):
         self.assertIn("frame is image", receive_text)
         self.assertIn("release_region_delivery_image", ast.unparse(nested["region"]))
         self.assertIn("verify_display_size", receive_text)
+        verify_final = next(node for node in ast.walk(receive)
+                            if isinstance(node, ast.FunctionDef)
+                            and node.name == "verify_final_display_size")
+        self.assertIn("primary_display_scope_is_current", ast.unparse(verify_final))
+        transaction = next(node for node in ast.walk(receive)
+                           if isinstance(node, ast.Call)
+                           and isinstance(node.func, ast.Name)
+                           and node.func.id == "run_region_selection_ui_transaction")
+        publisher_names = [node.id for node in ast.walk(transaction.args[2])
+                           if isinstance(node, ast.Name)]
+        self.assertEqual(publisher_names[-1], "verify_final_display_size")
+        self.assertIn("provisional_image_is_owned", receive_text)
 
     def test_thread_dpi_context_is_restored_after_success_and_failure(self):
         def setter(value):
@@ -4195,7 +4822,7 @@ class ScopeTests(unittest.TestCase):
         project_rows = ast.unparse(nested["_screen_review_project_rows"])
         self.assertIn("visual_projects.items", project_rows)
 
-        crop_text = ast.unparse(nested["select_crop_at"])
+        crop_text = ast.unparse(nested["commit_narrowed_scope"])
         self.assertIn("invalidate_screen_review", crop_text)
         self.assertNotIn("visual_frame_id += 1", crop_text)
         self.assertNotIn("visual_frame_captured_at_ms =", crop_text)
