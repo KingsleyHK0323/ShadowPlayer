@@ -76,6 +76,44 @@ def merge_toc(*toc_lists):
     return list(merged.values())
 
 
+EMPTY_PILLOW_DATA_MARKERS = frozenset({
+    "PIL/py.typed",
+    "Pillow-13.0.0.dist-info/REQUESTED",
+    "pillow-13.0.0.dist-info/REQUESTED",
+})
+
+
+def _is_approved_empty_pillow_data_marker(entry):
+    if not isinstance(entry, tuple) or len(entry) != 3:
+        return False
+    destination, source_name, typecode = entry
+    if not isinstance(destination, str) or typecode != "DATA":
+        return False
+    normalized_destination = destination.replace("\\", "/")
+    if normalized_destination not in EMPTY_PILLOW_DATA_MARKERS:
+        return False
+    marker_parts = tuple(normalized_destination.split("/"))
+    try:
+        source = Path(source_name)
+        info = source.lstat()
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return False
+    return (
+        len(source.parts) >= len(marker_parts)
+        and source.parts[-len(marker_parts):] == marker_parts
+        and source.is_file()
+        and not source.is_symlink()
+        and not bool(getattr(info, "st_file_attributes", 0) & 0x400)
+        and type(info.st_size) is int
+        and info.st_size == 0
+    )
+
+
+def merge_data_toc(*toc_lists):
+    merged = merge_toc(*toc_lists)
+    return [entry for entry in merged if not _is_approved_empty_pillow_data_marker(entry)]
+
+
 gui_analysis = Analysis(
     [str(gui_entry)],
     pathex=[str(python_root)],
@@ -139,7 +177,7 @@ COLLECT(
     gui_executable,
     practice_executable,
     merge_toc(gui_analysis.binaries, practice_analysis.binaries),
-    merge_toc(gui_analysis.datas, practice_analysis.datas),
+    merge_data_toc(gui_analysis.datas, practice_analysis.datas),
     strip=False,
     upx=False,
     name="ShadowPlayer_1.0.0_x64",

@@ -28,7 +28,7 @@ from shadowplayer_worker.learning.learning_review import ReviewedExample
 from shadowplayer_worker.app.learning_comparison_ui import build_comparison_dataset
 from shadowplayer_worker.providers.historical_review import prepare_historical_review
 from shadowplayer_worker.providers.ollama_local import (
-    LocalModelIdentity, VerifiedLocalModel,
+    LocalModelIdentity, OllamaLocalClient, VerifiedLocalModel,
 )
 from shadowplayer_worker.app.scope_preview import (
     AIRequestMailbox, OneShotSendGate, historical_request_wait_remaining,
@@ -63,7 +63,7 @@ class _Verifier:
         return self.proof
 
 
-def _state(transport=None):
+def _state(transport=None, *, proof_capabilities=("completion",)):
     examples = tuple(
         ReviewedExample(
             f"sample-{index + 1:04d}",
@@ -81,7 +81,7 @@ def _state(transport=None):
         provider="ollama_local", modality="text",
     )
     identity = LocalModelIdentity(config.model, "a" * 64, 1024)
-    proof = VerifiedLocalModel(identity, ("completion",), "text", endpoint)
+    proof = VerifiedLocalModel(identity, tuple(proof_capabilities), "text", endpoint)
     verifier = _Verifier(proof)
     client = MultimodalClient(
         config, transport=transport, local_verifier=verifier,
@@ -413,6 +413,143 @@ class HistoricalLocalWaitTests(unittest.TestCase):
             payload = json.loads(body)
             self.assertNotIn("timeout", payload)
             self.assertNotIn("wait", payload)
+
+    def test_real_ollama_verifier_accepts_multiple_capabilities_with_extended_wait(self):
+        cases = (
+            (("completion", "tools"), None),
+            (("tools",), HistoricalReviewFailureCode.PRE_SEND_MODEL_REJECTED),
+            (("completion", "tools", "tools"), HistoricalReviewFailureCode.PRE_SEND_MODEL_REJECTED),
+        )
+        for capabilities, expected_error in cases:
+            proof_capabilities = capabilities if expected_error is None else ("completion",)
+            state = _state(proof_capabilities=proof_capabilities)
+            metadata_calls = []
+            sent = []
+            identity = state["proof"].identity
+
+            def metadata_transport(url, body, timeout, response_limit):
+                if url.endswith("/api/tags"):
+                    metadata_calls.append(("tags", timeout))
+                    self.assertIsNone(body)
+                    payload = {"models": [{
+                        "name": identity.name,
+                        "model": identity.name,
+                        "digest": identity.digest,
+                        "size": identity.size,
+                        "details": {},
+                    }]}
+                    return json.dumps(payload, separators=(",", ":")).encode("utf-8")
+                if url.endswith("/api/show"):
+                    metadata_calls.append(("show", timeout))
+                    self.assertEqual(
+                        json.loads(body.decode("utf-8")),
+                        {"model": identity.name},
+                    )
+                    return json.dumps(
+                        {"capabilities": list(capabilities)},
+                        separators=(",", ":"),
+                    ).encode("utf-8")
+                raise AssertionError("Unexpected metadata route")
+
+            state["client"]._local_verifier = OllamaLocalClient(
+                transport=metadata_transport,
+            )
+
+            def chat_transport(request, *, timeout):
+                sent.append((request.data, timeout))
+                self.assertEqual(request.full_url, state["config"].endpoint)
+                self.assertEqual(request.data, state["prepared"].body)
+                content = json.dumps({
+                    "suggestion": {
+                        "action": "left",
+                        "reason": "Synthetic reason.",
+                        "confidence": 0.9,
+                    },
+                })
+                envelope = {
+                    "model": state["config"].model,
+                    "message": {"role": "assistant", "content": content},
+                    "done": True,
+                }
+                return _Response(json.dumps(envelope).encode("utf-8"))
+
+            state["client"]._transport = chat_transport
+            _pending, active = _selection(state, extended=True, started_at=200.0)
+            self.assertIs(type(active), HistoricalWaitSelection)
+            self.assertEqual(active.transport_timeout_seconds, 60)
+            self.assertEqual(active.app_wait_limit_seconds, 70.0)
+            self.assertEqual(historical_wait_app_limit(active), 70.0)
+            self.assertEqual(
+                historical_request_wait_remaining(200.0, 200.0, active),
+                70.0,
+            )
+
+            mailbox = AIRequestMailbox(state["snapshot"].request_token)
+            gate = OneShotSendGate()
+            self.assertTrue(mailbox.claim_worker())
+            gate.arm(state["snapshot"].request_token)
+
+            def current():
+                return (
+                    state["permit"].current(
+                        state["snapshot"], state["epoch"], state["config"],
+                        state["proof"], wait_selection=active,
+                    )
+                    and state["permit"].wait_selection_current(
+                        active, state["snapshot"], state["review"],
+                        state["epoch"], state["config"], state["proof"],
+                    )
+                    and historical_request_wait_remaining(
+                        200.0, 200.0, active,
+                    ) > 0
+                )
+
+            def authorize():
+                return mailbox.authorize_send(lambda: (
+                    current()
+                    and state["permit"].authorize_once(
+                        state["snapshot"], state["epoch"], state["config"],
+                        state["proof"], gate, wait_selection=active,
+                    )
+                ))
+
+            def inspect_once():
+                return state["client"].inspect(
+                    None, state["context"], confirmed=True,
+                    purpose=HISTORICAL_REVIEW_PURPOSE,
+                    prepared_request=state["prepared"],
+                    preflight_is_current=current,
+                    local_expected_identity=identity,
+                    local_expected_endpoint=state["proof"].endpoint,
+                    authorize_send=authorize,
+                    historical_wait_selection=active,
+                )
+
+            with self.subTest(capabilities=capabilities):
+                if expected_error is None:
+                    result = inspect_once()
+                    self.assertEqual(result.suggestion.action, "left")
+                    self.assertTrue(mailbox.send_authorized)
+                    self.assertFalse(state["permit"].authorize_once(
+                        state["snapshot"], state["epoch"], state["config"],
+                        state["proof"], gate, wait_selection=active,
+                    ))
+                    self.assertEqual(len(sent), 1)
+                    self.assertEqual(sent[0][1], 60)
+                    self.assertEqual(
+                        hashlib.sha256(sent[0][0]).hexdigest(),
+                        state["prepared"].body_sha256,
+                    )
+                else:
+                    with self.assertRaises(HistoricalReviewFailure) as raised:
+                        inspect_once()
+                    self.assertIs(raised.exception.code, expected_error)
+                    self.assertFalse(mailbox.send_authorized)
+                    self.assertEqual(sent, [])
+                self.assertEqual(
+                    metadata_calls,
+                    [("tags", 3.0), ("show", 3.0)],
+                )
 
     def test_wrong_type_changed_preview_and_revocation_fail_before_transport(self):
         calls = []

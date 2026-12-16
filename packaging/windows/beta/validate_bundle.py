@@ -131,6 +131,8 @@ def _walk_payload(root: Path):
             if entry.is_dir(follow_symlinks=False):
                 visit(path, relative)
             elif entry.is_file(follow_symlinks=False):
+                if type(info.st_size) is not int or info.st_size <= 0:
+                    raise BundleValidationError("The payload contains a zero-length or invalid-sized file.")
                 if getattr(info, "st_nlink", 1) > 1:
                     raise BundleValidationError("The payload contains a linked file.")
                 total += info.st_size

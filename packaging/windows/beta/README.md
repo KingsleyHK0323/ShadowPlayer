@@ -10,21 +10,13 @@ The build is pinned to Python 3.14.11 x64 and PyInstaller 6.22.3. It includes th
 
 ## Hosted Windows build
 
-Run these commands from the checkout root on a fresh `windows-2025` x64 runner configured with Python 3.14.11 x64. The runner supplies `RUNNER_TEMP` and the 40-character `GITHUB_SHA`. The build uses new temporary output directories and must not be repeated against an existing build.
-
-```powershell
-python -m pip install --disable-pip-version-check --index-url https://pypi.org/simple PyInstaller==6.22.3 Pillow
-python -B packaging/windows/beta/prepare_bundle.py --prepare-notices
-python -B -m PyInstaller --distpath "$env:RUNNER_TEMP\ShadowPlayerDist" --workpath "$env:RUNNER_TEMP\ShadowPlayerBuild" packaging/windows/beta/ShadowPlayer.spec
-python -B packaging/windows/beta/stage_bundle.py
-python -B packaging/windows/beta/validate_bundle.py --payload-root "$env:RUNNER_TEMP\ShadowPlayerDist\ShadowPlayer_1.0.0_x64" --manifest "$env:RUNNER_TEMP\ShadowPlayer_1.0.0_x64.payload.json"
-```
+The complete hosted build procedure is defined only by [.github/workflows/windows-beta.yml](../../../.github/workflows/windows-beta.yml). It targets a fresh `windows-2025` x64 job, sets up Python 3.14.11 x64, creates a new virtual environment under `RUNNER_TEMP`, and installs hash-locked binary requirements from `packaging/windows/beta/requirements-build.txt` with `--require-hashes --only-binary=:all:`. It sequences notice preparation, PyInstaller, staging, manifest validation, and installer checks. Use the workflow as the complete build authority.
 
 Before preparation, the hosted workflow must create this fresh input directory, download each immutable upstream license URL without following redirects, keep the returned bytes unchanged, and verify the digest. The two files must be named `Tcl-license.terms` and `Tk-license.terms` in `RUNNER_TEMP\ShadowPlayer_1.0.0_x64_licenses`. The Tcl file is sourced from `https://raw.githubusercontent.com/tcltk/tcl/a7588d4ee47426fd2720fd76f3da38f91114b75f/license.terms` and must have SHA-256 `c0a69a2bfd757361ec7e6143973b103c90409316b49e9c88db26ad6388e79f16`. The Tk file is sourced from `https://raw.githubusercontent.com/tcltk/tk/f786c008833e5594ecdb6c7c6645315acadc84e3/license.terms` and must have SHA-256 `2cde822b93ca16ae535c954b7dfe658b4ad10df2a193628d1b358f1765e8b198`. The workflow and `prepare_bundle.py` must verify these digests independently. The preparation step also checks the Tcl patch level, Python version, PyInstaller version, and the Python, Pillow, and PyInstaller notices. It stops when a required notice is missing or differs from the pinned source. The project `LICENSE` is copied from the checkout into the payload after PyInstaller finishes. All staging and build output remains under `RUNNER_TEMP`.
 
 The spec takes the current public commit from `GITHUB_SHA` and includes it as `_internal/shadowplayer_worker/assets/build-commit.txt`. The value contains exactly 40 lowercase hexadecimal characters followed by one line feed. It contains no machine or user details.
 
-The validator checks the exact top-level layout, every file path and size, Windows case-insensitive collisions, links, runtime files, the staged commit, and the required notices. It writes a new UTF-8 JSON manifest outside the payload and prints only the manifest SHA-256. The manifest uses schema `shadowplayer-windows-payload/1` and lists every payload file in fixed sorted order. Pass that digest to the separate installer packaging step.
+The validator checks the exact top-level layout, every file path and size, Windows case-insensitive collisions, links, runtime files, the staged commit, and the required notices. During final TOC merging, the spec omits only ordinary zero-length DATA files whose destination and source suffix match the recognized Pillow markers `PIL/py.typed`, `Pillow-13.0.0.dist-info/REQUESTED`, and `pillow-13.0.0.dist-info/REQUESTED`. A non-empty file with one of these names is retained. The validator rejects every other zero-length payload file before writing the manifest. It writes a new UTF-8 JSON manifest outside the payload and prints only the manifest SHA-256. The manifest uses schema `shadowplayer-windows-payload/1` and lists every file present in the payload in fixed sorted order. Pass that digest to the separate installer packaging step.
 
 ## Entry behavior
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 from contextlib import redirect_stderr, redirect_stdout
 import hashlib
 import io
@@ -530,6 +531,102 @@ class ManifestTests(unittest.TestCase):
                     payload, root / "manifest.json", PUBLIC_COMMIT,
                 )
 
+    def test_spec_filters_only_verified_empty_pillow_data_markers(self):
+        spec_path = BETA_DIR / "ShadowPlayer.spec"
+        tree = ast.parse(spec_path.read_text(encoding="utf-8"))
+        wanted_functions = {
+            "merge_toc",
+            "_is_approved_empty_pillow_data_marker",
+            "merge_data_toc",
+        }
+        selected = []
+        found = set()
+        for node in tree.body:
+            if isinstance(node, ast.Assign) and any(
+                    isinstance(target, ast.Name) and target.id == "EMPTY_PILLOW_DATA_MARKERS"
+                    for target in node.targets):
+                selected.append(node)
+                found.add("EMPTY_PILLOW_DATA_MARKERS")
+            elif isinstance(node, ast.FunctionDef) and node.name in wanted_functions:
+                selected.append(node)
+                found.add(node.name)
+        self.assertEqual(found, wanted_functions | {"EMPTY_PILLOW_DATA_MARKERS"})
+        helpers = {"Path": Path}
+        exec(compile(ast.Module(body=selected, type_ignores=[]), str(spec_path), "exec"), helpers)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for destination in (
+                    "PIL/py.typed",
+                    "Pillow-13.0.0.dist-info/REQUESTED",
+                    "pillow-13.0.0.dist-info/REQUESTED",
+            ):
+                source = root.joinpath(*destination.split("/"))
+                source.parent.mkdir(parents=True, exist_ok=True)
+                source.write_bytes(b"")
+                toc_destination = destination.replace("/", "\\")
+                self.assertEqual(
+                    helpers["merge_data_toc"]([(toc_destination, str(source), "DATA")]),
+                    [],
+                )
+
+            nonempty = root / "PIL" / "py.typed"
+            nonempty.write_bytes(b"marker data")
+            self.assertEqual(
+                helpers["merge_data_toc"]([("PIL/py.typed", str(nonempty), "DATA")]),
+                [("PIL/py.typed", str(nonempty), "DATA")],
+            )
+
+            unknown = root / "vendor" / "empty.dat"
+            unknown.parent.mkdir()
+            unknown.write_bytes(b"")
+            unknown_entry = ("vendor/empty.dat", str(unknown), "DATA")
+            self.assertEqual(helpers["merge_data_toc"]([unknown_entry]), [unknown_entry])
+
+            wrong_case_source = root / "wrong-case-source" / "PIL" / "py.typed"
+            wrong_case_source.parent.mkdir(parents=True)
+            wrong_case_source.write_bytes(b"")
+            wrong_case = ("pil/py.typed", str(wrong_case_source), "DATA")
+            self.assertEqual(helpers["merge_data_toc"]([wrong_case]), [wrong_case])
+            wrong_source = root / "other" / "py.typed"
+            wrong_source.parent.mkdir()
+            wrong_source.write_bytes(b"")
+            wrong_source_entry = ("PIL/py.typed", str(wrong_source), "DATA")
+            self.assertEqual(
+                helpers["merge_data_toc"]([wrong_source_entry]), [wrong_source_entry],
+            )
+            binary_source = root / "binary-source" / "PIL" / "py.typed"
+            binary_source.parent.mkdir(parents=True)
+            binary_source.write_bytes(b"")
+            binary_entry = ("PIL/py.typed", str(binary_source), "BINARY")
+            self.assertEqual(helpers["merge_data_toc"]([binary_entry]), [binary_entry])
+
+            alternate = root / "other-source" / "PIL" / "py.typed"
+            alternate.parent.mkdir(parents=True)
+            alternate.write_bytes(b"")
+            with self.assertRaises(SystemExit):
+                helpers["merge_data_toc"]([
+                    ("PIL/py.typed", str(nonempty), "DATA"),
+                    ("PIL/py.typed", str(alternate), "DATA"),
+                ])
+
+    def test_manifest_rejects_zero_length_payload_files_before_writing(self):
+        for relative in ("_internal/unapproved-empty.bin", "ShadowPlayer.exe"):
+            with self.subTest(relative=relative):
+                with tempfile.TemporaryDirectory() as temporary:
+                    root = Path(temporary)
+                    payload = make_validator_payload(root)
+                    target = payload.joinpath(*relative.split("/"))
+                    target.write_bytes(b"")
+                    manifest_path = root / "manifest.json"
+                    with self.assertRaisesRegex(
+                            validate_bundle.BundleValidationError,
+                            "zero-length or invalid-sized"):
+                        validate_bundle.create_payload_manifest(
+                            payload, manifest_path, PUBLIC_COMMIT,
+                        )
+                    self.assertFalse(manifest_path.exists())
+
     def test_stage_cli_resolves_checkout_root_from_the_beta_script(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary) / "checkout"
@@ -602,6 +699,7 @@ class ManifestTests(unittest.TestCase):
         self.assertIn('collect_submodules("shadowplayer_worker")', spec)
         self.assertIn("sys.path.insert(0, str(python_root))", spec)
         self.assertIn("merge_toc(gui_analysis.binaries, practice_analysis.binaries)", spec)
+        self.assertIn("merge_data_toc(gui_analysis.datas, practice_analysis.datas)", spec)
         self.assertIn("commit_file", spec)
 
 

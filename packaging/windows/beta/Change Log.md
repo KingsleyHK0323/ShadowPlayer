@@ -1,5 +1,12 @@
 # Change Log
 
+## Hosted payload validation correction
+
+- The PyInstaller spec omits only the verified zero-length Pillow data markers during final TOC merging.
+- Documented the workflow as the only complete hosted build procedure and its hash-locked requirements.
+- The validator rejects every other zero-length payload file before writing the manifest.
+- Focused tests cover marker paths and types, non-empty marker-name files, unexpected empty files, and manifest completeness.
+
 ## 1.0.0 Public Beta bundle candidate
 
 - Added a separate windowed GUI entry and console practice-child entry for a Windows x64 one-folder payload.
