@@ -1,10 +1,12 @@
 # Change Log
 
-## Hosted MSI shortcut key-path and failure diagnostics
+## Hosted MSI action failure diagnostics
 
 - Aligned the Start Menu shortcut component's Registry identifier, component key path, and owned HKCU Registry name with the package validator's fixed StartMenuShortcut contract.
-- Added bounded hosted failure summaries containing only the fixed stage, a positive PowerShell invocation line when available, and observed integer exit codes.
-- Limited direct-MSI diagnostic extraction to at most five unique numeric Windows Installer codes from the final 500 log lines; no log text, paths, process output, or exception messages are emitted.
+- Kept the existing fixed-stage, positive invocation-line, and observed integer exit-code failure reporting.
+- Streamed the failed direct-MSI attempt's existing verbose log to identify the first allowlisted action ending with return value 3, the previous successful action, a capped failure chain, and the last allowlisted action and operation before the first rollback marker. If no marker is observed, the action and operation at first failure are explicitly used as a fallback.
+- Classified fixed four-digit Windows Installer Error and Note codes separately near the first failure and rollback. Note codes are reported as informational clues, not causes; error 2265 is marked as a storage-access-denied clue only when its source line contains the exact approved marker.
+- Added value-free launch-condition, `SPWINDOWSBUILD`, `VersionNT64`, and fatal-marker status fields. The bounded summary never emits log text, property values, paths, registry data, process output, environment values, or exception messages; diagnostic failure preserves the original installer result.
 - GitHub-hosted revalidation of this correction is pending.
 
 ## Hosted payload validation correction

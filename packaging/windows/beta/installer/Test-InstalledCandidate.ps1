@@ -28,24 +28,211 @@ function Get-PositiveInvocationScriptLine {
     return $null
 }
 
-function Get-MsiLogErrorCodeSummary {
+function Get-MsiFailureSummary {
     param([Parameter(Mandatory = $true)][string]$Path)
     try {
-        if ([string]::IsNullOrWhiteSpace($Path) -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
-        $codes = [Collections.Generic.List[string]]::new()
-        $pattern = '^\s*(?:(?:MSI \([sc]\) \([0-9A-Fa-f]+:[0-9A-Fa-f]+\) \[[0-9:.]+\]:)\s*)?(?:Note:\s*1:\s*([0-9]{4})(?:\s|$)|Error\s+([0-9]{4})\.)'
-        foreach ($line in @(Get-Content -LiteralPath $Path -Tail 500 -ErrorAction Stop)) {
-            $regexResult = [regex]::Match([string]$line, $pattern, [Text.RegularExpressions.RegexOptions]::IgnoreCase)
-            if ($regexResult.Success) {
-                $code = if ($regexResult.Groups[1].Success) { $regexResult.Groups[1].Value } else { $regexResult.Groups[2].Value }
-                if (-not $codes.Contains($code)) { $codes.Add($code) }
-                if ($codes.Count -ge 5) { break }
+        if ([string]::IsNullOrWhiteSpace($Path) -or -not (Test-Path -LiteralPath $Path -PathType Leaf -ErrorAction Stop)) {
+            return 'diagnostics-unavailable'
+        }
+
+        $allowedActions = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        foreach ($actionName in @(
+            'INSTALL','AppSearch','LaunchConditions','CostInitialize','FileCost','CostFinalize','InstallValidate','InstallInitialize',
+            'ProcessComponents','UnpublishComponents','UnpublishFeatures','RemoveRegistryValues','RemoveShortcuts','RemoveFiles',
+            'RemoveFolders','CreateFolders','InstallFiles','CreateShortcuts','WriteRegistryValues','RegisterUser','RegisterProduct',
+            'PublishFeatures','PublishProduct','InstallFinalize','WelcomeDlg','MaintenanceDlg','ProgressDlg','ExecuteAction',
+            'FatalErrorDlg','UserExitDlg','ExitDialog'
+        )) { [void]$allowedActions.Add($actionName) }
+
+        $allowedOperations = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        foreach ($operationName in @(
+            'ActionStart','ActionEnd','FileCopy','FileMove','FileRemove','CreateFolder','RemoveFolder','CreateShortcut',
+            'RemoveShortcut','WriteRegistryValues','RemoveRegistryValues','InstallFiles','ProcessComponents','PatchFiles',
+            'SelfRegModules','RegisterProduct','CreateShortcuts','RemoveFiles','RemoveShortcuts'
+        )) { [void]$allowedOperations.Add($operationName) }
+
+        $prefixPattern = '(?:MSI\s*\(\s*[sc]\s*\)\s*(?:\(\s*[0-9A-F]{1,8}\s*[:;,]\s*[0-9A-F]{1,8}\s*\)\s*)?(?:\[[0-9:.,]+\]\s*)?:\s*)?'
+        $regexOptions = [Text.RegularExpressions.RegexOptions]::IgnoreCase
+        $actionEndedPattern = '^\s*' + $prefixPattern + 'Action\s+ended\b.*?:\s*(?<action>[A-Za-z][A-Za-z0-9_]*)\.\s+Return\s+value\s+(?<return>[0-9]+)\.\s*$'
+        $actionStartPattern = '^\s*' + $prefixPattern + 'Action\s+start\b.*?:\s*(?<action>[A-Za-z][A-Za-z0-9_]*)\.\s*$'
+        $doingActionPattern = '^\s*' + $prefixPattern + 'Doing\s+action:\s*(?<action>[A-Za-z][A-Za-z0-9_]*)\s*$'
+        $actionStartOpPattern = '^\s*' + $prefixPattern + 'Executing\s+op:\s*ActionStart\s*\(\s*Name\s*=\s*(?<action>[A-Za-z][A-Za-z0-9_]*)\b'
+        $operationPattern = '^\s*' + $prefixPattern + 'Executing\s+op:\s*(?<operation>[A-Za-z][A-Za-z0-9_]*)\s*\('
+        $rollbackPattern = '^\s*' + $prefixPattern + '(?:RollbackInfo\b|Rollback(?:\s+script)?\b|Executing\s+rollback\s+script\b|Doing\s+action:\s*Rollback(?:Info)?\b|Executing\s+op:\s*Rollback(?:Info)?\b|Executing\s+op:\s*ActionStart\s*\(\s*Name\s*=\s*Rollback(?:Info)?\b|Action\s+start\b.*?:\s*Rollback(?:Info)?\.)'
+        $errorCodePattern = '^\s*' + $prefixPattern + '(?:DEBUG:\s*)?Error\s+(?<code>[0-9]{4})(?:\.|:|\s|$)'
+        $noteCodePattern = '^\s*' + $prefixPattern + 'Note:\s*1:\s*(?<code>[0-9]{4})(?:\s|$)'
+        $propertyPattern = '^\s*' + $prefixPattern + 'Property\s*\(\s*[sc]\s*\)\s*:\s*(?<name>SPWINDOWSBUILD|VersionNT64)\s*=\s*(?<value>\S*)\s*$'
+        $fatalPattern = '^\s*' + $prefixPattern + '(?:Fatal\s+error\s+during\s+installation\.?|MainEngineThread\s+is\s+returning\s+1603\.?)\s*$'
+
+        $recentCodeEvents = [Collections.Generic.List[object]]::new()
+        $failureCodeEvents = @()
+        $rollbackCodeEvents = @()
+        $failureChain = [Collections.Generic.List[string]]::new()
+        $failureChainTruncated = $false
+        $firstFailureAction = $null
+        $previousSuccessfulAction = $null
+        $lastSuccessfulAction = $null
+        $lastStartedAction = $null
+        $activeAction = $null
+        $lastOperation = $null
+        $lastActionBeforeRollback = $null
+        $lastOperationBeforeRollback = $null
+        $lastActionAtFirstFailure = $null
+        $lastOperationAtFirstFailure = $null
+        $rollbackObserved = $false
+        $launchConditionState = 'NOT_REACHED'
+        $spWindowsBuildState = 'NOT_LOGGED'
+        $versionNt64State = 'NOT_LOGGED'
+        $fatalObserved = $false
+        $stream = $null
+        $reader = $null
+
+        try {
+            $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+            $reader = [IO.StreamReader]::new($stream, [Text.Encoding]::UTF8, $true)
+            while ($null -ne ($line = $reader.ReadLine())) {
+                $codeMatch = [regex]::Match($line, $errorCodePattern, $regexOptions)
+                $codeKind = 'Error'
+                if (-not $codeMatch.Success) {
+                    $codeMatch = [regex]::Match($line, $noteCodePattern, $regexOptions)
+                    $codeKind = 'Note'
+                }
+                if ($codeMatch.Success) {
+                    $codeAction = if ($null -ne $activeAction) { $activeAction } else { $lastStartedAction }
+                    $storageDeniedMarker = $line -match '(?i)(?:\b3\s*:\s*-2147287035\b|\b0x80030005\b)'
+                    [void]$recentCodeEvents.Add([pscustomobject]@{
+                        Kind = $codeKind
+                        Code = $codeMatch.Groups['code'].Value
+                        Action = $codeAction
+                        StorageAccessDenied = [bool]$storageDeniedMarker
+                    })
+                    if ($recentCodeEvents.Count -gt 16) { $recentCodeEvents.RemoveAt(0) }
+                }
+
+                if ([regex]::IsMatch($line, $propertyPattern, $regexOptions)) {
+                    $propertyMatch = [regex]::Match($line, $propertyPattern, $regexOptions)
+                    $propertyValue = $propertyMatch.Groups['value'].Value
+                    $numericPropertyValue = [long]0
+                    $propertyIsPositiveInteger = [long]::TryParse($propertyValue, [ref]$numericPropertyValue) -and $numericPropertyValue -gt 0
+                    if ($propertyMatch.Groups['name'].Value -ieq 'VersionNT64') {
+                        $versionNt64State = if ($propertyIsPositiveInteger) { 'PRESENT_VALID' } else { 'INVALID' }
+                    }
+                    else {
+                        $spWindowsBuildState = if (-not $propertyIsPositiveInteger) { 'INVALID' } elseif ($numericPropertyValue -ge 10240) { 'MEETS_MINIMUM' } else { 'BELOW_MINIMUM' }
+                    }
+                }
+                if ([regex]::IsMatch($line, $fatalPattern, $regexOptions)) { $fatalObserved = $true }
+
+                if (-not $rollbackObserved -and [regex]::IsMatch($line, $rollbackPattern, $regexOptions)) {
+                    $rollbackObserved = $true
+                    $lastActionBeforeRollback = if ($null -ne $activeAction) { $activeAction } else { $lastStartedAction }
+                    $lastOperationBeforeRollback = $lastOperation
+                    $rollbackCodeEvents = $recentCodeEvents.ToArray()
+                }
+
+                $actionEnd = [regex]::Match($line, $actionEndedPattern, $regexOptions)
+                if ($actionEnd.Success) {
+                    $actionName = $actionEnd.Groups['action'].Value
+                    $returnValue = $actionEnd.Groups['return'].Value
+                    $actionIsKnown = $allowedActions.Contains($actionName)
+                    if ($actionName -ieq 'LaunchConditions') {
+                        if ($returnValue -eq '1') { $launchConditionState = 'PASSED' }
+                        elseif ($returnValue -eq '3') { $launchConditionState = 'FAILED' }
+                    }
+                    if ($returnValue -eq '1' -and $actionIsKnown -and $null -eq $firstFailureAction) {
+                        $lastSuccessfulAction = $actionName
+                    }
+                    if ($returnValue -eq '3') {
+                        if ($null -eq $firstFailureAction) {
+                            $firstFailureAction = if ($actionIsKnown) { $actionName } else { 'UNKNOWN' }
+                            $previousSuccessfulAction = $lastSuccessfulAction
+                            $lastActionAtFirstFailure = if ($null -ne $activeAction) { $activeAction } else { $lastStartedAction }
+                            $lastOperationAtFirstFailure = $lastOperation
+                            if ($actionIsKnown) {
+                                $actionCodes = @($recentCodeEvents.ToArray() | Where-Object { $_.Action -ieq $actionName })
+                            }
+                            else { $actionCodes = @() }
+                            if ($actionCodes.Count -gt 0) { $failureCodeEvents = @($actionCodes) }
+                            else { $failureCodeEvents = @($recentCodeEvents.ToArray()) }
+                        }
+                        if ($failureChain.Count -lt 8) {
+                            [void]$failureChain.Add($(if ($actionIsKnown) { $actionName } else { 'UNKNOWN' }))
+                        }
+                        else { $failureChainTruncated = $true }
+                    }
+                    if ($null -ne $activeAction -and $activeAction -ieq $actionName) { $activeAction = $null }
+                }
+
+                $actionStart = [regex]::Match($line, $actionStartPattern, $regexOptions)
+                if (-not $actionStart.Success) { $actionStart = [regex]::Match($line, $doingActionPattern, $regexOptions) }
+                if (-not $actionStart.Success) { $actionStart = [regex]::Match($line, $actionStartOpPattern, $regexOptions) }
+                if ($actionStart.Success) {
+                    $actionName = $actionStart.Groups['action'].Value
+                    if ($allowedActions.Contains($actionName)) {
+                        $activeAction = $actionName
+                        $lastStartedAction = $actionName
+                    }
+                }
+
+                $operationMatch = [regex]::Match($line, $operationPattern, $regexOptions)
+                if ($operationMatch.Success) {
+                    $operationName = $operationMatch.Groups['operation'].Value
+                    $lastOperation = if ($allowedOperations.Contains($operationName)) { $operationName } else { 'OTHER' }
+                }
             }
         }
-        if ($codes.Count -eq 0) { return $null }
-        return ($codes -join ',')
+        finally {
+            if ($null -ne $reader) { $reader.Dispose() }
+            elseif ($null -ne $stream) { $stream.Dispose() }
+        }
+
+        $formatCodeEvents = {
+            param([object[]]$Events, [switch]$Nearest)
+            if ($null -eq $Events -or $Events.Count -eq 0) { return 'Error:none;Note:none' }
+            $errorCodes = [Collections.Generic.List[string]]::new()
+            $noteCodes = [Collections.Generic.List[string]]::new()
+            $eventItems = @($Events)
+            if ($Nearest -and $eventItems.Count -gt 1) { [Array]::Reverse($eventItems) }
+            foreach ($event in $eventItems) {
+                if ($event.Kind -ceq 'Error') { $target = $errorCodes }
+                else { $target = $noteCodes }
+                if (-not $target.Contains([string]$event.Code) -and $target.Count -lt 4) { [void]$target.Add([string]$event.Code) }
+            }
+            $errorText = if ($errorCodes.Count -gt 0) { $errorCodes -join ',' } else { 'none' }
+            $noteText = if ($noteCodes.Count -gt 0) { $noteCodes -join ',' } else { 'none' }
+            return ('Error:{0};Note:{1}' -f $errorText,$noteText)
+        }
+        $failureCodeText = & $formatCodeEvents -Events $failureCodeEvents
+        $rollbackCodeText = & $formatCodeEvents -Events $rollbackCodeEvents -Nearest
+
+        $has2265 = $false
+        $storageAccessDenied = $false
+        $relevantCodeEvents = [Collections.Generic.List[object]]::new()
+        foreach ($event in $failureCodeEvents) { if ($null -ne $event) { [void]$relevantCodeEvents.Add($event) } }
+        foreach ($event in $rollbackCodeEvents) { if ($null -ne $event) { [void]$relevantCodeEvents.Add($event) } }
+        foreach ($event in $relevantCodeEvents) {
+            if ($event.Code -ceq '2265') {
+                $has2265 = $true
+                if ($event.StorageAccessDenied) { $storageAccessDenied = $true }
+            }
+        }
+        $storageAccessDeniedText = if (-not $has2265) { 'unknown' } elseif ($storageAccessDenied) { 'true' } else { 'false' }
+        $firstFailureText = if ($null -ne $firstFailureAction) { $firstFailureAction } else { 'NOT_FOUND' }
+        $previousSuccessText = if ($null -ne $previousSuccessfulAction) { $previousSuccessfulAction } else { 'NONE' }
+        $failureChainText = if ($failureChain.Count -gt 0) { $failureChain -join '>' } else { 'NONE' }
+        $failureChainTruncatedText = if ($failureChainTruncated) { 'YES' } else { 'NO' }
+        $actionContextSource = if ($rollbackObserved) { 'ROLLBACK' } elseif ($null -ne $firstFailureAction) { 'FIRST_FAILURE' } else { 'NONE' }
+        $actionContextText = if ($rollbackObserved) { $lastActionBeforeRollback } else { $lastActionAtFirstFailure }
+        $operationContextText = if ($rollbackObserved) { $lastOperationBeforeRollback } else { $lastOperationAtFirstFailure }
+        if ($null -eq $actionContextText) { $actionContextText = 'NONE' }
+        if ($null -eq $operationContextText) { $operationContextText = 'NONE' }
+        $rollbackSeenText = if ($rollbackObserved) { 'YES' } else { 'NO' }
+        $fatalText = if ($fatalObserved) { 'YES' } else { 'NO' }
+        return ('firstFailureAction={0};previousSuccessfulAction={1};failureChain={2};failureChainTruncated={3};actionContextSource={4};lastExecutingAction={5};lastExecutingOperation={6};rollbackSeen={7};launchConditions={8};SPWINDOWSBUILD={9};VersionNT64={10};fatal={11};codesNearFailure=[{12}];codesNearRollback=[{13}];isStorageAccessDenied={14}' -f `
+            $firstFailureText,$previousSuccessText,$failureChainText,$failureChainTruncatedText,$actionContextSource,$actionContextText,$operationContextText,$rollbackSeenText,
+            $launchConditionState,$spWindowsBuildState,$versionNt64State,$fatalText,$failureCodeText,$rollbackCodeText,$storageAccessDeniedText)
     }
-    catch { return $null }
+    catch { return 'diagnostics-unavailable' }
 }
 
 function Assert-HostedCandidateTestEnvironment {
@@ -338,7 +525,7 @@ $failureStage = $null
 $failureScriptLine = $null
 $cleanupFailureStage = $null
 $cleanupFailureScriptLine = $null
-$failureMsiErrorCodes = $null
+$failureMsiSummary = $null
 $currentStep = 'pre-install state check'
 $installReturnCode = $null
 $selfCheckExitCode = $null
@@ -436,8 +623,9 @@ catch {
         $failure += " Self-check exit code=$selfCheckExitCode."
     }
     if ($Kind -eq 'msi' -and $failureStage -ceq 'artifact install' -and $installReturnCode -is [int] -and $installReturnCode -notin @(0,3010)) {
-        $failureMsiErrorCodes = Get-MsiLogErrorCodeSummary -Path $logPath
-        if ($null -ne $failureMsiErrorCodes) { $failure += " MSI log numeric error codes=$failureMsiErrorCodes." }
+        try { $failureMsiSummary = Get-MsiFailureSummary -Path $logPath }
+        catch { $failureMsiSummary = 'diagnostics-unavailable' }
+        if (-not [string]::IsNullOrWhiteSpace($failureMsiSummary)) { $failure += " MSI diagnostics: $failureMsiSummary." }
     }
 }
 finally {
