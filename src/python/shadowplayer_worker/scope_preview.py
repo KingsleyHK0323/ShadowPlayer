@@ -54,6 +54,7 @@ else:
     from verified_storage import write_verified_exclusive
 
 ANALYSIS_SIZE = (480, 300)
+HISTORICAL_REVIEW_WAIT_LIMIT_SECONDS = 30.0
 APP_PREFERENCE_SCHEMA = "shadowplayer-app-preferences/1"
 HOME_PANEL_MODES = {"quick_links", "recent_projects"}
 APP_PAGE_IDS = ("home", "monitor", "teach", "imitate", "ai_assist", "learning_data")
@@ -70,6 +71,23 @@ HOME_SECTION_LABELS = (
     ("learning", "Learning and AI"),
     ("scope", "Safety and scope"),
 )
+
+
+def historical_request_wait_remaining(started_at, now) -> float:
+    """Return a fail-closed, bounded local historical-request wait interval."""
+    if type(started_at) not in (int, float) or type(now) not in (int, float):
+        return 0.0
+    try:
+        started_at = float(started_at)
+        now = float(now)
+    except (OverflowError, ValueError):
+        return 0.0
+    if not isfinite(started_at) or not isfinite(now):
+        return 0.0
+    if now < started_at:
+        return 0.0
+    elapsed = min(HISTORICAL_REVIEW_WAIT_LIMIT_SECONDS, now - started_at)
+    return max(0.0, HISTORICAL_REVIEW_WAIT_LIMIT_SECONDS - elapsed)
 UI_TEST_SCREEN2_ARGUMENT = "--ui-test-screen2"
 UI_TEST_SCREEN2_TITLE = "ShadowPlayer UI Test — Screen 2"
 UI_TEST_SCREEN2_GEOMETRY = "1600x900+2000+50"
@@ -4708,10 +4726,11 @@ def main(argv=None, *, _dpi_context_active=False):
             REVIEW_ERROR, RequestReviewError, ReviewEpoch, build_request_review, review_ai_request,
         )
         from .ai_assist import (
+            HistoricalReviewFailure, HistoricalReviewFailureCode,
             MultimodalClient, ProviderConfig, ProviderError, ReviewLedger,
             PROVIDER_LABELS, OPENROUTER_FREE_LABEL, add_accepted_action_label, provider_defaults,
             default_model_selection, model_selection_display, model_selection_value,
-            provider_supports_vision,
+            historical_review_failure_message, provider_supports_vision,
         )
         from .play_style import PlayStyle
         from .numeric_selection import (
@@ -4787,10 +4806,11 @@ def main(argv=None, *, _dpi_context_active=False):
             REVIEW_ERROR, RequestReviewError, ReviewEpoch, build_request_review, review_ai_request,
         )
         from ai_assist import (
+            HistoricalReviewFailure, HistoricalReviewFailureCode,
             MultimodalClient, ProviderConfig, ProviderError, ReviewLedger,
             PROVIDER_LABELS, OPENROUTER_FREE_LABEL, add_accepted_action_label, provider_defaults,
             default_model_selection, model_selection_display, model_selection_value,
-            provider_supports_vision,
+            historical_review_failure_message, provider_supports_vision,
         )
         from play_style import PlayStyle
         from numeric_selection import (
@@ -8543,7 +8563,7 @@ def main(argv=None, *, _dpi_context_active=False):
         return True
 
     def schedule_historical_request_poll(generation, ticket, mailbox, plan, config, proof,
-                                        current_request_ui):
+                                        current_request_ui, wait_started_at):
         nonlocal historical_review_after
         callback_id = [None]
 
@@ -8555,18 +8575,36 @@ def main(argv=None, *, _dpi_context_active=False):
             historical_review_after = None
             poll_historical_request(
                 generation, ticket, mailbox, plan, config, proof,
-                current_request_ui,
+                current_request_ui, wait_started_at,
             )
 
         callback_id[0] = root.after(100, deliver)
         historical_review_after = callback_id[0]
 
     def poll_historical_request(generation, ticket, mailbox, plan, config, proof,
-                                current_request_ui):
+                                current_request_ui, wait_started_at):
         nonlocal historical_review_after, historical_review_suggestion
         if (generation != historical_review_generation
                 or historical_review_mailbox is not mailbox
                 or historical_review_epoch.current(ticket) is not True):
+            return
+        if not current_request_ui():
+            _finish_historical_request(
+                ticket, mailbox,
+                message="The selection or request state changed. Any reply was discarded and no data was changed.",
+            )
+            return
+        if historical_request_wait_remaining(wait_started_at, monotonic()) <= 0:
+            wait_failure_code = (
+                HistoricalReviewFailureCode.WAIT_LIMIT if mailbox.send_authorized else
+                HistoricalReviewFailureCode.PRE_SEND_WAIT_LIMIT
+            )
+            _finish_historical_request(
+                ticket, mailbox,
+                message=historical_review_failure_message(
+                    wait_failure_code,
+                ) + " No result will be used.",
+            )
             return
         try:
             result_token, result, _observation, error_text = mailbox.take()
@@ -8574,7 +8612,7 @@ def main(argv=None, *, _dpi_context_active=False):
             try:
                 schedule_historical_request_poll(
                     generation, ticket, mailbox, plan, config, proof,
-                    current_request_ui,
+                    current_request_ui, wait_started_at,
                 )
             except Exception:
                 _finish_historical_request(
@@ -8589,10 +8627,11 @@ def main(argv=None, *, _dpi_context_active=False):
                 message="The selected row or local model changed. The reply was discarded.",
             )
             return
-        if error_text or result is None:
+        if error_text is not None or result is None:
+            failure_message = historical_review_failure_message(error_text)
             _finish_historical_request(
                 ticket, mailbox,
-                message="The local review did not complete. No data was changed.",
+                message=failure_message + " No data was changed.",
             )
             return
         try:
@@ -8699,9 +8738,14 @@ def main(argv=None, *, _dpi_context_active=False):
             )
 
         def worker_request_is_current():
-            return request_permit.current(
-                request_snapshot, historical_review_epoch,
-                ai_config, ai_local_model_proof,
+            return (
+                historical_request_wait_remaining(
+                    wait_started_at, monotonic(),
+                ) > 0
+                and request_permit.current(
+                    request_snapshot, historical_review_epoch,
+                    ai_config, ai_local_model_proof,
+                )
             )
 
         try:
@@ -8756,16 +8800,32 @@ def main(argv=None, *, _dpi_context_active=False):
             acquired = ai_transport_slots.acquire(blocking=False)
             if not acquired:
                 ai_send_gate.revoke(request_token)
-                mailbox.publish((request_token, None, None, "busy"))
+                busy_code = (
+                    HistoricalReviewFailureCode.CANCELLED_OR_BUSY.value
+                    if historical_request_wait_remaining(
+                        wait_started_at, monotonic(),
+                    ) > 0 else
+                    HistoricalReviewFailureCode.PRE_SEND_WAIT_LIMIT.value
+                )
+                mailbox.publish((
+                    request_token, None, None, busy_code,
+                ))
                 return
             try:
                 if not worker_request_is_current():
-                    raise PermissionError
+                    raise HistoricalReviewFailure(
+                        HistoricalReviewFailureCode.PRE_SEND_INVALID,
+                    ) from None
 
                 def authorize_once():
-                    return mailbox.authorize_send(lambda: request_permit.authorize_once(
-                        request_snapshot, historical_review_epoch,
-                        ai_config, ai_local_model_proof, ai_send_gate,
+                    return mailbox.authorize_send(lambda: (
+                        historical_request_wait_remaining(
+                            wait_started_at, monotonic(),
+                        ) > 0
+                        and request_permit.authorize_once(
+                            request_snapshot, historical_review_epoch,
+                            ai_config, ai_local_model_proof, ai_send_gate,
+                        )
                     ))
 
                 result = client.inspect(
@@ -8778,17 +8838,40 @@ def main(argv=None, *, _dpi_context_active=False):
                     authorize_send=authorize_once,
                 )
                 entry = (request_token, result, None, None)
+            except HistoricalReviewFailure as error:
+                ai_send_gate.revoke(request_token)
+                failure_code = (
+                    HistoricalReviewFailureCode.PRE_SEND_WAIT_LIMIT
+                    if historical_request_wait_remaining(
+                        wait_started_at, monotonic(),
+                    ) <= 0 and not mailbox.send_authorized else error.code
+                )
+                entry = (request_token, None, None, failure_code.value)
             except Exception:
                 ai_send_gate.revoke(request_token)
-                entry = (request_token, None, None, "local request failed")
+                failure_code = (
+                    HistoricalReviewFailureCode.PRE_SEND_WAIT_LIMIT
+                    if historical_request_wait_remaining(
+                        wait_started_at, monotonic(),
+                    ) <= 0 and not mailbox.send_authorized else
+                    HistoricalReviewFailureCode.UNKNOWN
+                )
+                entry = (
+                    request_token, None, None, failure_code.value,
+                )
             finally:
                 ai_transport_slots.release()
             mailbox.publish(entry)
 
         try:
+            wait_started_at = monotonic()
             schedule_historical_request_poll(
                 generation, ticket, mailbox, plan, config, proof,
-                current_request_ui,
+                current_request_ui, wait_started_at,
+            )
+            historical_review_status.set(
+                "Waiting for one local reply. The transport timeout is 20 seconds. "
+                "The app stops waiting after 30 seconds and does not retry."
             )
             Thread(target=request_once, daemon=True).start()
         except Exception:

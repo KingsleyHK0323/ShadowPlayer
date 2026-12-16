@@ -1,5 +1,12 @@
 # Change Log
 
+## 2026-12-16 — Local historical review outcomes (#35 B47A, development code only)
+
+- Add fixed local-only outcomes for unverified pre-send state, cancellation or busy state, transport timeouts, connection or HTTP failures, oversized replies, unverifiable replies, and unknown failures.
+- Keep the 20-second transport timeout and add a 30-second app wait limit for bounded local checks plus one request. Report whether the send gate had been reached when the app stopped waiting. Revoke timed-out requests and discard late results without retrying.
+- Keep provider exception text, response details, URLs, paths, and secrets out of the historical review status.
+- Verify with synthetic local transports and fake mailbox state. No service, GUI, cloud provider, or real model was used. <!-- OpenAI-Codex -->
+
 ## 2026-12-16 — Local historical Teach review (#35 B47, development code only)
 
 - Add a text-only review of one completed, unused manual direction through the verified local Ollama model. The reviewed request contains fixed task instructions and only that row's `dx` and `dy` values.

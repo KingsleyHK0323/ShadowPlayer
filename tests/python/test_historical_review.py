@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import sys
 from threading import Thread, get_ident
+from time import monotonic
 import unittest
 from unittest.mock import Mock
 
@@ -31,7 +32,9 @@ from shadowplayer_worker.learning_comparison_package import (
 from shadowplayer_worker.learning_comparison_ui import build_comparison_dataset
 from shadowplayer_worker.learning_review import ReviewedExample
 from shadowplayer_worker.ollama_local import LocalModelIdentity, VerifiedLocalModel
-from shadowplayer_worker.scope_preview import AIRequestMailbox, OneShotSendGate
+from shadowplayer_worker.scope_preview import (
+    AIRequestMailbox, OneShotSendGate, historical_request_wait_remaining,
+)
 
 
 class _Response:
@@ -514,6 +517,9 @@ class HistoricalReviewTests(unittest.TestCase):
             "ai_config": config,
             "ai_local_model_proof": proof,
             "review_tree": fake_tree,
+            "historical_request_wait_remaining": historical_request_wait_remaining,
+            "monotonic": monotonic,
+            "wait_started_at": monotonic(),
         }
         exec(compile(ast.fix_missing_locations(ast.Module(
             body=[worker_preflight], type_ignores=[],

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 from dataclasses import dataclass, field
+from enum import Enum
 import hashlib
 from ipaddress import ip_address
 from io import BytesIO
@@ -11,6 +12,7 @@ import json
 import math
 from pathlib import Path
 import re
+import socket
 from threading import Lock
 import unicodedata
 import weakref
@@ -74,6 +76,61 @@ UNSAFE_DISPLAY_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
 
 class ProviderError(ValueError):
     """A configuration, transport, or response error safe to show in the UI."""
+
+
+class HistoricalReviewFailureCode(str, Enum):
+    """Stable local-only outcome categories for historical numeric review."""
+
+    PRE_SEND_INVALID = "pre_send_invalid"
+    PRE_SEND_WAIT_LIMIT = "pre_send_wait_limit"
+    CANCELLED_OR_BUSY = "cancelled_or_busy"
+    TRANSPORT_TIMEOUT = "transport_timeout"
+    CONNECTION_OR_HTTP_FAILURE = "connection_or_http_failure"
+    RESPONSE_TOO_LARGE = "response_too_large"
+    RESPONSE_UNVERIFIED = "response_unverified"
+    WAIT_LIMIT = "wait_limit"
+    UNKNOWN = "unknown"
+
+
+_HISTORICAL_REVIEW_FAILURE_MESSAGES = {
+    HistoricalReviewFailureCode.PRE_SEND_INVALID:
+        "The selected local model or request state could not be verified before sending. No chat request was sent.",
+    HistoricalReviewFailureCode.PRE_SEND_WAIT_LIMIT:
+        "The local model checks exceeded the app wait limit. No chat request was sent.",
+    HistoricalReviewFailureCode.CANCELLED_OR_BUSY:
+        "The request was cancelled or another local request is still active.",
+    HistoricalReviewFailureCode.TRANSPORT_TIMEOUT:
+        "The local transport timed out. The service may have received the request. No retry was started.",
+    HistoricalReviewFailureCode.CONNECTION_OR_HTTP_FAILURE:
+        "The local connection or HTTP request failed. No result was used.",
+    HistoricalReviewFailureCode.RESPONSE_TOO_LARGE:
+        "The local reply exceeded the size limit and was not used.",
+    HistoricalReviewFailureCode.RESPONSE_UNVERIFIED:
+        "A local reply arrived, but its identity or format could not be verified.",
+    HistoricalReviewFailureCode.WAIT_LIMIT:
+        "The app stopped waiting for a local reply. The service may have received the request. No retry was started.",
+    HistoricalReviewFailureCode.UNKNOWN:
+        "The local request could not be classified safely. No result was used.",
+}
+
+
+class HistoricalReviewFailure(ProviderError):
+    """A fixed, non-sensitive outcome for one local historical review request."""
+
+    def __init__(self, code):
+        if type(code) is not HistoricalReviewFailureCode:
+            code = HistoricalReviewFailureCode.UNKNOWN
+        self.code = code
+        super().__init__(_HISTORICAL_REVIEW_FAILURE_MESSAGES[code])
+
+
+def historical_review_failure_message(code) -> str:
+    """Map a fixed failure code to a safe local historical-review message."""
+    try:
+        normalized = HistoricalReviewFailureCode(code)
+    except (TypeError, ValueError):
+        normalized = HistoricalReviewFailureCode.UNKNOWN
+    return _HISTORICAL_REVIEW_FAILURE_MESSAGES[normalized]
 
 
 def _contains_configured_secret(values, configured_secrets) -> bool:
@@ -1021,17 +1078,40 @@ class MultimodalClient:
                 preflight_is_current=None,
                 local_expected_identity: LocalModelIdentity | None = None,
                 local_expected_endpoint: str | None = None) -> InspectionResult:
+        historical_local = (
+            purpose == HISTORICAL_REVIEW_PURPOSE
+            and self.config.provider == "ollama_local"
+            and self.config.mode == "local"
+            and self.config.modality == "text"
+        )
         if confirmed is not True:
+            if historical_local:
+                raise HistoricalReviewFailure(
+                    HistoricalReviewFailureCode.CANCELLED_OR_BUSY,
+                ) from None
             raise PermissionError("Confirm each model request before sending its payload")
-        prepared = (self.prepare_request(image_png, context, purpose=purpose)
-                    if prepared_request is None else
-                    self._validate_prepared_request(prepared_request, image_png, context, purpose))
+        try:
+            prepared = (self.prepare_request(image_png, context, purpose=purpose)
+                        if prepared_request is None else
+                        self._validate_prepared_request(
+                            prepared_request, image_png, context, purpose,
+                        ))
+        except Exception:
+            if historical_local:
+                raise HistoricalReviewFailure(
+                    HistoricalReviewFailureCode.PRE_SEND_INVALID,
+                ) from None
+            raise
         if self.config.provider == "ollama_local":
             if (self._local_verifier is None or not callable(preflight_is_current)
                     or not callable(authorize_send)
                     or not isinstance(local_expected_identity, LocalModelIdentity)
                     or local_expected_identity.name != self.config.model
                     or local_expected_endpoint != self.config.endpoint):
+                if historical_local:
+                    raise HistoricalReviewFailure(
+                        HistoricalReviewFailureCode.PRE_SEND_INVALID,
+                    ) from None
                 raise ProviderError("The selected local model could not be verified. No request was sent.")
             def local_scope_is_current():
                 try:
@@ -1050,10 +1130,22 @@ class MultimodalClient:
                 if not local_scope_is_current():
                     raise PermissionError("The selected scope changed before the request was sent")
             except PermissionError:
+                if historical_local:
+                    raise HistoricalReviewFailure(
+                        HistoricalReviewFailureCode.PRE_SEND_INVALID,
+                    ) from None
                 raise
             except OllamaLocalError as error:
+                if historical_local:
+                    raise HistoricalReviewFailure(
+                        HistoricalReviewFailureCode.PRE_SEND_INVALID,
+                    ) from None
                 raise ProviderError(str(error)) from None
             except Exception:
+                if historical_local:
+                    raise HistoricalReviewFailure(
+                        HistoricalReviewFailureCode.PRE_SEND_INVALID,
+                    ) from None
                 raise ProviderError("The selected local model could not be verified. No request was sent.") from None
         protocol = PROVIDER_PROTOCOLS[self.config.provider]
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
@@ -1064,36 +1156,95 @@ class MultimodalClient:
             else:
                 headers["Authorization"] = "Bearer " + self.config.api_key
         request = Request(self.config.endpoint, data=prepared.body, headers=headers, method="POST")
-        self._claim_prepared_request(prepared)
-        if authorize_send is not None and authorize_send() is not True:
+        try:
+            self._claim_prepared_request(prepared)
+        except Exception:
+            if historical_local:
+                raise HistoricalReviewFailure(
+                    HistoricalReviewFailureCode.PRE_SEND_INVALID,
+                ) from None
+            raise
+        try:
+            authorized = authorize_send is None or authorize_send() is True
+        except Exception:
+            if historical_local:
+                raise HistoricalReviewFailure(
+                    HistoricalReviewFailureCode.CANCELLED_OR_BUSY,
+                ) from None
+            raise
+        if not authorized:
+            if historical_local:
+                raise HistoricalReviewFailure(
+                    HistoricalReviewFailureCode.CANCELLED_OR_BUSY,
+                ) from None
             raise PermissionError("The selected scope was revoked before the request was sent")
         try:
             with self._transport(request, timeout=MAX_TIMEOUT_SECONDS) as response:
                 raw = response.read(MAX_RESPONSE_BYTES + 1)
         except HTTPError as error:
+            if historical_local:
+                raise HistoricalReviewFailure(
+                    HistoricalReviewFailureCode.CONNECTION_OR_HTTP_FAILURE,
+                ) from None
             raise ProviderError(f"Model endpoint returned HTTP {error.code}") from None
         except (URLError, TimeoutError, OSError) as error:
+            if historical_local:
+                reason = getattr(error, "reason", None)
+                timed_out = isinstance(error, (socket.timeout, TimeoutError)) or (
+                    isinstance(error, URLError)
+                    and isinstance(reason, (socket.timeout, TimeoutError))
+                )
+                code = (
+                    HistoricalReviewFailureCode.TRANSPORT_TIMEOUT if timed_out else
+                    HistoricalReviewFailureCode.CONNECTION_OR_HTTP_FAILURE
+                )
+                raise HistoricalReviewFailure(code) from None
             raise ProviderError(f"Model endpoint unavailable ({type(error).__name__})") from None
-        if len(raw) > MAX_RESPONSE_BYTES:
-            raise ProviderError("The model response exceeded 256 KiB")
+        except Exception:
+            if historical_local:
+                raise HistoricalReviewFailure(HistoricalReviewFailureCode.UNKNOWN) from None
+            raise
         try:
-            decoded = raw.decode("utf-8")
-        except UnicodeError:
-            raise ProviderError("The endpoint returned an unsupported chat response") from None
-        envelope = _response_json(decoded, "The endpoint returned an unsupported chat response")
-        if purpose == HISTORICAL_REVIEW_PURPOSE:
-            _reject_remote_model_markers(envelope)
-            if (not isinstance(envelope, dict)
-                    or type(envelope.get("model")) is not str
-                    or envelope.get("model") != self.config.model):
-                raise ProviderError("The selected local model response could not be verified")
-        return _parse_content(
-            self._response_content(protocol, envelope),
-            "scope_reading" if purpose == "scope_reading" else self.config.modality,
-            allow_suggestion=purpose != "scope_reading",
-            configured_secrets=(self.config.api_key,) if self.config.api_key else (),
-            purpose=purpose,
-        )
+            if len(raw) > MAX_RESPONSE_BYTES:
+                if historical_local:
+                    raise HistoricalReviewFailure(
+                        HistoricalReviewFailureCode.RESPONSE_TOO_LARGE,
+                    ) from None
+                raise ProviderError("The model response exceeded 256 KiB")
+            try:
+                decoded = raw.decode("utf-8")
+            except UnicodeError:
+                if historical_local:
+                    raise HistoricalReviewFailure(
+                        HistoricalReviewFailureCode.RESPONSE_UNVERIFIED,
+                    ) from None
+                raise ProviderError(
+                    "The endpoint returned an unsupported chat response",
+                ) from None
+            envelope = _response_json(
+                decoded, "The endpoint returned an unsupported chat response",
+            )
+            if purpose == HISTORICAL_REVIEW_PURPOSE:
+                _reject_remote_model_markers(envelope)
+                if (not isinstance(envelope, dict)
+                        or type(envelope.get("model")) is not str
+                        or envelope.get("model") != self.config.model):
+                    raise ProviderError("The selected local model response could not be verified")
+            return _parse_content(
+                self._response_content(protocol, envelope),
+                "scope_reading" if purpose == "scope_reading" else self.config.modality,
+                allow_suggestion=purpose != "scope_reading",
+                configured_secrets=(self.config.api_key,) if self.config.api_key else (),
+                purpose=purpose,
+            )
+        except HistoricalReviewFailure:
+            raise
+        except Exception:
+            if historical_local:
+                raise HistoricalReviewFailure(
+                    HistoricalReviewFailureCode.RESPONSE_UNVERIFIED,
+                ) from None
+            raise
 
 
 def payload_preview(image_png: bytes | None, context: dict, modality: str = "vision",
