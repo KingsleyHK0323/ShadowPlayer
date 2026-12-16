@@ -25,17 +25,25 @@ In **Settings → About / license and privacy…**, check the product name and f
 
 ## 3. Check pages and practice
 
-No network setting changes are needed. Keep AI unconfigured and send no AI request. Open **Home**, **Game Monitor**, **Teach**, **Imitate**, **AI assist**, and **Learning data**. Game Monitor may list visible window titles; close private windows first.
+Close private windows before opening **Game Monitor**, which may list visible window titles. Keep AI unconfigured and send no AI request. No network setting changes are needed. Open **Home**, **Game Monitor**, **Teach**, **Imitate**, **AI assist**, and **Learning data** to check each page. Then return to **Home**.
 
-From Home choose **Try Signal Catch**. In Teach choose **Start Teach**, use the left and right arrow keys, and complete a round. Cancel any replacement prompt unless the examples are disposable. The documented threshold is 12 samples and two distinct actions.
+From **Home**, choose **Try Signal Catch**. In **Teach**, choose **Start Teach**, use the left and right arrow keys, and complete the round. If **Start Teach** asks to replace an existing demonstration, cancel unless those examples are disposable. A ready model needs at least 12 valid aligned samples and two distinct actions.
 
-When ready, choose **Start Imitate**. Stop with **Stop and clear session** in Imitate or Escape on the practice canvas; Game Monitor’s **Stop** is different.
+If the model is not ready, use **Start supplementary Teach…** to record another round without replacing the current model. Choose **Review pending round…**, review the full round, and choose **Confirm append** only for a completed round that you want to add. If supplementary Teach is unavailable or its button is disabled, do not start a replacement unless the current examples are disposable.
+
+Open **Imitate** and choose **Start Imitate** to run the selected model on the in-app Signal Catch canvas. Stop the round with **Stop and clear session** in Imitate. Press Escape only while the practice canvas has focus. The Game Monitor **Stop** control is separate.
 
 ## 4. Export, restart, and reload
 
-In **Learning data**, leave **Learning data** and **Model (included in learning ZIP)** selected; keep **AI operation / review log** unchecked. Choose **Export selected…** and save a new ZIP in a folder you can find again. Do not overwrite a file. The ZIP is not encrypted; keep it and its location on this device.
+In **Learning data**, open **Learning data workspace**. Keep **Learning data** and **Model (included in learning ZIP)** selected. Leave **AI operation / review log** and **Include round status and AI mode in the learning ZIP** unchecked. The standard single-source numeric export uses the v4 learning ZIP format and keeps the local learning rows and model together.
 
-Close and reopen from the Start Menu without changing network settings. If the notice reappears, read and accept it before continuing; keep Remember unchecked. Choose **Load local learning ZIP…**, select the saved ZIP, inspect the preview, then select **Confirm**. Confirm replacement only if the current examples were created for this check. Record whether the project reappears.
+Choose **Export selected…** and save the ZIP under a new name. When **Review local export** appears, check its purpose and contents, then choose the Windows **OK** button to confirm. The button label follows the Windows display language. Choose **Cancel** to stop. If the filename already exists, choose a new name. Existing files are preserved. The ZIP is not encrypted. Keep it and its location on this device.
+
+Close the app normally and reopen it from the Start Menu without changing network settings. Because **Remember this decision on this device** was left unchecked, read the notice and accept it again only if you agree. Keep the option unchecked. In **Learning data**, open **Learning data workspace**, choose **Load local learning ZIP…**, and select the saved ZIP.
+
+For the standard v4 ZIP, review the single **Replace local learning data** dialog. Choose the Windows **OK** button only when you have no current examples that need to be kept. Otherwise choose **Cancel**. The button label follows the Windows display language. This guide covers the standard numeric ZIP path. Multi-project v7 and v8 bundles use different review dialogs.
+
+After a successful load, check the local demonstration summary for the loaded row count and the model status in **Imitate**. The selected strategy is kept. The app does not resume capture or restore previous window authorization. Select and authorize a window again before using it.
 
 ## 5. Stop, report, and optional uninstall
 

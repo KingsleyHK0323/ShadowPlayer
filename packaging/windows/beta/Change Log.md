@@ -1,5 +1,9 @@
 # Change Log
 
+## Standard numeric ZIP acceptance steps
+
+- Updated the public guide to match the standard single-source numeric ZIP export and its single replacement dialog.
+- Clarified the Signal Catch sample threshold, export choices, restart steps, and authorization state after loading.
 ## Hosted current-user registration verification
 
 - Replaced the assumption that a conventional current-user Uninstall registry key must exist with an authoritative Windows Installer `MsiGetProductInfoExW` query for the fixed candidate ProductCode in the current user's unmanaged context.
