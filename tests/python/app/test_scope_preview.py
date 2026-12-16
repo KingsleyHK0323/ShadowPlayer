@@ -93,7 +93,9 @@ from shadowplayer_worker.learning.learning_package import (
 from shadowplayer_worker.learning.play_style import PlayStyle
 from shadowplayer_worker.practice import practice_session
 from shadowplayer_worker.app.practice_ui import PracticeRun
-from shadowplayer_worker.perception.scope_reading import FrameSummary, RegionChange
+from shadowplayer_worker.perception.scope_reading import (
+    FrameSummary, RegionChange, review_scope_reading_scene,
+)
 from shadowplayer_worker.perception.scope_reading import verify_signal_review_evidence
 from shadowplayer_worker.teaching.teach_comparison import (
     StrategyResult, compare_teach_round,
@@ -1392,10 +1394,14 @@ class ScopeTests(unittest.TestCase):
                                insert=lambda *args, **kwargs: inserted.append(kwargs["values"]),
                                selection=lambda: ("sample-0003",))
         sink = SimpleNamespace(set=messages.append)
+        clear_historical_session = Mock()
+        clear_source_policy = Mock()
         env = dict(HUMAN_SOURCE_CATEGORIES=HUMAN_SOURCE_CATEGORIES, review_examples=examples,
                    export_review_provenance=SimpleNamespace(get=lambda: False), export_review_epoch=[0],
                    review_tree=tree, review_count=sink, comparison_status_hint=sink,
                    comparison_selection_hint=sink, invalidate_comparison_view=lambda: None,
+                   clear_historical_session=clear_historical_session,
+                   clear_source_policy=clear_source_policy,
                    remove_examples_button=SimpleNamespace(configure=lambda **_: None),
                    update_review_selection_controls=lambda **_: None, comparison_busy=False,
                    active_page="learning_data", learning_content="content",
@@ -1426,6 +1432,18 @@ class ScopeTests(unittest.TestCase):
             else:
                 exec(compile(ast.Module(body=[node], type_ignores=[]), str(source), "exec"), env)
         env["render_review_examples"]()
+        clear_historical_session.assert_called_once_with(
+            "The learning rows changed. Run a new comparison before historical review.",
+            clear_binding=True,
+        )
+        if any(
+                isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                and node.func.id == "clear_source_policy"
+                for node in ast.walk(callbacks["render_review_examples"])):
+            clear_source_policy.assert_called_once_with(
+                "The learning rows changed. Run a new current comparison before using a source policy.",
+                clear_binding=True,
+            )
         self.assertIn("Completed", inserted[0][3])
         self.assertIn("Interrupted", inserted[1][3])
         self.assertIn("Not recorded", inserted[2][3])
@@ -1984,6 +2002,159 @@ class ScopeTests(unittest.TestCase):
         text_only = format_ai_result(InspectionResult((), (), None, "text"))
         self.assertIn("no image was sent", text_only)
         self.assertIn("OCR", text_only)
+
+    def test_scope_scene_review_groups_located_review_and_unreported_categories(self):
+        result = InspectionResult(
+            (),
+            (
+                UIEvent("Health bar", "Current health", 0.95,
+                        (0.10, 0.10, 0.15, 0.20), 0, "status_bar"),
+                UIEvent("Small object", "Shape is unclear", 0.74,
+                        (0.38, 0.10, 0.18, 0.20), 1, "object"),
+                UIEvent("Unclear mark", "Meaning is unknown", 0.99,
+                        (0.68, 0.10, 0.18, 0.20), 2, "unknown"),
+            ),
+            ActionSuggestion("right", "must not be shown", 0.99),
+            "scope_reading",
+        )
+        review = review_scope_reading_scene(
+            result, source_size=(100, 50), png_size=(200, 100), masks=(),
+        )
+
+        text = format_ai_result(
+            result, "confirmed frame 42", source_size=(100, 50),
+            png_size=(200, 100), authorized_source_rect=(50, 60, 150, 110),
+            scope_scene_review=review,
+        )
+
+        self.assertIn("Captured source-frame time: confirmed frame 42", text)
+        self.assertIn("Authorized source pixels: (50, 60, 150, 110)", text)
+        self.assertIn("SCENE CATEGORY REVIEW", text)
+        self.assertIn("Event order is not a sequence across time", text)
+        self.assertIn("Frame coverage does not measure understanding", text)
+        self.assertIn("Located with sufficient evidence at confidence 0.75 or higher", text)
+        self.assertIn(
+            "Status bar · Health bar · Current health · crop pixels (10, 5, 25, 15) "
+            "· model-reported confidence 0.95",
+            text,
+        )
+        self.assertIn("Needs manual review:", text)
+        self.assertIn("Object · Small object", text)
+        self.assertIn("confidence is below 0.75", text)
+        self.assertIn("Unknown · Unclear mark", text)
+        self.assertIn("category is unknown", text)
+        self.assertIn("Categories not reported by this response:", text)
+        self.assertIn("Icon", text)
+        self.assertIn("Menu", text)
+        self.assertIn("Unreported categories may still be present", text)
+        self.assertNotIn("must not be shown", text)
+
+        other_mode = InspectionResult((), result.events, None, "vision")
+        other_mode_text = format_ai_result(other_mode, scope_scene_review=review)
+        self.assertNotIn("SCENE CATEGORY REVIEW", other_mode_text)
+
+    def test_scope_scene_numeric_conflict_blocks_all_positive_categories(self):
+        result = InspectionResult(
+            (
+                TextObservation("Health: 80", "en", 0.99, (0.1, 0.1, 0.3, 0.2), 80),
+                TextObservation("Health: 81", "en", 0.99, (0.1, 0.1, 0.3, 0.2), 81),
+            ),
+            (UIEvent("Health display", "Visible status", 0.99,
+                     (0.1, 0.1, 0.3, 0.2), 0, "status_bar"),),
+            None,
+            "scope_reading",
+        )
+        review = review_scope_reading_scene(
+            result, source_size=(100, 50), png_size=(100, 50), masks=(),
+        )
+        self.assertTrue(review.verification.conflicts)
+        self.assertFalse(review.located)
+
+        text = format_ai_result(result, scope_scene_review=review)
+        self.assertIn("A same-field numeric conflict blocks all positive scene classifications", text)
+        self.assertIn(
+            "Located with sufficient evidence at confidence 0.75 or higher:\nNone for this frame.",
+            text,
+        )
+        self.assertIn("Needs manual review:", text)
+
+    def test_scope_scene_same_box_conflict_has_safe_manual_review_text(self):
+        result = InspectionResult(
+            (),
+            (UIEvent("Small icon", "A visible mark", 0.95,
+                     (0.1, 0.1, 0.2, 0.2), 0, "icon"),),
+            None,
+            "scope_reading",
+        )
+        item = SimpleNamespace(
+            index=0, scene_kind="icon", source_box=(10, 10, 30, 30),
+            confidence=0.95, reasons=("same-box-category-conflict",),
+        )
+        review = SimpleNamespace(
+            located=(), needs_review=(item,), unreported_kinds=(),
+            verification=SimpleNamespace(conflicts=()),
+        )
+
+        text = format_ai_result(result, scope_scene_review=review)
+        self.assertIn("Needs manual review:", text)
+        self.assertIn(
+            "The same image region has conflicting categories and needs manual review.",
+            text,
+        )
+        self.assertIn(
+            "Located with sufficient evidence at confidence 0.75 or higher:\nNone for this frame.",
+            text,
+        )
+
+        unknown_reason = SimpleNamespace(
+            index=0, scene_kind="icon", source_box=(10, 10, 30, 30),
+            confidence=0.95, reasons=("unrecognized-future-reason",),
+        )
+        unknown_review = SimpleNamespace(
+            located=(), needs_review=(unknown_reason,), unreported_kinds=(),
+            verification=SimpleNamespace(conflicts=()),
+        )
+        unknown_text = format_ai_result(result, scope_scene_review=unknown_review)
+        self.assertIn("Manual review is required.", unknown_text)
+        self.assertNotIn("unrecognized-future-reason", unknown_text)
+
+    def test_scope_reading_callback_binds_scene_review_to_the_current_result(self):
+        source_path = Path(scope_module.__file__)
+        tree = ast.parse(source_path.read_text(encoding="utf-8"))
+        main = next(node for node in tree.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        callbacks = {node.name: node for node in ast.walk(main)
+                     if isinstance(node, ast.FunctionDef)}
+        poll_ai = callbacks["poll_ai"]
+        scene_calls = [node for node in ast.walk(poll_ai)
+                       if isinstance(node, ast.Call)
+                       and isinstance(node.func, ast.Name)
+                       and node.func.id == "review_scope_reading_scene"]
+        self.assertEqual(len(scene_calls), 1)
+        scene_call = scene_calls[0]
+        self.assertEqual(ast.unparse(scene_call.args[0]), "result")
+        self.assertEqual(
+            {keyword.arg for keyword in scene_call.keywords},
+            {"source_size", "png_size", "masks"},
+        )
+        scope_branch = next(
+            node for node in ast.walk(poll_ai)
+            if isinstance(node, ast.If)
+            and "request_purpose" in ast.unparse(node.test)
+            and "scope_reading" in ast.unparse(node.test)
+            and scene_call in ast.walk(node)
+        )
+        self.assertIn(scene_call, ast.walk(scope_branch))
+        self.assertIn("scene_review.verification", ast.unparse(scope_branch))
+        render_call = next(
+            node for node in ast.walk(poll_ai)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "render_ai_result"
+        )
+        render_kwargs = {keyword.arg: ast.unparse(keyword.value)
+                         for keyword in render_call.keywords}
+        self.assertEqual(render_kwargs.get("scope_scene_review"), "scene_review")
 
     def test_visual_review_reports_exact_confidence_conflicts_and_sanitized_text(self):
         result = InspectionResult(
@@ -4363,7 +4534,13 @@ class ScopeTests(unittest.TestCase):
             call_line(load, identifier="start_comparison_with_holdout"),
         )
 
-        worker = nested["calculate"]
+        comparison_worker = nested["start_comparison_worker"]
+        worker_nodes = [
+            node for node in ast.walk(comparison_worker)
+            if isinstance(node, ast.FunctionDef) and node.name == "calculate"
+        ]
+        self.assertEqual(len(worker_nodes), 1)
+        worker = worker_nodes[0]
         worker_calls = [node for node in ast.walk(worker) if isinstance(node, ast.Call)]
         worker_names = {
             node.func.id for node in worker_calls if isinstance(node.func, ast.Name)
@@ -5102,6 +5279,7 @@ class ScopeTests(unittest.TestCase):
                         Image=Image, ai_signal_binding=None,
                         summarize_frame_changes=summarize_frame_changes,
                         active_page="monitor", ai_worker_busy=False, ai_review_busy=False,
+                        historical_review_busy=False,
                         ai_worker_token=None, ai_worker_after=None, ai_worker_scope=None,
                         ai_active_mailbox=None, ai_request_serial=0, ai_result_request_token=None,
                         ai_inspection=None, ai_observation=None, ai_reviewed=False,
@@ -5240,6 +5418,7 @@ class ScopeTests(unittest.TestCase):
             frame=frame, target=None, source_label=source, source_rect=rect, source_size=(480, 300),
             vision_masks=masks, ai_config=config, api=object(), visual_scope_generation=2,
             visual_frame_id=1, visual_frame_captured_at_ms=10, active_page="monitor",
+            historical_review_busy=False,
             ai_inspection=None, ai_observation=None, ai_visual_verification=None, ai_signal_binding=None,
             ai_result_request_token=None, ai_reviewed=False, ai_review_busy=False, ai_review_token=None,
             ai_location_context=None, root=SimpleNamespace(after_cancel=Mock()),
@@ -6903,6 +7082,7 @@ class BarMeasurementCallbackSafetyTests(unittest.TestCase):
             "Event": Event,
             "Thread": FailingThread,
             "isfinite": scope_module.isfinite,
+            "clear_frame_search": Mock(),
         }
         exec(source, namespace)
         run, inspect_values = namespace["_factory"]()
@@ -7420,13 +7600,18 @@ class ReviewProvenanceCallbackTests(unittest.TestCase):
         epoch = [0]
         ns = dict(numeric_selection_epoch=epoch, preview_lock=nullcontext(), target=object(),
                   preview_poll_loop=SimpleNamespace(cancel=Mock()), discard_preview_results=Mock(),
-                  live_badge=SimpleNamespace(set=Mock()), update_monitor_buttons=Mock())
+                  live_badge=SimpleNamespace(set=Mock()), update_monitor_buttons=Mock(),
+                  clear_frame_search=Mock())
         exec(compile(wrapper, "<synthetic pause>", "exec"), ns)
         stop = ns["factory"]()
         stop(paused=True)
         self.assertEqual(epoch[0], 1)
+        ns["clear_frame_search"].assert_not_called()
         stop()
         self.assertEqual(epoch[0], 2)
+        ns["clear_frame_search"].assert_called_once_with(
+            "Monitoring stopped. Search results were cleared."
+        )
 
     def test_numeric_export_snapshot_tracks_selection_epoch_and_holdout(self):
         epoch = [0]
@@ -7775,6 +7960,131 @@ class TeachTimingNavigationTests(unittest.TestCase):
         tree.selection_set.assert_not_called()
         env["teach_round_comparison_job"] = None
         self.assertFalse(locate(window, 0))
+
+
+class OneDirectionActionCallbackTests(unittest.TestCase):
+    def test_panel_result_messages_survive_button_refresh(self):
+        source = inspect.getsource(scope_module.main)
+        main = next(node for node in ast.parse(source).body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        names = {"update_monitor_buttons", "prepare_selected_window_direction"}
+        callbacks = {node.name: node for node in ast.walk(main)
+                     if isinstance(node, ast.FunctionDef) and node.name in names}
+        self.assertEqual(set(callbacks), names)
+
+        for outcome, accepted, expected in (
+                ("success", True, "Direction was confirmed."),
+                ("queued", True, "Direction queued for one attempt."),
+                ("uncertain", True, "The selected-window state is uncertain. No direction was sent."),
+                ("cancel", False, "Direction choice cancelled."),
+                ("reject", True, "The selected window is no longer current. No direction was sent."),
+                ("dialog-error", None, "The confirmation dialog failed. No direction was sent.")):
+            with self.subTest(outcome=outcome):
+                visible_messages = []
+
+                class Panel:
+                    last_message = ""
+
+                    def prepare_manual(self, _direction):
+                        return SimpleNamespace(confirmation_text="Confirm one direction.")
+
+                    def confirm(self, _prompt, _was_confirmed):
+                        self.last_message = expected
+
+                    def cancel(self, _prompt):
+                        self.last_message = expected
+
+                    def state(self):
+                        return SimpleNamespace(
+                            pending=False, manual_directions=(),
+                            suggestion_enabled=False, hint="Direction is ready.",
+                        )
+
+                panel = Panel()
+
+                dialog_calls = []
+
+                def askokcancel(*_args, **_kwargs):
+                    dialog_calls.append(_kwargs)
+                    if outcome == "dialog-error":
+                        raise RuntimeError("synthetic dialog failure")
+                    return accepted
+
+                def show_direction_message(message=None):
+                    visible_messages.append(
+                        panel.state().hint if message is None else message
+                    )
+
+                messagebox = SimpleNamespace(CANCEL=object(), askokcancel=askokcancel)
+                namespace = {
+                    "one_direction_action_panel": panel,
+                    "target": object(),
+                    "frame": object(),
+                    "preview_running": False,
+                    "preview_start_button": Mock(),
+                    "preview_pause_button": Mock(),
+                    "preview_stop_button": Mock(),
+                    "live_badge": SimpleNamespace(set=Mock()),
+                    "update_screen_review_controls": Mock(),
+                    "update_local_change_controls": Mock(),
+                    "update_bar_measurement_controls": Mock(),
+                    "update_one_direction_controls": show_direction_message,
+                    "Direction": lambda value: value,
+                    "messagebox": messagebox,
+                    "root": object(),
+                }
+                module = ast.Module(body=[
+                    callbacks["update_monitor_buttons"],
+                    callbacks["prepare_selected_window_direction"],
+                ], type_ignores=[])
+                exec(compile(module, "<one direction callbacks>", "exec"), namespace)
+                namespace["prepare_selected_window_direction"]("left")
+
+                self.assertEqual(visible_messages[-1], expected)
+                self.assertEqual(visible_messages,
+                                 ["Direction is ready.", expected])
+                self.assertEqual(dialog_calls[0]["default"], messagebox.CANCEL)
+
+
+class HistoricalPreSendFailureClassificationTests(unittest.TestCase):
+    def test_stale_worker_preflight_has_its_own_failure_code(self):
+        tree = ast.parse(inspect.getsource(scope_module))
+        request_once = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.FunctionDef) and node.name == "request_once"
+            and any(
+                isinstance(child, ast.Call)
+                and isinstance(child.func, ast.Name)
+                and child.func.id == "worker_request_is_current"
+                for child in ast.walk(node)
+            )
+        ]
+        self.assertEqual(len(request_once), 1)
+        stale_branch = next(
+            node for node in ast.walk(request_once[0])
+            if isinstance(node, ast.If)
+            and isinstance(node.test, ast.UnaryOp)
+            and isinstance(node.test.op, ast.Not)
+            and isinstance(node.test.operand, ast.Call)
+            and isinstance(node.test.operand.func, ast.Name)
+            and node.test.operand.func.id == "worker_request_is_current"
+        )
+        raised = stale_branch.body[0]
+        self.assertIsInstance(raised, ast.Raise)
+        failure = raised.exc.args[0]
+        self.assertIsInstance(failure, ast.Attribute)
+        self.assertEqual(failure.attr, "PRE_SEND_STALE")
+        request_names = {
+            node.attr for node in ast.walk(request_once[0])
+            if isinstance(node, ast.Attribute)
+        }
+        self.assertNotIn("PRE_SEND_INVALID", request_names)
+        names = {
+            node.attr for node in ast.walk(tree)
+            if isinstance(node, ast.Attribute)
+        }
+        self.assertIn("PRE_SEND_WAIT_LIMIT", names)
+        self.assertIn("CANCELLED_OR_BUSY", names)
 
 
 if __name__ == "__main__":

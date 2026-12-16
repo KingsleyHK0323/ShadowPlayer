@@ -59,10 +59,11 @@ def format_visual_prediction(prediction) -> str:
     source = getattr(prediction, "action_source", None)
     source_name = {"keyboard": "Keyboard", "mouse": "Mouse manual marking",
                    "controller": "Controller"}.get(source, "No action source")
-    source_detail = (
-        f"{source_name} · {getattr(prediction, 'action_support_count', 0)} same-source examples. "
-        if action_reason is not None else ""
-    )
+    source_detail = ""
+    if action_reason is not None and source in ("keyboard", "mouse", "controller"):
+        source_detail = (
+            f"{source_name} · {getattr(prediction, 'action_support_count', 0)} same-source examples. "
+        )
     if status != "supported":
         detail = f"{support} nearby example(s)"
         if distance is not None and margin is not None:
@@ -80,6 +81,10 @@ def format_visual_prediction(prediction) -> str:
             "source_not_selected": "Select an enabled action source to request action support.",
             "unsupported_source": "The selected action source is unsupported.",
             "insufficient_source_support": "This source needs two matching action examples.",
+            "conflicting_action_directions": (
+                "Conflicting action directions were demonstrated for this label. "
+                "No control is suggested."
+            ),
         }.get(action_reason, "No supported action label was demonstrated; no control is suggested.")
     elif isinstance(action, bool) or not isinstance(action, (int, float)):
         action_text = "The action label is invalid; no control is suggested."

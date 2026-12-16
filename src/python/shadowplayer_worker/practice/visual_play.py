@@ -727,7 +727,11 @@ def imitation_policy_description(policy):
     """Describe the selected strategy and the evidence needed to start it."""
     name = getattr(policy, "strategy_name", None)
     if type(name) is not str or not name:
-        name = "PlayStyle nearest-neighbor"
+        name = {
+            "manual_keyboard": "Recorded keyboard source policy",
+            "manual_pointer": "Recorded pointer source policy",
+            "manual_game_controller": "Recorded game controller source policy",
+        }.get(getattr(policy, "source_category", None), "PlayStyle nearest-neighbor")
     if getattr(policy, "ready", False):
         return (f"{name} is ready for in-app imitation. Choose Start Imitate to begin. "
                 "The round score measures catches. A prediction can still stop when examples do not support it.")
@@ -1045,7 +1049,7 @@ class Round:
 
 def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
          quality_changed=None, demonstration_changed=None, supplement_finished=None,
-         navigate_to_page=None):
+         navigate_to_page=None, round_stopped=None):
     import tkinter as tk
     from tkinter import messagebox, ttk
     from shadowplayer_worker.learning.play_style import PlayStyle
@@ -1341,15 +1345,17 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
         dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
 
     def publish_quality(summary, *, sampling=None):
-        policy.teach_quality = summary
+        if embedded_mode != "Imitation":
+            policy.teach_quality = summary
         quality_status.set(
             format_teach_sampling_status(*sampling) if sampling is not None
             else format_quality_summary(summary)
         )
-        if quality_changed is not None:
+        if embedded_mode != "Imitation" and quality_changed is not None:
             quality_changed(summary)
 
-    def stop(reason, *, teach_round_completed=False, supplement_reason=None):
+    def stop(reason, *, teach_round_completed=False, supplement_reason=None,
+             notify_round_stopped=True):
         nonlocal game, pending, session, capture_requested_at, latest_device_control, last_device_poll_at
         stopped_game = game
         teach_game = stopped_game if getattr(stopped_game, "mode", None) == "Teach" else None
@@ -1438,6 +1444,18 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
         )
         notification_ok = _cleanup_then_notify(finish_stop, notify)
         teach_handoff.clear_observations()
+        if (notify_round_stopped and embedded_mode == "Imitation"
+                and callable(round_stopped)):
+            try:
+                round_stopped(reason)
+            except Exception:
+                try:
+                    status.set(
+                        "The temporary source policy could not be cleared safely. "
+                        "The Imitate controller must be reopened before another round."
+                    )
+                except tk.TclError:
+                    pass
         if not notification_ok:
             try:
                 if finishing_supplement is not None:
@@ -1685,7 +1703,7 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
         if mode == "Teach" and not input_session.enabled_sources:
             status.set("Select at least one input source before starting Teach. No samples were changed.")
             return
-        stop("Stopped")
+        stop("Stopped", notify_round_stopped=False)
         # Import capture dependencies before starting the frame deadline.
         if mode != "Human":
             try:

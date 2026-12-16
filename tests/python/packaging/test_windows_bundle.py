@@ -1,0 +1,612 @@
+"""Offline tests for the Windows one-folder bundle contract."""
+
+from __future__ import annotations
+
+from contextlib import redirect_stderr, redirect_stdout
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import types
+import unittest
+from unittest.mock import patch
+import zipfile
+
+
+SOURCE_ROOT = Path(__file__).resolve().parents[3]
+BETA_DIR = SOURCE_ROOT / "packaging" / "windows" / "beta"
+sys.path.insert(0, str(SOURCE_ROOT / "src" / "python"))
+sys.path.insert(0, str(BETA_DIR))
+
+import entry_gui
+import entry_practice
+import prepare_bundle
+import stage_bundle
+import validate_bundle
+
+
+PUBLIC_COMMIT = "a" * 40
+
+
+class FakeImage:
+    def __init__(self, width=16, height=16):
+        self.width = width
+        self.height = height
+        self.loaded = False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return False
+
+    def load(self):
+        self.loaded = True
+
+
+def fake_gui_bundle(root: Path, *, commit=PUBLIC_COMMIT, notices=True):
+    bundle_root = root / "bundle"
+    internal = bundle_root / "_internal"
+    assets = internal / "shadowplayer_worker" / "assets"
+    assets.mkdir(parents=True, exist_ok=True)
+    (bundle_root / "ShadowPlayer.exe").write_bytes(b"host")
+    (bundle_root / "ShadowPlayerPractice.exe").write_bytes(b"child")
+    (bundle_root / "LICENSE").write_bytes(b"project license")
+    (internal / "python314.dll").write_bytes(b"python")
+    (internal / "_tkinter.pyd").write_bytes(b"tk extension")
+    for library_name, member_name, content in (
+        ("tcl90.dll", "tcl_library/init.tcl", b"synthetic Tcl init"),
+        ("tcl9tk90.dll", "tk_library/tk.tcl", b"synthetic Tk script"),
+    ):
+        with zipfile.ZipFile(internal / library_name, "w") as archive:
+            archive.writestr(member_name, content)
+    (assets / "shadowplayer-app-icon.png").write_bytes(b"synthetic png")
+    (assets / "shadowplayer-app-icon.ico").write_bytes(b"synthetic ico")
+    (assets / "build-commit.txt").write_bytes(commit.encode("ascii") + b"\n")
+    if notices:
+        notice_dir = bundle_root / "ThirdPartyNotices"
+        notice_dir.mkdir()
+        for name in (
+            "README.txt",
+            "Python-LICENSE.txt",
+            "Tcl-9.0.5-license.terms",
+            "Tk-9.0.5-license.terms",
+            "Pillow-Notice-01-LICENSE.md",
+            "PyInstaller-Notice-01-LICENSE.md",
+        ):
+            (notice_dir / name).write_bytes(b"notice")
+    else:
+        (bundle_root / "ThirdPartyNotices").mkdir()
+    scope_module = types.SimpleNamespace(
+        __file__=str(internal / "shadowplayer_worker" / "app" / "scope_preview.py"),
+        main=lambda _argv=None: None,
+    )
+    host_module = types.SimpleNamespace(PracticeHost=type("PracticeHost", (), {}))
+    target_module = types.SimpleNamespace(
+        practice_child_command=lambda: (str(bundle_root / "ShadowPlayerPractice.exe"),
+                                        "--practice-child"),
+    )
+    opened = []
+
+    class ImageApi:
+        @staticmethod
+        def open(path):
+            opened.append(Path(path).name)
+            return FakeImage()
+
+    class TclInterpreter:
+        def __init__(self):
+            self.calls = []
+
+        def eval(self, expression):
+            self.calls.append(expression)
+            if expression == "info patchlevel":
+                return "9.0.5"
+            if expression == "info library":
+                return "//zipfs:/lib/tcl/tcl_library"
+            raise AssertionError("unexpected Tcl check")
+
+        def call(self, *arguments):
+            self.calls.append(arguments)
+            if arguments == ("file", "exists", "//zipfs:/lib/tcl/tcl_library/init.tcl"):
+                return 1
+            if arguments == ("file", "size", "//zipfs:/lib/tcl/tcl_library/init.tcl"):
+                return 128
+            raise AssertionError("unexpected Tcl file check")
+
+    interpreter = TclInterpreter()
+    modules = {
+        "shadowplayer_worker.app.scope_preview": scope_module,
+        "shadowplayer_worker.app.learning_database_ui": types.SimpleNamespace(),
+        "shadowplayer_worker.app.learning_workspace_ui": types.SimpleNamespace(),
+        "shadowplayer_worker.learning.learning_comparison": types.SimpleNamespace(),
+        "shadowplayer_worker.learning.learning_package": types.SimpleNamespace(),
+        "shadowplayer_worker.workspace.learning_workspace_store": types.SimpleNamespace(),
+        "shadowplayer_worker.providers.historical_review": types.SimpleNamespace(),
+        "shadowplayer_worker.providers.ai_assist": types.SimpleNamespace(),
+        "shadowplayer_worker.providers.ai_request_preview": types.SimpleNamespace(),
+        "shadowplayer_worker.providers.ollama_local": types.SimpleNamespace(),
+        "shadowplayer_worker.practice.practice_host": host_module,
+        "shadowplayer_worker.practice.practice_target": target_module,
+        "PIL.Image": ImageApi,
+        "PIL.ImageTk": types.SimpleNamespace(),
+        "PIL._imaging": types.SimpleNamespace(),
+        "tkinter": types.SimpleNamespace(Tcl=lambda: interpreter),
+        "tkinter.ttk": types.SimpleNamespace(),
+        "tkinter.filedialog": types.SimpleNamespace(),
+        "tkinter.font": types.SimpleNamespace(),
+        "tkinter.messagebox": types.SimpleNamespace(),
+        "tkinter.simpledialog": types.SimpleNamespace(),
+        "_tkinter": types.SimpleNamespace(TCL_VERSION="9.0", TK_VERSION="9.0"),
+    }
+    return bundle_root, internal, modules, opened, interpreter
+
+
+def fake_distributions(root: Path):
+    distributions = {}
+    for package_name in ("Pillow", "PyInstaller"):
+        package_root = root / package_name
+        license_path = package_root / "licenses" / "LICENSE.txt"
+        license_path.parent.mkdir(parents=True, exist_ok=True)
+        license_path.write_text(f"{package_name} license", encoding="utf-8")
+
+        class Distribution:
+            files = (Path("licenses") / "LICENSE.txt",)
+
+            def __init__(self, distribution_root, version):
+                self.distribution_root = distribution_root
+                self.version = version
+
+            def locate_file(self, item):
+                return self.distribution_root / Path(str(item))
+
+        version = "6.22.3" if package_name == "PyInstaller" else "12.0.0"
+        distributions[package_name] = Distribution(package_root, version)
+    return distributions
+
+
+def make_upstream_license_inputs(runner_temp: Path):
+    license_root = runner_temp / prepare_bundle.UPSTREAM_LICENSE_STAGE_NAME
+    license_root.mkdir()
+    tcl_content = b"synthetic Tcl license"
+    tk_content = b"synthetic Tk license"
+    (license_root / prepare_bundle.TCL_LICENSE_INPUT).write_bytes(tcl_content)
+    (license_root / prepare_bundle.TK_LICENSE_INPUT).write_bytes(tk_content)
+    return hashlib.sha256(tcl_content).hexdigest(), hashlib.sha256(tk_content).hexdigest()
+
+
+def make_validator_payload(root: Path, *, commit=PUBLIC_COMMIT):
+    payload = root / "ShadowPlayerDist" / "ShadowPlayer_1.0.0_x64"
+    internal = payload / "_internal"
+    assets = internal / "shadowplayer_worker" / "assets"
+    notices = payload / "ThirdPartyNotices"
+    assets.mkdir(parents=True)
+    notices.mkdir(parents=True)
+    (payload / "ShadowPlayer.exe").write_bytes(b"gui exe")
+    (payload / "ShadowPlayerPractice.exe").write_bytes(b"practice exe")
+    (payload / "LICENSE").write_bytes(b"project license")
+    (internal / "python314.dll").write_bytes(b"python")
+    (internal / "_tkinter.pyd").write_bytes(b"tk extension")
+    (internal / "_imaging.cp314-win_amd64.pyd").write_bytes(b"pillow extension")
+    (internal / "base_library.zip").write_bytes(b"runtime archive")
+    for library_name, member_name in (
+        ("tcl90.dll", "tcl_library/init.tcl"),
+        ("tcl9tk90.dll", "tk_library/tk.tcl"),
+    ):
+        with zipfile.ZipFile(internal / library_name, "w") as archive:
+            archive.writestr(member_name, b"synthetic runtime script")
+    (assets / "shadowplayer-app-icon.ico").write_bytes(b"ico")
+    (assets / "shadowplayer-app-icon.png").write_bytes(b"png")
+    (assets / "build-commit.txt").write_bytes(commit.encode("ascii") + b"\n")
+    for name in (
+        "README.txt",
+        "Python-LICENSE.txt",
+        "Tcl-9.0.5-license.terms",
+        "Tk-9.0.5-license.terms",
+        "Pillow-Notice-01-LICENSE.txt",
+        "PyInstaller-Notice-01-LICENSE.txt",
+    ):
+        (notices / name).write_bytes(b"notice")
+    return payload
+
+
+class EntryPointTests(unittest.TestCase):
+    def test_gui_checks_run_the_real_check_and_remain_silent(self):
+        output = []
+        with patch.object(entry_gui, "_runtime_self_check", side_effect=lambda: output.append("run") or True):
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                self.assertEqual(entry_gui.main(["--check"]), 0)
+                self.assertEqual(entry_gui.main(["--self-check"]), 0)
+            self.assertEqual(output, ["run", "run"])
+            self.assertEqual(stdout.getvalue(), "")
+            self.assertEqual(stderr.getvalue(), "")
+
+    def test_gui_check_fails_closed_and_unknown_arguments_do_not_import_ui(self):
+        with patch.object(entry_gui, "_runtime_self_check", return_value=False):
+            self.assertEqual(entry_gui.main(["--self-check"]), 2)
+        with patch.object(entry_gui, "_runtime_self_check") as check:
+            self.assertEqual(entry_gui.main(["--unexpected"]), 2)
+            check.assert_not_called()
+
+    def test_gui_default_calls_the_existing_app_entry_only(self):
+        calls = []
+        fake_module = types.SimpleNamespace(main=lambda args: calls.append(args))
+        with patch.dict(sys.modules, {"shadowplayer_worker.app.scope_preview": fake_module}):
+            self.assertEqual(entry_gui.main([]), 0)
+        self.assertEqual(calls, [[]])
+
+    def test_child_entry_rejects_other_arguments_and_dispatches_only_fixed_flag(self):
+        calls = []
+        module = types.SimpleNamespace(_main=lambda args: calls.append(args) or 7)
+        with patch.dict(sys.modules, {"shadowplayer_worker.practice.practice_target": module}):
+            self.assertEqual(entry_practice.main(["other.py"]), 2)
+            self.assertEqual(entry_practice.main(["--practice-child"]), 7)
+        self.assertEqual(calls, [["--practice-child"]])
+
+    def test_child_self_check_is_silent_and_invalid_runtime_fails(self):
+        with patch.object(entry_practice, "_child_runtime_self_check", return_value=True):
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                self.assertEqual(entry_practice.main(["--self-check"]), 0)
+            self.assertEqual(stdout.getvalue(), "")
+            self.assertEqual(stderr.getvalue(), "")
+        with patch.object(entry_practice, "_child_runtime_self_check", return_value=False):
+            self.assertEqual(entry_practice.main(["--check"]), 2)
+
+    def test_gui_runtime_check_covers_frozen_modules_assets_sqlite_and_tcl_without_tk(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            bundle, internal, modules, opened, interpreter = fake_gui_bundle(Path(temporary))
+            actual = entry_gui._runtime_self_check(
+                import_module=modules.__getitem__,
+                platform_name="win32",
+                pointer_bytes=8,
+                frozen=True,
+                executable=str(bundle / "ShadowPlayer.exe"),
+                internal_root=str(internal),
+                version_info=(3, 14, 11),
+            )
+            self.assertTrue(actual)
+            self.assertEqual(opened, ["shadowplayer-app-icon.png", "shadowplayer-app-icon.ico"])
+            self.assertEqual(interpreter.calls, [
+                "info patchlevel", "info library",
+                ("file", "exists", "//zipfs:/lib/tcl/tcl_library/init.tcl"),
+                ("file", "size", "//zipfs:/lib/tcl/tcl_library/init.tcl"),
+            ])
+
+    def test_gui_runtime_check_rejects_bad_commit_or_missing_tk_resource(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            bundle, internal, modules, _opened, _interpreter = fake_gui_bundle(
+                Path(temporary), commit="b" * 40,
+            )
+            self.assertFalse(entry_gui._runtime_self_check(
+                import_module=modules.__getitem__, platform_name="win32", pointer_bytes=8,
+                frozen=True, executable=str(bundle / "ShadowPlayer.exe"),
+                internal_root=str(internal), version_info=(3, 14, 11),
+            ))
+
+        with tempfile.TemporaryDirectory() as temporary:
+            bundle, internal, modules, _opened, _interpreter = fake_gui_bundle(Path(temporary))
+            with zipfile.ZipFile(internal / "tcl9tk90.dll", "w") as archive:
+                archive.writestr("tk_library/other.tcl", b"wrong file")
+            self.assertFalse(entry_gui._runtime_self_check(
+                import_module=modules.__getitem__, platform_name="win32", pointer_bytes=8,
+                frozen=True, executable=str(bundle / "ShadowPlayer.exe"),
+                internal_root=str(internal), version_info=(3, 14, 11),
+            ))
+
+        with tempfile.TemporaryDirectory() as temporary:
+            bundle, internal, modules, _opened, interpreter = fake_gui_bundle(Path(temporary))
+            original_eval = interpreter.eval
+
+            def wrong_patchlevel(expression):
+                if expression == "info patchlevel":
+                    return "9.0.4"
+                return original_eval(expression)
+
+            with patch.object(interpreter, "eval", side_effect=wrong_patchlevel):
+                self.assertFalse(entry_gui._runtime_self_check(
+                    import_module=modules.__getitem__, platform_name="win32", pointer_bytes=8,
+                    frozen=True, executable=str(bundle / "ShadowPlayer.exe"),
+                    internal_root=str(internal), version_info=(3, 14, 11),
+                ))
+
+    def test_child_runtime_check_requires_matching_frozen_executable(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            bundle = Path(temporary)
+            internal = bundle / "_internal"
+            internal.mkdir()
+            child = bundle / "ShadowPlayerPractice.exe"
+            child.write_bytes(b"child")
+            target = types.SimpleNamespace(
+                _main=lambda _args=None: 0,
+                practice_child_command=lambda: (str(child), "--practice-child"),
+            )
+            modules = {
+                "shadowplayer_worker.practice.practice_target": target,
+                "PIL.Image": types.SimpleNamespace(),
+                "PIL._imaging": types.SimpleNamespace(),
+            }
+            check = entry_practice._child_runtime_self_check(
+                import_module=modules.__getitem__, platform_name="win32", pointer_bytes=8,
+                frozen=True, executable=str(child), internal_root=str(internal),
+                version_info=(3, 14, 11),
+            )
+            self.assertTrue(check)
+            target.practice_child_command = lambda: ("python.exe", "-I")
+            self.assertFalse(entry_practice._child_runtime_self_check(
+                import_module=modules.__getitem__, platform_name="win32", pointer_bytes=8,
+                frozen=True, executable=str(child), internal_root=str(internal),
+                version_info=(3, 14, 11),
+            ))
+
+
+class NoticeStagingTests(unittest.TestCase):
+    def _runtime_tree(self, base: Path):
+        (base / "LICENSE.txt").write_text("Python license", encoding="utf-8")
+
+    def test_compiled_tcl_identity_uses_a_tcl_interpreter_without_loading_tk(self):
+        calls = []
+
+        class TclOnly:
+            def eval(self, expression):
+                calls.append(expression)
+                return "9.0.5"
+
+        modules = {
+            "_tkinter": types.SimpleNamespace(TCL_VERSION="9.0", TK_VERSION="9.0"),
+            "tkinter": types.SimpleNamespace(Tcl=TclOnly),
+        }
+        with patch.dict(sys.modules, modules):
+            self.assertEqual(prepare_bundle._compiled_tcl_tk_identity(),
+                             ("9.0", "9.0", "9.0.5"))
+        self.assertEqual(calls, ["info patchlevel"])
+
+    def test_notices_verify_exact_upstream_tcl_tk_inputs_and_stage_commit(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            base = root / "python"
+            base.mkdir()
+            runner_temp = root / "runner"
+            runner_temp.mkdir()
+            self._runtime_tree(base)
+            tcl_hash, tk_hash = make_upstream_license_inputs(runner_temp)
+            distributions = fake_distributions(root)
+            with patch.multiple(prepare_bundle,
+                                TCL_LICENSE_SHA256=tcl_hash,
+                                TK_LICENSE_SHA256=tk_hash):
+                stage = prepare_bundle.prepare_notices(
+                    runner_temp,
+                    base,
+                    distributions.__getitem__,
+                    python_version="3.14.11",
+                    tcl_version="9.0",
+                    tk_version="9.0",
+                    tcl_patchlevel="9.0.5",
+                    public_commit=PUBLIC_COMMIT,
+                )
+            self.assertEqual((stage / "build-commit.txt").read_bytes(),
+                             PUBLIC_COMMIT.encode("ascii") + b"\n")
+            notice_names = {path.name for path in (stage / "ThirdPartyNotices").iterdir()}
+            self.assertIn("Tcl-9.0.5-license.terms", notice_names)
+            self.assertIn("Tk-9.0.5-license.terms", notice_names)
+            self.assertEqual((stage / "ThirdPartyNotices" / "Tcl-9.0.5-license.terms").read_bytes(),
+                             b"synthetic Tcl license")
+            self.assertEqual((stage / "ThirdPartyNotices" / "Tk-9.0.5-license.terms").read_bytes(),
+                             b"synthetic Tk license")
+            for notice in (stage / "ThirdPartyNotices").iterdir():
+                self.assertNotIn(str(root), notice.read_text(encoding="utf-8", errors="ignore"))
+
+    def test_notice_preparation_rejects_missing_or_invalid_commit_before_staging(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            base = root / "python"
+            base.mkdir()
+            runner_temp = root / "runner"
+            runner_temp.mkdir()
+            self._runtime_tree(base)
+            distributions = fake_distributions(root)
+            with self.assertRaises(prepare_bundle.BundlePreparationError):
+                prepare_bundle.prepare_notices(
+                    runner_temp, base, distributions.__getitem__,
+                    python_version="3.14.11", tcl_version="9.0", tk_version="9.0",
+                    tcl_patchlevel="9.0.5",
+                    public_commit="not-a-commit",
+                )
+            self.assertFalse((runner_temp / prepare_bundle.NOTICE_STAGE_NAME).exists())
+
+    def test_notice_preparation_rejects_wrong_upstream_digest(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            base = root / "python"
+            base.mkdir()
+            runner_temp = root / "runner"
+            runner_temp.mkdir()
+            self._runtime_tree(base)
+            make_upstream_license_inputs(runner_temp)
+            distributions = fake_distributions(root)
+            with self.assertRaises(prepare_bundle.BundlePreparationError):
+                prepare_bundle.prepare_notices(
+                    runner_temp, base, distributions.__getitem__,
+                    python_version="3.14.11", tcl_version="9.0", tk_version="9.0",
+                    tcl_patchlevel="9.0.5", public_commit=PUBLIC_COMMIT,
+                )
+            self.assertFalse((runner_temp / prepare_bundle.NOTICE_STAGE_NAME).exists())
+
+    def test_notice_preparation_rejects_unpinned_python_or_pyinstaller(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            base = root / "python"
+            base.mkdir()
+            runner_temp = root / "runner"
+            runner_temp.mkdir()
+            self._runtime_tree(base)
+            tcl_hash, tk_hash = make_upstream_license_inputs(runner_temp)
+            distributions = fake_distributions(root)
+            with patch.multiple(prepare_bundle,
+                                TCL_LICENSE_SHA256=tcl_hash,
+                                TK_LICENSE_SHA256=tk_hash):
+                with self.assertRaises(prepare_bundle.BundlePreparationError):
+                    prepare_bundle.prepare_notices(
+                        runner_temp, base, distributions.__getitem__,
+                        python_version="3.14.10", tcl_version="9.0", tk_version="9.0",
+                        tcl_patchlevel="9.0.5", public_commit=PUBLIC_COMMIT,
+                    )
+                distributions["PyInstaller"].version = "6.22.4"
+                with self.assertRaises(prepare_bundle.BundlePreparationError):
+                    prepare_bundle.prepare_notices(
+                        runner_temp, base, distributions.__getitem__,
+                        python_version="3.14.11", tcl_version="9.0", tk_version="9.0",
+                        tcl_patchlevel="9.0.5", public_commit=PUBLIC_COMMIT,
+                    )
+            self.assertFalse((runner_temp / prepare_bundle.NOTICE_STAGE_NAME).exists())
+            distributions["PyInstaller"].version = "6.22.3"
+            with patch.multiple(prepare_bundle,
+                                TCL_LICENSE_SHA256=tcl_hash,
+                                TK_LICENSE_SHA256=tk_hash):
+                with self.assertRaises(prepare_bundle.BundlePreparationError):
+                    prepare_bundle.prepare_notices(
+                        runner_temp, base, distributions.__getitem__,
+                        python_version="3.14.11", tcl_version="9.0", tk_version="9.0",
+                        tcl_patchlevel="9.0.4", public_commit=PUBLIC_COMMIT,
+                    )
+            self.assertFalse((runner_temp / prepare_bundle.NOTICE_STAGE_NAME).exists())
+
+    def test_notice_preparation_rejects_missing_package_license(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            base = root / "python"
+            base.mkdir()
+            runner_temp = root / "runner"
+            runner_temp.mkdir()
+            self._runtime_tree(base)
+            tcl_hash, tk_hash = make_upstream_license_inputs(runner_temp)
+            distributions = fake_distributions(root)
+            distributions["Pillow"].files = ()
+            with patch.multiple(prepare_bundle,
+                                TCL_LICENSE_SHA256=tcl_hash,
+                                TK_LICENSE_SHA256=tk_hash):
+                with self.assertRaises(prepare_bundle.BundlePreparationError):
+                    prepare_bundle.prepare_notices(
+                        runner_temp, base, distributions.__getitem__,
+                        python_version="3.14.11", tcl_version="9.0", tk_version="9.0",
+                        tcl_patchlevel="9.0.5", public_commit=PUBLIC_COMMIT,
+                    )
+            self.assertFalse((runner_temp / prepare_bundle.NOTICE_STAGE_NAME).exists())
+
+    def test_stage_payload_copies_project_license_and_notice_directory_exclusively(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            runner_temp = root / "runner"
+            payload = runner_temp / "ShadowPlayerDist" / "ShadowPlayer_1.0.0_x64"
+            notice_source = runner_temp / stage_bundle.NOTICE_STAGE_NAME / "ThirdPartyNotices"
+            payload.mkdir(parents=True)
+            notice_source.mkdir(parents=True)
+            (notice_source / "README.txt").write_bytes(b"notices")
+            source_root = SOURCE_ROOT
+            staged = stage_bundle.stage_payload(source_root, runner_temp)
+            self.assertEqual(staged, payload.resolve())
+            self.assertEqual((payload / "LICENSE").read_bytes(),
+                             (source_root / "LICENSE").read_bytes())
+            self.assertEqual((payload / "ThirdPartyNotices" / "README.txt").read_bytes(), b"notices")
+            with self.assertRaises(stage_bundle.BundleStageError):
+                stage_bundle.stage_payload(source_root, runner_temp)
+
+
+class ManifestTests(unittest.TestCase):
+    def test_manifest_requires_exact_zipfs_library_members(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            payload = make_validator_payload(root)
+            with zipfile.ZipFile(payload / "_internal" / "tcl90.dll", "w") as archive:
+                archive.writestr("lib/tcl/tcl_library/init.tcl", b"wrong pre-mount path")
+            with self.assertRaises(validate_bundle.BundleValidationError):
+                validate_bundle.create_payload_manifest(
+                    payload, root / "manifest.json", PUBLIC_COMMIT,
+                )
+
+    def test_stage_cli_resolves_checkout_root_from_the_beta_script(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "checkout"
+            runner_temp = Path(temporary) / "runner"
+            runner_temp.mkdir()
+            script = root / "packaging" / "windows" / "beta" / "stage_bundle.py"
+            with patch.object(stage_bundle, "__file__", str(script)):
+                with patch.dict(os.environ, {"RUNNER_TEMP": str(runner_temp)}):
+                    with patch.object(stage_bundle, "stage_payload") as stage_payload:
+                        self.assertEqual(stage_bundle.main([]), 0)
+            stage_payload.assert_called_once_with(root.resolve(), runner_temp.resolve())
+
+    def test_manifest_is_exact_sorted_external_utf8_and_matches_every_payload_file(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            payload = make_validator_payload(root)
+            manifest_path = root / "external" / "payload.json"
+            manifest_path.parent.mkdir()
+            digest = validate_bundle.create_payload_manifest(payload, manifest_path, PUBLIC_COMMIT)
+            raw = manifest_path.read_bytes()
+            self.assertFalse(raw.startswith(b"\xef\xbb\xbf"))
+            self.assertEqual(digest, hashlib.sha256(raw).hexdigest())
+            manifest = json.loads(raw.decode("utf-8"))
+            self.assertEqual(set(manifest), {"schema", "version", "architecture", "files"})
+            self.assertEqual(manifest["schema"], "shadowplayer-windows-payload/1")
+            self.assertEqual(manifest["version"], "1.0.0")
+            self.assertEqual(manifest["architecture"], "x64")
+            paths = [item["path"] for item in manifest["files"]]
+            self.assertEqual(paths, sorted(paths))
+            self.assertEqual(len(paths), len(set(path.casefold() for path in paths)))
+            self.assertIn("_internal/shadowplayer_worker/assets/build-commit.txt", paths)
+            self.assertNotIn(".git", "\n".join(paths).casefold())
+            for item in manifest["files"]:
+                self.assertEqual(set(item), {"path", "size", "sha256"})
+                file_path = payload.joinpath(*item["path"].split("/"))
+                content = file_path.read_bytes()
+                self.assertEqual(item["size"], len(content))
+                self.assertEqual(item["sha256"], hashlib.sha256(content).hexdigest())
+            with self.assertRaises(validate_bundle.BundleValidationError):
+                validate_bundle.create_payload_manifest(payload, manifest_path, PUBLIC_COMMIT)
+
+    def test_manifest_rejects_commit_mismatch_case_collisions_and_invalid_records(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            payload = make_validator_payload(root)
+            manifest_path = root / "manifest.json"
+            with self.assertRaises(validate_bundle.BundleValidationError):
+                validate_bundle.create_payload_manifest(payload, manifest_path, "b" * 40)
+            with self.assertRaises(validate_bundle.BundleValidationError):
+                validate_bundle._validate_path_prefixes(["A/one", "a/two"])
+            with self.assertRaises(validate_bundle.BundleValidationError):
+                validate_bundle._parse_manifest(b'{"schema":"x","schema":"y"}')
+            bad = {
+                "schema": "shadowplayer-windows-payload/1",
+                "version": "1.0.0",
+                "architecture": "x64",
+                "files": [{"path": "../escape", "size": 1, "sha256": "0" * 64}],
+            }
+            with self.assertRaises(validate_bundle.BundleValidationError):
+                validate_bundle._parse_manifest(json.dumps(bad).encode("utf-8"))
+
+    def test_packaging_spec_declares_two_targets_and_conflict_checks(self):
+        spec = (BETA_DIR / "ShadowPlayer.spec").read_text(encoding="utf-8")
+        self.assertIn('name="ShadowPlayer"', spec)
+        self.assertIn('name="ShadowPlayerPractice"', spec)
+        self.assertIn("console=False", spec)
+        self.assertIn("console=True", spec)
+        self.assertIn('contents_directory="_internal"', spec)
+        self.assertIn('collect_all("PIL")', spec)
+        self.assertIn('collect_submodules("shadowplayer_worker")', spec)
+        self.assertIn("sys.path.insert(0, str(python_root))", spec)
+        self.assertIn("merge_toc(gui_analysis.binaries, practice_analysis.binaries)", spec)
+        self.assertIn("commit_file", spec)
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+# OpenAI-Codex

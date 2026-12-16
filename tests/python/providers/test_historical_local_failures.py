@@ -15,7 +15,9 @@ from shadowplayer_worker.providers.ai_assist import (
     HistoricalReviewFailure, HistoricalReviewFailureCode, MultimodalClient,
     ProviderConfig, historical_review_failure_message, provider_defaults,
 )
-from shadowplayer_worker.providers.ollama_local import LocalModelIdentity
+from shadowplayer_worker.providers.ollama_local import (
+    LocalModelIdentity, OllamaLocalError, OllamaLocalErrorCode,
+)
 from shadowplayer_worker.app.scope_preview import (
     HISTORICAL_REVIEW_WAIT_LIMIT_SECONDS, historical_request_wait_remaining,
 )
@@ -198,7 +200,7 @@ class HistoricalLocalFailureTests(unittest.TestCase):
         calls = []
         transport = lambda *_args, **_kwargs: calls.append(True)
         self._assert_code(
-            HistoricalReviewFailureCode.PRE_SEND_INVALID, transport,
+            HistoricalReviewFailureCode.PRE_SEND_STALE, transport,
             preflight=lambda: False,
         )
         self._assert_code(
@@ -218,7 +220,7 @@ class HistoricalLocalFailureTests(unittest.TestCase):
         transport = lambda *_args, **_kwargs: (sent.append(True), _Response(self._envelope()))[1]
         expired_preflight = lambda: historical_request_wait_remaining(started_at, now[0]) > 0
         message = self._assert_code(
-            HistoricalReviewFailureCode.PRE_SEND_INVALID,
+            HistoricalReviewFailureCode.PRE_SEND_STALE,
             transport, preflight=expired_preflight,
         )
         self.assertNotIn("synthetic", message)
@@ -230,7 +232,7 @@ class HistoricalLocalFailureTests(unittest.TestCase):
 
         now[0] = started_at
         self._assert_code(
-            HistoricalReviewFailureCode.PRE_SEND_INVALID,
+            HistoricalReviewFailureCode.PRE_SEND_STALE,
             transport,
             preflight=expired_preflight,
             verifier=_SlowVerifier(),
@@ -253,6 +255,76 @@ class HistoricalLocalFailureTests(unittest.TestCase):
             authorize=expire_at_authorize,
             verifier=_NearDeadlineVerifier(),
         )
+        self.assertEqual(sent, [])
+
+    def test_local_metadata_outcomes_map_to_distinct_safe_pre_send_codes(self):
+        secret = "synthetic-endpoint-response-model-detail"
+        cases = (
+            (OllamaLocalErrorCode.METADATA_TIMEOUT, HistoricalReviewFailureCode.PRE_SEND_METADATA_TIMEOUT),
+            (OllamaLocalErrorCode.METADATA_UNAVAILABLE, HistoricalReviewFailureCode.PRE_SEND_METADATA_UNAVAILABLE),
+            (OllamaLocalErrorCode.METADATA_INVALID, HistoricalReviewFailureCode.PRE_SEND_METADATA_INVALID),
+            (OllamaLocalErrorCode.MODEL_REJECTED, HistoricalReviewFailureCode.PRE_SEND_MODEL_REJECTED),
+            (OllamaLocalErrorCode.STATE_EXPIRED, HistoricalReviewFailureCode.PRE_SEND_STALE),
+            (OllamaLocalErrorCode.REQUEST_INVALID, HistoricalReviewFailureCode.PRE_SEND_INVALID),
+        )
+        for local_code, expected in cases:
+            sent = []
+            verifier = Mock()
+            verifier.verify_model.side_effect = OllamaLocalError(secret, code=local_code)
+            message = self._assert_code(
+                expected,
+                lambda *_args, **_kwargs: sent.append(True),
+                verifier=verifier,
+            )
+            self.assertEqual(sent, [])
+            self.assertEqual(message, historical_review_failure_message(expected))
+            self.assertNotIn(secret, message)
+            self.assertNotIn(self.endpoint, message)
+            self.assertNotIn(self.model, message)
+
+    def test_unclassified_local_metadata_error_is_not_guessed_as_timeout_or_model_rejection(self):
+        private_text = "synthetic private path and response"
+        sent = []
+        verifier = Mock()
+        verifier.verify_model.side_effect = RuntimeError(private_text)
+        message = self._assert_code(
+            HistoricalReviewFailureCode.PRE_SEND_CHECK_UNKNOWN,
+            lambda *_args, **_kwargs: sent.append(True),
+            verifier=verifier,
+        )
+        self.assertEqual(sent, [])
+        self.assertNotIn(private_text, message)
+
+    def test_unclassifiable_state_callback_is_not_reported_as_stale(self):
+        private_text = "synthetic private callback detail"
+        sent = []
+        def broken_preflight():
+            raise RuntimeError(private_text)
+        message = self._assert_code(
+            HistoricalReviewFailureCode.PRE_SEND_CHECK_UNKNOWN,
+            lambda *_args, **_kwargs: sent.append(True),
+            preflight=broken_preflight,
+        )
+        self.assertEqual(sent, [])
+        self.assertNotIn(private_text, message)
+    def test_claimed_request_is_rejected_with_the_existing_invalid_code(self):
+        sent = []
+        verifier = Mock()
+        client = MultimodalClient(
+            self.config,
+            transport=lambda *_args, **_kwargs: (sent.append(True), _Response(self._envelope()))[1],
+            local_verifier=verifier,
+        )
+        prepared = client.prepare_request(None, self.context, purpose=HISTORICAL_REVIEW_PURPOSE)
+        client._claim_prepared_request(prepared)
+        with self.assertRaises(HistoricalReviewFailure) as raised:
+            client.inspect(
+                None, self.context, confirmed=True, purpose=HISTORICAL_REVIEW_PURPOSE,
+                prepared_request=prepared, preflight_is_current=lambda: True,
+                local_expected_identity=self.identity, local_expected_endpoint=self.endpoint,
+                authorize_send=lambda: True,
+            )
+        self.assertIs(raised.exception.code, HistoricalReviewFailureCode.PRE_SEND_INVALID)
         self.assertEqual(sent, [])
 
     def test_wrong_prepared_request_is_rejected_before_transport(self):

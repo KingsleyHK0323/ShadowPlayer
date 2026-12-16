@@ -10,6 +10,7 @@ import json
 import queue
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -274,7 +275,6 @@ class PracticeHostTests(unittest.TestCase):
         self.assertEqual(kwargs["env"]["SystemRoot"], kwargs["env"]["WINDIR"])
         self.assertEqual(kwargs["cwd"], str(WORKER_DIR))
         self.assertIsNone(process.stderr)
-
         open_message = self.messages(process)[0]
         self.assertEqual(set(open_message), {"v", "session", "seq", "op", "group", "index"})
         self.assertEqual(
@@ -283,6 +283,64 @@ class PracticeHostTests(unittest.TestCase):
         )
         self.assertRegex(open_message["session"], r"^[0-9a-f]{32}$")
         self.assertEqual(open_message["session"], host.session_id)
+
+    def test_frozen_launch_uses_only_fixed_sibling_child_executable(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            bundle = Path(temporary)
+            host_executable = bundle / "ShadowPlayer.exe"
+            child_executable = bundle / "ShadowPlayerPractice.exe"
+            host_executable.write_bytes(b"fake host")
+            child_executable.write_bytes(b"fake child")
+            process = MemoryPopen()
+            captured = {}
+
+            def factory(command, **kwargs):
+                captured["command"] = command
+                captured["kwargs"] = kwargs
+                return process
+
+            with patch.object(practice_host.sys, "frozen", True, create=True), \
+                    patch.object(practice_host.sys, "executable", str(host_executable)):
+                host = PracticeHost.launch(
+                    SESSION_ID, "dry", 0, popen_factory=factory,
+                    api=FakeWindowApi(pid=process.pid),
+                )
+            self.addCleanup(host.stop)
+
+            self.assertEqual(
+                captured["command"], [str(child_executable), "--practice-child"]
+            )
+            self.assertEqual(captured["kwargs"]["cwd"], str(bundle))
+            self.assertNotIn("-I", captured["command"])
+            self.assertNotIn("-B", captured["command"])
+            self.assertIs(captured["kwargs"]["shell"], False)
+            self.assertIs(captured["kwargs"]["close_fds"], True)
+            self.assertEqual(set(captured["kwargs"]["env"]), {"SystemRoot", "WINDIR"})
+
+    def test_frozen_launch_refuses_missing_child_without_python_fallback(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            bundle = Path(temporary)
+            host_executable = bundle / "ShadowPlayer.exe"
+            host_executable.write_bytes(b"fake host")
+            calls = []
+            with patch.object(practice_host.sys, "frozen", True, create=True), \
+                    patch.object(practice_host.sys, "executable", str(host_executable)):
+                with self.assertRaises(PracticeHostError):
+                    PracticeHost.launch(
+                        SESSION_ID, "dry", 0,
+                        popen_factory=lambda *args, **kwargs: calls.append((args, kwargs)),
+                        api=FakeWindowApi(),
+                    )
+            self.assertEqual(calls, [])
+
+            child_executable = bundle / "ShadowPlayerPractice.exe"
+            child_executable.write_bytes(b"fake child")
+            wrong_host = bundle / "Renamed.exe"
+            wrong_host.write_bytes(b"wrong host")
+            with patch.object(practice_host.sys, "frozen", True, create=True), \
+                    patch.object(practice_host.sys, "executable", str(wrong_host)):
+                with self.assertRaises(PracticeHostError):
+                    PracticeHost._child_launch_target()
 
     def test_steps_are_ordered_bounded_and_finish_exactly_after_eighteen(self):
         host, process, _api, _captured = self.make_host()

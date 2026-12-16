@@ -12,18 +12,59 @@ import os
 from pathlib import Path
 import re
 import stat
+import sys
 import uuid
 
 from shadowplayer_worker.privacy.verified_storage import write_verified_exclusive
 
 
-NOTICE_VERSION = "2026-12-13-r1"
-NOTICE_LAST_UPDATED = "2026-12-13"
-DEVELOPMENT_BUILD_LABEL = "Windows Python development snapshot — 2026-12-13; working tree based on 5f0e2f9"
-PUBLISHED_PREVIEW_LABEL = "Separate published preview: C# UI-only version 0.0.1.0; page navigation only."
+NOTICE_VERSION = "2026-12-16-r1"
+NOTICE_LAST_UPDATED = "2026-12-16"
+PRODUCT_VERSION_LABEL = "ShadowPlayer 1.0.0 Public Beta"
+DEVELOPMENT_BUILD_LABEL = "Development build from source checkout"
+ACCEPTANCE_BUILD_LABEL = "Acceptance build"
+BUILD_SOURCE_UNVERIFIED_LABEL = "Build source not verified"
+BUILD_COMMIT_RELATIVE_PATH = Path("assets") / "build-commit.txt"
+BUILD_COMMIT_MAX_READ = 42
 NOTICE_ACCEPTANCE_RELATIVE_PATH = Path("ShadowPlayer") / "notice-acceptance.json"
 NOTICE_ACCEPTANCE_MAX_BYTES = 256
 _NOTICE_VERSION_PATTERN = re.compile(r"\d{4}-\d{2}-\d{2}(?:-r[1-9]\d*)?\Z")
+_BUILD_COMMIT_PATTERN = re.compile(rb"[0-9a-f]{40}\n\Z")
+
+
+def read_packaged_build_commit() -> str | None:
+    """Read only the fixed, bounded build marker from a frozen application."""
+    if not getattr(sys, "frozen", False):
+        return None
+    try:
+        package_dir = Path(__file__).resolve().parents[1]
+        asset_dir = package_dir / BUILD_COMMIT_RELATIVE_PATH.parent
+        marker = package_dir / BUILD_COMMIT_RELATIVE_PATH
+        asset_info = asset_dir.lstat()
+        marker_info = marker.lstat()
+        reparse_flag = 0x400
+        if (not stat.S_ISDIR(asset_info.st_mode)
+                or getattr(asset_info, "st_file_attributes", 0) & reparse_flag
+                or not stat.S_ISREG(marker_info.st_mode)
+                or getattr(marker_info, "st_file_attributes", 0) & reparse_flag):
+            return None
+        with marker.open("rb") as stream:
+            payload = stream.read(BUILD_COMMIT_MAX_READ)
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if not _BUILD_COMMIT_PATTERN.fullmatch(payload):
+        return None
+    return payload[:-1].decode("ascii")
+
+
+def build_identity_label() -> str:
+    """Return a conservative build label without consulting external state."""
+    if not getattr(sys, "frozen", False):
+        return f"{DEVELOPMENT_BUILD_LABEL} · {BUILD_SOURCE_UNVERIFIED_LABEL}"
+    commit = read_packaged_build_commit()
+    if commit is None:
+        return f"{ACCEPTANCE_BUILD_LABEL} · {BUILD_SOURCE_UNVERIFIED_LABEL}"
+    return f"{ACCEPTANCE_BUILD_LABEL} · source commit {commit}"
 
 LEGAL_LINKS = (
     ("Terms of use", "https://kingsleyhk0323.github.io/ShadowPlayer/legal.html#app-terms"),
@@ -39,28 +80,29 @@ DEPENDENCY_LINKS = (
     ("PolyForm Noncommercial License 1.0.0", "https://polyformproject.org/licenses/noncommercial/1.0.0"),
 )
 
-NOTICE_BODY = """ShadowPlayer Windows Python development application
+NOTICE_BODY = """{PRODUCT_VERSION_LABEL}
 Notice version: {NOTICE_VERSION} · Last updated: {NOTICE_LAST_UPDATED}
-Build: {DEVELOPMENT_BUILD_LABEL}
-The separate published C# UI-only preview is version 0.0.1.0 and provides page navigation only.
+Build: {BUILD_IDENTITY_LABEL}
 
 By checking “I have read and agree to the linked terms and privacy notice”, you may continue. The box starts unchecked. Continue stays disabled until checked. Cancel, Escape, or closing this window exits without opening the six-page app. The optional “Remember this decision on this device” box is separate and starts unchecked.
 
 ABOUT, LICENSE, AND CONTACT
-© 2026 Kingsley. All rights reserved. Source code is available under the PolyForm Noncommercial License 1.0.0. This Windows development prototype has no account registration, subscription, or in-app purchase. It does not select a governing law or court. There is no ShadowPlayer account profile, and the app does not request location or collect device identifiers. Window titles and process IDs appear only in the in-memory target list after you choose to open Game Monitor or refresh it. No company or Data Protection Officer is represented. Contact Kingsley at kingsleygithub@outlook.com; GitHub: KingsleyHK0323. For accessibility feedback, include “Accessibility” in the subject. For copyright or infringement reports, email the same address with the work, the material and location at issue, your contact details, and the requested action; reports are reviewed by the maintainer. Do not send passwords, API keys, identity documents, or unrelated personal data.
+© 2026 Kingsley. All rights reserved. Source code is available under the PolyForm Noncommercial License 1.0.0. This Windows development prototype has no account registration, subscription, or in-app purchase. It does not select a governing law or court. There is no ShadowPlayer account profile, and the app does not request location or collect device identifiers. Window titles and process IDs are read only after you choose to open Game Monitor or refresh its target list, and that list remains in memory. A one-time selected-window direction prompt may show a printable, whitespace-trimmed title shortened to 80 characters. Window identity and the requested direction are used only in memory to validate the action. The confirmation prompt is not included in learning examples or learning ZIPs. No company or Data Protection Officer is represented. Contact Kingsley at kingsleygithub@outlook.com; GitHub: KingsleyHK0323. For accessibility feedback, include “Accessibility” in the subject. For copyright or infringement reports, email the same address with the work, the material and location at issue, your contact details, and the requested action; reports are reviewed by the maintainer. Do not send passwords, API keys, identity documents, or unrelated personal data.
 
 LOCAL CAPTURE AND LEARNING
 The app does not enumerate windows until you open Game Monitor or choose Refresh. It lists visible window titles and process IDs in memory. If you explicitly allow a window, the app captures only that window’s client area with PrintWindow, at up to four frames per second when you start preview; it does not fall back to desktop capture. The current frame and crop remain in memory while needed for preview or a one-shot AI review, and are cleared when you choose Stop and revoke, change source/scope, lose app focus, leave the monitor/AI pages, or close the app. On supported display configurations, you can instead explicitly select one screen rectangle; anything visible inside it, including overlapping windows, may be included. The selected image is retained in memory for that session and is not automatically saved.
 
 You can draw black exclusion masks over the selected preview. Mask pixels replace the retained image itself; the unmasked image is closed and cannot be restored. Continuous preview applies its fixed selection and masks before each image enters the UI queue. A masked image cannot be cropped again. Removing masks requires stopping and re-selecting the source, which clears the old image first. Read-only comparisons may keep one previous masked image in memory as a local baseline. This baseline is not sent to a provider and is cleared when you stop and revoke or change the selected scope, lose focus, leave the monitor/AI pages, or close the app.
 
-Signal Catch Teach records elapsed time, relative game positions, and the action values you explicitly provide. A learning ZIP is written only when you choose an export location. It contains model/training numbers and quality counts, not screenshots, raw pointer paths, API keys, device names, or hardware identifiers. Selected keyboard, pointer, touch, pen, and WinMM inputs are processed locally for the in-app canvas only; no global input listener is installed. Input mappings remain in memory for the app session. Stopping Teach or losing canvas focus releases active inputs and clears transient readings.
+Signal Catch Teach records elapsed time, relative game positions, the label you confirm, and any action value and input source you explicitly provide. Visual examples store bounded luminance and chroma grids, aspect ratio, mean luminance, contrast, example and label IDs, confirmed labels, relative time, segment, normalized region, input source, and optional action. They do not store source-frame pixels. Numeric examples store sample IDs, dx/dy observations, action values, source categories, and available relative order and segment. A missing action remains unknown and distinct from an observed 0.0 action. A learning ZIP is written only when you choose an export location. Optional v8 review fields add only the original round-completion state (complete, incomplete, or unknown) and reviewed AI mode (local, cloud, or unknown) for selected rows. Those review fields do not add provider names, review reasons, raw events, images, file paths, or permissions. The fixed on-screen Imitate pane presents each bounded direction as one attempt. Before a user-started session, the app explicitly hands foreground focus to its own canvas. A direction attempt does not prove that a game received or followed it. Selected keyboard, pointer, touch, pen, and WinMM inputs are processed locally for the in-app canvas only; no global input listener is installed. Input mappings remain in memory for the app session. Stopping Teach or losing canvas focus releases active inputs and clears transient readings.
+
+Selected-window action is separate from Signal Catch and screen-rectangle review. With a currently selected, authorized window and a current paused window frame, you can choose one of the four visible directions or review a keyboard suggestion backed by at least two supported demonstrations. Each action requires a separate confirmation. The app then revokes existing capture and AI access, asks Windows to give foreground focus to the selected window, checks the same window and its uncovered area again, and tries one fixed key-down/key-up pair. This path is unavailable for a selected screen rectangle and requires an authorized target window. Windows or the game may ignore the messages. The app cannot confirm that a game acted on them, does not retry, and does not restart capture or AI access.
 
 LOCAL FILES AND RETENTION
 Learning Data can read or edit local folders and files you select, including folders outside the app directory. Export destinations are local paths you choose and may also be outside the workspace. Recoverable edit backups and trash are kept inside the selected workspace under .shadowplayer-backups and .shadowplayer-trash. Delete moves items to recoverable trash; it does not permanently delete them. Use the visible restore controls or manage your own files. Exported ZIPs and JSON logs remain at the paths you choose until you remove them. A monitor/review log can include local timestamps, status text, selected-scope coordinates, provider/model names, and user- or AI-authored review reasons. Inspect an export before sharing it. The app does not claim a fixed retention period for user-created files. Recent learning-project metadata (up to ten local ZIP paths, file names, sample counts, and update dates) is saved in %LOCALAPPDATA%/ShadowPlayer/app-preferences.json only when the separate preference-storage setting is enabled. Without that preference, recent metadata is session-only. The startup notice decision is separate and stores only its version in %LOCALAPPDATA%/ShadowPlayer/notice-acceptance.json when you separately opt in to remembering it. The Settings page can clear that decision without deleting your projects or changing app preferences.
 
 OPTIONAL AI AND DATA SHARING
-AI is offline and unconfigured by default, and every request requires its own on-screen confirmation. You may configure local Ollama or a cloud provider: DeepSeek, Anthropic, OpenAI, OpenRouter, Kimi (Moonshot), or Ollama Cloud. A custom OpenAI-compatible endpoint is also available and may be remote. A text request sends the displayed numeric dx/dy observation and request instructions only; it does not send an image, OCR text, UI events, or input history. Signal Catch vision mode sends one selected 480×300 image after applying black masks, plus numeric dx/dy. The separate read-only selected-region mode sends one prepared masked image (up to 8,192 pixels per side, 16 million pixels and 2 MiB PNG) with reading instructions; it does not send Signal Catch offsets, filenames, window titles, app events, or input history, and it requests no action suggestion. The model may miss or misread visible content; this is not a guarantee of complete OCR or interface understanding. A fresh image-review checkbox and explicit confirmation are required for each vision request. Local masked-frame comparisons are not included in the request. A cloud API key is held in memory for the session and sent in the provider’s authentication header only for the request; it is not written to preferences, logs, or learning ZIPs. Changing providers clears the previous key and result. The app does not automatically switch providers or models. Cloud providers and any remote custom endpoint receive the data you confirm, apply their own retention and processing terms, and may process it outside your country. Check their policies and pricing before sending. Local Ollama uses a loopback endpoint; Ollama Cloud is a cloud service.
+AI is offline and unconfigured by default, and every request requires its own on-screen confirmation. You may configure local Ollama or a cloud provider: DeepSeek, Anthropic, OpenAI, OpenRouter, Kimi (Moonshot), or Ollama Cloud. A custom OpenAI-compatible endpoint is also available and may be remote. A text request sends the displayed numeric dx/dy observation and request instructions only; it does not send an image, OCR text, UI events, or input history. Historical review is limited to an explicitly selected local Ollama text model. It receives the selected row's dx/dy values and review instructions, not the recorded action, sample ID, timestamp, file path, or adoption reason. Its response is a suggestion for manual review and does not operate a game. Signal Catch vision mode sends one selected 480×300 image after applying black masks, plus numeric dx/dy. The separate read-only selected-region mode sends one prepared masked image (up to 8,192 pixels per side, 16 million pixels and 2 MiB PNG) with reading instructions; it does not send Signal Catch offsets, filenames, window titles, app events, or input history, and it requests no action suggestion. The model may miss or misread visible content; this is not a guarantee of complete OCR or interface understanding. A fresh image-review checkbox and explicit confirmation are required for each vision request. Local masked-frame comparisons are not included in the request. A cloud API key is held in memory for the session and sent in the provider’s authentication header only for the request; it is not written to preferences, logs, or learning ZIPs. Changing providers clears the previous key and result. The app does not automatically switch providers or models. Cloud providers and any remote custom endpoint receive the data you confirm, apply their own retention and processing terms, and may process it outside your country. Check their policies and pricing before sending. Local Ollama uses a loopback endpoint; Ollama Cloud is a cloud service.
 
 THIRD-PARTY SOFTWARE AND RIGHTS
 The six-page interface uses the Python standard library, Tcl/Tk, and Pillow for image operations. Optional Playwright is used by separate worker/adapter commands and is not loaded by this six-page app. No analytics, advertising, payment, or push-notification SDK is integrated into this app. Use the dependency/license links below for current license information. You can inspect, edit, export, move to recoverable trash, and restore local learning data in Learning Data. Send requests to access, correct, export, or delete information you have provided to Kingsley at kingsleygithub@outlook.com; local files and exports can also be managed directly from their saved locations. Select a link to view the Windows app terms, privacy practices, copyright, or accessibility information in your browser.
@@ -313,8 +355,8 @@ def build_disclosure_text(current_year: int) -> str:
     """Return the local disclosure with the current copyright year."""
     if type(current_year) is not int or not 2000 <= current_year <= 9999:
         raise ValueError("Invalid copyright year")
-    return NOTICE_BODY.replace("{NOTICE_VERSION}", NOTICE_VERSION).replace(
-        "{NOTICE_LAST_UPDATED}", NOTICE_LAST_UPDATED,
-    ).replace("{DEVELOPMENT_BUILD_LABEL}", DEVELOPMENT_BUILD_LABEL).replace(
-        "© 2026 Kingsley", f"© {current_year} Kingsley",
-    )
+    return NOTICE_BODY.replace("{PRODUCT_VERSION_LABEL}", PRODUCT_VERSION_LABEL).replace(
+        "{NOTICE_VERSION}", NOTICE_VERSION,
+    ).replace("{NOTICE_LAST_UPDATED}", NOTICE_LAST_UPDATED).replace(
+        "{BUILD_IDENTITY_LABEL}", build_identity_label(),
+    ).replace("© 2026 Kingsley", f"© {current_year} Kingsley")

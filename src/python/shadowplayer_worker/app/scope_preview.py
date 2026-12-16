@@ -11,7 +11,7 @@ import ctypes as ct
 from ctypes import wintypes as wt
 from contextlib import contextmanager
 from copy import deepcopy
-from dataclasses import dataclass, fields, is_dataclass, replace
+from dataclasses import dataclass, field, fields, is_dataclass, replace
 from datetime import datetime
 from functools import wraps
 import hashlib
@@ -1038,6 +1038,7 @@ class PreviewCaptureStamp:
 
     wall_time: str
     elapsed_ms: int
+    captured_at_monotonic: float | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -1077,9 +1078,98 @@ def make_preview_capture_stamp(scope_origin, captured_at, wall_time):
     if type(wall_time) is not str or not wall_time:
         raise ValueError("Capture wall time must be a non-empty string")
     return PreviewCaptureStamp(
-        wall_time, relative_capture_milliseconds(scope_origin, captured_at),
+        wall_time, relative_capture_milliseconds(scope_origin, captured_at), captured_at,
     )
 
+
+
+def keyboard_direction_suggestion_from_prediction(prediction, token, current_token, selected_source):
+    """Translate one exact supported keyboard prediction for the one-step gate."""
+    try:
+        from shadowplayer_worker.teaching.visual_teaching import VisualPrediction
+        from shadowplayer_worker.app.window_action_ui import KeyboardDirectionSuggestion
+    except ImportError:
+        return None
+    if (type(prediction) is not VisualPrediction or type(token) is not object
+            or token is not current_token or type(selected_source) is not str
+            or selected_source != "keyboard"):
+        return None
+    if (type(prediction.status) is not str or prediction.status != "supported"
+            or type(prediction.action_source) is not str or prediction.action_source != "keyboard"
+            or type(prediction.action_reason) is not str or prediction.action_reason != "supported"
+            or type(prediction.action_support_count) is not int
+            or prediction.action_support_count < 2
+            or type(prediction.action) not in (int, float)
+            or not isfinite(prediction.action)):
+        return None
+    if prediction.action == -1:
+        action = -1
+    elif prediction.action == 1:
+        action = 1
+    else:
+        return None
+    return KeyboardDirectionSuggestion(
+        status="supported", action_source="keyboard", action_reason="supported",
+        action_support_count=prediction.action_support_count, action=action, token=token,
+    )
+
+
+def build_selected_window_action_context(
+    target, frame, source_rect, source_size, masks, *,
+    scope_generation, frame_id, captured_at, direction, application_pid=None,
+):
+    """Bind one paused masked frame to a verified selected-window direction context."""
+    from shadowplayer_worker.devices.window_action import (
+        Direction, WindowActionContext, WindowIdentitySnapshot,
+    )
+    if type(target) is not Target or frame is None:
+        raise ValueError("A retained selected-window frame is required")
+    frame_size = getattr(frame, "size", None)
+    if (type(frame_size) is not tuple or len(frame_size) != 2
+            or any(type(value) is not int or value <= 0 for value in frame_size)
+            or frame_size[0] > 8192 or frame_size[1] > 8192
+            or frame_size[0] * frame_size[1] > 16_777_216):
+        raise ValueError("The retained frame size is invalid")
+    if (type(source_rect) is not tuple or len(source_rect) != 4
+            or any(type(value) is not int for value in source_rect)
+            or type(source_size) is not tuple or len(source_size) != 2
+            or any(type(value) is not int for value in source_size)):
+        raise ValueError("The selected frame bounds do not match the retained image")
+    left, top, right, bottom = source_rect
+    client_size = getattr(target, "size", None)
+    if (type(client_size) is not tuple or len(client_size) != 2
+            or any(type(value) is not int or value <= 0 for value in client_size)
+            or source_size != client_size
+            or not (0 <= left < right <= client_size[0]
+                    and 0 <= top < bottom <= client_size[1])
+            or (right - left, bottom - top) != frame_size):
+        raise ValueError("The selected frame is outside the current client area")
+    if type(masks) not in (tuple, list) or len(masks) > 64:
+        raise ValueError("The selected frame masks are invalid")
+    translated = []
+    for mask in masks:
+        if (type(mask) not in (tuple, list) or len(mask) != 4
+                or any(type(value) is not int for value in mask)):
+            raise ValueError("A selected frame mask has invalid bounds")
+        x1, y1, x2, y2 = mask
+        if not (0 <= x1 < x2 <= frame_size[0] and 0 <= y1 < y2 <= frame_size[1]):
+            raise ValueError("A selected frame mask is outside the retained image")
+        translated.append((left + x1, top + y1, left + x2, top + y2))
+    if (type(scope_generation) is not int or not 0 < scope_generation < 2**63
+            or type(frame_id) is not int or not 0 < frame_id < 2**63
+            or type(captured_at) not in (int, float)
+            or not isfinite(captured_at) or captured_at < 0
+            or type(direction) is not Direction):
+        raise ValueError("The selected frame action metadata is invalid")
+    if application_pid is None:
+        application_pid = os.getpid()
+    identity = WindowIdentitySnapshot.from_selected_target(target)
+    return WindowActionContext(
+        target=identity, application_pid=application_pid,
+        source_rect=source_rect, masks=tuple(translated),
+        scope_generation=scope_generation, frame_id=frame_id,
+        direction=direction, captured_at=captured_at,
+    )
 
 def _pixel_union_area(rectangles):
     """Return the exact integer area covered by a bounded set of rectangles."""
@@ -4170,9 +4260,113 @@ def publish_preview_failure(results, lock, token, stop_event, reason, generation
         return True
 
 
+def _format_scope_scene_review(result, scene_review):
+    """Format category evidence for one already-verified scope-reading frame."""
+    events = getattr(result, "events", None)
+    located = getattr(scene_review, "located", None)
+    needs_review = getattr(scene_review, "needs_review", None)
+    unreported = getattr(scene_review, "unreported_kinds", None)
+    verification = getattr(scene_review, "verification", None)
+    if (type(events) is not tuple or type(located) is not tuple
+            or type(needs_review) is not tuple or type(unreported) is not tuple
+            or verification is None):
+        raise ValueError("The scope-reading category review is invalid")
+
+    category_labels = {
+        "icon": "Icon", "character": "Character", "object": "Object",
+        "terrain": "Terrain", "interface": "Interface", "objective": "Objective",
+        "dialogue": "Dialogue", "menu": "Menu", "status_bar": "Status bar",
+        "event": "Event", "unknown": "Unknown",
+    }
+    reason_labels = {
+        "blank-content": "The name or meaning is blank.",
+        "low-confidence": "Model-reported confidence is below 0.75.",
+        "unknown-category": "The category is unknown.",
+        "numeric-conflict": "A same-field numeric conflict blocks positive review.",
+        "numeric-conflict-blocks-positive-review":
+            "A same-field numeric conflict blocks positive review.",
+        "same-box-category-conflict":
+            "The same image region has conflicting categories and needs manual review.",
+    }
+
+    def format_item(item, *, require_sufficient_evidence):
+        index = getattr(item, "index", None)
+        kind = getattr(item, "scene_kind", None)
+        box = getattr(item, "source_box", None)
+        confidence = getattr(item, "confidence", None)
+        reasons = tuple(getattr(item, "reasons", ()) or ())
+        if (type(index) is not int or not 0 <= index < len(events)
+                or type(kind) is not str or kind not in category_labels
+                or getattr(events[index], "scene_kind", "unknown") != kind
+                or type(box) is not tuple or len(box) != 4
+                or any(type(value) is not int for value in box)
+                or box[0] >= box[2] or box[1] >= box[3]
+                or type(confidence) not in (int, float) or not isfinite(confidence)
+                or not 0.0 <= confidence <= 1.0
+                or require_sufficient_evidence and (
+                    kind == "unknown" or confidence < 0.75 or reasons
+                )):
+            raise ValueError("The scope-reading category evidence is invalid")
+        event = events[index]
+        confidence_text = _model_confidence_text(confidence)
+        prefix = (
+            f"{category_labels[kind]} · {_safe_visual_display_text(event.name)} · "
+            f"{_safe_visual_display_text(event.meaning)} · crop pixels {box} · "
+            f"model-reported confidence {confidence_text}"
+        )
+        return prefix
+
+    conflicts = tuple(getattr(verification, "conflicts", ()) or ())
+    lines = [
+        "\nSCENE CATEGORY REVIEW",
+        "This review describes only the confirmed frame. Event order is not a sequence across time.",
+        "Model-reported confidence is not calibrated. Frame coverage does not measure understanding.",
+    ]
+    if conflicts:
+        lines.append("A same-field numeric conflict blocks all positive scene classifications.")
+
+    lines.append("Located with sufficient evidence at confidence 0.75 or higher:")
+    positive_items = () if conflicts else located
+    if positive_items:
+        lines.extend(
+            f"• {format_item(item, require_sufficient_evidence=True)}"
+            for item in positive_items
+        )
+    else:
+        lines.append("None for this frame.")
+
+    lines.append("Needs manual review:")
+    if needs_review:
+        for item in needs_review:
+            reasons = tuple(getattr(item, "reasons", ()) or ())
+            message = " ".join(reason_labels.get(reason, "Manual review is required.")
+                               if type(reason) is str else "Manual review is required."
+                               for reason in reasons)
+            if not message:
+                message = "Manual review is required."
+            lines.append(
+                f"• {format_item(item, require_sufficient_evidence=False)} · {message}"
+            )
+    else:
+        lines.append("None for this frame.")
+
+    lines.append("Categories not reported by this response:")
+    if unreported:
+        if any(type(kind) is not str or kind not in category_labels or kind == "unknown"
+               for kind in unreported):
+            raise ValueError("The scope-reading category summary is invalid")
+        labels = ", ".join(category_labels[kind] for kind in unreported)
+        lines.append(f"• {labels}")
+    else:
+        lines.append("None.")
+    lines.append("Unreported categories may still be present. Their absence was not checked.")
+    return "\n".join(lines)
+
+
 def format_ai_result(result, frame_timestamp=None, *, visual_verification=None,
                      source_size=None, png_size=None, frame_change_summary=None,
-                     authorized_source_rect=None, signal_evidence=None):
+                     authorized_source_rect=None, signal_evidence=None,
+                     scope_scene_review=None):
     """Format all returned visual text and events without implying image data in text-only mode."""
     lines = [f"Captured source-frame time: {frame_timestamp or 'unknown local time'}."]
     modality = getattr(result, "modality", "vision")
@@ -4223,6 +4417,8 @@ def format_ai_result(result, frame_timestamp=None, *, visual_verification=None,
                 )
         else:
             lines.append("UI events: none returned.")
+        if modality == "scope_reading" and scope_scene_review is not None:
+            lines.extend(_format_scope_scene_review(result, scope_scene_review).splitlines())
 
     suggestion = getattr(result, "suggestion", None) if modality != "scope_reading" else None
     if modality == "text":
@@ -4745,6 +4941,11 @@ def main(argv=None, *, _dpi_context_active=False):
         format_comparison_package_preview, format_comparison_report,
         summarize_comparison_dataset,
     )
+    from shadowplayer_worker.app.source_imitation_ui import (
+        SOURCE_LABELS, SourceImitationSession, format_source_policy_preview,
+        make_source_policy_binding, prepare_source_policy_preview,
+        source_policy_status_text,
+    )
     from shadowplayer_worker.providers.historical_review import (
         HISTORICAL_REVIEW_PURPOSE, HistoricalRequestPermit,
         HistoricalRequestSnapshot, HistoricalReviewPlan, HistoricalWaitSelection,
@@ -4756,7 +4957,8 @@ def main(argv=None, *, _dpi_context_active=False):
     from shadowplayer_worker.perception.scope_reading import (
         NumericReadingSession, ScopeMaskIntersectionError, StaleNumericReading,
         format_numeric_reading_history,
-        prepare_masked_png, summarize_frame_changes, verify_scope_reading, verify_signal_review_evidence,
+        prepare_masked_png, review_scope_reading_scene, summarize_frame_changes,
+        verify_scope_reading, verify_signal_review_evidence,
     )
     from shadowplayer_worker.perception.bar_measurement import (
         BarRefusal, calibrate as calibrate_bar,
@@ -4771,10 +4973,13 @@ def main(argv=None, *, _dpi_context_active=False):
         VisualTeachingFrameLedger, VisualTeachingProject,
         format_visual_prediction, resolve_visual_action,
     )
-    from shadowplayer_worker.teaching.visual_teaching import MIN_PREDICTION_SUPPORT, visual_examples_to_dict
+    from shadowplayer_worker.teaching.visual_teaching import MIN_PREDICTION_SUPPORT, VisualPrediction, visual_examples_to_dict
     from shadowplayer_worker.teaching.visual_teaching_session import group_visual_examples
     from shadowplayer_worker.teaching.visual_teaching_session import validate_confirmed_label
     from shadowplayer_worker.app import visual_frame_search_ui as frame_search_ui
+    from shadowplayer_worker.app.window_action_ui import OneDirectionActionPanel
+    from shadowplayer_worker.devices.window_action import Direction, WindowActionGate
+    from shadowplayer_worker.devices.window_action_win32 import Win32WindowActionAdapter
     from shadowplayer_worker.practice.visual_play import main as create_embedded_play
     from shadowplayer_worker.privacy.privacy_notice import (
         LEGAL_LINKS, NOTICE_LAST_UPDATED, NOTICE_VERSION, complete_notice_decision,
@@ -4963,7 +5168,7 @@ def main(argv=None, *, _dpi_context_active=False):
     home_capability_card.pack(fill="x", pady=4)
     ttk.Label(home_capability_card, text="SELECTED-WINDOW PREVIEW", style="Section.TLabel").pack(anchor="w")
     ttk.Label(home_capability_card,
-              text="Authorize one window before preview. Focus loss stops capture; no external input is sent.",
+              text="Authorize one window before preview. A single direction may be attempted for this window only after separate confirmation.",
               wraplength=650, justify="left").pack(anchor="w", pady=(4, 0))
     home_learning_card = ttk.Frame(home_body, style="Raised.TFrame", padding=12)
     home_learning_card.pack(fill="x", pady=4)
@@ -5108,6 +5313,17 @@ def main(argv=None, *, _dpi_context_active=False):
     visual_project_var = tk.StringVar(master=root, value="Visual project 1")
     visual_prediction_text = tk.StringVar(master=root, value="No visual prediction. Select an authorized region.")
     visual_prediction_token = None
+    visual_prediction = None
+    visual_prediction_binding = None
+    one_direction_action_panel = None
+    one_direction_focus_handoff = [False]
+    one_direction_clear_message = [None]
+    one_direction_clear_result = [None]
+    one_direction_buttons = {}
+    one_direction_keyboard_button = None
+    one_direction_status = tk.StringVar(
+        master=root, value="Authorize a window and pause a current frame before choosing a direction."
+    )
     visual_project_status = tk.StringVar(master=root, value="No visual examples recorded.")
     visual_region_status = tk.StringVar(master=root, value="No visual region selected.")
     screen_review_status = tk.StringVar(
@@ -5138,6 +5354,7 @@ def main(argv=None, *, _dpi_context_active=False):
     visual_scope_generation = 0
     visual_scope_time_origin = None
     visual_frame_captured_at_ms = None
+    visual_frame_captured_at_monotonic = None
     visual_scope_revision = 0
     visual_frame_id = 0
     visual_region_frame_id = None
@@ -5198,7 +5415,7 @@ def main(argv=None, *, _dpi_context_active=False):
     ttk.Label(center_header, text="Game Monitor", style="Title.TLabel").pack(side="left", anchor="w")
     live_badge = tk.StringVar(value="●  PREVIEW STOPPED")
     ttk.Label(center_header, textvariable=live_badge, foreground="#E7BD70").pack(side="right", anchor="e")
-    ttk.Label(center, text="Selected-window observation · local scope · no external input control",
+    ttk.Label(center, text="Selected-window observation · one direction only after separate confirmation",
               style="Muted.TLabel").pack(anchor="w", pady=(2, 10))
     preview_toolbar = ttk.Frame(center, style="Panel.TFrame")
     preview_toolbar.pack(fill="x", pady=(0, 8))
@@ -5209,6 +5426,34 @@ def main(argv=None, *, _dpi_context_active=False):
     preview_pause_button.pack(side="left", padx=5)
     preview_stop_button = ttk.Button(preview_toolbar, text="Stop and revoke", command=lambda: clear())
     preview_stop_button.pack(side="left", padx=5)
+    one_direction_panel_frame = ttk.LabelFrame(
+        center, text="One-time selected-window direction", padding=7,
+    )
+    one_direction_panel_frame.pack(fill="x", pady=(0, 8))
+    ttk.Label(
+        one_direction_panel_frame,
+        text=("Each choice is one attempt for the selected window. "
+              "Capture and AI access stop before the attempt."),
+        wraplength=620, justify="left", style="Muted.TLabel",
+    ).pack(anchor="w", fill="x", pady=(0, 4))
+    one_direction_manual_row = ttk.Frame(one_direction_panel_frame)
+    one_direction_manual_row.pack(fill="x")
+    for direction_label in ("Up", "Down", "Left", "Right"):
+        one_direction_buttons[direction_label] = ttk.Button(
+            one_direction_manual_row, text=direction_label,
+            command=lambda value=direction_label: prepare_selected_window_direction(value),
+            state="disabled",
+        )
+        one_direction_buttons[direction_label].pack(side="left", expand=True, fill="x", padx=2)
+    one_direction_keyboard_button = ttk.Button(
+        one_direction_panel_frame, text="Use keyboard suggestion",
+        command=lambda: prepare_selected_window_direction("keyboard"), state="disabled",
+    )
+    one_direction_keyboard_button.pack(fill="x", pady=(4, 0))
+    ttk.Label(
+        one_direction_panel_frame, textvariable=one_direction_status,
+        wraplength=620, justify="left",
+    ).pack(anchor="w", fill="x", pady=(4, 0))
     local_change_panel = ttk.LabelFrame(
         center, text="Local-only frame comparison", padding=7,
     )
@@ -5922,6 +6167,14 @@ def main(argv=None, *, _dpi_context_active=False):
         "write", lambda *_args: numeric_selection_epoch.__setitem__(0, numeric_selection_epoch[0] + 1)
     )
     comparison_poll_after = None
+    source_imitation_session = SourceImitationSession()
+    source_policy_results = None
+    source_policy_worker_active = False
+    source_policy_worker_token = None
+    source_policy_poll_after = None
+    source_policy_worker_lock = Lock()
+    source_policy_worker_running = [False]
+    source_policy_transition_in_progress = [False]
     imitation_strategy = tk.StringVar(master=root, value="PlayStyle")
     practice_strategy_value = [imitation_strategy.get()]
     workspace_panel = None
@@ -6120,6 +6373,10 @@ def main(argv=None, *, _dpi_context_active=False):
     review_tree.bind(
         "<<TreeviewSelect>>",
         lambda _event: (
+            clear_source_policy(
+                "The selected holdout rows changed. Run a new current comparison before using a source policy.",
+                clear_binding=True,
+            ),
             numeric_selection_epoch.__setitem__(0, numeric_selection_epoch[0] + 1),
             clear_historical_candidate("The selected row changed. Review it again before using a suggestion."),
             numeric_selection_review_choice.set(False) if numeric_selection_review_choice.get() else None,
@@ -6324,28 +6581,280 @@ def main(argv=None, *, _dpi_context_active=False):
         lambda _event: (export_review_epoch.__setitem__(0, export_review_epoch[0] + 1),
                         update_visual_export_selection_status()),
     )
-    imitate_strategy_panel = ttk.Frame(feature_page_content["imitate"], style="Panel.TFrame")
+    imitate_layout = ttk.Frame(feature_page_content["imitate"], style="Shell.TFrame")
+    imitate_layout.pack(fill="both", expand=True)
+    imitate_layout.columnconfigure(0, weight=0, minsize=552)
+    imitate_layout.columnconfigure(1, weight=1, minsize=220)
+    imitate_layout.rowconfigure(0, weight=1)
+    imitate_game_scroll_host = ttk.Frame(
+        imitate_layout, style="Shell.TFrame", width=544,
+    )
+    imitate_game_scroll_host.grid(
+        row=0, column=0, sticky="nsew", padx=(0, 8),
+    )
+    imitate_game_scroll_host.grid_propagate(False)
+    imitate_game_scroll_host.columnconfigure(0, weight=1)
+    imitate_game_scroll_host.rowconfigure(0, weight=1)
+    imitate_game_canvas = tk.Canvas(
+        imitate_game_scroll_host, width=520, height=460,
+        highlightthickness=0, bd=0, takefocus=True,
+    )
+    imitate_game_canvas.grid(row=0, column=0, sticky="nsew")
+    imitate_game_vertical_scroll = ttk.Scrollbar(
+        imitate_game_scroll_host, orient="vertical",
+        command=imitate_game_canvas.yview,
+    )
+    imitate_game_vertical_scroll.grid(row=0, column=1, sticky="ns")
+    imitate_game_horizontal_scroll = ttk.Scrollbar(
+        imitate_game_scroll_host, orient="horizontal",
+        command=imitate_game_canvas.xview,
+    )
+    imitate_game_horizontal_scroll.grid(row=1, column=0, sticky="ew")
+    imitate_game_canvas.configure(
+        xscrollcommand=imitate_game_horizontal_scroll.set,
+        yscrollcommand=imitate_game_vertical_scroll.set,
+    )
+    imitate_game_host = ttk.Frame(imitate_game_canvas, style="Shell.TFrame")
+    imitate_game_window = imitate_game_canvas.create_window(
+        (0, 0), window=imitate_game_host, anchor="nw",
+    )
+
+    def update_imitate_game_scroll_region(_event=None):
+        bounds = imitate_game_canvas.bbox("all")
+        if bounds is not None:
+            width = max(imitate_game_canvas.winfo_width(), bounds[2])
+            height = max(imitate_game_canvas.winfo_height(), bounds[3])
+            imitate_game_canvas.configure(scrollregion=(0, 0, width, height))
+
+    def resize_imitate_game_viewport(event):
+        width = max(1, event.width)
+        wraplength = max(160, width - 48)
+        pending = list(imitate_game_host.winfo_children())
+        while pending:
+            widget = pending.pop()
+            try:
+                if widget.winfo_class() in {"Label", "TLabel"}:
+                    widget.configure(wraplength=wraplength)
+                pending.extend(widget.winfo_children())
+            except tk.TclError:
+                continue
+        try:
+            imitate_game_host.update_idletasks()
+            content_width = max(width, imitate_game_host.winfo_reqwidth())
+            imitate_game_canvas.itemconfigure(
+                imitate_game_window, width=content_width,
+            )
+        except tk.TclError:
+            return
+        update_imitate_game_scroll_region()
+
+    def reveal_imitate_game_focus(event):
+        try:
+            canvas_left = imitate_game_canvas.winfo_rootx()
+            canvas_top = imitate_game_canvas.winfo_rooty()
+            canvas_right = canvas_left + imitate_game_canvas.winfo_width()
+            canvas_bottom = canvas_top + imitate_game_canvas.winfo_height()
+            focused_left = event.widget.winfo_rootx()
+            focused_top = event.widget.winfo_rooty()
+            focused_right = focused_left + max(1, event.widget.winfo_width())
+            focused_bottom = focused_top + max(1, event.widget.winfo_height())
+            bounds = imitate_game_canvas.bbox("all")
+            if bounds is None:
+                return
+            total_width = max(1, bounds[2] - bounds[0])
+            total_height = max(1, bounds[3] - bounds[1])
+            current_x = imitate_game_canvas.xview()[0]
+            current_y = imitate_game_canvas.yview()[0]
+            if focused_left < canvas_left:
+                current_x -= (canvas_left - focused_left) / total_width
+            elif focused_right > canvas_right:
+                current_x += (focused_right - canvas_right) / total_width
+            if focused_top < canvas_top:
+                current_y -= (canvas_top - focused_top) / total_height
+            elif focused_bottom > canvas_bottom:
+                current_y += (focused_bottom - canvas_bottom) / total_height
+            imitate_game_canvas.xview_moveto(min(1.0, max(0.0, current_x)))
+            imitate_game_canvas.yview_moveto(min(1.0, max(0.0, current_y)))
+        except tk.TclError:
+            return
+
+    def bind_imitate_game_focus_widgets(widget):
+        try:
+            children = widget.winfo_children()
+        except tk.TclError:
+            return
+        for child in children:
+            try:
+                child.bind("<FocusIn>", reveal_imitate_game_focus, add="+")
+            except tk.TclError:
+                pass
+            bind_imitate_game_focus_widgets(child)
+
+    imitate_game_canvas.bind("<Configure>", resize_imitate_game_viewport)
+    imitate_game_host.bind("<Configure>", update_imitate_game_scroll_region)
+    source_policy_scroll_host = ttk.Frame(
+        imitate_layout, style="Shell.TFrame", width=220,
+    )
+    source_policy_scroll_host.grid(row=0, column=1, sticky="nsew", padx=(8, 0))
+    source_policy_scroll_host.grid_propagate(False)
+    source_policy_scroll_host.columnconfigure(0, weight=1)
+    source_policy_scroll_host.rowconfigure(0, weight=1)
+    source_policy_scroll_canvas = tk.Canvas(
+        source_policy_scroll_host, width=1, height=1,
+        highlightthickness=0, bd=0, takefocus=True,
+    )
+    source_policy_scroll_canvas.grid(row=0, column=0, sticky="nsew")
+    source_policy_scrollbar = ttk.Scrollbar(
+        source_policy_scroll_host, orient="vertical",
+        command=source_policy_scroll_canvas.yview,
+    )
+    source_policy_scrollbar.grid(row=0, column=1, sticky="ns")
+    source_policy_scroll_canvas.configure(yscrollcommand=source_policy_scrollbar.set)
+    source_policy_scroll_content = ttk.Frame(source_policy_scroll_canvas, style="Panel.TFrame")
+    source_policy_scroll_content.columnconfigure(0, weight=1)
+    source_policy_scroll_window = source_policy_scroll_canvas.create_window(
+        (0, 0), window=source_policy_scroll_content, anchor="nw",
+    )
+
+    def update_source_policy_scroll_region(_event=None):
+        bounds = source_policy_scroll_canvas.bbox("all")
+        if bounds is not None:
+            source_policy_scroll_canvas.configure(scrollregion=bounds)
+
+    def resize_source_policy_viewport(event):
+        width = max(1, event.width)
+        source_policy_scroll_canvas.itemconfigure(source_policy_scroll_window, width=width)
+        wraplength = max(160, width - 24)
+        for label in (
+                imitation_strategy_status_label,
+                source_policy_description_label,
+                source_policy_status_label):
+            label.configure(wraplength=wraplength)
+
+    def reveal_source_policy_focus(event):
+        try:
+            canvas_top = source_policy_scroll_canvas.winfo_rooty()
+            canvas_bottom = canvas_top + source_policy_scroll_canvas.winfo_height()
+            focused_top = event.widget.winfo_rooty()
+            focused_bottom = focused_top + max(1, event.widget.winfo_height())
+            bounds = source_policy_scroll_canvas.bbox("all")
+            total_height = max(1, bounds[3] - bounds[1]) if bounds is not None else 1
+            current_top = source_policy_scroll_canvas.yview()[0]
+            if focused_top < canvas_top:
+                current_top -= (canvas_top - focused_top) / total_height
+            elif focused_bottom > canvas_bottom:
+                current_top += (focused_bottom - canvas_bottom) / total_height
+            else:
+                return
+            source_policy_scroll_canvas.yview_moveto(min(1.0, max(0.0, current_top)))
+        except Exception:
+            pass
+
+    source_policy_scroll_canvas.bind("<Configure>", resize_source_policy_viewport)
+    source_policy_scroll_content.bind("<Configure>", update_source_policy_scroll_region)
+
+    imitate_strategy_panel = ttk.Frame(source_policy_scroll_content, style="Panel.TFrame")
     imitate_strategy_panel.pack(fill="x", pady=(0, 8))
     ttk.Label(imitate_strategy_panel, text="Selected local strategy", style="Section.TLabel").pack(anchor="w")
     strategy_buttons = ttk.Frame(imitate_strategy_panel, style="Panel.TFrame")
-    strategy_buttons.pack(anchor="w", pady=(3, 2))
+    strategy_buttons.pack(fill="x", pady=(3, 2))
+    strategy_buttons.columnconfigure(0, weight=1)
     playstyle_strategy_button = ttk.Radiobutton(
         strategy_buttons, text="PlayStyle (position model)", variable=imitation_strategy,
         value="PlayStyle", command=lambda: select_imitation_strategy("PlayStyle"),
     )
-    playstyle_strategy_button.pack(side="left", padx=(0, 10))
+    playstyle_strategy_button.grid(row=0, column=0, sticky="w", pady=1)
     temporal_strategy_button = ttk.Radiobutton(
         strategy_buttons, text="Temporal imitation (sequence model)", variable=imitation_strategy,
         value="Temporal", command=lambda: select_imitation_strategy("Temporal"),
         state="disabled",
     )
-    temporal_strategy_button.pack(side="left")
+    temporal_strategy_button.grid(row=1, column=0, sticky="w", pady=1)
     imitation_strategy_status = tk.StringVar(
         master=root,
         value="PlayStyle is selected. Temporal imitation is opt-in and needs a compatible discrete Teach set or v5 ZIP.",
     )
-    ttk.Label(imitate_strategy_panel, textvariable=imitation_strategy_status,
-              wraplength=1120, justify="left").pack(anchor="w", pady=(2, 0))
+    imitation_strategy_status_label = ttk.Label(
+        imitate_strategy_panel, textvariable=imitation_strategy_status,
+        wraplength=320, justify="left",
+    )
+    imitation_strategy_status_label.pack(anchor="w", pady=(2, 0))
+    source_policy_panel = ttk.Labelframe(
+        source_policy_scroll_content, text="Recorded input family", padding=8,
+    )
+    source_policy_panel.pack(fill="x", pady=(0, 8))
+    source_policy_description_label = ttk.Label(
+        source_policy_panel,
+        text=("Preview uses only completed manual Signal Catch rows from one recorded input family. "
+              "Keyboard actions are integers. Pointer and controller actions are recorded float values, "
+              "including an observed 0.0. These values do not identify a physical device. "
+              "Preview is local and sends no input."),
+        wraplength=320, justify="left",
+    )
+    source_policy_description_label.pack(anchor="w", pady=(0, 5))
+    source_policy_choice = tk.StringVar(master=root, value=SOURCE_LABELS["manual_keyboard"])
+    source_policy_family_row = ttk.Frame(source_policy_panel, style="Panel.TFrame")
+    source_policy_family_row.pack(fill="x", pady=(0, 3))
+    ttk.Label(source_policy_family_row, text="Input family").pack(anchor="w", pady=(0, 2))
+    source_policy_category = ttk.Combobox(
+        source_policy_family_row, textvariable=source_policy_choice,
+        values=tuple(SOURCE_LABELS.values()), state="readonly", width=27,
+    )
+    source_policy_category.pack(fill="x", padx=(0, 4))
+    source_policy_actions = ttk.Frame(source_policy_panel, style="Panel.TFrame")
+    source_policy_actions.pack(fill="x", pady=(0, 4))
+    source_policy_preview_button = ttk.Button(
+        source_policy_actions, text="Preview source policy",
+        command=lambda: start_source_policy_preview(), state="disabled",
+    )
+    source_policy_preview_button.pack(fill="x", pady=2)
+    source_policy_use_button = ttk.Button(
+        source_policy_actions, text="Use source policy\nfor Imitate",
+        command=lambda: activate_source_policy(), state="disabled",
+    )
+    source_policy_use_button.pack(fill="x", pady=2)
+    source_policy_stop_button = ttk.Button(
+        source_policy_actions, text="Stop using source\npolicy",
+        command=lambda: clear_source_policy(
+            "The source policy was stopped. The previously selected strategy is restored.",
+            clear_binding=False,
+        ), state="disabled",
+    )
+    source_policy_stop_button.pack(fill="x", pady=2)
+    source_policy_cancel_button = ttk.Button(
+        source_policy_actions, text="Cancel preview",
+        command=lambda: cancel_source_policy_preview(), state="disabled",
+    )
+    source_policy_cancel_button.pack(fill="x", pady=2)
+    source_policy_status = tk.StringVar(
+        master=root,
+        value=source_policy_status_text(),
+    )
+    source_policy_status_label = ttk.Label(
+        source_policy_panel, textvariable=source_policy_status,
+        wraplength=320, justify="left",
+    )
+    source_policy_status_label.pack(anchor="w", pady=(2, 4))
+    source_policy_report_frame = ttk.Frame(source_policy_panel, style="Panel.TFrame")
+    source_policy_report_frame.pack(fill="both", expand=True)
+    source_policy_report_frame.columnconfigure(0, weight=1)
+    source_policy_report_frame.rowconfigure(0, weight=1)
+    source_policy_report = tk.Text(
+        source_policy_report_frame, wrap="word", width=40, height=8,
+        state="disabled", takefocus=True,
+    )
+    source_policy_report_scroll = ttk.Scrollbar(
+        source_policy_report_frame, orient="vertical", command=source_policy_report.yview,
+    )
+    source_policy_report.configure(yscrollcommand=source_policy_report_scroll.set)
+    source_policy_report.grid(row=0, column=0, sticky="nsew")
+    source_policy_report_scroll.grid(row=0, column=1, sticky="ns")
+    for source_policy_focus_widget in (
+            playstyle_strategy_button, temporal_strategy_button, source_policy_category,
+            source_policy_preview_button, source_policy_use_button,
+            source_policy_stop_button, source_policy_cancel_button,
+            source_policy_report, source_policy_report_scroll, source_policy_scrollbar):
+        source_policy_focus_widget.bind("<FocusIn>", reveal_source_policy_focus, add="+")
     ttk.Label(learning_content, textvariable=status, wraplength=1160,
               justify="left").pack(anchor="w", pady=(8, 0))
     session = AnalysisSession()
@@ -7949,7 +8458,9 @@ def main(argv=None, *, _dpi_context_active=False):
 
     def update_monitor_buttons():
         has_target = target is not None and frame is not None
-        preview_start_button.configure(state="normal" if has_target and not preview_running else "disabled")
+        action_state = one_direction_action_panel.state() if one_direction_action_panel is not None else None
+        action_pending = action_state is not None and action_state.pending
+        preview_start_button.configure(state="normal" if has_target and not preview_running and not action_pending else "disabled")
         preview_pause_button.configure(state="normal" if preview_running else "disabled")
         preview_stop_button.configure(state="normal" if has_target or preview_running else "disabled")
         if preview_running:
@@ -7961,6 +8472,7 @@ def main(argv=None, *, _dpi_context_active=False):
         update_screen_review_controls()
         update_local_change_controls()
         update_bar_measurement_controls()
+        update_one_direction_controls()
 
     export_operation_active = [False]
 
@@ -8286,6 +8798,32 @@ def main(argv=None, *, _dpi_context_active=False):
             clear_historical_candidate(
                 "A completed comparison is ready. Select one unused completed manual direction to review."
             )
+            source_imitation_session.invalidate(clear_binding=True)
+            if selected_snapshot is not None:
+                try:
+                    source_binding = make_source_policy_binding(
+                        examples_snapshot,
+                        selected_snapshot,
+                        dataset,
+                        holdout_snapshot,
+                        model,
+                        base_strategy=imitation_strategy.get(),
+                        examples_digest=typed_export_state_digest(tuple(examples_snapshot)),
+                        model_digest=typed_export_state_digest(rows),
+                    )
+                    source_imitation_session.bind_current_comparison(source_binding)
+                    source_policy_status.set(
+                        "The current comparison is ready. Choose one recorded input family on Imitate to preview it."
+                    )
+                except (ValueError, TypeError, RuntimeError, MemoryError):
+                    source_imitation_session.invalidate(clear_binding=True)
+                    source_policy_status.set(source_policy_status_text(
+                        "The current comparison could not authorize a source preview."
+                    ))
+            else:
+                source_policy_status.set(source_policy_status_text(
+                    "Saved comparison data cannot authorize a source preview."
+                ))
         except Exception:
             clear_historical_session(
                 "The active trained rows could not be matched to the completed comparison. Compare again.",
@@ -8300,6 +8838,10 @@ def main(argv=None, *, _dpi_context_active=False):
             comparison_status_hint.set("A comparison is already running. No second calculation was started.")
             return False
         invalidate_comparison_view()
+        clear_source_policy(
+            "A new comparison is starting. Run it again before using a source policy.",
+            clear_binding=True,
+        )
         clear_historical_session(
             "A new comparison is starting. Historical review must use its completed holdout.",
             clear_binding=True,
@@ -8826,7 +9368,7 @@ def main(argv=None, *, _dpi_context_active=False):
             try:
                 if not worker_request_is_current():
                     raise HistoricalReviewFailure(
-                        HistoricalReviewFailureCode.PRE_SEND_INVALID,
+                        HistoricalReviewFailureCode.PRE_SEND_STALE,
                     ) from None
 
                 def authorize_once():
@@ -9334,6 +9876,10 @@ def main(argv=None, *, _dpi_context_active=False):
         start_comparison_with_holdout(dataset, summary, "saved comparison data")
 
     def render_review_examples():
+        clear_source_policy(
+            "The learning rows changed. Run a new current comparison before using a source policy.",
+            clear_binding=True,
+        )
         if export_review_provenance.get():
             export_review_epoch[0] += 1
         invalidate_comparison_view()
@@ -9395,6 +9941,419 @@ def main(argv=None, *, _dpi_context_active=False):
             return temporal_runtime_policy or UnavailableTemporalPolicy()
         return model
 
+    def set_source_policy_report(text):
+        displayed = False
+        try:
+            source_policy_report.configure(state="normal")
+            source_policy_report.delete("1.0", "end")
+            if type(text) is str and text:
+                source_policy_report.insert("1.0", text)
+            displayed = True
+        except Exception:
+            displayed = False
+        finally:
+            try:
+                source_policy_report.configure(state="disabled")
+            except Exception:
+                displayed = False
+        return displayed
+
+    def source_policy_binding_is_current():
+        try:
+            binding = source_imitation_session.binding
+            if (binding is None
+                    or active_page not in ("learning_data", "imitate")
+                    or learning_tabs.select() != str(learning_content)
+                    or model is not binding.play_style
+                    or comparison_holdout_snapshot is not binding.export_holdout
+                    or tuple(review_tree.selection()) != binding.selected_ids
+                    or imitation_strategy.get() != binding.base_strategy
+                    or model is None or model.ready is not True
+                    or typed_export_state_digest(tuple(review_examples)) != binding.examples_digest):
+                return False
+            rows = learning_model_row_snapshot(model)
+            return (
+                typed_export_state_digest(rows) == binding.model_digest
+                and learning_export_rows_align(rows[1], rows[2], tuple(review_examples))
+            )
+        except Exception:
+            return False
+
+    def update_source_policy_controls():
+        binding_current = source_policy_binding_is_current()
+        worker_active = source_policy_worker_active
+        active = source_imitation_session.active_policy is not None
+        preview = source_imitation_session.preview
+        source_policy_preview_button.configure(
+            state="normal" if binding_current and not worker_active and not active else "disabled",
+        )
+        source_policy_use_button.configure(
+            state=("normal" if binding_current and not worker_active and not active
+                   and preview is not None and preview.binding is source_imitation_session.binding
+                   and preview.plan.ready and preview.comparison.status == "available"
+                   else "disabled"),
+        )
+        source_policy_stop_button.configure(state="normal" if active else "disabled")
+        source_policy_cancel_button.configure(state="normal" if worker_active else "disabled")
+        source_policy_category.configure(state="readonly" if not active else "disabled")
+
+    def source_policy_category_value():
+        label = source_policy_choice.get()
+        return next((category for category, text in SOURCE_LABELS.items() if text == label), None)
+
+    def retire_source_policy_request(worker_token=None):
+        nonlocal source_policy_worker_active, source_policy_worker_token
+        nonlocal source_policy_results, source_policy_poll_after
+        current_token = source_policy_worker_token
+        if current_token is None or (worker_token is not None and current_token is not worker_token):
+            return False
+        callback_id = source_policy_poll_after
+        source_policy_poll_after = None
+        source_policy_worker_active = False
+        source_policy_worker_token = None
+        source_policy_results = None
+        if callback_id is not None:
+            try:
+                root.after_cancel(callback_id)
+            except Exception:
+                pass
+        return True
+
+    def schedule_source_policy_poll(worker_token, worker_results):
+        nonlocal source_policy_poll_after
+        callback_id = [None]
+
+        def deliver():
+            nonlocal source_policy_poll_after
+            if (worker_token is not source_policy_worker_token
+                    or worker_results is not source_policy_results
+                    or source_policy_poll_after != callback_id[0]):
+                return
+            source_policy_poll_after = None
+            poll_source_policy_result(worker_token, worker_results)
+
+        try:
+            callback_id[0] = root.after(50, deliver)
+            source_policy_poll_after = callback_id[0]
+        except Exception:
+            if worker_token is not source_policy_worker_token:
+                return False
+            source_imitation_session.invalidate(clear_binding=False)
+            retire_source_policy_request(worker_token)
+            source_policy_status.set(source_policy_status_text(
+                "The local preview could not be scheduled. Run a new current comparison before retrying."
+            ))
+            set_source_policy_report("")
+            update_source_policy_controls()
+            return False
+        return True
+
+    def poll_source_policy_result(worker_token, worker_results):
+        if (worker_token is not source_policy_worker_token
+                or worker_results is not source_policy_results):
+            return
+        try:
+            outcome = worker_results.get_nowait()
+        except Empty:
+            with source_policy_worker_lock:
+                worker_running = source_policy_worker_running[0]
+            if source_policy_worker_active and worker_running:
+                schedule_source_policy_poll(worker_token, worker_results)
+                return
+            if source_policy_worker_active:
+                try:
+                    outcome = worker_results.get_nowait()
+                except Empty:
+                    source_imitation_session.invalidate(clear_binding=False)
+                    retire_source_policy_request(worker_token)
+                    source_policy_status.set(source_policy_status_text(
+                        "The local source preview could not be completed. No strategy was changed."
+                    ))
+                    set_source_policy_report("")
+                    update_source_policy_controls()
+                    return
+        try:
+            result_ticket, generation, binding, category, preview, error_code = outcome
+        except (TypeError, ValueError):
+            source_imitation_session.invalidate(clear_binding=False)
+            retire_source_policy_request(worker_token)
+            source_policy_status.set(source_policy_status_text(
+                "The local source preview returned an unverifiable result. No strategy was changed."
+            ))
+            set_source_policy_report("")
+            update_source_policy_controls()
+            return
+        retire_source_policy_request(worker_token)
+        current = (
+            result_ticket is worker_token
+            and generation == source_imitation_session.generation
+            and binding is source_imitation_session.binding
+            and category == source_policy_category_value()
+            and active_page == "imitate"
+            and source_policy_binding_is_current()
+        )
+        if not current:
+            if source_imitation_session.preview is None:
+                source_policy_status.set(source_policy_status_text(
+                    "The source preview was cancelled or its comparison changed."
+                ))
+            update_source_policy_controls()
+            return
+        if error_code is not None or preview is None:
+            source_imitation_session.invalidate(clear_binding=False)
+            source_policy_status.set(source_policy_status_text(
+                "The local source preview could not be verified. Run a new preview after checking the current comparison."
+            ))
+            set_source_policy_report("")
+            update_source_policy_controls()
+            return
+        if not source_imitation_session.publish_preview(
+                generation, binding, category, preview,
+                is_current=source_policy_binding_is_current):
+            source_imitation_session.invalidate(clear_binding=False)
+            source_policy_status.set(source_policy_status_text(
+                "The comparison changed before the preview finished. Run a new current comparison."
+            ))
+            set_source_policy_report("")
+            update_source_policy_controls()
+            return
+        try:
+            report_text = format_source_policy_preview(preview)
+        except Exception:
+            report_text = None
+        if type(report_text) is not str or not set_source_policy_report(report_text):
+            source_imitation_session.invalidate(clear_binding=False)
+            source_policy_status.set(source_policy_status_text(
+                "The source preview could not be displayed and was cleared."
+            ))
+            set_source_policy_report("")
+            update_source_policy_controls()
+            return
+        source_policy_status.set(
+            "Preview complete. Review the row counts and shared holdout before explicitly using this policy."
+        )
+        update_source_policy_controls()
+
+    def start_source_policy_preview():
+        nonlocal source_policy_worker_active, source_policy_worker_token, source_policy_results
+        if (source_policy_worker_active or source_imitation_session.active_policy is not None
+                or active_page != "imitate" or not source_policy_binding_is_current()):
+            source_policy_status.set(source_policy_status_text(
+                "A current successful comparison with selected human holdout rows is required."
+            ))
+            update_source_policy_controls()
+            return False
+        category = source_policy_category_value()
+        try:
+            generation, binding, category = source_imitation_session.preview_request(category)
+        except (ValueError, TypeError):
+            source_policy_status.set(source_policy_status_text(
+                "Choose one supported recorded input family after a current comparison."
+            ))
+            update_source_policy_controls()
+            return False
+        with source_policy_worker_lock:
+            if source_policy_worker_running[0]:
+                source_policy_status.set(source_policy_status_text(
+                    "The previous local preview is still finishing. Wait before starting another preview."
+                ))
+                update_source_policy_controls()
+                return False
+            source_policy_worker_running[0] = True
+        worker_token = object()
+        worker_results = Queue(maxsize=1)
+        source_policy_worker_active = True
+        source_policy_worker_token = worker_token
+        source_policy_results = worker_results
+        source_policy_status.set("Building a read-only local comparison. The active strategy is unchanged.")
+        if not set_source_policy_report(""):
+            with source_policy_worker_lock:
+                source_policy_worker_running[0] = False
+            source_imitation_session.invalidate(clear_binding=False)
+            retire_source_policy_request(worker_token)
+            source_policy_status.set(source_policy_status_text(
+                "The source preview could not be displayed and was cleared."
+            ))
+            update_source_policy_controls()
+            return False
+        update_source_policy_controls()
+
+        def calculate():
+            try:
+                result = prepare_source_policy_preview(binding, category)
+                outcome = (worker_token, generation, binding, category, result, None)
+            except Exception:
+                outcome = (worker_token, generation, binding, category, None, "preview_failed")
+            try:
+                worker_results.put_nowait(outcome)
+            except Exception:
+                pass
+            finally:
+                with source_policy_worker_lock:
+                    source_policy_worker_running[0] = False
+
+        try:
+            Thread(target=calculate, daemon=True).start()
+        except Exception:
+            with source_policy_worker_lock:
+                source_policy_worker_running[0] = False
+            source_imitation_session.invalidate(clear_binding=False)
+            retire_source_policy_request(worker_token)
+            source_policy_status.set(source_policy_status_text(
+                "The local comparison could not start. No strategy was changed."
+            ))
+            update_source_policy_controls()
+            return False
+        if not schedule_source_policy_poll(worker_token, worker_results):
+            return False
+        return True
+
+    def cancel_source_policy_preview():
+        was_active = source_policy_worker_active
+        retire_source_policy_request()
+        source_imitation_session.invalidate(clear_binding=False)
+        if was_active:
+            source_policy_status.set(
+                "Preview cancelled. Any result from the current worker will be discarded before it can be used."
+            )
+        else:
+            source_imitation_session.invalidate(clear_binding=False)
+            source_policy_status.set(source_policy_status_text("The source preview was cleared."))
+        set_source_policy_report("")
+        update_source_policy_controls()
+
+    def clear_source_policy(message="", *, clear_binding=True, controller_already_stopped=False):
+        active_policy, _previous_policy = source_imitation_session.invalidate(
+            clear_binding=clear_binding,
+        )
+        retire_source_policy_request()
+        set_source_policy_report("")
+        if active_policy is not None and imitate_controller is not None:
+            generation = source_imitation_session.generation
+            source_policy_transition_in_progress[0] = True
+            try:
+                if not controller_policy_matches(imitate_controller, active_policy):
+                    raise RuntimeError("The temporary policy is no longer owned by Imitate")
+                if not controller_already_stopped:
+                    imitate_controller.stop(
+                        "The temporary source policy ended. The in-app round was stopped before restoring the selected strategy."
+                    )
+                target_policy = selected_imitation_policy()
+                if not controller_policy_matches(imitate_controller, target_policy):
+                    restored = replace_controller_policies_transactionally(
+                        ((imitate_controller, target_policy),),
+                        is_current=lambda: source_imitation_session.generation == generation,
+                    )
+                    if not restored:
+                        disable_inconsistent_controller(
+                            imitate_controller,
+                            "The selected strategy could not be restored safely. Reopen Imitate before starting another round.",
+                        )
+                        source_policy_status.set(
+                            "The selected strategy could not be restored safely. Reopen Imitate before starting another round."
+                        )
+                        update_source_policy_controls()
+                        return False
+            except Exception:
+                disable_inconsistent_controller(
+                    imitate_controller,
+                    "The selected strategy could not be restored safely. Reopen Imitate before starting another round.",
+                )
+                source_policy_status.set(
+                    "The selected strategy could not be restored safely. Reopen Imitate before starting another round."
+                )
+                update_source_policy_controls()
+                return False
+            finally:
+                source_policy_transition_in_progress[0] = False
+        source_policy_status.set(source_policy_status_text(message) if message else source_policy_status_text())
+        update_source_policy_controls()
+        return True
+
+    def source_policy_round_stopped(reason):
+        if source_policy_transition_in_progress[0] or source_imitation_session.active_policy is None:
+            return
+        clear_source_policy(
+            "Imitate stopped. The selected strategy was restored.",
+            clear_binding=False,
+            controller_already_stopped=True,
+        )
+
+    def activate_source_policy():
+        if (imitate_controller is None or active_page != "imitate"
+                or source_policy_worker_active or not source_policy_binding_is_current()):
+            source_policy_status.set(source_policy_status_text(
+                "The comparison or selected input family changed. Run a fresh preview before using it."
+            ))
+            update_source_policy_controls()
+            return False
+        preview = source_imitation_session.preview
+        generation = source_imitation_session.generation
+        binding = source_imitation_session.binding
+        base_policy = selected_imitation_policy()
+
+        def is_current():
+            return (
+                source_imitation_session.generation == generation
+                and source_imitation_session.binding is binding
+                and source_imitation_session.preview is preview
+                and source_policy_category_value() == preview.source_category
+                and active_page == "imitate"
+                and source_policy_binding_is_current()
+            )
+
+        source_policy_transition_in_progress[0] = True
+        try:
+            activated = source_imitation_session.activate(
+                imitate_controller,
+                base_policy=base_policy,
+                is_current=is_current,
+                stop=lambda: (imitate_controller.stop(
+                    "The source policy was selected. The current round was stopped before the next round."
+                ) is not False),
+                replace=lambda controller, candidate, current: replace_controller_policies_transactionally(
+                    ((controller, candidate),), is_current=current,
+                ) is not False,
+            )
+        except Exception:
+            activated = False
+        finally:
+            source_policy_transition_in_progress[0] = False
+        if not activated:
+            source_policy_status.set(source_policy_status_text(
+                "The source policy could not be selected safely. The current strategy was kept."
+            ))
+            update_source_policy_controls()
+            return False
+        source_policy_status.set(
+            "The selected source policy is ready for the next in-app Imitate round. It sends no input by itself."
+        )
+        update_source_policy_controls()
+        return True
+
+    def source_policy_category_changed(_event=None):
+        if source_imitation_session.preview is not None or source_imitation_session.active_policy is not None:
+            clear_source_policy(
+                "The selected input family changed. Preview it again before use.",
+                clear_binding=False,
+            )
+        else:
+            retire_source_policy_request()
+            source_imitation_session.invalidate(clear_binding=False)
+            source_policy_status.set(source_policy_status_text(
+                "The selected input family changed. Preview the current comparison to continue."
+            ))
+            set_source_policy_report("")
+            update_source_policy_controls()
+
+    def source_policy_strategy_changed(*_args):
+        binding = source_imitation_session.binding
+        if binding is not None and imitation_strategy.get() != binding.base_strategy:
+            clear_source_policy(
+                "The selected PlayStyle or Temporal strategy changed. Run a new comparison before using a source policy.",
+                clear_binding=True,
+            )
+
     def update_imitation_strategy_controls():
         temporal_available = temporal_policy is not None
         practice_active = practice_window is not None
@@ -9421,6 +10380,11 @@ def main(argv=None, *, _dpi_context_active=False):
     def apply_selected_imitation_policy():
         if imitate_controller is None:
             return
+        if source_imitation_session.active_policy is not None:
+            clear_source_policy(
+                "The selected PlayStyle or Temporal strategy changed. The temporary source policy was removed.",
+                clear_binding=True,
+            )
         candidate = selected_imitation_policy()
         if imitate_controller.policy is candidate:
             imitate_controller.refresh_policy_state()
@@ -11132,9 +12096,150 @@ def main(argv=None, *, _dpi_context_active=False):
         return False
 
     def clear_visual_prediction(message="No current visual prediction. Preview the authorized region again."):
-        nonlocal visual_prediction_token
+        nonlocal visual_prediction_token, visual_prediction, visual_prediction_binding
         visual_prediction_token = None
+        visual_prediction = None
+        visual_prediction_binding = None
         visual_prediction_text.set(message)
+        update_one_direction_controls()
+
+    def current_visual_keyboard_suggestion():
+        binding = visual_prediction_binding
+        token = visual_prediction_token
+        if (type(binding) is not tuple or len(binding) != 9
+                or type(token) is not object or visual_prediction is None):
+            return None
+        (project, bound_frame, frame_id, selection, generation, masks,
+         chosen, enabled, model) = binding
+        if (active_page != "monitor" or preview_running or target is None
+                or visual_scope_mode != "selected_window"
+                or frame is not bound_frame or visual_frame_id != frame_id
+                or project is not visual_project or project.model is not model
+                or selection is not project.region_selection
+                or generation != visual_scope_generation or masks != tuple(vision_masks)
+                or chosen != _visual_action_source_token() or chosen != "keyboard"
+                or enabled != _visual_enabled_sources()
+                or visual_frame_captured_at_monotonic is None
+                or not api_target_is_current(api, target)
+                or (not one_direction_focus_handoff[0]
+                    and not foreground_application_is_current(api))):
+            return None
+        return keyboard_direction_suggestion_from_prediction(
+            visual_prediction, token, visual_prediction_token, chosen,
+        )
+
+    def current_one_direction_context(direction):
+        if (type(direction) is not Direction or active_page != "monitor"
+                or preview_running or target is None or frame is None
+                or source_rect is None or source_size is None
+                or visual_scope_mode != "selected_window"
+                or visual_frame_captured_at_monotonic is None
+                or not api_target_is_current(api, target)
+                or (not one_direction_focus_handoff[0]
+                    and not foreground_application_is_current(api))):
+            return None
+        try:
+            return build_selected_window_action_context(
+                target, frame, tuple(source_rect), tuple(source_size), tuple(vision_masks),
+                scope_generation=visual_scope_generation, frame_id=visual_frame_id,
+                captured_at=visual_frame_captured_at_monotonic, direction=direction,
+            )
+        except (AttributeError, TypeError, ValueError, OverflowError):
+            return None
+
+    def revoke_one_direction_capabilities(_context):
+        one_direction_focus_handoff[0] = True
+        try:
+            if preview_running:
+                stop_monitoring(paused=True)
+            invalidate_analysis()
+            return preview_running is False
+        except Exception:
+            return False
+
+    def clear_one_direction_observation():
+        message = one_direction_clear_message[0]
+        if type(message) is not str or not message:
+            message = "The one-time direction ended. The paused frame and its results were cleared."
+        try:
+            cleared = clear(message, _from_direction_panel=True) is True
+        except Exception:
+            cleared = False
+        one_direction_clear_result[0] = cleared
+        one_direction_focus_handoff[0] = False
+        try:
+            update_one_direction_controls()
+        except Exception:
+            pass
+        return cleared
+
+    def update_one_direction_controls(message=None):
+        panel = one_direction_action_panel
+        display_only = visual_scope_mode == "one_shot_region"
+        if display_only:
+            state = None
+            hint = "A display image cannot receive a direction. Select and authorize a window instead."
+        elif panel is None:
+            for button in one_direction_buttons.values():
+                button.configure(state="disabled")
+            if one_direction_keyboard_button is not None:
+                one_direction_keyboard_button.configure(state="disabled")
+            if message is not None:
+                one_direction_status.set(message)
+            return
+        else:
+            try:
+                state = panel.state()
+            except Exception:
+                state = None
+            hint = "The selected-window direction is unavailable. Review the current frame."
+        if state is None:
+            manual = ()
+            suggestion_enabled = False
+            if not display_only:
+                hint = "The selected-window direction is unavailable. Review the current frame."
+        else:
+            manual = tuple(direction.value for direction in state.manual_directions)
+            suggestion_enabled = state.suggestion_enabled is True
+            hint = state.hint
+        for label, button in one_direction_buttons.items():
+            button.configure(state="normal" if label.lower() in manual else "disabled")
+        if one_direction_keyboard_button is not None:
+            one_direction_keyboard_button.configure(
+                state="normal" if suggestion_enabled else "disabled",
+            )
+        one_direction_status.set(hint if message is None else message)
+
+    def prepare_selected_window_direction(choice):
+        panel = one_direction_action_panel
+        if panel is None:
+            update_one_direction_controls(
+                "Select and authorize a window, then pause its current frame before choosing a direction."
+            )
+            return
+        try:
+            if choice == "keyboard":
+                prompt = panel.prepare_keyboard_suggestion()
+            else:
+                prompt = panel.prepare_manual(Direction(choice.lower()))
+        except (AttributeError, TypeError, ValueError):
+            prompt = None
+        if prompt is None:
+            update_one_direction_controls(panel.last_message)
+            return
+        try:
+            confirmed = messagebox.askokcancel(
+                "Confirm one direction", prompt.confirmation_text,
+                parent=root, default=messagebox.CANCEL,
+            )
+        except Exception:
+            panel.cancel(prompt)
+            update_monitor_buttons()
+            update_one_direction_controls(panel.last_message)
+            return
+        panel.confirm(prompt, confirmed is True)
+        update_monitor_buttons()
+        update_one_direction_controls(panel.last_message)
 
     def visual_input_source_changed(_source=None):
         clear_visual_prediction("Input sources changed. Preview the authorized region again.")
@@ -11616,18 +12721,20 @@ def main(argv=None, *, _dpi_context_active=False):
             )
 
     def predict_visual_example():
-        nonlocal visual_prediction_token
+        nonlocal visual_prediction_token, visual_prediction, visual_prediction_binding
         if not _visual_scope_or_clear(require_region=True):
             return
         if frame is None:
             status.set("No retained authorized frame is available for visual prediction.")
             return
+        clear_visual_prediction("Checking the current visual result.")
         token = object()
         visual_prediction_token = token
         project, current_frame, frame_id = visual_project, frame, visual_frame_id
         selection, generation = project.region_selection, visual_scope_generation
         masks = tuple(vision_masks)
         chosen, enabled = _visual_action_source_token(), _visual_enabled_sources()
+        model = project.model
         source = chosen if chosen in enabled else None
         try:
             prediction = project.predict(
@@ -11650,9 +12757,19 @@ def main(argv=None, *, _dpi_context_active=False):
         if (project is not visual_project or current_frame is not frame or frame_id != visual_frame_id
                 or selection is not visual_project.region_selection or generation != visual_scope_generation
                 or masks != tuple(vision_masks) or chosen != _visual_action_source_token()
-                or enabled != _visual_enabled_sources() or not _visual_scope_is_current()):
+                or enabled != _visual_enabled_sources() or model is not visual_project.model
+                or not _visual_scope_is_current()):
             clear_visual_prediction("The visual scope changed. Preview the authorized region again.")
             return
+        if type(prediction) is VisualPrediction:
+            visual_prediction = prediction
+            visual_prediction_binding = (
+                project, current_frame, frame_id, selection, generation, masks,
+                chosen, enabled, model,
+            )
+        else:
+            visual_prediction = None
+            visual_prediction_binding = None
         detail = format_visual_prediction(prediction)
         if prediction is None:
             name = {"keyboard": "Keyboard", "mouse": "Mouse manual marking",
@@ -11662,7 +12779,7 @@ def main(argv=None, *, _dpi_context_active=False):
             detail = "The chosen action source is not enabled. " + detail
         visual_prediction_text.set(detail)
         status.set("Local visual result shown. It is a suggestion only. No input was sent.")
-
+        update_one_direction_controls()
     def create_visual_project():
         nonlocal visual_project, visual_project_number
         clear("A new visual project was created. Select and authorize a region before use.")
@@ -12125,6 +13242,7 @@ def main(argv=None, *, _dpi_context_active=False):
     def poll_preview(expected_generation):
         nonlocal frame, photo, frame_timestamp
         nonlocal visual_frame_id, visual_frame_captured_at_ms, screen_review_plan
+        nonlocal visual_frame_captured_at_monotonic
         if expected_generation != preview_generation:
             return
         if preview_running and not foreground_scope_is_current(api, target):
@@ -12169,6 +13287,7 @@ def main(argv=None, *, _dpi_context_active=False):
             frame_timestamp = captured_at.wall_time
             visual_frame_id += 1
             visual_frame_captured_at_ms = captured_at.elapsed_ms
+            visual_frame_captured_at_monotonic = captured_at.captured_at_monotonic
             screen_review_plan = None
             screen_review_confirmed.set(False)
             screen_review_bounds_text.set(
@@ -12200,6 +13319,10 @@ def main(argv=None, *, _dpi_context_active=False):
         numeric_selection_epoch[0] += 1
         nonlocal preview_stop_event, preview_generation, preview_running, screen_review_plan
         nonlocal bar_measurement_generation
+        if (one_direction_action_panel is not None
+                and one_direction_action_panel.state().pending):
+            status.set("Confirm or cancel the current direction before starting preview.")
+            return
         if target is None or frame is None:
             status.set("Select and allow one window before starting preview.")
             return
@@ -12278,6 +13401,8 @@ def main(argv=None, *, _dpi_context_active=False):
     def handle_focus_loss(_event=None):
         if practice_run is not None and practice_run.is_active:
             stop_active_practice("focus")
+        if one_direction_focus_handoff[0]:
+            return
         if active_page not in ("monitor", "ai_assist") or (not preview_running and frame is None):
             return
         if not authorized_source_is_current(api, target, source_label):
@@ -12298,12 +13423,24 @@ def main(argv=None, *, _dpi_context_active=False):
     def close_region_delivery_image(image):
         close_region_delivery_image_once(region_delivery_images, image)
 
-    def clear(message="Preview cleared"):
+    def clear(message="Preview cleared", *, _from_direction_panel=False):
+        if not _from_direction_panel and one_direction_action_panel is not None:
+            one_direction_clear_message[0] = message
+            one_direction_clear_result[0] = None
+            try:
+                one_direction_action_panel.invalidate()
+            except Exception:
+                pass
+            finally:
+                one_direction_clear_message[0] = None
+            if one_direction_clear_result[0] is not None:
+                return one_direction_clear_result[0]
         numeric_selection_epoch[0] += 1
         nonlocal target, frame, photo, start, source_label, source_rect, source_size, crop_mode, mask_mode, frame_timestamp
         nonlocal visual_scope_generation, visual_scope_mode, visual_region_mode
         nonlocal visual_scope_display_geometry, narrow_gesture_snapshot, fixed_crop_snapshot
-        nonlocal visual_scope_time_origin, visual_frame_captured_at_ms, visual_keyboard_focus
+        nonlocal visual_scope_time_origin, visual_frame_captured_at_ms
+        nonlocal visual_frame_captured_at_monotonic, visual_keyboard_focus
         stop_active_practice("page", close_window=True)
         clear_bar_measurement(
             "Selected source authorization was cleared. Bar colors and results were discarded.",
@@ -12341,7 +13478,9 @@ def main(argv=None, *, _dpi_context_active=False):
         visual_region_mode = False
         visual_scope_time_origin = None
         visual_frame_captured_at_ms = None
+        visual_frame_captured_at_monotonic = None
         visual_keyboard_focus = False
+        one_direction_focus_handoff[0] = False
         invalidate_analysis()
         status.set(message)
         update_monitor_buttons()
@@ -13194,7 +14333,7 @@ def main(argv=None, *, _dpi_context_active=False):
             ),
             "learning": (
                 "Learning and AI",
-                "Signal Catch supports local demonstrations and reviewed assistance. External-game training and AI takeover are unavailable because this preview has no connected game-control backend.",
+                "Signal Catch supports local demonstrations and reviewed assistance. It does not provide external-game training or AI takeover. A selected-window direction is attempted only after a separate confirmation and may be ignored by the target.",
                 False, True,
             ),
             "scope": (
@@ -13225,6 +14364,12 @@ def main(argv=None, *, _dpi_context_active=False):
             return
         if active_page == "learning_data" and not workspace_panel.confirm_pending_changes():
             return
+        if one_direction_action_panel is not None:
+            try:
+                if one_direction_action_panel.state().pending:
+                    one_direction_action_panel.invalidate()
+            except Exception:
+                clear("The one-time direction could not be revalidated after the page changed.")
         frame_search_page_revision += 1
         clear_frame_search("The page changed. Search results were cleared.")
         numeric_selection_epoch[0] += 1
@@ -13242,6 +14387,12 @@ def main(argv=None, *, _dpi_context_active=False):
             )
         if previous_page == "teach" and page != "teach":
             close_teach_round_dialog()
+        if (previous_page == "imitate"
+                or (previous_page == "learning_data" and page != "imitate")):
+            clear_source_policy(
+                "The page changed. The temporary source preview and comparison binding were cleared.",
+                clear_binding=True,
+            )
         if previous_page == "monitor" and page != "monitor":
             cancel_pending_region_selection()
         if previous_page == "monitor" and page != "monitor":
@@ -13273,6 +14424,7 @@ def main(argv=None, *, _dpi_context_active=False):
             elif action == "clear_scope":
                 clear("Page changed; the selected external scope and retained frame were cleared.")
         active_page = page
+        update_source_policy_controls()
         if ai_signal_binding is not None:
             ai_signal_binding = None
             update_ai_buttons()
@@ -14939,6 +16091,7 @@ def main(argv=None, *, _dpi_context_active=False):
         nonlocal visual_scope_generation, visual_scope_mode, visual_frame_id
         nonlocal visual_scope_display_geometry
         nonlocal visual_scope_time_origin, visual_frame_captured_at_ms
+        nonlocal visual_frame_captured_at_monotonic
         clear()
         index = picker.current()
         if not 0 <= index < len(items):
@@ -14961,6 +16114,7 @@ def main(argv=None, *, _dpi_context_active=False):
             visual_scope_time_origin = captured_at[0]
             visual_frame_id += 1
             visual_frame_captured_at_ms = 0
+            visual_frame_captured_at_monotonic = captured_at[0]
             show()
             status.set("Window authorized. Start preview for continuous observation, or select a crop for analysis.")
             update_monitor_buttons()
@@ -15013,7 +16167,8 @@ def main(argv=None, *, _dpi_context_active=False):
         nonlocal target, frame, photo, start, source_label, source_rect, source_size
         nonlocal crop_mode, mask_mode, frame_timestamp, visual_scope_generation
         nonlocal visual_scope_mode, visual_region_mode, visual_scope_display_geometry
-        nonlocal visual_scope_time_origin, visual_frame_captured_at_ms, visual_keyboard_focus
+        nonlocal visual_scope_time_origin, visual_frame_captured_at_ms
+        nonlocal visual_frame_captured_at_monotonic, visual_keyboard_focus
         nonlocal narrow_gesture_snapshot, fixed_crop_snapshot
         try:
             clear(message)
@@ -15068,6 +16223,7 @@ def main(argv=None, *, _dpi_context_active=False):
             visual_scope_mode = None
             visual_scope_time_origin = None
             visual_frame_captured_at_ms = None
+            visual_frame_captured_at_monotonic = None
             visual_keyboard_focus = False
             try:
                 status.set("The selected scope was cleared safely after a display cleanup error.")
@@ -16229,7 +17385,8 @@ def main(argv=None, *, _dpi_context_active=False):
 
     def render_ai_result(result, *, visual_verification=None, source_size=None,
                          png_size=None, frame_change_summary=None,
-                         captured_timestamp=None, authorized_source_rect=None):
+                         captured_timestamp=None, authorized_source_rect=None,
+                         scope_scene_review=None):
         ai_text.set(format_ai_result(
             result, captured_timestamp or frame_timestamp,
             visual_verification=visual_verification,
@@ -16237,6 +17394,7 @@ def main(argv=None, *, _dpi_context_active=False):
             frame_change_summary=frame_change_summary,
             authorized_source_rect=authorized_source_rect,
             signal_evidence=current_signal_evidence(),
+            scope_scene_review=scope_scene_review,
         ))
         update_ai_buttons()
 
@@ -16352,6 +17510,7 @@ def main(argv=None, *, _dpi_context_active=False):
                 return
         verification = None
         signal_evidence = None
+        scene_review = None
         if result is not None:
             try:
                 result_modality = getattr(result, "modality", None)
@@ -16370,6 +17529,12 @@ def main(argv=None, *, _dpi_context_active=False):
                             png_size=request_png_size, masks=request_masks,
                         )
                         verification = signal_evidence.verification
+                    elif request_purpose == "scope_reading":
+                        scene_review = review_scope_reading_scene(
+                            result, source_size=request_frame_size,
+                            png_size=request_png_size, masks=request_masks,
+                        )
+                        verification = scene_review.verification
                     else:
                         verification = verify_scope_reading(
                             text_rows, event_rows, source_size=request_frame_size,
@@ -16429,6 +17594,7 @@ def main(argv=None, *, _dpi_context_active=False):
                 frame_change_summary=request_change_summary,
                 captured_timestamp=request_frame_timestamp,
                 authorized_source_rect=request_rect,
+                scope_scene_review=scene_review,
             )
         except Exception as error:
             if (ai_result_request_token == request_token
@@ -18353,9 +19519,12 @@ def main(argv=None, *, _dpi_context_active=False):
         )
     update_teach_supplement_controls()
     imitate_controller = create_embedded_play(
-        feature_page_content["imitate"], model, embedded_mode="Imitation",
+        imitate_game_host, model, embedded_mode="Imitation",
         policy_changed=game_policy_changed, navigate_to_page=show_page,
+        round_stopped=source_policy_round_stopped,
     )
+    bind_imitate_game_focus_widgets(imitate_game_host)
+    source_policy_category.bind("<<ComboboxSelected>>", source_policy_category_changed)
     def export_selection_changed(*_args):
         export_review_epoch[0] += 1
         update_export_button()
@@ -18368,6 +19537,7 @@ def main(argv=None, *, _dpi_context_active=False):
             export_review_epoch[0] += 1
 
     imitation_strategy.trace_add("write", export_strategy_changed)
+    imitation_strategy.trace_add("write", source_policy_strategy_changed)
     visual_project_var.trace_add("write", clear_visual_evaluation)
     for variable in (*visual_source_vars.values(), visual_action_source):
         variable.trace_add("write", lambda *_args: clear_visual_prediction(
@@ -18413,6 +19583,10 @@ def main(argv=None, *, _dpi_context_active=False):
         frame_search_shutdown = True
         clear_frame_search("Application closed. Search results were cleared.")
         clear_visual_evaluation()
+        clear_source_policy(
+            "The app is closing. The temporary source policy was removed.",
+            clear_binding=True,
+        )
         clear_historical_session(
             "The app is closing. Historical review data was cleared.", clear_binding=True,
         )
@@ -18444,12 +19618,24 @@ def main(argv=None, *, _dpi_context_active=False):
         if learning_tabs.select() != str(visual_data_content):
             clear_visual_evaluation()
         if learning_tabs.select() != str(learning_content):
+            clear_source_policy(
+                "The Learning data tab changed. Run a new human holdout comparison before using a source policy.",
+                clear_binding=True,
+            )
             clear_historical_session(
                 "The Learning data tab was left. Historical suggestions and comparison copies were cleared.",
                 clear_binding=True,
             )
             invalidate_comparison_view()
 
+    one_direction_action_panel = OneDirectionActionPanel(
+        WindowActionGate(clock=monotonic), Win32WindowActionAdapter(api),
+        context_provider=current_one_direction_context,
+        keyboard_suggestion_provider=current_visual_keyboard_suggestion,
+        revoke_capabilities=revoke_one_direction_capabilities,
+        clear_observation=clear_one_direction_observation,
+    )
+    update_one_direction_controls()
     learning_tabs.bind("<<NotebookTabChanged>>", learning_tab_changed)
     root.protocol("WM_DELETE_WINDOW", close_app)
     show_home_section("overview")

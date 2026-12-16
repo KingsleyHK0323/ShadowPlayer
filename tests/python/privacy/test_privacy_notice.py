@@ -241,6 +241,78 @@ class FakeFont:
         self.options.update(kwargs)
 
 
+class BuildIdentityTests(unittest.TestCase):
+    def _layout(self, directory, marker_bytes=None):
+        package = Path(directory) / "shadowplayer_worker"
+        module_path = package / "privacy" / "privacy_notice.py"
+        asset_dir = package / "assets"
+        module_path.parent.mkdir(parents=True)
+        asset_dir.mkdir()
+        module_path.write_bytes(b"# fake module path")
+        marker = asset_dir / "build-commit.txt"
+        if marker_bytes is not None:
+            marker.write_bytes(marker_bytes)
+        return module_path, marker
+
+    def test_source_checkout_label_does_not_read_a_build_marker(self):
+        newline = bytes((10,))
+        with tempfile.TemporaryDirectory() as directory:
+            module_path, _marker = self._layout(directory, b"a" * 40 + newline)
+            with patch.object(notice, "__file__", str(module_path)):
+                with patch.object(notice.sys, "frozen", False, create=True):
+                    with patch.object(Path, "open", side_effect=AssertionError("source mode must not read a marker")):
+                        self.assertIsNone(notice.read_packaged_build_commit())
+                        self.assertEqual(
+                            notice.build_identity_label(),
+                            "Development build from source checkout · Build source not verified",
+                        )
+
+    def test_frozen_build_accepts_only_exact_lowercase_commit_marker(self):
+        newline = bytes((10,))
+        commit = "a1b2c3d4" * 5
+        with tempfile.TemporaryDirectory() as directory:
+            module_path, _marker = self._layout(directory, commit.encode("ascii") + newline)
+            with patch.object(notice, "__file__", str(module_path)):
+                with patch.object(notice.sys, "frozen", True, create=True):
+                    self.assertEqual(notice.read_packaged_build_commit(), commit)
+                    self.assertEqual(
+                        notice.build_identity_label(),
+                        f"Acceptance build · source commit {commit}",
+                    )
+
+    def test_missing_or_malformed_frozen_marker_is_unverified(self):
+        newline = bytes((10,))
+        crlf = bytes((13, 10))
+        invalid_markers = (
+            b"a" * 39 + newline,
+            b"a" * 40,
+            b"A" * 40 + newline,
+            b"a" * 40 + crlf,
+            b"a" * 40 + newline + newline,
+            b"a" * 40 + b"x",
+            bytes((255,)) * 40 + newline,
+            b"a" * 40 + newline + b"X",
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            module_path, marker = self._layout(directory, b"a" * 40 + newline)
+            with patch.object(notice, "__file__", str(module_path)):
+                with patch.object(notice.sys, "frozen", True, create=True):
+                    for payload in invalid_markers:
+                        with self.subTest(payload=payload[:8], length=len(payload)):
+                            marker.write_bytes(payload)
+                            self.assertIsNone(notice.read_packaged_build_commit())
+                            self.assertEqual(
+                                notice.build_identity_label(),
+                                "Acceptance build · Build source not verified",
+                            )
+                    marker.unlink()
+                    self.assertIsNone(notice.read_packaged_build_commit())
+                    self.assertEqual(
+                        notice.build_identity_label(),
+                        "Acceptance build · Build source not verified",
+                    )
+
+
 class NoticeStorageTests(unittest.TestCase):
     def test_verified_writer_import_supports_package_and_direct_module_modes(self):
         self.assertTrue(callable(notice.write_verified_exclusive))
@@ -276,6 +348,13 @@ class NoticeStorageTests(unittest.TestCase):
         ), "2026-12-13-r1")
         self.assertEqual(reader.read_sizes, [notice.NOTICE_ACCEPTANCE_MAX_BYTES + 1])
 
+    def test_previous_notice_record_is_readable_but_requires_fresh_acceptance(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "ShadowPlayer" / "notice-acceptance.json"
+            path.parent.mkdir()
+            path.write_bytes(b'{"version":"2026-12-13-r1"}')
+            self.assertEqual(notice.read_notice_version(path), "2026-12-13-r1")
+            self.assertFalse(notice.notice_is_current(path))
     def test_rejects_duplicate_keys_including_same_and_conflicting_values(self):
         path = Path("C:/local/ShadowPlayer/notice-acceptance.json")
         samples = (
@@ -533,12 +612,26 @@ class NoticeStorageTests(unittest.TestCase):
         self.assertEqual(notice.scaled_font_size(11, -100), 9)
         self.assertEqual(notice.scaled_font_size(11, 100), 26)
         self.assertEqual(notice.notice_dialog_geometry(1600, 900), (1024, 820, 288, 40))
-        self.assertEqual(notice.NOTICE_VERSION, "2026-12-13-r1")
+        self.assertEqual(notice.NOTICE_VERSION, "2026-12-16-r1")
         body = notice.build_disclosure_text(2026)
         self.assertIn(f"Notice version: {notice.NOTICE_VERSION}", body)
-        self.assertIn("Last updated: 2026-12-13", body)
+        self.assertIn("Last updated: 2026-12-16", body)
         self.assertIn(notice.DEVELOPMENT_BUILD_LABEL, body)
         self.assertIn("does not request location or collect device identifiers", body)
+        self.assertIn("Window titles and process IDs are read only after you choose to open Game Monitor or refresh its target list", body)
+        self.assertIn("printable, whitespace-trimmed title shortened to 80 characters", body)
+        self.assertIn("The confirmation prompt is not included in learning examples or learning ZIPs.", body)
+        self.assertIn("Selected-window action is separate from Signal Catch and screen-rectangle review.", body)
+        self.assertIn("a keyboard suggestion backed by at least two supported demonstrations", body)
+        self.assertIn("revokes existing capture and AI access", body)
+        self.assertIn("tries one fixed key-down/key-up pair", body)
+        self.assertIn("does not retry, and does not restart capture or AI access", body)
+        self.assertIn("ShadowPlayer 1.0.0 Public Beta", body)
+        self.assertIn("Development build from source checkout · Build source not verified", body)
+        self.assertIn("A missing action remains unknown and distinct from an observed 0.0 action.", body)
+        self.assertIn("The fixed on-screen Imitate pane presents each bounded direction as one attempt.", body)
+        self.assertIn("no global input listener is installed", body)
+        self.assertIn("Historical review is limited to an explicitly selected local Ollama text model.", body)
         self.assertIn("Mask pixels replace the retained image itself", body)
         self.assertIn("The separate read-only selected-region mode sends one prepared masked image", body)
         self.assertIn("The app does not automatically switch providers or models", body)
@@ -559,6 +652,43 @@ class DialogMockTests(unittest.TestCase):
         with patch("tkinter.font.Font", FakeFont):
             result = notice_ui.run_startup_notice(tk, ttk, opened.append)
         return result, tk, ttk, opened
+
+    def test_startup_and_about_show_product_build_status_and_full_commit(self):
+        commit = "0123456789abcdef" * 2 + "01234567"
+        label = f"Acceptance build · source commit {commit}"
+
+        def action(root):
+            texts = [getattr(widget, "text", "") for widget in ttk.widgets]
+            self.assertIn(notice.PRODUCT_VERSION_LABEL, texts)
+            self.assertTrue(any(label in text for text in texts))
+            self.assertIn(notice.PRODUCT_VERSION_LABEL, root.title_value)
+            tk.variables[0].set(True)
+            next(widget for widget in ttk.widgets if getattr(widget, "text", "") == "Continue").invoke()
+
+        tk = FakeTk(action)
+        ttk = FakeTtk()
+        with patch.object(notice_ui, "build_identity_label", return_value=label):
+            with patch.object(notice, "build_identity_label", return_value=label):
+                with patch("tkinter.font.Font", FakeFont):
+                    accepted, _remembered = notice_ui.run_startup_notice(tk, ttk, lambda _url: None)
+        self.assertTrue(accepted)
+        self.assertIn(notice.PRODUCT_VERSION_LABEL, tk.root.title_value)
+        self.assertTrue(any(label in getattr(widget, "text", "") for widget in ttk.widgets))
+
+        about_tk = FakeTk()
+        about_ttk = FakeTtk()
+        with patch.object(notice_ui, "build_identity_label", return_value=label):
+            with patch.object(notice, "build_identity_label", return_value=label):
+                with patch("tkinter.font.Font", FakeFont):
+                    dialog = notice_ui.open_about_dialog(
+                        FakeWidget(), about_tk, about_ttk, lambda _url: None, lambda: None,
+                    )
+        self.assertIn(notice.PRODUCT_VERSION_LABEL, dialog.title_value)
+        self.assertTrue(any(
+            notice.PRODUCT_VERSION_LABEL in getattr(widget, "text", "")
+            and label in getattr(widget, "text", "")
+            for widget in about_ttk.widgets
+        ))
 
     def test_cancel_escape_and_window_close_do_not_accept(self):
         for action_name in ("cancel", "escape", "close"):

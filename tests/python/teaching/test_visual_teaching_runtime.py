@@ -406,6 +406,28 @@ class VisualTeachingRuntimeTests(unittest.TestCase):
             confirmed_label="menu", action=None, action_support_count=0,
         )))
 
+    def test_conflicting_action_directions_are_visible_without_hiding_the_label(self):
+        conflict = SimpleNamespace(
+            status="supported", support_count=4, distance=0.02, margin=0.12,
+            confirmed_label="menu", action=None, action_support_count=2,
+            action_source="keyboard", action_reason="conflicting_action_directions",
+        )
+        text = format_visual_prediction(conflict)
+        self.assertIn("Supported label: menu", text)
+        self.assertIn("Keyboard · 2 same-source examples", text)
+        self.assertIn("Conflicting action directions were demonstrated", text)
+        self.assertIn("No control is suggested", text)
+        self.assertIn("no input was sent", text)
+
+        legacy_conflict = SimpleNamespace(
+            status="supported", support_count=4, distance=0.02, margin=0.12,
+            confirmed_label="menu", action=None, action_support_count=4,
+            action_source=None, action_reason="conflicting_action_directions",
+        )
+        legacy_text = format_visual_prediction(legacy_conflict)
+        self.assertIn("Conflicting action directions were demonstrated", legacy_text)
+        self.assertNotIn("No action source", legacy_text)
+
     def test_multisource_visual_action_requires_an_explicit_single_source(self):
         selected = {"keyboard", "mouse", "controller"}
         active = {"keyboard": -1.0, "mouse": 1.0, "controller": 0.25}

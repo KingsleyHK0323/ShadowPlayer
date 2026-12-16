@@ -1,5 +1,41 @@
 # Change Log
 
+## 2026-12-16 — Windows acceptance checks and one-time direction action (#35)
+
+- Explain how to select the exact Windows x64 1.0.0 Public Beta release, verify the installer SHA-256 before installation, and compare the full source commit after installation. The package is unsigned and is not described as published or formally accepted.
+- Describe the single confirmed direction message for a selected, paused window and its keyboard-source, authorization, focus and identity checks. Clarify that queueing does not confirm delivery and that the action does not retry or repeat.
+- Scope the no-input statement to the standalone Signal Catch preview. Explain the fixed local historical-review diagnostics and the limits of synthetic provider and notice checks.
+- Automated checks use fake provider replies and non-GUI notice cases. They do not establish live AI behavior, rendered Windows layout or target-window delivery. <!-- OpenAI-Codex -->
+
+## 2026-12-16 — Windows acceptance guidance and build identity (#35 ReleaseIntegration_01 candidate)
+
+- Update the notice example to version `2026-12-16-r1` and document the fixed source-checkout identity and unverified build-source label.
+- Describe the unsigned x64 Windows 10 and Windows 11 acceptance package as a planned target. Direct users to the latest release page, exact title check, one package choice and `SHA256SUMS.txt` verification without claiming publication or acceptance.
+- List the planned GitHub-hosted Windows validation targets without reporting results.
+- Clarify the separate UI-only 0.0.1 preview, source-policy conflict behavior, and the limits of the Ollama import-test isolation correction.
+- This isolated candidate received documentation edits only. No tests, build, GUI, or Git operation was run. <!-- OpenAI-Codex -->
+
+## 2026-12-16 — Read-only scope scene categories (#35 B49B, isolated candidate)
+
+- Add a category review for general Scope Reading on the current confirmed frame. Show verified crop-relative pixel bounds, event name, meaning, category and model-reported confidence.
+- Group sufficiently located events, items that need manual review and categories not reported by the response. Numeric conflicts block positive classifications, and unreported categories do not mean absent content.
+- Keep the feature limited to general Scope Reading. It does not persist scene categories or add them to learning data.
+- Candidate source checks are static only. GitHub-hosted Windows tests and rendered UI validation remain pending. <!-- OpenAI-Codex -->
+
+## 2026-12-16 — Imitate workspace layout (#35 B48 UI follow-up)
+
+- Keep the left column fixed wide enough for the 480 × 300 Signal Catch canvas and its surrounding padding.
+- Add horizontal and vertical scrolling for long left-pane content. Wrap its text and scroll focused controls into view during keyboard navigation.
+- Keep strategy selection, source-family controls and the report in a width-constrained, vertically scrollable right pane. No strategy or round behavior changed.
+- Check the layout helpers with synthetic viewport sizes and fake widgets. Rendered Windows behavior remains unverified. <!-- OpenAI-Codex -->
+
+## 2026-12-16 — Optional input-family imitation (#35 B48, development copy only)
+
+- Add an explicit Signal Catch strategy based on one selected, verified manual input family. Its preview uses the current human holdout comparison.
+- Keep PlayStyle and Temporal selection unchanged by default. The source policy starts no round, sends no input, and stops on unsupported observations.
+- Clear the temporary policy when the comparison, selected rows, strategy, or page changes. Restore the previously selected strategy when imitation stops or the page closes.
+- Document that keyboard actions are discrete and pointer or controller actions are continuous app control values. Synthetic checks do not establish physical-device or real-game acceptance. <!-- OpenAI-Codex -->
+
 ## 2026-12-16 — Organize source and tests by feature
 
 - Group Python code into `app`, `cli`, `devices`, `learning`, `perception`, `practice`, `privacy`, `providers`, `teaching`, and `workspace`. Keep the seven direct command files and their `python -m shadowplayer_worker.<name>` entry points.

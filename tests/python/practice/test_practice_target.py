@@ -12,6 +12,7 @@ import io
 import json
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -460,6 +461,24 @@ class PracticeProtocolTests(unittest.TestCase):
         self.assertEqual(Path(command[3]).name, "practice_target.py")
         self.assertEqual(command[4], "--practice-child")
 
+    def test_frozen_child_command_is_its_own_fixed_executable(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            executable = Path(temporary) / "ShadowPlayerPractice.exe"
+            executable.write_bytes(b"fake child")
+            with patch.object(target.sys, "frozen", True, create=True), \
+                    patch.object(target.sys, "executable", str(executable)):
+                command = target.practice_child_command()
+            self.assertEqual(command, (str(executable), "--practice-child"))
+
+    def test_frozen_child_command_rejects_unexpected_executable_name(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            executable = Path(temporary) / "ShadowPlayer.exe"
+            executable.write_bytes(b"fake host")
+            with patch.object(target.sys, "frozen", True, create=True), \
+                    patch.object(target.sys, "executable", str(executable)):
+                with self.assertRaises(RuntimeError):
+                    target.practice_child_command()
+
 
 class FakeCtypesFunction:
     def __init__(self, callback):
@@ -649,4 +668,5 @@ if __name__ == "__main__":
 
 
 # OpenAI-Codex_beta_practice_target
+# Bundle entry integration by OpenAI-Codex
 # Layout: OpenAI-Codex_layout_architect

@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$comment": "Maintained by OpenAI-Codex. Runtime validation also enforces exact path-set equality, ordinal sorting, Windows case and Unicode collision rules, and reparse-point rejection.",
+  "title": "ShadowPlayer Windows x64 candidate payload manifest",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "version", "architecture", "files"],
+  "properties": {
+    "schema": { "const": "shadowplayer-windows-payload/1" },
+    "version": { "const": "1.0.0" },
+    "architecture": { "const": "x64" },
+    "files": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path", "size", "sha256"],
+        "properties": {
+          "path": { "type": "string", "minLength": 1 },
+          "size": { "type": "integer", "minimum": 0 },
+          "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+        }
+      }
+    }
+  }
+}

@@ -9,15 +9,15 @@ from datetime import datetime
 
 try:
     from shadowplayer_worker.privacy.privacy_notice import (
-        DEPENDENCY_LINKS, LEGAL_LINKS, DEVELOPMENT_BUILD_LABEL,
-        NOTICE_LAST_UPDATED, NOTICE_VERSION, PUBLISHED_PREVIEW_LABEL,
+        DEPENDENCY_LINKS, LEGAL_LINKS, PRODUCT_VERSION_LABEL,
+        NOTICE_LAST_UPDATED, NOTICE_VERSION, build_identity_label,
         build_disclosure_text,
         notice_dialog_geometry, scaled_font_size,
     )
 except ImportError:
     from shadowplayer_worker.privacy.privacy_notice import (
-        DEPENDENCY_LINKS, LEGAL_LINKS, DEVELOPMENT_BUILD_LABEL,
-        NOTICE_LAST_UPDATED, NOTICE_VERSION, PUBLISHED_PREVIEW_LABEL,
+        DEPENDENCY_LINKS, LEGAL_LINKS, PRODUCT_VERSION_LABEL,
+        NOTICE_LAST_UPDATED, NOTICE_VERSION, build_identity_label,
         build_disclosure_text,
         notice_dialog_geometry, scaled_font_size,
     )
@@ -95,7 +95,7 @@ def run_startup_notice(tk, ttk, link_open):
 
     result = {"accepted": False, "remember": False}
     window = tk.Tk()
-    window.title("ShadowPlayer — Terms, privacy and data use")
+    window.title(f"{PRODUCT_VERSION_LABEL} — Terms, privacy and data use")
     _geometry(window, tk, window.winfo_screenwidth(), window.winfo_screenheight())
     window.configure(background="#0D0D0D")
     window.columnconfigure(0, weight=1)
@@ -103,12 +103,12 @@ def run_startup_notice(tk, ttk, link_open):
     header = ttk.Frame(window, padding=(12, 10, 12, 4))
     header.grid(row=0, column=0, sticky="ew")
     header.columnconfigure(0, weight=1)
-    ttk.Label(header, text="ShadowPlayer Windows development app",
+    ttk.Label(header, text=PRODUCT_VERSION_LABEL,
               font=("Segoe UI", 15, "bold")).grid(row=0, column=0, sticky="w")
     ttk.Label(
         header,
         text=f"Notice version {NOTICE_VERSION} · Last updated {NOTICE_LAST_UPDATED} · "
-             f"{DEVELOPMENT_BUILD_LABEL} · {PUBLISHED_PREVIEW_LABEL}",
+             f"{build_identity_label()}",
         wraplength=900, justify="left",
     ).grid(row=1, column=0, sticky="w", pady=(4, 0))
     base_size = 11
@@ -177,7 +177,7 @@ def open_about_dialog(parent, tk, ttk, link_open, revoke_callback):
     from tkinter import font as tkfont
 
     dialog = tk.Toplevel(parent)
-    dialog.title("About, license and privacy")
+    dialog.title(f"{PRODUCT_VERSION_LABEL} — About, license and privacy")
     dialog.transient(parent)
     _geometry(dialog, tk, dialog.winfo_screenwidth(), dialog.winfo_screenheight())
     dialog.configure(background="#0D0D0D")
@@ -189,7 +189,8 @@ def open_about_dialog(parent, tk, ttk, link_open, revoke_callback):
     ttk.Label(header, text="About, license and privacy",
               font=("Segoe UI", 15, "bold")).grid(row=0, column=0, sticky="w")
     ttk.Label(header,
-              text=f"Notice version {NOTICE_VERSION} · Last updated {NOTICE_LAST_UPDATED} · {PUBLISHED_PREVIEW_LABEL}",
+              text=f"{PRODUCT_VERSION_LABEL} · Notice version {NOTICE_VERSION} · "
+                   f"Last updated {NOTICE_LAST_UPDATED} · {build_identity_label()}",
               wraplength=720, justify="left").grid(row=1, column=0, sticky="w", pady=(3, 0))
     base_size = 11
     reader_font = tkfont.Font(dialog, family="Segoe UI", size=base_size)

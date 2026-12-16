@@ -1,0 +1,616 @@
+# Authored by: OpenAI-Codex
+name: Publish verified Windows beta candidate
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_run_id:
+        description: Successful Source_Code push run ID from windows-beta.yml
+        required: true
+        type: string
+      msi_sha256:
+        description: Exact MSI SHA-256 reported by the successful build
+        required: true
+        type: string
+      setup_sha256:
+        description: Exact setup EXE SHA-256 reported by the successful build
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: shadowplayer-windows-beta-publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: ${{ github.repository == 'KingsleyHK0323/ShadowPlayer' && github.actor == 'KingsleyHK0323' && github.triggering_actor == 'KingsleyHK0323' && github.ref == 'refs/heads/Source_Code' && github.event_name == 'workflow_dispatch' && github.run_attempt == 1 }}
+    name: Publish the exact verified Windows candidate
+    runs-on: windows-2025
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Checkout the triggering Source_Code commit without persisted credentials
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+          show-progress: false
+
+      - name: Verify the authorized push run and immutable artifact ID
+        id: preflight
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_RUN_ID_INPUT: ${{ inputs.build_run_id }}
+          MSI_SHA256_INPUT: ${{ inputs.msi_sha256 }}
+          SETUP_SHA256_INPUT: ${{ inputs.setup_sha256 }}
+          EXPECTED_REPOSITORY: ${{ github.repository }}
+          EXPECTED_REF: ${{ github.ref }}
+          EXPECTED_SHA: ${{ github.sha }}
+          EXPECTED_ACTOR: ${{ github.actor }}
+          EXPECTED_TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          EXPECTED_EVENT: ${{ github.event_name }}
+          EXPECTED_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $repository = 'KingsleyHK0323/ShadowPlayer'
+          $apiRoot = "https://api.github.com/repos/$repository/"
+          $headers = @{
+            Accept = 'application/vnd.github+json'
+            Authorization = "Bearer $env:GH_TOKEN"
+            'X-GitHub-Api-Version' = '2022-11-28'
+            'User-Agent' = 'ShadowPlayer-Windows-Beta-Publisher'
+          }
+          if ($env:EXPECTED_REPOSITORY -cne $repository -or $env:EXPECTED_REF -cne 'refs/heads/Source_Code') { throw 'Publishing is restricted to the official Source_Code ref.' }
+          if ($env:EXPECTED_ACTOR -cne 'KingsleyHK0323' -or $env:EXPECTED_TRIGGERING_ACTOR -cne 'KingsleyHK0323') { throw 'Only KingsleyHK0323 may start this publisher.' }
+          if ($env:EXPECTED_EVENT -cne 'workflow_dispatch' -or $env:EXPECTED_ATTEMPT -cne '1') { throw 'Only the first manually dispatched publisher attempt is allowed.' }
+          if ($env:EXPECTED_SHA -cnotmatch '\A[0-9a-f]{40}\z') { throw 'The triggering source SHA is malformed.' }
+          if ($env:BUILD_RUN_ID_INPUT -cnotmatch '\A[1-9][0-9]{0,18}\z') { throw 'The build run ID must be a positive decimal integer.' }
+          if ($env:MSI_SHA256_INPUT -cnotmatch '\A[0-9a-fA-F]{64}\z' -or $env:SETUP_SHA256_INPUT -cnotmatch '\A[0-9a-fA-F]{64}\z') { throw 'Both installer digests must be exactly 64 hexadecimal characters.' }
+          $buildRunId = [Int64]::Parse($env:BUILD_RUN_ID_INPUT, [Globalization.CultureInfo]::InvariantCulture)
+          $msiSha256 = $env:MSI_SHA256_INPUT.ToLowerInvariant()
+          $setupSha256 = $env:SETUP_SHA256_INPUT.ToLowerInvariant()
+
+          function Invoke-GitHubApi {
+            param(
+              [Parameter(Mandatory)][string]$Path,
+              [ValidateSet('GET', 'POST')][string]$Method = 'GET',
+              [string]$Body,
+              [int[]]$AllowedStatus = @(200)
+            )
+            $httpStatus = 0
+            $request = @{
+              Uri = $apiRoot + $Path
+              Method = $Method
+              Headers = $headers
+              StatusCodeVariable = 'httpStatus'
+              SkipHttpErrorCheck = $true
+              TimeoutSec = 30
+              ErrorAction = 'Stop'
+            }
+            if ($Method -ceq 'POST') {
+              if ([string]::IsNullOrEmpty($Body)) { throw 'A JSON body is required for POST requests.' }
+              $request.Body = $Body
+              $request.ContentType = 'application/json'
+            } elseif ($PSBoundParameters.ContainsKey('Body')) {
+              throw 'GET requests cannot include a request body.'
+            }
+            $bodyObject = Invoke-RestMethod @request
+            $status = [int]$httpStatus
+            if ($status -notin $AllowedStatus) { throw "GitHub API returned HTTP $status during preflight." }
+            return [pscustomobject]@{ Status = $status; Body = $bodyObject }
+          }
+
+          function Assert-SourcePushWorkflowEvidence {
+            param(
+              [Parameter(Mandatory)][string]$SourceSha,
+              [Parameter(Mandatory)][long]$WindowsBuildRunId,
+              [Parameter(Mandatory)][int]$WindowsBuildAttempt,
+              [Parameter(Mandatory)][long]$WindowsBuildWorkflowId
+            )
+            $workflowFiles = [string[]]@('source-checks.yml', 'source-pages.yml', 'windows-beta.yml')
+            $workflowIdsByFile = @{}
+            $requiredRunCounts = @{}
+            foreach ($workflowFile in $workflowFiles) {
+              $workflowPath = '.github/workflows/' + $workflowFile
+              $definitionResponse = Invoke-GitHubApi -Path ('actions/workflows/' + [Uri]::EscapeDataString($workflowFile))
+              $definition = $definitionResponse.Body
+              if ($definition.path -cne $workflowPath -or $definition.state -cne 'active' -or [Int64]$definition.id -le 0) {
+                throw 'A required Source_Code workflow definition is missing, inactive or unexpected.'
+              }
+              $workflowId = [Int64]$definition.id
+              foreach ($knownWorkflowId in $workflowIdsByFile.Values) {
+                if ([Int64]$knownWorkflowId -eq $workflowId) { throw 'Required workflow IDs are not unique.' }
+              }
+              $workflowIdsByFile[$workflowFile] = $workflowId
+              $workflowIdKey = $workflowId.ToString([Globalization.CultureInfo]::InvariantCulture)
+              $requiredRunCounts[$workflowIdKey] = 0
+            }
+            $windowsBetaWorkflowId = [Int64]$workflowIdsByFile['windows-beta.yml']
+            if ($WindowsBuildWorkflowId -ne $windowsBetaWorkflowId -or $WindowsBuildRunId -le 0 -or $WindowsBuildAttempt -lt 1) {
+              throw 'The verified Windows build identity or attempt is invalid.'
+            }
+
+            $encodedSourceSha = [Uri]::EscapeDataString($SourceSha)
+            $firstPagePath = ('actions/runs?head_sha={0}&branch=Source_Code&event=push&per_page=100&page=1' -f $encodedSourceSha)
+            $firstPageResponse = Invoke-GitHubApi -Path $firstPagePath
+            $firstPageEnvelope = $firstPageResponse.Body
+            if ($null -eq $firstPageEnvelope -or $null -eq $firstPageEnvelope.total_count) { throw 'The Source_Code push-run response is incomplete.' }
+            $expectedRunTotal = [Int64]$firstPageEnvelope.total_count
+            if ($expectedRunTotal -lt $workflowFiles.Count -or $expectedRunTotal -gt 1000) {
+              throw 'The complete Source_Code push-run result cannot be verified within the API pagination limit.'
+            }
+            $pageCount = [int][Math]::Ceiling($expectedRunTotal / 100.0)
+            if ($pageCount -lt 1 -or $pageCount -gt 10) { throw 'Source_Code push-run pagination exceeds the supported limit.' }
+
+            $allPushRuns = [Collections.Generic.List[object]]::new()
+            $seenRunIds = @{}
+            $verifiedWindowsRunCount = 0
+            for ($pageNumber = 1; $pageNumber -le $pageCount; $pageNumber++) {
+              if ($pageNumber -eq 1) {
+                $pageResponse = $firstPageResponse
+              } else {
+                $pagePath = ('actions/runs?head_sha={0}&branch=Source_Code&event=push&per_page=100&page={1}' -f $encodedSourceSha, $pageNumber)
+                $pageResponse = Invoke-GitHubApi -Path $pagePath
+              }
+              $pageEnvelope = $pageResponse.Body
+              if ($null -eq $pageEnvelope -or [Int64]$pageEnvelope.total_count -ne $expectedRunTotal) {
+                throw 'Source_Code push-run pagination changed or returned an incomplete result.'
+              }
+              $pageRuns = @($pageEnvelope.workflow_runs)
+              $remainingRuns = $expectedRunTotal - ([Int64]($pageNumber - 1) * 100)
+              if ($remainingRuns -gt 100) { $expectedPageCount = 100 } else { $expectedPageCount = [int]$remainingRuns }
+              if ($pageRuns.Count -ne $expectedPageCount) { throw 'A Source_Code push-run page is incomplete.' }
+              foreach ($workflowRun in $pageRuns) {
+                if ($null -eq $workflowRun) { throw 'A Source_Code push-run entry is empty.' }
+                $runId = [Int64]$workflowRun.id
+                if ($runId -le 0) { throw 'A Source_Code push-run ID is invalid.' }
+                $runIdKey = $runId.ToString([Globalization.CultureInfo]::InvariantCulture)
+                if ($seenRunIds.ContainsKey($runIdKey)) { throw 'Source_Code push-run pagination returned a duplicate run.' }
+                $seenRunIds[$runIdKey] = $true
+                if ($workflowRun.repository.full_name -cne $repository -or $workflowRun.head_repository.full_name -cne $repository -or
+                    $workflowRun.event -cne 'push' -or $workflowRun.head_branch -cne 'Source_Code' -or $workflowRun.head_sha -cne $SourceSha) {
+                  throw 'A push run does not match the official Source_Code commit.'
+                }
+                if ($workflowRun.status -cne 'completed' -or $workflowRun.conclusion -cne 'success' -or [int]$workflowRun.run_attempt -lt 1) {
+                  throw 'A push workflow for this Source_Code commit is incomplete or unsuccessful.'
+                }
+                $runWorkflowId = [Int64]$workflowRun.workflow_id
+                $runWorkflowIdKey = $runWorkflowId.ToString([Globalization.CultureInfo]::InvariantCulture)
+                if ($requiredRunCounts.ContainsKey($runWorkflowIdKey)) {
+                  $requiredRunCounts[$runWorkflowIdKey] = ([int]$requiredRunCounts[$runWorkflowIdKey]) + 1
+                }
+                if ($runId -eq $WindowsBuildRunId) {
+                  if ($runWorkflowId -ne $windowsBetaWorkflowId -or [int]$workflowRun.run_attempt -ne $WindowsBuildAttempt) {
+                    throw 'The Windows build run or attempt differs from the verified artifact source.'
+                  }
+                  $verifiedWindowsRunCount++
+                }
+                [void]$allPushRuns.Add($workflowRun)
+              }
+            }
+            if ($allPushRuns.Count -ne $expectedRunTotal -or $seenRunIds.Count -ne $expectedRunTotal) {
+              throw 'The complete Source_Code push-run result could not be retrieved.'
+            }
+            foreach ($workflowFile in $workflowFiles) {
+              $workflowIdKey = ([Int64]$workflowIdsByFile[$workflowFile]).ToString([Globalization.CultureInfo]::InvariantCulture)
+              if ([int]$requiredRunCounts[$workflowIdKey] -lt 1) {
+                throw 'A required Source_Code push workflow has no successful run for this commit.'
+              }
+            }
+            if ($verifiedWindowsRunCount -ne 1) { throw 'The specified Windows build run and attempt were not found exactly once.' }
+          }
+
+          $checkedOutSha = (& git -C $env:GITHUB_WORKSPACE rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $checkedOutSha -cne $env:EXPECTED_SHA) { throw 'The checkout does not match the workflow dispatch SHA.' }
+          $workflowResponse = Invoke-GitHubApi -Path 'actions/workflows/windows-beta.yml'
+          $workflow = $workflowResponse.Body
+          if ($workflow.path -cne '.github/workflows/windows-beta.yml' -or $workflow.state -cne 'active') { throw 'The official Windows build workflow path or state is unexpected.' }
+
+          $runResponse = Invoke-GitHubApi -Path "actions/runs/$buildRunId"
+          $buildRun = $runResponse.Body
+          if ($buildRun.repository.full_name -cne $repository -or $buildRun.head_repository.full_name -cne $repository) { throw 'The build run is not from the official repository.' }
+          if ([Int64]$buildRun.workflow_id -ne [Int64]$workflow.id) { throw 'The build run does not belong to windows-beta.yml.' }
+          if ($buildRun.event -cne 'push' -or $buildRun.head_branch -cne 'Source_Code' -or $buildRun.head_sha -cne $env:EXPECTED_SHA) { throw 'The build run must be the same Source_Code push commit as this publisher.' }
+          if ($buildRun.status -cne 'completed' -or $buildRun.conclusion -cne 'success') { throw 'The Source_Code build run has not completed successfully.' }
+          $buildAttempt = [int]$buildRun.run_attempt
+          if ($buildAttempt -lt 1) { throw 'The build run attempt is invalid.' }
+          Assert-SourcePushWorkflowEvidence -SourceSha $env:EXPECTED_SHA -WindowsBuildRunId $buildRunId -WindowsBuildAttempt $buildAttempt -WindowsBuildWorkflowId ([Int64]$workflow.id)
+
+          $jobsResponse = Invoke-GitHubApi -Path "actions/runs/$buildRunId/jobs?per_page=100"
+          $jobsEnvelope = $jobsResponse.Body
+          $jobs = @($jobsEnvelope.jobs)
+          if ([int]$jobsEnvelope.total_count -ne 3 -or $jobs.Count -ne 3) { throw 'The build run must contain exactly the build job and two installer jobs.' }
+          $jobNames = [string[]]@($jobs | ForEach-Object { $_.name })
+          $expectedJobNames = [string[]]@('Build and test Windows beta candidate', 'Installed candidate (exe)', 'Installed candidate (msi)')
+          [Array]::Sort($jobNames, [StringComparer]::Ordinal)
+          [Array]::Sort($expectedJobNames, [StringComparer]::Ordinal)
+          if (($jobNames -join '|') -cne ($expectedJobNames -join '|')) { throw 'The required build or installation job names are missing.' }
+          foreach ($job in $jobs) {
+            if ($job.status -cne 'completed' -or $job.conclusion -cne 'success') { throw 'Every build and installer verification job must pass.' }
+          }
+
+          $artifactResponse = Invoke-GitHubApi -Path "actions/runs/$buildRunId/artifacts?per_page=100"
+          if ([int]$artifactResponse.Body.total_count -gt 100) { throw 'Artifact pagination exceeds the supported single-page verification.' }
+          $artifactName = "shadowplayer-windows-candidate-$buildRunId-$buildAttempt"
+          $matchingArtifacts = @($artifactResponse.Body.artifacts | Where-Object { $_.name -ceq $artifactName })
+          if ($matchingArtifacts.Count -ne 1) { throw 'The run must contain exactly one immutable candidate artifact for its attempt.' }
+          $artifact = $matchingArtifacts[0]
+          if ([Int64]$artifact.id -le 0 -or [Int64]$artifact.size_in_bytes -le 0 -or $artifact.expired) { throw 'The candidate artifact ID is missing, empty or expired.' }
+          if ([Int64]$artifact.workflow_run.id -ne $buildRunId -or $artifact.workflow_run.head_sha -cne $env:EXPECTED_SHA -or $artifact.workflow_run.head_branch -cne 'Source_Code') { throw 'The artifact metadata does not match the verified build run.' }
+
+          $releaseInstructions = Join-Path $env:GITHUB_WORKSPACE 'packaging/windows/beta/ReleaseInstructions.md'
+          if (-not (Test-Path -LiteralPath $releaseInstructions -PathType Leaf)) { throw 'The reviewed ReleaseInstructions.md is required at the verified source commit.' }
+          $instructionItem = Get-Item -LiteralPath $releaseInstructions -Force
+          if (($instructionItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or $instructionItem.Length -le 0) { throw 'Release instructions must be a non-empty regular file.' }
+          $instructionBytes = [IO.File]::ReadAllBytes($releaseInstructions)
+          if ($instructionBytes.Length -ge 3 -and $instructionBytes[0] -eq 0xEF -and $instructionBytes[1] -eq 0xBB -and $instructionBytes[2] -eq 0xBF) { throw 'Release instructions must be UTF-8 without a byte-order mark.' }
+          [void][Text.UTF8Encoding]::new($false, $true).GetString($instructionBytes)
+          $downloadPath = Join-Path $env:RUNNER_TEMP 'shadowplayer-release-artifact'
+          if (Test-Path -LiteralPath $downloadPath) { throw 'The artifact extraction directory must be new.' }
+
+          $latestTag = Invoke-GitHubApi -Path 'git/ref/tags/latest' -AllowedStatus @(200, 404)
+          $latestByTag = Invoke-GitHubApi -Path 'releases/tags/latest' -AllowedStatus @(200, 404)
+          $latestRelease = Invoke-GitHubApi -Path 'releases/latest' -AllowedStatus @(200, 404)
+          $oldRelease = Invoke-GitHubApi -Path 'releases/tags/0.0.1' -AllowedStatus @(200, 404)
+          if ($latestTag.Status -ne 404 -or $latestByTag.Status -ne 404 -or $latestRelease.Status -ne 404 -or $oldRelease.Status -ne 404) { throw 'Existing latest or 0.0.1 release state blocks publication.' }
+          $currentRef = Invoke-GitHubApi -Path 'git/ref/heads/Source_Code'
+          if ($currentRef.Body.object.sha -cne $env:EXPECTED_SHA) { throw 'Source_Code advanced beyond the verified build commit.' }
+
+          "artifact_id=$($artifact.id)" >> $env:GITHUB_OUTPUT
+          "artifact_name=$artifactName" >> $env:GITHUB_OUTPUT
+          "build_run_id=$buildRunId" >> $env:GITHUB_OUTPUT
+          "build_attempt=$buildAttempt" >> $env:GITHUB_OUTPUT
+          "source_sha=$($env:EXPECTED_SHA)" >> $env:GITHUB_OUTPUT
+          "msi_sha256=$msiSha256" >> $env:GITHUB_OUTPUT
+          "setup_sha256=$setupSha256" >> $env:GITHUB_OUTPUT
+
+      - name: Download only the verified artifact ID from that run
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          artifact-ids: ${{ steps.preflight.outputs.artifact_id }}
+          path: ${{ runner.temp }}/shadowplayer-release-artifact
+          repository: KingsleyHK0323/ShadowPlayer
+          run-id: ${{ steps.preflight.outputs.build_run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Verify exact installer files and their supplied digests
+        id: artifact
+        shell: pwsh
+        env:
+          ARTIFACT_DIRECTORY: ${{ runner.temp }}/shadowplayer-release-artifact
+          MSI_SHA256: ${{ steps.preflight.outputs.msi_sha256 }}
+          SETUP_SHA256: ${{ steps.preflight.outputs.setup_sha256 }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $directory = $env:ARTIFACT_DIRECTORY
+          if (-not (Test-Path -LiteralPath $directory -PathType Container)) { throw 'The verified artifact was not downloaded.' }
+          $expectedNames = [string[]]@('ShadowPlayer_1.0.0_x64_en-US.msi', 'ShadowPlayer_1.0.0_x64-setup.exe', 'SHA256SUMS.txt')
+          $files = @(Get-ChildItem -LiteralPath $directory -Force)
+          if ($files.Count -ne 3 -or @($files | Where-Object { $_.PSIsContainer }).Count -ne 0) { throw 'The artifact must contain exactly the two installers and SHA256SUMS.txt.' }
+          foreach ($file in $files) {
+            if ($file.Length -le 0 -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'Artifact entries must be non-empty regular files.' }
+          }
+          $actualNames = [string[]]@($files | ForEach-Object { $_.Name })
+          [Array]::Sort($actualNames, [StringComparer]::Ordinal)
+          [Array]::Sort($expectedNames, [StringComparer]::Ordinal)
+          if (($actualNames -join '|') -cne ($expectedNames -join '|')) { throw 'The artifact file set is unexpected.' }
+          $msiPath = Join-Path $directory 'ShadowPlayer_1.0.0_x64_en-US.msi'
+          $setupPath = Join-Path $directory 'ShadowPlayer_1.0.0_x64-setup.exe'
+          $sumsPath = Join-Path $directory 'SHA256SUMS.txt'
+          $msiHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $msiPath).Hash.ToLowerInvariant()
+          $setupHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $setupPath).Hash.ToLowerInvariant()
+          if ($msiHash -cne $env:MSI_SHA256.ToLowerInvariant() -or $setupHash -cne $env:SETUP_SHA256.ToLowerInvariant()) { throw 'Installer bytes do not match the two manually supplied SHA-256 values.' }
+          $sumBytes = [IO.File]::ReadAllBytes($sumsPath)
+          if ($sumBytes.Length -ge 3 -and $sumBytes[0] -eq 0xEF -and $sumBytes[1] -eq 0xBB -and $sumBytes[2] -eq 0xBF) { throw 'SHA256SUMS.txt must be UTF-8 without a byte-order mark.' }
+          $sumText = [IO.File]::ReadAllText($sumsPath, [Text.UTF8Encoding]::new($false, $true))
+          $lf = [string][char]10
+          $expectedSums = "$msiHash  ShadowPlayer_1.0.0_x64_en-US.msi$lf$setupHash  ShadowPlayer_1.0.0_x64-setup.exe$lf"
+          if ($sumText -cne $expectedSums) { throw 'SHA256SUMS.txt does not match the verified installer bytes.' }
+          "msi_size=$((Get-Item -LiteralPath $msiPath).Length)" >> $env:GITHUB_OUTPUT
+          "setup_size=$((Get-Item -LiteralPath $setupPath).Length)" >> $env:GITHUB_OUTPUT
+
+      - name: Create the one-time latest tag and publish the exact verified files
+        id: publish
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ steps.preflight.outputs.source_sha }}
+          BUILD_RUN_ID: ${{ steps.preflight.outputs.build_run_id }}
+          BUILD_ATTEMPT: ${{ steps.preflight.outputs.build_attempt }}
+          ARTIFACT_ID: ${{ steps.preflight.outputs.artifact_id }}
+          ARTIFACT_NAME: ${{ steps.preflight.outputs.artifact_name }}
+          MSI_SHA256: ${{ steps.preflight.outputs.msi_sha256 }}
+          SETUP_SHA256: ${{ steps.preflight.outputs.setup_sha256 }}
+          ARTIFACT_DIRECTORY: ${{ runner.temp }}/shadowplayer-release-artifact
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $repository = 'KingsleyHK0323/ShadowPlayer'
+          $apiRoot = "https://api.github.com/repos/$repository/"
+          $headers = @{
+            Accept = 'application/vnd.github+json'
+            Authorization = "Bearer $env:GH_TOKEN"
+            'X-GitHub-Api-Version' = '2022-11-28'
+            'User-Agent' = 'ShadowPlayer-Windows-Beta-Publisher'
+          }
+          if ($env:GITHUB_REPOSITORY -cne $repository -or $env:GITHUB_REF -cne 'refs/heads/Source_Code' -or $env:GITHUB_EVENT_NAME -cne 'workflow_dispatch') { throw 'Publishing is restricted to the official Source_Code manual dispatch.' }
+          if ($env:GITHUB_ACTOR -cne 'KingsleyHK0323' -or $env:GITHUB_TRIGGERING_ACTOR -cne 'KingsleyHK0323' -or $env:GITHUB_RUN_ATTEMPT -cne '1') { throw 'Publisher identity or attempt is not authorized.' }
+          if ($env:SOURCE_SHA -cnotmatch '\A[0-9a-f]{40}\z' -or $env:MSI_SHA256 -cnotmatch '\A[0-9a-f]{64}\z' -or $env:SETUP_SHA256 -cnotmatch '\A[0-9a-f]{64}\z') { throw 'Verified source or artifact outputs are malformed.' }
+          $msiPath = Join-Path $env:ARTIFACT_DIRECTORY 'ShadowPlayer_1.0.0_x64_en-US.msi'
+          $setupPath = Join-Path $env:ARTIFACT_DIRECTORY 'ShadowPlayer_1.0.0_x64-setup.exe'
+          $sumsPath = Join-Path $env:ARTIFACT_DIRECTORY 'SHA256SUMS.txt'
+          $msiHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $msiPath).Hash.ToLowerInvariant()
+          $setupHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $setupPath).Hash.ToLowerInvariant()
+          if ($msiHash -cne $env:MSI_SHA256 -or $setupHash -cne $env:SETUP_SHA256) { throw 'Artifact bytes changed after their initial verification.' }
+
+          function Invoke-GitHubApi {
+            param(
+              [Parameter(Mandatory)][string]$Path,
+              [ValidateSet('GET', 'POST')][string]$Method = 'GET',
+              [string]$Body,
+              [int[]]$AllowedStatus = @(200)
+            )
+            $httpStatus = 0
+            $request = @{
+              Uri = $apiRoot + $Path
+              Method = $Method
+              Headers = $headers
+              StatusCodeVariable = 'httpStatus'
+              SkipHttpErrorCheck = $true
+              TimeoutSec = 30
+              ErrorAction = 'Stop'
+            }
+            if ($Method -ceq 'POST') {
+              if ([string]::IsNullOrEmpty($Body)) { throw 'A JSON body is required for POST requests.' }
+              $request.Body = $Body
+              $request.ContentType = 'application/json'
+            } elseif ($PSBoundParameters.ContainsKey('Body')) {
+              throw 'GET requests cannot include a request body.'
+            }
+            $bodyObject = Invoke-RestMethod @request
+            $status = [int]$httpStatus
+            if ($status -notin $AllowedStatus) { throw "GitHub API returned HTTP $status during final publication checks." }
+            return [pscustomobject]@{ Status = $status; Body = $bodyObject }
+          }
+
+          function Assert-SourcePushWorkflowEvidence {
+            param(
+              [Parameter(Mandatory)][string]$SourceSha,
+              [Parameter(Mandatory)][long]$WindowsBuildRunId,
+              [Parameter(Mandatory)][int]$WindowsBuildAttempt,
+              [Parameter(Mandatory)][long]$WindowsBuildWorkflowId
+            )
+            $workflowFiles = [string[]]@('source-checks.yml', 'source-pages.yml', 'windows-beta.yml')
+            $workflowIdsByFile = @{}
+            $requiredRunCounts = @{}
+            foreach ($workflowFile in $workflowFiles) {
+              $workflowPath = '.github/workflows/' + $workflowFile
+              $definitionResponse = Invoke-GitHubApi -Path ('actions/workflows/' + [Uri]::EscapeDataString($workflowFile))
+              $definition = $definitionResponse.Body
+              if ($definition.path -cne $workflowPath -or $definition.state -cne 'active' -or [Int64]$definition.id -le 0) {
+                throw 'A required Source_Code workflow definition is missing, inactive or unexpected.'
+              }
+              $workflowId = [Int64]$definition.id
+              foreach ($knownWorkflowId in $workflowIdsByFile.Values) {
+                if ([Int64]$knownWorkflowId -eq $workflowId) { throw 'Required workflow IDs are not unique.' }
+              }
+              $workflowIdsByFile[$workflowFile] = $workflowId
+              $workflowIdKey = $workflowId.ToString([Globalization.CultureInfo]::InvariantCulture)
+              $requiredRunCounts[$workflowIdKey] = 0
+            }
+            $windowsBetaWorkflowId = [Int64]$workflowIdsByFile['windows-beta.yml']
+            if ($WindowsBuildWorkflowId -ne $windowsBetaWorkflowId -or $WindowsBuildRunId -le 0 -or $WindowsBuildAttempt -lt 1) {
+              throw 'The verified Windows build identity or attempt is invalid.'
+            }
+
+            $encodedSourceSha = [Uri]::EscapeDataString($SourceSha)
+            $firstPagePath = ('actions/runs?head_sha={0}&branch=Source_Code&event=push&per_page=100&page=1' -f $encodedSourceSha)
+            $firstPageResponse = Invoke-GitHubApi -Path $firstPagePath
+            $firstPageEnvelope = $firstPageResponse.Body
+            if ($null -eq $firstPageEnvelope -or $null -eq $firstPageEnvelope.total_count) { throw 'The Source_Code push-run response is incomplete.' }
+            $expectedRunTotal = [Int64]$firstPageEnvelope.total_count
+            if ($expectedRunTotal -lt $workflowFiles.Count -or $expectedRunTotal -gt 1000) {
+              throw 'The complete Source_Code push-run result cannot be verified within the API pagination limit.'
+            }
+            $pageCount = [int][Math]::Ceiling($expectedRunTotal / 100.0)
+            if ($pageCount -lt 1 -or $pageCount -gt 10) { throw 'Source_Code push-run pagination exceeds the supported limit.' }
+
+            $allPushRuns = [Collections.Generic.List[object]]::new()
+            $seenRunIds = @{}
+            $verifiedWindowsRunCount = 0
+            for ($pageNumber = 1; $pageNumber -le $pageCount; $pageNumber++) {
+              if ($pageNumber -eq 1) {
+                $pageResponse = $firstPageResponse
+              } else {
+                $pagePath = ('actions/runs?head_sha={0}&branch=Source_Code&event=push&per_page=100&page={1}' -f $encodedSourceSha, $pageNumber)
+                $pageResponse = Invoke-GitHubApi -Path $pagePath
+              }
+              $pageEnvelope = $pageResponse.Body
+              if ($null -eq $pageEnvelope -or [Int64]$pageEnvelope.total_count -ne $expectedRunTotal) {
+                throw 'Source_Code push-run pagination changed or returned an incomplete result.'
+              }
+              $pageRuns = @($pageEnvelope.workflow_runs)
+              $remainingRuns = $expectedRunTotal - ([Int64]($pageNumber - 1) * 100)
+              if ($remainingRuns -gt 100) { $expectedPageCount = 100 } else { $expectedPageCount = [int]$remainingRuns }
+              if ($pageRuns.Count -ne $expectedPageCount) { throw 'A Source_Code push-run page is incomplete.' }
+              foreach ($workflowRun in $pageRuns) {
+                if ($null -eq $workflowRun) { throw 'A Source_Code push-run entry is empty.' }
+                $runId = [Int64]$workflowRun.id
+                if ($runId -le 0) { throw 'A Source_Code push-run ID is invalid.' }
+                $runIdKey = $runId.ToString([Globalization.CultureInfo]::InvariantCulture)
+                if ($seenRunIds.ContainsKey($runIdKey)) { throw 'Source_Code push-run pagination returned a duplicate run.' }
+                $seenRunIds[$runIdKey] = $true
+                if ($workflowRun.repository.full_name -cne $repository -or $workflowRun.head_repository.full_name -cne $repository -or
+                    $workflowRun.event -cne 'push' -or $workflowRun.head_branch -cne 'Source_Code' -or $workflowRun.head_sha -cne $SourceSha) {
+                  throw 'A push run does not match the official Source_Code commit.'
+                }
+                if ($workflowRun.status -cne 'completed' -or $workflowRun.conclusion -cne 'success' -or [int]$workflowRun.run_attempt -lt 1) {
+                  throw 'A push workflow for this Source_Code commit is incomplete or unsuccessful.'
+                }
+                $runWorkflowId = [Int64]$workflowRun.workflow_id
+                $runWorkflowIdKey = $runWorkflowId.ToString([Globalization.CultureInfo]::InvariantCulture)
+                if ($requiredRunCounts.ContainsKey($runWorkflowIdKey)) {
+                  $requiredRunCounts[$runWorkflowIdKey] = ([int]$requiredRunCounts[$runWorkflowIdKey]) + 1
+                }
+                if ($runId -eq $WindowsBuildRunId) {
+                  if ($runWorkflowId -ne $windowsBetaWorkflowId -or [int]$workflowRun.run_attempt -ne $WindowsBuildAttempt) {
+                    throw 'The Windows build run or attempt differs from the verified artifact source.'
+                  }
+                  $verifiedWindowsRunCount++
+                }
+                [void]$allPushRuns.Add($workflowRun)
+              }
+            }
+            if ($allPushRuns.Count -ne $expectedRunTotal -or $seenRunIds.Count -ne $expectedRunTotal) {
+              throw 'The complete Source_Code push-run result could not be retrieved.'
+            }
+            foreach ($workflowFile in $workflowFiles) {
+              $workflowIdKey = ([Int64]$workflowIdsByFile[$workflowFile]).ToString([Globalization.CultureInfo]::InvariantCulture)
+              if ([int]$requiredRunCounts[$workflowIdKey] -lt 1) {
+                throw 'A required Source_Code push workflow has no successful run for this commit.'
+              }
+            }
+            if ($verifiedWindowsRunCount -ne 1) { throw 'The specified Windows build run and attempt were not found exactly once.' }
+          }
+
+          $sourceRef = Invoke-GitHubApi -Path 'git/ref/heads/Source_Code'
+          if ($sourceRef.Body.object.sha -cne $env:SOURCE_SHA) { throw 'Source_Code advanced; publication is blocked.' }
+          $buildRun = (Invoke-GitHubApi -Path "actions/runs/$env:BUILD_RUN_ID").Body
+          if ($buildRun.repository.full_name -cne $repository -or $buildRun.head_repository.full_name -cne $repository -or [Int64]$buildRun.workflow_id -le 0) { throw 'The verified build run metadata is no longer valid.' }
+          if ($buildRun.event -cne 'push' -or $buildRun.head_branch -cne 'Source_Code' -or $buildRun.head_sha -cne $env:SOURCE_SHA -or $buildRun.status -cne 'completed' -or $buildRun.conclusion -cne 'success' -or [int]$buildRun.run_attempt -ne [int]$env:BUILD_ATTEMPT) { throw 'The successful build run no longer matches the verified source attempt.' }
+          $jobs = @((Invoke-GitHubApi -Path "actions/runs/$env:BUILD_RUN_ID/jobs?per_page=100").Body.jobs)
+          if ($jobs.Count -ne 3 -or @($jobs | Where-Object { $_.status -cne 'completed' -or $_.conclusion -cne 'success' }).Count -ne 0) { throw 'Build and both installer verification jobs must still be successful.' }
+          $artifacts = (Invoke-GitHubApi -Path "actions/runs/$env:BUILD_RUN_ID/artifacts?per_page=100").Body
+          $verifiedArtifact = @($artifacts.artifacts | Where-Object { [Int64]$_.id -eq [Int64]$env:ARTIFACT_ID -and $_.name -ceq $env:ARTIFACT_NAME })
+          if ($verifiedArtifact.Count -ne 1) { throw 'The immutable artifact ID or name is missing.' }
+          if ($verifiedArtifact[0].expired -or [Int64]$verifiedArtifact[0].workflow_run.id -ne [Int64]$env:BUILD_RUN_ID -or $verifiedArtifact[0].workflow_run.head_branch -cne 'Source_Code' -or $verifiedArtifact[0].workflow_run.head_sha -cne $env:SOURCE_SHA) { throw 'The immutable artifact identity or source commit changed.' }
+
+          $latestTag = Invoke-GitHubApi -Path 'git/ref/tags/latest' -AllowedStatus @(200, 404)
+          $latestByTag = Invoke-GitHubApi -Path 'releases/tags/latest' -AllowedStatus @(200, 404)
+          $latestRelease = Invoke-GitHubApi -Path 'releases/latest' -AllowedStatus @(200, 404)
+          $oldRelease = Invoke-GitHubApi -Path 'releases/tags/0.0.1' -AllowedStatus @(200, 404)
+          if ($latestTag.Status -ne 404 -or $latestByTag.Status -ne 404 -or $latestRelease.Status -ne 404 -or $oldRelease.Status -ne 404) { throw 'A latest or 0.0.1 tag/release now exists; no publication was attempted.' }
+
+          $instructionsPath = Join-Path $env:GITHUB_WORKSPACE 'packaging/windows/beta/ReleaseInstructions.md'
+          if (-not (Test-Path -LiteralPath $instructionsPath -PathType Leaf)) { throw 'The reviewed ReleaseInstructions.md is missing.' }
+          $instructionItem = Get-Item -LiteralPath $instructionsPath -Force
+          if (($instructionItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or $instructionItem.Length -le 0) { throw 'Release instructions must be a non-empty regular file.' }
+          $instructionBytes = [IO.File]::ReadAllBytes($instructionsPath)
+          if ($instructionBytes.Length -ge 3 -and $instructionBytes[0] -eq 0xEF -and $instructionBytes[1] -eq 0xBB -and $instructionBytes[2] -eq 0xBF) { throw 'Release instructions must be UTF-8 without a byte-order mark.' }
+          $instructionText = [Text.UTF8Encoding]::new($false, $true).GetString($instructionBytes)
+          if ([string]::IsNullOrWhiteSpace($instructionText) -or $instructionText -match '(?im)^\s*(TODO|TBD|DRAFT)\b|<\s*(SOURCE_SHA|MSI_SHA256|SETUP_SHA256)\s*>|\{\{') { throw 'Release instructions are empty or contain an unresolved placeholder.' }
+          $lf = [string][char]10
+          $notesPath = Join-Path $env:RUNNER_TEMP 'ShadowPlayer_1.0.0_Public_Beta_Release_Notes.md'
+          if (Test-Path -LiteralPath $notesPath) { throw 'The temporary release notes path must be new.' }
+          $notesSuffix = @(
+            '## Verified build metadata',
+            "- Source commit: $env:SOURCE_SHA",
+            '- Release assets:',
+            "- ShadowPlayer_1.0.0_x64_en-US.msi — SHA-256: $msiHash",
+            "- ShadowPlayer_1.0.0_x64-setup.exe — SHA-256: $setupHash",
+            '- SHA256SUMS.txt — contains the two verified installer digests'
+          ) -join $lf
+          $notesContent = $instructionText
+          if (-not $notesContent.EndsWith($lf, [StringComparison]::Ordinal)) { $notesContent += $lf }
+          $notesContent += $lf + '---' + $lf + $notesSuffix + $lf
+          $notesBytes = [Text.UTF8Encoding]::new($false, $true).GetBytes($notesContent)
+          $notesStream = [IO.File]::Open($notesPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+          try { $notesStream.Write($notesBytes, 0, $notesBytes.Length) } finally { $notesStream.Dispose() }
+
+          $secondSourceRef = Invoke-GitHubApi -Path 'git/ref/heads/Source_Code'
+          if ($secondSourceRef.Body.object.sha -cne $env:SOURCE_SHA) { throw 'Source_Code changed immediately before tag creation.' }
+          $secondOldRelease = Invoke-GitHubApi -Path 'releases/tags/0.0.1' -AllowedStatus @(200, 404)
+          $secondLatestRelease = Invoke-GitHubApi -Path 'releases/tags/latest' -AllowedStatus @(200, 404)
+          $secondLatestPointer = Invoke-GitHubApi -Path 'releases/latest' -AllowedStatus @(200, 404)
+          $secondLatestTag = Invoke-GitHubApi -Path 'git/ref/tags/latest' -AllowedStatus @(200, 404)
+          if ($secondOldRelease.Status -ne 404 -or $secondLatestRelease.Status -ne 404 -or $secondLatestPointer.Status -ne 404 -or $secondLatestTag.Status -ne 404) { throw 'The release/tag state changed during final pre-publication checks.' }
+
+          Assert-SourcePushWorkflowEvidence -SourceSha $env:SOURCE_SHA -WindowsBuildRunId ([Int64]$env:BUILD_RUN_ID) -WindowsBuildAttempt ([int]$env:BUILD_ATTEMPT) -WindowsBuildWorkflowId ([Int64]$buildRun.workflow_id)
+          $tagBody = @{ ref = 'refs/tags/latest'; sha = $env:SOURCE_SHA } | ConvertTo-Json -Compress
+          $createdTag = Invoke-GitHubApi -Path 'git/refs' -Method POST -Body $tagBody -AllowedStatus @(201)
+          if ($createdTag.Body.ref -cne 'refs/tags/latest' -or $createdTag.Body.object.sha -cne $env:SOURCE_SHA -or $createdTag.Body.object.type -cne 'commit') { throw 'The newly created latest tag does not point directly to the verified source commit.' }
+
+          $tagRef = Invoke-GitHubApi -Path 'git/ref/tags/latest'
+          if ($tagRef.Body.object.type -cne 'commit' -or $tagRef.Body.object.sha -cne $env:SOURCE_SHA) { throw 'The latest tag read-back does not match the verified source commit.' }
+          $postTagSourceRef = Invoke-GitHubApi -Path 'git/ref/heads/Source_Code'
+          $postTagOldRelease = Invoke-GitHubApi -Path 'releases/tags/0.0.1' -AllowedStatus @(200, 404)
+          $postTagLatestRelease = Invoke-GitHubApi -Path 'releases/tags/latest' -AllowedStatus @(200, 404)
+          if ($postTagSourceRef.Body.object.sha -cne $env:SOURCE_SHA -or $postTagOldRelease.Status -ne 404 -or $postTagLatestRelease.Status -ne 404) { throw 'A publication precondition changed after tag creation; the workflow will not retry.' }
+
+          & gh release create latest --verify-tag --latest --title 'ShadowPlayer 1.0.0 Public Beta' --notes-file $notesPath --repo $repository $msiPath $setupPath $sumsPath
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $release = (Invoke-GitHubApi -Path 'releases/tags/latest').Body
+          $latestReleaseReadBack = (Invoke-GitHubApi -Path 'releases/latest').Body
+          $finalTag = (Invoke-GitHubApi -Path 'git/ref/tags/latest').Body
+          $finalOldRelease = Invoke-GitHubApi -Path 'releases/tags/0.0.1' -AllowedStatus @(200, 404)
+          if ($finalOldRelease.Status -ne 404 -or $release.tag_name -cne 'latest' -or $release.name -cne 'ShadowPlayer 1.0.0 Public Beta' -or $release.draft -or $release.prerelease) { throw 'Published release metadata does not match the public beta contract.' }
+          if ([Int64]$latestReleaseReadBack.id -ne [Int64]$release.id -or $finalTag.object.type -cne 'commit' -or $finalTag.object.sha -cne $env:SOURCE_SHA) { throw 'Latest release or tag read-back does not match the verified publication.' }
+          if (-not $release.body.Contains($env:SOURCE_SHA) -or -not $release.body.Contains($msiHash) -or -not $release.body.Contains($setupHash) -or -not $release.body.Contains('ShadowPlayer_1.0.0_x64_en-US.msi') -or -not $release.body.Contains('ShadowPlayer_1.0.0_x64-setup.exe')) { throw 'Published release notes do not contain the verified source and asset metadata.' }
+          $releaseAssets = @($release.assets)
+          if ($releaseAssets.Count -ne 3) { throw 'The published release must contain exactly three assets.' }
+          $assetNames = [string[]]@($releaseAssets | ForEach-Object { $_.name })
+          $expectedAssetNames = [string[]]@('ShadowPlayer_1.0.0_x64_en-US.msi', 'ShadowPlayer_1.0.0_x64-setup.exe', 'SHA256SUMS.txt')
+          [Array]::Sort($assetNames, [StringComparer]::Ordinal)
+          [Array]::Sort($expectedAssetNames, [StringComparer]::Ordinal)
+          if (($assetNames -join '|') -cne ($expectedAssetNames -join '|')) { throw 'The published release asset set is unexpected.' }
+          foreach ($asset in $releaseAssets) {
+            if ($asset.state -cne 'uploaded' -or [Int64]$asset.size -le 0) { throw 'A published release asset is incomplete.' }
+          }
+          $output = @(
+            "source_sha=$env:SOURCE_SHA",
+            "msi_sha256=$msiHash",
+            "setup_sha256=$setupHash",
+            "msi_size=$((Get-Item -LiteralPath $msiPath).Length)",
+            "setup_size=$((Get-Item -LiteralPath $setupPath).Length)"
+          )
+          $output | Add-Content -LiteralPath $env:GITHUB_OUTPUT -Encoding utf8
+
+      - name: Verify public release downloads without authentication
+        shell: pwsh
+        env:
+          SOURCE_SHA: ${{ steps.publish.outputs.source_sha }}
+          MSI_SHA256: ${{ steps.publish.outputs.msi_sha256 }}
+          SETUP_SHA256: ${{ steps.publish.outputs.setup_sha256 }}
+          MSI_SIZE: ${{ steps.publish.outputs.msi_size }}
+          SETUP_SIZE: ${{ steps.publish.outputs.setup_size }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          if ($env:SOURCE_SHA -cnotmatch '\A[0-9a-f]{40}\z' -or $env:MSI_SHA256 -cnotmatch '\A[0-9a-f]{64}\z' -or $env:SETUP_SHA256 -cnotmatch '\A[0-9a-f]{64}\z') { throw 'Publication outputs are malformed.' }
+          $downloadRoot = Join-Path $env:RUNNER_TEMP 'shadowplayer-public-release-verification'
+          if (Test-Path -LiteralPath $downloadRoot) { throw 'The public verification directory must be new.' }
+          [IO.Directory]::CreateDirectory($downloadRoot) | Out-Null
+          $lf = [string][char]10
+          $files = @(
+            @{ Name = 'ShadowPlayer_1.0.0_x64_en-US.msi'; Sha256 = $env:MSI_SHA256; Size = [Int64]::Parse($env:MSI_SIZE, [Globalization.CultureInfo]::InvariantCulture) },
+            @{ Name = 'ShadowPlayer_1.0.0_x64-setup.exe'; Sha256 = $env:SETUP_SHA256; Size = [Int64]::Parse($env:SETUP_SIZE, [Globalization.CultureInfo]::InvariantCulture) }
+          )
+          foreach ($file in $files) {
+            $destination = Join-Path $downloadRoot $file.Name
+            $uri = "https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/latest/$($file.Name)"
+            $response = Invoke-WebRequest -Uri $uri -Method Get -MaximumRedirection 5 -TimeoutSec 300 -OutFile $destination -PassThru -ErrorAction Stop
+            if ($response.StatusCode -ne 200) { throw "Public download failed for $($file.Name) with HTTP $($response.StatusCode)." }
+            $item = Get-Item -LiteralPath $destination
+            if ($item.Length -ne $file.Size -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw "Public asset size or file type mismatch for $($file.Name)." }
+            $actualHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $destination).Hash.ToLowerInvariant()
+            if ($actualHash -cne $file.Sha256) { throw "Public asset SHA-256 mismatch for $($file.Name)." }
+          }
+          $sumsName = 'SHA256SUMS.txt'
+          $sumsPath = Join-Path $downloadRoot $sumsName
+          $sumsUri = "https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/latest/$sumsName"
+          $sumsResponse = Invoke-WebRequest -Uri $sumsUri -Method Get -MaximumRedirection 5 -TimeoutSec 60 -OutFile $sumsPath -PassThru -ErrorAction Stop
+          if ($sumsResponse.StatusCode -ne 200) { throw "Public checksum download returned HTTP $($sumsResponse.StatusCode)." }
+          $sumsBytes = [IO.File]::ReadAllBytes($sumsPath)
+          if ($sumsBytes.Length -ge 3 -and $sumsBytes[0] -eq 0xEF -and $sumsBytes[1] -eq 0xBB -and $sumsBytes[2] -eq 0xBF) { throw 'Public SHA256SUMS.txt must be UTF-8 without a byte-order mark.' }
+          $sumsText = [IO.File]::ReadAllText($sumsPath, [Text.UTF8Encoding]::new($false, $true))
+          $expectedSums = "$($env:MSI_SHA256)  ShadowPlayer_1.0.0_x64_en-US.msi$lf$($env:SETUP_SHA256)  ShadowPlayer_1.0.0_x64-setup.exe$lf"
+          if ($sumsText -cne $expectedSums) { throw 'The public checksum file does not match both public installer assets.' }
+          'Public unauthenticated asset downloads match the verified build digests.'

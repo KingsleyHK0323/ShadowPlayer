@@ -238,6 +238,45 @@ class VisualEvaluationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             evaluation.evaluate_last_segment(training, include_source_metrics=1)
 
+    def test_source_metrics_withhold_conflicts_without_mixing_sources_or_scoring_them(self):
+        training = (
+            replace(self.row(1, 1, 1, 0, -1), input_source="keyboard"),
+            replace(self.row(2, 1, 1, 10, 1), input_source="keyboard"),
+            replace(self.row(3, 1, 1, 20, 1), input_source="controller"),
+            replace(self.row(4, 1, 1, 30, 0.5), input_source="controller"),
+            replace(self.row(5, 2, 1, 40, 0), input_source="mouse"),
+            replace(self.row(6, 2, 1, 50, 0), input_source="mouse"),
+        )
+        held = (
+            replace(self.row(7, 1, 2, 0, -1), input_source="keyboard"),
+            replace(self.row(8, 1, 2, 10, 1), input_source="controller"),
+            replace(self.row(9, 2, 2, 20, 0), input_source="mouse"),
+        )
+
+        source_review = evaluation.evaluate_last_segment(
+            training + held, include_source_metrics=True,
+        )
+        self.assertIsNone(source_review.reason)
+        self.assertEqual(source_review.training_count, len(training))
+        self.assertEqual(source_review.held_out_count, len(held))
+        self.assertEqual([row.status for row in source_review.rows], ["supported"] * 3)
+        self.assertEqual([row.predicted_action for row in source_review.rows], [None, None, 0.0])
+
+        keyboard, mouse, controller = source_review.source_metrics
+        self.assertEqual((keyboard.source, keyboard.labeled, keyboard.answered,
+                          keyboard.direction_correct), ("keyboard", 1, 0, 0))
+        self.assertEqual((mouse.source, mouse.labeled, mouse.answered,
+                          mouse.direction_correct), ("mouse", 1, 1, 1))
+        self.assertEqual((controller.source, controller.labeled, controller.answered,
+                          controller.direction_correct), ("controller", 1, 1, 1))
+        self.assertAlmostEqual(controller.mean_absolute_error, 0.25)
+        self.assertEqual(source_review.all_metrics.action_answered, 1)
+        self.assertEqual(source_review.all_metrics.direction_correct, 1)
+
+        combined_review = evaluation.evaluate_last_segment(training + held)
+        self.assertEqual(combined_review.reason, "conflicting_training_actions")
+        self.assertEqual([row.status for row in combined_review.rows], ["not_evaluated"] * 3)
+
     def test_direct_import_mode(self):
         directory = ROOT / "src" / "python" / "shadowplayer_worker" / "perception"
         spec = importlib.util.spec_from_file_location("visual_evaluation_direct", directory / "visual_evaluation.py")

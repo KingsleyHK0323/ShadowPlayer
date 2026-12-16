@@ -480,12 +480,6 @@ def _validated_examples(examples, *, require_fit: bool):
         for label_id, rows in label_rows.items():
             if len(rows) < MIN_EXAMPLES_PER_LABEL:
                 raise ValueError(f"Label {label_id} needs at least two examples")
-            actions = [row.action for row in rows if row.action is not None]
-            directions = {0 if action == 0 else 1 if action > 0 else -1 for action in actions}
-            if len(directions) > 1:
-                raise ValueError(
-                    f"Label {label_id} has conflicting action directions; no action was averaged"
-                )
     return validated, anchor, label_rows
 
 
@@ -663,6 +657,18 @@ def _shape_consistent(first: VisualFeature, second: VisualFeature) -> bool:
             or (explained_fraction >= 1.0 / 3.0 and shift_magnitude < 0.5))
 
 
+def _action_direction(value: float) -> int:
+    return 0 if value == 0 else 1 if value > 0 else -1
+
+
+def _median_for_consistent_action_direction(actions) -> tuple[float | None, str | None]:
+    if len(actions) < MIN_PREDICTION_SUPPORT:
+        return None, None
+    if len({_action_direction(action) for action in actions}) != 1:
+        return None, "conflicting_action_directions"
+    return float(statistics.median(actions)), None
+
+
 class VisualTeachingModel:
     """A human-supervised nearest-neighbor visual classifier with explicit abstention."""
 
@@ -721,9 +727,10 @@ class VisualTeachingModel:
         A supported label needs two in-radius, shape-consistent examples, the
         minimum margin, and a best-to-second score ratio no greater than two
         thirds. A returned action separately needs two shape-consistent,
-        in-radius examples with explicit actions. Pass an action source to
-        require both examples from that source. An omitted source preserves
-        the legacy combined action result. Explicit None requests no action.
+        in-radius examples with explicit actions that agree on direction. Pass
+        an action source to require both examples from that source. An omitted
+        source preserves the legacy combined action result when its directions
+        agree. Explicit None requests no action.
         """
         if type(include_combined_action) is not bool:
             raise ValueError("include_combined_action must be a boolean")
@@ -800,20 +807,22 @@ class VisualTeachingModel:
                 self._normalized_region_anchor, action_support_count,
                 selected, None if legacy else "label_" + status,
             )
-        action = (float(statistics.median(supported_actions))
-                  if action_support_count >= MIN_PREDICTION_SUPPORT else None)
-        reason = None
+        action, action_conflict_reason = _median_for_consistent_action_direction(
+            supported_actions
+        )
+        reason = action_conflict_reason if legacy else None
         if not legacy:
             if selected is None:
                 missing = action_source is None or (type(action_source) is str and action_source == "no_action")
                 reason = "source_not_selected" if missing else "unsupported_source"
             else:
-                reason = "supported" if action is not None else "insufficient_source_support"
+                reason = action_conflict_reason or (
+                    "supported" if action is not None else "insufficient_source_support"
+                )
         combined_action = None
         if include_combined_action:
             combined = [row.action for row in shape_supported_rows if row.action is not None]
-            if len(combined) >= MIN_PREDICTION_SUPPORT:
-                combined_action = float(statistics.median(combined))
+            combined_action, _ = _median_for_consistent_action_direction(combined)
         return VisualPrediction(
             status, best, self._label_text[best], action,
             support_count, best_distance, margin, self._normalized_region_anchor,
@@ -852,3 +861,4 @@ class VisualTeachingModel:
 
 
 # Signature: OpenAI-Codex_beta_scope_qa
+# Signature: OpenAI-Codex

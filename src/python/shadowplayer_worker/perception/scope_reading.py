@@ -1,4 +1,4 @@
-"""Bounded local image summaries and explicit masked-PNG preparation. OpenAI-Codex_beta_reading."""
+"""Bounded local image summaries and explicit masked-PNG preparation. OpenAI-Codex_beta_reading. OpenAI-Codex."""
 
 from __future__ import annotations
 
@@ -16,6 +16,15 @@ MAX_IMAGE_DIMENSION = 8192
 MAX_IMAGE_PIXELS = 16_000_000
 MAX_SCOPE_MASKS = 64
 SCOPE_EVIDENCE_THRESHOLD = 0.75
+SCENE_KINDS = frozenset({
+    "icon", "character", "object", "terrain", "interface", "objective",
+    "dialogue", "menu", "status_bar", "event", "unknown",
+})
+SCENE_REPORTABLE_KINDS = frozenset(SCENE_KINDS - {"unknown"})
+SCENE_UNREPORTED_NOTE = (
+    "Information not reported by the model may still be present in the image. "
+    "An unreported category is not evidence of absence."
+)
 
 PixelBox = tuple[int, int, int, int]
 
@@ -77,6 +86,7 @@ class VerifiedObservation:
     confidence: float
     adoptable: bool
     reasons: tuple[str, ...]
+    scene_kind: str = "unknown"
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,6 +113,30 @@ class ScopeReadingVerification:
     png_unobserved_visible_area_px: int
     evidence_threshold: float
     evidence_sufficient: bool
+
+
+@dataclass(frozen=True, slots=True)
+class SceneEventEvidence:
+    """A scene category and its verified boxes without event text or image data."""
+
+    index: int
+    scene_kind: str
+    status: Literal["located", "needs_review"]
+    source_box: PixelBox
+    png_box: PixelBox
+    confidence: float
+    reasons: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ScopeSceneReview:
+    """Transient evidence groups for one already-authorized scope-reading result."""
+
+    located: tuple[SceneEventEvidence, ...]
+    needs_review: tuple[SceneEventEvidence, ...]
+    unreported_kinds: tuple[str, ...]
+    unreported_note: str
+    verification: ScopeReadingVerification
 
 
 @dataclass(frozen=True, slots=True)
@@ -629,7 +663,7 @@ def verify_scope_reading(
             reasons.append("blank-content")
         if confidence < SCOPE_EVIDENCE_THRESHOLD:
             reasons.append("low-confidence")
-        verified_parts.append(("text", index, source_box, png_box, confidence, reasons))
+        verified_parts.append(("text", index, source_box, png_box, confidence, reasons, "unknown"))
         source_boxes.append(source_box)
         png_boxes.append(png_box)
         raw_text.append((recognized, value))
@@ -649,6 +683,9 @@ def verify_scope_reading(
         if type(order) is not int or order != index:
             raise ValueError("A UI event is invalid")
         confidence = _validate_confidence(getattr(row, "confidence", None))
+        scene_kind = getattr(row, "scene_kind", "unknown")
+        if type(scene_kind) is not str or scene_kind not in SCENE_KINDS:
+            raise ValueError("A UI event category is invalid")
         bounds = getattr(row, "bounds", None)
         source_box = _normalized_box_to_pixels(bounds, source_size)
         png_box = _normalized_box_to_pixels(bounds, png_size)
@@ -660,7 +697,7 @@ def verify_scope_reading(
             reasons.append("blank-content")
         if confidence < SCOPE_EVIDENCE_THRESHOLD:
             reasons.append("low-confidence")
-        verified_parts.append(("event", index, source_box, png_box, confidence, reasons))
+        verified_parts.append(("event", index, source_box, png_box, confidence, reasons, scene_kind))
         source_event_boxes.append(source_box)
         png_event_boxes.append(png_box)
 
@@ -670,11 +707,11 @@ def verify_scope_reading(
         for index in (conflict.first_text_index, conflict.second_text_index)
     }
     observations = []
-    for kind, index, source_box, png_box, confidence, reasons in verified_parts:
+    for kind, index, source_box, png_box, confidence, reasons, scene_kind in verified_parts:
         if kind == "text" and index in conflicted_indices:
             reasons.append("numeric-conflict")
         observations.append(VerifiedObservation(
-            kind, index, source_box, png_box, confidence, not reasons, tuple(reasons),
+            kind, index, source_box, png_box, confidence, not reasons, tuple(reasons), scene_kind,
         ))
 
     all_source_boxes = tuple(source_boxes + source_event_boxes)
@@ -692,6 +729,82 @@ def verify_scope_reading(
         png_mask_area, png_visible_area, png_observed_area,
         png_visible_area - png_observed_area,
         SCOPE_EVIDENCE_THRESHOLD, evidence_sufficient,
+    )
+
+
+def review_scope_reading_scene(
+    result,
+    *,
+    source_size: tuple[int, int],
+    png_size: tuple[int, int],
+    masks: Sequence[PixelBox] = (),
+) -> ScopeSceneReview:
+    """Classify one current result's event rows using the existing geometry checks.
+
+    Call only after the UI has confirmed that this exact result belongs to the
+    current authorized request, frame, source, scope, and mask set. The returned
+    report contains indices and bounded evidence only. It does not retain names,
+    meanings, pixel data, request details, or frame identity.
+    """
+    if getattr(result, "modality", None) != "scope_reading":
+        raise ValueError("The result is not a general scope-reading response")
+    text_rows = getattr(result, "text", None)
+    event_rows = getattr(result, "events", None)
+    if type(text_rows) is not tuple or type(event_rows) is not tuple:
+        raise ValueError("The scope-reading result is invalid")
+    verification = verify_scope_reading(
+        text_rows, event_rows, source_size=source_size, png_size=png_size, masks=masks,
+    )
+    kinds_by_location: dict[tuple[str, PixelBox], dict[str, set[int]]] = {}
+    for observation in verification.observations:
+        if observation.kind != "event" or observation.scene_kind == "unknown":
+            continue
+        for coordinate_space, box in (
+                ("source", observation.source_box), ("png", observation.png_box)):
+            kinds_by_location.setdefault((coordinate_space, box), {}).setdefault(
+                observation.scene_kind, set(),
+            ).add(observation.index)
+    ambiguous_scene_indices = set()
+    for category_indices in kinds_by_location.values():
+        if len(category_indices) > 1:
+            for indices in category_indices.values():
+                ambiguous_scene_indices.update(indices)
+
+    by_key = {(item.kind, item.index): item for item in verification.observations}
+    located = []
+    needs_review = []
+    reported_kinds = set()
+    for index in range(len(event_rows)):
+        item = by_key.get(("event", index))
+        if item is None:
+            raise ValueError("The scope-reading result has no verified event location")
+        scene_kind = item.scene_kind
+        if type(scene_kind) is not str or scene_kind not in SCENE_KINDS:
+            raise ValueError("The scope-reading result has an invalid scene category")
+        reasons = list(item.reasons)
+        if scene_kind != "unknown":
+            reported_kinds.add(scene_kind)
+        if scene_kind == "unknown":
+            reasons.append("unknown-category")
+        if index in ambiguous_scene_indices:
+            reasons.append("same-box-category-conflict")
+        if verification.conflicts:
+            reasons.append("numeric-conflict-blocks-positive-review")
+        status = (
+            "located"
+            if (scene_kind != "unknown" and item.adoptable
+                and index not in ambiguous_scene_indices and not verification.conflicts)
+            else "needs_review"
+        )
+        record = SceneEventEvidence(
+            index, scene_kind, status, item.source_box, item.png_box,
+            item.confidence, tuple(reasons),
+        )
+        (located if status == "located" else needs_review).append(record)
+    unreported_kinds = tuple(sorted(SCENE_REPORTABLE_KINDS - reported_kinds))
+    return ScopeSceneReview(
+        tuple(located), tuple(needs_review), unreported_kinds,
+        SCENE_UNREPORTED_NOTE, verification,
     )
 
 

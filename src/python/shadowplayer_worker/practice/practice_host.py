@@ -176,6 +176,35 @@ class PracticeHost:
         return self._hwnd
 
     @classmethod
+    def _child_launch_target(cls):
+        """Return the fixed source or frozen child command and its working directory."""
+
+        if getattr(sys, "frozen", False):
+            try:
+                host_executable = Path(sys.executable).resolve(strict=True)
+                if (not host_executable.is_file()
+                        or host_executable.name.casefold() != "shadowplayer.exe"):
+                    raise OSError("invalid frozen host executable")
+                bundle_root = host_executable.parent
+                child_executable = (bundle_root / "ShadowPlayerPractice.exe").resolve(
+                    strict=True
+                )
+                if (child_executable.parent != bundle_root
+                        or child_executable.name.casefold() != "shadowplayerpractice.exe"
+                        or not child_executable.is_file()):
+                    raise OSError("invalid frozen practice child")
+            except (OSError, RuntimeError, ValueError):
+                raise PracticeHostError("Practice target could not be started.") from None
+            return [str(child_executable), "--practice-child"], str(bundle_root)
+
+        script_path = Path(__file__).absolute().parent / "practice_target.py"
+        if not script_path.is_absolute() or script_path.parent != Path(__file__).absolute().parent:
+            raise PracticeHostError("Practice target could not be started.")
+        return [sys.executable, "-B", "-I", str(script_path), "--practice-child"], str(
+            script_path.parent
+        )
+
+    @classmethod
     def launch(cls, session_id, start_group, start_index, *, popen_factory=None,
                clock=time.monotonic, api=None):
         """Start one fixed child and finish its open handshake within five seconds.
@@ -212,17 +241,14 @@ class PracticeHost:
 
         host = cls(session_id, start_group, start_index, clock=clock, api=api)
         host._wire_session = session_id
-        script_path = Path(__file__).absolute().parent / "practice_target.py"
-        if not script_path.is_absolute() or script_path.parent != Path(__file__).absolute().parent:
-            raise PracticeHostError("Practice target could not be started.")
-        command = [sys.executable, "-B", "-I", str(script_path), "--practice-child"]
+        command, child_cwd = cls._child_launch_target()
         kwargs = {
             "stdin": subprocess.PIPE,
             "stdout": subprocess.PIPE,
             "stderr": subprocess.DEVNULL,
             "shell": False,
             "close_fds": True,
-            "cwd": str(script_path.parent),
+            "cwd": child_cwd,
             "env": cls._minimal_environment(),
             "bufsize": 0,
             "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0),

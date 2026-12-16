@@ -1,4 +1,4 @@
-"""Offline contract tests for local/cloud multimodal assistance. OpenAI-Codex integration."""
+"""Offline contract tests for local/cloud multimodal assistance. OpenAI-Codex integration. OpenAI-Codex."""
 
 import json
 import hashlib
@@ -9,7 +9,11 @@ import tempfile
 import unittest
 from unittest.mock import Mock
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
+_REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(_REPOSITORY_ROOT / "src" / "python"))
+
+# OpenAI-Codex
+
 from shadowplayer_worker.providers.ai_assist import (
     ActionSuggestion,
     MultimodalClient as _MultimodalClient,
@@ -1545,6 +1549,90 @@ class ProviderTests(unittest.TestCase):
             self.assertEqual(rows[0][0], 0)
             self.assertLessEqual(rows[-1][0], 3600)
             self.assertEqual(rows[-1][3], 1)
+
+class ScopeSceneKindParsingTests(unittest.TestCase):
+    def setUp(self):
+        from shadowplayer_worker.perception.scope_reading import SCENE_KINDS
+        from shadowplayer_worker.providers.ai_assist import _parse_content
+
+        self.scene_kinds = SCENE_KINDS
+        self.parse = _parse_content
+
+    @staticmethod
+    def event_row(kind="icon"):
+        row = {
+            "name": "Score icon",
+            "meaning": "Visible score indicator",
+            "confidence": .75,
+            "bounds": [.1, .2, .3, .4],
+            "order": 0,
+        }
+        if kind is not ...:
+            row["kind"] = kind
+        return row
+
+    def parse_scope(self, events):
+        return self.parse(
+            json.dumps({"text": [], "events": events}),
+            "scope_reading", allow_suggestion=False, purpose="scope_reading",
+        )
+
+    def test_scope_reading_accepts_all_fixed_categories_and_legacy_unknown(self):
+        for category in self.scene_kinds:
+            with self.subTest(category=category):
+                result = self.parse_scope([self.event_row(category)])
+                self.assertEqual(result.events[0].scene_kind, category)
+                self.assertEqual(result.modality, "scope_reading")
+                self.assertIsNone(result.suggestion)
+
+        legacy = self.parse_scope([self.event_row(...)])
+        self.assertEqual(legacy.events[0].scene_kind, "unknown")
+
+        from shadowplayer_worker.providers.ai_assist import UIEvent
+        old_call = UIEvent("name", "meaning", .9, (.1, .2, .3, .4), 0)
+        self.assertEqual(old_call.scene_kind, "unknown")
+
+    def test_invalid_category_types_and_extra_fields_are_rejected(self):
+        for category in (None, False, 1, "Icon", "loading", []):
+            with self.subTest(category=category):
+                with self.assertRaises(ProviderError):
+                    self.parse_scope([self.event_row(category)])
+        extra = self.event_row("icon")
+        extra["action"] = "left"
+        with self.assertRaises(ProviderError):
+            self.parse_scope([extra])
+
+    def test_scene_kind_is_rejected_for_every_other_parser_purpose(self):
+        event = self.event_row("icon")
+        cases = (
+            ("vision", False, "signal_review", {"text": [], "events": [event]}),
+            ("vision", True, "signal_review", {"text": [], "events": [event]}),
+            ("vision", False, "scope_reading", {"text": [], "events": [event]}),
+            ("scope_reading", True, "scope_reading", {"text": [], "events": [event]}),
+            ("text", True, "historical_review", {
+                "suggestion": {"action": "unknown", "reason": "Unclear.", "confidence": .8},
+                "events": [event],
+            }),
+        )
+        for modality, allow_suggestion, purpose, payload in cases:
+            with self.subTest(modality=modality, purpose=purpose, allow=allow_suggestion):
+                with self.assertRaises(ProviderError):
+                    self.parse(
+                        json.dumps(payload), modality, allow_suggestion=allow_suggestion,
+                        purpose=purpose,
+                    )
+
+    def test_duplicate_kind_key_is_rejected(self):
+        content = (
+            '{"text":[],"events":[{"name":"Score icon","meaning":"Visible score",'
+            '"confidence":0.75,"bounds":[0.1,0.2,0.3,0.4],"order":0,'
+            '"kind":"icon","kind":"menu"}]}'
+        )
+        with self.assertRaises(ProviderError):
+            self.parse(
+                content, "scope_reading", allow_suggestion=False, purpose="scope_reading",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

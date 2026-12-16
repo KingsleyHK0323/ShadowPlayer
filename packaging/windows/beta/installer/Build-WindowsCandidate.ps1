@@ -1,0 +1,309 @@
+#Requires -Version 7.2
+# OpenAI-Codex
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory = $true)][string]$PayloadRoot,
+    [Parameter(Mandatory = $true)][string]$ManifestPath,
+    [Parameter(Mandatory = $true)][string]$OutputDirectory,
+    [Parameter(Mandatory = $true)][ValidatePattern('^[0-9A-Fa-f]{64}$')][string]$ExpectedManifestSha256
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+Import-Module ([IO.Path]::Combine($PSScriptRoot, 'WindowsCandidate.MsiTools.psm1')) -Force -ErrorAction Stop
+Assert-GitHubHostedWindows
+
+$productName = 'ShadowPlayer 1.0.0 Public Beta'
+$manufacturer = 'KingsleyHK0323'
+$productVersion = '1.0.0'
+$architecture = 'x64'
+$upgradeCode = '{4A5315AC-1648-50E0-A775-EA9B27AE5C70}'
+$productCode = '{C6E1EF7A-153E-5C57-8A1D-EBB732EAC5A0}'
+$msiFileName = 'ShadowPlayer_1.0.0_x64_en-US.msi'
+$setupFileName = 'ShadowPlayer_1.0.0_x64-setup.exe'
+$cabinetName = 'ShadowPlayerPayload.cab'
+$summaryTemplate = 'x64;1033'
+$footerMagic = 'SPSETUPMSI000001'
+$footerSize = 56
+
+$payloadFullPath = Get-CanonicalPath $PayloadRoot
+$manifest = Read-ShadowPlayerManifest -ManifestPath $ManifestPath -ExpectedSha256 $ExpectedManifestSha256
+Assert-NoReparseAncestors -Path $payloadFullPath
+$physicalPayload = @(Assert-PayloadMatchesManifest -Manifest $manifest -PayloadRoot $payloadFullPath)
+$plan = New-MsiPayloadPlan -PayloadFiles $physicalPayload
+
+$outputFullPath = [IO.Path]::GetFullPath($OutputDirectory)
+if (Test-Path -LiteralPath $outputFullPath) { throw 'OutputDirectory must not exist; the builder never overwrites existing output.' }
+$outputParent = [IO.Path]::GetDirectoryName($outputFullPath)
+if ([string]::IsNullOrWhiteSpace($outputParent) -or -not (Test-Path -LiteralPath $outputParent -PathType Container)) {
+    throw 'OutputDirectory parent must already exist.'
+}
+Assert-NoReparseAncestors -Path $outputParent
+if ((Test-PathWithin -Parent $payloadFullPath -Child $outputFullPath) -or (Test-PathWithin -Parent $outputFullPath -Child $payloadFullPath)) {
+    throw 'OutputDirectory and PayloadRoot must not contain or overlap one another.'
+}
+if (Test-PathWithin -Parent $payloadFullPath -Child $manifest.FullPath) { throw 'ManifestPath must remain external to PayloadRoot.' }
+
+$runnerTemp = Get-CanonicalPath $env:RUNNER_TEMP
+Assert-NoReparseAncestors -Path $runnerTemp
+$workRoot = Join-Path $runnerTemp ('ShadowPlayerCandidate-' + [Guid]::NewGuid().ToString('N'))
+$stagedOutput = Join-Path $outputParent ('.ShadowPlayerCandidate-' + [Guid]::NewGuid().ToString('N'))
+if ((Test-Path -LiteralPath $workRoot) -or (Test-Path -LiteralPath $stagedOutput)) { throw 'A generated unique work path already exists.' }
+$workCreated = $false
+$stageCreated = $false
+$installer = $null
+$database = $null
+$summary = $null
+try {
+    [void][IO.Directory]::CreateDirectory($workRoot)
+    $workCreated = $true
+    [void][IO.Directory]::CreateDirectory($stagedOutput)
+    $stageCreated = $true
+
+    $runnerTempAscii = [Text.Encoding]::ASCII.GetString([Text.Encoding]::ASCII.GetBytes($runnerTemp))
+    if ($runnerTempAscii -cne $runnerTemp -or $runnerTemp.Contains('"')) { throw 'RUNNER_TEMP must be ASCII and quote-free for the built-in makecab definition file.' }
+    $stagingPayload = Join-Path $workRoot 'payload'
+    $cabRoot = Join-Path $workRoot 'cab'
+    $cabExtract = Join-Path $workRoot 'cab-extracted'
+    [void][IO.Directory]::CreateDirectory($stagingPayload)
+    [void][IO.Directory]::CreateDirectory($cabRoot)
+    [void][IO.Directory]::CreateDirectory($cabExtract)
+
+    $stagedFiles = [Collections.Generic.List[object]]::new()
+    foreach ($file in $plan.Files) {
+        $destination = Join-Path $stagingPayload $file.CabinetStageName
+        [IO.File]::Copy($file.SourcePath, $destination, $false)
+        if ((Get-Sha256Hex -Path $destination) -cne $file.Sha256) { throw "Staging copy changed payload bytes: $($file.RelativePath)" }
+        $stagedFiles.Add([pscustomobject]@{ Path = $destination; FileId = $file.FileId })
+    }
+
+    $makecab = Join-Path $env:WINDIR 'System32\makecab.exe'
+    $expand = Join-Path $env:WINDIR 'System32\expand.exe'
+    $compilerCandidates = @(
+        (Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'),
+        (Join-Path $env:WINDIR 'Microsoft.NET\Framework\v4.0.30319\csc.exe')
+    )
+    $compiler = $compilerCandidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+    foreach ($tool in @($makecab,$expand,$compiler)) {
+        if ([string]::IsNullOrWhiteSpace([string]$tool) -or -not (Test-Path -LiteralPath $tool -PathType Leaf)) {
+            throw 'A required Windows inbox packaging tool (makecab, expand, or .NET Framework csc) is unavailable.'
+        }
+    }
+
+    $definitionFile = Join-Path $cabRoot 'payload.ddf'
+    $definition = [Collections.Generic.List[string]]::new()
+    $definition.Add('.OPTION EXPLICIT')
+    $definition.Add('.Set CabinetNameTemplate=' + $cabinetName)
+    $definition.Add('.Set DiskDirectoryTemplate=.')
+    $definition.Add('.Set CompressionType=MSZIP')
+    $definition.Add('.Set MaxDiskSize=0')
+    $definition.Add('.Set Cabinet=ON')
+    $definition.Add('.Set Compress=ON')
+    foreach ($file in $stagedFiles) {
+        $definition.Add(('"{0}" "{1}"' -f $file.Path, $file.FileId))
+    }
+    [IO.File]::WriteAllLines($definitionFile, $definition, [Text.Encoding]::ASCII)
+    Push-Location -LiteralPath $cabRoot
+    try {
+        & $makecab /F $definitionFile | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "makecab.exe failed with exit code $LASTEXITCODE." }
+    }
+    finally { Pop-Location }
+    $cabinetPath = Join-Path $cabRoot $cabinetName
+    if (-not (Test-Path -LiteralPath $cabinetPath -PathType Leaf)) { throw 'makecab.exe did not create the expected payload cabinet.' }
+
+    $msiWorkPath = Join-Path $workRoot 'candidate.msi'
+    $installer = New-WindowsInstallerCom
+    $database = $installer.OpenDatabase($msiWorkPath, 3)
+    $summary = $database.SummaryInformation(20)
+    $summary.Property(1) = 0
+    $summary.Persist()
+    Release-ComReference $summary
+    $summary = $null
+
+    $definitions = @(
+        'CREATE TABLE `Property` (`Property` CHAR(72) NOT NULL, `Value` CHAR(0) NOT NULL PRIMARY KEY `Property`)',
+        'CREATE TABLE `Directory` (`Directory` CHAR(72) NOT NULL, `Directory_Parent` CHAR(72), `DefaultDir` CHAR(255) NOT NULL PRIMARY KEY `Directory`)',
+        'CREATE TABLE `Feature` (`Feature` CHAR(38) NOT NULL, `Feature_Parent` CHAR(38), `Title` CHAR(64), `Description` CHAR(255), `Display` SHORT, `Level` SHORT NOT NULL, `Directory_` CHAR(72), `Attributes` SHORT NOT NULL PRIMARY KEY `Feature`)',
+        'CREATE TABLE `FeatureComponents` (`Feature_` CHAR(38) NOT NULL, `Component_` CHAR(72) NOT NULL PRIMARY KEY `Feature_`, `Component_`)',
+        'CREATE TABLE `Component` (`Component` CHAR(72) NOT NULL, `ComponentId` CHAR(38), `Directory_` CHAR(72) NOT NULL, `Attributes` SHORT NOT NULL, `Condition` CHAR(255), `KeyPath` CHAR(72) PRIMARY KEY `Component`)',
+        'CREATE TABLE `File` (`File` CHAR(72) NOT NULL, `Component_` CHAR(72) NOT NULL, `FileName` CHAR(255) NOT NULL, `FileSize` LONG NOT NULL, `Version` CHAR(72), `Language` CHAR(20), `Attributes` SHORT NOT NULL, `Sequence` SHORT NOT NULL PRIMARY KEY `File`)',
+        'CREATE TABLE `Media` (`DiskId` SHORT NOT NULL, `LastSequence` LONG NOT NULL, `DiskPrompt` CHAR(64), `Cabinet` CHAR(255), `VolumeLabel` CHAR(32), `Source` CHAR(72) PRIMARY KEY `DiskId`)',
+        'CREATE TABLE `Registry` (`Registry` CHAR(72) NOT NULL, `Root` SHORT NOT NULL, `Key` CHAR(255) NOT NULL, `Name` CHAR(255), `Value` CHAR(255), `Component_` CHAR(72) NOT NULL PRIMARY KEY `Registry`)',
+        'CREATE TABLE `CreateFolder` (`Directory_` CHAR(72) NOT NULL, `Component_` CHAR(72) NOT NULL PRIMARY KEY `Directory_`, `Component_`)',
+        'CREATE TABLE `Shortcut` (`Shortcut` CHAR(72) NOT NULL, `Directory_` CHAR(72) NOT NULL, `Name` CHAR(128) NOT NULL, `Component_` CHAR(72) NOT NULL, `Target` CHAR(72) NOT NULL, `Arguments` CHAR(255), `Description` CHAR(255), `Hotkey` SHORT, `Icon_` CHAR(72), `IconIndex` SHORT, `ShowCmd` SHORT, `WkDir` CHAR(72), `DisplayResourceDLL` CHAR(255), `DisplayResourceId` LONG, `DescriptionResourceDLL` CHAR(255), `DescriptionResourceId` LONG PRIMARY KEY `Shortcut`)',
+        'CREATE TABLE `LaunchCondition` (`Condition` CHAR(255) NOT NULL, `Description` CHAR(255) NOT NULL PRIMARY KEY `Condition`)',
+        'CREATE TABLE `AppSearch` (`Property` CHAR(72) NOT NULL, `Signature_` CHAR(72) NOT NULL PRIMARY KEY `Property`, `Signature_`)',
+        'CREATE TABLE `RegLocator` (`Signature_` CHAR(72) NOT NULL, `Root` SHORT NOT NULL, `Key` CHAR(255) NOT NULL, `Name` CHAR(255), `Type` SHORT NOT NULL PRIMARY KEY `Signature_`)',
+        'CREATE TABLE `InstallExecuteSequence` (`Action` CHAR(72) NOT NULL, `Condition` CHAR(255), `Sequence` SHORT NOT NULL PRIMARY KEY `Action`)',
+        'CREATE TABLE `InstallUISequence` (`Action` CHAR(72) NOT NULL, `Condition` CHAR(255), `Sequence` SHORT NOT NULL PRIMARY KEY `Action`)',
+        'CREATE TABLE `Dialog` (`Dialog` CHAR(72) NOT NULL, `HCentering` SHORT NOT NULL, `VCentering` SHORT NOT NULL, `Width` SHORT NOT NULL, `Height` SHORT NOT NULL, `Attributes` LONG, `Title` CHAR(64), `Control_First` CHAR(50) NOT NULL, `Control_Default` CHAR(50), `Control_Cancel` CHAR(50) PRIMARY KEY `Dialog`)',
+        'CREATE TABLE `Control` (`Dialog_` CHAR(72) NOT NULL, `Control` CHAR(50) NOT NULL, `Type` CHAR(50) NOT NULL, `X` SHORT NOT NULL, `Y` SHORT NOT NULL, `Width` SHORT NOT NULL, `Height` SHORT NOT NULL, `Attributes` LONG NOT NULL, `Property` CHAR(72), `Text` CHAR(0), `Control_Next` CHAR(50), `Help` CHAR(0) PRIMARY KEY `Dialog_`, `Control`)',
+        'CREATE TABLE `ControlEvent` (`Dialog_` CHAR(72) NOT NULL, `Control_` CHAR(50) NOT NULL, `Event` CHAR(50) NOT NULL, `Argument` CHAR(255) NOT NULL, `Condition` CHAR(255) NOT NULL, `Ordering` SHORT NOT NULL PRIMARY KEY `Dialog_`, `Control_`, `Event`, `Argument`, `Condition`)',
+        'CREATE TABLE `EventMapping` (`Dialog_` CHAR(72) NOT NULL, `Control_` CHAR(50) NOT NULL, `Event` CHAR(50) NOT NULL, `Attribute` CHAR(50) NOT NULL PRIMARY KEY `Dialog_`, `Control_`, `Event`)'
+    )
+    foreach ($definition in $definitions) { Add-MsiTable -Database $database -Definition $definition }
+
+    do { $packageCode = [Guid]::NewGuid().ToString('B').ToUpperInvariant() }
+    while ($packageCode -ceq $productCode -or $packageCode -ceq $upgradeCode)
+    $properties = @(
+        @('ProductCode',$productCode),
+        @('ProductLanguage','1033'),
+        @('ProductName',$productName),
+        @('ProductVersion',$productVersion),
+        @('Manufacturer',$manufacturer),
+        @('UpgradeCode',$upgradeCode),
+        @('ARPCOMMENTS','Per-user Windows 10/11 x64 public beta candidate.')
+    )
+    foreach ($row in $properties) { Add-MsiRow -Installer $installer -Database $database -Table 'Property' -Columns @('Property','Value') -Values $row }
+
+    foreach ($row in $plan.Directories) {
+        Add-MsiRow -Installer $installer -Database $database -Table 'Directory' -Columns @('Directory','Directory_Parent','DefaultDir') -Values @($row.Id,$row.ParentId,$row.DefaultDir)
+    }
+    Add-MsiRow -Installer $installer -Database $database -Table 'Feature' -Columns @('Feature','Feature_Parent','Title','Description','Display','Level','Directory_','Attributes') -Values @('MainFeature',$null,'ShadowPlayer','ShadowPlayer 1.0.0 Public Beta',1,1,'APPROOT',0)
+    Add-MsiRow -Installer $installer -Database $database -Table 'AppSearch' -Columns @('Property','Signature_') -Values @('SPWINDOWSBUILD','WindowsBuildSignature')
+    Add-MsiRow -Installer $installer -Database $database -Table 'RegLocator' -Columns @('Signature_','Root','Key','Name','Type') -Values @('WindowsBuildSignature',2,'SOFTWARE\Microsoft\Windows NT\CurrentVersion','CurrentBuildNumber',18)
+
+    $cabIndex = 0
+    foreach ($file in $plan.Files) {
+        $cabIndex++
+        Add-MsiRow -Installer $installer -Database $database -Table 'Component' -Columns @('Component','ComponentId','Directory_','Attributes','Condition','KeyPath') -Values @($file.ComponentKey,$file.ComponentId,$file.DirectoryId,260,$null,$file.RegistryId)
+        Add-MsiRow -Installer $installer -Database $database -Table 'File' -Columns @('File','Component_','FileName','FileSize','Version','Language','Attributes','Sequence') -Values @($file.FileId,$file.ComponentKey,$file.FileName,$file.Size,$null,$null,512,$file.Sequence)
+        Add-MsiRow -Installer $installer -Database $database -Table 'Registry' -Columns @('Registry','Root','Key','Name','Value','Component_') -Values @($file.RegistryId,1,'Software\KingsleyHK0323\ShadowPlayer\1.0.0\Components',$file.RegistryId,'1',$file.ComponentKey)
+        Add-MsiRow -Installer $installer -Database $database -Table 'FeatureComponents' -Columns @('Feature_','Component_') -Values @('MainFeature',$file.ComponentKey)
+    }
+
+    $shortcutComponent = 'C_' + (Get-Sha256TextHex -Text 'component-key|start-menu-beta').Substring(0, 32).ToUpperInvariant()
+    $shortcutComponentGuid = '{E6A2C33C-4F2C-51D0-90A9-9B2D3C927C66}'
+    $shortcutRegistryId = 'R_' + (Get-Sha256TextHex -Text 'component-registry|start-menu-beta').Substring(0, 32).ToUpperInvariant()
+    $shortcutName = 'SHAD1~1.LNK|ShadowPlayer 1.0.0 Public Beta.lnk'
+    Add-MsiRow -Installer $installer -Database $database -Table 'Component' -Columns @('Component','ComponentId','Directory_','Attributes','Condition','KeyPath') -Values @($shortcutComponent,$shortcutComponentGuid,'STARTMENUDIR',260,$null,$shortcutRegistryId)
+    Add-MsiRow -Installer $installer -Database $database -Table 'Registry' -Columns @('Registry','Root','Key','Name','Value','Component_') -Values @($shortcutRegistryId,1,'Software\KingsleyHK0323\ShadowPlayer\1.0.0\Components','StartMenuShortcut','1',$shortcutComponent)
+    Add-MsiRow -Installer $installer -Database $database -Table 'FeatureComponents' -Columns @('Feature_','Component_') -Values @('MainFeature',$shortcutComponent)
+    Add-MsiRow -Installer $installer -Database $database -Table 'CreateFolder' -Columns @('Directory_','Component_') -Values @('STARTMENUDIR',$shortcutComponent)
+    Add-MsiRow -Installer $installer -Database $database -Table 'Shortcut' -Columns @('Shortcut','Directory_','Name','Component_','Target','Arguments','Description','Hotkey','Icon_','IconIndex','ShowCmd','WkDir','DisplayResourceDLL','DisplayResourceId','DescriptionResourceDLL','DescriptionResourceId') -Values @('ShadowPlayerStartMenu','STARTMENUDIR',$shortcutName,$shortcutComponent,'[APPROOT]ShadowPlayer.exe',$null,'ShadowPlayer 1.0.0 Public Beta',$null,$null,$null,1,'APPROOT',$null,$null,$null,$null)
+
+    Add-MsiRow -Installer $installer -Database $database -Table 'Media' -Columns @('DiskId','LastSequence','DiskPrompt','Cabinet','VolumeLabel','Source') -Values @(1,$plan.Files.Count,$null,('#' + $cabinetName),$null,$null)
+    Add-MsiRow -Installer $installer -Database $database -Table 'LaunchCondition' -Columns @('Condition','Description') -Values @('VersionNT64 AND (Installed OR SPWINDOWSBUILD >= 10240)','ShadowPlayer 1.0.0 requires 64-bit Windows 10 or later. Removal of an existing installation remains available.')
+
+    $executeRows = @(
+        @('AppSearch',$null,50),@('LaunchConditions',$null,100),@('CostInitialize',$null,800),@('FileCost',$null,900),@('CostFinalize',$null,1000),
+        @('InstallValidate',$null,1400),@('InstallInitialize',$null,1500),@('ProcessComponents',$null,1600),
+        @('UnpublishComponents',$null,1700),@('UnpublishFeatures',$null,1800),@('RemoveRegistryValues',$null,2600),@('RemoveShortcuts',$null,3200),
+        @('RemoveFiles',$null,3500),@('RemoveFolders',$null,3600),@('CreateFolders',$null,3700),@('InstallFiles',$null,4000),
+        @('CreateShortcuts',$null,4500),@('WriteRegistryValues',$null,5000),@('RegisterUser',$null,6000),
+        @('RegisterProduct',$null,6100),@('PublishFeatures',$null,6300),@('PublishProduct',$null,6400),@('InstallFinalize',$null,6600)
+    )
+    foreach ($row in $executeRows) { Add-MsiRow -Installer $installer -Database $database -Table 'InstallExecuteSequence' -Columns @('Action','Condition','Sequence') -Values $row }
+    $uiRows = @(
+        @('AppSearch',$null,50),@('LaunchConditions',$null,100),@('CostInitialize',$null,800),@('FileCost',$null,900),@('CostFinalize',$null,1000),
+        @('WelcomeDlg','NOT Installed',1230),@('MaintenanceDlg','Installed',1231),
+        @('ProgressDlg','NOT Installed OR REINSTALL OR REMOVE~="ALL"',1280),
+        @('ExecuteAction','NOT Installed OR REINSTALL OR REMOVE~="ALL"',1300),
+        @('FatalErrorDlg',$null,-3),@('UserExitDlg',$null,-2),@('ExitDialog',$null,-1)
+    )
+    foreach ($row in $uiRows) { Add-MsiRow -Installer $installer -Database $database -Table 'InstallUISequence' -Columns @('Action','Condition','Sequence') -Values $row }
+
+    $dialogs = @(
+        @('WelcomeDlg',50,50,370,190,3,'ShadowPlayer Setup','InstallButton','InstallButton','CancelButton'),
+        @('MaintenanceDlg',50,50,370,190,3,'ShadowPlayer Maintenance','RepairButton','RepairButton','CancelButton'),
+        @('ProgressDlg',50,50,370,160,17,'ShadowPlayer Setup','CancelButton',$null,'CancelButton'),
+        @('ExitDialog',50,50,370,190,3,'ShadowPlayer Setup','ExitButton','ExitButton','ExitButton'),
+        @('UserExitDlg',50,50,370,150,3,'Setup cancelled','CancelOk','CancelOk','CancelOk'),
+        @('FatalErrorDlg',50,50,370,150,3,'Setup failed','ErrorOk','ErrorOk','ErrorOk')
+    )
+    foreach ($row in $dialogs) { Add-MsiRow -Installer $installer -Database $database -Table 'Dialog' -Columns @('Dialog','HCentering','VCentering','Width','Height','Attributes','Title','Control_First','Control_Default','Control_Cancel') -Values $row }
+    $controls = @(
+        @('WelcomeDlg','WelcomeText','Text',20,20,330,65,3,$null,'This setup installs ShadowPlayer 1.0.0 Public Beta for the current Windows user.',$null,$null),
+        @('WelcomeDlg','InstallButton','PushButton',220,150,70,20,3,$null,'&Install','CancelButton',$null),
+        @('WelcomeDlg','CancelButton','PushButton',300,150,55,20,3,$null,'Cancel','InstallButton',$null),
+        @('MaintenanceDlg','MaintenanceText','Text',20,20,330,55,3,$null,'Choose repair or removal for this user installation.',$null,$null),
+        @('MaintenanceDlg','RepairButton','PushButton',145,150,75,20,3,$null,'&Repair','RemoveButton',$null),
+        @('MaintenanceDlg','RemoveButton','PushButton',230,150,65,20,3,$null,'&Remove','CancelButton',$null),
+        @('MaintenanceDlg','CancelButton','PushButton',305,150,50,20,3,$null,'Cancel','RepairButton',$null),
+        @('ProgressDlg','ProgressLabel','Text',20,20,330,20,3,$null,'Windows Installer is processing your request...',$null,$null),
+        @('ProgressDlg','ProgressBar','ProgressBar',20,55,330,15,3,$null,$null,$null,$null),
+        @('ProgressDlg','CancelButton','PushButton',300,115,55,20,3,$null,'Cancel','CancelButton',$null),
+        @('ExitDialog','ExitText','Text',20,20,330,70,3,$null,'Setup completed.',$null,$null),
+        @('ExitDialog','ExitButton','PushButton',300,150,55,20,3,$null,'&Close','ExitButton',$null),
+        @('UserExitDlg','CancelText','Text',20,20,330,55,3,$null,'Setup was cancelled. No additional action is required.',$null,$null),
+        @('UserExitDlg','CancelOk','PushButton',300,110,55,20,3,$null,'&Close','CancelOk',$null),
+        @('FatalErrorDlg','ErrorText','Text',20,20,330,55,3,$null,'Setup could not complete. Review the Windows Installer message and local log.',$null,$null),
+        @('FatalErrorDlg','ErrorOk','PushButton',300,110,55,20,3,$null,'&Close','ErrorOk',$null)
+    )
+    foreach ($row in $controls) { Add-MsiRow -Installer $installer -Database $database -Table 'Control' -Columns @('Dialog_','Control','Type','X','Y','Width','Height','Attributes','Property','Text','Control_Next','Help') -Values $row }
+    $events = @(
+        @('WelcomeDlg','InstallButton','EndDialog','Return','1',1),@('WelcomeDlg','CancelButton','EndDialog','Exit','1',1),
+        @('MaintenanceDlg','RepairButton','[REINSTALL]','ALL','1',1),@('MaintenanceDlg','RepairButton','[REINSTALLMODE]','amus','1',2),@('MaintenanceDlg','RepairButton','EndDialog','Return','1',3),
+        @('MaintenanceDlg','RemoveButton','[REMOVE]','ALL','1',1),@('MaintenanceDlg','RemoveButton','EndDialog','Return','1',2),@('MaintenanceDlg','CancelButton','EndDialog','Exit','1',1),
+        @('ProgressDlg','CancelButton','EndDialog','Exit','1',1),@('ExitDialog','ExitButton','EndDialog','Return','1',1),
+        @('UserExitDlg','CancelOk','EndDialog','Return','1',1),@('FatalErrorDlg','ErrorOk','EndDialog','Return','1',1)
+    )
+    foreach ($row in $events) { Add-MsiRow -Installer $installer -Database $database -Table 'ControlEvent' -Columns @('Dialog_','Control_','Event','Argument','Condition','Ordering') -Values $row }
+    Add-MsiRow -Installer $installer -Database $database -Table 'EventMapping' -Columns @('Dialog_','Control_','Event','Attribute') -Values @('ProgressDlg','ProgressBar','SetProgress','Progress')
+
+    Add-MsiStream -Installer $installer -Database $database -Name $cabinetName -Path $cabinetPath
+    $summary = $database.SummaryInformation(20)
+    $summary.Property(1) = 0
+    $summary.Property(3) = $productName
+    $summary.Property(4) = $manufacturer
+    $summary.Property(6) = 'Per-user Windows x64 public beta candidate'
+    $summary.Property(7) = $summaryTemplate
+    $summary.Property(9) = $packageCode
+    $summary.Property(14) = 500
+    $summary.Property(15) = 10
+    $summary.Persist()
+    Release-ComReference $summary
+    $summary = $null
+    $database.Commit()
+    Release-ComReference $database
+    $database = $null
+    [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($installer)
+    $installer = $null
+
+    $msiPath = Join-Path $stagedOutput $msiFileName
+    [IO.File]::Copy($msiWorkPath, $msiPath, $false)
+    $msiSha = Get-Sha256Hex -Path $msiPath
+
+    $launcherSource = Join-Path $PSScriptRoot 'SetupLauncher.cs'
+    if (-not (Test-Path -LiteralPath $launcherSource -PathType Leaf)) { throw 'SetupLauncher.cs is missing beside the builder.' }
+    $source = [IO.File]::ReadAllText($launcherSource, [Text.Encoding]::UTF8)
+    $placeholder = '"@@EMBEDDED_MSI_SHA256@@"'
+    if (([regex]::Matches($source, [regex]::Escape($placeholder))).Count -ne 1) { throw 'SetupLauncher.cs must contain exactly one embedded MSI hash placeholder.' }
+    $generatedSource = $source.Replace($placeholder, '"' + $msiSha + '"')
+    $generatedPath = Join-Path $workRoot 'SetupLauncher.generated.cs'
+    [IO.File]::WriteAllText($generatedPath, $generatedSource, [Text.UTF8Encoding]::new($false))
+    $stubPath = Join-Path $workRoot 'SetupLauncher.stub.exe'
+    & $compiler /nologo /target:winexe /platform:x64 /optimize+ /warnaserror+ "/out:$stubPath" /reference:System.dll /reference:System.Core.dll /reference:System.Security.dll /reference:System.Windows.Forms.dll $generatedPath | Out-Null
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $stubPath -PathType Leaf)) { throw ".NET Framework C# compiler failed with exit code $LASTEXITCODE." }
+
+    $setupPath = Join-Path $stagedOutput $setupFileName
+    $setupStream = [IO.File]::Open($setupPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+    try {
+        foreach ($inputPath in @($stubPath,$msiPath)) {
+            $inputStream = [IO.File]::OpenRead($inputPath)
+            try { $inputStream.CopyTo($setupStream) }
+            finally { $inputStream.Dispose() }
+        }
+        $writer = [IO.BinaryWriter]::new($setupStream, [Text.Encoding]::ASCII, $true)
+        $writer.Write([long]([IO.FileInfo]::new($msiPath)).Length)
+        $writer.Write([Convert]::FromHexString($msiSha))
+        $writer.Write([Text.Encoding]::ASCII.GetBytes($footerMagic))
+        $writer.Flush()
+    }
+    finally { $setupStream.Dispose() }
+
+    & (Join-Path $PSScriptRoot 'Test-WindowsCandidatePackage.ps1') -PackageDirectory $stagedOutput -ManifestPath $manifest.FullPath -ExpectedManifestSha256 $manifest.Sha256
+    if (Test-Path -LiteralPath $outputFullPath) { throw 'OutputDirectory appeared during the build; refusing to overwrite it.' }
+    [IO.Directory]::Move($stagedOutput, $outputFullPath)
+    $stageCreated = $false
+    Write-Output "Built and verified: $msiFileName, $setupFileName"
+}
+finally {
+    if ($null -ne $summary) { Release-ComReference $summary }
+    if ($null -ne $database) { Release-ComReference $database }
+    if ($null -ne $installer) { Release-ComReference $installer }
+    if ($stageCreated -and (Test-Path -LiteralPath $stagedOutput -PathType Container)) { [IO.Directory]::Delete($stagedOutput, $true) }
+    if ($workCreated -and (Test-Path -LiteralPath $workRoot -PathType Container)) { [IO.Directory]::Delete($workRoot, $true) }
+}

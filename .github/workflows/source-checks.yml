@@ -54,5 +54,5 @@ jobs:
           {
             echo "### Source repository checks"
             echo "- Whitespace and conflict markers: checked."
-            echo "- Application build and tests: not configured; the technology stack and implementation are not yet established."
+            echo "- The Windows beta packaging workflow candidate defines the application build and tests; this Ubuntu job checks repository hygiene only."
           } >> "$GITHUB_STEP_SUMMARY"

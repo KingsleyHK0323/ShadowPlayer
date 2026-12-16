@@ -249,7 +249,8 @@ def evaluate_last_segment(examples, *, cancelled=None, include_source_metrics=Fa
         reason = "too_few_training_labels"
     elif any(count < _visual.MIN_EXAMPLES_PER_LABEL for count in counts.values()):
         reason = "too_few_rows_per_label"
-    elif any(len(directions) > 1 for directions in actions.values()):
+    elif (not include_source_metrics
+          and any(len(directions) > 1 for directions in actions.values())):
         reason = "conflicting_training_actions"
 
     model = None

@@ -1,0 +1,341 @@
+#Requires -Version 7.2
+# OpenAI-Codex
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory = $true)][string]$PackageDirectory,
+    [Parameter(Mandatory = $true)][string]$ManifestPath,
+    [Parameter()][ValidatePattern('^[0-9A-Fa-f]{64}$')][string]$ExpectedManifestSha256
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+Import-Module ([IO.Path]::Combine($PSScriptRoot, 'WindowsCandidate.MsiTools.psm1')) -Force -ErrorAction Stop
+Assert-GitHubHostedWindows
+
+$msiFileName = 'ShadowPlayer_1.0.0_x64_en-US.msi'
+$setupFileName = 'ShadowPlayer_1.0.0_x64-setup.exe'
+$productName = 'ShadowPlayer 1.0.0 Public Beta'
+$productVersion = '1.0.0'
+$manufacturer = 'KingsleyHK0323'
+$productCode = '{C6E1EF7A-153E-5C57-8A1D-EBB732EAC5A0}'
+$upgradeCode = '{4A5315AC-1648-50E0-A775-EA9B27AE5C70}'
+$footerMagic = 'SPSETUPMSI000001'
+$footerSize = 56
+
+function Get-LongName {
+    param([Parameter(Mandatory = $true)][string]$MsiName)
+    $separator = $MsiName.IndexOf('|')
+    if ($separator -le 0 -or $separator -ne $MsiName.LastIndexOf('|') -or $separator -eq ($MsiName.Length - 1)) {
+        throw 'MSI short|long filename mapping is malformed.'
+    }
+    $shortName = $MsiName.Substring(0, $separator)
+    if ($shortName -cnotmatch '^[A-Z0-9~]{1,8}(?:\.[A-Z0-9]{1,3})?$') { throw 'MSI short filename is not a valid 8.3 alias.' }
+    return $MsiName.Substring($separator + 1)
+}
+
+function Resolve-MsiPayloadDirectory {
+    param([Parameter(Mandatory = $true)][string]$DirectoryId, [Parameter(Mandatory = $true)]$DirectoryMap)
+    $segments = [Collections.Generic.List[string]]::new()
+    $current = $DirectoryId
+    $visited = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    while ($current -cne 'APPROOT') {
+        if (-not $visited.Add($current) -or -not $DirectoryMap.ContainsKey($current)) { throw 'MSI payload directory tree is cyclic or incomplete.' }
+        $row = $DirectoryMap[$current]
+        if ($null -eq $row.Directory_Parent) { throw 'An MSI payload directory does not descend from APPROOT.' }
+        $segments.Add((Get-LongName -MsiName ([string]$row.DefaultDir)))
+        $current = [string]$row.Directory_Parent
+    }
+    $segments.Reverse()
+    return ($segments -join '/')
+}
+
+function Get-MsiProperties {
+    param([Parameter(Mandatory = $true)]$Database)
+    $rows = @(Read-MsiRows -Database $Database -Table 'Property' -Columns @('Property','Value'))
+    $result = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+    foreach ($row in $rows) { $result.Add([string]$row.Property, [string]$row.Value) }
+    return ,$result
+}
+
+function Assert-SetupEmbeddedMsi {
+    param([Parameter(Mandatory = $true)][string]$SetupPath, [Parameter(Mandatory = $true)][string]$MsiPath, [Parameter(Mandatory = $true)][string]$ExpectedMsiSha256, [Parameter(Mandatory = $true)][string]$TemporaryPath)
+    $setup = [IO.File]::OpenRead($SetupPath)
+    try {
+        if ($setup.Length -le $footerSize) { throw 'Setup executable is too short to contain its embedded MSI footer.' }
+        [void]$setup.Seek(-$footerSize, [IO.SeekOrigin]::End)
+        $footer = [byte[]]::new($footerSize)
+        $read = $setup.Read($footer, 0, $footer.Length)
+        if ($read -ne $footer.Length) { throw 'Setup executable footer is truncated.' }
+        [long]$embeddedLength = [BitConverter]::ToInt64($footer, 0)
+        $footerHash = [Convert]::ToHexString($footer[8..39]).ToLowerInvariant()
+        $magic = [Text.Encoding]::ASCII.GetString($footer[40..55])
+        if ($magic -cne $footerMagic -or $embeddedLength -le 0 -or $embeddedLength -gt 1500000000) { throw 'Setup executable embedded-MSI footer is invalid.' }
+        [long]$offset = $setup.Length - $footerSize - $embeddedLength
+        if ($offset -le 0) { throw 'Setup executable embedded-MSI boundary is invalid.' }
+        if ($footerHash -cne $ExpectedMsiSha256 -or $footerHash -cne (Get-Sha256Hex -Path $MsiPath)) { throw 'Setup executable footer does not match the standalone MSI SHA-256.' }
+        if ((Get-Item -LiteralPath $MsiPath).Length -ne $embeddedLength) { throw 'Setup executable embedded MSI length differs from the standalone MSI.' }
+        $setup.Position = $offset
+        $output = [IO.File]::Open($TemporaryPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+        try {
+            $remaining = $embeddedLength
+            $buffer = [byte[]]::new(65536)
+            while ($remaining -gt 0) {
+                $wanted = [int][Math]::Min($buffer.Length, $remaining)
+                $count = $setup.Read($buffer, 0, $wanted)
+                if ($count -le 0) { throw 'Setup executable embedded MSI ended early.' }
+                $output.Write($buffer, 0, $count)
+                $remaining -= $count
+            }
+            $output.Flush($true)
+        }
+        finally { $output.Dispose() }
+    }
+    finally { $setup.Dispose() }
+    if ((Get-Sha256Hex -Path $TemporaryPath) -cne $ExpectedMsiSha256) { throw 'Setup executable embedded bytes do not equal the standalone MSI.' }
+}
+
+$packageRoot = Get-CanonicalPath $PackageDirectory
+if (-not (Test-Path -LiteralPath $packageRoot -PathType Container)) { throw 'PackageDirectory does not exist.' }
+Assert-NoReparseAncestors -Path $packageRoot
+$manifestHash = if ([string]::IsNullOrWhiteSpace($ExpectedManifestSha256)) {
+    (Get-Sha256Hex -Path ([IO.Path]::GetFullPath($ManifestPath)))
+} else { $ExpectedManifestSha256 }
+$manifest = Read-ShadowPlayerManifest -ManifestPath $ManifestPath -ExpectedSha256 $manifestHash
+$expectedFiles = @($msiFileName,$setupFileName)
+$actualEntries = @(Get-ChildItem -LiteralPath $packageRoot -Force)
+if ($actualEntries.Count -ne 2) { throw 'PackageDirectory must contain exactly the MSI and Setup EXE before checksum publication.' }
+foreach ($name in $expectedFiles) {
+    $matches = @($actualEntries | Where-Object { $_.Name -ceq $name })
+    if ($matches.Count -ne 1 -or $matches[0].PSIsContainer -or (($matches[0].Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
+        throw "Package artifact is missing, a link, a directory, or has incorrect casing: $name"
+    }
+}
+$msiPath = Join-Path $packageRoot $msiFileName
+$setupPath = Join-Path $packageRoot $setupFileName
+Assert-NoReparseAncestors -Path $msiPath
+Assert-NoReparseAncestors -Path $setupPath
+$msiSha = Get-Sha256Hex -Path $msiPath
+$tempRoot = Get-CanonicalPath $env:RUNNER_TEMP
+Assert-NoReparseAncestors -Path $tempRoot
+$tempWork = Join-Path $tempRoot ('ShadowPlayerPackageVerify-' + [Guid]::NewGuid().ToString('N'))
+if (Test-Path -LiteralPath $tempWork) { throw 'Generated package verification path already exists.' }
+$tempCreated = $false
+$installer = $null
+$database = $null
+$summary = $null
+try {
+    [void][IO.Directory]::CreateDirectory($tempWork)
+    $tempCreated = $true
+    $embeddedMsi = Join-Path $tempWork 'embedded.msi'
+    Assert-SetupEmbeddedMsi -SetupPath $setupPath -MsiPath $msiPath -ExpectedMsiSha256 $msiSha -TemporaryPath $embeddedMsi
+
+    $installer = New-WindowsInstallerCom
+    $database = $installer.OpenDatabase($msiPath, 0)
+    $properties = Get-MsiProperties -Database $database
+    foreach ($pair in @(
+        @('ProductCode',$productCode),@('ProductVersion',$productVersion),@('ProductName',$productName),@('Manufacturer',$manufacturer),@('UpgradeCode',$upgradeCode)
+    )) {
+        if (-not $properties.ContainsKey($pair[0]) -or $properties[$pair[0]] -cne $pair[1]) { throw "MSI property mismatch: $($pair[0])" }
+    }
+    if ($properties.ContainsKey('ALLUSERS') -or $properties.ContainsKey('MSIINSTALLPERUSER')) { throw 'MSI must be fixed per-user without machine-context switching properties.' }
+    if ($properties.ContainsKey('ARPINSTALLLOCATION')) { throw 'MSI must not advertise an unresolved ARPINSTALLLOCATION property.' }
+    $summary = $database.SummaryInformation(0)
+    if ([int]$summary.Property(1) -ne 0 -or [string]$summary.Property(7) -cne 'x64;1033' -or [int]$summary.Property(14) -lt 500) {
+        throw 'MSI summary must declare Unicode strings, x64, and Windows Installer 5.0 or later.'
+    }
+    $packageCode = [string]$summary.Property(9)
+    Release-ComReference $summary
+    $summary = $null
+    if ($packageCode -cnotmatch '^\{[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}\}$' -or
+        $packageCode -ceq $productCode -or $packageCode -ceq $upgradeCode -or $productCode -ceq $upgradeCode) {
+        throw 'MSI PackageCode must be a unique uppercase braced GUID distinct from ProductCode and UpgradeCode.'
+    }
+
+    $tables = @(Read-MsiRows -Database $database -Table '_Tables' -Columns @('Name') | ForEach-Object { [string]$_.Name })
+    if (@($tables | Where-Object { $_ -ceq 'CustomAction' }).Count -gt 0) { throw 'MSI custom actions are not allowed.' }
+    $directoryRows = @(Read-MsiRows -Database $database -Table 'Directory' -Columns @('Directory','Directory_Parent','DefaultDir'))
+    $directoryMap = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+    foreach ($row in $directoryRows) { $directoryMap.Add([string]$row.Directory, $row) }
+    foreach ($requiredDirectory in @('TARGETDIR','LocalAppDataFolder','ProgramMenuFolder','USERPROGRAMS','APPROOT','STARTMENUDIR')) {
+        if (-not $directoryMap.ContainsKey($requiredDirectory)) { throw "Required MSI directory is missing: $requiredDirectory" }
+    }
+    if ($directoryMap['APPROOT'].Directory_Parent -cne 'USERPROGRAMS' -or $directoryMap['USERPROGRAMS'].Directory_Parent -cne 'LocalAppDataFolder' -or $directoryMap['STARTMENUDIR'].Directory_Parent -cne 'ProgramMenuFolder' -or
+        $directoryMap['APPROOT'].DefaultDir -cne 'SHADOW~1|ShadowPlayer' -or $directoryMap['USERPROGRAMS'].DefaultDir -cne 'PROGRA~1|Programs' -or
+        $directoryMap['STARTMENUDIR'].DefaultDir -cne 'SHAD1~1|ShadowPlayer 1.0.0 Public Beta') {
+        throw 'MSI per-user install and Start Menu directory chains are invalid.'
+    }
+
+    $componentRows = @(Read-MsiRows -Database $database -Table 'Component' -Columns @('Component','ComponentId','Directory_','Attributes','Condition','KeyPath'))
+    $componentMap = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+    foreach ($row in $componentRows) { $componentMap.Add([string]$row.Component, $row) }
+    $fileRows = @(Read-MsiRows -Database $database -Table 'File' -Columns @('File','Component_','FileName','FileSize','Attributes','Sequence'))
+    $manifestFiles = @($manifest.Data.files)
+    if ($fileRows.Count -ne $manifestFiles.Count) { throw 'MSI File table count differs from the external payload manifest.' }
+    if ($componentRows.Count -ne ($fileRows.Count + 1)) { throw 'MSI must contain one component per payload file and one Start Menu component.' }
+    foreach ($component in $componentRows) {
+        $componentId = [string]$component.Component
+        [Guid]$componentGuid = [Guid]::Empty
+        if ($componentId -cnotmatch '^C_[0-9A-F]{32}$' -or [string]$component.Condition -cne '' -or
+            [string]$component.ComponentId -cnotmatch '^\{[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}\}$' -or
+            -not [Guid]::TryParse([string]$component.ComponentId, [ref]$componentGuid)) {
+            throw 'MSI Component identifiers, GUIDs, or conditions are invalid.'
+        }
+    }
+    $features = @(Read-MsiRows -Database $database -Table 'Feature' -Columns @('Feature','Feature_Parent','Level','Directory_','Attributes'))
+    if ($features.Count -ne 1 -or [string]$features[0].Feature -cne 'MainFeature' -or [string]$features[0].Directory_ -cne 'APPROOT' -or [int]$features[0].Level -ne 1) {
+        throw 'MSI must expose one enabled MainFeature rooted at APPROOT.'
+    }
+    $featureComponents = @(Read-MsiRows -Database $database -Table 'FeatureComponents' -Columns @('Feature_','Component_'))
+    if ($featureComponents.Count -ne $componentRows.Count) { throw 'Every MSI component must be included in MainFeature.' }
+    $featureComponentKeys = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($row in $featureComponents) {
+        if ([string]$row.Feature_ -cne 'MainFeature' -or -not $componentMap.ContainsKey([string]$row.Component_) -or -not $featureComponentKeys.Add([string]$row.Component_)) {
+            throw 'MSI FeatureComponents contains an unexpected, duplicate, or uninstalled component.'
+        }
+    }
+    if ($featureComponentKeys.Count -ne $componentMap.Count) { throw 'An MSI component is not reachable from MainFeature.' }
+    $expectedByPath = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+    foreach ($entry in $manifestFiles) { $expectedByPath.Add([string]$entry.path, $entry) }
+    $seenPayloadPaths = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $fileKeys = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $fileSequences = [Collections.Generic.HashSet[int]]::new()
+    foreach ($file in $fileRows) {
+        if (-not $fileKeys.Add([string]$file.File) -or -not $componentMap.ContainsKey([string]$file.Component_)) { throw 'MSI File/Component mapping is duplicate or incomplete.' }
+        $component = $componentMap[[string]$file.Component_]
+        if ([string]$component.KeyPath -ceq [string]$file.File -or (([int]$component.Attributes -band 256) -eq 0) -or
+            (([int]$component.Attributes -band 4) -eq 0) -or (([int]$component.Attributes -band 512) -ne 0) -or
+            (([int]$file.Attributes -band 512) -eq 0) -or -not $fileSequences.Add([int]$file.Sequence)) {
+            throw "MSI file component must use its HKCU registry key path, x64 flags, and a vital file sequence: $($file.File)"
+        }
+        $relativeDirectory = Resolve-MsiPayloadDirectory -DirectoryId ([string]$component.Directory_) -DirectoryMap $directoryMap
+        $longName = Get-LongName -MsiName ([string]$file.FileName)
+        $relativePath = if ($relativeDirectory.Length -eq 0) { $longName } else { $relativeDirectory + '/' + $longName }
+        if (-not $expectedByPath.ContainsKey($relativePath)) { throw "MSI File table contains an unexpected payload path: $relativePath" }
+        $expected = $expectedByPath[$relativePath]
+        if ([long]$file.FileSize -ne [long]$expected.size) { throw "MSI File table size differs from manifest: $relativePath" }
+        if ([int]$file.Sequence -lt 1 -or [int]$file.Sequence -gt $fileRows.Count -or -not $seenPayloadPaths.Add($relativePath)) { throw "MSI payload path or sequence is invalid: $relativePath" }
+    }
+    if ($seenPayloadPaths.Count -ne $expectedByPath.Count -or $fileSequences.Count -ne $fileRows.Count) { throw 'MSI File table is missing payload files or has duplicate sequences.' }
+
+    $media = @(Read-MsiRows -Database $database -Table 'Media' -Columns @('DiskId','LastSequence','Cabinet'))
+    if ($media.Count -ne 1 -or [int]$media[0].LastSequence -ne $fileRows.Count -or [string]$media[0].Cabinet -cne ('#ShadowPlayerPayload.cab')) {
+        throw 'MSI Media table does not describe the single embedded payload cabinet.'
+    }
+    $shortcuts = @(Read-MsiRows -Database $database -Table 'Shortcut' -Columns @('Shortcut','Directory_','Name','Component_','Target','Arguments','Description','WkDir'))
+    if ($shortcuts.Count -ne 1 -or [string]$shortcuts[0].Target -cne '[APPROOT]ShadowPlayer.exe' -or [string]$shortcuts[0].Directory_ -cne 'STARTMENUDIR' -or
+        (Get-LongName -MsiName ([string]$shortcuts[0].Name)) -cne 'ShadowPlayer 1.0.0 Public Beta.lnk' -or
+        [string]$shortcuts[0].Arguments -cne '' -or [string]$shortcuts[0].Description -cne $productName -or [string]$shortcuts[0].WkDir -cne 'APPROOT') {
+        throw 'MSI beta Start Menu shortcut does not target the GUI executable with the expected name and working directory.'
+    }
+    $registryRows = @(Read-MsiRows -Database $database -Table 'Registry' -Columns @('Registry','Root','Key','Name','Value','Component_'))
+    if ($registryRows.Count -ne $componentRows.Count) { throw 'Every user-profile component must have one HKCU registry key path.' }
+    $registryMap = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+    $registryValueNames = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($row in $registryRows) {
+        $registryMap.Add([string]$row.Registry,$row)
+        if (-not $registryValueNames.Add([string]$row.Name)) { throw 'MSI component registry key-path values collide.' }
+    }
+    foreach ($component in $componentRows) {
+        $registryId = [string]$component.KeyPath
+        if (-not $registryMap.ContainsKey($registryId)) { throw 'An MSI profile component key path does not reference the Registry table.' }
+        $registry = $registryMap[$registryId]
+        if ([int]$registry.Root -ne 1 -or [string]$registry.Component_ -cne [string]$component.Component -or
+            [string]$registry.Key -cne 'Software\KingsleyHK0323\ShadowPlayer\1.0.0\Components' -or [string]$registry.Name -cne $registryId -or
+            [string]$registry.Value -cne '1') {
+            throw 'MSI profile components must use owned HKCU registry key paths.'
+        }
+    }
+    $shortcutComponent = [string]$shortcuts[0].Component_
+    if (-not $componentMap.ContainsKey($shortcutComponent) -or [string]$componentMap[$shortcutComponent].Directory_ -cne 'STARTMENUDIR' -or
+        [string]$registryMap[[string]$componentMap[$shortcutComponent].KeyPath].Name -cne 'StartMenuShortcut') {
+        throw 'MSI Start Menu shortcut component or registry key path is invalid.'
+    }
+    $createFolders = @(Read-MsiRows -Database $database -Table 'CreateFolder' -Columns @('Directory_','Component_'))
+    if ($createFolders.Count -ne 1 -or [string]$createFolders[0].Directory_ -cne 'STARTMENUDIR' -or [string]$createFolders[0].Component_ -cne $shortcutComponent) {
+        throw 'MSI must create the beta-specific per-user Start Menu folder.'
+    }
+    $appSearchRows = @(Read-MsiRows -Database $database -Table 'AppSearch' -Columns @('Property','Signature_'))
+    $registrySearchRows = @(Read-MsiRows -Database $database -Table 'RegLocator' -Columns @('Signature_','Root','Key','Name','Type'))
+    if ($appSearchRows.Count -ne 1 -or [string]$appSearchRows[0].Property -cne 'SPWINDOWSBUILD' -or [string]$appSearchRows[0].Signature_ -cne 'WindowsBuildSignature' -or
+        $registrySearchRows.Count -ne 1 -or [string]$registrySearchRows[0].Signature_ -cne 'WindowsBuildSignature' -or [int]$registrySearchRows[0].Root -ne 2 -or
+        [string]$registrySearchRows[0].Key -cne 'SOFTWARE\Microsoft\Windows NT\CurrentVersion' -or [string]$registrySearchRows[0].Name -cne 'CurrentBuildNumber' -or [int]$registrySearchRows[0].Type -ne 18) {
+        throw 'MSI must read the Windows build from the 64-bit CurrentVersion registry view.'
+    }
+    $launchConditions = @(Read-MsiRows -Database $database -Table 'LaunchCondition' -Columns @('Condition','Description'))
+    if ($launchConditions.Count -ne 1 -or [string]$launchConditions[0].Condition -cne 'VersionNT64 AND (Installed OR SPWINDOWSBUILD >= 10240)') {
+        throw 'MSI must require 64-bit Windows and a Windows 10 build for fresh installs while allowing maintenance.'
+    }
+    $executeRows = @(Read-MsiRows -Database $database -Table 'InstallExecuteSequence' -Columns @('Action','Sequence'))
+    $executeMap = [Collections.Generic.Dictionary[string,int]]::new([StringComparer]::Ordinal)
+    $executeSequences = [Collections.Generic.HashSet[int]]::new()
+    foreach ($row in $executeRows) {
+        $executeMap.Add([string]$row.Action,[int]$row.Sequence)
+        if (-not $executeSequences.Add([int]$row.Sequence)) { throw 'MSI execute sequence contains duplicate sequence numbers.' }
+    }
+    $orderedActions = @('AppSearch','LaunchConditions','InstallValidate','InstallInitialize','ProcessComponents','RemoveRegistryValues','RemoveShortcuts','RemoveFiles','RemoveFolders','CreateFolders','InstallFiles','CreateShortcuts','WriteRegistryValues','RegisterProduct','InstallFinalize')
+    foreach ($required in $orderedActions) { if (-not $executeMap.ContainsKey($required)) { throw "MSI execute sequence is missing $required." } }
+    for ($index = 1; $index -lt $orderedActions.Count; $index++) {
+        if ($executeMap[$orderedActions[$index]] -le $executeMap[$orderedActions[$index - 1]]) { throw 'MSI execute sequence action order is invalid.' }
+    }
+    $uiRows = @(Read-MsiRows -Database $database -Table 'InstallUISequence' -Columns @('Action','Condition','Sequence'))
+    $uiMap = [Collections.Generic.Dictionary[string,int]]::new([StringComparer]::Ordinal)
+    $uiSequences = [Collections.Generic.HashSet[int]]::new()
+    foreach ($row in $uiRows) {
+        $uiMap.Add([string]$row.Action,[int]$row.Sequence)
+        if (-not $uiSequences.Add([int]$row.Sequence)) { throw 'MSI UI sequence contains duplicate sequence numbers.' }
+    }
+    if (-not ($uiRows | Where-Object { $_.Action -ceq 'WelcomeDlg' -and $_.Condition -ceq 'NOT Installed' }) -or
+        -not ($uiRows | Where-Object { $_.Action -ceq 'MaintenanceDlg' -and $_.Condition -ceq 'Installed' }) -or
+        -not $uiMap.ContainsKey('AppSearch') -or -not $uiMap.ContainsKey('LaunchConditions') -or $uiMap['AppSearch'] -ge $uiMap['LaunchConditions'] -or
+        -not $uiMap.ContainsKey('ProgressDlg') -or -not $uiMap.ContainsKey('ExecuteAction') -or $uiMap['ProgressDlg'] -ge $uiMap['ExecuteAction']) {
+        throw 'MSI interactive, maintenance, and progress UI sequences are incomplete or out of order.'
+    }
+    $controlEvents = @(Read-MsiRows -Database $database -Table 'ControlEvent' -Columns @('Dialog_','Control_','Event','Argument','Condition','Ordering'))
+    foreach ($requiredEvent in @(
+        @('MaintenanceDlg','RepairButton','[REINSTALL]','ALL','1'),
+        @('MaintenanceDlg','RepairButton','[REINSTALLMODE]','amus','1'),
+        @('MaintenanceDlg','RemoveButton','[REMOVE]','ALL','1'),
+        @('MaintenanceDlg','RepairButton','EndDialog','Return','1'),
+        @('MaintenanceDlg','RemoveButton','EndDialog','Return','1'),
+        @('ProgressDlg','CancelButton','EndDialog','Exit','1')
+    )) {
+        if (-not ($controlEvents | Where-Object {
+            [string]$_.Dialog_ -ceq $requiredEvent[0] -and [string]$_.Control_ -ceq $requiredEvent[1] -and
+            [string]$_.Event -ceq $requiredEvent[2] -and [string]$_.Argument -ceq $requiredEvent[3] -and [string]$_.Condition -ceq $requiredEvent[4]
+        })) { throw 'MSI maintenance or progress cancellation event is missing or malformed.' }
+    }
+
+    $cabPath = Join-Path $tempWork 'verified-payload.cab'
+    Export-MsiStream -Installer $installer -Database $database -Name 'ShadowPlayerPayload.cab' -Destination $cabPath
+    if (-not (Test-Path -LiteralPath (Join-Path $env:WINDIR 'System32\expand.exe') -PathType Leaf)) { throw 'Windows inbox expand.exe is unavailable.' }
+    $cabExtract = Join-Path $tempWork 'cab-extracted'
+    [void][IO.Directory]::CreateDirectory($cabExtract)
+    & (Join-Path $env:WINDIR 'System32\expand.exe') '-F:*' $cabPath $cabExtract | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "Windows expand.exe failed with exit code $LASTEXITCODE." }
+    $extracted = @(Get-ChildItem -LiteralPath $cabExtract -File -Force)
+    if ($extracted.Count -ne $fileRows.Count) { throw 'Embedded cabinet file count differs from MSI File table.' }
+    $payloadById = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+    foreach ($file in $fileRows) {
+        $relativeDirectory = Resolve-MsiPayloadDirectory -DirectoryId ([string]$componentMap[[string]$file.Component_].Directory_) -DirectoryMap $directoryMap
+        $relativePath = if ($relativeDirectory.Length -eq 0) { (Get-LongName -MsiName ([string]$file.FileName)) } else { $relativeDirectory + '/' + (Get-LongName -MsiName ([string]$file.FileName)) }
+        $payloadById.Add([string]$file.File, $expectedByPath[$relativePath])
+    }
+    foreach ($candidateFile in $extracted) {
+        if (-not $payloadById.ContainsKey($candidateFile.Name)) { throw 'Embedded cabinet contains an unexpected file key.' }
+        $expected = $payloadById[$candidateFile.Name]
+        if ([long]$candidateFile.Length -ne [long]$expected.size -or (Get-Sha256Hex -Path $candidateFile.FullName) -cne [string]$expected.sha256) {
+            throw "Embedded cabinet payload bytes differ from the external manifest for file key $($candidateFile.Name)."
+        }
+        $payloadById.Remove($candidateFile.Name)
+    }
+    if ($payloadById.Count -ne 0) { throw 'Embedded cabinet is missing one or more payload files.' }
+
+    Write-Output ("Package verification passed: {0} payload files; MSI SHA-256 {1}; embedded MSI matches Setup EXE." -f $fileRows.Count,$msiSha)
+}
+finally {
+    if ($null -ne $summary) { Release-ComReference $summary }
+    if ($null -ne $database) { Release-ComReference $database }
+    if ($null -ne $installer) { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($installer) }
+    if ($tempCreated -and (Test-Path -LiteralPath $tempWork -PathType Container)) { [IO.Directory]::Delete($tempWork, $true) }
+}

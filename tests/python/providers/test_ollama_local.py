@@ -9,11 +9,12 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
 
-before_imports = set(sys.modules)
+before_imports = frozenset(sys.modules)
 from shadowplayer_worker.providers.ollama_local import (
     MAX_METADATA_BYTES, MAX_SHOW_BYTES, MAX_TIMEOUT_SECONDS,
-    LocalModelIdentity, OllamaLocalClient, OllamaLocalError,
+    LocalModelIdentity, OllamaLocalClient, OllamaLocalError, OllamaLocalErrorCode,
 )
+ollama_imported_modules = frozenset(sys.modules) - before_imports
 
 
 ENDPOINT = "http://127.0.0.1:11434/api/chat"
@@ -72,9 +73,12 @@ class FakeHTTPConnection:
         self.requests = []
         self.closed = False
         self.response = None
+        self.request_error = None
 
     def request(self, method, target, *, body, headers):
         self.requests.append((method, target, body, dict(headers)))
+        if self.request_error is not None:
+            raise self.request_error
 
     def getresponse(self):
         return self.response
@@ -85,9 +89,9 @@ class FakeHTTPConnection:
 
 class OllamaLocalMetadataTests(unittest.TestCase):
     def test_import_does_not_load_tk_or_pillow(self):
-        self.assertNotIn("tkinter", set(sys.modules) - before_imports)
+        self.assertNotIn("tkinter", ollama_imported_modules)
         self.assertFalse(any(name == "PIL" or name.startswith("PIL.")
-                             for name in set(sys.modules) - before_imports))
+                             for name in ollama_imported_modules))
         source = Path(__file__).resolve().parents[3] / "src/python/shadowplayer_worker/providers/ollama_local.py"
         module = ast.parse(source.read_text(encoding="utf-8"))
         imports = [node for node in ast.walk(module)
@@ -319,10 +323,85 @@ class OllamaLocalMetadataTests(unittest.TestCase):
         redirect_connection = FakeHTTPConnection("unused", 0, 0)
         redirect_connection.response = redirect_response
         with patch("shadowplayer_worker.providers.ollama_local.http.client.HTTPConnection", return_value=redirect_connection):
-            with self.assertRaises(OllamaLocalError):
+            with self.assertRaises(OllamaLocalError) as rejected_status:
                 OllamaLocalClient().list_models(ENDPOINT)
+        self.assertIs(rejected_status.exception.code, OllamaLocalErrorCode.METADATA_UNAVAILABLE)
         self.assertEqual(len(redirect_connection.requests), 1)
         self.assertTrue(redirect_connection.closed)
+
+        invalid_content = FakeHTTPResponse(b"{}", content_type="text/plain")
+        invalid_connection = FakeHTTPConnection("unused", 0, 0)
+        invalid_connection.response = invalid_content
+        with patch("shadowplayer_worker.providers.ollama_local.http.client.HTTPConnection", return_value=invalid_connection):
+            with self.assertRaises(OllamaLocalError) as invalid_metadata:
+                OllamaLocalClient().list_models(ENDPOINT)
+        self.assertIs(invalid_metadata.exception.code, OllamaLocalErrorCode.METADATA_INVALID)
+
+        private_detail = "synthetic-private-transport-detail"
+        for failure, expected in (
+                (TimeoutError(private_detail), OllamaLocalErrorCode.METADATA_TIMEOUT),
+                (OSError(private_detail), OllamaLocalErrorCode.METADATA_UNAVAILABLE)):
+            failed_connection = FakeHTTPConnection("unused", 0, 0)
+            failed_connection.request_error = failure
+            with patch("shadowplayer_worker.providers.ollama_local.http.client.HTTPConnection",
+                       return_value=failed_connection):
+                with self.assertRaises(OllamaLocalError) as transport_error:
+                    OllamaLocalClient().list_models(ENDPOINT)
+            self.assertIs(transport_error.exception.code, expected)
+            self.assertNotIn(private_detail, str(transport_error.exception))
+            self.assertTrue(failed_connection.closed)
+
+    def test_metadata_outcomes_have_stable_codes_without_echoing_private_details(self):
+        secret = "synthetic-private-detail"
+        cases = (
+            (TimeoutError(secret), OllamaLocalErrorCode.METADATA_TIMEOUT),
+            (OSError(secret), OllamaLocalErrorCode.METADATA_UNAVAILABLE),
+            (RuntimeError(secret), OllamaLocalErrorCode.CHECK_UNKNOWN),
+        )
+        for failure, expected in cases:
+            with self.subTest(expected=expected):
+                with self.assertRaises(OllamaLocalError) as raised:
+                    OllamaLocalClient(FakeMetadataTransport([failure])).list_models(ENDPOINT)
+                self.assertIs(raised.exception.code, expected)
+                self.assertNotIn(secret, str(raised.exception))
+
+        with self.assertRaises(OllamaLocalError) as malformed:
+            OllamaLocalClient(FakeMetadataTransport([b"not-json"])).list_models(ENDPOINT)
+        self.assertIs(malformed.exception.code, OllamaLocalErrorCode.METADATA_INVALID)
+
+    def test_model_rejection_and_expired_state_have_distinct_codes(self):
+        rejected = FakeMetadataTransport([
+            tags_payload(tag()), show_payload(model="renamed:model"),
+        ])
+        with self.assertRaises(OllamaLocalError) as model_error:
+            OllamaLocalClient(rejected).verify_model(ENDPOINT, MODEL, "text")
+        self.assertIs(model_error.exception.code, OllamaLocalErrorCode.MODEL_REJECTED)
+
+        unsupported = FakeMetadataTransport([
+            tags_payload(tag()), show_payload(capabilities=("vision",)),
+        ])
+        with self.assertRaises(OllamaLocalError) as capability_error:
+            OllamaLocalClient(unsupported).verify_model(ENDPOINT, MODEL, "text")
+        self.assertIs(capability_error.exception.code, OllamaLocalErrorCode.MODEL_REJECTED)
+
+        states = iter((True, False))
+        stale = FakeMetadataTransport([tags_payload(tag())])
+        with self.assertRaises(OllamaLocalError) as stale_error:
+            OllamaLocalClient(stale).verify_model(
+                ENDPOINT, MODEL, "text", is_current=lambda: next(states),
+            )
+        self.assertIs(stale_error.exception.code, OllamaLocalErrorCode.STATE_EXPIRED)
+        self.assertEqual(len(stale.calls), 1)
+
+        def unknown_state():
+            raise RuntimeError("synthetic private state detail")
+        unknown = FakeMetadataTransport([tags_payload(tag())])
+        with self.assertRaises(OllamaLocalError) as unknown_error:
+            OllamaLocalClient(unknown).verify_model(
+                ENDPOINT, MODEL, "text", is_current=unknown_state,
+            )
+        self.assertIs(unknown_error.exception.code, OllamaLocalErrorCode.CHECK_UNKNOWN)
+        self.assertEqual(unknown.calls, [])
 
     def test_transport_errors_never_echo_service_or_secret_text(self):
         secret = "synthetic-private-token"

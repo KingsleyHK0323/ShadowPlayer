@@ -1,0 +1,52 @@
+# Windows 1.0.0 Public Beta Bundle
+
+This folder defines a Windows x64 PyInstaller one-folder build for ShadowPlayer 1.0.0 Public Beta. It keeps the GUI entry and the first-party practice child as separate executables in one payload.
+
+## Payload layout
+
+The payload directory is `ShadowPlayer_1.0.0_x64`. It contains `ShadowPlayer.exe`, `ShadowPlayerPractice.exe`, `_internal`, `LICENSE`, and `ThirdPartyNotices`. The GUI executable has no console window. The practice child uses a console for its private bounded protocol and is not a shortcut target.
+
+The build is pinned to Python 3.14.11 x64 and PyInstaller 6.22.3. It includes the package icon assets, Tcl/Tk 9.0.5, Tkinter, and Pillow. The spec collects package submodules and Pillow data. Conflicting files shared by the two analyses stop the build instead of silently replacing one copy.
+
+## Hosted Windows build
+
+Run these commands from the checkout root on a fresh `windows-2025` x64 runner configured with Python 3.14.11 x64. The runner supplies `RUNNER_TEMP` and the 40-character `GITHUB_SHA`. The build uses new temporary output directories and must not be repeated against an existing build.
+
+```powershell
+python -m pip install --disable-pip-version-check --index-url https://pypi.org/simple PyInstaller==6.22.3 Pillow
+python -B packaging/windows/beta/prepare_bundle.py --prepare-notices
+python -B -m PyInstaller --distpath "$env:RUNNER_TEMP\ShadowPlayerDist" --workpath "$env:RUNNER_TEMP\ShadowPlayerBuild" packaging/windows/beta/ShadowPlayer.spec
+python -B packaging/windows/beta/stage_bundle.py
+python -B packaging/windows/beta/validate_bundle.py --payload-root "$env:RUNNER_TEMP\ShadowPlayerDist\ShadowPlayer_1.0.0_x64" --manifest "$env:RUNNER_TEMP\ShadowPlayer_1.0.0_x64.payload.json"
+```
+
+Before preparation, the hosted workflow must create this fresh input directory, download each immutable upstream license URL without following redirects, keep the returned bytes unchanged, and verify the digest. The two files must be named `Tcl-license.terms` and `Tk-license.terms` in `RUNNER_TEMP\ShadowPlayer_1.0.0_x64_licenses`. The Tcl file is sourced from `https://raw.githubusercontent.com/tcltk/tcl/a7588d4ee47426fd2720fd76f3da38f91114b75f/license.terms` and must have SHA-256 `c0a69a2bfd757361ec7e6143973b103c90409316b49e9c88db26ad6388e79f16`. The Tk file is sourced from `https://raw.githubusercontent.com/tcltk/tk/f786c008833e5594ecdb6c7c6645315acadc84e3/license.terms` and must have SHA-256 `2cde822b93ca16ae535c954b7dfe658b4ad10df2a193628d1b358f1765e8b198`. The workflow and `prepare_bundle.py` must verify these digests independently. The preparation step also checks the Tcl patch level, Python version, PyInstaller version, and the Python, Pillow, and PyInstaller notices. It stops when a required notice is missing or differs from the pinned source. The project `LICENSE` is copied from the checkout into the payload after PyInstaller finishes. All staging and build output remains under `RUNNER_TEMP`.
+
+The spec takes the current public commit from `GITHUB_SHA` and includes it as `_internal/shadowplayer_worker/assets/build-commit.txt`. The value contains exactly 40 lowercase hexadecimal characters followed by one line feed. It contains no machine or user details.
+
+The validator checks the exact top-level layout, every file path and size, Windows case-insensitive collisions, links, runtime files, the staged commit, and the required notices. It writes a new UTF-8 JSON manifest outside the payload and prints only the manifest SHA-256. The manifest uses schema `shadowplayer-windows-payload/1` and lists every payload file in fixed sorted order. Pass that digest to the separate installer packaging step.
+
+## Entry behavior
+
+Starting `ShadowPlayer.exe` without arguments imports and calls the existing six-page `shadowplayer_worker.app.scope_preview.main` entry. `--check` and `--self-check` run the same silent offline self-check. They do not create a Tk window, read user files, start the practice child, or access a service. Exit code `0` means the checks passed. Exit code `2` means a check failed or an unsupported argument was supplied.
+
+The GUI self-check requires a frozen 64-bit Windows Python 3.14.11 runtime. It imports the main entry, Learning Data and workspace modules, provider modules, PracticeHost, Pillow image modules, Tkinter, and `_tkinter`. It opens only an in-memory SQLite database and creates a Tcl interpreter without creating a Tk window or loading the Tk package. It verifies Tcl 9.0.5 through `info patchlevel`, checks `init.tcl` through Tcl's zipfs file commands, and reads the exact `tk_library/tk.tcl` member from `tcl9tk90.dll` without extracting it. It also decodes both bundled icons with Pillow and verifies the child executable, project license, third-party notices, and build commit file. It emits no stdout or stderr so it also works with the windowed GUI executable.
+
+`ShadowPlayerPractice.exe --self-check` checks the frozen child entry and its Pillow runtime without opening a practice window. The only operational child argument is `--practice-child`.
+
+When running from source, PracticeHost keeps the existing isolated Python command. In a frozen bundle it starts only the sibling `ShadowPlayerPractice.exe --practice-child` with the existing restricted environment, pipes, no-shell setting, and process protections. A missing or incorrectly named sibling fails closed without trying another Python interpreter.
+
+## Focused test commands
+
+Run these directly on the hosted Windows runner after configuring Python 3.14.11 x64. They use in-memory process fakes, temporary files, and synthetic runtime archives.
+
+```powershell
+python -B -I tests/python/practice/test_practice_host.py -q
+python -B -I tests/python/practice/test_practice_target.py -q
+python -B -I tests/python/packaging/test_windows_bundle.py -q
+python -B -I -m unittest discover -s tests/python/packaging -t tests/python/packaging -p test_windows_bundle.py -q
+```
+
+The PyInstaller stage in this directory creates only the one-folder payload. In the integrated repository, `.github/workflows/windows-beta.yml` uses the adjacent `installer/` scripts to create the unsigned `ShadowPlayer_1.0.0_x64_en-US.msi` and `ShadowPlayer_1.0.0_x64-setup.exe` packages. Two separate clean hosted `windows-2025` jobs install each package silently, run `ShadowPlayer.exe --self-check` and `ShadowPlayerPractice.exe --self-check`, and uninstall without opening a GUI. This process does not test real games, input devices, or AI services. This candidate does not claim that hosted checks have passed or that a release is online.
+
+<!-- OpenAI-Codex -->

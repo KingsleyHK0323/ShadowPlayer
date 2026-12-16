@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from enum import Enum
 import http.client
 import ipaddress
 import json
@@ -22,8 +23,27 @@ _REMOTE_MARKERS = frozenset({"remote_model", "remote_host"})
 _CAPABILITY_ID = re.compile(r"[a-z][a-z0-9_-]{0,31}\Z")
 
 
+class OllamaLocalErrorCode(str, Enum):
+    """Stable, non-sensitive local metadata check outcomes."""
+
+    ENDPOINT_INVALID = "endpoint_invalid"
+    REQUEST_INVALID = "request_invalid"
+    METADATA_TIMEOUT = "metadata_timeout"
+    METADATA_UNAVAILABLE = "metadata_unavailable"
+    METADATA_INVALID = "metadata_invalid"
+    MODEL_REJECTED = "model_rejected"
+    STATE_EXPIRED = "state_expired"
+    CHECK_UNKNOWN = "check_unknown"
+
+
 class OllamaLocalError(ValueError):
     """A fixed, safe message for a local model check failure."""
+
+    def __init__(self, message: str, *, code=OllamaLocalErrorCode.CHECK_UNKNOWN):
+        if type(code) is not OllamaLocalErrorCode:
+            code = OllamaLocalErrorCode.CHECK_UNKNOWN
+        self.code = code
+        super().__init__(message)
 
 
 @dataclass(frozen=True)
@@ -59,7 +79,7 @@ def _endpoint(endpoint: str) -> _Endpoint:
     if (type(endpoint) is not str or not endpoint or len(endpoint) > 2048
             or endpoint != endpoint.strip()
             or any(ord(character) < 0x21 or ord(character) > 0x7E for character in endpoint)):
-        raise OllamaLocalError("The local model endpoint could not be verified.")
+        raise OllamaLocalError("The local model endpoint could not be verified.", code=OllamaLocalErrorCode.ENDPOINT_INVALID)
     try:
         parsed = urlsplit(endpoint)
         host = parsed.hostname
@@ -67,20 +87,20 @@ def _endpoint(endpoint: str) -> _Endpoint:
         port = 80 if explicit_port is None else explicit_port
         address = ipaddress.ip_address(host) if host else None
     except (ValueError, TypeError):
-        raise OllamaLocalError("The local model endpoint could not be verified.") from None
+        raise OllamaLocalError("The local model endpoint could not be verified.", code=OllamaLocalErrorCode.ENDPOINT_INVALID) from None
     if (parsed.scheme != "http" or address is None or not address.is_loopback
             or address.version not in (4, 6) or "%" in parsed.netloc
             or "@" in parsed.netloc or parsed.username is not None or parsed.password is not None
             or parsed.query or parsed.fragment or parsed.netloc.endswith(":")):
-        raise OllamaLocalError("The local model endpoint could not be verified.")
+        raise OllamaLocalError("The local model endpoint could not be verified.", code=OllamaLocalErrorCode.ENDPOINT_INVALID)
     path = parsed.path
     if (not path.startswith("/") or len(path) > 512 or "%" in path or "\\" in path
             or any(ord(character) < 0x21 or ord(character) > 0x7E for character in path)):
-        raise OllamaLocalError("The local model endpoint could not be verified.")
+        raise OllamaLocalError("The local model endpoint could not be verified.", code=OllamaLocalErrorCode.ENDPOINT_INVALID)
     parts = path.split("/")
     if (parts[0] != "" or any(not part or part in (".", "..") for part in parts[1:])
             or parts[-2:] != ["api", "chat"] or not 1 <= port <= 65535):
-        raise OllamaLocalError("The local model endpoint could not be verified.")
+        raise OllamaLocalError("The local model endpoint could not be verified.", code=OllamaLocalErrorCode.ENDPOINT_INVALID)
     api_prefix = "/".join(parts[1:-2])
     return _Endpoint(str(address), port, path, api_prefix)
 
@@ -142,7 +162,10 @@ def _check_json_depth(text: str) -> None:
 
 def _decode_json(raw: bytes, limit: int):
     if type(raw) is not bytes or not raw or len(raw) > limit:
-        raise OllamaLocalError("The local model check returned an unusable response.")
+        raise OllamaLocalError(
+            "The local model check returned an unusable response.",
+            code=OllamaLocalErrorCode.METADATA_INVALID,
+        )
     try:
         text = raw.decode("utf-8")
         _check_json_depth(text)
@@ -152,7 +175,10 @@ def _decode_json(raw: bytes, limit: int):
             parse_float=_parse_float,
         )
     except (UnicodeError, ValueError, RecursionError, json.JSONDecodeError):
-        raise OllamaLocalError("The local model check returned an unusable response.") from None
+        raise OllamaLocalError(
+            "The local model check returned an unusable response.",
+            code=OllamaLocalErrorCode.METADATA_INVALID,
+        ) from None
 
 
 def _http_json_transport(url: str, body: bytes | None, timeout: float, response_limit: int) -> bytes:
@@ -169,25 +195,41 @@ def _http_json_transport(url: str, body: bytes | None, timeout: float, response_
             raise ValueError
         connection = http.client.HTTPConnection(str(address), port, timeout=timeout)
     except (ValueError, TypeError):
-        raise OllamaLocalError("The local model endpoint could not be verified.") from None
+        raise OllamaLocalError("The local model endpoint could not be verified.", code=OllamaLocalErrorCode.ENDPOINT_INVALID) from None
     headers = {"Accept": "application/json"}
     if body is not None:
         if type(body) is not bytes or len(body) > 1024:
             connection.close()
-            raise OllamaLocalError("The local model check could not be prepared.")
+            raise OllamaLocalError("The local model check could not be prepared.", code=OllamaLocalErrorCode.REQUEST_INVALID)
         headers["Content-Type"] = "application/json"
     try:
         connection.request("GET" if body is None else "POST", target, body=body, headers=headers)
         response = connection.getresponse()
         content_type = response.getheader("Content-Type", "").split(";", 1)[0].strip().casefold()
         raw = response.read(response_limit + 1)
-        if response.status != 200 or content_type != "application/json" or len(raw) > response_limit:
-            raise OllamaLocalError("The local model check returned an unusable response.")
+        if response.status != 200:
+            raise OllamaLocalError(
+                "The local model check could not be completed.",
+                code=OllamaLocalErrorCode.METADATA_UNAVAILABLE,
+            )
+        if content_type != "application/json" or len(raw) > response_limit:
+            raise OllamaLocalError(
+                "The local model check returned an unusable response.",
+                code=OllamaLocalErrorCode.METADATA_INVALID,
+            )
         return raw
     except OllamaLocalError:
         raise
-    except (OSError, TimeoutError, http.client.HTTPException):
-        raise OllamaLocalError("The local model check could not be completed.") from None
+    except TimeoutError:
+        raise OllamaLocalError(
+            "The local model check timed out.",
+            code=OllamaLocalErrorCode.METADATA_TIMEOUT,
+        ) from None
+    except (OSError, http.client.HTTPException):
+        raise OllamaLocalError(
+            "The local model check could not be completed.",
+            code=OllamaLocalErrorCode.METADATA_UNAVAILABLE,
+        ) from None
     finally:
         connection.close()
 
@@ -197,10 +239,22 @@ def _exchange(transport, url: str, body: bytes | None, response_limit: int) -> b
         raw = transport(url, body, MAX_TIMEOUT_SECONDS, response_limit)
     except OllamaLocalError:
         raise
+    except TimeoutError:
+        raise OllamaLocalError(
+            "The local model check timed out.",
+            code=OllamaLocalErrorCode.METADATA_TIMEOUT,
+        ) from None
+    except (OSError, http.client.HTTPException):
+        raise OllamaLocalError(
+            "The local model check could not be completed.",
+            code=OllamaLocalErrorCode.METADATA_UNAVAILABLE,
+        ) from None
     except Exception:
-        raise OllamaLocalError("The local model check could not be completed.") from None
+        raise OllamaLocalError("The local model check could not be completed.",
+                              code=OllamaLocalErrorCode.CHECK_UNKNOWN) from None
     if type(raw) is not bytes or len(raw) > response_limit:
-        raise OllamaLocalError("The local model check returned an unusable response.")
+        raise OllamaLocalError("The local model check returned an unusable response.",
+                              code=OllamaLocalErrorCode.METADATA_INVALID)
     return raw
 
 
@@ -243,10 +297,10 @@ def _model_identity(row) -> LocalModelIdentity:
 def _parse_tags(raw: bytes) -> LocalModelList:
     payload = _decode_json(raw, MAX_METADATA_BYTES)
     if not isinstance(payload, dict) or not isinstance(payload.get("models"), list):
-        raise OllamaLocalError("The installed model list could not be verified.")
+        raise OllamaLocalError("The installed model list could not be verified.", code=OllamaLocalErrorCode.METADATA_INVALID)
     rows = payload["models"]
     if len(rows) > MAX_MODEL_COUNT:
-        raise OllamaLocalError("The installed model list exceeds the supported limit.")
+        raise OllamaLocalError("The installed model list exceeds the supported limit.", code=OllamaLocalErrorCode.METADATA_INVALID)
     candidates = {}
     omitted = 0
     for row in rows:
@@ -281,23 +335,23 @@ def _find_selected_identity(models: tuple[LocalModelIdentity, ...], model: str) 
                        if item.name == model or (":" not in model and item.name == model + ":latest"))
     if len(candidates) == 1:
         return candidates[0]
-    raise OllamaLocalError("The selected model is missing or ambiguous in the installed list.")
+    raise OllamaLocalError("The selected model is missing or ambiguous in the installed list.", code=OllamaLocalErrorCode.MODEL_REJECTED)
 
 
 def _parse_show(raw: bytes, model: str, modality: str) -> tuple[str, ...]:
     payload = _decode_json(raw, MAX_SHOW_BYTES)
     if not isinstance(payload, dict) or _contains_remote_marker(payload):
-        raise OllamaLocalError("This model could not be confirmed as local.")
+        raise OllamaLocalError("This model could not be confirmed as local.", code=OllamaLocalErrorCode.MODEL_REJECTED)
     if ("model" in payload and (type(payload["model"]) is not str or payload["model"] != model)
             or type(payload.get("capabilities")) is not list or not payload["capabilities"]):
-        raise OllamaLocalError("The selected model capabilities could not be verified.")
+        raise OllamaLocalError("The selected model capabilities could not be verified.", code=OllamaLocalErrorCode.MODEL_REJECTED)
     capabilities = payload["capabilities"]
     if (any(type(item) is not str or _CAPABILITY_ID.fullmatch(item) is None for item in capabilities)
             or len(set(capabilities)) != len(capabilities)):
-        raise OllamaLocalError("The selected model capabilities could not be verified.")
+        raise OllamaLocalError("The selected model capabilities could not be verified.", code=OllamaLocalErrorCode.MODEL_REJECTED)
     allowed = set(capabilities)
     if "completion" not in allowed or (modality == "vision" and "vision" not in allowed):
-        raise OllamaLocalError("The selected local model does not support this request mode.")
+        raise OllamaLocalError("The selected local model does not support this request mode.", code=OllamaLocalErrorCode.MODEL_REJECTED)
     return tuple(capabilities)
 
 
@@ -305,11 +359,23 @@ def _current(callback) -> None:
     if callback is None:
         return
     try:
-        if callback() is True:
-            return
+        current = callback()
     except Exception:
-        pass
-    raise OllamaLocalError("The local model check became outdated. No model request was sent.")
+        raise OllamaLocalError(
+            "The local model check could not be classified safely.",
+            code=OllamaLocalErrorCode.CHECK_UNKNOWN,
+        ) from None
+    if current is True:
+        return
+    if current is False:
+        raise OllamaLocalError(
+            "The local model check became outdated. No model request was sent.",
+            code=OllamaLocalErrorCode.STATE_EXPIRED,
+        )
+    raise OllamaLocalError(
+        "The local model check could not be classified safely.",
+        code=OllamaLocalErrorCode.CHECK_UNKNOWN,
+    )
 
 
 class OllamaLocalClient:
@@ -333,12 +399,12 @@ class OllamaLocalClient:
     ) -> VerifiedLocalModel:
         if (type(model) is not str or not _MODEL_ID.fullmatch(model) or _is_cloud_name(model)
                 or modality not in ("text", "vision")):
-            raise OllamaLocalError("The selected model could not be verified as a local model.")
+            raise OllamaLocalError("The selected model could not be verified as a local model.", code=OllamaLocalErrorCode.REQUEST_INVALID)
         parsed = _endpoint(endpoint)
         listing = self.list_models(endpoint, is_current=is_current)
         identity = _find_selected_identity(listing.models, model)
         if expected_identity is not None and identity != expected_identity:
-            raise OllamaLocalError("The selected local model changed. List and confirm it again.")
+            raise OllamaLocalError("The selected local model changed. List and confirm it again.", code=OllamaLocalErrorCode.MODEL_REJECTED)
         _current(is_current)
         body = json.dumps({"model": identity.name}, separators=(",", ":")).encode("utf-8")
         raw = _exchange(
@@ -352,6 +418,6 @@ class OllamaLocalClient:
 
 __all__ = (
     "MAX_METADATA_BYTES", "MAX_SHOW_BYTES", "MAX_TIMEOUT_SECONDS", "MAX_MODEL_COUNT",
-    "LocalModelIdentity", "LocalModelList", "OllamaLocalClient", "OllamaLocalError",
+    "LocalModelIdentity", "LocalModelList", "OllamaLocalClient", "OllamaLocalError", "OllamaLocalErrorCode",
     "VerifiedLocalModel",
 )

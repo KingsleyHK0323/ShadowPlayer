@@ -1,0 +1,65 @@
+# ShadowPlayer 1.0.0 Public Beta Windows Packaging
+
+Maintained by OpenAI-Codex.
+
+This isolated packaging candidate builds a per-user Windows x64 MSI and a Setup EXE that embeds the exact same MSI bytes. It is intended to run only on the repository's public GitHub-hosted `windows-2025` Source_Code job with PowerShell 7.2 or later; the accepted `ImageOS` values are `win25` and `win25-vs2026`. It does not sign packages, elevate, install development tools, or modify the existing 0.0.1 package.
+
+## Inputs
+
+The build requires a clean onedir payload directory and an external UTF-8 manifest without a byte-order mark. The manifest must match `PayloadManifest.schema.json` and contain exactly these top-level fields:
+
+```json
+{
+  "schema": "shadowplayer-windows-payload/1",
+  "version": "1.0.0",
+  "architecture": "x64",
+  "files": [
+    { "path": "LICENSE", "size": 123, "sha256": "lowercase-sha256" }
+  ]
+}
+```
+
+Replace the example size and digest with the actual payload values. Paths use forward slashes, are ordinal-sorted, and cover every payload file exactly once. Runtime validation additionally rejects case-insensitive and Unicode-normalization collisions, unsafe Windows names, alternate data streams, reparse points, and manifest/payload path overlap. The payload root must contain `ShadowPlayer.exe`, `ShadowPlayerPractice.exe`, `LICENSE`, `_internal/`, and `ThirdPartyNotices/`.
+
+The manifest itself must remain outside the payload. Pass its independently calculated SHA-256 as `-ExpectedManifestSha256` so the build is bound to the approved manifest bytes.
+
+## Hosted build
+
+From the checkout root on the authorized GitHub-hosted job:
+
+```powershell
+pwsh -NoProfile -NonInteractive -File packaging/windows/beta/installer/Build-WindowsCandidate.ps1 `
+  -PayloadRoot "<clean onedir directory>" `
+  -ManifestPath "<external manifest file>" `
+  -OutputDirectory "<new output directory>" `
+  -ExpectedManifestSha256 "<64 hexadecimal characters>"
+```
+
+The output directory must not already exist; its parent must exist. The build uses Windows Installer COM, inbox `makecab.exe` and `expand.exe`, and the Windows .NET Framework compiler. Before publishing output, the builder runs `Test-WindowsCandidatePackage.ps1` against the generated MSI and Setup EXE. Any validation failure exits nonzero.
+
+The two package names are fixed:
+
+- `ShadowPlayer_1.0.0_x64_en-US.msi`
+- `ShadowPlayer_1.0.0_x64-setup.exe`
+
+The Setup EXE embeds the exact MSI file and verifies its footer and SHA-256 before invoking Windows Installer. Keep the MSI and EXE bytes unchanged after validation. A later checksum step may create `SHA256SUMS.txt`; the uploaded artifact directory must contain exactly those three files.
+
+## Hosted install and removal checks
+
+Use two fresh GitHub-hosted `windows-2025` Source_Code jobs, one for each installer format. Each job receives only the three package artifacts and runs:
+
+```powershell
+pwsh -NoProfile -NonInteractive -File .\packaging\windows\beta\installer\Test-InstalledCandidate.ps1 `
+  -ArtifactDirectory "<absolute directory containing only the MSI, Setup EXE, and SHA256SUMS.txt>" `
+  -Kind msi `
+  -MsiSha256 "<MSI SHA-256>" `
+  -SetupSha256 "<Setup EXE SHA-256>"
+```
+
+Use `-Kind exe` in the second job. The tester refuses to run outside the specified GitHub-hosted repository branch and Windows image. It verifies package hashes, installs silently without elevation, checks per-user registration and installed files, then runs both installed executables with the fixed hidden `--self-check` argument from a separate directory; each self-check must exit `0`. Install and uninstall accept Windows Installer codes `0` and `3010`. Code `3010` means the operation succeeded but Windows requires a restart; the test suppresses rather than initiates a restart. Cancellation (`1602`) and other unexpected codes fail the hosted test. Direct MSI testing receives an explicit private verbose log path under `RUNNER_TEMP`; the Setup EXE creates its own private log under `%LOCALAPPDATA%\KingsleyHK0323\ShadowPlayer\InstallerLogs`. After removing only the candidate ProductCode, the tester verifies that product registration, the installation directory, and its Start Menu shortcut are gone. It does not manually delete application files or user data. A timeout or any remaining candidate installation entry fails the job.
+
+## Candidate boundaries
+
+The candidate installs beneath `%LOCALAPPDATA%\Programs\ShadowPlayer` and uses a separate `ShadowPlayer 1.0.0 Public Beta` Start Menu folder. Its Start Menu shortcut targets only `ShadowPlayer.exe`; `ShadowPlayerPractice.exe` is a console child target and receives no shortcut. The Setup EXE log directory is separate from the existing 0.0.1 data directory. The MSI is per-user, x64, and uses the fixed 1.0.0 Public Beta ProductCode and UpgradeCode with a fresh PackageCode per build.
+
+This package tooling does not create a GitHub Release, update `latest`, sign binaries, or establish stable-release readiness. No local build, installer, GUI, or runner was executed while preparing this isolated candidate.

@@ -403,7 +403,7 @@ class VisualExampleValidationTests(unittest.TestCase):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 self.example(**invalid)
 
-    def test_segment_time_order_ids_position_and_action_conflicts_reject_fit(self):
+    def test_segment_time_order_ids_position_and_cross_source_actions_remain_reviewable(self):
         f = self.feature()
         base = [
             self.example(example_id=1, confirmed_label="左", action=-0.5, input_source="keyboard"),
@@ -440,8 +440,7 @@ class VisualExampleValidationTests(unittest.TestCase):
         conflict = list(base)
         conflict[1] = self.example(example_id=2, relative_time_ms=100, confirmed_label="左",
                                    action=0.6, input_source="mouse")
-        with self.assertRaisesRegex(ValueError, "conflicting action directions"):
-            VisualTeachingModel.fit(conflict)
+        self.assertEqual(VisualTeachingModel.fit(conflict).examples, tuple(conflict))
         self.assertIsInstance(f, VisualFeature)
 
     def test_disjoint_regions_reject_fit_and_partial_dataset_serialization(self):
@@ -1003,6 +1002,13 @@ class VisualActionSourceTests(unittest.TestCase):
         legacy = model.observe(0, self.feature())
         self.assertEqual((legacy.action, legacy.action_support_count), (-0.5, 2))
         model.reset()
+        combined = model.observe(
+            0, self.feature(), action_source="keyboard", include_combined_action=True,
+        )
+        self.assertEqual((combined.action, combined.action_support_count,
+                          combined.action_reason, combined.combined_action),
+                         (None, 1, "insufficient_source_support", -0.5))
+        model.reset()
         for source in ("keyboard", "controller", "mouse", None, "no_action", "other", True, []):
             with self.subTest(source=source):
                 result = model.observe(0, self.feature(), action_source=source)
@@ -1026,12 +1032,89 @@ class VisualActionSourceTests(unittest.TestCase):
         controller = model.observe(0, self.feature(), action_source="controller")
         self.assertEqual((controller.action, controller.action_support_count), (None, 1))
 
-    def test_conflicting_training_and_unrecognized_labels_still_refuse(self):
-        rows = (self.row(1, 1, "keyboard", -1), self.row(2, 1, "controller", 1),
+    def test_conflicting_actions_are_refused_per_source_and_other_sources_stay_independent(self):
+        rows = (
+            self.row(1, 1, "keyboard", -1),
+            self.row(2, 1, "keyboard", 1),
+            self.row(3, 1, "controller", 0.4),
+            self.row(4, 1, "controller", 0.8),
+            self.row(5, 1, "mouse", 0.0),
+            self.row(6, 1, "mouse", 0.0),
+            self.row(7, 1, "no_action", None),
+            self.row(8, 2, "no_action", None),
+            self.row(9, 2, "no_action", None),
+        )
+        model = VisualTeachingModel.fit(rows)
+        saved = model.to_dict()
+
+        keyboard = model.observe(0, self.feature(), action_source="keyboard")
+        self.assertEqual(keyboard.status, "supported")
+        self.assertEqual(keyboard.action_support_count, 2)
+        self.assertIsNone(keyboard.action)
+        self.assertEqual(keyboard.action_reason, "conflicting_action_directions")
+
+        model.reset()
+        controller = model.observe(0, self.feature(), action_source="controller")
+        self.assertAlmostEqual(controller.action, 0.6)
+        self.assertEqual((controller.action_support_count, controller.action_reason),
+                         (2, "supported"))
+
+        model.reset()
+        mouse = model.observe(0, self.feature(), action_source="mouse")
+        self.assertEqual((mouse.action, mouse.action_support_count, mouse.action_reason),
+                         (0.0, 2, "supported"))
+
+        model.reset()
+        no_action = model.observe(0, self.feature(), action_source="no_action")
+        self.assertEqual((no_action.action, no_action.action_support_count,
+                          no_action.action_reason), (None, 0, "source_not_selected"))
+
+        model.reset()
+        legacy = model.observe(0, self.feature())
+        self.assertIsNone(legacy.action)
+        self.assertEqual(legacy.action_support_count, 6)
+        self.assertEqual(legacy.action_reason, "conflicting_action_directions")
+
+        model.reset()
+        combined = model.observe(
+            0, self.feature(), action_source="controller", include_combined_action=True,
+        )
+        self.assertAlmostEqual(combined.action, 0.6)
+        self.assertIsNone(combined.combined_action)
+        self.assertEqual(model.to_dict(), saved)
+        reloaded = VisualTeachingModel.from_dict(saved)
+        self.assertEqual(
+            reloaded.observe(0, self.feature(), action_source="keyboard").action_reason,
+            "conflicting_action_directions",
+        )
+
+    def test_zero_and_nonzero_actions_conflict_within_one_source(self):
+        rows = (
+            self.row(1, 1, "keyboard", 0.0),
+            self.row(2, 1, "keyboard", 1.0),
+            self.row(3, 1, "controller", -0.5),
+            self.row(4, 1, "controller", -0.7),
+            self.row(5, 2, "no_action", None),
+            self.row(6, 2, "no_action", None),
+        )
+        model = VisualTeachingModel.fit(rows)
+        keyboard = model.observe(0, self.feature(), action_source="keyboard")
+        self.assertEqual((keyboard.status, keyboard.action, keyboard.action_support_count,
+                          keyboard.action_reason),
+                         ("supported", None, 2, "conflicting_action_directions"))
+        model.reset()
+        controller = model.observe(0, self.feature(), action_source="controller")
+        self.assertAlmostEqual(controller.action, -0.6)
+        self.assertEqual(controller.action_support_count, 2)
+
+        model.reset()
+        legacy = model.observe(0, self.feature())
+        self.assertIsNone(legacy.action)
+        self.assertEqual(legacy.action_reason, "conflicting_action_directions")
+
+    def test_unrecognized_labels_still_refuse_action(self):
+        rows = (self.row(1, 1, "keyboard", -1), self.row(2, 1, "controller", -1),
                 self.row(3, 2, "mouse", 0), self.row(4, 2, "mouse", 0))
-        with self.assertRaisesRegex(ValueError, "conflicting action"):
-            VisualTeachingModel.fit(rows)
-        rows = (rows[0], replace(rows[1], action=-1), *rows[2:])
         model = VisualTeachingModel.fit(rows)
         with patch("shadowplayer_worker.teaching.visual_teaching._feature_distance", return_value=1.0):
             result = model.observe(0, self.feature(), action_source="keyboard")
@@ -1046,3 +1129,4 @@ if __name__ == "__main__":
 
 # Signature: OpenAI-Codex_beta_scope_qa
 # Layout: OpenAI-Codex_layout_architect
+# Signature: OpenAI-Codex

@@ -150,6 +150,16 @@ def render_practice_frame(state: PracticeFrameState) -> Image.Image:
 def practice_child_command() -> tuple[str, ...]:
     """Return the fixed isolated child command; this function never launches it."""
 
+    if getattr(sys, "frozen", False):
+        try:
+            executable = Path(sys.executable).resolve(strict=True)
+        except (OSError, RuntimeError, ValueError):
+            raise RuntimeError("Practice target could not be started.") from None
+        if (not executable.is_file()
+                or executable.name.casefold() != "shadowplayerpractice.exe"):
+            raise RuntimeError("Practice target could not be started.")
+        return (str(executable), "--practice-child")
+
     return (
         sys.executable,
         "-B",

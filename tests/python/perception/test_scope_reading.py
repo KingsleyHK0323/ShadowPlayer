@@ -1,4 +1,4 @@
-"""Offline synthetic checks for bounded local image summaries. OpenAI-Codex_beta_reading."""
+"""Offline synthetic checks for bounded local image summaries. OpenAI-Codex_beta_reading. OpenAI-Codex."""
 
 from dataclasses import FrozenInstanceError, fields
 from io import BytesIO
@@ -8,15 +8,20 @@ import sys
 from types import SimpleNamespace
 import unittest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
+_REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(_REPOSITORY_ROOT / "src" / "python"))
+# OpenAI-Codex
+
 from shadowplayer_worker.perception.scope_reading import (
     FrameSummary,
     MAX_IMAGE_BYTES,
     PreparedImage,
     RegionChange,
+    SCENE_KINDS,
     ScopeMaskIntersectionError,
     ScopeReadingVerification,
     prepare_masked_png,
+    review_scope_reading_scene,
     summarize_frame_changes,
     verify_scope_reading,
     verify_signal_review_evidence,
@@ -41,9 +46,10 @@ class ScopeReadingTests(unittest.TestCase):
 
     @staticmethod
     def event(name="status", meaning="visible status", bounds=(.1, .1, .2, .2),
-              confidence=.9, order=0):
+              confidence=.9, order=0, scene_kind="unknown"):
         return SimpleNamespace(
             name=name, meaning=meaning, confidence=confidence, bounds=bounds, order=order,
+            scene_kind=scene_kind,
         )
 
     def test_signal_evidence_requires_two_unique_located_visible_roles(self):
@@ -807,6 +813,216 @@ class NumericReadingHistoryTests(unittest.TestCase):
                 self.session.clear()
                 result = self.read([self.row(name, value)], 1, 100)
                 self.assertEqual(result.rows[0].status, "unconfirmed")
+
+class ScopeSceneReviewTests(unittest.TestCase):
+    @staticmethod
+    def event(kind, order, *, confidence=.9, bounds=(.1, .1, .2, .2)):
+        return SimpleNamespace(
+            name=f"Visible {kind}", meaning=f"Synthetic {kind} detail",
+            confidence=confidence, bounds=bounds, order=order, scene_kind=kind,
+        )
+
+    def test_scene_review_returns_bound_boxes_and_separates_three_outcomes(self):
+        events = (
+            self.event("icon", 0, confidence=.75),
+            self.event("unknown", 1, confidence=.99, bounds=(.5, .1, .2, .2)),
+            self.event("status_bar", 2, confidence=.749, bounds=(.1, .6, .2, .2)),
+        )
+        result = SimpleNamespace(text=(), events=events, modality="scope_reading")
+        summary = review_scope_reading_scene(
+            result, source_size=(400, 300), png_size=(200, 150), masks=(),
+        )
+
+        self.assertEqual(tuple(row.index for row in summary.located), (0,))
+        self.assertEqual(tuple(row.index for row in summary.needs_review), (1, 2))
+        self.assertEqual(summary.located[0].scene_kind, "icon")
+        self.assertEqual(summary.located[0].source_box, (40, 30, 120, 90))
+        self.assertEqual(summary.located[0].png_box, (20, 15, 60, 45))
+        self.assertEqual(summary.located[0].confidence, .75)
+        self.assertIn("unknown-category", summary.needs_review[0].reasons)
+        self.assertEqual(
+            set(summary.unreported_kinds),
+            (set(SCENE_KINDS) - {"unknown", "icon", "status_bar"}),
+        )
+        self.assertIn("not evidence of absence", summary.unreported_note)
+        self.assertNotIn("Visible icon", repr(summary))
+        self.assertFalse(hasattr(summary, "image"))
+
+    def test_same_source_box_conflicting_categories_wait_for_review(self):
+        shared = (.1, .1, .2, .2)
+        events = (
+            self.event("object", 0, bounds=shared),
+            self.event("character", 1, bounds=shared),
+            self.event("unknown", 2, bounds=shared),
+            self.event("menu", 3, bounds=(.6, .6, .2, .2)),
+        )
+        summary = review_scope_reading_scene(
+            SimpleNamespace(text=(), events=events, modality="scope_reading"),
+            source_size=(100, 100), png_size=(100, 100),
+        )
+
+        self.assertEqual(tuple(row.index for row in summary.needs_review), (0, 1, 2))
+        self.assertEqual(tuple(row.index for row in summary.located), (3,))
+        for row in summary.needs_review[:2]:
+            self.assertIn("same-box-category-conflict", row.reasons)
+        self.assertNotIn("same-box-category-conflict", summary.needs_review[2].reasons)
+        self.assertIn("unknown-category", summary.needs_review[2].reasons)
+
+    def test_distinct_source_boxes_with_the_same_png_box_wait_for_review(self):
+        events = (
+            self.event("object", 0, bounds=(.10, .10, .20, .20)),
+            self.event("character", 1, bounds=(.12, .12, .20, .20)),
+        )
+        summary = review_scope_reading_scene(
+            SimpleNamespace(text=(), events=events, modality="scope_reading"),
+            source_size=(100, 100), png_size=(5, 5),
+        )
+
+        self.assertNotEqual(summary.needs_review[0].source_box,
+                            summary.needs_review[1].source_box)
+        self.assertEqual(summary.needs_review[0].png_box, summary.needs_review[1].png_box)
+        self.assertEqual(tuple(row.index for row in summary.needs_review), (0, 1))
+        self.assertEqual(summary.located, ())
+        for row in summary.needs_review:
+            self.assertIn("same-box-category-conflict", row.reasons)
+
+    def test_same_box_same_category_and_unknown_do_not_block_other_rows(self):
+        shared = (.1, .1, .2, .2)
+        events = (
+            self.event("object", 0, bounds=shared),
+            self.event("object", 1, bounds=shared),
+            self.event("unknown", 2, bounds=shared),
+            self.event("character", 3, bounds=(.6, .6, .2, .2)),
+        )
+        summary = review_scope_reading_scene(
+            SimpleNamespace(text=(), events=events, modality="scope_reading"),
+            source_size=(100, 100), png_size=(100, 100),
+        )
+
+        self.assertEqual(tuple(row.index for row in summary.located), (0, 1, 3))
+        self.assertEqual(tuple(row.index for row in summary.needs_review), (2,))
+        self.assertIn("unknown-category", summary.needs_review[0].reasons)
+        self.assertNotIn("same-box-category-conflict", summary.needs_review[0].reasons)
+
+    def test_category_and_numeric_conflicts_keep_independent_reasons(self):
+        shared = (.7, .1, .2, .2)
+        events = (
+            self.event("object", 0, bounds=shared),
+            self.event("character", 1, bounds=shared),
+            self.event("menu", 2, bounds=(.6, .6, .2, .2)),
+        )
+        text_rows = (
+            SimpleNamespace(text="Health", language="en", confidence=.9,
+                            bounds=(.1, .1, .2, .2), value=80),
+            SimpleNamespace(text="Health", language="en", confidence=.9,
+                            bounds=(.1, .1, .2, .2), value=90),
+        )
+        summary = review_scope_reading_scene(
+            SimpleNamespace(text=text_rows, events=events, modality="scope_reading"),
+            source_size=(100, 100), png_size=(100, 100),
+        )
+
+        self.assertTrue(summary.verification.conflicts)
+        self.assertEqual(summary.located, ())
+        self.assertEqual(tuple(row.index for row in summary.needs_review), (0, 1, 2))
+        for row in summary.needs_review[:2]:
+            self.assertIn("same-box-category-conflict", row.reasons)
+            self.assertIn("numeric-conflict-blocks-positive-review", row.reasons)
+        self.assertNotIn("same-box-category-conflict", summary.needs_review[2].reasons)
+        self.assertIn("numeric-conflict-blocks-positive-review", summary.needs_review[2].reasons)
+    def test_numeric_conflict_blocks_all_positive_scene_classifications(self):
+        event = self.event("objective", 0, bounds=(.7, .1, .2, .2))
+        text_rows = (
+            SimpleNamespace(text="Health", language="en", confidence=.9,
+                            bounds=(.1, .1, .2, .2), value=80),
+            SimpleNamespace(text="Health", language="en", confidence=.9,
+                            bounds=(.1, .1, .2, .2), value=90),
+        )
+        summary = review_scope_reading_scene(
+            SimpleNamespace(text=text_rows, events=(event,), modality="scope_reading"),
+            source_size=(100, 100), png_size=(100, 100),
+        )
+        self.assertTrue(summary.verification.conflicts)
+        self.assertEqual(summary.located, ())
+        self.assertEqual(tuple(row.index for row in summary.needs_review), (0,))
+        self.assertIn(
+            "numeric-conflict-blocks-positive-review", summary.needs_review[0].reasons,
+        )
+
+    def test_scope_scene_reuses_mask_mode_and_category_guards(self):
+        event = self.event("menu", 0)
+        with self.assertRaises(ScopeMaskIntersectionError):
+            review_scope_reading_scene(
+                SimpleNamespace(text=(), events=(event,), modality="scope_reading"),
+                source_size=(100, 100), png_size=(100, 100), masks=((10, 10, 30, 30),),
+            )
+        with self.assertRaisesRegex(ValueError, "general scope-reading"):
+            review_scope_reading_scene(
+                SimpleNamespace(text=(), events=(event,), modality="vision"),
+                source_size=(100, 100), png_size=(100, 100),
+            )
+        invalid = SimpleNamespace(
+            name="Visible item", meaning="Synthetic item", confidence=.9,
+            bounds=(.1, .1, .2, .2), order=0, scene_kind="not-allowed",
+        )
+        with self.assertRaisesRegex(ValueError, "category is invalid"):
+            review_scope_reading_scene(
+                SimpleNamespace(text=(), events=(invalid,), modality="scope_reading"),
+                source_size=(100, 100), png_size=(100, 100),
+            )
+
+    def test_empty_unknown_and_all_concrete_categories_have_truthful_unreported_lists(self):
+        empty = review_scope_reading_scene(
+            SimpleNamespace(text=(), events=(), modality="scope_reading"),
+            source_size=(100, 100), png_size=(100, 100),
+        )
+        concrete = set(SCENE_KINDS) - {"unknown"}
+        self.assertEqual(len(empty.unreported_kinds), 10)
+        self.assertEqual(set(empty.unreported_kinds), concrete)
+
+        only_unknown = review_scope_reading_scene(
+            SimpleNamespace(
+                text=(), events=(self.event("unknown", 0),), modality="scope_reading",
+            ),
+            source_size=(100, 100), png_size=(100, 100),
+        )
+        self.assertEqual(len(only_unknown.needs_review), 1)
+        self.assertEqual(only_unknown.needs_review[0].scene_kind, "unknown")
+        self.assertEqual(set(only_unknown.unreported_kinds), concrete)
+
+        all_kinds = tuple(sorted(concrete))
+        all_reported = review_scope_reading_scene(
+            SimpleNamespace(
+                text=(),
+                events=tuple(
+                    self.event(
+                        kind, index,
+                        bounds=(
+                            .02 + (index % 5) * .2,
+                            .02 + (index // 5) * .2,
+                            .16, .16,
+                        ),
+                    )
+                    for index, kind in enumerate(all_kinds)
+                ),
+                modality="scope_reading",
+            ),
+            source_size=(100, 100), png_size=(100, 100),
+        )
+        self.assertEqual(len(all_reported.located), 10)
+        self.assertEqual(all_reported.unreported_kinds, ())
+
+        legacy_event = SimpleNamespace(
+            name="Old event", meaning="Visible panel", confidence=.9,
+            bounds=(.1, .1, .2, .2), order=0,
+        )
+        legacy = review_scope_reading_scene(
+            SimpleNamespace(text=(), events=(legacy_event,), modality="scope_reading"),
+            source_size=(100, 100), png_size=(100, 100),
+        )
+        self.assertEqual(legacy.needs_review[0].scene_kind, "unknown")
+        self.assertEqual(len(legacy.unreported_kinds), 10)
+
 
 if __name__ == "__main__":
     unittest.main()
