@@ -12,11 +12,11 @@ from io import BytesIO
 from io import StringIO
 import json
 from pathlib import Path
-from queue import Queue
+from queue import Empty, Queue
 import sys
 import stat
 import tempfile
-from threading import Event, Lock, Thread
+from threading import BoundedSemaphore, Event, Lock, Thread
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -28,6 +28,9 @@ from shadowplayer_worker.ai_assist import (
     ReviewRecord, TextObservation, UIEvent,
 )
 from shadowplayer_worker import scope_preview as scope_module, verified_storage
+from shadowplayer_worker.ollama_local import (
+    LocalModelIdentity, LocalModelList, VerifiedLocalModel,
+)
 from shadowplayer_worker.scope_preview import (
     APP_PAGE_IDS, APP_PAGE_LABELS, APP_PREFERENCE_SCHEMA, HOME_SECTION_LABELS, Target, Windows,
     UI_TEST_SCREEN2_ARGUMENT, UI_TEST_SCREEN2_GEOMETRY, UI_TEST_SCREEN2_TITLE,
@@ -5097,6 +5100,7 @@ class ScopeTests(unittest.TestCase):
                         visual_frame_id=1, visual_frame_captured_at_ms=10, frame_timestamp=10,
                         vision_scope_reviewed=SimpleNamespace(get=lambda: True),
                         local_change_reference=None, reading_baseline=None, reading_baseline_scope=None,
+                        ai_local_model_proof=None, VerifiedLocalModel=VerifiedLocalModel,
                         reading_baseline_revision=0, reading_baseline_frame_id=None,
                         reading_baseline_captured_at_ms=None, preview_running=False,
                         current_reading_scope_key=lambda: ("synthetic",),
@@ -5396,6 +5400,7 @@ class ScopeTests(unittest.TestCase):
             numeric_reading_session=Mock(), numeric_history_text=SimpleNamespace(set=Mock()),
             ai_config=object(), ai_config_label=SimpleNamespace(set=Mock()),
             invalidate_analysis=Mock(), status=SimpleNamespace(set=Mock()),
+            applying_local_model=[False], invalidate_local_lookup=Mock(),
         )
         exec(compile(ast.fix_missing_locations(ast.Module(body=functions, type_ignores=[])),
                      str(path), "exec"), env)
@@ -5450,6 +5455,10 @@ class ScopeTests(unittest.TestCase):
 
             def trace_add(self, _mode, callback):
                 self.callbacks.append(callback)
+                return str(len(self.callbacks))
+
+            def trace_remove(self, _mode, _trace):
+                pass
 
         class Widget:
             def __init__(self, *_args, **kwargs):
@@ -5503,31 +5512,35 @@ class ScopeTests(unittest.TestCase):
             tk=SimpleNamespace(Toplevel=Widget, StringVar=FakeVar, TclError=RuntimeError), ttk=fake_ttk,
             root=object(), PROVIDER_LABELS=PROVIDER_LABELS, OPENROUTER_FREE_LABEL=OPENROUTER_FREE_LABEL,
             ProviderConfig=ProviderConfig, ProviderError=ProviderError, provider_defaults=provider_defaults,
-            default_model_selection=default_model_selection, model_selection_display=model_selection_display,
-            model_selection_value=model_selection_value, provider_supports_vision=provider_supports_vision,
+            default_model_selection=default_model_selection,
+            model_selection_value=model_selection_value, model_selection_display=model_selection_display,
+            provider_supports_vision=provider_supports_vision,
             invalidate_analysis=Mock(), clear_reading_baseline=Mock(),
             ai_config_label=FakeVar(), status=FakeVar(),
             messagebox=SimpleNamespace(showerror=Mock()),
+            VerifiedLocalModel=VerifiedLocalModel,
+            applying_local_model=[False],
         )
         factory = ast.parse(
             "def factory():\n"
             "    ai_config = None\n"
+            "    ai_local_model_proof = None\n"
             "    ai_model_selections = {}\n"
             "    ai_model_history = {}\n"
             "    ai_provider_selection = ['ollama_local']\n"
             "    ai_config_dialog = [None]\n"
             "    pass\n"
-            "    return configure_ai, lambda: ai_config, ai_model_selections, ai_model_history, ai_config_dialog\n"
+            "    return configure_ai, lambda: ai_config, ai_model_selections, ai_model_history, ai_config_dialog, lambda: ai_local_model_proof\n"
         )
-        factory.body[0].body[5] = configure
+        factory.body[0].body[6] = configure
         exec(compile(ast.fix_missing_locations(factory), str(path), "exec"), env)
-        open_dialog, config, selections, history, dialog_ref = env["factory"]()
+        open_dialog, config, selections, history, dialog_ref, local_proof = env["factory"]()
         open_dialog()
         first_dialog = dialog_ref[0]
         open_dialog()
         self.assertIs(dialog_ref[0], first_dialog)
         provider = widget_with(values=tuple(PROVIDER_LABELS.values())).options["textvariable"]
-        model = widget_with(width=38).options["textvariable"]
+        model = widget_with(width=38, state=None).options["textvariable"]
         key = widget_with(show="•").options["textvariable"]
         self.assertEqual(provider.get(), PROVIDER_LABELS["ollama_local"])
         self.assertEqual(model.get(), "")
@@ -5557,7 +5570,7 @@ class ScopeTests(unittest.TestCase):
         self.assertNotIn("openrouter", history)
         open_dialog()
         provider = widget_with(values=tuple(PROVIDER_LABELS.values())).options["textvariable"]
-        model = widget_with(width=38).options["textvariable"]
+        model = widget_with(width=38, state=None).options["textvariable"]
         key = widget_with(show="•").options["textvariable"]
         self.assertEqual((provider.get(), model.get()), (PROVIDER_LABELS["openrouter"], ""))
         model.set("Any Free model")
@@ -5569,12 +5582,12 @@ class ScopeTests(unittest.TestCase):
         self.assertIsNone(dialog_ref[0])
         open_dialog()
         provider = widget_with(values=tuple(PROVIDER_LABELS.values())).options["textvariable"]
-        model = widget_with(width=38).options["textvariable"]
+        model = widget_with(width=38, state=None).options["textvariable"]
         key = widget_with(show="•").options["textvariable"]
         provider.set(PROVIDER_LABELS["ollama_cloud"])
         self.assertEqual((model.get(), key.get()), ("", ""))
         self.assertIsNone(config())
-        self.assertEqual(widget_with(width=38).options["values"], ())
+        self.assertEqual(widget_with(width=38, state=None).options["values"], ())
         model.set("unconfirmed/partial")
         cancel = dialog_ref[0].protocols["WM_DELETE_WINDOW"]
         old_save = next(w for w in reversed(widgets) if w.options.get("text") == "Keep in memory").options["command"]
@@ -5583,7 +5596,7 @@ class ScopeTests(unittest.TestCase):
         self.assertNotIn("ollama_cloud", history)
         open_dialog()
         provider = widget_with(values=tuple(PROVIDER_LABELS.values())).options["textvariable"]
-        model = widget_with(width=38).options["textvariable"]
+        model = widget_with(width=38, state=None).options["textvariable"]
         self.assertEqual((provider.get(), model.get()), (PROVIDER_LABELS["openrouter"], "Any Free model"))
         provider.set(PROVIDER_LABELS["ollama_cloud"])
         self.assertEqual(model.get(), "")
@@ -5592,12 +5605,12 @@ class ScopeTests(unittest.TestCase):
         provider.set(PROVIDER_LABELS["ollama_cloud"])
         provider.set(PROVIDER_LABELS["openrouter"])
         self.assertEqual(model.get(), "")
-        self.assertEqual(widget_with(width=38).options["values"], ("Any Free model",))
+        self.assertEqual(widget_with(width=38, state=None).options["values"], ("Any Free model",))
         for name in ("deepseek", "anthropic", "openai", "moonshot", "ollama_cloud", "ollama_local"):
             provider.set(PROVIDER_LABELS[name])
             self.assertEqual(model.get(), "")
             self.assertEqual(key.get(), "")
-            self.assertEqual(widget_with(width=38).options["values"], ())
+            self.assertEqual(widget_with(width=38, state=None).options["values"], ())
         provider.set(PROVIDER_LABELS["openrouter"])
         for index in range(9):
             model.set(f"vendor/model-{index}")
@@ -5605,16 +5618,269 @@ class ScopeTests(unittest.TestCase):
             next(w for w in reversed(widgets) if w.options.get("text") == "Keep in memory").options["command"]()
             if index != 8:
                 open_dialog()
-                model = widget_with(width=38).options["textvariable"]
+                model = widget_with(width=38, state=None).options["textvariable"]
                 key = widget_with(show="•").options["textvariable"]
         self.assertEqual(len(history["openrouter"]), 8)
         self.assertNotIn("vendor/model-0", history["openrouter"])
         open_dialog()
-        choices = widget_with(width=38).options["values"]
+        choices = widget_with(width=38, state=None).options["values"]
         self.assertEqual(choices[0], "Any Free model")
         self.assertEqual(len(choices), 9)
         self.assertNotIn("vendor/model-0", choices)
-        self.assertEqual(widget_with(width=38).options["textvariable"].get(), "vendor/model-8")
+        self.assertEqual(widget_with(width=38, state=None).options["textvariable"].get(), "vendor/model-8")
+
+    def test_ollama_local_config_callbacks_list_verify_reopen_and_discard_stale_result(self):
+        from shadowplayer_worker.ai_assist import (
+            OPENROUTER_FREE_LABEL, PROVIDER_LABELS, ProviderConfig, ProviderError,
+            default_model_selection, model_selection_display, model_selection_value,
+            provider_defaults, provider_supports_vision,
+        )
+
+        path = Path(__file__).resolve().parents[2] / "src/python/shadowplayer_worker/scope_preview.py"
+        module = ast.parse(path.read_text(encoding="utf-8"))
+        main = next(node for node in module.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        configure = next(node for node in main.body
+                         if isinstance(node, ast.FunctionDef) and node.name == "configure_ai")
+        widgets = []
+
+        class FakeVar:
+            def __init__(self, value=""):
+                self.value, self.callbacks = value, []
+                self.tracing = False
+
+            def get(self):
+                return self.value
+
+            def set(self, value):
+                self.value = value
+                if self.tracing:
+                    return
+                self.tracing = True
+                try:
+                    for callback in tuple(self.callbacks):
+                        callback()
+                finally:
+                    self.tracing = False
+
+            def trace_add(self, _mode, callback):
+                self.callbacks.append(callback)
+                return str(len(self.callbacks))
+
+            def trace_remove(self, _mode, _token):
+                pass
+
+        class Widget:
+            def __init__(self, *_args, **kwargs):
+                self.options = dict(kwargs)
+                self.exists = True
+                self.protocols = {}
+                widgets.append(self)
+
+            def grid(self, **_kwargs):
+                pass
+
+            def pack(self, **_kwargs):
+                pass
+
+            def columnconfigure(self, *_args, **_kwargs):
+                pass
+
+            def configure(self, **kwargs):
+                self.options.update(kwargs)
+
+            def title(self, _value):
+                pass
+
+            def transient(self, _value):
+                pass
+
+            def bind(self, *_args, **_kwargs):
+                pass
+
+            def protocol(self, name, callback):
+                self.protocols[name] = callback
+
+            def winfo_exists(self):
+                return self.exists
+
+            def lift(self):
+                pass
+
+            def focus_set(self):
+                pass
+
+            def destroy(self):
+                self.exists = False
+
+        class FakeRoot:
+            def __init__(self):
+                self.callbacks = {}
+                self.next_id = 0
+
+            def after(self, _delay, callback):
+                self.next_id += 1
+                self.callbacks[self.next_id] = callback
+                return self.next_id
+
+            def after_cancel(self, token):
+                self.callbacks.pop(token, None)
+
+            def run_next(self):
+                token = next(iter(self.callbacks))
+                self.callbacks.pop(token)()
+
+        class ImmediateThread:
+            def __init__(self, *, target, **_kwargs):
+                self.target, self.started = target, False
+
+            def start(self):
+                self.started = True
+                self.target()
+
+            def is_alive(self):
+                return False
+
+        identity = LocalModelIdentity("llava:7b", "a" * 64, 2048)
+        verified = VerifiedLocalModel(identity, ("completion", "vision"), "text",
+                                      "http://127.0.0.1:11434/api/chat")
+        typed_identity = LocalModelIdentity("manual/local:7b", "b" * 64, 3072)
+        typed_verified = VerifiedLocalModel(typed_identity, ("completion",), "text",
+                                            "http://127.0.0.1:11434/api/chat")
+        events = []
+
+        class FakeMetadataClient:
+            def list_models(self, endpoint, *, is_current=None):
+                events.append(("list", endpoint))
+                if is_current is not None:
+                    assert is_current() is True
+                return LocalModelList((identity,), 0)
+
+            def verify_model(self, endpoint, model, modality, *, expected_identity=None,
+                             is_current=None):
+                events.append(("verify", endpoint, model, modality, expected_identity))
+                if is_current is not None:
+                    assert is_current() is True
+                if model == typed_identity.name and expected_identity is None:
+                    return typed_verified
+                if model not in (identity.name, "llava"):
+                    raise ValueError("synthetic unknown model")
+                return verified
+
+        fake_root = FakeRoot()
+        fake_client = FakeMetadataClient()
+        env = dict(
+            tk=SimpleNamespace(Toplevel=Widget, StringVar=FakeVar, TclError=RuntimeError),
+            ttk=SimpleNamespace(Frame=Widget, Label=Widget, Combobox=Widget,
+                                Entry=Widget, Button=Widget),
+            root=fake_root, PROVIDER_LABELS=PROVIDER_LABELS,
+            OPENROUTER_FREE_LABEL=OPENROUTER_FREE_LABEL,
+            ProviderConfig=ProviderConfig, ProviderError=ProviderError,
+            provider_defaults=provider_defaults, default_model_selection=default_model_selection,
+            model_selection_display=model_selection_display, model_selection_value=model_selection_value,
+            provider_supports_vision=provider_supports_vision,
+            ai_config_label=FakeVar(), status=FakeVar(),
+            invalidate_analysis=Mock(), clear_reading_baseline=Mock(),
+            messagebox=SimpleNamespace(showerror=Mock()),
+            OllamaLocalClient=lambda: fake_client,
+            VerifiedLocalModel=VerifiedLocalModel,
+            ollama_local_discovery_slots=BoundedSemaphore(1),
+            _contains_configured_secret=scope_module._contains_configured_secret,
+            current_configured_secrets=lambda: (),
+            Empty=Empty, Queue=Queue, Thread=ImmediateThread, Event=Event,
+            BoundedSemaphore=BoundedSemaphore,
+        )
+        factory = ast.parse(
+            "def factory():\n"
+            "    ai_config = None\n"
+            "    ai_local_model_proof = None\n"
+            "    ai_model_selections = {}\n"
+            "    ai_model_history = {}\n"
+            "    ai_provider_selection = ['ollama_local']\n"
+            "    ai_config_dialog = [None]\n"
+            "    pass\n"
+            "    return configure_ai, lambda: ai_config, lambda: ai_local_model_proof, ai_config_dialog, ai_model_history\n"
+        )
+        factory.body[0].body[6] = configure
+        exec(compile(ast.fix_missing_locations(factory), str(path), "exec"), env)
+        open_dialog, get_config, get_proof, dialog_ref, history = env["factory"]()
+
+        open_dialog()
+        model_box = next(widget for widget in widgets
+                         if widget.options.get("width") == 38
+                         and widget.options.get("state") is None)
+        model_box.options["textvariable"].set(identity.name)
+        keep = next(widget for widget in reversed(widgets)
+                    if widget.options.get("text") == "Keep in memory")
+        keep.options["command"]()
+        self.assertIsNone(get_config())
+        self.assertEqual(events, [])
+
+        list_button = next(widget for widget in reversed(widgets)
+                           if widget.options.get("text") == "List installed local models")
+        self.assertEqual(list_button.options["state"], "normal")
+        list_button.options["command"]()
+        fake_root.run_next()
+        local_box = next(widget for widget in reversed(widgets)
+                         if widget.options.get("values") == (identity.name,))
+        self.assertEqual(local_box.options["state"], "readonly")
+        self.assertEqual(local_box.options["textvariable"].get(), "")
+        local_box.options["textvariable"].set(identity.name)
+        use_button = next(widget for widget in reversed(widgets)
+                          if widget.options.get("text") == "Use selected local model")
+        self.assertEqual(use_button.options["state"], "normal")
+        use_button.options["command"]()
+        fake_root.run_next()
+        self.assertEqual([item[0] for item in events], ["list", "verify"])
+        self.assertEqual(events[1][2:], (identity.name, "text", identity))
+        self.assertIsNone(get_config())
+        keep = next(widget for widget in reversed(widgets)
+                    if widget.options.get("text") == "Keep in memory")
+        keep.options["command"]()
+        self.assertEqual(get_config().model, identity.name)
+        self.assertEqual(get_proof(), verified)
+        self.assertEqual(history["ollama_local"], (identity.name,))
+
+        open_dialog()
+        self.assertIn("checked in this session", next(
+            widget.options["textvariable"].get() for widget in reversed(widgets)
+            if widget.options.get("textvariable") is not None
+            and isinstance(widget.options["textvariable"], FakeVar)
+            and "checked in this session" in widget.options["textvariable"].get()
+        ))
+        list_button = next(widget for widget in reversed(widgets)
+                           if widget.options.get("text") == "List installed local models")
+        list_button.options["command"]()
+        provider_box = next(widget for widget in reversed(widgets)
+                            if widget.options.get("values") == tuple(PROVIDER_LABELS.values()))
+        provider_box.options["textvariable"].set(PROVIDER_LABELS["openrouter"])
+        fake_root.run_next()
+        self.assertIsNone(get_config())
+        self.assertIsNone(get_proof())
+        self.assertFalse(any(widget.options.get("values") == (identity.name,)
+                             for widget in widgets))
+
+        open_dialog()
+        provider_box = next(widget for widget in reversed(widgets)
+                            if widget.options.get("values") == tuple(PROVIDER_LABELS.values()))
+        provider_box.options["textvariable"].set(PROVIDER_LABELS["ollama_local"])
+        model_box = next(widget for widget in reversed(widgets)
+                         if widget.options.get("width") == 38
+                         and widget.options.get("state") is None)
+        model_box.options["textvariable"].set(typed_identity.name)
+        self.assertEqual(model_box.options["textvariable"].get(), typed_identity.name)
+        verify_button = next(widget for widget in reversed(widgets)
+                             if widget.options.get("text") == "Verify typed model")
+        self.assertEqual(verify_button.options["state"], "normal")
+        verify_button.options["command"]()
+        fake_root.run_next()
+        self.assertEqual(events[-1][2], typed_identity.name)
+        self.assertIsNone(events[-1][-1])
+        keep = next(widget for widget in reversed(widgets)
+                    if widget.options.get("text") == "Keep in memory")
+        keep.options["command"]()
+        self.assertEqual(get_config().model, typed_identity.name)
+        self.assertEqual(get_proof(), typed_verified)
 
     def test_ai_configuration_edits_revoke_prior_consent_and_bind_exact_preview(self):
         source_path = (
@@ -5678,7 +5944,11 @@ class ScopeTests(unittest.TestCase):
                             for keyword in send.keywords))
         self.assertIn("is_current=review_is_current", inspect_text)
         self.assertIn("ai_review_epoch.current(review_ticket)", inspect_text)
-        self.assertIn("request_scope_is_current() is True", ast.unparse(request_once))
+        authorize_scope = next(
+            node for node in ast.walk(request_once)
+            if isinstance(node, ast.FunctionDef) and node.name == "authorize_current_scope"
+        )
+        self.assertIn("request_scope_is_current() is not True", ast.unparse(authorize_scope))
         self.assertNotIn("askokcancel", inspect_text)
         self.assertNotIn("payload_preview", inspect_text)
         self.assertNotIn(":.1f", inspect_text)

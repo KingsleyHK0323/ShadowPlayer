@@ -15,6 +15,7 @@ from shadowplayer_worker.ai_assist import MultimodalClient, ProviderConfig, prov
 from shadowplayer_worker.ai_request_preview import (
     REVIEW_ERROR, RequestReviewError, ReviewEpoch, _show_review, build_request_review,
 )
+from shadowplayer_worker.ollama_local import LocalModelIdentity, VerifiedLocalModel
 
 try:
     from PIL import Image
@@ -43,6 +44,38 @@ def review_for(client, image, context, purpose="signal_review", **kwargs):
     source.update(kwargs)
     return prepared, build_request_review(prepared, image, config=client.config,
                                          context=context, purpose=purpose, **source)
+
+
+class FakeLocalModelVerifier:
+    def __init__(self):
+        self.identity = LocalModelIdentity("sample-model", "a" * 64, 1024)
+        self.calls = []
+
+    def verify_model(self, endpoint, model, modality, *, expected_identity=None, is_current=None):
+        self.calls.append((endpoint, model, modality, expected_identity))
+        if (endpoint != provider_defaults("ollama_local")[1] or model != self.identity.name
+                or expected_identity != self.identity or is_current is None
+                or is_current() is not True):
+            raise AssertionError("The synthetic local model preflight was not bound to its request")
+        return VerifiedLocalModel(
+            self.identity, ("completion", "vision"), modality, endpoint,
+        )
+
+
+def client_for(cfg, transport):
+    verifier = FakeLocalModelVerifier() if cfg.provider == "ollama_local" else None
+    return MultimodalClient(cfg, transport=transport, local_verifier=verifier), verifier
+
+
+def inspection_kwargs(client, verifier, authorize_send):
+    values = {"authorize_send": authorize_send}
+    if client.config.provider == "ollama_local":
+        values.update(
+            preflight_is_current=lambda: True,
+            local_expected_identity=verifier.identity,
+            local_expected_endpoint=client.config.endpoint,
+        )
+    return values
 
 
 class FakeResponse:
@@ -153,10 +186,13 @@ class RequestReviewTests(unittest.TestCase):
                         sent.append(request.data)
                         return FakeResponse(json.dumps(envelope).encode())
 
-                    client = MultimodalClient(config(provider), transport=transport)
+                    client, verifier = client_for(config(provider), transport)
                     prepared, review = review_for(client, image, context, purpose)
                     client.inspect(image, context, confirmed=True, purpose=purpose,
-                                   prepared_request=prepared, authorize_send=lambda: True)
+                                   prepared_request=prepared,
+                                   **inspection_kwargs(client, verifier, lambda: True))
+                    if verifier is not None:
+                        self.assertEqual(len(verifier.calls), 1)
                     self.assertEqual(sent, [prepared.body])
                     self.assertEqual(hashlib.sha256(sent[0]).hexdigest(), review.body_sha256)
                     body = json.loads(sent[0])
@@ -190,15 +226,15 @@ class RequestReviewTests(unittest.TestCase):
                 return FakeResponse(json.dumps(envelope).encode())
 
             with self.subTest(provider=provider):
-                client = MultimodalClient(config(provider, "text"), transport=transport)
+                client, verifier = client_for(config(provider, "text"), transport)
                 prepared, review = review_for(client, None, {"dx": 0})
                 with self.assertRaises(PermissionError):
                     client.inspect(None, {"dx": 0}, confirmed=True, prepared_request=prepared,
-                                   authorize_send=lambda: False)
+                                   **inspection_kwargs(client, verifier, lambda: False))
                 self.assertEqual(sent, [])
                 prepared, review = review_for(client, None, {"dx": 0})
                 client.inspect(None, {"dx": 0}, confirmed=True, prepared_request=prepared,
-                               authorize_send=lambda: True)
+                               **inspection_kwargs(client, verifier, lambda: True))
                 self.assertEqual(sent, [prepared.body])
                 body = json.loads(sent[0])
                 self.assertNotIn("images", body["messages"][-1])

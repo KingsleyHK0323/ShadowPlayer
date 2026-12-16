@@ -19,9 +19,11 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 if __package__:
+    from .ollama_local import LocalModelIdentity, OllamaLocalClient, OllamaLocalError
     from .secret_redaction import redact_configured_secrets
     from .verified_storage import write_verified_exclusive
 else:
+    from ollama_local import LocalModelIdentity, OllamaLocalClient, OllamaLocalError
     from secret_redaction import redact_configured_secrets
     from verified_storage import write_verified_exclusive
 
@@ -615,13 +617,17 @@ class MultimodalClient:
         "and confidence."
     )
 
-    def __init__(self, config: ProviderConfig, transport=None):
+    def __init__(self, config: ProviderConfig, transport=None, *, local_verifier=None):
         config.validate()
         self.config = config
         self._config_identity = config
         self._prepare_token = object()
         self._prepared_requests: dict[int, weakref.ReferenceType] = {}
         self._prepared_lock = Lock()
+        self._local_verifier = (
+            (OllamaLocalClient() if local_verifier is None else local_verifier)
+            if config.provider == "ollama_local" else None
+        )
         if transport is not None:
             self._transport = transport
         elif config.mode == "local":
@@ -942,12 +948,44 @@ class MultimodalClient:
 
     def inspect(self, image_png: bytes | None, context: dict, *, confirmed: bool = False,
                 purpose: str = "signal_review", authorize_send=None,
-                prepared_request: PreparedAIRequest | None = None) -> InspectionResult:
+                prepared_request: PreparedAIRequest | None = None,
+                preflight_is_current=None,
+                local_expected_identity: LocalModelIdentity | None = None,
+                local_expected_endpoint: str | None = None) -> InspectionResult:
         if confirmed is not True:
             raise PermissionError("Confirm each model request before sending its payload")
         prepared = (self.prepare_request(image_png, context, purpose=purpose)
                     if prepared_request is None else
                     self._validate_prepared_request(prepared_request, image_png, context, purpose))
+        if self.config.provider == "ollama_local":
+            if (self._local_verifier is None or not callable(preflight_is_current)
+                    or not callable(authorize_send)
+                    or not isinstance(local_expected_identity, LocalModelIdentity)
+                    or local_expected_identity.name != self.config.model
+                    or local_expected_endpoint != self.config.endpoint):
+                raise ProviderError("The selected local model could not be verified. No request was sent.")
+            def local_scope_is_current():
+                try:
+                    return preflight_is_current() is True
+                except Exception:
+                    return False
+
+            try:
+                if not local_scope_is_current():
+                    raise PermissionError("The selected scope changed before local model verification")
+                self._local_verifier.verify_model(
+                    self.config.endpoint, self.config.model, self.config.modality,
+                    expected_identity=local_expected_identity,
+                    is_current=local_scope_is_current,
+                )
+                if not local_scope_is_current():
+                    raise PermissionError("The selected scope changed before the request was sent")
+            except PermissionError:
+                raise
+            except OllamaLocalError as error:
+                raise ProviderError(str(error)) from None
+            except Exception:
+                raise ProviderError("The selected local model could not be verified. No request was sent.") from None
         protocol = PROVIDER_PROTOCOLS[self.config.provider]
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
         if self.config.mode == "cloud":

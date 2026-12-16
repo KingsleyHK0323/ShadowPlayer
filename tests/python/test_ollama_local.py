@@ -1,0 +1,336 @@
+"""Synthetic checks for Ollama local metadata gating. OpenAI-Codex."""
+
+import ast
+import json
+from pathlib import Path
+import sys
+import unittest
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src" / "python"))
+
+before_imports = set(sys.modules)
+from shadowplayer_worker.ollama_local import (
+    MAX_METADATA_BYTES, MAX_SHOW_BYTES, MAX_TIMEOUT_SECONDS,
+    LocalModelIdentity, OllamaLocalClient, OllamaLocalError,
+)
+
+
+ENDPOINT = "http://127.0.0.1:11434/api/chat"
+MODEL = "llava:7b"
+DIGEST = "a" * 64
+
+
+def tags_payload(*rows):
+    return json.dumps({"models": list(rows)}, separators=(",", ":")).encode()
+
+
+def tag(name=MODEL, *, digest=DIGEST, size=1024, model=None, details=None):
+    row = {"name": name, "model": name if model is None else model,
+           "digest": digest, "size": size}
+    if details is not None:
+        row["details"] = details
+    return row
+
+
+def show_payload(model=MODEL, capabilities=("completion", "vision"), **extra):
+    result = {"model": model, "capabilities": list(capabilities), **extra}
+    return json.dumps(result, separators=(",", ":")).encode()
+
+
+class FakeMetadataTransport:
+    def __init__(self, responses):
+        self.responses = list(responses)
+        self.calls = []
+
+    def __call__(self, url, body, timeout, response_limit):
+        self.calls.append((url, body, timeout, response_limit))
+        if not self.responses:
+            raise AssertionError("Unexpected metadata request")
+        result = self.responses.pop(0)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+
+class FakeHTTPResponse:
+    def __init__(self, body, *, status=200, content_type="application/json"):
+        self.body, self.status, self.content_type = body, status, content_type
+        self.read_limits = []
+
+    def getheader(self, name, default=""):
+        return self.content_type if name.casefold() == "content-type" else default
+
+    def read(self, limit):
+        self.read_limits.append(limit)
+        return self.body[:limit]
+
+
+class FakeHTTPConnection:
+    def __init__(self, host, port, timeout):
+        self.host, self.port, self.timeout = host, port, timeout
+        self.requests = []
+        self.closed = False
+        self.response = None
+
+    def request(self, method, target, *, body, headers):
+        self.requests.append((method, target, body, dict(headers)))
+
+    def getresponse(self):
+        return self.response
+
+    def close(self):
+        self.closed = True
+
+
+class OllamaLocalMetadataTests(unittest.TestCase):
+    def test_import_does_not_load_tk_or_pillow(self):
+        self.assertNotIn("tkinter", set(sys.modules) - before_imports)
+        self.assertFalse(any(name == "PIL" or name.startswith("PIL.")
+                             for name in set(sys.modules) - before_imports))
+        source = Path(__file__).resolve().parents[2] / "src/python/shadowplayer_worker/ollama_local.py"
+        module = ast.parse(source.read_text(encoding="utf-8"))
+        imports = [node for node in ast.walk(module)
+                   if isinstance(node, (ast.Import, ast.ImportFrom))]
+        imported = {alias.name.split(".", 1)[0] for node in imports
+                    for alias in getattr(node, "names", ())}
+        imported.update(node.module.split(".", 1)[0] for node in imports
+                        if isinstance(node, ast.ImportFrom) and node.module)
+        self.assertNotIn("tkinter", imported)
+        self.assertNotIn("PIL", imported)
+
+    def test_listing_filters_remote_and_ambiguous_rows_without_selecting(self):
+        rows = (
+            tag("local/model:latest"),
+            tag("service/cloud-model:latest"),
+            tag("remote-name", details={"remote_host": "example"}),
+            tag("mismatch", model="different"),
+            tag("duplicate"),
+            tag("duplicate", digest="b" * 64),
+        )
+        transport = FakeMetadataTransport([tags_payload(*rows)])
+        listing = OllamaLocalClient(transport).list_models(ENDPOINT)
+        self.assertEqual(tuple(item.name for item in listing.models), (
+            "local/model:latest", "service/cloud-model:latest",
+        ))
+        self.assertEqual(listing.omitted_count, 4)
+        self.assertEqual(len(transport.calls), 1)
+        self.assertEqual(transport.calls[0][0], "http://127.0.0.1:11434/api/tags")
+        self.assertIsNone(transport.calls[0][1])
+
+    def test_remote_or_malformed_same_name_invalidates_otherwise_valid_row(self):
+        for other in (
+            tag(MODEL, details={"remote_model": "cloud-upstream"}),
+            tag(MODEL, digest="not-a-digest"),
+        ):
+            with self.subTest(other=other):
+                listing = OllamaLocalClient(FakeMetadataTransport([
+                    tags_payload(tag(), other),
+                ])).list_models(ENDPOINT)
+                self.assertEqual(listing.models, ())
+
+    def test_casefold_duplicates_are_ambiguous_but_cloud_substrings_are_not(self):
+        listing = OllamaLocalClient(FakeMetadataTransport([
+            tags_payload(tag(), tag("LLAVA:7B")),
+        ])).list_models(ENDPOINT)
+        self.assertEqual(listing.models, ())
+        ordinary = OllamaLocalClient(FakeMetadataTransport([
+            tags_payload(tag("cloudpickle:latest"), tag("foo-cloud-model:latest")),
+        ])).list_models(ENDPOINT)
+        self.assertEqual(tuple(item.name for item in ordinary.models), (
+            "cloudpickle:latest", "foo-cloud-model:latest",
+        ))
+
+    def test_verification_checks_current_identity_and_capability_before_chat_stage(self):
+        transport = FakeMetadataTransport([
+            tags_payload(tag()), show_payload(),
+        ])
+        verified = OllamaLocalClient(transport).verify_model(ENDPOINT, MODEL, "vision")
+        self.assertEqual(verified.identity, LocalModelIdentity(MODEL, DIGEST, 1024))
+        self.assertEqual(set(verified.capabilities), {"completion", "vision"})
+        self.assertEqual([url for url, *_ in transport.calls], [
+            "http://127.0.0.1:11434/api/tags", "http://127.0.0.1:11434/api/show",
+        ])
+        self.assertEqual(json.loads(transport.calls[1][1]), {"model": MODEL})
+        self.assertEqual(transport.calls[1][2:], (MAX_TIMEOUT_SECONDS, MAX_SHOW_BYTES))
+        self.assertEqual(verified.endpoint, ENDPOINT)
+
+    def test_official_show_shape_without_model_accepts_known_extra_capabilities(self):
+        raw = json.dumps({
+            "capabilities": ["completion", "vision", "thinking", "audio"],
+            "model_info": {"family": "synthetic", "parameter_size": "8B"},
+            "details": {"format": "gguf"},
+        }).encode()
+        verified = OllamaLocalClient(FakeMetadataTransport([
+            tags_payload(tag()), raw,
+        ])).verify_model(ENDPOINT, MODEL, "vision")
+        self.assertEqual(verified.identity.name, MODEL)
+        self.assertIn("thinking", verified.capabilities)
+        self.assertIn("audio", verified.capabilities)
+
+    def test_endpoint_subpath_and_port_are_preserved(self):
+        endpoint = "http://[::1]:22110/ollama/api/chat"
+        transport = FakeMetadataTransport([tags_payload(tag())])
+        listing = OllamaLocalClient(transport).list_models(endpoint)
+        self.assertEqual(len(listing.models), 1)
+        self.assertEqual(transport.calls[0][0], "http://[::1]:22110/ollama/api/tags")
+
+    def test_endpoint_rejects_non_loopback_dns_credentials_and_ambiguous_paths(self):
+        invalid = (
+            "http://localhost:11434/api/chat",
+            "http://192.168.1.4:11434/api/chat",
+            "https://127.0.0.1:11434/api/chat",
+            "http://user:pass@127.0.0.1:11434/api/chat",
+            "http://127.0.0.1:11434/api/chat?token=secret",
+            "http://127.0.0.1:11434/prefix/../api/chat",
+            "http://127.0.0.1:11434//api/chat",
+            "http://127.0.0.1:11434/prefix/%2e%2e/api/chat",
+            "http://127.0.0.1:11434/v1/chat/completions",
+            "http://127.0.0.1:0/api/chat",
+        )
+        for endpoint in invalid:
+            with self.subTest(endpoint=endpoint):
+                transport = Mock()
+                with self.assertRaises(OllamaLocalError):
+                    OllamaLocalClient(transport).list_models(endpoint)
+                transport.assert_not_called()
+
+    def test_cloud_or_remote_selection_is_rejected_before_show(self):
+        for model, row in (
+            ("foo:cloud", tag("foo:cloud")),
+            ("foo:latest", tag("foo:latest", details={"nested": {"remote_model": "upstream"}})),
+        ):
+            with self.subTest(model=model):
+                transport = FakeMetadataTransport([tags_payload(row)])
+                with self.assertRaises(OllamaLocalError):
+                    OllamaLocalClient(transport).verify_model(ENDPOINT, model, "text")
+                self.assertEqual(len(transport.calls), 0 if "cloud" in model else 1)
+
+    def test_only_unique_unqualified_to_latest_mapping_is_allowed(self):
+        transport = FakeMetadataTransport([
+            tags_payload(tag("namespace/model:latest")), show_payload(model="namespace/model:latest"),
+        ])
+        verified = OllamaLocalClient(transport).verify_model(
+            ENDPOINT, "namespace/model", "text",
+        )
+        self.assertEqual(verified.identity.name, "namespace/model:latest")
+        self.assertEqual(json.loads(transport.calls[1][1]), {"model": "namespace/model:latest"})
+        for names in (("namespace/model:8b",), ("namespace/model:latest", "namespace/model")):
+            with self.subTest(names=names):
+                transport = FakeMetadataTransport([tags_payload(*(tag(name) for name in names))])
+                with self.assertRaises(OllamaLocalError):
+                    OllamaLocalClient(transport).verify_model(
+                        ENDPOINT, "namespace/model", "text",
+                    )
+
+    def test_exact_case_and_positive_size_are_required(self):
+        for requested, row in (("LLAVA:7B", tag()), (MODEL, tag(size=0))):
+            with self.subTest(requested=requested, size=row["size"]):
+                transport = FakeMetadataTransport([tags_payload(row)])
+                with self.assertRaises(OllamaLocalError):
+                    OllamaLocalClient(transport).verify_model(ENDPOINT, requested, "text")
+
+    def test_digest_change_since_explicit_selection_rejects(self):
+        selected = LocalModelIdentity(MODEL, DIGEST, 1024)
+        transport = FakeMetadataTransport([tags_payload(tag(digest="b" * 64))])
+        with self.assertRaisesRegex(OllamaLocalError, "changed"):
+            OllamaLocalClient(transport).verify_model(
+                ENDPOINT, MODEL, "text", expected_identity=selected,
+            )
+        self.assertEqual(len(transport.calls), 1)
+
+    def test_text_requires_completion_and_vision_requires_vision(self):
+        for modality, capabilities in (
+            ("text", ("vision",)),
+            ("vision", ("completion",)),
+        ):
+            with self.subTest(modality=modality):
+                transport = FakeMetadataTransport([tags_payload(tag()), show_payload(capabilities=capabilities)])
+                with self.assertRaisesRegex(OllamaLocalError, "does not support"):
+                    OllamaLocalClient(transport).verify_model(ENDPOINT, MODEL, modality)
+
+        thinking = FakeMetadataTransport([
+            tags_payload(tag()),
+            json.dumps({"capabilities": ["completion", "vision", "thinking"],
+                        "model_info": {"family": "synthetic"}}).encode(),
+        ])
+        verified = OllamaLocalClient(thinking).verify_model(ENDPOINT, MODEL, "vision")
+        self.assertIn("thinking", verified.capabilities)
+
+    def test_missing_ambiguous_or_unsafe_show_metadata_is_rejected(self):
+        invalid_shows = (
+            json.dumps({"model": MODEL}).encode(),
+            show_payload(model="another:model"),
+            show_payload(extra={"nested": {"remote_host": "upstream"}}),
+            show_payload(capabilities=("completion", "vision", "bad capability")),
+            show_payload(capabilities=("completion", "completion")),
+            b'{"model":"llava:7b","model":"other","capabilities":["completion"]}',
+            b'{"model":"llava:7b","capabilities":["completion"],"x":NaN}',
+        )
+        for raw in invalid_shows:
+            with self.subTest(raw=raw[:50]):
+                transport = FakeMetadataTransport([tags_payload(tag()), raw])
+                with self.assertRaises(OllamaLocalError):
+                    OllamaLocalClient(transport).verify_model(ENDPOINT, MODEL, "text")
+
+    def test_invalid_json_and_unbounded_tag_lists_fail_closed(self):
+        invalid = (
+            b'{"models":[],"models":[]}',
+            b'{"models":[{"size":' + b"9" * 5000 + b"]}",
+            b'{"models":[' + b'{' * 30 + b'"name":"x"' + b'}' * 30 + b"]}",
+            b"{" + b" " * MAX_METADATA_BYTES,
+        )
+        for raw in invalid:
+            with self.subTest(length=len(raw)):
+                transport = FakeMetadataTransport([raw])
+                with self.assertRaises(OllamaLocalError):
+                    OllamaLocalClient(transport).list_models(ENDPOINT)
+        too_many = tags_payload(*(tag(f"model-{index}") for index in range(513)))
+        with self.assertRaisesRegex(OllamaLocalError, "limit"):
+            OllamaLocalClient(FakeMetadataTransport([too_many])).list_models(ENDPOINT)
+
+    def test_stale_metadata_callbacks_stop_before_next_request(self):
+        for responses, current_after in (([tags_payload(tag()), show_payload()], [True, False]),
+                                          ([tags_payload(tag())], [False])):
+            transport = FakeMetadataTransport(responses)
+            states = iter(current_after)
+            with self.subTest(current_after=current_after):
+                with self.assertRaisesRegex(OllamaLocalError, "outdated"):
+                    OllamaLocalClient(transport).verify_model(
+                        ENDPOINT, MODEL, "text", is_current=lambda: next(states),
+                    )
+                self.assertLessEqual(len(transport.calls), 2)
+
+    def test_transport_has_no_proxy_auth_or_redirect_behavior_and_bounds_reads(self):
+        response = FakeHTTPResponse(tags_payload(tag()))
+        connection = FakeHTTPConnection("unused", 0, 0)
+        connection.response = response
+        with patch("shadowplayer_worker.ollama_local.http.client.HTTPConnection", return_value=connection):
+            result = OllamaLocalClient().list_models(ENDPOINT)
+        self.assertEqual(len(result.models), 1)
+        method, target, body, headers = connection.requests[0]
+        self.assertEqual((method, target, body), ("GET", "/api/tags", None))
+        self.assertEqual(headers, {"Accept": "application/json"})
+        self.assertNotIn("Authorization", headers)
+        self.assertEqual(response.read_limits, [MAX_METADATA_BYTES + 1])
+        self.assertTrue(connection.closed)
+
+        redirect_response = FakeHTTPResponse(b'{"models":[]}', status=302)
+        redirect_connection = FakeHTTPConnection("unused", 0, 0)
+        redirect_connection.response = redirect_response
+        with patch("shadowplayer_worker.ollama_local.http.client.HTTPConnection", return_value=redirect_connection):
+            with self.assertRaises(OllamaLocalError):
+                OllamaLocalClient().list_models(ENDPOINT)
+        self.assertEqual(len(redirect_connection.requests), 1)
+        self.assertTrue(redirect_connection.closed)
+
+    def test_transport_errors_never_echo_service_or_secret_text(self):
+        secret = "synthetic-private-token"
+        transport = FakeMetadataTransport([RuntimeError(secret)])
+        with self.assertRaises(OllamaLocalError) as raised:
+            OllamaLocalClient(transport).list_models(ENDPOINT)
+        self.assertNotIn(secret, str(raised.exception))
+
+
+if __name__ == "__main__":
+    unittest.main()

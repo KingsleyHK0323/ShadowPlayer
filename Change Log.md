@@ -1,5 +1,12 @@
 # Change Log
 
+## 2026-12-16 — Verify local Ollama models before sending (#35 B45, development code only)
+
+- Add bounded local metadata checks for installed Ollama models and required capabilities.
+- Let users list local models or verify a typed model on the existing AI settings page. Keep selection explicit and session-only.
+- Check the current endpoint, model proof, scope and authorization before consuming the one-request send gate. Stop on failure without retry or provider fallback.
+- Use synthetic transports and UI substitutes for offline tests. A real Ollama service, model behavior and forwarding configuration remain unverified. <!-- OpenAI-Codex -->
+
 ## 2026-12-16 — Narrow an authorized frame (#35 B44, development code only)
 
 - Allow a retained, already authorized image to be narrowed again through either crop control. Keep every crop inside the current bounds and clip inherited masks to the new area before applying them as opaque black.

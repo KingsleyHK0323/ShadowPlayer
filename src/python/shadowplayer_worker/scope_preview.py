@@ -35,12 +35,18 @@ if __name__ == "__main__" and not __package__:
     __package__ = "shadowplayer_worker"
 
 if __package__:
+    from .ollama_local import (
+        LocalModelIdentity, OllamaLocalClient, OllamaLocalError, VerifiedLocalModel,
+    )
     from .secret_redaction import redact_configured_secrets
     from .visual_evaluation import EvaluationCancelled, evaluate_last_segment
     from .scope_reading import SignalReviewEvidence
     from .teach_review import filter_teach_review, navigate_teach_review, review_teach_rows
     from .verified_storage import write_verified_exclusive
 else:
+    from ollama_local import (
+        LocalModelIdentity, OllamaLocalClient, OllamaLocalError, VerifiedLocalModel,
+    )
     from secret_redaction import redact_configured_secrets
     from visual_evaluation import EvaluationCancelled, evaluate_last_segment
     from scope_reading import SignalReviewEvidence
@@ -6332,6 +6338,7 @@ def main(argv=None, *, _dpi_context_active=False):
 
     vision_review_trace = vision_scope_reviewed.trace_add("write", vision_review_changed)
     ai_config = None
+    ai_local_model_proof = None
     ai_model_selections = {}
     ai_model_history = {}
     ai_provider_selection = ["ollama_local"]
@@ -6347,6 +6354,7 @@ def main(argv=None, *, _dpi_context_active=False):
     ai_active_mailbox = None
     ai_request_serial = 0
     ai_transport_slots = BoundedSemaphore(3)
+    ollama_local_discovery_slots = BoundedSemaphore(1)
     preview_results = Queue(maxsize=1)
     preview_lock = Lock()
     preview_stop_event = None
@@ -14209,7 +14217,7 @@ def main(argv=None, *, _dpi_context_active=False):
         update_ai_buttons()
 
     def configure_ai():
-        nonlocal ai_config
+        nonlocal ai_config, ai_local_model_proof
         existing = ai_config_dialog[0]
         if existing is not None:
             try:
@@ -14253,8 +14261,33 @@ def main(argv=None, *, _dpi_context_active=False):
         initial_model = model_drafts.setdefault(initial_provider, default_model_selection(initial_provider))
         model_name = tk.StringVar(value=model_selection_display(initial_provider, initial_model))
         model_help = tk.StringVar()
+        local_model_choice = tk.StringVar(value="")
+        local_model_status = tk.StringVar(
+            value="Use List installed local models to check this Ollama local endpoint."
+        )
+        local_model_candidates = [()]
+        local_model_proof = [None]
+        local_lookup_serial = [0]
+        local_lookup_cancel = [None]
+        local_lookup_busy = [False]
+        local_lookup_queue = [None]
+        local_lookup_thread = [None]
+        local_lookup_after = [None]
+        local_model_choice_trace = [None]
+        suppress_local_choice_trace = [False]
+        applying_local_model = [False]
         api_key = tk.StringVar(value=ai_config.api_key if ai_config else "")
         modality = tk.StringVar(value=ai_config.modality if ai_config else "text")
+        current_proof = ai_local_model_proof
+        if (isinstance(current_proof, VerifiedLocalModel) and ai_config is not None
+                and ai_config.provider == "ollama_local"
+                and current_proof.endpoint == endpoint.get()
+                and current_proof.identity.name == model_selection_value("ollama_local", model_name.get())
+                and current_proof.modality == modality.get()):
+            local_model_proof[0] = current_proof
+            local_model_status.set(
+                "The selected local model was checked in this session. Each request checks it again before sending."
+            )
         ttk.Label(panel, text="Provider").grid(row=1, column=0, sticky="w", pady=(8, 2))
         provider_box = ttk.Combobox(
             panel, textvariable=provider, values=tuple(PROVIDER_LABELS.values()),
@@ -14288,6 +14321,31 @@ def main(argv=None, *, _dpi_context_active=False):
         ttk.Label(model_panel, textvariable=model_help, wraplength=390).grid(
             row=1, column=0, columnspan=2, sticky="w",
         )
+        ttk.Label(model_panel, textvariable=local_model_status, wraplength=390).grid(
+            row=2, column=0, columnspan=2, sticky="w", pady=(3, 1),
+        )
+        local_model_box = ttk.Combobox(
+            model_panel, textvariable=local_model_choice, values=(),
+            state="disabled", width=38,
+        )
+        local_model_box.grid(row=3, column=0, sticky="ew", pady=2)
+        local_model_actions = ttk.Frame(model_panel)
+        local_model_actions.grid(row=3, column=1, sticky="e", padx=(6, 0), pady=2)
+        local_list_button = ttk.Button(
+            local_model_actions, text="List installed local models",
+            command=lambda: list_installed_local_models(),
+        )
+        local_list_button.pack(side="top", fill="x")
+        local_verify_button = ttk.Button(
+            local_model_actions, text="Verify typed model",
+            command=lambda: verify_typed_local_model(),
+        )
+        local_verify_button.pack(side="top", fill="x", pady=(3, 0))
+        local_use_button = ttk.Button(
+            local_model_actions, text="Use selected local model",
+            command=lambda: use_selected_local_model(),
+        )
+        local_use_button.pack(side="top", fill="x", pady=(3, 0))
         ttk.Label(panel, text="API key (session only)").grid(row=6, column=0, sticky="w", pady=2)
         key_entry = ttk.Entry(panel, textvariable=api_key, show="•")
         key_entry.grid(row=6, column=1, sticky="ew", pady=2)
@@ -14308,19 +14366,296 @@ def main(argv=None, *, _dpi_context_active=False):
             except tk.TclError:
                 return False
 
+        def local_lookup_snapshot():
+            return (
+                selected_provider(), mode.get(), endpoint.get(), modality.get(),
+                model_name.get(), local_model_choice.get(),
+            )
+
+        def invalidate_local_lookup(*, clear_candidates=True, clear_choice=True):
+            local_lookup_serial[0] += 1
+            cancel_event = local_lookup_cancel[0]
+            if cancel_event is not None:
+                cancel_event.set()
+            local_model_proof[0] = None
+            if clear_candidates:
+                local_model_candidates[0] = ()
+                try:
+                    local_model_box.configure(values=(), state="disabled")
+                except Exception:
+                    pass
+            if clear_choice:
+                suppress_local_choice_trace[0] = True
+                try:
+                    local_model_choice.set("")
+                except Exception:
+                    pass
+                finally:
+                    suppress_local_choice_trace[0] = False
+            if clear_candidates and not local_lookup_busy[0]:
+                try:
+                    local_model_status.set(
+                        "Use List installed local models to check this Ollama local endpoint."
+                    )
+                except Exception:
+                    pass
+
+        def local_choice_changed(*_args):
+            if suppress_local_choice_trace[0] or not dialog_is_current():
+                return
+            invalidate_local_lookup(clear_candidates=False, clear_choice=False)
+            local_model_status.set("Selection changed. Verify the selected local model before using it.")
+            update_fields()
+
+        def local_result_contains_secret(value):
+            try:
+                secrets = tuple(
+                    item for item in (api_key.get(), *current_configured_secrets())
+                    if isinstance(item, str) and item
+                )
+                return _contains_configured_secret(value, secrets)
+            except Exception:
+                return True
+
+        def finish_local_lookup(token, operation, snapshot, cancel_event, result_queue, thread):
+            nonlocal ai_config
+            if thread.is_alive():
+                try:
+                    local_lookup_after[0] = root.after(
+                        40, lambda: finish_local_lookup(
+                            token, operation, snapshot, cancel_event, result_queue, thread,
+                        ),
+                    )
+                except Exception:
+                    cancel_event.set()
+                return
+            local_lookup_busy[0] = False
+            local_lookup_cancel[0] = None
+            local_lookup_queue[0] = None
+            local_lookup_thread[0] = None
+            local_lookup_after[0] = None
+            try:
+                outcome, value = result_queue.get_nowait()
+            except Empty:
+                outcome, value = "error", "The local model check could not be completed."
+            if (not dialog_is_current() or token != local_lookup_serial[0]
+                    or cancel_event.is_set()):
+                if dialog_is_current():
+                    update_fields()
+                return
+            try:
+                current_snapshot = local_lookup_snapshot()
+            except Exception:
+                current_snapshot = None
+            if current_snapshot != snapshot:
+                invalidate_local_lookup()
+                local_model_status.set("The selection or settings changed. Start a new local model check.")
+                update_fields()
+                return
+            if outcome != "ok":
+                local_model_status.set(value if isinstance(value, str) else
+                                       "The local model check could not be completed.")
+                update_fields()
+                return
+            if operation == "list":
+                names = tuple(item.name for item in value.models)
+                if local_result_contains_secret(names):
+                    local_model_candidates[0] = ()
+                    local_model_box.configure(values=())
+                    local_model_status.set("The local model list could not be shown safely. No model was selected.")
+                    update_fields()
+                    return
+                local_model_candidates[0] = value.models
+                suppress_local_choice_trace[0] = True
+                try:
+                    local_model_choice.set("")
+                    local_model_box.configure(
+                        values=names, state="readonly" if names else "disabled",
+                    )
+                finally:
+                    suppress_local_choice_trace[0] = False
+                if names:
+                    withheld = (
+                        f" {value.omitted_count} unverified entr{'y was' if value.omitted_count == 1 else 'ies were'} withheld."
+                        if value.omitted_count else ""
+                    )
+                    local_model_status.set(
+                        f"Found {len(names)} installed local model(s). Select one and choose Use selected local model. "
+                        f"No model was selected automatically.{withheld}"
+                    )
+                else:
+                    local_model_status.set(
+                        "No installed model could be verified as local. No model was selected."
+                    )
+                update_fields()
+                return
+            verified = value
+            if local_result_contains_secret(verified.identity.name):
+                local_model_status.set("The selected local model could not be shown safely. No setting was changed.")
+                update_fields()
+                return
+            applying_local_model[0] = True
+            suppress_config_traces[0] = True
+            try:
+                model_name.set(verified.identity.name)
+                last_model[0] = model_name.get()
+                model_drafts["ollama_local"] = verified.identity.name
+                cleared_drafts.discard("ollama_local")
+            finally:
+                suppress_config_traces[0] = False
+            try:
+                invalidate_config_edit(
+                    "The selected local model was checked. Choose Keep in memory to apply it. "
+                    "Each request checks it again before sending.",
+                    clear_key=True,
+                )
+                local_model_proof[0] = verified
+                local_model_status.set(
+                    f"This installed model supports {verified.modality}. Choose Keep in memory to apply it. "
+                    "Each request checks it again before sending."
+                )
+            finally:
+                applying_local_model[0] = False
+            update_fields()
+
+        def start_local_lookup(operation, identity=None):
+            if not dialog_is_current():
+                return
+            if selected_provider() != "ollama_local" or mode.get() != "local":
+                local_model_status.set("Choose Ollama local before checking installed models.")
+                return
+            if local_lookup_busy[0]:
+                local_model_status.set("A local model check is still finishing. Wait before starting another.")
+                return
+            if not ollama_local_discovery_slots.acquire(blocking=False):
+                local_model_status.set("A local model check is still finishing. Wait before starting another.")
+                return
+            if operation == "use":
+                selected = local_model_choice.get()
+                matches = tuple(item for item in local_model_candidates[0] if item.name == selected)
+                if len(matches) != 1 or identity is not matches[0]:
+                    ollama_local_discovery_slots.release()
+                    local_model_status.set("List installed local models and select one before using it.")
+                    return
+                identity = matches[0]
+            else:
+                if operation == "verify_typed":
+                    typed_model_value = model_name.get().strip()
+                    if not typed_model_value:
+                        ollama_local_discovery_slots.release()
+                        local_model_status.set("Type a model ID before verifying it.")
+                        return
+                else:
+                    typed_model_value = None
+                invalidate_local_lookup()
+            local_lookup_serial[0] += 1
+            token = local_lookup_serial[0]
+            cancel_event = Event()
+            result_queue = Queue(maxsize=1)
+            snapshot = local_lookup_snapshot()
+            endpoint_value = endpoint.get()
+            modality_value = modality.get()
+            local_lookup_cancel[0] = cancel_event
+            local_lookup_busy[0] = True
+            local_lookup_queue[0] = result_queue
+            local_model_proof[0] = None
+            local_model_status.set(
+                "Checking local model metadata only. No prompt, image or game data is sent."
+            )
+
+            def worker():
+                try:
+                    current = lambda: not cancel_event.is_set() and local_lookup_serial[0] == token
+                    client = OllamaLocalClient()
+                    if operation == "list":
+                        value = client.list_models(endpoint_value, is_current=current)
+                    elif operation == "verify_typed":
+                        value = client.verify_model(
+                            endpoint_value, typed_model_value, modality_value,
+                            is_current=current,
+                        )
+                    else:
+                        value = client.verify_model(
+                            endpoint_value, identity.name, modality_value,
+                            expected_identity=identity, is_current=current,
+                        )
+                    result = ("ok", value)
+                except OllamaLocalError as error:
+                    result = ("error", str(error))
+                except Exception:
+                    result = ("error", "The local model check could not be completed.")
+                try:
+                    result_queue.put_nowait(result)
+                except Exception:
+                    pass
+                finally:
+                    ollama_local_discovery_slots.release()
+
+            thread = Thread(target=worker, name="shadowplayer-ollama-local-check", daemon=True)
+            local_lookup_thread[0] = thread
+            try:
+                local_lookup_after[0] = root.after(
+                    40, lambda: finish_local_lookup(
+                        token, operation, snapshot, cancel_event, result_queue, thread,
+                    ),
+                )
+                thread.start()
+            except Exception:
+                cancel_event.set()
+                if local_lookup_after[0] is not None:
+                    try:
+                        root.after_cancel(local_lookup_after[0])
+                    except Exception:
+                        pass
+                    local_lookup_after[0] = None
+                if not thread.is_alive():
+                    ollama_local_discovery_slots.release()
+                local_lookup_busy[0] = False
+                local_lookup_cancel[0] = None
+                local_lookup_thread[0] = None
+                local_model_status.set("The local model check could not be started. No model was selected.")
+
+        def list_installed_local_models():
+            start_local_lookup("list")
+
+        def verify_typed_local_model():
+            start_local_lookup("verify_typed")
+
+        def use_selected_local_model():
+            selected = local_model_choice.get()
+            matches = tuple(item for item in local_model_candidates[0] if item.name == selected)
+            start_local_lookup("use", matches[0] if len(matches) == 1 else None)
+
         def close_config():
             if not dialog_is_current():
                 return
+            invalidate_local_lookup()
+            trace_id = local_model_choice_trace[0]
+            if trace_id is not None:
+                try:
+                    local_model_choice.trace_remove("write", trace_id)
+                except Exception:
+                    pass
             ai_config_dialog[0] = None
             api_key.set("")
             dialog.destroy()
 
         def dialog_destroyed(event):
             if event.widget is dialog and ai_config_dialog[0] is dialog:
+                invalidate_local_lookup()
+                trace_id = local_model_choice_trace[0]
+                if trace_id is not None:
+                    try:
+                        local_model_choice.trace_remove("write", trace_id)
+                    except Exception:
+                        pass
                 ai_config_dialog[0] = None
 
         def invalidate_config_edit(message, *, clear_key=False):
-            nonlocal ai_config
+            nonlocal ai_config, ai_local_model_proof
+            ai_local_model_proof = None
+            if not applying_local_model[0]:
+                invalidate_local_lookup()
             clear_reading_baseline()
             if clear_key:
                 last_api_key[0] = ""
@@ -14407,6 +14742,22 @@ def main(argv=None, *, _dpi_context_active=False):
                 modality.set("text")
             cloud = mode.get() == "cloud"
             key_entry.configure(state="normal" if cloud else "disabled")
+            local_available = provider_id == "ollama_local" and mode.get() == "local"
+            local_model_box.configure(
+                state=("readonly" if local_available and local_model_candidates[0] else "disabled"),
+            )
+            local_list_button.configure(state="normal" if local_available else "disabled")
+            selected_local = local_model_choice.get()
+            local_use_button.configure(
+                state="normal" if local_available and sum(
+                    item.name == selected_local for item in local_model_candidates[0]
+                ) == 1 else "disabled",
+            )
+            local_verify_button.configure(
+                state="normal" if local_available and bool(model_name.get().strip()) else "disabled",
+            )
+            if not local_available and not local_lookup_busy[0]:
+                local_model_status.set("Select Ollama local to check installed local models.")
 
         def provider_changed(*_args):
             if not dialog_is_current():
@@ -14470,7 +14821,7 @@ def main(argv=None, *, _dpi_context_active=False):
                 )
 
         def save_config():
-            nonlocal ai_config
+            nonlocal ai_config, ai_local_model_proof
             if not dialog_is_current():
                 return
             selected = selected_provider()
@@ -14493,15 +14844,39 @@ def main(argv=None, *, _dpi_context_active=False):
             except ProviderError as error:
                 messagebox.showerror("Invalid model configuration", str(error), parent=dialog)
                 return
+            selected_local_proof = local_model_proof[0]
+            if candidate.provider == "ollama_local":
+                if (selected_local_proof is None and ai_config is not None
+                        and ai_config.provider == candidate.provider
+                        and ai_config.endpoint == candidate.endpoint
+                        and ai_config.model == candidate.model
+                        and ai_config.modality == candidate.modality
+                        and isinstance(ai_local_model_proof, VerifiedLocalModel)
+                        and ai_local_model_proof.endpoint == candidate.endpoint
+                        and ai_local_model_proof.identity.name == candidate.model
+                        and ai_local_model_proof.modality == candidate.modality):
+                    selected_local_proof = ai_local_model_proof
+                if (not isinstance(selected_local_proof, VerifiedLocalModel)
+                        or selected_local_proof.endpoint != candidate.endpoint
+                        or selected_local_proof.identity.name != candidate.model
+                        or selected_local_proof.modality != candidate.modality):
+                    local_model_status.set(
+                        "Check the installed local list, choose a model and select Use selected local model first."
+                    )
+                    status.set("No local model has been confirmed for these settings. No request was sent.")
+                    return
             invalidate_analysis()
             ai_config = candidate
+            ai_local_model_proof = (
+                selected_local_proof if candidate.provider == "ollama_local" else None
+            )
             ai_model_selections[candidate.provider] = candidate.model
             history = ai_model_history.get(candidate.provider, ())
             ai_model_history[candidate.provider] = (candidate.model, *(m for m in history if m != candidate.model))[:8]
             ai_provider_selection[0] = candidate.provider
             ai_config_label.set(
                 f"AI model: {PROVIDER_LABELS[candidate.provider]} · {candidate.model} · "
-                f"{candidate.modality} (session only; no connection yet)"
+                f"{candidate.modality} (session only; no model inference yet)"
             )
             status.set("AI endpoint configured in memory. No model request has been sent.")
             close_config()
@@ -14512,6 +14887,7 @@ def main(argv=None, *, _dpi_context_active=False):
         endpoint.trace_add("write", endpoint_changed)
         model_name.trace_add("write", model_changed)
         api_key.trace_add("write", api_key_changed)
+        local_model_choice_trace[0] = local_model_choice.trace_add("write", local_choice_changed)
         update_fields()
         ttk.Button(panel, text="Privacy & data use…",
                    command=lambda: open_about(dialog)).grid(row=7, column=0, sticky="w", pady=(10, 0))
@@ -14838,6 +15214,17 @@ def main(argv=None, *, _dpi_context_active=False):
         if ai_config is None:
             status.set("Configure a local or cloud model first. No request was sent.")
             return
+        if ai_config.provider == "ollama_local":
+            proof = ai_local_model_proof
+            if (not isinstance(proof, VerifiedLocalModel)
+                    or proof.endpoint != ai_config.endpoint
+                    or proof.identity.name != ai_config.model
+                    or proof.modality != ai_config.modality):
+                status.set(
+                    "List installed local models, choose Use selected local model, and keep that selection in memory. "
+                    "No model request was sent."
+                )
+                return
         if frame is None or source_rect is None or source_size is None or source_label is None:
             status.set("Retain and select one authorized image region first.")
             return
@@ -14874,6 +15261,7 @@ def main(argv=None, *, _dpi_context_active=False):
             pause_monitoring()
         scope_generation = session.generation
         request_config = ai_config
+        request_local_model_proof = ai_local_model_proof
         request_page = active_page
         request_scope_generation = visual_scope_generation
         request_frame = frame
@@ -14966,6 +15354,13 @@ def main(argv=None, *, _dpi_context_active=False):
                     tuple(source_size) if source_size is not None else None, request_source_size,
                     tuple(vision_masks), request_masks, ai_config, request_config,
                 )
+                and (request_config.provider != "ollama_local" or (
+                    isinstance(request_local_model_proof, VerifiedLocalModel)
+                    and ai_local_model_proof is request_local_model_proof
+                    and request_local_model_proof.endpoint == request_config.endpoint
+                    and request_local_model_proof.identity.name == request_config.model
+                    and request_local_model_proof.modality == request_config.modality
+                ))
                 and visual_frame_id == request_frame_id
                 and visual_frame_captured_at_ms == request_frame_captured_at_ms
             )
@@ -15158,19 +15553,38 @@ def main(argv=None, *, _dpi_context_active=False):
                     raise PermissionError("Foreground or selected source authorization changed before sending")
                 if not request_reading_reference_is_current():
                     raise PermissionError("The local comparison reference changed before sending")
+
+                def authorize_after_preflight():
+                    def authorize_current_scope():
+                        try:
+                            if (request_scope_is_current() is not True
+                                    or request_reading_reference_is_current() is not True):
+                                return False
+                            authorized = authorize_ai_transport(
+                                ai_send_gate, request_token, api, request_target, request_source,
+                            )
+                            if not authorized:
+                                ai_send_gate.revoke(request_token)
+                            return authorized is True
+                        except Exception:
+                            ai_send_gate.revoke(request_token)
+                            return False
+                    return mailbox.authorize_send(authorize_current_scope)
+
                 result = request_client.inspect(
                     image_png, context, confirmed=True,
                     purpose=purpose,
                     prepared_request=prepared_request,
-                    authorize_send=lambda: mailbox.authorize_send(
-                        lambda: (
-                            request_scope_is_current() is True
-                            and request_reading_reference_is_current() is True
-                            and authorize_ai_transport(
-                                ai_send_gate, request_token, api, request_target, request_source,
-                            )
-                        ),
+                    preflight_is_current=request_scope_is_current,
+                    local_expected_identity=(
+                        request_local_model_proof.identity
+                        if isinstance(request_local_model_proof, VerifiedLocalModel) else None
                     ),
+                    local_expected_endpoint=(
+                        request_local_model_proof.endpoint
+                        if isinstance(request_local_model_proof, VerifiedLocalModel) else None
+                    ),
+                    authorize_send=authorize_after_preflight,
                 )
                 if (not session.accepts_result(scope_generation)
                         or not authorized_source_is_current(api, request_target, request_source)):
@@ -15184,6 +15598,7 @@ def main(argv=None, *, _dpi_context_active=False):
                     )
                     entry = (request_token, result, request_observation, None)
             except Exception as error:
+                ai_send_gate.revoke(request_token)
                 detail = (
                     str(error) if isinstance(error, (ProviderError, PermissionError))
                     else "provider request did not complete"

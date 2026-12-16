@@ -12,7 +12,7 @@ from unittest.mock import Mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src" / "python"))
 from shadowplayer_worker.ai_assist import (
     ActionSuggestion,
-    MultimodalClient,
+    MultimodalClient as _MultimodalClient,
     ProviderConfig,
     ProviderError,
     PROVIDER_DEFAULTS,
@@ -21,6 +21,9 @@ from shadowplayer_worker.ai_assist import (
     payload_preview,
     provider_defaults,
     default_model_selection, model_selection_display, model_selection_value,
+)
+from shadowplayer_worker.ollama_local import (
+    LocalModelIdentity, OllamaLocalClient, OllamaLocalError,
 )
 from shadowplayer_worker.play_style import PlayStyle
 from shadowplayer_worker.scope_preview import AnalysisSession, OneShotSendGate
@@ -58,6 +61,40 @@ def envelope(content):
     return json.dumps({"choices": [{"message": {"content": json.dumps(content)}}]}).encode()
 
 
+class FakeLocalModelVerifier:
+    def __init__(self, failure=None):
+        self.calls = []
+        self.failure = failure
+
+    def verify_model(self, endpoint, model, modality, *, expected_identity=None, is_current=None):
+        self.calls.append((endpoint, model, modality, expected_identity))
+        if is_current is not None and is_current() is not True:
+            raise OllamaLocalError("The local model check became outdated. No model request was sent.")
+        if self.failure is not None:
+            raise self.failure
+        return object()
+
+
+class MultimodalClient(_MultimodalClient):
+    """Provide explicit synthetic local proof and consent in provider tests."""
+
+    def __init__(self, config, transport=None, *, local_verifier=None):
+        if config.provider == "ollama_local" and local_verifier is None:
+            local_verifier = FakeLocalModelVerifier()
+        super().__init__(config, transport, local_verifier=local_verifier)
+
+    def inspect(self, *args, **kwargs):
+        if self.config.provider == "ollama_local":
+            kwargs.setdefault("preflight_is_current", lambda: True)
+            kwargs.setdefault(
+                "local_expected_identity",
+                LocalModelIdentity(self.config.model, "a" * 64, 1),
+            )
+            kwargs.setdefault("local_expected_endpoint", self.config.endpoint)
+            kwargs.setdefault("authorize_send", lambda: True)
+        return super().inspect(*args, **kwargs)
+
+
 class ModelSelectionTests(unittest.TestCase):
     def test_defaults_and_explicit_models_never_fall_back(self):
         providers = ("deepseek", "anthropic", "openai", "openrouter", "moonshot",
@@ -86,6 +123,118 @@ class ModelSelectionTests(unittest.TestCase):
                 prepared = MultimodalClient(manual, transport).prepare_request(None, {"dx": 0, "dy": 1})
                 self.assertEqual(json.loads(prepared.body)["model"], "vendor/manual")
                 transport.assert_not_called()
+
+    def test_local_client_defaults_to_production_metadata_verifier(self):
+        config = ProviderConfig("local", PROVIDER_DEFAULTS["ollama_local"][1],
+                                "llava:7b", provider="ollama_local")
+        client = _MultimodalClient(config, Mock())
+        self.assertIsInstance(client._local_verifier, OllamaLocalClient)
+
+    def test_metadata_check_precedes_the_one_shot_chat_gate(self):
+        events = []
+
+        class Verifier:
+            def verify_model(self, endpoint, model, modality, *, expected_identity=None, is_current=None):
+                events.append("metadata")
+                self.assert_current = is_current
+                if is_current is not None and is_current() is not True:
+                    raise OllamaLocalError("The local model check became outdated. No model request was sent.")
+
+        config = ProviderConfig("local", PROVIDER_DEFAULTS["ollama_local"][1],
+                                "llava:7b", provider="ollama_local")
+        response = {"message": {"role": "assistant", "content": json.dumps({
+            "suggestion": {"action": "stay", "reason": "Synthetic local response.", "confidence": .9},
+        })}}
+        transport = Mock(return_value=FakeResponse(json.dumps(response).encode()))
+        client = _MultimodalClient(config, transport, local_verifier=Verifier())
+        image = None
+        context = {"dx": 0, "dy": 1}
+        prepared = client.prepare_request(image, context)
+        result = client.inspect(
+            image, context, confirmed=True, prepared_request=prepared,
+            preflight_is_current=lambda: True,
+            local_expected_identity=LocalModelIdentity("llava:7b", "a" * 64, 1),
+            local_expected_endpoint=config.endpoint,
+            authorize_send=lambda: events.append("gate") or True,
+        )
+        self.assertEqual(events, ["metadata", "gate"])
+        self.assertEqual(result.suggestion.action, "stay")
+        self.assertEqual(transport.call_count, 1)
+        request = transport.call_args.args[0]
+        self.assertEqual(request.data, prepared.body)
+
+    def test_local_metadata_failure_or_stale_scope_never_consumes_send_gate(self):
+        config = ProviderConfig("local", PROVIDER_DEFAULTS["ollama_local"][1],
+                                "llava:7b", provider="ollama_local")
+        image = None
+        context = {"dx": 0, "dy": 1}
+        for verifier, current in (
+            (FakeLocalModelVerifier(OllamaLocalError("The model is not installed.")), lambda: True),
+            (FakeLocalModelVerifier(), lambda: False),
+        ):
+            with self.subTest(verifier=type(verifier).__name__, current=current()):
+                transport = Mock()
+                gate = Mock(return_value=True)
+                client = _MultimodalClient(config, transport, local_verifier=verifier)
+                prepared = client.prepare_request(image, context)
+                with self.assertRaises((ProviderError, PermissionError)):
+                    client.inspect(
+                        image, context, confirmed=True, prepared_request=prepared,
+                        local_expected_identity=LocalModelIdentity("llava:7b", "a" * 64, 1),
+                        local_expected_endpoint=config.endpoint,
+                        preflight_is_current=current, authorize_send=gate,
+                    )
+                gate.assert_not_called()
+                transport.assert_not_called()
+
+    def test_local_request_requires_current_scope_identity_and_post_metadata_gate(self):
+        config = ProviderConfig("local", PROVIDER_DEFAULTS["ollama_local"][1],
+                                "llava:7b", provider="ollama_local")
+        image = None
+        context = {"dx": 0, "dy": 1}
+        identity = LocalModelIdentity("llava:7b", "a" * 64, 1024)
+        verifier = FakeLocalModelVerifier()
+        transport = Mock()
+        client = _MultimodalClient(config, transport, local_verifier=verifier)
+        prepared = client.prepare_request(image, context)
+        with self.assertRaises(ProviderError):
+            client.inspect(image, context, confirmed=True, prepared_request=prepared,
+                           authorize_send=Mock(return_value=True))
+        with self.assertRaises(ProviderError):
+            client.inspect(image, context, confirmed=True, prepared_request=prepared,
+                           preflight_is_current=lambda: True,
+                           local_expected_identity=identity,
+                           authorize_send=Mock(return_value=True))
+        self.assertEqual(verifier.calls, [])
+        self.assertEqual(transport.call_count, 0)
+
+        events = []
+        with self.assertRaises(PermissionError):
+            client.inspect(
+                image, context, confirmed=True, prepared_request=prepared,
+                preflight_is_current=lambda: False,
+                local_expected_identity=identity,
+                local_expected_endpoint=config.endpoint,
+                authorize_send=lambda: events.append("gate") or True,
+            )
+        self.assertEqual(events, [])
+        self.assertEqual(verifier.calls, [])
+
+        response = FakeResponse(json.dumps({
+            "message": {"role": "assistant", "content": json.dumps({"text": [], "events": []})},
+        }).encode())
+        transport.return_value = response
+        with self.assertRaises(PermissionError):
+            client.inspect(
+                image, context, confirmed=True, prepared_request=prepared,
+                preflight_is_current=lambda: True,
+                local_expected_identity=identity,
+                local_expected_endpoint=config.endpoint,
+                authorize_send=lambda: events.append("gate") or False,
+            )
+        self.assertEqual([entry[0] for entry in verifier.calls], [config.endpoint])
+        self.assertEqual(events, ["gate"])
+        transport.assert_not_called()
 
 
 @unittest.skipIf(Image is None, "Image checks require Pillow")
