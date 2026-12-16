@@ -14,6 +14,62 @@ $ProgressPreference = 'SilentlyContinue'
 Import-Module ([IO.Path]::Combine($PSScriptRoot, 'WindowsCandidate.MsiTools.psm1')) -Force -ErrorAction Stop
 $expectedProductCode = '{C6E1EF7A-153E-5C57-8A1D-EBB732EAC5A0}'
 $expectedUpgradeCode = '{4A5315AC-1648-50E0-A775-EA9B27AE5C70}'
+$registrationInteropSource = @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+
+namespace ShadowPlayerBeta {
+    public sealed class MsiProductQueryResult {
+        public uint ErrorCode { get; private set; }
+        public string Value { get; private set; }
+
+        public MsiProductQueryResult(uint errorCode, string value) {
+            ErrorCode = errorCode;
+            Value = value;
+        }
+    }
+
+    public static class CurrentUserMsiRegistration {
+        private const string ProductCode = "{C6E1EF7A-153E-5C57-8A1D-EBB732EAC5A0}";
+        private const uint UserUnmanagedContext = 2;
+        private const uint ErrorSuccess = 0;
+        private const uint ErrorUnknownProduct = 1605;
+        private const int BufferCapacity = 256;
+
+        [DllImport("msi.dll", EntryPoint = "MsiGetProductInfoExW", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        private static extern uint MsiGetProductInfoExW(
+            string productCode,
+            string userSid,
+            uint context,
+            string property,
+            StringBuilder valueBuffer,
+            ref uint valueLength);
+
+        public static MsiProductQueryResult Query(string property) {
+            if (!String.Equals(property, "State", StringComparison.Ordinal) &&
+                !String.Equals(property, "InstalledProductName", StringComparison.Ordinal) &&
+                !String.Equals(property, "VersionString", StringComparison.Ordinal) &&
+                !String.Equals(property, "Publisher", StringComparison.Ordinal)) {
+                throw new InvalidOperationException("The requested Windows Installer property is not allowlisted.");
+            }
+
+            StringBuilder valueBuffer = new StringBuilder(BufferCapacity);
+            uint valueLength = (uint)BufferCapacity;
+            uint errorCode = MsiGetProductInfoExW(ProductCode, null, UserUnmanagedContext, property, valueBuffer, ref valueLength);
+            if (errorCode == ErrorUnknownProduct) {
+                return new MsiProductQueryResult(errorCode, null);
+            }
+            if (errorCode != ErrorSuccess || valueLength >= BufferCapacity || valueLength != (uint)valueBuffer.Length) {
+                throw new InvalidOperationException("Windows Installer returned an invalid or unavailable product property.");
+            }
+
+            return new MsiProductQueryResult(errorCode, valueBuffer.ToString());
+        }
+    }
+}
+'@
 
 function Get-PositiveInvocationScriptLine {
     param([Parameter(Mandatory = $true)]$ErrorRecord)
@@ -262,6 +318,26 @@ function Get-ProductState {
     finally { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($com) }
 }
 
+function Get-CurrentUserMsiProductQuery {
+    param([Parameter(Mandatory = $true)][ValidateSet('State','InstalledProductName','VersionString','Publisher')][string]$Property)
+    try { return [ShadowPlayerBeta.CurrentUserMsiRegistration]::Query($Property) }
+    catch { throw 'Windows Installer current-user registration query failed.' }
+}
+
+function Assert-CurrentUserMsiProductAbsent {
+    $query = Get-CurrentUserMsiProductQuery -Property 'State'
+    if ([uint32]$query.ErrorCode -ne [uint32]1605) {
+        throw 'The candidate ProductCode is present for this user or its absence could not be verified; refusing to change an existing product.'
+    }
+}
+
+function Get-CurrentUserMsiProductValue {
+    param([Parameter(Mandatory = $true)][ValidateSet('State','InstalledProductName','VersionString','Publisher')][string]$Property)
+    $query = Get-CurrentUserMsiProductQuery -Property $Property
+    if ([uint32]$query.ErrorCode -ne [uint32]0) { throw 'Windows Installer did not return the required current-user product identity.' }
+    return [string]$query.Value
+}
+
 function Set-MinimalWindowsChildEnvironment {
     param([Parameter(Mandatory = $true)][Diagnostics.ProcessStartInfo]$StartInfo, [Parameter(Mandatory = $true)][string]$TemporaryDirectory)
     $environment = $StartInfo.Environment
@@ -322,16 +398,27 @@ function Get-UserUninstallKey {
 function Assert-Registration {
     param([Parameter(Mandatory = $true)][string]$ProductCode)
     if ((Get-ProductState -ProductCode $ProductCode) -ne 5) { throw 'Windows Installer did not register the product for the current user' }
-    $key = Get-UserUninstallKey -ProductCode $ProductCode
-    if ($null -eq $key) { throw 'the current-user uninstall registration is missing' }
-    try {
-        if ([string]$key.GetValue('DisplayName') -cne 'ShadowPlayer 1.0.0 Public Beta' -or
-            [string]$key.GetValue('DisplayVersion') -cne '1.0.0' -or
-            [string]$key.GetValue('Publisher') -cne 'KingsleyHK0323') {
-            throw 'current-user product registration has incorrect display identity'
-        }
+    $state = Get-CurrentUserMsiProductValue -Property 'State'
+    $name = Get-CurrentUserMsiProductValue -Property 'InstalledProductName'
+    $version = Get-CurrentUserMsiProductValue -Property 'VersionString'
+    $publisher = Get-CurrentUserMsiProductValue -Property 'Publisher'
+    if (-not [StringComparer]::Ordinal.Equals($state,'5') -or
+        -not [StringComparer]::Ordinal.Equals($name,'ShadowPlayer 1.0.0 Public Beta') -or
+        -not [StringComparer]::Ordinal.Equals($version,'1.0.0') -or
+        -not [StringComparer]::Ordinal.Equals($publisher,'KingsleyHK0323')) {
+        throw 'Windows Installer current-user product identity does not match the candidate.'
     }
-    finally { $key.Dispose() }
+    $key = Get-UserUninstallKey -ProductCode $ProductCode
+    if ($null -ne $key) {
+        try {
+            if ([string]$key.GetValue('DisplayName') -cne 'ShadowPlayer 1.0.0 Public Beta' -or
+                [string]$key.GetValue('DisplayVersion') -cne '1.0.0' -or
+                [string]$key.GetValue('Publisher') -cne 'KingsleyHK0323') {
+                throw 'the optional current-user uninstall display identity does not match the candidate'
+            }
+        }
+        finally { $key.Dispose() }
+    }
 }
 
 function Assert-Shortcut {
@@ -449,6 +536,7 @@ function Assert-InstalledPayloadMatchesMsi {
 }
 
 Assert-HostedCandidateTestEnvironment
+Add-Type -TypeDefinition $registrationInteropSource -Language CSharp -ErrorAction Stop
 if ($MsiSha256 -cnotmatch '^[0-9A-Fa-f]{64}$' -or $SetupSha256 -cnotmatch '^[0-9A-Fa-f]{64}$') { throw 'Artifact SHA-256 parameters must be 64 hexadecimal characters.' }
 $artifactRoot = Get-CanonicalPath $ArtifactDirectory
 if (-not (Test-Path -LiteralPath $artifactRoot -PathType Container)) { throw 'ArtifactDirectory does not exist.' }
@@ -506,6 +594,7 @@ if ($packageCode -cnotmatch '^\{[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-
     throw 'MSI PackageCode must be an uppercase braced GUID distinct from ProductCode and UpgradeCode.'
 }
 if ((Get-ProductState -ProductCode $productCode) -ne -1) { throw 'The candidate ProductCode is already registered; refusing to modify or remove an existing installation.' }
+Assert-CurrentUserMsiProductAbsent
 
 $installRoot = Join-Path (Join-Path $env:LOCALAPPDATA 'Programs') 'ShadowPlayer'
 $guiPath = Join-Path $installRoot 'ShadowPlayer.exe'
@@ -635,6 +724,7 @@ finally {
             $uninstallCode = Get-InstallerReturnCode -Executable $msiexecPath -Arguments @('/x',$productCode,'/qn','/norestart','REBOOT=ReallySuppress','/L*v',$logPath) -WorkingDirectory $runnerTemp
             if ($uninstallCode -notin @(0,3010)) { throw "uninstaller returned code $uninstallCode" }
             if ((Get-ProductState -ProductCode $productCode) -ne -1) { throw 'product registration remains after uninstall' }
+            Assert-CurrentUserMsiProductAbsent
             $arp = Get-UserUninstallKey -ProductCode $productCode
             if ($null -ne $arp) { $arp.Dispose(); throw 'current-user product registration remains after uninstall' }
             if (Test-Path -LiteralPath $guiPath -PathType Leaf) { throw 'GUI executable remains after uninstall' }

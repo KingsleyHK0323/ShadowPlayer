@@ -1,5 +1,12 @@
 # Change Log
 
+## Hosted current-user registration verification
+
+- Replaced the assumption that a conventional current-user Uninstall registry key must exist with an authoritative Windows Installer `MsiGetProductInfoExW` query for the fixed candidate ProductCode in the current user's unmanaged context.
+- Required the API-reported `State` to match `5` and the installed product name, version, and publisher to match by ordinal comparison. Before installation and after the test uninstall, the same context must report `ERROR_UNKNOWN_PRODUCT` (`1605`).
+- Preserved the existing `ProductState` checks, optional display-field cross-check when the conventional Uninstall key is present, and `installedByThisTest` cleanup guard. The absence of that key is not accepted as proof of installation.
+- This check covers silent installation on GitHub-hosted Windows. The interactive installer requires separate verification.
+
 ## Hosted MSI AppSearch schema correction
 
 - Added the standard nine-column `Signature` table required by the existing `AppSearch` and raw 64-bit `RegLocator` lookup. The table intentionally has no signature rows.
