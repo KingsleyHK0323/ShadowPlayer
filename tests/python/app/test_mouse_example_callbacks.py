@@ -258,7 +258,7 @@ class MouseExampleCallbackTests(unittest.TestCase):
         expired = self._fixture()
         expired.clock[0] = 1.600
         expired.commands["Left"]()
-        self.assertEqual(expired.project.examples, [])
+        self.assertEqual(expired.project.examples, ())
 
     def test_rejected_mouse_action_does_not_clear_keyboard_frame_evidence(self):
         fixture = self._fixture(source="keyboard", scope_mode="one_shot_region")

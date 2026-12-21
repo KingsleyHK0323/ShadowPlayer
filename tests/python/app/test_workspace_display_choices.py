@@ -209,6 +209,7 @@ class WorkspaceDisplayChoiceTests(unittest.TestCase):
         panel.path_var = FakeVariable("C:/game-data")
         panel.active_model_var = FakeVariable("No active Signal Catch model is loaded.")
         panel.details_var = FakeVariable("")
+        panel.status_var = FakeVariable("No workspace selected. Add one or more local game-data folders.")
         panel.query_var = FakeVariable("Keep this user search text")
         panel.filter_var = FakeVariable("All files")
         panel.sort_var = FakeVariable("Name")
