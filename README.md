@@ -60,7 +60,7 @@ The Home side panel defaults to **Quick links** for the guide, Discord, and issu
 
 #### First Signal Catch round
 
-On **Home**, choose **Try Signal Catch** to open **Teach**. Choose **Start Teach** and use the left and right keys on the in-app canvas. Complete the round to train PlayStyle. If a demonstration already exists, confirm before replacing it. **Start supplementary Teach…** keeps the current model until you review and confirm the new round.
+On **Home**, choose **Try Signal Catch** to open **Teach**. Choose **Start Teach** and use the left and right keys on the in-app canvas. Complete the round to train PlayStyle. If a demonstration already exists, confirm before replacing it. **Start supplementary Teach…** keeps the current model until you review and confirm the new round. The Teach page keeps the Signal Catch canvas at its original size in the same scrollable area as supplementary-teaching controls, which you can reach by scrolling down in a short window.
 
 Open **Imitate** and choose **Start Imitate** when the selected strategy is ready. The page explains missing examples and unavailable strategies. A round score counts catches. If the model cannot support an observation, imitation stops. Return to **Teach** to record more examples.
 

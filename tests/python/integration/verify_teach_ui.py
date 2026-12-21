@@ -6,6 +6,8 @@ ZIP export/load code. Only window enumeration, physical device input, canvas
 capture, synthetic Tk decision events, file dialogs, and provider transports are
 replaced. Synthetic notice events are test inputs and do not represent human
 consent; the optional remember setting stays off.
+After the hosted guard, focus is requested once for each mapped, viewable
+test-owned Tk main root. The check sends no system keyboard or pointer input.
 Reachability checks cover mapped widgets inside the Tk ancestor client-area
 hierarchy. Calling invoke() does not establish monitor visibility or physical
 clickability.
@@ -33,6 +35,10 @@ TRAIN_RIGHT_ROWS = 20
 TRAIN_LEFT_ROWS = 6
 EXPECTED_DX = 30.0
 EXPECTED_DY = 105.0
+TEACH_COMPLETE_STATUS = (
+    "Round complete. The score shows catches for this round. "
+    "PlayStyle is ready. Open Imitate to try it."
+)
 
 
 class _CheckFailure(RuntimeError):
@@ -133,58 +139,133 @@ def _widgets(root):
         yield from children
 
 
-def _buttons(root, label: str):
+def _buttons(root, label: str, *, include_unmapped: bool = False):
     result = []
     for widget in _widgets(root):
         try:
+            visible_or_scoped = (
+                widget.winfo_ismapped() == 1
+                or (include_unmapped and widget.winfo_exists() == 1)
+            )
             if (widget.winfo_class() in ("Button", "TButton")
                     and str(widget.cget("text")) == label
-                    and widget.winfo_ismapped() == 1):
+                    and visible_or_scoped):
                 result.append(widget)
         except Exception:
             continue
     return result
 
-
 def _button(root, label: str, stage: str, code: str):
     matches = _buttons(root, label)
+    if root is not root.winfo_toplevel():
+        matches = _buttons(root, label, include_unmapped=True)
     _check(len(matches) == 1, stage, code + "_NOT_UNIQUE")
     button = matches[0]
+    top = button.winfo_toplevel()
+    _scroll_widget_into_view(top, button)
     _check(button.winfo_exists() == 1 and button.winfo_ismapped() == 1,
            stage, code + "_NOT_REACHABLE")
+    _check(_reachable_in_root(top, button), stage, code + "_NOT_REACHABLE")
     _check(str(button.cget("state")) != "disabled", stage, code + "_DISABLED")
     return button
 
 
 def _reachable_in_root(root, widget) -> bool:
-    """Check mapped bounds within each Tk ancestor client area only."""
+    """Require the target bounds to fit inside every mapped ancestor client area."""
     try:
-        if root.winfo_ismapped() != 1 or widget.winfo_ismapped() != 1:
+        if (root.winfo_ismapped() != 1 or root.winfo_viewable() != 1
+                or widget.winfo_ismapped() != 1):
+            return False
+        target_left = widget.winfo_rootx()
+        target_top = widget.winfo_rooty()
+        target_right = target_left + widget.winfo_width()
+        target_bottom = target_top + widget.winfo_height()
+        if target_right <= target_left or target_bottom <= target_top:
             return False
         child = widget
         while child is not root:
             parent = child.master
-            if parent is None or parent.winfo_ismapped() != 1:
+            if (parent is None or parent.winfo_ismapped() != 1
+                    or parent.winfo_viewable() != 1):
                 return False
-            child_left = child.winfo_rootx()
-            child_top = child.winfo_rooty()
-            child_right = child_left + child.winfo_width()
-            child_bottom = child_top + child.winfo_height()
             parent_left = parent.winfo_rootx()
             parent_top = parent.winfo_rooty()
             parent_right = parent_left + parent.winfo_width()
             parent_bottom = parent_top + parent.winfo_height()
-            if not (
-                parent.winfo_width() > 1 and parent.winfo_height() > 1
-                and parent_left <= child_left < child_right <= parent_right
-                and parent_top <= child_top < child_bottom <= parent_bottom
-            ):
+            if (parent_right <= parent_left or parent_bottom <= parent_top
+                    or target_left < parent_left or target_top < parent_top
+                    or target_right > parent_right or target_bottom > parent_bottom):
                 return False
             child = parent
         return True
     except Exception:
         return False
 
+
+def _scroll_widget_into_view(root, widget) -> None:
+    """Use ancestor Canvas views to reveal a target before reachability checks."""
+    canvases = []
+    ancestor = widget.master
+    while ancestor is not None and ancestor is not root:
+        try:
+            if ancestor.winfo_class() == "Canvas":
+                canvases.append(ancestor)
+        except Exception:
+            pass
+        ancestor = getattr(ancestor, "master", None)
+
+    for canvas in canvases:
+        try:
+            root.update_idletasks()
+            if (canvas.winfo_ismapped() != 1 or canvas.winfo_viewable() != 1
+                    or canvas.winfo_width() <= 1 or canvas.winfo_height() <= 1):
+                continue
+            target_left = canvas.canvasx(widget.winfo_rootx() - canvas.winfo_rootx())
+            target_top = canvas.canvasy(widget.winfo_rooty() - canvas.winfo_rooty())
+            target_right = target_left + widget.winfo_width()
+            target_bottom = target_top + widget.winfo_height()
+            view_left = canvas.canvasx(0)
+            view_top = canvas.canvasy(0)
+            view_right = canvas.canvasx(canvas.winfo_width())
+            view_bottom = canvas.canvasy(canvas.winfo_height())
+            view_width = view_right - view_left
+            view_height = view_bottom - view_top
+            if (view_width <= 1 or view_height <= 1
+                    or target_right - target_left > view_width
+                    or target_bottom - target_top > view_height):
+                continue
+
+            raw_region = str(canvas.cget("scrollregion")).split()
+            if len(raw_region) == 4:
+                region = tuple(float(value) for value in raw_region)
+            else:
+                bounds = canvas.bbox("all")
+                if bounds is None:
+                    continue
+                region = tuple(float(value) for value in bounds)
+            region_left, region_top, region_right, region_bottom = region
+            region_width = region_right - region_left
+            region_height = region_bottom - region_top
+            if region_width <= 0 or region_height <= 0:
+                continue
+
+            new_left = view_left
+            if target_left < view_left:
+                new_left = target_left
+            elif target_right > view_right:
+                new_left = target_right - view_width
+            new_top = view_top
+            if target_top < view_top:
+                new_top = target_top
+            elif target_bottom > view_bottom:
+                new_top = target_bottom - view_height
+            new_left = min(max(region_left, new_left), max(region_left, region_right - view_width))
+            new_top = min(max(region_top, new_top), max(region_top, region_bottom - view_height))
+            canvas.xview_moveto(min(1.0, max(0.0, (new_left - region_left) / region_width)))
+            canvas.yview_moveto(min(1.0, max(0.0, (new_top - region_top) / region_height)))
+            root.update_idletasks()
+        except Exception:
+            continue
 
 def _page_from_title(root, title: str):
     matches = []
@@ -218,19 +299,33 @@ def _page_button(root, page_title: str, label: str, stage: str, code: str):
 
 
 def _embedded_status_text(root, controller, stage: str) -> str:
-    matches = []
-    for widget in _widgets(controller.widget):
+    # visual_play.main creates its status Label immediately after the mode heading.
+    mode_titles = {
+        "Teach": "Teach · Signal Catch",
+        "Imitation": "Imitate · Signal Catch",
+    }
+    title = mode_titles.get(getattr(controller, "mode", None))
+    _check(title is not None, stage, "EMBEDDED_STATUS_MODE_UNKNOWN")
+    children = list(controller.widget.winfo_children())
+    title_matches = []
+    for index, widget in enumerate(children):
         try:
-            if widget.winfo_class() != "Label" or int(widget.cget("height")) != 4:
+            if widget.winfo_class() != "Label":
                 continue
             variable_name = str(widget.cget("textvariable"))
-            if variable_name:
-                matches.append(str(root.getvar(variable_name)))
+            if variable_name and str(root.getvar(variable_name)) == title:
+                title_matches.append(index)
         except Exception:
             continue
-    _check(len(matches) == 1, stage, "EMBEDDED_STATUS_NOT_UNIQUE")
-    return matches[0]
-
+    _check(len(title_matches) == 1, stage, "EMBEDDED_MODE_TITLE_NOT_UNIQUE")
+    status_index = title_matches[0] + 1
+    _check(status_index < len(children), stage, "EMBEDDED_STATUS_WIDGET_MISSING")
+    status_widget = children[status_index]
+    _check(status_widget.winfo_class() == "Label",
+           stage, "EMBEDDED_STATUS_WIDGET_MISMATCH")
+    status_variable = str(status_widget.cget("textvariable"))
+    _check(bool(status_variable), stage, "EMBEDDED_STATUS_VARIABLE_MISSING")
+    return str(root.getvar(status_variable))
 
 def _canvas_for_page(page):
     matches = []
@@ -731,6 +826,10 @@ def _run_ui(runner_temp: Path, source_root: Path) -> None:
             root, "Imitate · Signal Catch", "Stop and clear session", stage, "STOP_IMITATE",
         )
         stop_button.invoke()
+        root.update_idletasks()
+        _check(_embedded_status_text(
+            root, state["controllers"].get("Imitation"), stage,
+        ) == "Stopped", stage, "IMITATION_STOP_STATUS_NOT_SET")
         state["imitation_actions"].append(final_left)
 
     def _export_learning_zip(root):
@@ -779,12 +878,27 @@ def _run_ui(runner_temp: Path, source_root: Path) -> None:
                 raise _CheckFailure("MAINLOOP", "UI_DRIVER_TIMEOUT", sys._getframe().f_lineno)
 
             root.update_idletasks()
-            if root.winfo_ismapped() != 1:
+            if root.winfo_ismapped() != 1 or root.winfo_viewable() != 1:
                 attempts = state.get("app_map_wait_attempts", 0) + 1
-                _check(attempts <= 100, "STARTUP", "APP_ROOT_NOT_MAPPED")
+                _check(attempts <= 100, "STARTUP", "APP_ROOT_NOT_MAPPED_OR_VIEWABLE")
                 state["app_map_wait_attempts"] = attempts
                 root.after(POLL_INTERVAL_MS, lambda: _drive_app(root, launch_number))
                 return
+
+            if state.get("startup_focus_verified") is not True:
+                if state.get("app_focus_requested") is not True:
+                    state["app_focus_requested"] = True
+                    root.focus_force()
+                    root.after(POLL_INTERVAL_MS, lambda: _drive_app(root, launch_number))
+                    return
+                focused = root.focus_get()
+                if focused is None or focused.winfo_toplevel() is not root:
+                    attempts = state.get("app_focus_wait_attempts", 0) + 1
+                    _check(attempts <= 100, "STARTUP", "APP_ROOT_FOCUS_TIMEOUT")
+                    state["app_focus_wait_attempts"] = attempts
+                    root.after(POLL_INTERVAL_MS, lambda: _drive_app(root, launch_number))
+                    return
+                state["startup_focus_verified"] = True
 
             if launch_number == 1:
                 phase = state["phase"]
@@ -812,7 +926,9 @@ def _run_ui(runner_temp: Path, source_root: Path) -> None:
                         _key(canvas, "Right", True)
                         state["training_action_phase"] = "right"
                         state["phase"] = "train_tail"
-                    if policy.ready:
+                    if (policy.ready and _embedded_status_text(
+                            root, state["controllers"].get("Teach"), "TEACH",
+                    ) == TEACH_COMPLETE_STATUS):
                         _check(state["phase"] == "train_tail",
                                "TEACH", "ROUND_FINISHED_BEFORE_LABEL_DIVERSITY")
                         canvas = state["training_canvas"]
@@ -827,9 +943,11 @@ def _run_ui(runner_temp: Path, source_root: Path) -> None:
                             "TEACH", "STOP_TRAINED_ROUND",
                         )
                         stop_button.invoke()
+                        root.update_idletasks()
                         _check(_embedded_status_text(
                             root, teach_controller, "TEACH",
-                        ) == "Stopped", "TEACH", "TRAINED_ROUND_DID_NOT_STOP")
+                        ) == TEACH_COMPLETE_STATUS,
+                               "TEACH", "COMPLETED_ROUND_STATUS_NOT_RETAINED_AFTER_STOP")
                         _check(policy.ready is True and tuple(policy.trained_samples()) == rows,
                                "TEACH", "STOP_CHANGED_TRAINED_MODEL")
                         state["model_before_restart"] = policy
@@ -912,6 +1030,7 @@ def _run_ui(runner_temp: Path, source_root: Path) -> None:
                         "CLEAR", "STOP_TEACH",
                     )
                     stop_button.invoke()
+                    root.update_idletasks()
                     _check(controller.policy.sample_count == 0
                            and _embedded_status_text(root, controller, "CLEAR") == "Stopped",
                            "CLEAR", "TEACH_SESSION_DID_NOT_STOP")
@@ -1044,6 +1163,9 @@ def _run_ui(runner_temp: Path, source_root: Path) -> None:
             state["phase_steps"] = 0
             state["phase"] = "first_start" if launch_number == 1 else "second_load"
             state["app_map_wait_attempts"] = 0
+            state["app_focus_wait_attempts"] = 0
+            state["app_focus_requested"] = False
+            state["startup_focus_verified"] = False
             state["teach_focus_wait_attempts"] = 0
             root.after(0, lambda: _drive_app(root, launch_number))
             root.after(

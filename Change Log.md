@@ -9,6 +9,7 @@
 ## 2026-12-21 — Workspace and Windows acceptance guidance (#35, #36, #40, #41)
 
 - Document the one-step mouse teaching example, shared mouse and touchpad choice, scrollable input settings, and fixed Apply and Cancel footer.
+- Document the shared scrollable Teach area, unchanged Signal Catch canvas size, and scrolling down to reach supplementary-teaching controls in a short window.
 - Require the strict Signal Catch numeric-text `signal_review` JSON Schema and OpenRouter `require_parameters` routing only when the default official OpenRouter endpoint and `openrouter/free` are both selected. Unavailable free providers and invalid replies are not valid suggestions. The desktop app does not retry or switch its configured model, provider, or endpoint; service-side retry or rerouting is not ruled out.
 - Fix the workspace recovery status indentation that prevented workspace loading, and add regression coverage for the mouse callback fixture and display-language adapter. GitHub-hosted acceptance is not claimed.
 - Keep **Record shown example** unavailable until an authorized region, active teaching, and an available frame are present, and recheck scope and consent on each press. Correct GitHub-hosted Windows test fixtures for checkout paths and SQLite page labels. No test result is claimed.

@@ -132,6 +132,171 @@ def _page_from_title(root, title: str):
     return matches[0].master.master.master
 
 
+def _action_buttons(root, label: str):
+    return [
+        widget for widget in _widgets(root)
+        if widget.winfo_class() in {"Button", "TButton"}
+        and str(widget.cget("text")) == label
+    ]
+
+
+def _scroll_canvas_ancestor(widget, boundary):
+    parent = widget.master
+    while parent is not None:
+        if parent.winfo_class() == "Canvas":
+            return parent
+        if parent is boundary:
+            return None
+        parent = parent.master
+    return None
+
+
+def _widget_fully_visible(widget, viewport) -> bool:
+    left = widget.winfo_rootx()
+    top = widget.winfo_rooty()
+    right = left + widget.winfo_width()
+    bottom = top + widget.winfo_height()
+    parent = widget
+    while parent is not None:
+        if parent.winfo_ismapped() != 1:
+            return False
+        parent_left = parent.winfo_rootx()
+        parent_top = parent.winfo_rooty()
+        parent_right = parent_left + parent.winfo_width()
+        parent_bottom = parent_top + parent.winfo_height()
+        if (left < parent_left or top < parent_top
+                or right > parent_right or bottom > parent_bottom):
+            return False
+        if parent is viewport:
+            return True
+        parent = parent.master
+    return False
+
+
+def _scroll_control_into_view(root, viewport, control) -> None:
+    root.update_idletasks()
+    _check(viewport.winfo_ismapped() == 1,
+           "TEACH_VIEWPORT", "SCROLL_VIEWPORT_NOT_MAPPED")
+    bounds = viewport.bbox("all")
+    _check(bounds is not None and len(bounds) == 4,
+           "TEACH_VIEWPORT", "SCROLL_CONTENT_BOUNDS_MISSING")
+    viewport_height = viewport.winfo_height()
+    _check(viewport_height > 0, "TEACH_VIEWPORT", "SCROLL_VIEWPORT_HAS_NO_HEIGHT")
+
+    target_top = viewport.canvasy(
+        control.winfo_rooty() - viewport.winfo_rooty(),
+    )
+    target_bottom = target_top + control.winfo_height()
+    visible_top = viewport.canvasy(0)
+    visible_bottom = visible_top + viewport_height
+    if target_top < visible_top:
+        desired_top = target_top
+    elif target_bottom > visible_bottom:
+        desired_top = target_bottom - viewport_height
+    else:
+        desired_top = visible_top
+
+    region_top = bounds[1]
+    region_bottom = bounds[3]
+    max_top = max(region_top, region_bottom - viewport_height)
+    desired_top = max(region_top, min(max_top, desired_top))
+    scroll_span = max(1, region_bottom - region_top)
+    fraction = (desired_top - region_top) / scroll_span
+    viewport.yview_moveto(min(1.0, max(0.0, fraction)))
+    root.update_idletasks()
+    _check(_widget_fully_visible(control, viewport),
+           "TEACH_VIEWPORT", "TEACH_CONTROL_NOT_FULLY_VISIBLE")
+
+
+def _check_teach_viewport(root, selected_pages) -> None:
+    original_geometry = root.geometry()
+    original_size = (root.winfo_width(), root.winfo_height())
+    original_page = selected_pages()
+    _check(original_page == ("Teach",),
+           "TEACH_VIEWPORT", "TEACH_PAGE_NOT_SELECTED")
+    initial_page = _page_from_title(root, "Teach · Signal Catch")
+    initial_start = _action_buttons(initial_page, "Start Teach")
+    _check(len(initial_start) == 1,
+           "TEACH_VIEWPORT", "TEACH_CONTROL_NOT_UNIQUE")
+    viewport = _scroll_canvas_ancestor(initial_start[0], initial_page)
+    _check(viewport is not None,
+           "TEACH_VIEWPORT", "TEACH_CONTROLS_NOT_IN_ONE_SCROLL_VIEW")
+    original_scroll = viewport.yview()
+
+    try:
+        for width, height in ((1180, 760), (1600, 900)):
+            root.geometry(f"{width}x{height}")
+            root.update_idletasks()
+            _check((root.winfo_width(), root.winfo_height()) == (width, height),
+                   "TEACH_VIEWPORT", "CLIENT_GEOMETRY_NOT_APPLIED")
+            _check(selected_pages() == ("Teach",),
+                   "TEACH_VIEWPORT", "TEACH_PAGE_CHANGED_DURING_RESIZE")
+
+            teach_page = _page_from_title(root, "Teach · Signal Catch")
+            required_labels = (
+                "Start Teach",
+                "Stop and clear session",
+                "Start supplementary Teach…",
+            )
+            controls = []
+            for label in required_labels:
+                matches = _action_buttons(teach_page, label)
+                _check(len(matches) == 1,
+                       "TEACH_VIEWPORT", "TEACH_CONTROL_NOT_UNIQUE")
+                controls.append(matches[0])
+
+            _check(
+                str(controls[0].cget("state")) == "normal"
+                and str(controls[1].cget("state")) == "normal"
+                and str(controls[2].cget("state")) in {"normal", "disabled"},
+                "TEACH_VIEWPORT", "TEACH_CONTROLS_NOT_OPERABLE",
+            )
+
+            canvases = [
+                _scroll_canvas_ancestor(control, teach_page)
+                for control in controls
+            ]
+            _check(all(canvas is not None for canvas in canvases)
+                   and canvases[0] is canvases[1] is canvases[2],
+                   "TEACH_VIEWPORT", "TEACH_CONTROLS_NOT_IN_ONE_SCROLL_VIEW")
+            current_viewport = canvases[0]
+            _check(current_viewport is viewport,
+                   "TEACH_VIEWPORT", "SCROLL_VIEWPORT_CHANGED")
+
+            game_canvases = [
+                widget for widget in _widgets(teach_page)
+                if widget.winfo_class() == "Canvas"
+                and int(widget.cget("width")) == 480
+                and int(widget.cget("height")) == 300
+            ]
+            _check(len(game_canvases) == 1,
+                   "TEACH_VIEWPORT", "TEACH_GAME_CANVAS_NOT_UNIQUE")
+            game_canvas = game_canvases[0]
+            _check((game_canvas.winfo_width(), game_canvas.winfo_height()) == (480, 300),
+                   "TEACH_VIEWPORT", "TEACH_GAME_CANVAS_SIZE_CHANGED")
+
+            for control in controls:
+                _scroll_control_into_view(root, current_viewport, control)
+                _check(selected_pages() == ("Teach",),
+                       "TEACH_VIEWPORT", "TEACH_PAGE_CHANGED_DURING_SCROLL")
+
+    finally:
+        root.geometry(original_geometry)
+        root.update_idletasks()
+        if viewport is not None and original_scroll is not None:
+            viewport.yview_moveto(original_scroll[0])
+            root.update_idletasks()
+
+    _check((root.winfo_width(), root.winfo_height()) == original_size,
+           "TEACH_VIEWPORT", "CLIENT_GEOMETRY_NOT_RESTORED")
+    _check(selected_pages() == original_page == ("Teach",),
+           "TEACH_VIEWPORT", "TEACH_PAGE_NOT_RESTORED")
+    if viewport is not None and original_scroll is not None:
+        restored_scroll = viewport.yview()
+        _check(abs(restored_scroll[0] - original_scroll[0]) <= 0.01,
+               "TEACH_VIEWPORT", "TEACH_SCROLL_POSITION_NOT_RESTORED")
+
+
 def _grid_child(parent, widget_class: str, row: int, column: int):
     matches = []
     for widget in parent.winfo_children():
@@ -427,6 +592,9 @@ def _run_ui(runner_temp: Path, source_root: Path) -> int:
                 _check(state["failure"] is None, "NAVIGATION", "CALLBACK_REPORTED_ERROR")
                 _check(selected_pages() == (label,), "NAVIGATION", "PAGE_SELECTION_MISMATCH")
                 state["page_trace"].append(label)
+
+                if label == "Teach":
+                    _check_teach_viewport(root, selected_pages)
 
                 if label == "Game Monitor":
                     authorized_window_labels = _labels(root, "AUTHORIZED WINDOW")

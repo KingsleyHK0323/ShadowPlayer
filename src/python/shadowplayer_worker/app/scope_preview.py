@@ -20011,11 +20011,125 @@ def main(argv=None, *, _dpi_context_active=False):
     }
     if callable_accepts_keyword(create_embedded_play, "supplement_finished"):
         teach_options["supplement_finished"] = receive_teach_supplement
+
+    teach_scroll_host = ttk.Frame(
+        feature_page_content["teach"], style="Shell.TFrame",
+    )
+    teach_scroll_host.pack(fill="both", expand=True)
+    teach_scroll_host.columnconfigure(0, weight=1)
+    teach_scroll_host.rowconfigure(0, weight=1)
+    teach_scroll_canvas = tk.Canvas(
+        teach_scroll_host, highlightthickness=0, bd=0, takefocus=False,
+    )
+    teach_scroll_canvas.grid(row=0, column=0, sticky="nsew")
+    teach_scroll_vertical = ttk.Scrollbar(
+        teach_scroll_host, orient="vertical", command=teach_scroll_canvas.yview,
+    )
+    teach_scroll_vertical.grid(row=0, column=1, sticky="ns")
+    teach_scroll_horizontal = ttk.Scrollbar(
+        teach_scroll_host, orient="horizontal", command=teach_scroll_canvas.xview,
+    )
+    teach_scroll_horizontal.grid(row=1, column=0, sticky="ew")
+    teach_scroll_canvas.configure(
+        xscrollcommand=teach_scroll_horizontal.set,
+        yscrollcommand=teach_scroll_vertical.set,
+    )
+    teach_scroll_content = ttk.Frame(teach_scroll_canvas, style="Panel.TFrame")
+    teach_scroll_window = teach_scroll_canvas.create_window(
+        (0, 0), window=teach_scroll_content, anchor="nw",
+    )
+    teach_scroll_window_width = [0]
+    teach_scroll_wraplength = [0]
+    teach_scroll_resizing = [False]
+
+    def update_teach_scroll_region(_event=None):
+        try:
+            bounds = teach_scroll_canvas.bbox("all")
+            if bounds is not None:
+                width = max(teach_scroll_canvas.winfo_width(), bounds[2])
+                height = max(teach_scroll_canvas.winfo_height(), bounds[3])
+                teach_scroll_canvas.configure(scrollregion=(0, 0, width, height))
+        except (AttributeError, tk.TclError):
+            return
+
+    def resize_teach_scroll_viewport(event):
+        if teach_scroll_resizing[0]:
+            return
+        teach_scroll_resizing[0] = True
+        try:
+            width = max(1, event.width)
+            wraplength = max(160, width - 48)
+            if teach_scroll_wraplength[0] != wraplength:
+                pending = list(teach_scroll_content.winfo_children())
+                while pending:
+                    widget = pending.pop()
+                    try:
+                        if widget.winfo_class() in {"Label", "TLabel"}:
+                            widget.configure(wraplength=wraplength)
+                        pending.extend(widget.winfo_children())
+                    except (AttributeError, tk.TclError):
+                        continue
+                teach_scroll_wraplength[0] = wraplength
+            teach_scroll_content.update_idletasks()
+            content_width = max(width, teach_scroll_content.winfo_reqwidth())
+            if teach_scroll_window_width[0] != content_width:
+                teach_scroll_canvas.itemconfigure(
+                    teach_scroll_window, width=content_width,
+                )
+                teach_scroll_window_width[0] = content_width
+            update_teach_scroll_region()
+        except (AttributeError, tk.TclError, TypeError, ValueError):
+            return
+        finally:
+            teach_scroll_resizing[0] = False
+
+    def reveal_teach_scroll_focus(event):
+        try:
+            canvas_left = teach_scroll_canvas.winfo_rootx()
+            canvas_top = teach_scroll_canvas.winfo_rooty()
+            canvas_right = canvas_left + teach_scroll_canvas.winfo_width()
+            canvas_bottom = canvas_top + teach_scroll_canvas.winfo_height()
+            focused_left = event.widget.winfo_rootx()
+            focused_top = event.widget.winfo_rooty()
+            focused_right = focused_left + max(1, event.widget.winfo_width())
+            focused_bottom = focused_top + max(1, event.widget.winfo_height())
+            bounds = teach_scroll_canvas.bbox("all")
+            if bounds is None:
+                return
+            total_width = max(1, bounds[2] - bounds[0])
+            total_height = max(1, bounds[3] - bounds[1])
+            current_x = teach_scroll_canvas.xview()[0]
+            current_y = teach_scroll_canvas.yview()[0]
+            if focused_left < canvas_left:
+                current_x -= (canvas_left - focused_left) / total_width
+            elif focused_right > canvas_right:
+                current_x += (focused_right - canvas_right) / total_width
+            if focused_top < canvas_top:
+                current_y -= (canvas_top - focused_top) / total_height
+            elif focused_bottom > canvas_bottom:
+                current_y += (focused_bottom - canvas_bottom) / total_height
+            teach_scroll_canvas.xview_moveto(min(1.0, max(0.0, current_x)))
+            teach_scroll_canvas.yview_moveto(min(1.0, max(0.0, current_y)))
+        except (AttributeError, tk.TclError, TypeError, ValueError):
+            return
+
+    def bind_teach_scroll_focus_widgets(widget):
+        try:
+            children = widget.winfo_children()
+        except (AttributeError, tk.TclError):
+            return
+        for child in children:
+            try:
+                child.bind("<FocusIn>", reveal_teach_scroll_focus, add="+")
+            except (AttributeError, tk.TclError):
+                pass
+            bind_teach_scroll_focus_widgets(child)
+
     teach_controller = create_embedded_play(
-        feature_page_content["teach"], model, **teach_options,
+        teach_scroll_content, model, **teach_options,
     )
     teach_supplement_panel = ttk.Frame(
-        feature_page_content["teach"], style="Panel.TFrame", padding=(8, 5),
+        teach_scroll_content, style="Panel.TFrame", padding=(8, 5),
     )
     teach_supplement_panel.pack(side="bottom", fill="x", padx=14, pady=(0, 8))
     ttk.Label(
@@ -20051,6 +20165,9 @@ def main(argv=None, *, _dpi_context_active=False):
         teach_round_status.set(
             "Supplementary Teach is unavailable in this build. The existing one-round Teach remains unchanged."
         )
+    teach_scroll_canvas.bind("<Configure>", resize_teach_scroll_viewport)
+    teach_scroll_content.bind("<Configure>", update_teach_scroll_region)
+    bind_teach_scroll_focus_widgets(teach_scroll_content)
     update_teach_supplement_controls()
     imitate_controller = create_embedded_play(
         imitate_game_host, model, embedded_mode="Imitation",
