@@ -321,16 +321,24 @@ main > #films > .wrap { height: auto; }
 
 .film-speed-label {
   display: grid;
+  min-inline-size: 0;
   min-block-size: 44px;
+  max-inline-size: 100%;
   align-content: start;
   gap: .35rem;
   color: #d8e7eb;
   font-size: .875rem;
+  overflow-wrap: anywhere;
 }
 
+.film-speed-label > span { min-inline-size: 0; max-inline-size: 100%; overflow-wrap: anywhere; }
+
 .film-speed-label select {
-  min-inline-size: 6rem;
+  box-sizing: border-box;
+  inline-size: 100%;
+  min-inline-size: 0;
   min-block-size: 44px;
+  max-inline-size: 100%;
   padding: .45rem .65rem;
   border: 1px solid rgb(174 198 209 / .35);
   border-radius: 8px;
@@ -342,16 +350,14 @@ main > #films > .wrap { height: auto; }
 .film-chapter-area { min-inline-size: 0; }
 .film-chapter-area h4 { margin: 0 0 .55rem; color: #d8e7eb; font-size: .875rem; font-weight: 600; }
 
+/* Keep chapter buttons inside the available player column. OpenAI-Codex_website01. */
 .film-chapters {
   display: grid;
   min-inline-size: 0;
-  grid-auto-columns: minmax(9rem, 12.5rem);
-  grid-auto-flow: column;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));
+  grid-auto-flow: row;
   gap: .6rem;
-  overflow-x: auto;
-  overscroll-behavior-inline: contain;
   padding: .2rem .2rem .45rem;
-  scrollbar-color: #527079 #0a1419;
 }
 
 .film-chapter {
@@ -385,7 +391,20 @@ main > #films > .wrap { height: auto; }
   grid-column: 1 / -1;
 }
 
-.film-downloads .btn { min-inline-size: 44px; min-block-size: 44px; overflow-wrap: anywhere; }
+.film-downloads .btn {
+  box-sizing: border-box;
+  min-inline-size: 44px;
+  min-block-size: 44px;
+  max-inline-size: 100%;
+  height: auto;
+  padding: .65rem .75rem;
+  line-height: 1.3;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: center;
+}
+
+.film-downloads .btn > span { display: block; min-inline-size: 0; max-inline-size: 100%; overflow-wrap: anywhere; }
 
 @media (max-width: 760px) {
   .film-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -401,8 +420,7 @@ main > #films > .wrap { height: auto; }
   .film-hero-toggle { max-inline-size: calc(100% - 2rem); font-size: .8125rem; }
   .film-player-heading { align-items: flex-start; }
   .film-close,
-  .film-retry,
-  .film-downloads .btn {
+  .film-retry {
     box-sizing: border-box;
     min-inline-size: 0;
     min-block-size: 44px;
@@ -415,26 +433,12 @@ main > #films > .wrap { height: auto; }
     text-align: center;
   }
   .film-close { flex: 0 1 auto; }
-  .film-close > span,
-  .film-downloads .btn > span {
+  .film-close > span {
     display: block;
     min-inline-size: 0;
     max-inline-size: 100%;
     overflow-wrap: anywhere;
   }
-  .film-speed-label,
-  .film-speed-label > span {
-    min-inline-size: 0;
-    max-inline-size: 100%;
-    overflow-wrap: anywhere;
-  }
-  .film-speed-label select {
-    box-sizing: border-box;
-    inline-size: 100%;
-    min-inline-size: 0;
-    max-inline-size: 100%;
-  }
-  .film-chapters { grid-auto-columns: minmax(11.25rem, 12.75rem); }
   .film-chapter { grid-template-columns: 2.4rem minmax(0, 1fr); gap: .4rem; padding: .35rem; }
   .film-chapter img { inline-size: 2.4rem; }
   .film-downloads { display: grid; grid-template-columns: minmax(0, 1fr); }
