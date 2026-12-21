@@ -6,6 +6,7 @@ settings paths, and provider transports with fail-closed test doubles.
 
 OpenAI-Codex
 OpenAI-Codex_SourceCode02
+OpenAI-Codex_SourceCode04
 """
 
 from __future__ import annotations
@@ -319,6 +320,279 @@ def _check_teach_viewport(root, selected_pages) -> None:
         restored_scroll = viewport.yview()
         _check(abs(restored_scroll[0] - original_scroll[0]) <= 0.01,
                "TEACH_VIEWPORT", "TEACH_SCROLL_POSITION_NOT_RESTORED")
+
+
+def _widget_top_left_visible(widget, viewport) -> bool:
+    left = widget.winfo_rootx()
+    top = widget.winfo_rooty()
+    parent = widget
+    while parent is not None:
+        if parent.winfo_ismapped() != 1:
+            return False
+        parent_left = parent.winfo_rootx()
+        parent_top = parent.winfo_rooty()
+        parent_right = parent_left + parent.winfo_width()
+        parent_bottom = parent_top + parent.winfo_height()
+        if not (parent_left <= left < parent_right
+                and parent_top <= top < parent_bottom):
+            return False
+        if parent is viewport:
+            return True
+        parent = parent.master
+    return False
+
+
+def _monitor_focus_target_visible(widget, viewport) -> bool:
+    if (widget.winfo_width() <= viewport.winfo_width()
+            and widget.winfo_height() <= viewport.winfo_height()):
+        return _widget_fully_visible(widget, viewport)
+    return _widget_top_left_visible(widget, viewport)
+
+
+def _place_monitor_scroll_edge(root, viewport, bounds, step_x, step_y,
+                               right, bottom, stage):
+    viewport_width = viewport.winfo_width()
+    viewport_height = viewport.winfo_height()
+    content_width = bounds[2] - bounds[0]
+    content_height = bounds[3] - bounds[1]
+    scroll_x = content_width > viewport_width + 1
+    scroll_y = content_height > viewport_height + 1
+    viewport.xview_moveto(1.0 if right and scroll_x else 0.0)
+    viewport.yview_moveto(1.0 if bottom and scroll_y else 0.0)
+    root.update_idletasks()
+    root.update()
+
+    view_left = viewport.canvasx(0)
+    view_top = viewport.canvasy(0)
+    if scroll_x:
+        actual_edge = view_left + viewport_width if right else view_left
+        expected_edge = bounds[2] if right else bounds[0]
+        _check(abs(actual_edge - expected_edge) <= step_x + 1,
+               stage, "HORIZONTAL_SCROLL_EDGE_NOT_REACHED")
+    if scroll_y:
+        actual_edge = view_top + viewport_height if bottom else view_top
+        expected_edge = bounds[3] if bottom else bounds[1]
+        _check(abs(actual_edge - expected_edge) <= step_y + 1,
+               stage, "VERTICAL_SCROLL_EDGE_NOT_REACHED")
+    return view_left, view_top
+
+
+def _check_monitor_keyboard_focus(root, selected_pages, state) -> None:
+    stage = "MONITOR_KEYBOARD_FOCUS"
+    original_geometry = root.geometry()
+    original_size = (root.winfo_width(), root.winfo_height())
+    original_maxsize = root.maxsize()
+    original_page = selected_pages()
+    _check(original_page == ("Game Monitor",),
+           stage, "MONITOR_PAGE_NOT_SELECTED")
+
+    monitor_page = _page_from_title(root, "Game Monitor")
+    confirmed_labels = _labels(monitor_page, "Confirmed label")
+    _check(len(confirmed_labels) == 1,
+           stage, "CONFIRMED_LABEL_NOT_UNIQUE")
+    record_row = confirmed_labels[0].master
+    entry_matches = [
+        widget for widget in _widgets(record_row)
+        if widget.master is record_row and widget.winfo_class() == "TEntry"
+    ]
+    _check(len(entry_matches) == 1,
+           stage, "CONFIRMED_LABEL_ENTRY_NOT_UNIQUE")
+    entry = entry_matches[0]
+
+    record_matches = _action_buttons(record_row, "Record shown example")
+    focus_matches = _action_buttons(record_row, "Focus preview")
+    _check(len(record_matches) == 1 and len(focus_matches) == 1,
+           stage, "KEYBOARD_RECORD_CONTROLS_NOT_UNIQUE")
+    record_button = record_matches[0]
+    focus_button = focus_matches[0]
+
+    preview_matches = []
+    for widget in _widgets(monitor_page):
+        if widget.winfo_class() != "Canvas":
+            continue
+        try:
+            requested_width = int(str(widget.cget("width")))
+            requested_height = int(str(widget.cget("height")))
+            takes_focus = str(widget.cget("takefocus")).strip().lower() in {"1", "true"}
+        except (TypeError, ValueError):
+            continue
+        if (requested_width, requested_height) == (720, 420) and takes_focus:
+            preview_matches.append(widget)
+    _check(len(preview_matches) == 1,
+           stage, "FOCUS_PREVIEW_CANVAS_NOT_UNIQUE")
+    preview_canvas = preview_matches[0]
+
+    viewport = _scroll_canvas_ancestor(entry, root)
+    _check(viewport is not None
+           and _scroll_canvas_ancestor(preview_canvas, root) is viewport,
+           stage, "MONITOR_CONTROLS_NOT_IN_ONE_SCROLL_VIEW")
+    root.update_idletasks()
+    _check(viewport.winfo_ismapped() == 1,
+           stage, "MONITOR_SCROLL_VIEW_NOT_MAPPED")
+    original_x = viewport.xview()
+    original_y = viewport.yview()
+    initial_entry_text = entry.get()
+
+    focus_script = preview_canvas.bind("<FocusIn>")
+    _check(isinstance(focus_script, str) and focus_script.count("if {") >= 2,
+           stage, "PREVIEW_FOCUS_HANDLER_REPLACED")
+    _check(bool(preview_canvas.bind("<FocusOut>")),
+           stage, "PREVIEW_FOCUS_OUT_HANDLER_MISSING")
+
+    test_maxsize = (max(original_maxsize[0], 1600),
+                    max(original_maxsize[1], 900))
+    focus_out_failed = False
+    active_focus_target = None
+    try:
+        root.maxsize(*test_maxsize)
+        for width, height in ((1180, 760), (1600, 900)):
+            root.geometry(f"{width}x{height}")
+            _check(_wait_for_client_geometry(root, width, height),
+                   stage, "CLIENT_GEOMETRY_NOT_APPLIED")
+            root.update_idletasks()
+            _check(selected_pages() == ("Game Monitor",),
+                   stage, "MONITOR_PAGE_CHANGED_DURING_RESIZE")
+            _check(entry.winfo_ismapped() == 1 and preview_canvas.winfo_ismapped() == 1,
+                   stage, "FOCUS_TARGET_NOT_MAPPED")
+            _check(str(record_button.cget("state")) == "disabled"
+                   and str(focus_button.cget("state")) == "disabled",
+                   stage, "UNAUTHORIZED_KEYBOARD_CONTROL_ENABLED")
+
+            bounds = viewport.bbox("all")
+            _check(bounds is not None and len(bounds) == 4,
+                   stage, "MONITOR_SCROLL_CONTENT_BOUNDS_MISSING")
+            viewport_width = viewport.winfo_width()
+            viewport_height = viewport.winfo_height()
+            content_width = bounds[2] - bounds[0]
+            content_height = bounds[3] - bounds[1]
+            _check(viewport_width > 0 and viewport_height > 0,
+                   stage, "MONITOR_SCROLL_VIEW_HAS_NO_SIZE")
+            _check(content_height > viewport_height + 1,
+                   stage, "MONITOR_VERTICAL_SCROLL_NOT_AVAILABLE")
+            try:
+                step_x = viewport.winfo_pixels(str(viewport.cget("xscrollincrement")))
+                step_y = viewport.winfo_pixels(str(viewport.cget("yscrollincrement")))
+            except (TypeError, ValueError):
+                step_x = 0
+                step_y = 0
+            _check(step_x > 0 and step_y > 0,
+                   stage, "MONITOR_SCROLL_INCREMENT_UNAVAILABLE")
+
+            horizontal_scrollable = content_width > viewport_width + 1
+            vertical_scrollable = content_height > viewport_height + 1
+            right_edges = (False, True) if horizontal_scrollable else (False,)
+            bottom_edges = (False, True) if vertical_scrollable else (False,)
+
+            for target, target_name in (
+                (entry, "ENTRY"),
+                (preview_canvas, "PREVIEW"),
+            ):
+                blocked_origin = None
+                for right in right_edges:
+                    for bottom in bottom_edges:
+                        origin = _place_monitor_scroll_edge(
+                            root, viewport, bounds, step_x, step_y,
+                            right, bottom, stage,
+                        )
+                        if not _monitor_focus_target_visible(target, viewport):
+                            blocked_origin = origin
+                            break
+                    if blocked_origin is not None:
+                        break
+                _check(blocked_origin is not None,
+                       stage, f"{target_name}_NOT_OCCLUDED_AT_ANY_EDGE")
+
+                try:
+                    active_focus_target = target
+                    target.event_generate("<FocusIn>", when="now")
+                    root.update_idletasks()
+                    root.update()
+                    _check(state["failure"] is None,
+                           stage, "FOCUS_IN_CALLBACK_ERROR")
+                    _check(selected_pages() == ("Game Monitor",),
+                           stage, "MONITOR_PAGE_CHANGED_DURING_FOCUS")
+                    _check(str(record_button.cget("state")) == "disabled"
+                           and str(focus_button.cget("state")) == "disabled",
+                           stage, "FOCUS_CHANGED_AUTHORIZATION_STATE")
+                    _check(entry.get() == initial_entry_text,
+                           stage, "FOCUS_CHANGED_CONFIRMED_LABEL")
+                    if target_name == "ENTRY":
+                        _check(_widget_fully_visible(entry, viewport),
+                               stage, "FOCUSED_ENTRY_NOT_FULLY_VISIBLE")
+                    elif (preview_canvas.winfo_width() <= viewport.winfo_width()
+                          and preview_canvas.winfo_height() <= viewport.winfo_height()):
+                        _check(_widget_fully_visible(preview_canvas, viewport),
+                               stage, "FOCUSED_PREVIEW_NOT_FULLY_VISIBLE")
+                    else:
+                        _check(_widget_top_left_visible(preview_canvas, viewport),
+                               stage, "FOCUSED_PREVIEW_ORIGIN_NOT_VISIBLE")
+
+                    focused_origin = (viewport.canvasx(0), viewport.canvasy(0))
+                    _check(max(abs(focused_origin[0] - blocked_origin[0]),
+                               abs(focused_origin[1] - blocked_origin[1])) >= 1,
+                           stage, "FOCUS_DID_NOT_MOVE_OCCLUDED_TARGET")
+                    stable_origin = focused_origin
+                    target.event_generate("<FocusIn>", when="now")
+                    root.update_idletasks()
+                    root.update()
+                    _check(state["failure"] is None,
+                           stage, "REPEATED_FOCUS_CALLBACK_ERROR")
+                    repeated_origin = (viewport.canvasx(0), viewport.canvasy(0))
+                    _check(max(abs(stable_origin[0] - repeated_origin[0]),
+                               abs(stable_origin[1] - repeated_origin[1])) <= 1,
+                           stage, "REPEATED_FOCUS_MOVED_VISIBLE_TARGET")
+                finally:
+                    try:
+                        target.event_generate("<FocusOut>", when="now")
+                        root.update_idletasks()
+                        root.update()
+                    except Exception:
+                        focus_out_failed = True
+                    if state["failure"] is not None:
+                        focus_out_failed = True
+                    active_focus_target = None
+
+                _check(state["failure"] is None,
+                       stage, "FOCUS_OUT_CALLBACK_ERROR")
+    finally:
+        if active_focus_target is not None:
+            try:
+                if active_focus_target.winfo_exists():
+                    active_focus_target.event_generate("<FocusOut>", when="now")
+                root.update_idletasks()
+                root.update()
+            except Exception:
+                focus_out_failed = True
+        root.maxsize(*test_maxsize)
+        root.geometry(original_geometry)
+        _wait_for_client_geometry(root, *original_size)
+        root.maxsize(*original_maxsize)
+        _wait_for_client_geometry(root, *original_size)
+        viewport.xview_moveto(original_x[0])
+        viewport.yview_moveto(original_y[0])
+        root.update_idletasks()
+        root.update()
+
+    _check(not focus_out_failed, stage, "SYNTHETIC_FOCUS_OUT_FAILED")
+    _check((root.winfo_width(), root.winfo_height()) == original_size,
+           stage, "CLIENT_GEOMETRY_NOT_RESTORED")
+    _check(root.maxsize() == original_maxsize,
+           stage, "WINDOW_MAXSIZE_NOT_RESTORED")
+    _check(selected_pages() == original_page == ("Game Monitor",),
+           stage, "MONITOR_PAGE_NOT_RESTORED")
+    _check(entry.get() == initial_entry_text,
+           stage, "CONFIRMED_LABEL_NOT_RESTORED")
+    restored_x = viewport.xview()
+    restored_y = viewport.yview()
+    _check(abs(restored_x[0] - original_x[0]) <= 0.01
+           and abs(restored_y[0] - original_y[0]) <= 0.01,
+           stage, "MONITOR_SCROLL_POSITION_NOT_RESTORED")
+    _check(str(record_button.cget("state")) == "disabled"
+           and str(focus_button.cget("state")) == "disabled",
+           stage, "UNAUTHORIZED_KEYBOARD_CONTROL_ENABLED")
+
+
+# OpenAI-Codex_SourceCode04
 
 
 def _grid_child(parent, widget_class: str, row: int, column: int):
@@ -733,6 +1007,8 @@ def _run_ui(runner_temp: Path, source_root: Path) -> int:
                                "MONITOR_ACTIONS", "MOUSE_ACTION_NOT_UNIQUE")
                         _check(str(action_matches[0].cget("state")) == "disabled",
                                "MONITOR_ACTIONS", "MOUSE_ACTION_ENABLED_WITHOUT_SCOPE")
+
+                    _check_monitor_keyboard_focus(root, selected_pages, state)
 
                 if label == "AI assist":
                     ai_page = _page_from_title(root, "AI assist")

@@ -37,6 +37,8 @@ class MouseExampleCallbackTests(unittest.TestCase):
             "visual_alignment_scope",
             "bind_visual_alignment_frame",
             "_visual_keyboard_value",
+            "visual_keyboard_focus_is_ready",
+            "focus_visual_keyboard_preview",
             "visual_key_press",
             "update_mouse_record_controls",
             "clear_mouse_record_evidence",
@@ -48,7 +50,17 @@ class MouseExampleCallbackTests(unittest.TestCase):
             if isinstance(node, ast.FunctionDef) and node.name in names
         }
         self.assertEqual(set(callbacks), set(names))
-        module = ast.Module(body=[callbacks[name] for name in names], type_ignores=[])
+        def standalone(name):
+            node = callbacks[name]
+            node.body = [
+                ast.copy_location(ast.Global(names=child.names), child)
+                if isinstance(child, ast.Nonlocal) else child
+                for child in node.body
+            ]
+            return node
+
+        module = ast.fix_missing_locations(ast.Module(
+            body=[standalone(name) for name in names], type_ignores=[]))
         exec(compile(module, "<synthetic mouse teaching callbacks>", "exec"), state)
         return main
 
@@ -70,7 +82,7 @@ class MouseExampleCallbackTests(unittest.TestCase):
                 continue
             if (row_name == "visual_mouse_record_row"
                     or (row_name == "visual_toolbar_record_row"
-                        and text_node.value == "Record shown example")):
+                        and text_node.value in ("Record shown example", "Focus preview"))):
                 expression = ast.Expression(body=copy.deepcopy(command_node))
                 ast.fix_missing_locations(expression)
                 commands[text_node.value] = eval(
@@ -78,13 +90,14 @@ class MouseExampleCallbackTests(unittest.TestCase):
                 )
         return commands
 
-    def _fixture(self, *, source="mouse", scope_mode="selected_window", bind_frame=True):
+    def _fixture(self, *, source="mouse", scope_mode="selected_window", bind_frame=True, selected_inputs=None):
+        selected_inputs = (source,) if selected_inputs is None else tuple(selected_inputs)
         project = VisualTeachingProject()
         project.select_region((80, 60), (4, 4, 76, 56))
         project.start(
             scope_mode=scope_mode,
             source_generation=1,
-            selected_inputs=(source,),
+            selected_inputs=selected_inputs,
             scope_authorized=True,
             explicit_teach_consent=True,
             focused=True,
@@ -107,7 +120,7 @@ class MouseExampleCallbackTests(unittest.TestCase):
             generation=1,
             mode=scope_mode,
             selection=project.region_selection,
-            inputs=frozenset((source,)),
+            inputs=frozenset(selected_inputs),
             target_identity=id(None),
             source_rect=(0, 0, 80, 60),
             source_size=(80, 60),
@@ -125,11 +138,17 @@ class MouseExampleCallbackTests(unittest.TestCase):
         self.addCleanup(frame.close)
         consent = [True]
         selected_source = [source]
-        enabled_sources = [frozenset((source,))]
+        enabled_sources = [frozenset(selected_inputs)]
         scope_current = [True]
         buttons = {name: Mock() for name in ("Left", "Stop 0", "Right")}
         record_button = Mock()
+        keyboard_focus_button = Mock()
+        focus_target = [None]
+        canvas = Mock()
+        canvas.focus_set.side_effect = lambda: focus_target.__setitem__(0, canvas)
+        root = SimpleNamespace(focus_get=lambda: focus_target[0])
         status = Mock()
+        visual_project_status = SimpleNamespace(set=Mock())
         stop_visual_teaching = Mock()
         state = dict(
             visual_project=project,
@@ -142,9 +161,13 @@ class MouseExampleCallbackTests(unittest.TestCase):
             visual_frame_ledger=None,
             visual_region_frame_id=(1 if scope_mode == "one_shot_region" else None),
             visual_record_button=record_button,
+            visual_keyboard_focus_button=keyboard_focus_button,
+            visual_project_status=visual_project_status,
             visual_keyboard_focus=True,
             visual_pressed_keys=set(),
             active_page="monitor",
+            canvas=canvas,
+            root=root,
             visual_teach_consent=SimpleNamespace(get=lambda: consent[0]),
             vision_masks=(),
             visual_label_text=SimpleNamespace(get=lambda: "confirmed target"),
@@ -188,6 +211,8 @@ class MouseExampleCallbackTests(unittest.TestCase):
             scope_current=scope_current,
             buttons=buttons,
             record_button=record_button,
+            keyboard_focus_button=keyboard_focus_button,
+            canvas=canvas,
             stop_visual_teaching=stop_visual_teaching,
             commands=self._button_commands(main, state),
         )
@@ -197,7 +222,9 @@ class MouseExampleCallbackTests(unittest.TestCase):
         for label, action in expected.items():
             with self.subTest(label=label):
                 fixture = self._fixture()
-                self.assertEqual(set(fixture.commands), set(expected) | {"Record shown example"})
+                self.assertEqual(
+                    set(fixture.commands), set(expected) | {"Record shown example", "Focus preview"},
+                )
                 fixture.state["update_mouse_record_controls"]()
                 self.assertEqual(
                     fixture.record_button.configure.call_args.kwargs["state"], "normal",
@@ -381,6 +408,55 @@ class MouseExampleCallbackTests(unittest.TestCase):
         self.assertEqual(
             stale_one_shot.record_button.configure.call_args.kwargs["state"], "disabled",
         )
+
+    def test_keyboard_focus_and_mouse_controls_are_mutually_exclusive_in_mixed_mode(self):
+        selected_inputs = ("keyboard", "mouse")
+        mouse = self._fixture(source="mouse", selected_inputs=selected_inputs)
+        self.assertIsNotNone(mouse.state["visual_alignment_scope"]())
+        mouse.state["update_mouse_record_controls"]()
+        self.assertEqual(
+            mouse.keyboard_focus_button.configure.call_args.kwargs["state"], "disabled",
+        )
+        self.assertEqual(mouse.record_button.configure.call_args.kwargs["state"], "normal")
+        self.assertEqual(set(mouse.buttons), {"Left", "Stop 0", "Right"})
+        for button in mouse.buttons.values():
+            self.assertEqual(button.configure.call_args.kwargs["state"], "normal")
+        self.assertIn("Focus preview", mouse.commands)
+
+        keyboard = self._fixture(source="keyboard", selected_inputs=selected_inputs)
+        self.assertIsNotNone(keyboard.state["visual_alignment_scope"]())
+        keyboard.state["visual_keyboard_focus"] = False
+        keyboard.state["update_mouse_record_controls"]()
+        self.assertEqual(
+            keyboard.keyboard_focus_button.configure.call_args.kwargs["state"], "normal",
+        )
+        self.assertEqual(keyboard.record_button.configure.call_args.kwargs["state"], "normal")
+        for button in keyboard.buttons.values():
+            self.assertEqual(button.configure.call_args.kwargs["state"], "disabled")
+        self.assertIn("Focus preview", keyboard.commands)
+
+        for invalid_state in ("revoked", "stale-frame", "stale-one-shot"):
+            with self.subTest(invalid_state=invalid_state):
+                stale = self._fixture(
+                    source="keyboard",
+                    scope_mode=("one_shot_region" if invalid_state == "stale-one-shot"
+                                else "selected_window"),
+                    selected_inputs=selected_inputs,
+                )
+                stale.state["update_mouse_record_controls"]()
+                self.assertEqual(
+                    stale.keyboard_focus_button.configure.call_args.kwargs["state"], "normal",
+                )
+                if invalid_state == "revoked":
+                    stale.consent[0] = False
+                elif invalid_state == "stale-frame":
+                    stale.state["visual_frame_id"] = 2
+                else:
+                    stale.state["visual_region_frame_id"] = 2
+                stale.state["update_mouse_record_controls"]()
+                self.assertEqual(
+                    stale.keyboard_focus_button.configure.call_args.kwargs["state"], "disabled",
+                )
 
     def test_in_place_frame_change_after_scope_check_never_marks_or_records_new_frame(self):
         fixture = self._fixture()

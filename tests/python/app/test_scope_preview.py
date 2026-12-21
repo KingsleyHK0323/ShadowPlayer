@@ -9179,6 +9179,296 @@ class OneDirectionActionCallbackTests(unittest.TestCase):
                 self.assertEqual(dialog_calls[0]["default"], messagebox.CANCEL)
 
 
+# Keyboard_07 callback regressions. OpenAI-Codex_SourceCode02.
+class VisualKeyboardInputCallbackTests(unittest.TestCase):
+    """Exercise Game Monitor keyboard callbacks with real alignment and synthetic frames."""
+
+    def _fixture(self, *, scope_mode="one_shot_region"):
+        import math
+        from shadowplayer_worker.teaching.visual_teaching_session import validate_confirmed_label
+
+        names = (
+            "clear_visual_alignment", "begin_visual_alignment",
+            "visual_alignment_scope", "bind_visual_alignment_frame",
+            "_visual_keyboard_value", "visual_key_press", "visual_key_release",
+            "visual_canvas_focus_in", "visual_canvas_focus_out",
+            "visual_keyboard_focus_is_ready", "focus_visual_keyboard_preview",
+            "update_mouse_record_controls",
+            "capture_visual_example",
+        )
+        tree = ast.parse(inspect.getsource(scope_module.main))
+        main = next(
+            node for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name == "main"
+        )
+        callbacks = {
+            node.name: node for node in ast.walk(main)
+            if isinstance(node, ast.FunctionDef) and node.name in names
+        }
+        self.assertEqual(set(callbacks), set(names))
+
+        class LiftNonlocals(ast.NodeTransformer):
+            def visit_Nonlocal(self, node):
+                return ast.copy_location(ast.Global(names=list(node.names)), node)
+
+        module = ast.Module(
+            body=[callbacks[name] for name in names], type_ignores=[],
+        )
+        module = LiftNonlocals().visit(module)
+        ast.fix_missing_locations(module)
+
+        project = VisualTeachingProject()
+        project.select_region((80, 60), (4, 4, 76, 56))
+        project.start(
+            scope_mode=scope_mode, source_generation=1,
+            selected_inputs=("keyboard",), scope_authorized=True,
+            explicit_teach_consent=True, focused=True,
+        )
+        clock = [1.001]
+        consent = [True]
+        current = [True]
+
+        class FakeButton:
+            def __init__(self):
+                self.state = "disabled"
+                self.calls = []
+
+            def configure(self, **values):
+                self.calls.append(dict(values))
+                if "state" in values:
+                    self.state = values["state"]
+
+            def cget(self, name):
+                if name == "state":
+                    return self.state
+                raise AssertionError("Unexpected button option")
+
+        class FakeRoot:
+            def __init__(self):
+                self.focused = None
+
+            def focus_get(self):
+                return self.focused
+
+        class FakeCanvas:
+            def __init__(self, root):
+                self.root = root
+                self.focus_calls = 0
+
+            def focus_set(self):
+                self.focus_calls += 1
+                self.root.focused = self
+
+        root = FakeRoot()
+        canvas = FakeCanvas(root)
+        focus_button = FakeButton()
+        frame = Image.new("RGB", (80, 60), "blue")
+        frame.putdata([
+            (240, 210, 150) if (x // 8 + y // 8) % 2 else (20, 35, 60)
+            for y in range(60) for x in range(80)
+        ])
+        self.addCleanup(frame.close)
+        state = dict(
+            visual_project=project, visual_alignment_context=None,
+            visual_scope_generation=1, visual_scope_mode=scope_mode,
+            visual_scope_time_origin=1.0, visual_frame_id=1,
+            visual_frame_captured_at_ms=10,
+            visual_frame_ledger=None,
+            visual_region_frame_id=(1 if scope_mode == "one_shot_region" else None),
+            visual_keyboard_focus=False, visual_pressed_keys=set(),
+            active_page="monitor",
+            visual_teach_consent=SimpleNamespace(get=lambda: consent[0]),
+            vision_masks=(), visual_label_text=SimpleNamespace(get=lambda: "keyboard target"),
+            frame=frame, target=None, source_rect=(0, 0, 80, 60),
+            source_size=(80, 60), canvas=canvas, root=root, tk=SimpleNamespace(TclError=RuntimeError),
+            visual_keyboard_focus_button=focus_button,
+            visual_record_button=FakeButton(),
+            visual_mouse_left_button=FakeButton(),
+            visual_mouse_stop_button=FakeButton(),
+            visual_mouse_right_button=FakeButton(),
+            visual_project_status=Mock(), visual_region_status=Mock(), status=Mock(),
+            visual_controller_session=None,
+            _visual_enabled_sources=lambda: frozenset(("keyboard",)),
+            _visual_action_source_token=lambda: "keyboard",
+            _visual_scope_is_current=lambda: current[0],
+            _visual_scope_or_clear=lambda **_kwargs: current[0],
+            monotonic=lambda: clock[0], isfinite=math.isfinite,
+            relative_capture_milliseconds=scope_module.relative_capture_milliseconds,
+            _contains_configured_secret=lambda *_args: False,
+            current_configured_secrets=lambda: (),
+            validate_confirmed_label=validate_confirmed_label,
+            stop_active_teach_supplement=lambda *_args: True,
+            stop_visual_teaching=Mock(), clear_visual_prediction=Mock(),
+            invalidate_teach_round_state=Mock(), render_visual_examples=Mock(),
+        )
+        exec(compile(module, "<synthetic Game Monitor keyboard callbacks>", "exec"), state)
+        for callback_name in names:
+            self.assertTrue(callable(state[callback_name]), callback_name)
+        fixture = SimpleNamespace(
+            project=project, state=state, callbacks={name: state[name] for name in names},
+            clock=clock, consent=consent, current=current, canvas=canvas,
+            focus_button=focus_button,
+        )
+        self.assertTrue(fixture.callbacks["begin_visual_alignment"]("keyboard"))
+        self.assertTrue(fixture.callbacks["bind_visual_alignment_frame"]())
+        return fixture
+
+    @staticmethod
+    def _key(name):
+        return SimpleNamespace(keysym=name)
+
+    def _advance_frame(self, fixture, frame_id):
+        frame = Image.new("RGB", (80, 60), "blue")
+        frame.putdata([
+            (240, 210, 150) if (x // 8 + y // 8) % 2 else (20, 35, 60)
+            for y in range(60) for x in range(80)
+        ])
+        self.addCleanup(frame.close)
+        fixture.state["frame"] = frame
+        fixture.state["visual_frame_id"] = frame_id
+        fixture.state["visual_frame_captured_at_ms"] = frame_id * 10
+        fixture.clock[0] = 1.0 + frame_id / 100.0
+        self.assertTrue(fixture.callbacks["bind_visual_alignment_frame"]())
+
+    def test_non_direction_release_preserves_mark_but_direction_release_clears_it(self):
+        preserved = self._fixture()
+        preserved.callbacks["visual_canvas_focus_in"]()
+        preserved.callbacks["visual_key_press"](self._key("Right"))
+        preserved.callbacks["visual_key_release"](self._key("Shift_L"))
+        preserved.callbacks["visual_key_press"](self._key("Return"))
+        self.assertEqual(len(preserved.project.examples), 1)
+        self.assertEqual(
+            (preserved.project.examples[0].action,
+             preserved.project.examples[0].input_source),
+            (1.0, "keyboard"),
+        )
+
+        released = self._fixture()
+        released.callbacks["visual_canvas_focus_in"]()
+        released.callbacks["visual_key_press"](self._key("Left"))
+        released.callbacks["visual_key_release"](self._key("Left"))
+        released.callbacks["visual_key_press"](self._key("Return"))
+        self.assertEqual(len(released.project.examples), 1)
+        self.assertIsNone(released.project.examples[0].action)
+        self.assertEqual(released.project.examples[0].input_source, "no_action")
+
+    def test_ascii_ad_case_changes_and_neutral_zero_are_recorded_exactly(self):
+        for key, expected in (("a", -1.0), ("A", -1.0), ("d", 1.0), ("D", 1.0)):
+            with self.subTest(key=key):
+                fixture = self._fixture()
+                fixture.callbacks["visual_canvas_focus_in"]()
+                fixture.callbacks["visual_key_press"](self._key(key))
+                fixture.callbacks["visual_key_press"](self._key("Return"))
+                self.assertEqual(len(fixture.project.examples), 1)
+                row = fixture.project.examples[0]
+                self.assertEqual((row.action, row.input_source), (expected, "keyboard"))
+                self.assertIs(type(row.action), float)
+
+        for pressed_key, released_key in (("A", "a"), ("a", "A"),
+                                          ("D", "d"), ("d", "D")):
+            with self.subTest(pressed_key=pressed_key, released_key=released_key):
+                case_changed = self._fixture()
+                case_changed.callbacks["visual_canvas_focus_in"]()
+                case_changed.callbacks["visual_key_press"](self._key(pressed_key))
+                case_changed.callbacks["visual_key_release"](self._key(released_key))
+                case_changed.callbacks["visual_key_press"](self._key("Return"))
+                self.assertEqual(len(case_changed.project.examples), 1)
+                self.assertIsNone(case_changed.project.examples[0].action)
+                self.assertEqual(case_changed.project.examples[0].input_source, "no_action")
+
+        neutral = self._fixture()
+        neutral.callbacks["visual_canvas_focus_in"]()
+        neutral.callbacks["visual_key_press"](self._key("space"))
+        neutral.callbacks["visual_key_press"](self._key("Return"))
+        self.assertEqual(len(neutral.project.examples), 1)
+        self.assertEqual((neutral.project.examples[0].action,
+                          neutral.project.examples[0].input_source), (0.0, "keyboard"))
+        self.assertIs(type(neutral.project.examples[0].action), float)
+
+    def test_enter_autorepeat_and_overlapping_aliases_record_once_until_all_released(self):
+        fixture = self._fixture(scope_mode="selected_window")
+        fixture.callbacks["visual_canvas_focus_in"]()
+        fixture.callbacks["visual_key_press"](self._key("Return"))
+        self.assertEqual(len(fixture.project.examples), 1)
+        self.assertEqual(fixture.state["visual_project_status"].set.call_count, 1)
+
+        self._advance_frame(fixture, 2)
+        self.assertEqual(fixture.state["visual_project_status"].set.call_count, 1)
+        fixture.callbacks["visual_key_press"](self._key("Return"))
+        fixture.callbacks["visual_key_press"](self._key("KP_Enter"))
+        self.assertEqual(len(fixture.project.examples), 1)
+        self.assertEqual(fixture.state["visual_project_status"].set.call_count, 1)
+
+        fixture.callbacks["visual_key_release"](self._key("Return"))
+        self._advance_frame(fixture, 3)
+        fixture.callbacks["visual_key_press"](self._key("KP_Enter"))
+        self.assertEqual(len(fixture.project.examples), 1)
+        self.assertEqual(fixture.state["visual_project_status"].set.call_count, 1)
+
+        fixture.callbacks["visual_key_release"](self._key("KP_Enter"))
+        self._advance_frame(fixture, 4)
+        fixture.callbacks["visual_key_press"](self._key("KP_Enter"))
+        self.assertEqual(len(fixture.project.examples), 2)
+        self.assertEqual(fixture.state["visual_project_status"].set.call_count, 2)
+        self.assertEqual(
+            tuple(row.input_source for row in fixture.project.examples),
+            ("no_action", "no_action"),
+        )
+
+    def test_focus_button_requires_current_consent_and_focus_loss_clears_pending_input(self):
+        valid = self._fixture(scope_mode="selected_window")
+        valid.callbacks["update_mouse_record_controls"]()
+        self.assertEqual(valid.focus_button.state, "normal")
+        valid.callbacks["focus_visual_keyboard_preview"]()
+        self.assertEqual(valid.canvas.focus_calls, 1)
+        self.assertTrue(valid.state["visual_keyboard_focus"])
+        self.assertEqual(valid.state["visual_pressed_keys"], set())
+        self.assertEqual(len(valid.project.examples), 0)
+        valid.callbacks["visual_canvas_focus_in"]()
+        self.assertTrue(valid.state["visual_keyboard_focus"])
+        valid.callbacks["visual_key_press"](self._key("Right"))
+        valid.callbacks["visual_canvas_focus_out"]()
+        self.assertFalse(valid.state["visual_keyboard_focus"])
+        self.assertEqual(valid.state["visual_pressed_keys"], set())
+        valid.callbacks["visual_key_press"](self._key("Return"))
+        self.assertEqual(len(valid.project.examples), 0)
+        valid.callbacks["visual_canvas_focus_in"]()
+        valid.callbacks["visual_key_press"](self._key("Return"))
+        self.assertEqual(len(valid.project.examples), 1)
+        self.assertEqual(
+            valid.state["visual_project_status"].set.call_args.args[0],
+            "Keyboard recording active · 1 reviewed example(s) retained. "
+            "Choose Record shown example or press Enter in the focused preview.",
+        )
+        self.assertIsNone(valid.project.examples[0].action)
+        self.assertEqual(valid.project.examples[0].input_source, "no_action")
+
+        refused = self._fixture(scope_mode="selected_window")
+        def deny_focus():
+            refused.canvas.focus_calls += 1
+            refused.state["root"].focused = object()
+        refused.canvas.focus_set = deny_focus
+        self.assertFalse(refused.callbacks["focus_visual_keyboard_preview"]())
+        self.assertFalse(refused.state["visual_keyboard_focus"])
+        self.assertEqual(refused.canvas.focus_calls, 1)
+        self.assertEqual(len(refused.project.examples), 0)
+        stale = self._fixture()
+        stale.current[0] = False
+        stale.callbacks["update_mouse_record_controls"]()
+        self.assertEqual(stale.focus_button.state, "disabled")
+        stale.callbacks["focus_visual_keyboard_preview"]()
+        self.assertEqual(stale.canvas.focus_calls, 0)
+        self.assertEqual(len(stale.project.examples), 0)
+
+        revoked = self._fixture()
+        revoked.consent[0] = False
+        revoked.callbacks["update_mouse_record_controls"]()
+        self.assertEqual(revoked.focus_button.state, "disabled")
+        revoked.callbacks["focus_visual_keyboard_preview"]()
+        revoked.callbacks["visual_key_press"](self._key("Right"))
+        self.assertEqual(revoked.canvas.focus_calls, 0)
+        self.assertEqual(len(revoked.project.examples), 0)
+
 class HistoricalPreSendFailureClassificationTests(unittest.TestCase):
     def test_stale_worker_preflight_has_its_own_failure_code(self):
         tree = ast.parse(inspect.getsource(scope_module))

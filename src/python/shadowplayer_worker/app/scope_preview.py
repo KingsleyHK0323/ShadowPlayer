@@ -5156,6 +5156,7 @@ def main(argv=None, *, _dpi_context_active=False):
         entry for entry in saved_preferences["recent_projects"] if Path(entry["path"]).is_file()
     ]
     active_page = None
+    monitor_focus_scroll_active = False
 
     app_shell = ttk.Frame(root, style="Shell.TFrame")
     app_shell.pack(fill="both", expand=True)
@@ -5748,6 +5749,18 @@ def main(argv=None, *, _dpi_context_active=False):
         command=lambda: capture_visual_example(),
     )
     visual_record_button.pack(side="left", padx=2)
+    visual_keyboard_focus_button = ttk.Button(
+        visual_toolbar_record_row, text="Focus preview", width=14, state="disabled",
+        command=lambda: focus_visual_keyboard_preview(),
+    )
+    visual_keyboard_focus_button.pack(side="left", padx=2)
+    visual_keyboard_focus_hint_label = ttk.Label(
+        visual_toolbar_second,
+        text=("Hold Left or A for left, Right or D for right, or Space or Down for neutral. "
+              "Press Enter once per example."),
+        wraplength=640, justify="left", style="Muted.TLabel",
+    )
+    visual_keyboard_focus_hint_label.pack(anchor="w", fill="x", padx=(4, 4), pady=(2, 0))
     visual_mouse_record_row = ttk.Frame(visual_toolbar_second, style="Raised.TFrame")
     visual_mouse_record_row.pack(fill="x", pady=(3, 0))
     ttk.Label(visual_mouse_record_row, text="Record mouse example").pack(side="left", padx=(2, 5))
@@ -12542,6 +12555,7 @@ def main(argv=None, *, _dpi_context_active=False):
                 "Action source changed. Select the region and consent again before teaching."
             )
             status.set("Action source changed; teaching stopped and pending actions were cleared.")
+        update_mouse_record_controls()
 
     def visual_consent_changed():
         if not visual_teach_consent.get():
@@ -12686,9 +12700,18 @@ def main(argv=None, *, _dpi_context_active=False):
             return None
         key = getattr(event, "keysym", "")
         if key in ("Return", "KP_Enter"):
-            if visual_teach_consent.get() and _visual_scope_or_clear(require_region=True):
+            if key in visual_pressed_keys:
+                return "break"
+            enter_was_down = bool(visual_pressed_keys.intersection(("Return", "KP_Enter")))
+            visual_pressed_keys.add(key)
+            if (not enter_was_down and visual_teach_consent.get()
+                    and _visual_scope_or_clear(require_region=True)):
                 capture_visual_example()
             return "break"
+        if key == "A":
+            key = "a"
+        elif key == "D":
+            key = "d"
         if key not in ("Left", "Right", "a", "d", "space", "Down"):
             return None
         if key in visual_pressed_keys:
@@ -12718,10 +12741,17 @@ def main(argv=None, *, _dpi_context_active=False):
 
     def visual_key_release(event):
         key = getattr(event, "keysym", "")
+        if key == "A":
+            key = "a"
+        elif key == "D":
+            key = "d"
+        was_pressed = key in visual_pressed_keys
         visual_pressed_keys.discard(key)
         context = visual_alignment_context
         scope = visual_alignment_scope()
-        if context is not None and scope is not None and context["source"] == "keyboard":
+        if (was_pressed and key in ("Left", "Right", "a", "d", "space", "Down")
+                and context is not None and scope is not None
+                and context["source"] == "keyboard"):
             if visual_scope_mode == "one_shot_region":
                 visual_project.action_alignment.clear_input_evidence(context["ticket"])
             else:
@@ -12746,6 +12776,173 @@ def main(argv=None, *, _dpi_context_active=False):
             visual_project.action_alignment.clear_input_evidence(context["ticket"])
             status.set("Keyboard focus left the preview. The pending keyboard action was cleared.")
         clear_visual_prediction("No current visual prediction. Focus the authorized preview to continue.")
+
+    def visual_keyboard_focus_is_ready():
+        context = visual_alignment_context
+        try:
+            enabled_sources = _visual_enabled_sources()
+            return (
+                active_page == "monitor"
+                and visual_teach_consent.get() is True
+                and visual_project.recorder.state == "recording"
+                and _visual_action_source_token() == "keyboard"
+                and "keyboard" in enabled_sources
+                and context is not None
+                and context["source"] == "keyboard"
+                and context["frame_id"] == visual_frame_id
+                and frame is not None
+                and visual_frame_captured_at_ms is not None
+                and (visual_scope_mode != "one_shot_region"
+                     or visual_region_frame_id == visual_frame_id)
+                and visual_alignment_scope() is not None
+            )
+        except Exception:
+            return False
+
+    def focus_visual_keyboard_preview():
+        nonlocal visual_keyboard_focus
+        if not visual_keyboard_focus_is_ready():
+            update_mouse_record_controls()
+            status.set(
+                "Keyboard recording needs a current frame, consent and an active teaching region."
+            )
+            return False
+        context = visual_alignment_context
+        expected_frame = frame
+        expected_frame_id = visual_frame_id
+        expected_generation = visual_scope_generation
+        try:
+            canvas.focus_set()
+            focused = root.focus_get() is canvas
+        except tk.TclError:
+            focused = False
+        if (not focused or context is not visual_alignment_context
+                or frame is not expected_frame or visual_frame_id != expected_frame_id
+                or visual_scope_generation != expected_generation
+                or not visual_keyboard_focus_is_ready()):
+            visual_keyboard_focus = False
+            update_mouse_record_controls()
+            status.set(
+                "Keyboard recording needs a current frame, consent and an active teaching region."
+            )
+            return False
+        visual_keyboard_focus = True
+        status.set(
+            "Hold Left or A for left, Right or D for right, or Space or Down for neutral. "
+            "Press Enter once per example."
+        )
+        return True
+
+    def reveal_monitor_keyboard_focus(event=None):
+        nonlocal monitor_focus_scroll_active
+        if monitor_focus_scroll_active or active_page != "monitor":
+            return
+        widget = getattr(event, "widget", None)
+        if widget not in (visual_label_entry, visual_keyboard_focus_button, canvas):
+            return
+        try:
+            if (not monitor_scroll_canvas.winfo_exists()
+                    or not monitor_scroll_canvas.winfo_ismapped()
+                    or not widget.winfo_exists() or not widget.winfo_ismapped()):
+                return
+            viewport_width = monitor_scroll_canvas.winfo_width()
+            viewport_height = monitor_scroll_canvas.winfo_height()
+            bounds = monitor_scroll_canvas.bbox("all")
+            if (bounds is None or viewport_width <= 1 or viewport_height <= 1
+                    or len(bounds) != 4):
+                return
+            region_left, region_top, region_right, region_bottom = bounds
+            viewport_root_x = monitor_scroll_canvas.winfo_rootx()
+            viewport_root_y = monitor_scroll_canvas.winfo_rooty()
+            target_left = monitor_scroll_canvas.canvasx(
+                widget.winfo_rootx() - viewport_root_x,
+            )
+            target_top = monitor_scroll_canvas.canvasy(
+                widget.winfo_rooty() - viewport_root_y,
+            )
+            if widget is canvas:
+                target_width = max(1, photo.width()) if photo is not None else max(1, widget.winfo_width())
+                target_height = max(1, photo.height()) if photo is not None else max(1, widget.winfo_height())
+            else:
+                target_width = max(1, widget.winfo_width())
+                target_height = max(1, widget.winfo_height())
+            target_right = target_left + target_width
+            target_bottom = target_top + target_height
+            view_left = monitor_scroll_canvas.canvasx(0)
+            view_top = monitor_scroll_canvas.canvasy(0)
+            view_right = monitor_scroll_canvas.canvasx(viewport_width)
+            view_bottom = monitor_scroll_canvas.canvasy(viewport_height)
+
+            def scroll_increment(option):
+                try:
+                    pixels = monitor_scroll_canvas.winfo_pixels(
+                        str(monitor_scroll_canvas.cget(option)),
+                    )
+                except (tk.TclError, TypeError, ValueError):
+                    pixels = 24
+                return pixels if pixels > 0 else 24
+
+            def move_axis(start, end, visible_start, visible_end, region_start,
+                    region_end, viewport_size, increment, option, move_view):
+                if start >= visible_start and end <= visible_end:
+                    return
+                target_size = end - start
+                max_start = max(region_start, region_end - viewport_size)
+                exact_move = False
+                if target_size > viewport_size:
+                    grid_steps = max(0, int((start - region_start) // increment))
+                    desired_start = region_start + grid_steps * increment
+                else:
+                    fit_min = max(region_start, end - viewport_size)
+                    fit_max = min(start, max_start)
+                    margin = min(increment, max(0, (viewport_size - target_size) // 2))
+                    if start < visible_start:
+                        preferred_start = start - margin
+                    else:
+                        preferred_start = end - viewport_size + margin
+                    preferred_start = min(max(fit_min, preferred_start), fit_max)
+                    first_grid = int((fit_min - region_start) / increment)
+                    if region_start + first_grid * increment < fit_min:
+                        first_grid += 1
+                    last_grid = int((fit_max - region_start) / increment)
+                    if first_grid <= last_grid:
+                        preferred_grid = int((preferred_start - region_start) / increment + 0.5)
+                        grid_steps = min(max(preferred_grid, first_grid), last_grid)
+                        desired_start = region_start + grid_steps * increment
+                    else:
+                        desired_start = preferred_start
+                        exact_move = True
+                desired_start = min(max(region_start, desired_start), max_start)
+                region_size = region_end - region_start
+                if region_size <= 0 or abs(desired_start - visible_start) < 1:
+                    return
+                fraction = (desired_start - region_start) / region_size
+                if exact_move:
+                    original_increment = str(monitor_scroll_canvas.cget(option))
+                    monitor_scroll_canvas.configure(**{option: 1})
+                    try:
+                        move_view(fraction)
+                    finally:
+                        monitor_scroll_canvas.configure(**{option: original_increment})
+                else:
+                    move_view(fraction)
+
+            monitor_focus_scroll_active = True
+            try:
+                move_axis(
+                    target_left, target_right, view_left, view_right,
+                    region_left, region_right, viewport_width, scroll_increment("xscrollincrement"),
+                    "xscrollincrement", monitor_scroll_canvas.xview_moveto,
+                )
+                move_axis(
+                    target_top, target_bottom, view_top, view_bottom,
+                    region_top, region_bottom, viewport_height, scroll_increment("yscrollincrement"),
+                    "yscrollincrement", monitor_scroll_canvas.yview_moveto,
+                )
+            finally:
+                monitor_focus_scroll_active = False
+        except (AttributeError, OverflowError, tk.TclError, TypeError, ValueError):
+            monitor_focus_scroll_active = False
 
     def set_visual_action(action, source):
         context = visual_alignment_context
@@ -12954,10 +13151,16 @@ def main(argv=None, *, _dpi_context_active=False):
             "Visual teaching is recording only user-labeled examples from the selected region. "
             "Press Pause or Stop to release actions and end this session."
         )
-        visual_project_status.set(
-            f"Recording · {len(visual_project.examples)} reviewed example(s) retained; "
-            "new rows are stored only after you choose a Record example button."
-        )
+        if source == "keyboard":
+            visual_project_status.set(
+                "Keyboard recording active · {0} reviewed example(s) retained. Choose Record shown example "
+                "or press Enter in the focused preview.".format(len(visual_project.examples))
+            )
+        else:
+            visual_project_status.set(
+                f"Recording · {len(visual_project.examples)} reviewed example(s) retained; "
+                "new rows are stored only after you choose a Record example button."
+            )
         update_mouse_record_controls()
 
     def update_mouse_record_controls():
@@ -12983,6 +13186,13 @@ def main(argv=None, *, _dpi_context_active=False):
             )
         except Exception:
             pass
+        try:
+            visual_keyboard_focus_button.configure(
+                state="normal" if visual_keyboard_focus_is_ready() else "disabled",
+            )
+        except Exception:
+            pass
+
         ready = False
         try:
             enabled_sources = _visual_enabled_sources()
@@ -13228,6 +13438,14 @@ def main(argv=None, *, _dpi_context_active=False):
                     if row.action is not None else
                     "The label was recorded without an action because no current action could be verified."
                 )
+        if (visual_scope_mode != "one_shot_region"
+                and visual_project.recorder.state == "recording"
+                and visual_teach_consent.get() is True
+                and _visual_action_source_token() == "keyboard"):
+            visual_project_status.set(
+                "Keyboard recording active · {0} reviewed example(s) retained. Choose Record shown example "
+                "or press Enter in the focused preview.".format(len(visual_project.examples))
+            )
         update_mouse_record_controls()
 
     def predict_visual_example():
@@ -20464,6 +20682,9 @@ def main(argv=None, *, _dpi_context_active=False):
     canvas.bind("<ButtonRelease-1>", finish)
     canvas.bind("<Motion>", drag)
     canvas.bind("<FocusIn>", visual_canvas_focus_in)
+    canvas.bind("<FocusIn>", reveal_monitor_keyboard_focus, add="+")
+    visual_label_entry.bind("<FocusIn>", reveal_monitor_keyboard_focus, add="+")
+    visual_keyboard_focus_button.bind("<FocusIn>", reveal_monitor_keyboard_focus, add="+")
     canvas.bind("<FocusOut>", visual_canvas_focus_out)
     canvas.bind("<KeyPress>", visual_key_press)
     canvas.bind("<KeyRelease>", visual_key_release)
@@ -20575,3 +20796,4 @@ if __name__ == "__main__":
 # Signature: OpenAI-Codex
 # Signature: OpenAI-Codex_SourceCode02
 # Signature: OpenAI-Codex_SourceCode03
+# Signature: OpenAI-Codex_SourceCode05

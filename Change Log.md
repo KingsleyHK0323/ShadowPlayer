@@ -1,5 +1,13 @@
 # Change Log
 
+## 2026-12-22 — Keyboard-focused Game Monitor Teach examples (#35)
+
+- Bind Keyboard teaching to the focused preview and record once per explicit Enter or Keypad Enter press.
+- Focusing a clipped preview scrolls it into view. If the image is larger than the viewport, its top-left corner takes priority. Focusing alone does not record or send input.
+- Apply the direction to a fresh selected-window frame or the current one-shot region frame. Preserve **No action** as distinct from observed neutral `0.0`; do not reuse expired-frame direction evidence.
+- Clear input evidence on focus loss, preserve the one-shot mark when unrelated keys are released, and keep teaching keys inside the app preview. Existing visible controls remain unchanged.
+<!-- Signature: OpenAI-Codex_SourceCode01 -->
+
 ## 2026-12-22 — Scoped source-boundary and regression updates (#35)
 
 - Recheck retained primary-display selections against saved pixel size, DPI and monitor topology. Clear stale selections and require a new selection. Keep AI authorization and result display bound to the same saved bounds before and after a request.

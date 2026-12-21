@@ -313,6 +313,56 @@ class DisplayLanguageCoreTests(unittest.TestCase):
         rendered = english.format(*arguments)
         self.assertEqual(language.text(rendered, "zh-HK"), translations[1].format(*arguments))
 
+    def test_keyboard_teaching_strings_are_registered_and_interpolate_all_languages(self):
+        from shadowplayer_worker.app.locale_teaching import MESSAGES as teaching_messages
+
+        expected = {
+            "Focus preview": (
+                "Focus preview", "將焦點移至預覽", "將焦點移至預覽", "将焦点移至预览",
+            ),
+            "Hold Left or A for left, Right or D for right, or Space or Down for neutral. Press Enter once per example.": (
+                "Hold Left or A for left, Right or D for right, or Space or Down for neutral. Press Enter once per example.",
+                "按住 Left 或 A 表示向左，Right 或 D 表示向右，Space 或 Down 表示中立。每個示例按一次 Enter。",
+                "按住 Left 或 A 表示向左，Right 或 D 表示向右，Space 或 Down 表示中立。每個示例按一次 Enter。",
+                "按住 Left 或 A 表示向左，Right 或 D 表示向右，Space 或 Down 表示中立。每个示例按一次 Enter。",
+            ),
+            "Keyboard recording needs a current frame, consent and an active teaching region.": (
+                "Keyboard recording needs a current frame, consent and an active teaching region.",
+                "鍵盤記錄需要目前影格、有效同意及已啟用的教學範圍。",
+                "鍵盤紀錄需要目前影格、有效同意及已啟用的教學範圍。",
+                "键盘记录需要当前帧、有效同意及已启用的教学区域。",
+            ),
+            "Keyboard recording active · {0} reviewed example(s) retained. Choose Record shown example or press Enter in the focused preview.": (
+                "Keyboard recording active · {0} reviewed example(s) retained. Choose Record shown example or press Enter in the focused preview.",
+                "鍵盤記錄進行中 · 已保留 {0} 個已覆核示例。請選擇「記錄目前畫面示範」，或在已聚焦的預覽中按 Enter。",
+                "鍵盤紀錄進行中 · 已保留 {0} 個已覆核範例。請選擇「紀錄目前畫面示範」，或在已聚焦的預覽中按 Enter。",
+                "键盘记录进行中 · 已保留 {0} 个已复核示例。请选择“记录当前画面示范”，或在已聚焦的预览中按 Enter。",
+            ),
+        }
+        codes = (("en-GB", 0), ("en-US", None), ("zh-HK", 1), ("zh-TW", 2), ("zh-CN", 3))
+        for english, translations in expected.items():
+            with self.subTest(message=english):
+                self.assertEqual(teaching_messages[english], translations)
+                self.assertEqual(language.MESSAGES[english], translations)
+                if "{0}" in english:
+                    self.assertEqual(language._placeholder_signature(english), Counter({"0": 1}))
+                for code, index in codes:
+                    expected_text = english if index is None else translations[index]
+                    with self.subTest(language=code):
+                        localized_template = language.text(english, code)
+                        self.assertEqual(localized_template, expected_text)
+                        if "{0}" in english:
+                            for count in (0, 1, 12):
+                                with self.subTest(count=count):
+                                    self.assertEqual(
+                                        localized_template.format(count),
+                                        expected_text.format(count),
+                                    )
+                                    self.assertEqual(
+                                        language.text(english.format(count), code),
+                                        expected_text.format(count),
+                                    )
+
     def _placeholder_signature(self, value):
         fields = []
         for _, name, format_spec, conversion in Formatter().parse(value):
@@ -573,3 +623,5 @@ class DisplayLanguageUiAdapterTests(unittest.TestCase):
 
 # Signature: OpenAI-Codex
 # Signature: OpenAI-Codex_Source_Code_04
+
+# Signature: OpenAI-Codex_SourceCode04

@@ -253,4 +253,10 @@ MESSAGES: dict[str, tuple[str, str, str, str]] = {
     "PlayStyle timing": ("PlayStyle timing", "PlayStyle 時機", "PlayStyle 時機", "PlayStyle 时机"),
     "Temporal timing": ("Temporal timing", "Temporal 時機", "Temporal 時機", "Temporal 时机"),
     "Fixed rule timing": ("Fixed rule timing", "固定規則時機", "固定規則時機", "固定规则时机"),
+    "Focus preview": ("Focus preview", "將焦點移至預覽", "將焦點移至預覽", "将焦点移至预览"),
+    "Hold Left or A for left, Right or D for right, or Space or Down for neutral. Press Enter once per example.": ("Hold Left or A for left, Right or D for right, or Space or Down for neutral. Press Enter once per example.", "按住 Left 或 A 表示向左，Right 或 D 表示向右，Space 或 Down 表示中立。每個示例按一次 Enter。", "按住 Left 或 A 表示向左，Right 或 D 表示向右，Space 或 Down 表示中立。每個示例按一次 Enter。", "按住 Left 或 A 表示向左，Right 或 D 表示向右，Space 或 Down 表示中立。每个示例按一次 Enter。"),
+    "Keyboard recording needs a current frame, consent and an active teaching region.": ("Keyboard recording needs a current frame, consent and an active teaching region.", "鍵盤記錄需要目前影格、有效同意及已啟用的教學範圍。", "鍵盤紀錄需要目前影格、有效同意及已啟用的教學範圍。", "键盘记录需要当前帧、有效同意及已启用的教学区域。"),
+    "Keyboard recording active · {0} reviewed example(s) retained. Choose Record shown example or press Enter in the focused preview.": ("Keyboard recording active · {0} reviewed example(s) retained. Choose Record shown example or press Enter in the focused preview.", "鍵盤記錄進行中 · 已保留 {0} 個已覆核示例。請選擇「記錄目前畫面示範」，或在已聚焦的預覽中按 Enter。", "鍵盤紀錄進行中 · 已保留 {0} 個已覆核範例。請選擇「紀錄目前畫面示範」，或在已聚焦的預覽中按 Enter。", "键盘记录进行中 · 已保留 {0} 个已复核示例。请选择“记录当前画面示范”，或在已聚焦的预览中按 Enter。"),
 }
+
+# Signature: OpenAI-Codex_SourceCode04
