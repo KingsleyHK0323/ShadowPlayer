@@ -204,7 +204,10 @@ def _module_specifiers(source: str, code: str) -> list[tuple[str, int, int, str]
     for match in keyword.finditer(code):
         kind = match.group(1)
         cursor = match.end()
-        while cursor < len(code) and code[cursor].isspace():
+        # Use the uncommented source for whitespace traversal. Masked string
+        # contents also look like whitespace in code and may contain a bare
+        # side-effect import specifier.
+        while cursor < len(source) and source[cursor].isspace():
             cursor += 1
         if kind == "import" and cursor < len(code) and code[cursor] == "(":
             continue
@@ -225,18 +228,19 @@ def _module_specifiers(source: str, code: str) -> list[tuple[str, int, int, str]
         if semicolon >= 0:
             limit = semicolon
         body = code[cursor:limit]
-        from_match = re.search(r"\bfrom\s*", body)
-        if from_match is None:
-            continue
-        quote_position = cursor + from_match.end()
-        quoted = _read_quoted(source, quote_position)
-        if quoted is None:
-            continue
-        specifier, end = quoted
-        start = quote_position
-        while start < len(source) and source[start].isspace():
-            start += 1
-        result.append((specifier, start, end, kind))
+        # The masked code locates the `from` token; the uncommented source
+        # confirms the following quoted specifier and supplies its value.
+        for from_match in re.finditer(r"\bfrom\b", body):
+            quote_position = cursor + from_match.end()
+            quoted = _read_quoted(source, quote_position)
+            if quoted is None:
+                continue
+            specifier, end = quoted
+            start = quote_position
+            while start < len(source) and source[start].isspace():
+                start += 1
+            result.append((specifier, start, end, kind))
+            break
     unique: list[tuple[str, int, int, str]] = []
     seen: set[tuple[int, int]] = set()
     for item in result:

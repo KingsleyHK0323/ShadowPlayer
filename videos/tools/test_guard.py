@@ -118,6 +118,12 @@ class GuardFixture(unittest.TestCase):
         )
         self.assertEqual(self.audit(), [])
 
+    def test_side_effect_import_to_another_film_is_rejected(self) -> None:
+        self.edit("01-tour", "import '../02-website/index.jsx';\n")
+        self.assertTrue(any("local import escapes" in item for item in self.audit()))
+        self.edit("01-tour", "import 'react';\n")
+        self.assertEqual(self.audit(), [])
+
     def test_relative_import_to_another_film_is_rejected(self) -> None:
         self.edit("01-tour", "import OtherFilm from '../02-website/index.jsx';\n")
         self.assertTrue(any("local import escapes" in item for item in self.audit()))
@@ -125,6 +131,46 @@ class GuardFixture(unittest.TestCase):
     def test_cross_film_reexport_is_rejected(self) -> None:
         self.edit("01-tour", "export { Scene as Other } from '../03-trailer/index.jsx';\n")
         self.assertTrue(any("local import escapes" in item for item in self.audit()))
+
+    def test_multiline_import_and_reexport_to_other_films_are_rejected(self) -> None:
+        self.edit(
+            "01-tour",
+            "import {\n"
+            "  Scene,\n"
+            "} from\n"
+            "  '../02-website/index.jsx';\n",
+        )
+        self.assertTrue(any("local import escapes" in item for item in self.audit()))
+        self.edit(
+            "01-tour",
+            "export {\n"
+            "  Scene as Other,\n"
+            "} from\n"
+            "  '../03-trailer/index.jsx';\n",
+        )
+        self.assertTrue(any("local import escapes" in item for item in self.audit()))
+
+    def test_comments_and_multiline_allowed_package_imports_pass(self) -> None:
+        self.edit(
+            "01-tour",
+            "// import '../02-website/index.jsx';\n"
+            "/* export { Scene } from '../03-trailer/index.jsx'; */\n"
+            "const note = 'The words import and export are ordinary copy.';\n"
+            "import React\n"
+            "  from /* comments are whitespace here */\n"
+            "  'react';\n"
+            "import {\n"
+            "  Img,\n"
+            "  staticFile,\n"
+            "} from\n"
+            "  'remotion';\n"
+            "import {\n"
+            "  Brand,\n"
+            "} from\n"
+            "  '../shared/kit.jsx';\n"
+            "export const Scene = () => <Brand />;\n",
+        )
+        self.assertEqual(self.audit(), [])
 
     def test_dynamic_import_require_and_fetch_are_rejected(self) -> None:
         self.edit(
