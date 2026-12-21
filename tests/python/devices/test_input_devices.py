@@ -1,4 +1,5 @@
 """Offline input adapter checks with injected Windows API responses. OpenAI-Codex_beta_teach_inputs."""
+# OpenAI-Codex_Source_Code_03
 
 import ast
 import ctypes
@@ -251,6 +252,113 @@ class InputDeviceTests(unittest.TestCase):
         self.assertEqual(devices.map_joystick_reading(binding, left_hat), -1.0)
         centered = devices.JoystickReading((32767,) * 6, 0, devices.POV_CENTERED)
         self.assertEqual(devices.map_joystick_reading(binding, centered), 0.0)
+
+    def test_joystick_conflict_reports_opposing_components_without_changing_values(self):
+        neutral_axes = (32767, 32767, 32767, 32767, 32767, 32767)
+        calibration = devices.AxisCalibration(0, 32767, 65535, 0.0)
+        cases = (
+            (
+                devices.JoystickBinding(
+                    "Game controller", axis=None, left_button=0, right_button=1,
+                    use_pov=False,
+                ),
+                devices.JoystickReading(neutral_axes, 0b11),
+                0.0,
+            ),
+            (
+                devices.JoystickBinding(
+                    "Game controller", axis="X", calibration=calibration,
+                    left_button=None, right_button=1, use_pov=False,
+                ),
+                devices.JoystickReading((16383,) + neutral_axes[1:], 0b10),
+                1.0,
+            ),
+            (
+                devices.JoystickBinding(
+                    "Game controller", axis="X", calibration=calibration,
+                    left_button=None, right_button=None, use_pov=True,
+                ),
+                devices.JoystickReading((49151,) + neutral_axes[1:], 0, 27000),
+                -1.0,
+            ),
+        )
+        for binding, reading, expected in cases:
+            with self.subTest(binding=binding, reading=reading):
+                api = FakeWinMM({0: reading}, count=1)
+                session = devices.InputDeviceSession(
+                    joystick_backend=devices.WinMMJoystickBackend(api),
+                )
+                session.configure(
+                    {"Game controller"}, {"Game controller": binding},
+                )
+                self.assertFalse(session.last_joystick_conflict)
+                self.assertEqual(devices.map_joystick_reading(binding, reading), expected)
+                self.assertEqual(session.poll(focused=True), expected)
+                self.assertTrue(session.last_joystick_conflict)
+
+    def test_joystick_conflict_spans_selected_bindings_and_survives_pointer_refresh(self):
+        api = FakeWinMM({
+            0: devices.JoystickReading((16383, 32767, 32767, 32767, 32767, 32767), 0),
+            1: devices.JoystickReading((49151, 32767, 32767, 32767, 32767, 32767), 0),
+        }, count=2)
+        calibration = devices.AxisCalibration(0, 32767, 65535, 0.0)
+        bindings = {
+            source: devices.JoystickBinding(
+                source, slot=slot, axis="X", calibration=calibration,
+                left_button=None, right_button=None, use_pov=False,
+            )
+            for source, slot in (("Game controller", 0), ("Steering wheel", 1))
+        }
+        session = devices.InputDeviceSession(
+            joystick_backend=devices.WinMMJoystickBackend(api),
+        )
+        session.configure(
+            {"Game controller", "Steering wheel", devices.SOURCE_TOUCHSCREEN},
+            bindings,
+        )
+        session.poll(focused=True, paddle_x=50.0, canvas_width=100.0)
+        self.assertTrue(session.last_joystick_conflict)
+        session.receive_pointer(devices.PointerInput("touch", 7, 75.0, 40.0, True))
+        self.assertTrue(session.last_joystick_conflict)
+
+    def test_joystick_conflict_clears_on_new_reading_disconnect_disable_and_stop(self):
+        conflict = devices.JoystickReading((32767,) * 6, 0b11)
+        neutral = devices.JoystickReading((32767,) * 6, 0)
+        api = FakeWinMM({0: conflict}, count=1)
+        binding = devices.JoystickBinding(
+            "Game controller", axis=None, left_button=0, right_button=1,
+            use_pov=False,
+        )
+        session = devices.InputDeviceSession(
+            joystick_backend=devices.WinMMJoystickBackend(api),
+        )
+        session.configure({"Game controller"}, {"Game controller": binding})
+        session.poll(focused=True)
+        self.assertTrue(session.last_joystick_conflict)
+
+        api.readings[0] = neutral
+        session.poll(focused=True)
+        self.assertFalse(session.last_joystick_conflict)
+        api.readings[0] = conflict
+        session.poll(focused=True)
+        self.assertTrue(session.last_joystick_conflict)
+        api.readings[0] = None
+        session.poll(focused=True)
+        self.assertFalse(session.last_joystick_conflict)
+
+        api.readings[0] = conflict
+        session.poll(focused=True)
+        self.assertTrue(session.last_joystick_conflict)
+        session.configure(())
+        self.assertFalse(session.last_joystick_conflict)
+
+        session.configure({"Game controller"}, {"Game controller": binding})
+        session.poll(focused=True)
+        self.assertTrue(session.last_joystick_conflict)
+        self.assertIsNone(session.poll(focused=False))
+        self.assertFalse(session.last_joystick_conflict)
+        session.stop()
+        self.assertFalse(session.last_joystick_conflict)
 
     def test_backend_never_queries_when_not_explicitly_enabled_and_focused(self):
         api = FakeWinMM({0: devices.JoystickReading((32767,) * 6, 0)}, count=1)

@@ -1,10 +1,11 @@
-"""Synthetic tests for isolated historical Teach review. OpenAI-Codex."""
+"""Synthetic tests for isolated historical Teach review. OpenAI-Codex_Source_Code_05."""
 
 import ast
 from dataclasses import replace
 import json
 from pathlib import Path
 import sys
+import tempfile
 from threading import Thread, get_ident
 from time import monotonic
 import unittest
@@ -25,9 +26,12 @@ from shadowplayer_worker.providers.historical_review import (
     format_historical_comparison, prepare_historical_review,
     validate_historical_suggestion,
 )
-from shadowplayer_worker.learning.learning_comparison import ComparisonDataset
+from shadowplayer_worker.learning.learning_comparison import (
+    ComparisonDataset, compare_learning_data,
+)
 from shadowplayer_worker.learning.learning_comparison_package import (
-    load_comparison_bytes, prepare_comparison_preview,
+    load_comparison, load_comparison_bytes, prepare_comparison_preview,
+    save_comparison_preview,
 )
 from shadowplayer_worker.app.learning_comparison_ui import build_comparison_dataset
 from shadowplayer_worker.learning.learning_review import ReviewedExample
@@ -216,6 +220,9 @@ class HistoricalReviewTests(unittest.TestCase):
         result = compare_historical_variants(
             plan, suggestion, accepted=True, reason="Synthetic comparison reason.",
         )
+        original_human_training = plan.original_human_dataset.training_rows
+        original_human_holdout = plan.original_human_dataset.human_holdout_rows
+        reference_training = plan.reference_dataset.training_rows
         self.assertEqual(result.holdout_count, 1)
         self.assertEqual(result.original_training_count, 15)
         self.assertEqual(result.reference_training_count, 14)
@@ -223,9 +230,42 @@ class HistoricalReviewTests(unittest.TestCase):
         package = prepare_comparison_preview(result.dataset)
         loaded = load_comparison_bytes(package.data)
         self.assertEqual(loaded, result.dataset)
-        self.assertEqual(loaded.human_holdout_rows, plan.original_human_dataset.human_holdout_rows)
+        self.assertEqual(loaded.human_holdout_rows, original_human_holdout)
         self.assertEqual(len(loaded.reviewed_ai_rows), 1)
         self.assertEqual(loaded.reviewed_ai_rows[0].ai_mode, "local")
+        self.assertNotIn("Synthetic reason.", package.data.decode("ascii"))
+        self.assertNotIn("Synthetic comparison reason.", package.data.decode("ascii"))
+
+        reference_report = compare_learning_data(plan.reference_dataset)
+        assisted_report = compare_learning_data(result.dataset)
+        self.assertEqual(reference_report.holdout_count, result.holdout_count)
+        self.assertEqual(assisted_report.holdout_count, result.holdout_count)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "historical-review.spcompare.json"
+            save_comparison_preview(package, path)
+            saved_bytes = path.read_bytes()
+            with self.assertRaises(FileExistsError):
+                save_comparison_preview(package, path)
+            self.assertEqual(path.read_bytes(), saved_bytes)
+
+            reloaded = load_comparison(path)
+            reloaded_report = compare_learning_data(reloaded)
+
+        self.assertEqual(reloaded, result.dataset)
+        self.assertEqual(reloaded.human_holdout_rows, original_human_holdout)
+        self.assertEqual(reloaded_report, assisted_report)
+        self.assertEqual(reloaded_report.groups[0], reference_report.groups[0])
+        self.assertEqual(
+            tuple(row.sample_id for row in reloaded.human_holdout_rows),
+            tuple(row.sample_id for row in original_human_holdout),
+        )
+        self.assertNotIn("sample-0002", {row.sample_id for row in reloaded.training_rows})
+        self.assertEqual(reloaded.reviewed_ai_rows[0].sample_id, "sample-0018")
+        self.assertEqual(reloaded.reviewed_ai_rows[0].source_category, "reviewed_ai_annotation")
+        self.assertEqual(reloaded.reviewed_ai_rows[0].row[3], 0)
+        self.assertNotIn("sample-0017", {row.sample_id for row in reloaded.reviewed_ai_rows})
+        self.assertEqual(plan.original_human_dataset.training_rows, original_human_training)
+        self.assertEqual(plan.reference_dataset.training_rows, reference_training)
 
     def test_continuous_rows_and_observed_zero_survive_direction_only_review(self):
         examples = list(self._examples())

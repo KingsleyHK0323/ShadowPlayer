@@ -54,7 +54,8 @@ from shadowplayer_worker.app.scope_preview import (
     prepare_ai_review_candidate, replace_controller_policies_transactionally,
     restore_controller_policies_individually,
     focus_was_lost, foreground_application_is_current, foreground_scope_is_current,
-    authorized_source_is_current, authorized_monitor_snapshot, preview_delivery_is_current,
+    authorized_source_is_current, authorized_visual_source_is_current,
+    authorized_monitor_snapshot, preview_delivery_is_current,
     authorize_ai_transport, ai_result_scope_is_current, format_ai_result,
     publish_preview_entry, publish_preview_failure, replace_text_contents,
     load_app_preferences, monitor_snapshot,
@@ -83,7 +84,7 @@ from shadowplayer_worker.app.scope_preview import (
     release_region_delivery_image,
 )
 from shadowplayer_worker.devices.window_geometry import (
-    MonitorGeometry, make_window_geometry,
+    MonitorGeometry, make_display_geometry, make_window_geometry,
 )
 from shadowplayer_worker.learning.learning_package import (
     load_package, save_package, prepare_package_preview, save_package_preview,
@@ -262,6 +263,10 @@ class ScopeTests(unittest.TestCase):
         )
         self.assertFalse(primary_display_scope_is_current(api, 10, expected, (1920, 1080)))
         self.assertFalse(primary_display_scope_is_current(api, None, expected, (1920, 1080)))
+        for invalid_window in (True, 0, "77"):
+            self.assertFalse(primary_display_scope_is_current(
+                api, invalid_window, expected, (1920, 1080),
+            ))
         api.display_geometry.side_effect = OSError("geometry unavailable")
         self.assertFalse(primary_display_scope_is_current(api, 10, expected, (1920, 1080)))
         self.assertFalse(primary_display_scope_is_current(api, 10, None, (1920, 1080)))
@@ -282,10 +287,67 @@ class ScopeTests(unittest.TestCase):
                     if isinstance(node, ast.FunctionDef) and node.name == "main")
         nested = {node.name: node for node in ast.walk(main)
                   if isinstance(node, ast.FunctionDef)}
-        self.assertIn("root.winfo_id()", ast.unparse(nested["retained_scope_source_is_current"]))
+        retained_source = ast.unparse(nested["retained_scope_source_is_current"])
+        self.assertNotIn("root.winfo_id()", retained_source)
+        self.assertIn("_current_visual_source_is_current", retained_source)
         self.assertIn("Move ShadowPlayer to the primary display", ast.unparse(
             nested["retained_scope_reauthorization_message"]
         ))
+        self.assertIn("primary_display_dpi_window[0] = None", ast.unparse(nested["clear"]))
+        self.assertIn("_request_visual_source_is_current", ast.unparse(
+            nested["request_visual_source_is_current"],
+        ))
+        self.assertIn("_request_visual_source_is_current", ast.unparse(
+            nested["poll_request_visual_source_is_current"],
+        ))
+        self.assertNotIn("winfo", ast.unparse(nested["request_visual_source_is_current"]))
+        self.assertNotIn("winfo", ast.unparse(nested["poll_request_visual_source_is_current"]))
+
+    def test_primary_display_authorization_rechecks_saved_geometry(self):
+        expected = SimpleNamespace(primary_size=(1920, 1080), dpi=96, topology=(1,))
+        api = Mock()
+        api.foreground_pid.return_value = 41
+        api.primary_size.return_value = (1920, 1080)
+        api.display_geometry.return_value = expected
+        api.same_display_geometry.side_effect = lambda left, right: left == right
+        self.assertTrue(authorized_visual_source_is_current(
+            api, None, "Primary display selection", expected, (1920, 1080), 77, 41,
+        ))
+        self.assertFalse(authorized_visual_source_is_current(
+            api, None, "Primary display selection", None, (1920, 1080), 77, 41,
+        ))
+        self.assertFalse(authorized_visual_source_is_current(
+            api, None, "Primary display selection", expected, (1920, 1080), None, 41,
+        ))
+
+        api.display_geometry.return_value = SimpleNamespace(
+            primary_size=(1920, 1080), dpi=144, topology=(1,),
+        )
+        self.assertFalse(authorized_visual_source_is_current(
+            api, None, "Primary display selection", expected, (1920, 1080), 77, 41,
+        ))
+        api.display_geometry.return_value = SimpleNamespace(
+            primary_size=(1920, 1080), dpi=96, topology=(2,),
+        )
+        self.assertFalse(authorized_visual_source_is_current(
+            api, None, "Primary display selection", expected, (1920, 1080), 77, 41,
+        ))
+        api.primary_size.return_value = (2560, 1440)
+        api.display_geometry.return_value = expected
+        self.assertFalse(authorized_visual_source_is_current(
+            api, None, "Primary display selection", expected, (1920, 1080), 77, 41,
+        ))
+        api.display_geometry.side_effect = OSError("geometry unavailable")
+        self.assertFalse(authorized_visual_source_is_current(
+            api, None, "Primary display selection", expected, (1920, 1080), 77, 41,
+        ))
+
+        self.api.foreground_pid.return_value = 41
+        self.api.identify.return_value = self.target
+        self.assertTrue(authorized_visual_source_is_current(
+            self.api, self.target, "Window fixture", expected, (1920, 1080), 77, 41,
+        ))
+        self.api.display_geometry.assert_not_called()
 
     @unittest.skipIf(Image is None, "Image checks require Pillow")
     def test_retained_crop_callbacks_narrow_once_and_fail_closed_without_gui(self):
@@ -457,6 +519,7 @@ class ScopeTests(unittest.TestCase):
             "selection": selection,
             "narrow_retained_scope_frame": narrow_retained_scope_frame,
             "authorized_source_is_current": lambda *_args: True,
+            "_current_visual_source_is_current": lambda _target, _source: namespace["source_live"][0],
             "api_target_is_current": lambda _api, _target: namespace["source_live"][0],
             "target_identity_matches": lambda *_args: True,
             "clear_bar_measurement": lambda *_args, **_kwargs: None,
@@ -1906,11 +1969,13 @@ class ScopeTests(unittest.TestCase):
         rect, size, masks = (1, 2, 300, 400), (800, 600), ((5, 6, 9, 10),)
 
         def current(target, source, current_frame=frame, current_rect=rect,
-                    current_size=size, current_masks=masks, current_config=config):
+                    current_size=size, current_masks=masks, current_config=config,
+                    source_is_current=None):
             return ai_result_scope_is_current(
                 session, 0, self.api, target, target, source, source,
                 current_frame, frame, current_rect, rect, current_size, size,
                 current_masks, masks, current_config, config, 41,
+                source_is_current=source_is_current,
             )
 
         self.assertTrue(current(self.target, "Window fixture"))
@@ -1921,6 +1986,40 @@ class ScopeTests(unittest.TestCase):
         self.assertFalse(current(self.target, "Window fixture", current_size=(1, 1)))
         self.assertFalse(current(self.target, "Window fixture", current_masks=()))
         self.assertFalse(current(self.target, "Window fixture", current_config=object()))
+        expected_geometry = SimpleNamespace(
+            primary_size=(1920, 1080), dpi=96, topology=(1,),
+        )
+        self.api.primary_size.return_value = (1920, 1080)
+        self.api.display_geometry.return_value = expected_geometry
+        self.api.same_display_geometry.side_effect = lambda left, right: left == right
+        self.assertTrue(current(
+            None, "Primary display selection",
+            source_is_current=lambda: authorized_visual_source_is_current(
+                self.api, None, "Primary display selection", expected_geometry,
+                (1920, 1080), 77, 41,
+            ),
+        ))
+        self.api.display_geometry.return_value = SimpleNamespace(
+            primary_size=(1920, 1080), dpi=120, topology=(1,),
+        )
+        self.assertFalse(current(
+            None, "Primary display selection",
+            source_is_current=lambda: authorized_visual_source_is_current(
+                self.api, None, "Primary display selection", expected_geometry,
+                (1920, 1080), 77, 41,
+            ),
+        ))
+        self.assertFalse(current(None, "Primary display selection", source_is_current=lambda: False))
+        self.api.foreground_pid.return_value = 0
+        self.assertFalse(current(
+            None, "Primary display selection", source_is_current=lambda: True,
+        ))
+        self.api.foreground_pid.return_value = 41
+        self.api.identify.return_value = replace(self.target, pid=999)
+        self.assertFalse(current(
+            self.target, "Window fixture", source_is_current=lambda: True,
+        ))
+        self.api.identify.return_value = self.target
         self.api.foreground_pid.return_value = 0
         self.assertFalse(current(None, "Primary display selection"))
 
@@ -1935,6 +2034,14 @@ class ScopeTests(unittest.TestCase):
         self.api.foreground_pid.return_value = 0
         self.assertFalse(authorize_ai_transport(gate, 4, self.api, self.target, None, 41))
         self.assertFalse(gate.authorize(4))
+        self.api.foreground_pid.return_value = 41
+        gate.arm(5)
+        current_checks = iter((True, False))
+        self.assertFalse(authorize_ai_transport(
+            gate, 5, self.api, None, "Primary display selection", 41,
+            source_is_current=lambda: next(current_checks),
+        ))
+        self.assertFalse(gate.authorize(5))
 
     def test_preview_old_generation_cannot_replace_new_queue_or_revoke_new_ai_gate(self):
         results = Queue(maxsize=1)
@@ -4597,6 +4704,256 @@ class ScopeTests(unittest.TestCase):
         self.assertIn("item.ai_mode", review_render)
         self.assertIn("reviewed_ai_annotation", review_render)
 
+    def test_imported_comparison_clears_review_authority_and_current_recompare_restores_it(self):
+        import textwrap
+
+        source = Path(scope_module.__file__).read_text(encoding="utf-8")
+        module = ast.parse(source)
+        main = next(node for node in module.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        nested = {node.name: node for node in ast.walk(main)
+                  if isinstance(node, ast.FunctionDef)}
+        names = (
+            "_cancel_historical_work", "clear_historical_binding",
+            "clear_historical_candidate", "clear_historical_session",
+            "historical_binding_is_current", "update_historical_controls",
+            "poll_comparison_result", "request_historical_review",
+        )
+
+        class Value:
+            def __init__(self, value=None):
+                self.value = value
+
+            def set(self, value):
+                self.value = value
+
+        class Widget:
+            def __init__(self):
+                self.options = {}
+
+            def configure(self, **options):
+                self.options.update(options)
+
+        class SourceSession:
+            def __init__(self):
+                self.binding = None
+                self.invalidations = 0
+
+            def invalidate(self, *, clear_binding):
+                self.invalidations += 1
+                if clear_binding:
+                    self.binding = None
+                return None, None
+
+            def bind_current_comparison(self, binding):
+                self.binding = binding
+                return True
+
+        class Epoch:
+            def __init__(self):
+                self.invalidations = 0
+
+            def invalidate(self):
+                self.invalidations += 1
+
+        class Permit:
+            def __init__(self):
+                self.revoked = False
+
+            def revoke(self):
+                self.revoked = True
+
+        class Mailbox:
+            request_token = object()
+
+            def __init__(self):
+                self.cancelled = False
+
+            def cancel(self):
+                self.cancelled = True
+
+        class SendGate:
+            def __init__(self):
+                self.revoked = []
+
+            def revoke(self, token):
+                self.revoked.append(token)
+
+        selected_ids = ["manual-row"]
+        examples = ((1.0, 0.0, 1),)
+        model = SimpleNamespace(ready=True, training_rows=examples)
+        current_holdout = object()
+        imported_holdout = object()
+        source_session = SourceSession()
+        request_button, adopt_button = Widget(), Widget()
+        reject_button, export_button = Widget(), Widget()
+        shown, source_bindings, prepared, cancelled_after = [], [], [], []
+        stale_permit, stale_mailbox = Permit(), Mailbox()
+        send_gate = SendGate()
+        status = Value()
+        historical_status = Value()
+        source_status = Value()
+
+        wrapper = (
+            "def build():\n"
+            "    comparison_busy = False\n"
+            "    comparison_poll_after = None\n"
+            "    comparison_generation = 0\n"
+            "    comparison_holdout_snapshot = None\n"
+            "    comparison_results = Queue(maxsize=1)\n"
+            "    review_examples = examples\n"
+            "    active_page = 'learning_data'\n"
+            "    learning_content = 'learning-content'\n"
+            "    learning_tabs = SimpleNamespace(select=lambda: 'learning-content')\n"
+            "    review_tree = SimpleNamespace(selection=lambda: tuple(selected_ids))\n"
+            "    comparison_status_hint = status\n"
+            "    comparison_window = None\n"
+            "    historical_comparison_dataset = None\n"
+            "    historical_comparison_examples = None\n"
+            "    historical_comparison_examples_digest = None\n"
+            "    historical_comparison_model = None\n"
+            "    historical_comparison_model_digest = None\n"
+            "    historical_comparison_holdout = None\n"
+            "    historical_review_generation = 0\n"
+            "    historical_review_busy = False\n"
+            "    historical_review_busy_kind = None\n"
+            "    historical_review_mailbox = None\n"
+            "    historical_review_after = None\n"
+            "    historical_review_plan = None\n"
+            "    historical_review_suggestion = None\n"
+            "    historical_comparison_result = None\n"
+            "    historical_review_results = Queue(maxsize=1)\n"
+            "    historical_request_permit = None\n"
+            "    historical_suggestion_adopted = False\n"
+            "    historical_review_epoch = Epoch()\n"
+            "    historical_review_status = historical_status\n"
+            "    historical_suggestion_text = Value()\n"
+            "    source_policy_status = source_status\n"
+            "    source_imitation_session = source_session\n"
+            "    historical_request_button = request_button\n"
+            "    historical_adopt_button = adopt_button\n"
+            "    historical_reject_button = reject_button\n"
+            "    historical_export_button = export_button\n"
+            "    ai_request_serial = 0\n"
+            "    historical_local_configuration_is_current = lambda: True\n"
+            "    comparison_busy = False\n"
+            "    export_operation_active = [False]\n"
+            "    teach_round_busy = False\n"
+            "    teach_round_active = False\n"
+            "    learning_change_busy = [False]\n"
+            "    ai_worker_busy = False\n"
+            "    ai_review_busy = False\n"
+            "    def update_ai_buttons():\n"
+            "        return None\n"
+            "    def update_review_selection_controls(*, invalidate):\n"
+            "        return None\n"
+            "    def set_result(result_token, report, error, holdout, selected, snapshot):\n"
+            "        nonlocal comparison_busy, comparison_generation\n"
+            "        nonlocal comparison_holdout_snapshot, review_examples\n"
+            "        nonlocal comparison_results\n"
+            "        comparison_busy = True\n"
+            "        comparison_generation = result_token\n"
+            "        comparison_holdout_snapshot = holdout\n"
+            "        review_examples = tuple(snapshot)\n"
+            "        selected_ids[:] = [] if selected is None else list(selected)\n"
+            "        comparison_results = Queue(maxsize=1)\n"
+            "        comparison_results.put_nowait((result_token, report, error))\n"
+            "    def set_stale_review_state():\n"
+            "        nonlocal historical_review_plan, historical_review_suggestion\n"
+            "        nonlocal historical_comparison_result, historical_review_after\n"
+            "        nonlocal historical_request_permit, historical_review_mailbox\n"
+            "        historical_review_plan = object()\n"
+            "        historical_review_suggestion = object()\n"
+            "        historical_comparison_result = object()\n"
+            "        historical_review_after = 'old-poll'\n"
+            "        historical_request_permit = stale_permit\n"
+            "        historical_review_mailbox = stale_mailbox\n"
+            "    def state():\n"
+            "        return (historical_review_generation, historical_comparison_dataset,\n"
+            "                historical_comparison_examples, historical_comparison_holdout,\n"
+            "                historical_review_plan, historical_review_suggestion,\n"
+            "                historical_comparison_result, comparison_holdout_snapshot,\n"
+            "                model, ai_request_serial)\n"
+        )
+        wrapper += textwrap.indent("\n\n".join(ast.unparse(nested[name]) for name in names), "    ")
+        wrapper += (
+            "\n    return (poll_comparison_result, historical_binding_is_current,\n"
+            "            request_historical_review, set_result, set_stale_review_state, state)\n"
+        )
+        namespace = vars(scope_module).copy()
+        namespace.update(
+            Queue=Queue, Empty=Empty, SimpleNamespace=SimpleNamespace, examples=examples,
+            selected_ids=selected_ids,
+            imitation_strategy=SimpleNamespace(get=lambda: "PlayStyle"),
+            model=model, current_holdout=current_holdout, imported_holdout=imported_holdout,
+            source_session=source_session, request_button=request_button,
+            adopt_button=adopt_button, reject_button=reject_button, export_button=export_button,
+            status=status, historical_status=historical_status, source_status=source_status,
+            stale_permit=stale_permit, stale_mailbox=stale_mailbox, ai_send_gate=send_gate,
+            root=SimpleNamespace(after_cancel=cancelled_after.append),
+            show_learning_comparison=lambda title, text: shown.append((title, text)),
+            make_source_policy_binding=lambda *args, **kwargs: (
+                source_bindings.append((args, kwargs)) or SimpleNamespace()
+            ),
+            source_policy_status_text=lambda text: text,
+            learning_model_row_snapshot=lambda _model: ("model", examples, examples),
+            learning_export_rows_align=lambda *_args: True,
+            typed_export_state_digest=lambda value: repr(value),
+            prepare_historical_review=lambda *_args: prepared.append(True),
+        )
+        exec(compile(wrapper, "<synthetic comparison callback>", "exec"), namespace)
+        poll, binding_current, request, set_result, seed_stale, snapshot_state = namespace["build"]()
+
+        set_result(1, "current comparison report", None, current_holdout,
+                   ("manual-row",), examples)
+        poll(1, examples, ("manual-row",), "summary", "current data", object(), current_holdout)
+        self.assertTrue(binding_current())
+        self.assertEqual(request_button.options.get("state"), "normal")
+        self.assertEqual(len(source_bindings), 1)
+
+        seed_stale()
+        imported_dataset = SimpleNamespace(reviewed_ai_rows=(("adopted-ai-row",),))
+        before_generation = snapshot_state()[0]
+        imported_report = "saved AI comparison remains visible"
+        set_result(2, imported_report, None, imported_holdout, None, examples)
+        poll(2, examples, None, "saved summary", "saved comparison data",
+             imported_dataset, imported_holdout)
+
+        self.assertEqual(shown[-1], ("Offline learning comparison", imported_report))
+        self.assertIs(snapshot_state()[7], imported_holdout)
+        self.assertIsNone(snapshot_state()[1])
+        self.assertIsNone(snapshot_state()[2])
+        self.assertIsNone(snapshot_state()[3])
+        self.assertIsNone(snapshot_state()[4])
+        self.assertIsNone(snapshot_state()[5])
+        self.assertIsNone(snapshot_state()[6])
+        self.assertGreater(snapshot_state()[0], before_generation)
+        self.assertEqual(request_button.options.get("state"), "disabled")
+        self.assertEqual(len(source_bindings), 1)
+        self.assertIsNone(source_session.binding)
+        self.assertEqual(cancelled_after, ["old-poll"])
+        self.assertTrue(stale_permit.revoked)
+        self.assertTrue(stale_mailbox.cancelled)
+        self.assertEqual(send_gate.revoked, [stale_mailbox.request_token])
+        self.assertFalse(binding_current())
+
+        request()
+        self.assertEqual(prepared, [])
+        self.assertEqual(snapshot_state()[9], 0)
+        self.assertEqual(
+            historical_status.value,
+            "Run a successful comparison with the current completed rows first.",
+        )
+
+        replacement_holdout = object()
+        set_result(3, "fresh current comparison", None, replacement_holdout,
+                   ("manual-row",), examples)
+        poll(3, examples, ("manual-row",), "summary", "current data", object(), replacement_holdout)
+        self.assertTrue(binding_current())
+        self.assertEqual(request_button.options.get("state"), "normal")
+        self.assertEqual(len(source_bindings), 2)
+        self.assertIsNotNone(source_session.binding)
+
     def test_screen_review_capture_time_and_range_revision_are_independent(self):
         stamp = scope_module.make_preview_capture_stamp(100.0, 100.125, "captured")
         self.assertEqual(stamp.wall_time, "captured")
@@ -5276,6 +5633,10 @@ class ScopeTests(unittest.TestCase):
                             pass
 
                     image = Image.new("RGB", (480, 300), (12, 34, 56)) if Image else object()
+                    display_geometry = make_display_geometry(
+                        (1920, 1080), 96,
+                        (MonitorGeometry(1, (0, 0, 1920, 1080), True),),
+                    )
                     env = dict(vars(scope_module))
                     env.update(
                                                 ProviderError=ProviderError, REVIEW_ERROR=REVIEW_ERROR, RequestReviewError=RequestReviewError,
@@ -5291,7 +5652,11 @@ class ScopeTests(unittest.TestCase):
                         ai_transport_slots=BoundedSemaphore(1), session=SimpleNamespace(
                             generation=1, accepts_result=lambda token: token == 1),
                         api=object(), target=None, source_label="Primary display selection",
-                        frame=image, source_rect=(0, 0, 480, 300), source_size=(480, 300),
+                        visual_scope_display_geometry=display_geometry,
+                        primary_display_dpi_window=[77],
+                        _current_visual_source_is_current=lambda *_args: True,
+                        _request_visual_source_is_current=lambda *_args: True,
+                        frame=image, source_rect=(0, 0, 480, 300), source_size=(1920, 1080),
                         vision_masks=[], ai_config=cfg, visual_scope_generation=1,
                         visual_frame_id=1, visual_frame_captured_at_ms=10, frame_timestamp=10,
                         vision_scope_reviewed=SimpleNamespace(get=lambda: True),
@@ -5404,10 +5769,17 @@ class ScopeTests(unittest.TestCase):
                                   ActionSuggestion("left", "Synthetic review", .9), "vision")
         frame, config = object(), ProviderConfig("local", "http://127.0.0.1/v1/chat/completions", "sample", modality="vision")
         source, rect, masks = "Primary display selection", (0, 0, 480, 300), ()
+        display_geometry = make_display_geometry(
+            (1920, 1080), 96,
+            (MonitorGeometry(1, (0, 0, 1920, 1080), True),),
+        )
         context = scope_module.signal_review_context(frame, 1, 10, 2, config, None, source, rect, masks, "monitor")
-        scope = (None, source, frame, rect, (480, 300), (480, 300), masks, config,
-                 "signal_review", (480, 300), 10, None, 1, 10, 0, None, None, False,
-                 (signal, paddle), context)
+        scope = (None, source, frame, rect, (1920, 1080), display_geometry, 77,
+                 (480, 300), masks, config, "signal_review", (480, 300), 10,
+                 None, 1, 10, 0, None, None, False, (signal, paddle), context)
+        self.assertEqual(len(scope), 22)
+        self.assertIs(scope[5], display_geometry)
+        self.assertEqual(scope[6], 77)
         mailbox = scope_module.AIRequestMailbox(7)
         self.assertTrue(mailbox.claim_worker())
         self.assertTrue(mailbox.publish((7, result, (1, 2), None)))
@@ -5423,7 +5795,8 @@ class ScopeTests(unittest.TestCase):
             ai_active_mailbox=mailbox, ai_worker_token=7, ai_worker_busy=True, ai_worker_after=None,
             ai_worker_scope=scope, ai_review_epoch=epoch, ai_send_gate=OneShotSendGate(),
             session=SimpleNamespace(generation=1, accepts_result=lambda n: n == 1),
-            frame=frame, target=None, source_label=source, source_rect=rect, source_size=(480, 300),
+            frame=frame, target=None, source_label=source, source_rect=rect, source_size=(1920, 1080),
+            visual_scope_display_geometry=display_geometry, primary_display_dpi_window=[77],
             vision_masks=masks, ai_config=config, api=object(), visual_scope_generation=2,
             visual_frame_id=1, visual_frame_captured_at_ms=10, active_page="monitor",
             historical_review_busy=False,
@@ -5438,6 +5811,8 @@ class ScopeTests(unittest.TestCase):
             teach_controller=None, imitate_controller=None, current_configured_secrets=lambda: (),
             simpledialog=SimpleNamespace(askstring=prompt), prepare_ai_review_candidate=candidate,
             authorized_source_is_current=lambda *_: True,
+            _current_visual_source_is_current=lambda *_args: True,
+            _request_visual_source_is_current=lambda *_args: True,
             PlayStyle=object, ReviewLedger=object, add_accepted_action_label=object,
             can_append_reviewed_ai_example=object, append_reviewed_ai_example=object,
             append_log_event=Mock(), numeric_reading_ticket=[None],
@@ -5496,9 +5871,10 @@ class ScopeTests(unittest.TestCase):
                     (), None, "scope_reading",
                 )
                 current_scope = list(scope)
-                current_scope[8] = "scope_reading"
-                current_scope[12:15] = [frame_id, frame_id * 10, env["reading_baseline_revision"]]
-                current_scope[17:19] = [None, None]
+                current_scope[10] = "scope_reading"
+                current_scope[14:17] = [frame_id, frame_id * 10, env["reading_baseline_revision"]]
+                current_scope[19:21] = [False, None]
+                current_scope[21] = None
                 box = scope_module.AIRequestMailbox(token)
                 self.assertTrue(box.claim_worker())
                 self.assertTrue(box.publish((token, reading, None, None)))
@@ -8110,4 +8486,5 @@ if __name__ == "__main__":
 
 
 # Signature: OpenAI-Codex
+# Signature: OpenAI-Codex_SourceCode02
 # Layout: OpenAI-Codex_layout_architect

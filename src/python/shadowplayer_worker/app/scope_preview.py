@@ -3945,8 +3945,8 @@ def narrow_retained_scope_frame(frame, source_rect, masks, selected_rect):
 def primary_display_scope_is_current(api, dpi_window, expected_geometry, expected_size):
     """Recheck primary DPI through a live window known to be on that monitor."""
     try:
-        if (expected_geometry is None or type(expected_size) not in (tuple, list)
-                or len(expected_size) != 2
+        if (expected_geometry is None or type(dpi_window) is not int or dpi_window <= 0
+                or type(expected_size) not in (tuple, list) or len(expected_size) != 2
                 or any(type(value) is not int or value <= 0 for value in expected_size)
                 or getattr(expected_geometry, "primary_size", None) != tuple(expected_size)):
             return False
@@ -4140,6 +4140,31 @@ def authorized_source_is_current(api, target, source_label, application_pid=None
     )
 
 
+def authorized_visual_source_is_current(api, target, source_label, expected_geometry,
+                                        expected_size, dpi_window, application_pid=None):
+    """Recheck saved primary display geometry without changing selected-window checks."""
+    if not authorized_source_is_current(api, target, source_label, application_pid):
+        return False
+    if target is not None:
+        return True
+    return primary_display_scope_is_current(
+        api, dpi_window, expected_geometry, expected_size,
+    )
+
+
+def _source_callback_is_current(source_is_current, api, target, source_label, application_pid):
+    if not authorized_source_is_current(api, target, source_label, application_pid):
+        return False
+    if source_is_current is None:
+        return True
+    if not callable(source_is_current):
+        return False
+    try:
+        return source_is_current() is True
+    except Exception:
+        return False
+
+
 def authorized_monitor_snapshot(api, target, source_rect, masks, application_pid=None,
                                 *, on_captured=None):
     """Capture only while foreground and target identity checks succeed before and after."""
@@ -4167,14 +4192,17 @@ def preview_delivery_is_current(api, target, token, current_generation, running,
     )
 
 
-def authorize_ai_transport(gate, token, api, target, source_label=None, application_pid=None):
+def authorize_ai_transport(gate, token, api, target, source_label=None, application_pid=None,
+                           *, source_is_current=None):
     """Consume one request token only while the selected app scope remains authorized."""
-    if not authorized_source_is_current(api, target, source_label, application_pid):
+    if not _source_callback_is_current(
+            source_is_current, api, target, source_label, application_pid):
         gate.revoke(token)
         return False
     if not gate.authorize(token):
         return False
-    if not authorized_source_is_current(api, target, source_label, application_pid):
+    if not _source_callback_is_current(
+            source_is_current, api, target, source_label, application_pid):
         gate.revoke(token)
         return False
     return True
@@ -4184,7 +4212,8 @@ def ai_result_scope_is_current(session, token, api, request_target, current_targ
                                request_source, current_source, current_frame, request_frame,
                                current_rect, request_rect, current_source_size,
                                request_source_size, current_masks, request_masks,
-                               current_config, request_config, application_pid=None):
+                               current_config, request_config, application_pid=None,
+                               *, source_is_current=None):
     """Require the same explicitly authorized source, frame, and configuration."""
     return (
         session.accepts_result(token)
@@ -4197,7 +4226,9 @@ def ai_result_scope_is_current(session, token, api, request_target, current_targ
         and current_source_size == request_source_size
         and tuple(current_masks) == tuple(request_masks)
         and current_config is request_config
-        and authorized_source_is_current(api, request_target, request_source, application_pid)
+        and _source_callback_is_current(
+            source_is_current, api, request_target, request_source, application_pid,
+        )
     )
 
 
@@ -6161,7 +6192,29 @@ def main(argv=None, *, _dpi_context_active=False):
     source_label = source_rect = source_size = None
     frame_timestamp = None
     visual_scope_display_geometry = None
+    primary_display_dpi_window = [None]
     narrow_gesture_snapshot = None
+
+    def _current_visual_source_is_current(check_target, check_source):
+        if check_target is not None:
+            return authorized_source_is_current(api, check_target, check_source)
+        return authorized_visual_source_is_current(
+            api, None, check_source, visual_scope_display_geometry, source_size,
+            primary_display_dpi_window[0],
+        )
+
+    def _request_visual_source_is_current(
+            check_target, check_source, expected_geometry, expected_size, dpi_window):
+        if (check_target is not target or check_source != source_label
+                or expected_geometry is not visual_scope_display_geometry
+                or expected_size != source_size
+                or dpi_window != primary_display_dpi_window[0]):
+            return False
+        if check_target is not None:
+            return True
+        return primary_display_scope_is_current(
+            api, dpi_window, expected_geometry, expected_size,
+        )
     fixed_crop_snapshot = None
     crop_mode = False
     mask_mode = False
@@ -8983,19 +9036,27 @@ def main(argv=None, *, _dpi_context_active=False):
             if (model is None or model.ready is not True
                     or not learning_export_rows_align(rows[1], rows[2], examples_snapshot)):
                 raise ValueError
-            historical_comparison_dataset = dataset
-            historical_comparison_examples = tuple(examples_snapshot)
-            historical_comparison_examples_digest = typed_export_state_digest(
-                tuple(examples_snapshot),
-            )
-            historical_comparison_model = model
-            historical_comparison_model_digest = typed_export_state_digest(rows)
-            historical_comparison_holdout = holdout_snapshot
-            clear_historical_candidate(
-                "A completed comparison is ready. Select one unused completed manual direction to review."
-            )
             source_imitation_session.invalidate(clear_binding=True)
-            if selected_snapshot is not None:
+            if selected_snapshot is None:
+                clear_historical_session(
+                    "Run a successful comparison with the current completed rows first.",
+                    clear_binding=True,
+                )
+                source_policy_status.set(source_policy_status_text(
+                    "Saved comparison data cannot authorize a source preview."
+                ))
+            else:
+                historical_comparison_dataset = dataset
+                historical_comparison_examples = tuple(examples_snapshot)
+                historical_comparison_examples_digest = typed_export_state_digest(
+                    tuple(examples_snapshot),
+                )
+                historical_comparison_model = model
+                historical_comparison_model_digest = typed_export_state_digest(rows)
+                historical_comparison_holdout = holdout_snapshot
+                clear_historical_candidate(
+                    "A completed comparison is ready. Select one unused completed manual direction to review."
+                )
                 try:
                     source_binding = make_source_policy_binding(
                         examples_snapshot,
@@ -9016,10 +9077,6 @@ def main(argv=None, *, _dpi_context_active=False):
                     source_policy_status.set(source_policy_status_text(
                         "The current comparison could not authorize a source preview."
                     ))
-            else:
-                source_policy_status.set(source_policy_status_text(
-                    "Saved comparison data cannot authorize a source preview."
-                ))
         except Exception:
             clear_historical_session(
                 "The active trained rows could not be matched to the completed comparison. Compare again.",
@@ -11090,7 +11147,7 @@ def main(argv=None, *, _dpi_context_active=False):
             and frame is not None
             and source_label is not None
             and visual_scope_mode in ("selected_window", "one_shot_region")
-            and authorized_source_is_current(api, target, source_label)
+            and _current_visual_source_is_current(target, source_label)
             and (not require_region or (
                 visual_project.region_selection is not None
                 and visual_region_generation == visual_scope_generation
@@ -11722,7 +11779,7 @@ def main(argv=None, *, _dpi_context_active=False):
                 or (key == "ai" and active_page != "ai_assist")
                 or preview_running or frame is None or visual_frame_captured_at_ms is None
                 or visual_scope_mode not in ("selected_window", "one_shot_region")
-                or not authorized_source_is_current(api, target, source_label)):
+                or not _current_visual_source_is_current(target, source_label)):
             raise locator.LocatorError("stale")
         if key == "screen":
             selected = tuple(screen_review_result_tree.selection())
@@ -13802,7 +13859,7 @@ def main(argv=None, *, _dpi_context_active=False):
             return
         if active_page not in ("monitor", "ai_assist") or (not preview_running and frame is None):
             return
-        if not authorized_source_is_current(api, target, source_label):
+        if not _current_visual_source_is_current(target, source_label):
             clear("ShadowPlayer lost foreground focus or the selected window changed; scope was cleared.")
 
     def cancel_pending_region_selection():
@@ -13866,6 +13923,7 @@ def main(argv=None, *, _dpi_context_active=False):
         target = frame = photo = start = None
         source_label = source_rect = source_size = None
         visual_scope_display_geometry = None
+        primary_display_dpi_window[0] = None
         narrow_gesture_snapshot = None
         fixed_crop_snapshot = None
         frame_timestamp = None
@@ -16586,14 +16644,9 @@ def main(argv=None, *, _dpi_context_active=False):
     def retained_scope_source_is_current():
         if (active_page != "monitor" or frame is None or source_rect is None
                 or source_size is None or visual_scope_mode not in (
-                    "selected_window", "one_shot_region")
-                or not authorized_source_is_current(api, target, source_label)):
+                    "selected_window", "one_shot_region")):
             return False
-        if target is not None:
-            return api_target_is_current(api, target)
-        return primary_display_scope_is_current(
-            api, root.winfo_id(), visual_scope_display_geometry, source_size,
-        )
+        return _current_visual_source_is_current(target, source_label)
 
     def retained_scope_reauthorization_message():
         if target is None:
@@ -17908,18 +17961,26 @@ def main(argv=None, *, _dpi_context_active=False):
             discard_numeric_reading_request(request_token)
             return
         (request_target, request_source, request_frame, request_rect,
-         request_source_size, request_frame_size, request_masks, request_config,
+         request_source_size, request_display_geometry, request_display_dpi_window,
+         request_frame_size, request_masks, request_config,
          request_purpose, request_png_size, request_frame_timestamp,
          request_change_summary, request_frame_id, request_frame_captured_at_ms,
          request_baseline_revision, _request_baseline_frame_id,
          _request_baseline_captured_at_ms, _request_had_manual_reference,
          request_marker_boxes, request_signal_context) = request_scope
+        def poll_request_visual_source_is_current():
+            return _request_visual_source_is_current(
+                request_target, request_source, request_display_geometry,
+                request_source_size, request_display_dpi_window,
+            )
         if not ai_result_scope_is_current(
                 session, scope_generation, api, request_target, target,
                 request_source, source_label, frame, request_frame,
                 tuple(source_rect) if source_rect is not None else None, request_rect,
                 tuple(source_size) if source_size is not None else None, request_source_size,
-                tuple(vision_masks), request_masks, ai_config, request_config):
+                tuple(vision_masks), request_masks, ai_config, request_config,
+                source_is_current=poll_request_visual_source_is_current,
+        ):
             clear("AI result discarded because foreground, source, or request scope changed.")
             discard_numeric_reading_request(request_token)
             return
@@ -18102,6 +18163,7 @@ def main(argv=None, *, _dpi_context_active=False):
                             tuple(source_rect) if source_rect is not None else None, request_rect,
                             tuple(source_size) if source_size is not None else None, request_source_size,
                             tuple(vision_masks), request_masks, ai_config, request_config,
+                            source_is_current=poll_request_visual_source_is_current,
                         )
                     )
                 except Exception:
@@ -18166,6 +18228,7 @@ def main(argv=None, *, _dpi_context_active=False):
                         tuple(source_rect) if source_rect is not None else None, request_rect,
                         tuple(source_size) if source_size is not None else None, request_source_size,
                         tuple(vision_masks), request_masks, ai_config, request_config,
+                        source_is_current=poll_request_visual_source_is_current,
                     )
                 )
 
@@ -18199,6 +18262,7 @@ def main(argv=None, *, _dpi_context_active=False):
                     tuple(source_rect) if source_rect is not None else None, request_rect,
                     tuple(source_size) if source_size is not None else None, request_source_size,
                     tuple(vision_masks), request_masks, ai_config, request_config,
+                    source_is_current=poll_request_visual_source_is_current,
                 )
                 and visual_frame_id == request_frame_id
                 and visual_frame_captured_at_ms == request_frame_captured_at_ms):
@@ -18229,7 +18293,7 @@ def main(argv=None, *, _dpi_context_active=False):
         if ai_worker_busy or ai_review_busy or historical_review_busy:
             status.set("An AI request or review decision is already being prepared. Wait for it to finish.")
             return
-        if not authorized_source_is_current(api, target, source_label):
+        if not _current_visual_source_is_current(target, source_label):
             clear("Foreground or selected source authorization could not be verified; scope was cleared.")
             return
         if ai_config is None:
@@ -18290,6 +18354,8 @@ def main(argv=None, *, _dpi_context_active=False):
         request_source = source_label
         request_rect = tuple(source_rect)
         request_source_size = tuple(source_size)
+        request_display_geometry = visual_scope_display_geometry
+        request_display_dpi_window = primary_display_dpi_window[0]
         request_frame_timestamp = frame_timestamp
         request_frame_id = visual_frame_id
         request_frame_captured_at_ms = visual_frame_captured_at_ms
@@ -18349,7 +18415,8 @@ def main(argv=None, *, _dpi_context_active=False):
         ai_worker_token = request_token
         ai_worker_scope = (
             request_target, request_source, request_frame, request_rect,
-            request_source_size, request_frame_size, request_masks, request_config,
+            request_source_size, request_display_geometry, request_display_dpi_window,
+            request_frame_size, request_masks, request_config,
             purpose, request_png_size, request_frame_timestamp, request_change_summary,
             request_frame_id, request_frame_captured_at_ms, request_baseline_revision,
             request_baseline_frame_id, request_baseline_captured_at_ms,
@@ -18372,6 +18439,15 @@ def main(argv=None, *, _dpi_context_active=False):
         request_client = None
         prepared_request = None
 
+        def request_visual_source_is_current():
+            return _source_callback_is_current(
+                lambda: _request_visual_source_is_current(
+                    request_target, request_source, request_display_geometry,
+                    request_source_size, request_display_dpi_window,
+                ),
+                api, request_target, request_source, None,
+            )
+
         def request_scope_is_current():
             return (
                 ai_review_epoch.current(review_ticket)
@@ -18383,6 +18459,7 @@ def main(argv=None, *, _dpi_context_active=False):
                     tuple(source_rect) if source_rect is not None else None, request_rect,
                     tuple(source_size) if source_size is not None else None, request_source_size,
                     tuple(vision_masks), request_masks, ai_config, request_config,
+                    source_is_current=request_visual_source_is_current,
                 )
                 and (request_config.provider != "ollama_local" or (
                     isinstance(request_local_model_proof, VerifiedLocalModel)
@@ -18480,7 +18557,8 @@ def main(argv=None, *, _dpi_context_active=False):
 
         ai_worker_scope = (
             request_target, request_source, request_frame, request_rect,
-            request_source_size, request_frame_size, request_masks, request_config,
+            request_source_size, request_display_geometry, request_display_dpi_window,
+            request_frame_size, request_masks, request_config,
             purpose, request_png_size, request_frame_timestamp, request_change_summary,
             request_frame_id, request_frame_captured_at_ms, request_baseline_revision,
             request_baseline_frame_id, request_baseline_captured_at_ms,
@@ -18510,7 +18588,7 @@ def main(argv=None, *, _dpi_context_active=False):
 
         if not request_scope_is_current():
             if ai_active_mailbox is mailbox:
-                if not authorized_source_is_current(api, target, source_label):
+                if not _current_visual_source_is_current(target, source_label):
                     clear("Foreground or selected source authorization changed; scope was cleared.")
                 elif finish_ai_request(mailbox):
                     status.set("Review closed. The selection or settings changed. No request was sent.")
@@ -18589,6 +18667,7 @@ def main(argv=None, *, _dpi_context_active=False):
                                 return False
                             authorized = authorize_ai_transport(
                                 ai_send_gate, request_token, api, request_target, request_source,
+                                source_is_current=request_visual_source_is_current,
                             )
                             if not authorized:
                                 ai_send_gate.revoke(request_token)
@@ -18614,7 +18693,7 @@ def main(argv=None, *, _dpi_context_active=False):
                     authorize_send=authorize_after_preflight,
                 )
                 if (not session.accepts_result(scope_generation)
-                        or not authorized_source_is_current(api, request_target, request_source)):
+                        or not request_visual_source_is_current()):
                     entry = (
                         request_token, None, None,
                         "Foreground or selected source changed; response discarded",
@@ -18749,6 +18828,8 @@ def main(argv=None, *, _dpi_context_active=False):
         review_source = source_label
         review_rect = tuple(source_rect) if source_rect is not None else None
         review_source_size = tuple(source_size) if source_size is not None else None
+        review_display_geometry = visual_scope_display_geometry
+        review_display_dpi_window = primary_display_dpi_window[0]
         review_masks = tuple(vision_masks)
         review_config = ai_config
         base_revision = teach_round_revision
@@ -18807,6 +18888,10 @@ def main(argv=None, *, _dpi_context_active=False):
                     tuple(source_rect) if source_rect is not None else None, review_rect,
                     tuple(source_size) if source_size is not None else None, review_source_size,
                     tuple(vision_masks), review_masks, ai_config, review_config,
+                    source_is_current=lambda: _request_visual_source_is_current(
+                        review_target, review_source, review_display_geometry,
+                        review_source_size, review_display_dpi_window,
+                    ),
                 )
             )
 
@@ -18895,7 +18980,7 @@ def main(argv=None, *, _dpi_context_active=False):
             return True
 
         try:
-            if not authorized_source_is_current(api, review_target, review_source):
+            if not _current_visual_source_is_current(review_target, review_source):
                 if selected_review_source_is_unchanged():
                     clear("Foreground or selected source authorization could not be verified; scope was cleared.")
                 return
@@ -18992,9 +19077,7 @@ def main(argv=None, *, _dpi_context_active=False):
                         "An accepted AI label is changing the learning data; the active Teach supplement was stopped first."):
                     status.set("The AI label was not adopted because the active Teach supplement did not stop safely.")
                     return
-                source_authorized = authorized_source_is_current(
-                    api, review_target, review_source,
-                )
+                source_authorized = _current_visual_source_is_current(review_target, review_source)
                 post_stop_secrets = [
                     reason, _safe_visual_display_text(reason),
                     review_suggestion.reason,
@@ -19057,9 +19140,7 @@ def main(argv=None, *, _dpi_context_active=False):
                 learning_current_after_sync = learning_state_is_current(
                     expected_controllers=expected_controllers,
                 )
-                source_authorized_after_sync = authorized_source_is_current(
-                    api, review_target, review_source,
-                )
+                source_authorized_after_sync = _current_visual_source_is_current(review_target, review_source)
                 post_sync_values = [
                     reason, _safe_visual_display_text(reason),
                     review_suggestion.reason,
@@ -19708,7 +19789,7 @@ def main(argv=None, *, _dpi_context_active=False):
         if active_page not in ("monitor", "ai_assist"):
             return
         if target is not None or frame is not None:
-            if not authorized_source_is_current(api, target, source_label):
+            if not _current_visual_source_is_current(target, source_label):
                 clear("ShadowPlayer lost foreground focus or the selected source changed; scope was cleared.")
                 return
         check_location_preview()
@@ -19770,6 +19851,14 @@ def main(argv=None, *, _dpi_context_active=False):
         nonlocal region_selection_token, region_selection_cancel
         clear()
         picker.set("")
+        try:
+            region_dpi_window = root.winfo_id()
+        except Exception:
+            status.set("The primary display geometry could not be verified. Select again.")
+            return
+        if type(region_dpi_window) is not int or region_dpi_window <= 0:
+            status.set("The primary display geometry could not be verified. Select again.")
+            return
         selection_generation = visual_scope_generation
         selection_page = active_page
         try:
@@ -19841,7 +19930,7 @@ def main(argv=None, *, _dpi_context_active=False):
                 if (primary_size != expected_primary_size
                         or expected_geometry is None or geometry_window is None
                         or not primary_display_scope_is_current(
-                            api, geometry_window, expected_geometry, expected_primary_size,
+                            api, region_dpi_window, expected_geometry, expected_primary_size,
                         )
                         or not is_current(candidate)
                         or not isinstance(area, tuple) or len(area) != 4
@@ -19875,6 +19964,7 @@ def main(argv=None, *, _dpi_context_active=False):
                 )
 
             staged_previous = [None]
+            staged_previous_dpi_window = [None]
 
             def stage():
                 nonlocal frame, target, source_label, source_rect, source_size, crop_mode
@@ -19882,6 +19972,7 @@ def main(argv=None, *, _dpi_context_active=False):
                 nonlocal visual_scope_time_origin, visual_frame_captured_at_ms
                 nonlocal visual_region_frame_id, visual_region_generation, visual_region_mode
                 nonlocal visual_scope_display_geometry
+                staged_previous_dpi_window[0] = primary_display_dpi_window[0]
                 new_timestamp = datetime.now().astimezone().isoformat(timespec="seconds")
                 new_time_origin = monotonic()
                 previous = (
@@ -19910,6 +20001,7 @@ def main(argv=None, *, _dpi_context_active=False):
                 visual_region_generation = None
                 visual_region_mode = False
                 visual_scope_display_geometry = expected_geometry
+                primary_display_dpi_window[0] = region_dpi_window
                 return previous
 
             def rollback(previous):
@@ -19923,6 +20015,7 @@ def main(argv=None, *, _dpi_context_active=False):
                  visual_scope_time_origin, visual_frame_captured_at_ms,
                  visual_region_frame_id, visual_region_generation, visual_region_mode,
                  visual_scope_display_geometry) = previous
+                primary_display_dpi_window[0] = staged_previous_dpi_window[0]
                 try:
                     canvas.delete("all")
                     update_monitor_buttons()
@@ -19937,7 +20030,7 @@ def main(argv=None, *, _dpi_context_active=False):
 
             def verify_display_size():
                 if (not primary_display_scope_is_current(
-                            api, region_geometry_capture[1], region_geometry_capture[0],
+                            api, region_dpi_window, region_geometry_capture[0],
                             expected_primary_size,
                         )
                         or not provisional_current()):
@@ -19946,7 +20039,7 @@ def main(argv=None, *, _dpi_context_active=False):
             def verify_final_display_size():
                 if (not provisional_current()
                         or not primary_display_scope_is_current(
-                            api, region_geometry_capture[1], region_geometry_capture[0],
+                            api, region_dpi_window, region_geometry_capture[0],
                             expected_primary_size,
                         )):
                     raise PermissionError("Primary display selection changed before it could be kept")
@@ -20306,3 +20399,4 @@ if __name__ == "__main__":
 
 
 # Signature: OpenAI-Codex
+# Signature: OpenAI-Codex_SourceCode02

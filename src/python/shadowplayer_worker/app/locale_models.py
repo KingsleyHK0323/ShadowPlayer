@@ -175,6 +175,60 @@ MESSAGES: dict[str, tuple[str, str, str, str]] = {
         "無法完成本機模型核實。",
         "无法完成本地模型核实。",
     ),
+    "The local connection failed during model verification. No chat request was sent.": (
+        "The local connection failed during model verification. No chat request was sent.",
+        "本機連線在模型核實期間失敗。未發出聊天請求。",
+        "本機連線在模型驗證期間失敗。未送出聊天請求。",
+        "本地连接在模型核验期间失败。未发送聊天请求。",
+    ),
+    "The local metadata check timed out. No chat request was sent.": (
+        "The local metadata check timed out. No chat request was sent.",
+        "本機模型中繼資料核實逾時。未發出聊天請求。",
+        "本機模型中繼資料驗證逾時。未送出聊天請求。",
+        "本地模型元数据核验超时。未发送聊天请求。",
+    ),
+    "The local endpoint returned a non-success HTTP status during model verification. No chat request was sent.": (
+        "The local endpoint returned a non-success HTTP status during model verification. No chat request was sent.",
+        "本機端點在模型核實期間回傳非成功的 HTTP 狀態。未發出聊天請求。",
+        "本機端點在模型驗證期間回傳非成功的 HTTP 狀態。未送出聊天請求。",
+        "本地端点在模型核验期间返回非成功 HTTP 状态。未发送聊天请求。",
+    ),
+    "The local endpoint returned invalid or unsupported model metadata, or exceeded a response limit. No chat request was sent.": (
+        "The local endpoint returned invalid or unsupported model metadata, or exceeded a response limit. No chat request was sent.",
+        "本機端點回傳無效或不支援的模型中繼資料，或回應超出限制。未發出聊天請求。",
+        "本機端點回傳無效或不支援的模型中繼資料，或回應超出限制。未送出聊天請求。",
+        "本地端点返回无效或不支持的模型元数据，或响应超出限制。未发送聊天请求。",
+    ),
+    "No unique verified matching model was found in the installed model list. No chat request was sent.": (
+        "No unique verified matching model was found in the installed model list. No chat request was sent.",
+        "在已安裝模型清單中找不到唯一可核實的相符模型。未發出聊天請求。",
+        "在已安裝模型清單中找不到唯一可驗證的相符模型。未送出聊天請求。",
+        "在已安装模型列表中找不到唯一可验证的匹配模型。未发送聊天请求。",
+    ),
+    "The selected model identity changed after verification. Select it again before sending. No chat request was sent.": (
+        "The selected model identity changed after verification. Select it again before sending. No chat request was sent.",
+        "核實後所選模型的身分已變更。請在傳送前重新選取。未發出聊天請求。",
+        "驗證後所選模型的身分已變更。請在送出前重新選取。未送出聊天請求。",
+        "核验后所选模型的身份已更改。请在发送前重新选择。未发送聊天请求。",
+    ),
+    "The selected model could not be verified as local. No chat request was sent.": (
+        "The selected model could not be verified as local. No chat request was sent.",
+        "無法核實所選模型為本機模型。未發出聊天請求。",
+        "無法驗證所選模型為本機模型。未送出聊天請求。",
+        "无法核实所选模型为本地模型。未发送聊天请求。",
+    ),
+    "The selected local model does not support a required capability for this request. No chat request was sent.": (
+        "The selected local model does not support a required capability for this request. No chat request was sent.",
+        "所選本機模型不支援此請求所需的能力。未發出聊天請求。",
+        "所選本機模型不支援此請求所需的能力。未送出聊天請求。",
+        "所选本地模型缺少此请求所需的能力。未发送聊天请求。",
+    ),
+    "The local model check failed without a safe classification. No chat request was sent.": (
+        "The local model check failed without a safe classification. No chat request was sent.",
+        "本機模型核實失敗，無法安全分類。未發出聊天請求。",
+        "本機模型驗證失敗，無法安全分類。未送出聊天請求。",
+        "本地模型核验失败，无法安全分类。未发送聊天请求。",
+    ),
     "The selection or settings changed. Start a new local model check.": (
         "The selection or settings changed. Start a new local model check.",
         "選取內容或設定已變更。請重新核實本機模型。",
@@ -892,3 +946,4 @@ MESSAGES: dict[str, tuple[str, str, str, str]] = {
     ),
     "Manual review is required.": ("Manual review is required.", "需要人工檢視。", "需要人工檢視。", "需要人工检查。"),
 }
+# Signature: OpenAI-Codex_Source_Code_04

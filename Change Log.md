@@ -1,5 +1,14 @@
 # Change Log
 
+## 2026-12-22 — Scoped source-boundary and regression updates (#35)
+
+- Recheck retained primary-display selections against saved pixel size, DPI and monitor topology. Clear stale selections and require a new selection. Keep AI authorization and result display bound to the same saved bounds before and after a request.
+- Mark a Teach polling interval uncertain when joystick axis, button or POV directions oppose one another, instead of recording a false neutral. Preserve a genuine observed `0.0`. Physical controller hardware has not been validated.
+- Show fixed, non-sensitive Ollama model-check diagnostics on the AI settings page in the five existing display languages. Historical review maps model-check outcomes to broader pre-send failure categories and does not expose those detailed diagnostics. The earlier local request failure has not been re-tested, so its cause remains unverified.
+- Regression tests cover saving and loading the existing `.spcompare.json` comparison file, preserving its human holdout and local AI provenance, and refusing to overwrite an existing file.
+- Clarify that an imported `.spcompare.json` report remains reviewable with its stored human holdout but does not authorize historical AI review or source-policy preview. A new successful eligible comparison against the current Teach data is required before either action.
+- These source-candidate changes have not been verified with live Ollama or physical controller hardware and do not establish full real-user acceptance. <!-- OpenAI-Codex_Source_Code_05 -->
+
 ## 2026-12-21 — Windows 1.0.1 candidate identity
 
 - Set the Windows product and Start Menu shortcut names to ShadowPlayer and the publisher to KingsleyHK0323. Both installer formats replace the v1.0.0 registration and shortcut during an upgrade.

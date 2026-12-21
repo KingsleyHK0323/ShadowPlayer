@@ -12,7 +12,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
 before_imports = frozenset(sys.modules)
 from shadowplayer_worker.providers.ollama_local import (
     MAX_METADATA_BYTES, MAX_SHOW_BYTES, MAX_TIMEOUT_SECONDS,
-    LocalModelIdentity, OllamaLocalClient, OllamaLocalError, OllamaLocalErrorCode,
+    LocalModelIdentity, OllamaLocalClient, OllamaLocalDiagnosticReason,
+    OllamaLocalError, OllamaLocalErrorCode,
 )
 ollama_imported_modules = frozenset(sys.modules) - before_imports
 
@@ -411,6 +412,148 @@ class OllamaLocalMetadataTests(unittest.TestCase):
         self.assertNotIn(secret, str(raised.exception))
 
 
+    def test_diagnostic_reasons_distinguish_metadata_transport_http_and_payload(self):
+        private_detail = "synthetic-private-model-and-response-detail"
+        cases = (
+            (
+                TimeoutError(private_detail), OllamaLocalErrorCode.METADATA_TIMEOUT,
+                OllamaLocalDiagnosticReason.TIMED_OUT,
+            ),
+            (
+                OSError(private_detail), OllamaLocalErrorCode.METADATA_UNAVAILABLE,
+                OllamaLocalDiagnosticReason.CONNECTION_FAILED,
+            ),
+            (
+                RuntimeError(private_detail), OllamaLocalErrorCode.CHECK_UNKNOWN,
+                OllamaLocalDiagnosticReason.CHECK_UNKNOWN,
+            ),
+            (
+                ("not-json-" + private_detail).encode(), OllamaLocalErrorCode.METADATA_INVALID,
+                OllamaLocalDiagnosticReason.RESPONSE_INVALID,
+            ),
+            (
+                b"x" * (MAX_METADATA_BYTES + 1), OllamaLocalErrorCode.METADATA_INVALID,
+                OllamaLocalDiagnosticReason.RESPONSE_INVALID,
+            ),
+        )
+        messages = []
+        for response, expected_code, expected_reason in cases:
+            transport = FakeMetadataTransport([response])
+            with self.assertRaises(OllamaLocalError) as raised:
+                OllamaLocalClient(transport).list_models(ENDPOINT)
+            error = raised.exception
+            self.assertIs(error.code, expected_code)
+            self.assertIs(error.diagnostic_reason, expected_reason)
+            self.assertNotIn(private_detail, str(error))
+            self.assertNotIn(ENDPOINT, str(error))
+            self.assertNotIn(MODEL, str(error))
+            self.assertEqual(len(transport.calls), 1)
+            self.assertFalse(any("/api/chat" in call[0] for call in transport.calls))
+            messages.append(str(error))
+        self.assertGreaterEqual(len(set(messages)), 4)
+
+        response = FakeHTTPResponse(b"{}", status=503)
+        connection = FakeHTTPConnection("unused", 0, 0)
+        connection.response = response
+        with patch(
+            "shadowplayer_worker.providers.ollama_local.http.client.HTTPConnection",
+            return_value=connection,
+        ):
+            with self.assertRaises(OllamaLocalError) as rejected:
+                OllamaLocalClient().list_models(ENDPOINT)
+        self.assertIs(rejected.exception.code, OllamaLocalErrorCode.METADATA_UNAVAILABLE)
+        self.assertIs(rejected.exception.diagnostic_reason, OllamaLocalDiagnosticReason.HTTP_REJECTED)
+        self.assertNotIn(ENDPOINT, str(rejected.exception))
+        self.assertNotIn(MODEL, str(rejected.exception))
+        self.assertNotIn("503", str(rejected.exception))
+        self.assertEqual(len(connection.requests), 1)
+        self.assertTrue(connection.closed)
+
+    def test_diagnostic_reasons_distinguish_model_identity_locality_and_capability(self):
+        ambiguous_lists = (
+            (),
+            (tag(), tag("LLAVA:7B", digest="b" * 64)),
+        )
+        for rows in ambiguous_lists:
+            transport = FakeMetadataTransport([tags_payload(*rows)])
+            with self.assertRaises(OllamaLocalError) as raised:
+                OllamaLocalClient(transport).verify_model(ENDPOINT, MODEL, "text")
+            self.assertIs(raised.exception.code, OllamaLocalErrorCode.MODEL_REJECTED)
+            self.assertIs(
+                raised.exception.diagnostic_reason,
+                OllamaLocalDiagnosticReason.MODEL_NOT_UNIQUELY_VERIFIED,
+            )
+            self.assertEqual(len(transport.calls), 1)
+            self.assertFalse(any("/api/chat" in call[0] for call in transport.calls))
+            self.assertNotIn(MODEL, str(raised.exception))
+            self.assertNotIn(ENDPOINT, str(raised.exception))
+
+        changed = FakeMetadataTransport([tags_payload(tag())])
+        selected = LocalModelIdentity(MODEL, "b" * 64, 1024)
+        with self.assertRaises(OllamaLocalError) as changed_error:
+            OllamaLocalClient(changed).verify_model(
+                ENDPOINT, MODEL, "text", expected_identity=selected,
+            )
+        self.assertIs(changed_error.exception.code, OllamaLocalErrorCode.MODEL_REJECTED)
+        self.assertIs(
+            changed_error.exception.diagnostic_reason,
+            OllamaLocalDiagnosticReason.MODEL_IDENTITY_CHANGED,
+        )
+        self.assertEqual(len(changed.calls), 1)
+
+        changed_show = FakeMetadataTransport([
+            tags_payload(tag()), show_payload(model="synthetic-other-model"),
+        ])
+        with self.assertRaises(OllamaLocalError) as changed_show_error:
+            OllamaLocalClient(changed_show).verify_model(ENDPOINT, MODEL, "text")
+        self.assertIs(
+            changed_show_error.exception.diagnostic_reason,
+            OllamaLocalDiagnosticReason.MODEL_IDENTITY_CHANGED,
+        )
+        self.assertNotIn("synthetic-other-model", str(changed_show_error.exception))
+        self.assertEqual(len(changed_show.calls), 2)
+
+        locality = FakeMetadataTransport([
+            tags_payload(tag()),
+            show_payload(details={"remote_host": "synthetic-private-host"}),
+        ])
+        with self.assertRaises(OllamaLocalError) as locality_error:
+            OllamaLocalClient(locality).verify_model(ENDPOINT, MODEL, "text")
+        self.assertIs(locality_error.exception.code, OllamaLocalErrorCode.MODEL_REJECTED)
+        self.assertIs(
+            locality_error.exception.diagnostic_reason,
+            OllamaLocalDiagnosticReason.LOCALITY_UNVERIFIED,
+        )
+        self.assertNotIn("synthetic-private-host", str(locality_error.exception))
+        self.assertEqual(len(locality.calls), 2)
+
+        malformed_show = FakeMetadataTransport([
+            tags_payload(tag()),
+            json.dumps({"model": MODEL, "capabilities": "completion"}).encode(),
+        ])
+        with self.assertRaises(OllamaLocalError) as malformed_error:
+            OllamaLocalClient(malformed_show).verify_model(ENDPOINT, MODEL, "text")
+        self.assertIs(
+            malformed_error.exception.diagnostic_reason,
+            OllamaLocalDiagnosticReason.RESPONSE_INVALID,
+        )
+        self.assertEqual(len(malformed_show.calls), 2)
+
+        missing_capability = FakeMetadataTransport([
+            tags_payload(tag()), show_payload(capabilities=("vision",)),
+        ])
+        with self.assertRaisesRegex(OllamaLocalError, "does not support") as capability_error:
+            OllamaLocalClient(missing_capability).verify_model(ENDPOINT, MODEL, "text")
+        self.assertIs(capability_error.exception.code, OllamaLocalErrorCode.MODEL_REJECTED)
+        self.assertIs(
+            capability_error.exception.diagnostic_reason,
+            OllamaLocalDiagnosticReason.REQUIRED_CAPABILITY_MISSING,
+        )
+        for transport in (locality, malformed_show, missing_capability):
+            self.assertFalse(any("/api/chat" in call[0] for call in transport.calls))
+
+
 if __name__ == "__main__":
     unittest.main()
 # Layout: OpenAI-Codex_layout_architect
+# OpenAI-Codex_Source_Code_04

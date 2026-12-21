@@ -1,7 +1,7 @@
 """Headless visual play checks.
 
 OpenAI-Codex_vision; supplement inputs by OpenAI-Codex_beta_teach_inputs;
-transactional controller by OpenAI-Codex_beta_controller.
+transactional controller by OpenAI-Codex_beta_controller; joystick conflict regression by OpenAI-Codex_Source_Code_01.
 """
 
 import ast
@@ -1378,6 +1378,115 @@ class TeachLabelEvidenceTests(unittest.TestCase):
             aligned, 0.0, (source,), (), 0, True, 0), (0.0, "manual_pointer"))
         self.assertEqual(play._selected_continuous_values(
             (), (source,), (source,), active=True, has_control=True), ())
+
+    def test_joystick_conflict_survives_interval_return_to_neutral(self):
+        source = "Game controller"
+
+        class FakeWinMM:
+            def __init__(self):
+                self.reading = devices.JoystickReading((32767,) * 6, 0b11)
+
+            def joy_get_num_devs(self):
+                return 1
+
+            def joy_get_pos_ex(self, slot):
+                return self.reading if slot == 0 else None
+
+        api = FakeWinMM()
+        session = devices.InputDeviceSession(
+            joystick_backend=devices.WinMMJoystickBackend(api),
+        )
+        session.configure(
+            {source},
+            {source: devices.JoystickBinding(
+                source, axis=None, left_button=0, right_button=1, use_pov=False,
+            )},
+        )
+        history = devices.TimedControlHistory()
+        aligned = SimpleNamespace(action=0, ambiguous_short_press_interval_skipped=False)
+
+        def record_snapshot(target, timestamp):
+            control = session.last_control_value
+            sources, active = play._control_contributor_sources(
+                session.last_control_values,
+            )
+            evidence = play._record_teach_input_evidence(
+                target, session, timestamp, control, sources, active,
+                has_control=control is not None,
+            )
+            return control, sources, active, evidence
+
+        conflicted = session.poll(focused=True)
+        self.assertEqual(conflicted, 0.0)
+        self.assertIs(type(conflicted), float)
+        self.assertTrue(session.last_joystick_conflict)
+        _control, _sources, _active, first_evidence = record_snapshot(history, 1.0)
+        self.assertEqual(first_evidence, (3, True))
+
+        api.reading = devices.JoystickReading((32767,) * 6, 0)
+        recentered = session.poll(focused=True)
+        self.assertEqual(recentered, 0.0)
+        self.assertIs(type(recentered), float)
+        self.assertFalse(session.last_joystick_conflict)
+        control, sources, active, evidence = record_snapshot(history, 1.05)
+        self.assertEqual(evidence, (0, True))
+
+        control, sources, active = history.at_snapshot(1.05)
+        directions, present, start, overlap = history.teach_evidence_between(0.99, 1.05)
+        self.assertEqual(directions, 3)
+        self.assertTrue(present)
+        self.assertTrue(overlap)
+        self.assertIsNone(play._teach_sample_label(
+            aligned, control, sources, active, directions, present, start, overlap,
+        ))
+
+        neutral_history = devices.TimedControlHistory()
+        record_snapshot(neutral_history, 2.0)
+        control, sources, active = neutral_history.at_snapshot(2.0)
+        directions, present, start, overlap = neutral_history.teach_evidence_between(1.9, 2.0)
+        label = play._teach_sample_label(
+            aligned, control, sources, active, directions, present, start, overlap,
+        )
+        self.assertEqual(label, (0.0, "manual_game_controller"))
+        self.assertIs(type(label[0]), float)
+
+        self.assertIsNone(session.poll(focused=False))
+        self.assertFalse(session.last_joystick_conflict)
+        self.assertEqual(session.last_control_values, ())
+
+        source_text = Path(play.__file__).read_text(encoding="utf-8")
+        tree = ast.parse(source_text)
+        main = next(node for node in tree.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        nested = {node.name: node for node in ast.walk(main)
+                  if isinstance(node, ast.FunctionDef)}
+        sync = nested["sync_teach_input"]
+        self.assertTrue(any(
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "_record_teach_input_evidence"
+            for node in ast.walk(sync)
+        ))
+        tick = nested["tick"]
+        focus_guard = next(
+            node for node in ast.walk(tick)
+            if isinstance(node, ast.If)
+            and any(isinstance(child, ast.Call)
+                    and isinstance(child.func, ast.Attribute)
+                    and child.func.attr == "focus_get"
+                    for child in ast.walk(node.test))
+            and any(isinstance(child, ast.Constant)
+                    and isinstance(child.value, str)
+                    and "Paused on focus loss" in child.value
+                    for child in ast.walk(node))
+        )
+        sync_line = min(
+            node.lineno for node in ast.walk(tick)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "sync_teach_input"
+        )
+        self.assertLess(focus_guard.lineno, sync_line)
 
     def test_observation_capacity_includes_skipped_intervals(self):
         supplement = play._SupplementRound(1, 0)

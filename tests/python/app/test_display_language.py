@@ -54,6 +54,99 @@ class DisplayLanguageCoreTests(unittest.TestCase):
             with self.subTest(english=english):
                 self.assertEqual(language.MESSAGES[english], translations)
 
+    def test_local_model_diagnostics_are_registered_and_fixed_for_all_languages(self):
+        from shadowplayer_worker.app.locale_models import MESSAGES as model_messages
+        from shadowplayer_worker.providers.ollama_local import (
+            OllamaLocalDiagnosticReason,
+            OllamaLocalError,
+        )
+
+        expected = {
+            OllamaLocalDiagnosticReason.CONNECTION_FAILED: (
+                "The local connection failed during model verification. No chat request was sent.",
+                "本機連線在模型核實期間失敗。未發出聊天請求。",
+                "本機連線在模型驗證期間失敗。未送出聊天請求。",
+                "本地连接在模型核验期间失败。未发送聊天请求。",
+            ),
+            OllamaLocalDiagnosticReason.TIMED_OUT: (
+                "The local metadata check timed out. No chat request was sent.",
+                "本機模型中繼資料核實逾時。未發出聊天請求。",
+                "本機模型中繼資料驗證逾時。未送出聊天請求。",
+                "本地模型元数据核验超时。未发送聊天请求。",
+            ),
+            OllamaLocalDiagnosticReason.HTTP_REJECTED: (
+                "The local endpoint returned a non-success HTTP status during model verification. No chat request was sent.",
+                "本機端點在模型核實期間回傳非成功的 HTTP 狀態。未發出聊天請求。",
+                "本機端點在模型驗證期間回傳非成功的 HTTP 狀態。未送出聊天請求。",
+                "本地端点在模型核验期间返回非成功 HTTP 状态。未发送聊天请求。",
+            ),
+            OllamaLocalDiagnosticReason.RESPONSE_INVALID: (
+                "The local endpoint returned invalid or unsupported model metadata, or exceeded a response limit. No chat request was sent.",
+                "本機端點回傳無效或不支援的模型中繼資料，或回應超出限制。未發出聊天請求。",
+                "本機端點回傳無效或不支援的模型中繼資料，或回應超出限制。未送出聊天請求。",
+                "本地端点返回无效或不支持的模型元数据，或响应超出限制。未发送聊天请求。",
+            ),
+            OllamaLocalDiagnosticReason.MODEL_NOT_UNIQUELY_VERIFIED: (
+                "No unique verified matching model was found in the installed model list. No chat request was sent.",
+                "在已安裝模型清單中找不到唯一可核實的相符模型。未發出聊天請求。",
+                "在已安裝模型清單中找不到唯一可驗證的相符模型。未送出聊天請求。",
+                "在已安装模型列表中找不到唯一可验证的匹配模型。未发送聊天请求。",
+            ),
+            OllamaLocalDiagnosticReason.MODEL_IDENTITY_CHANGED: (
+                "The selected model identity changed after verification. Select it again before sending. No chat request was sent.",
+                "核實後所選模型的身分已變更。請在傳送前重新選取。未發出聊天請求。",
+                "驗證後所選模型的身分已變更。請在送出前重新選取。未送出聊天請求。",
+                "核验后所选模型的身份已更改。请在发送前重新选择。未发送聊天请求。",
+            ),
+            OllamaLocalDiagnosticReason.LOCALITY_UNVERIFIED: (
+                "The selected model could not be verified as local. No chat request was sent.",
+                "無法核實所選模型為本機模型。未發出聊天請求。",
+                "無法驗證所選模型為本機模型。未送出聊天請求。",
+                "无法核实所选模型为本地模型。未发送聊天请求。",
+            ),
+            OllamaLocalDiagnosticReason.REQUIRED_CAPABILITY_MISSING: (
+                "The selected local model does not support a required capability for this request. No chat request was sent.",
+                "所選本機模型不支援此請求所需的能力。未發出聊天請求。",
+                "所選本機模型不支援此請求所需的能力。未送出聊天請求。",
+                "所选本地模型缺少此请求所需的能力。未发送聊天请求。",
+            ),
+            OllamaLocalDiagnosticReason.CHECK_UNKNOWN: (
+                "The local model check failed without a safe classification. No chat request was sent.",
+                "本機模型核實失敗，無法安全分類。未發出聊天請求。",
+                "本機模型驗證失敗，無法安全分類。未送出聊天請求。",
+                "本地模型核验失败，无法安全分类。未发送聊天请求。",
+            ),
+        }
+        self.assertEqual(set(OllamaLocalDiagnosticReason), set(expected))
+        codes = {
+            "en-US": None,
+            "en-GB": 0,
+            "zh-HK": 1,
+            "zh-TW": 2,
+            "zh-CN": 3,
+        }
+        for reason, translations in expected.items():
+            with self.subTest(reason=reason):
+                error = OllamaLocalError(
+                    "synthetic detail must not appear",
+                    diagnostic_reason=reason,
+                )
+                english = str(error)
+                self.assertEqual(model_messages[english], translations)
+                self.assertIn("No chat request was sent.", english)
+                self.assertNotIn("synthetic detail must not appear", english)
+                for code, index in codes.items():
+                    expected_text = english if index is None else translations[index]
+                    with self.subTest(language=code):
+                        self.assertEqual(language.text(english, code), expected_text)
+                        self.assertNotIn("synthetic detail must not appear", expected_text)
+
+        user_text = "Unregistered local model text: synthetic-value"
+        self.assertNotIn(user_text, model_messages)
+        for code in codes:
+            with self.subTest(language=code, unknown=True):
+                self.assertEqual(language.text(user_text, code), user_text)
+
     def test_selection_rejects_invalid_codes_without_changing_current(self):
         language.select("zh-HK")
         for invalid in ("en", "EN-US", "", None, True, 1):
@@ -479,3 +572,4 @@ class DisplayLanguageUiAdapterTests(unittest.TestCase):
 
 
 # Signature: OpenAI-Codex
+# Signature: OpenAI-Codex_Source_Code_04

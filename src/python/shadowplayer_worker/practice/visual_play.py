@@ -1,6 +1,6 @@
 """ShadowPlayer • Signal Catch. Run this file on Windows with Tk and Pillow.
 
-OpenAI-Codex_vision; embedded-page integration OpenAI-Codex. Supplement inputs by OpenAI-Codex_beta_teach_inputs. Only the game's own canvas is observed and controlled.
+OpenAI-Codex_vision; embedded-page integration OpenAI-Codex. Supplement inputs by OpenAI-Codex_beta_teach_inputs. Only the game's own canvas is observed and controlled. Joystick conflict evidence by OpenAI-Codex_Source_Code_01.
 """
 
 from __future__ import annotations
@@ -654,6 +654,26 @@ def _continuous_input_evidence(source_values, *, pointer_conflict=False):
     return directions, present
 
 
+def _record_teach_input_evidence(timed_controls, input_session, timestamp, control,
+                                 sources, active_sources, *, has_control):
+    """Record bounded input evidence from one device-session snapshot."""
+    continuous_values = _selected_continuous_values(
+        input_session.last_control_values, input_session.enabled_sources,
+        input_session.unavailable_sources, active=input_session.active,
+        has_control=has_control,
+    )
+    directions, present = _continuous_input_evidence(
+        continuous_values,
+        pointer_conflict=(input_session.last_pointer_conflict
+                          or getattr(input_session, "last_joystick_conflict", False)),
+    )
+    timed_controls.record(
+        timestamp, control, sources, active_sources=active_sources,
+        continuous_directions=directions, continuous_present=present,
+    )
+    return directions, present
+
+
 def _teach_sample_label(aligned, control, sources, active_sources,
                         continuous_directions, continuous_present, start_directions,
                         continuous_overlap=False):
@@ -1191,12 +1211,9 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
                 sources = current_sources
             if active_sources is None:
                 active_sources = current_active
-        directions, present = _continuous_input_evidence(
-            current_continuous_values(), pointer_conflict=input_session.last_pointer_conflict,
-        )
-        timed_controls.record(
-            timestamp, control, sources, active_sources=active_sources,
-            continuous_directions=directions, continuous_present=present,
+        _record_teach_input_evidence(
+            timed_controls, input_session, timestamp, control, sources, active_sources,
+            has_control=latest_device_control is not None,
         )
 
     def receive_supplement_pointer(event):

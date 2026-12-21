@@ -36,14 +36,62 @@ class OllamaLocalErrorCode(str, Enum):
     CHECK_UNKNOWN = "check_unknown"
 
 
+class OllamaLocalDiagnosticReason(str, Enum):
+    """Stable, non-sensitive details for local metadata checks."""
+
+    CONNECTION_FAILED = "connection_failed"
+    TIMED_OUT = "timed_out"
+    HTTP_REJECTED = "http_rejected"
+    RESPONSE_INVALID = "response_invalid"
+    MODEL_NOT_UNIQUELY_VERIFIED = "model_not_uniquely_verified"
+    MODEL_IDENTITY_CHANGED = "model_identity_changed"
+    LOCALITY_UNVERIFIED = "locality_unverified"
+    REQUIRED_CAPABILITY_MISSING = "required_capability_missing"
+    CHECK_UNKNOWN = "check_unknown"
+
+
+_OLLAMA_LOCAL_DIAGNOSTIC_MESSAGES = {
+    OllamaLocalDiagnosticReason.CONNECTION_FAILED:
+        "The local connection failed during model verification. No chat request was sent.",
+    OllamaLocalDiagnosticReason.TIMED_OUT:
+        "The local metadata check timed out. No chat request was sent.",
+    OllamaLocalDiagnosticReason.HTTP_REJECTED:
+        "The local endpoint returned a non-success HTTP status during model verification. No chat request was sent.",
+    OllamaLocalDiagnosticReason.RESPONSE_INVALID:
+        "The local endpoint returned invalid or unsupported model metadata, or exceeded a response limit. "
+        "No chat request was sent.",
+    OllamaLocalDiagnosticReason.MODEL_NOT_UNIQUELY_VERIFIED:
+        "No unique verified matching model was found in the installed model list. No chat request was sent.",
+    OllamaLocalDiagnosticReason.MODEL_IDENTITY_CHANGED:
+        "The selected model identity changed after verification. Select it again before sending. No chat request was sent.",
+    OllamaLocalDiagnosticReason.LOCALITY_UNVERIFIED:
+        "The selected model could not be verified as local. No chat request was sent.",
+    OllamaLocalDiagnosticReason.REQUIRED_CAPABILITY_MISSING:
+        "The selected local model does not support a required capability for this request. No chat request was sent.",
+    OllamaLocalDiagnosticReason.CHECK_UNKNOWN:
+        "The local model check failed without a safe classification. No chat request was sent.",
+}
+
+
 class OllamaLocalError(ValueError):
     """A fixed, safe message for a local model check failure."""
 
-    def __init__(self, message: str, *, code=OllamaLocalErrorCode.CHECK_UNKNOWN):
+    def __init__(
+        self, message: str, *, code=OllamaLocalErrorCode.CHECK_UNKNOWN,
+        diagnostic_reason: OllamaLocalDiagnosticReason | None = None,
+    ):
         if type(code) is not OllamaLocalErrorCode:
             code = OllamaLocalErrorCode.CHECK_UNKNOWN
+        if (diagnostic_reason is not None
+                and type(diagnostic_reason) is not OllamaLocalDiagnosticReason):
+            diagnostic_reason = OllamaLocalDiagnosticReason.CHECK_UNKNOWN
         self.code = code
-        super().__init__(message)
+        self.diagnostic_reason = diagnostic_reason
+        safe_message = (
+            _OLLAMA_LOCAL_DIAGNOSTIC_MESSAGES[diagnostic_reason]
+            if diagnostic_reason is not None else message
+        )
+        super().__init__(safe_message)
 
 
 @dataclass(frozen=True)
@@ -165,6 +213,7 @@ def _decode_json(raw: bytes, limit: int):
         raise OllamaLocalError(
             "The local model check returned an unusable response.",
             code=OllamaLocalErrorCode.METADATA_INVALID,
+            diagnostic_reason=OllamaLocalDiagnosticReason.RESPONSE_INVALID,
         )
     try:
         text = raw.decode("utf-8")
@@ -178,6 +227,7 @@ def _decode_json(raw: bytes, limit: int):
         raise OllamaLocalError(
             "The local model check returned an unusable response.",
             code=OllamaLocalErrorCode.METADATA_INVALID,
+            diagnostic_reason=OllamaLocalDiagnosticReason.RESPONSE_INVALID,
         ) from None
 
 
@@ -211,11 +261,13 @@ def _http_json_transport(url: str, body: bytes | None, timeout: float, response_
             raise OllamaLocalError(
                 "The local model check could not be completed.",
                 code=OllamaLocalErrorCode.METADATA_UNAVAILABLE,
+                diagnostic_reason=OllamaLocalDiagnosticReason.HTTP_REJECTED,
             )
         if content_type != "application/json" or len(raw) > response_limit:
             raise OllamaLocalError(
                 "The local model check returned an unusable response.",
                 code=OllamaLocalErrorCode.METADATA_INVALID,
+                diagnostic_reason=OllamaLocalDiagnosticReason.RESPONSE_INVALID,
             )
         return raw
     except OllamaLocalError:
@@ -224,11 +276,13 @@ def _http_json_transport(url: str, body: bytes | None, timeout: float, response_
         raise OllamaLocalError(
             "The local model check timed out.",
             code=OllamaLocalErrorCode.METADATA_TIMEOUT,
+            diagnostic_reason=OllamaLocalDiagnosticReason.TIMED_OUT,
         ) from None
     except (OSError, http.client.HTTPException):
         raise OllamaLocalError(
             "The local model check could not be completed.",
             code=OllamaLocalErrorCode.METADATA_UNAVAILABLE,
+            diagnostic_reason=OllamaLocalDiagnosticReason.CONNECTION_FAILED,
         ) from None
     finally:
         connection.close()
@@ -243,18 +297,26 @@ def _exchange(transport, url: str, body: bytes | None, response_limit: int) -> b
         raise OllamaLocalError(
             "The local model check timed out.",
             code=OllamaLocalErrorCode.METADATA_TIMEOUT,
+            diagnostic_reason=OllamaLocalDiagnosticReason.TIMED_OUT,
         ) from None
     except (OSError, http.client.HTTPException):
         raise OllamaLocalError(
             "The local model check could not be completed.",
             code=OllamaLocalErrorCode.METADATA_UNAVAILABLE,
+            diagnostic_reason=OllamaLocalDiagnosticReason.CONNECTION_FAILED,
         ) from None
     except Exception:
-        raise OllamaLocalError("The local model check could not be completed.",
-                              code=OllamaLocalErrorCode.CHECK_UNKNOWN) from None
+        raise OllamaLocalError(
+            "The local model check could not be completed.",
+            code=OllamaLocalErrorCode.CHECK_UNKNOWN,
+            diagnostic_reason=OllamaLocalDiagnosticReason.CHECK_UNKNOWN,
+        ) from None
     if type(raw) is not bytes or len(raw) > response_limit:
-        raise OllamaLocalError("The local model check returned an unusable response.",
-                              code=OllamaLocalErrorCode.METADATA_INVALID)
+        raise OllamaLocalError(
+            "The local model check returned an unusable response.",
+            code=OllamaLocalErrorCode.METADATA_INVALID,
+            diagnostic_reason=OllamaLocalDiagnosticReason.RESPONSE_INVALID,
+        )
     return raw
 
 
@@ -297,10 +359,18 @@ def _model_identity(row) -> LocalModelIdentity:
 def _parse_tags(raw: bytes) -> LocalModelList:
     payload = _decode_json(raw, MAX_METADATA_BYTES)
     if not isinstance(payload, dict) or not isinstance(payload.get("models"), list):
-        raise OllamaLocalError("The installed model list could not be verified.", code=OllamaLocalErrorCode.METADATA_INVALID)
+        raise OllamaLocalError(
+            "The installed model list could not be verified.",
+            code=OllamaLocalErrorCode.METADATA_INVALID,
+            diagnostic_reason=OllamaLocalDiagnosticReason.RESPONSE_INVALID,
+        )
     rows = payload["models"]
     if len(rows) > MAX_MODEL_COUNT:
-        raise OllamaLocalError("The installed model list exceeds the supported limit.", code=OllamaLocalErrorCode.METADATA_INVALID)
+        raise OllamaLocalError(
+            "The installed model list exceeds the supported limit.",
+            code=OllamaLocalErrorCode.METADATA_INVALID,
+            diagnostic_reason=OllamaLocalDiagnosticReason.RESPONSE_INVALID,
+        )
     candidates = {}
     omitted = 0
     for row in rows:
@@ -335,23 +405,54 @@ def _find_selected_identity(models: tuple[LocalModelIdentity, ...], model: str) 
                        if item.name == model or (":" not in model and item.name == model + ":latest"))
     if len(candidates) == 1:
         return candidates[0]
-    raise OllamaLocalError("The selected model is missing or ambiguous in the installed list.", code=OllamaLocalErrorCode.MODEL_REJECTED)
+    raise OllamaLocalError(
+        "The selected model is missing or ambiguous in the installed list.",
+        code=OllamaLocalErrorCode.MODEL_REJECTED,
+        diagnostic_reason=OllamaLocalDiagnosticReason.MODEL_NOT_UNIQUELY_VERIFIED,
+    )
 
 
 def _parse_show(raw: bytes, model: str, modality: str) -> tuple[str, ...]:
     payload = _decode_json(raw, MAX_SHOW_BYTES)
-    if not isinstance(payload, dict) or _contains_remote_marker(payload):
-        raise OllamaLocalError("This model could not be confirmed as local.", code=OllamaLocalErrorCode.MODEL_REJECTED)
-    if ("model" in payload and (type(payload["model"]) is not str or payload["model"] != model)
-            or type(payload.get("capabilities")) is not list or not payload["capabilities"]):
-        raise OllamaLocalError("The selected model capabilities could not be verified.", code=OllamaLocalErrorCode.MODEL_REJECTED)
-    capabilities = payload["capabilities"]
+    if not isinstance(payload, dict):
+        raise OllamaLocalError(
+            "The selected model capabilities could not be verified.",
+            code=OllamaLocalErrorCode.MODEL_REJECTED,
+            diagnostic_reason=OllamaLocalDiagnosticReason.RESPONSE_INVALID,
+        )
+    if _contains_remote_marker(payload):
+        raise OllamaLocalError(
+            "This model could not be confirmed as local.",
+            code=OllamaLocalErrorCode.MODEL_REJECTED,
+            diagnostic_reason=OllamaLocalDiagnosticReason.LOCALITY_UNVERIFIED,
+        )
+    if "model" in payload and (type(payload["model"]) is not str or payload["model"] != model):
+        raise OllamaLocalError(
+            "The selected model identity changed during verification.",
+            code=OllamaLocalErrorCode.MODEL_REJECTED,
+            diagnostic_reason=OllamaLocalDiagnosticReason.MODEL_IDENTITY_CHANGED,
+        )
+    capabilities = payload.get("capabilities")
+    if type(capabilities) is not list or not capabilities:
+        raise OllamaLocalError(
+            "The selected model capabilities could not be verified.",
+            code=OllamaLocalErrorCode.MODEL_REJECTED,
+            diagnostic_reason=OllamaLocalDiagnosticReason.RESPONSE_INVALID,
+        )
     if (any(type(item) is not str or _CAPABILITY_ID.fullmatch(item) is None for item in capabilities)
             or len(set(capabilities)) != len(capabilities)):
-        raise OllamaLocalError("The selected model capabilities could not be verified.", code=OllamaLocalErrorCode.MODEL_REJECTED)
+        raise OllamaLocalError(
+            "The selected model capabilities could not be verified.",
+            code=OllamaLocalErrorCode.MODEL_REJECTED,
+            diagnostic_reason=OllamaLocalDiagnosticReason.RESPONSE_INVALID,
+        )
     allowed = set(capabilities)
     if "completion" not in allowed or (modality == "vision" and "vision" not in allowed):
-        raise OllamaLocalError("The selected local model does not support this request mode.", code=OllamaLocalErrorCode.MODEL_REJECTED)
+        raise OllamaLocalError(
+            "The selected local model does not support this request mode.",
+            code=OllamaLocalErrorCode.MODEL_REJECTED,
+            diagnostic_reason=OllamaLocalDiagnosticReason.REQUIRED_CAPABILITY_MISSING,
+        )
     return tuple(capabilities)
 
 
@@ -404,7 +505,11 @@ class OllamaLocalClient:
         listing = self.list_models(endpoint, is_current=is_current)
         identity = _find_selected_identity(listing.models, model)
         if expected_identity is not None and identity != expected_identity:
-            raise OllamaLocalError("The selected local model changed. List and confirm it again.", code=OllamaLocalErrorCode.MODEL_REJECTED)
+            raise OllamaLocalError(
+                "The selected local model changed. List and confirm it again.",
+                code=OllamaLocalErrorCode.MODEL_REJECTED,
+                diagnostic_reason=OllamaLocalDiagnosticReason.MODEL_IDENTITY_CHANGED,
+            )
         _current(is_current)
         body = json.dumps({"model": identity.name}, separators=(",", ":")).encode("utf-8")
         raw = _exchange(
@@ -418,6 +523,9 @@ class OllamaLocalClient:
 
 __all__ = (
     "MAX_METADATA_BYTES", "MAX_SHOW_BYTES", "MAX_TIMEOUT_SECONDS", "MAX_MODEL_COUNT",
-    "LocalModelIdentity", "LocalModelList", "OllamaLocalClient", "OllamaLocalError", "OllamaLocalErrorCode",
+    "LocalModelIdentity", "LocalModelList", "OllamaLocalClient",
+    "OllamaLocalDiagnosticReason", "OllamaLocalError", "OllamaLocalErrorCode",
     "VerifiedLocalModel",
 )
+
+# OpenAI-Codex_Source_Code_04

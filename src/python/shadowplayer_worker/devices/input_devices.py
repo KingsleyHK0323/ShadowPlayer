@@ -1,4 +1,5 @@
 """Canvas-scoped Windows input adapters for Signal Catch. OpenAI-Codex_beta_teach_inputs."""
+# OpenAI-Codex_Source_Code_03
 
 from __future__ import annotations
 
@@ -364,8 +365,9 @@ def _pov_control(pov: int) -> float:
     return 0.0
 
 
-def map_joystick_reading(binding: JoystickBinding, reading: JoystickReading) -> float:
-    """Map calibrated continuous axes, discrete buttons and an optional hat."""
+def _joystick_reading_components(binding: JoystickBinding,
+                                 reading: JoystickReading) -> tuple[float, ...]:
+    """Return the calibrated axis, button and POV components from one reading."""
     values = []
     if binding.axis is not None:
         values.append(binding.calibration.apply(reading.axes[JOYSTICK_AXES.index(binding.axis)]))
@@ -375,7 +377,19 @@ def map_joystick_reading(binding: JoystickBinding, reading: JoystickReading) -> 
         values.append(1.0)
     if binding.use_pov:
         values.append(_pov_control(reading.pov))
-    return combine_controls(values)
+    return tuple(values)
+
+
+def _has_opposing_components(values) -> bool:
+    """Report whether one polling snapshot contains both control directions."""
+    has_positive = any(value > 0 for value in values)
+    has_negative = any(value < 0 for value in values)
+    return has_positive and has_negative
+
+
+def map_joystick_reading(binding: JoystickBinding, reading: JoystickReading) -> float:
+    """Map calibrated continuous axes, discrete buttons and an optional hat."""
+    return combine_controls(_joystick_reading_components(binding, reading))
 
 
 class WinMMJoystickApi:
@@ -972,6 +986,7 @@ class InputDeviceSession:
         self.last_pointer_conflict = False
         self.last_control_value: float | None = None
         self.last_control_at = 0.0
+        self.last_joystick_conflict = False
         self.pointer_revision = 0
         self._last_controller_values: tuple[tuple[str, float], ...] = ()
         self._last_paddle_x = 0.0
@@ -1041,9 +1056,11 @@ class InputDeviceSession:
             return None
         contributors = []
         controller_values = []
+        joystick_components = []
         self.last_control_sources = frozenset()
         self.last_control_values = ()
         self.last_pointer_conflict = False
+        self.last_joystick_conflict = False
         self.last_control_value = None
         self._last_paddle_x = paddle_x
         self._last_canvas_width = canvas_width
@@ -1080,7 +1097,9 @@ class InputDeviceSession:
                 slot_labels[binding.slot] = slot_state
                 reading = readings.get(binding.slot)
                 if reading is not None:
-                    value = map_joystick_reading(binding, reading)
+                    components = _joystick_reading_components(binding, reading)
+                    joystick_components.extend(components)
+                    value = combine_controls(components)
                     controls.append(value)
                     contributors.append((source, value))
                     controller_values.append((source, value))
@@ -1092,6 +1111,7 @@ class InputDeviceSession:
                     for source, binding in selected.items():
                         if binding.slot == slot:
                             self.status[source] = f"{state} · WinMM slot {slot}"
+        self.last_joystick_conflict = _has_opposing_components(joystick_components)
         if SOURCE_SHARED_POINTER in self.enabled_sources:
             self.status.setdefault("pointer", "Mouse/touchpad pointer shares the Windows cursor path.")
         if SOURCE_TOUCHSCREEN in self.enabled_sources:
@@ -1162,6 +1182,7 @@ class InputDeviceSession:
         self.last_control_values = ()
         self.last_pointer_conflict = False
         self.last_control_value = None
+        self.last_joystick_conflict = False
         self._last_controller_values = ()
         self.unavailable_sources = frozenset()
         self._pointer_unavailable_sources = frozenset()
