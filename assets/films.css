@@ -112,6 +112,9 @@
   color-scheme: dark;
 }
 
+main > #films { height: auto; min-height: 0; }
+main > #films > .wrap { height: auto; }
+
 .film-library .section-head {
   max-inline-size: 54rem;
   margin-block-end: clamp(1.5rem, 3vw, 2.5rem);
@@ -125,6 +128,13 @@
 .film-library .section-head p {
   max-inline-size: 48rem;
   color: #aec0c6;
+}
+
+@media (max-width: 639px) {
+  main .section-head :is(h2, p) {
+    min-inline-size: 0;
+    overflow-wrap: anywhere;
+  }
 }
 
 .film-grid {
@@ -389,10 +399,43 @@
   .film-card-copy > span { font-size: .75rem; }
   .film-hero-toggle { max-inline-size: calc(100% - 2rem); font-size: .8125rem; }
   .film-player-heading { align-items: flex-start; }
-  .film-close { flex: 0 0 auto; }
+  .film-close,
+  .film-retry,
+  .film-downloads .btn {
+    box-sizing: border-box;
+    min-inline-size: 0;
+    min-block-size: 44px;
+    max-inline-size: 100%;
+    height: auto;
+    padding: .65rem .75rem;
+    line-height: 1.3;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    text-align: center;
+  }
+  .film-close { flex: 0 1 auto; }
+  .film-close > span,
+  .film-downloads .btn > span {
+    display: block;
+    min-inline-size: 0;
+    max-inline-size: 100%;
+    overflow-wrap: anywhere;
+  }
+  .film-speed-label,
+  .film-speed-label > span {
+    min-inline-size: 0;
+    max-inline-size: 100%;
+    overflow-wrap: anywhere;
+  }
+  .film-speed-label select {
+    box-sizing: border-box;
+    inline-size: 100%;
+    min-inline-size: 0;
+    max-inline-size: 100%;
+  }
   .film-chapters { grid-auto-columns: minmax(8.5rem, 10rem); }
-  .film-downloads { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .film-downloads .btn { min-inline-size: 0; }
+  .film-downloads { display: grid; grid-template-columns: minmax(0, 1fr); }
+  .film-downloads .btn { inline-size: 100%; }
 }
 
 @media (prefers-reduced-motion: reduce) {

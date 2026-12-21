@@ -22,6 +22,30 @@ function check(engine, category, condition, detail) {
   if (!condition) failures.push({ engine, category, detail: String(detail || "Check failed.").slice(0, 220) });
 }
 
+function safeDiagnosticTail(error) {
+  const message = String(error?.message ?? error ?? "wait failed")
+    .replace(/https?:\/\/[^\s"'<>]+/gi, "[url]")
+    .replace(/\b(authorization)\b\s*[:=]\s*bearer\s+[^\s,;]+/gi, "$1=[redacted]")
+    .replace(/\b(api[-_ ]?key|token|password|secret|authorization)\b\s*[:=]\s*[^\s,;]+/gi, "$1=[redacted]")
+    .replace(/\bbearer\s+[^\s,;]+/gi, "Bearer [redacted]")
+    .replace(/[A-Za-z]:[\\/][^\s"'<>]+/g, "[path]")
+    .replace(/(?<![\w])\/(?:[\w.-]+\/)*[\w.-]+/g, "[path]")
+    .replace(/\s+/g, " ")
+    .trim();
+  return message.slice(-140) || "wait failed";
+}
+
+function compactGeometry(items) {
+  if (!Array.isArray(items) || !items.length) return "none";
+  return items.slice(0, 2).map((item) => {
+    const tag = String(item?.tag || "node").replace(/[^a-z0-9-]/gi, "").slice(0, 10);
+    const id = String(item?.id || "").replace(/[^a-z0-9_-]/gi, "").slice(0, 18);
+    const className = String(item?.className || "").replace(/[^a-z0-9_-]/gi, ".").replace(/\.+/g, ".").replace(/^\.|\.$/g, "").slice(0, 18);
+    const rect = Array.isArray(item?.rect) ? item.rect.slice(0, 4).map((value) => Number.isFinite(value) ? Math.round(value) : "?").join(",") : "?";
+    return `${tag}${id ? `#${id}` : ""}${className ? `.${className}` : ""}[${rect}]`;
+  }).join(";");
+}
+
 function isInside(root, candidate) {
   const relative = path.relative(root, candidate);
   return relative === "" || (!relative.startsWith(`..${path.sep}`) && relative !== ".." && !path.isAbsolute(relative));
@@ -343,6 +367,15 @@ async function rejectOptionalStorage(page) {
 async function checkLayoutAndLocales(page, engine) {
   const picker = page.locator("#locale-select");
   check(engine, "locale-selector", await picker.count() === 1, "Expected one accessible locale selector.");
+  let messages = null;
+  try {
+    messages = await page.evaluate(async () => {
+      const response = await fetch(new URL("assets/film-strings.json", location.href), { cache: "no-store" });
+      if (!response.ok) return null;
+      return (await response.json())?.messages ?? null;
+    });
+  } catch { /* The locale assertions below report an unavailable same-origin dictionary. */ }
+  check(engine, "film-copy-dictionary", Boolean(messages?.en?.sectionTitle), "Same-origin film strings are unavailable for locale verification.");
   for (const locale of LOCALES) {
     try {
       await picker.selectOption(locale, { timeout: 4_000 });
@@ -350,6 +383,34 @@ async function checkLayoutAndLocales(page, engine) {
       const expectedDirection = locale === "ar" ? "rtl" : "ltr";
       const direction = await page.locator("html").getAttribute("dir");
       check(engine, `locale-${locale}`, direction === expectedDirection, `Unexpected document direction for ${locale}.`);
+      const expectedTitle = messages?.[locale]?.sectionTitle;
+      if (typeof expectedTitle !== "string" || !expectedTitle.trim()) {
+        check(engine, `film-jump-title-${locale}`, false, `No expected film section label is available for ${locale}.`);
+      } else {
+        try {
+          await page.waitForFunction(({ expectedLocale, title }) => {
+            const normalize = (value) => String(value || "").replace(/\s+/g, " ").trim();
+            const entry = document.querySelector('[data-film-jump] [data-film-copy="sectionTitle"]');
+            const heading = document.querySelector("#films-title");
+            return document.documentElement.lang === expectedLocale && normalize(entry?.textContent) === title && normalize(heading?.textContent) === title;
+          }, { expectedLocale: locale, title: expectedTitle }, { timeout: 5_000 });
+        } catch { /* The following check reports a stale or missing asynchronous translation. */ }
+        const textState = await page.evaluate(() => {
+          const entry = document.querySelector('[data-film-jump] [data-film-copy="sectionTitle"]');
+          const heading = document.querySelector("#films-title");
+          const visible = (node) => {
+            if (!node || node.hidden || !node.getClientRects().length) return false;
+            const style = getComputedStyle(node);
+            const rect = node.getBoundingClientRect();
+            return style.display !== "none" && style.visibility !== "hidden" && Number(style.opacity) > 0 && rect.width > 0 && rect.height > 0;
+          };
+          const normalize = (value) => String(value || "").replace(/\s+/g, " ").trim();
+          return { entry: normalize(entry?.textContent), heading: normalize(heading?.textContent), entryVisible: visible(entry), headingVisible: visible(heading) };
+        });
+        const notEnglishFallback = locale === "en" || expectedTitle !== messages?.en?.sectionTitle;
+        check(engine, `film-jump-title-${locale}`, textState.entryVisible && textState.headingVisible && textState.entry === expectedTitle && textState.heading === expectedTitle && notEnglishFallback,
+          `Film section link and heading did not show the expected ${locale} label.`);
+      }
       if (locale === "de") {
         const longCopy = await page.locator('[data-film-copy="sectionIntro"]').textContent();
         check(engine, "long-copy", Boolean(longCopy?.trim()), "Localized long-copy sample is empty.");
@@ -358,31 +419,132 @@ async function checkLayoutAndLocales(page, engine) {
         await page.setViewportSize({ width, height: 800 });
         await page.waitForTimeout(60);
         const geometry = await page.evaluate(() => {
+          const describe = (element) => {
+            const rect = element.getBoundingClientRect();
+            return {
+              tag: element.tagName.toLowerCase(),
+              id: element.id || "",
+              className: typeof element.className === "string" ? element.className : "",
+              rect: [rect.left, rect.top, rect.right, rect.bottom].map((value) => Math.round(value)),
+            };
+          };
           const viewport = document.documentElement.clientWidth;
           const cards = [...document.querySelectorAll("[data-film-select]")];
+          const overflowElements = [...document.querySelectorAll("body *")].filter((element) => {
+            const style = getComputedStyle(element);
+            const rect = element.getBoundingClientRect();
+            return element.getClientRects().length && style.display !== "none" && style.visibility !== "hidden" && rect.width > 0 && (rect.left < -1 || rect.right > viewport + 1);
+          }).slice(0, 4).map(describe);
           return {
             viewport,
             scroll: document.documentElement.scrollWidth,
             cardCount: cards.length,
             cardsInside: cards.every((node) => { const rect = node.getBoundingClientRect(); return rect.width > 0 && rect.left >= -1 && rect.right <= viewport + 1; }),
+            overflowElements,
           };
         });
         check(engine, `layout-${locale}-${width}`, geometry.scroll <= geometry.viewport + 1 && geometry.cardCount === 4 && geometry.cardsInside,
-          `Viewport ${width}px: scroll=${geometry.scroll}, client=${geometry.viewport}, film cards=${geometry.cardCount}.`);
+          `Viewport ${width}px: scroll=${geometry.scroll}, client=${geometry.viewport}, film cards=${geometry.cardCount}, overflow=${compactGeometry(geometry.overflowElements)}.`);
       }
     } catch (error) {
-      check(engine, `locale-${locale}`, false, error.message);
+      check(engine, `locale-${locale}`, false, safeDiagnosticTail(error));
     }
   }
   await page.setViewportSize({ width: 1280, height: 800 });
 }
 
-async function checkTourEntry(page, engine) {
+async function checkExpandedPlayerLayout(page, engine) {
+  const picker = page.locator("#locale-select");
+  let englishReady = false;
+  try {
+    await picker.selectOption("en", { timeout: 4_000 });
+    await page.waitForFunction(() => document.documentElement.lang === "en", null, { timeout: 5_000 });
+    englishReady = true;
+  } catch (error) {
+    check(engine, "expanded-player-locale-en", false, safeDiagnosticTail(error));
+  }
+  const measure = async (locale, width, localeReady) => {
+    try {
+      await page.setViewportSize({ width, height: 800 });
+      await page.waitForTimeout(60);
+      const geometry = await page.evaluate(() => {
+        const describe = (element) => {
+          if (!element) return null;
+          const rect = element.getBoundingClientRect();
+          return {
+            tag: element.tagName.toLowerCase(),
+            id: element.id || "",
+            className: typeof element.className === "string" ? element.className : "",
+            rect: [rect.left, rect.top, rect.right, rect.bottom].map((value) => Math.round(value)),
+          };
+        };
+        const viewport = document.documentElement.clientWidth;
+        const player = document.querySelector("[data-film-player]");
+        const next = document.querySelector("#approach");
+        const playerRect = player?.getBoundingClientRect();
+        const nextRect = next?.getBoundingClientRect();
+        const overflowElements = [...document.querySelectorAll("body *")].filter((element) => {
+          const style = getComputedStyle(element);
+          const rect = element.getBoundingClientRect();
+          return element.getClientRects().length && style.display !== "none" && style.visibility !== "hidden" && rect.width > 0 && (rect.left < -1 || rect.right > viewport + 1);
+        }).slice(0, 4).map(describe);
+        return {
+          viewport,
+          scroll: document.documentElement.scrollWidth,
+          lang: document.documentElement.lang,
+          playerVisible: Boolean(player && !player.hidden && playerRect?.width > 0 && getComputedStyle(player).visibility !== "hidden"),
+          playerFits: Boolean(playerRect && playerRect.left >= -1 && playerRect.right <= viewport + 1),
+          nextSectionExists: Boolean(nextRect),
+          playerBeforeNext: Boolean(playerRect && nextRect && playerRect.bottom <= nextRect.top + 1),
+          player: describe(player),
+          next: describe(next),
+          overflowElements,
+        };
+      });
+      const passes = localeReady && geometry.lang === locale && geometry.playerVisible && geometry.playerFits && geometry.nextSectionExists && geometry.playerBeforeNext && geometry.scroll <= geometry.viewport + 1;
+      check(engine, `expanded-player-${locale}-${width}`, passes,
+        `Viewport ${width}px: scroll=${geometry.scroll}/${geometry.viewport}, player=${compactGeometry([geometry.player])}, next=${compactGeometry([geometry.next])}, overflow=${compactGeometry(geometry.overflowElements)}.`);
+    } catch (error) {
+      check(engine, `expanded-player-${locale}-${width}`, false, safeDiagnosticTail(error));
+    }
+  };
+  for (const width of LAYOUT_WIDTHS) await measure("en", width, englishReady);
+  let germanReady = false;
+  try {
+    await picker.selectOption("de", { timeout: 4_000 });
+    await page.waitForFunction(() => document.documentElement.lang === "de", null, { timeout: 5_000 });
+    germanReady = true;
+  } catch (error) {
+    check(engine, "expanded-player-locale-de", false, safeDiagnosticTail(error));
+  }
+  await measure("de", 320, germanReady);
+  await page.setViewportSize({ width: 1280, height: 800 });
+  try {
+    await picker.selectOption("en", { timeout: 4_000 });
+    await page.waitForFunction(() => document.documentElement.lang === "en", null, { timeout: 5_000 });
+  } catch (error) {
+    check(engine, "expanded-player-locale-restore-en", false, safeDiagnosticTail(error));
+  }
+}
+
+async function checkTourEntry(page, engine, expectAvailable = true) {
   const entry = page.locator("button[data-tour-start]");
+  const dialog = page.locator("dialog.tour-dialog");
+  if (!expectAvailable) {
+    try {
+      const entryCount = await entry.count();
+      const hidden = entryCount === 1 && await entry.isHidden();
+      const dialogCount = await dialog.count();
+      check(engine, "tour-entry-loopback-hidden", entryCount === 1 && hidden && dialogCount === 0,
+        `Loopback tour entry count=${entryCount}, hidden=${hidden}, dialog count=${dialogCount}.`);
+    } catch (error) {
+      check(engine, "tour-entry-loopback-hidden", false, safeDiagnosticTail(error));
+    }
+    return;
+  }
   try {
     await entry.waitFor({ state: "visible", timeout: 5_000 });
     await entry.click();
-    const dialog = page.locator("dialog.tour-dialog");
     await dialog.waitFor({ state: "visible", timeout: 5_000 });
     const exit = dialog.locator("[data-tour-exit]");
     if (await exit.count()) await exit.click();
@@ -390,7 +552,7 @@ async function checkTourEntry(page, engine) {
     await dialog.waitFor({ state: "hidden", timeout: 5_000 });
     check(engine, "tour-entry", true, "Tour opened and closed.");
   } catch (error) {
-    check(engine, "tour-entry", false, error.message);
+    check(engine, "tour-entry", false, safeDiagnosticTail(error));
   }
 }
 
@@ -542,11 +704,15 @@ async function checkDecodedFilm(page, engine, data, id, { activate = true, expec
 
 async function checkPlaybackAndCue(page, engine, decoded, data) {
   const { video, item, chapters } = decoded;
-  if (!decoded.metadata || decoded.metadata.error !== null) return;
+  if (!decoded.metadata || decoded.metadata.error !== null) {
+    check(engine, "playback-controls", false, "Decoded media was unavailable for the real playback interaction.");
+    check(engine, "seek-and-cue", false, "Decoded media was unavailable for the real caption seek.");
+    check(engine, "chapter-seek", false, "Decoded media was unavailable for a real chapter click.");
+    return;
+  }
   const cues = data.cuesById.get("01-tour") || [];
   const cue = cues.find((entry) => entry.end - entry.start >= 0.15) || cues[0];
-  if (!cue) { check(engine, "cue-active", false, "No parsed English cue was available for playback verification."); return; }
-  const cueTime = Math.min(Math.max(cue.start + Math.min(0.15, (cue.end - cue.start) / 2), 0.05), item.duration - 0.25);
+  const cueTime = cue ? Math.min(Math.max(cue.start + Math.min(0.15, (cue.end - cue.start) / 2), 0.05), item.duration - 0.25) : null;
   try {
     await video.evaluate((node) => { node.pause(); node.currentTime = 0; });
     await video.evaluate((node) => node.play());
@@ -560,28 +726,68 @@ async function checkPlaybackAndCue(page, engine, decoded, data) {
     await page.waitForTimeout(300);
     const pausedAfter = await video.evaluate((node) => node.currentTime);
     check(engine, "pause-holds-time", pausedAt.paused && Math.abs(pausedAfter - pausedAt.time) < 0.12, "Pause did not hold the current playback time.");
-    await video.evaluate((node, target) => { node.currentTime = target; const track = node.querySelector("track[data-film-track]"); if (track?.track) track.track.mode = "showing"; }, cueTime);
-    await page.waitForFunction((target) => {
-      const node = document.querySelector("[data-film-player] > video[data-film-video]");
-      return Boolean(node && Math.abs(node.currentTime - target) < 0.2);
-    }, cueTime, { timeout: 8_000 });
-    await page.waitForFunction(() => {
-      const track = document.querySelector("[data-film-player] > video[data-film-video] track[data-film-track]")?.track;
-      return Boolean(track && track.activeCues && track.activeCues.length > 0);
-    }, null, { timeout: 6_000 });
-    check(engine, "seek-and-cue", true, "Seek landed in an active English cue.");
-    const chapterIndex = chapters.findIndex((chapter) => chapter.time > cueTime + 0.5);
-    if (chapterIndex >= 0) {
-      const target = chapters[chapterIndex].time;
-      await page.locator("[data-film-chapters] [data-film-chapter]").nth(chapterIndex).click();
-      await page.waitForFunction((expected) => {
-        const node = document.querySelector("[data-film-player] > video[data-film-video]");
-        return Boolean(node && Math.abs(node.currentTime - expected) < 0.35);
-      }, target, { timeout: 8_000 });
-      check(engine, "chapter-seek", true, "Chapter activation sought to the manifest time.");
-    }
   } catch (error) {
-    check(engine, "playback-controls", false, error.message);
+    check(engine, "playback-controls", false, safeDiagnosticTail(error));
+  }
+
+  if (!cue || cueTime === null) {
+    check(engine, "cue-active", false, "No parsed English cue was available for playback verification.");
+    check(engine, "seek-and-cue", false, "No parsed English cue was available for a real caption seek.");
+  } else {
+    try {
+      await video.evaluate((node, target) => { node.currentTime = target; const track = node.querySelector("track[data-film-track]"); if (track?.track) track.track.mode = "showing"; }, cueTime);
+      await page.waitForFunction((target) => {
+        const node = document.querySelector("[data-film-player] > video[data-film-video]");
+        return Boolean(node && Math.abs(node.currentTime - target) < 0.2);
+      }, cueTime, { timeout: 8_000 });
+      await page.waitForFunction(() => {
+        const track = document.querySelector("[data-film-player] > video[data-film-video] track[data-film-track]")?.track;
+        return Boolean(track && track.activeCues && track.activeCues.length > 0);
+      }, null, { timeout: 6_000 });
+      check(engine, "seek-and-cue", true, "Seek landed in an active English cue.");
+    } catch (error) {
+      check(engine, "seek-and-cue", false, safeDiagnosticTail(error));
+    }
+  }
+
+  let chapterIndex = chapters.findIndex((chapter) => cueTime !== null && chapter.time > cueTime + 0.5);
+  if (chapterIndex < 0 && chapters.length) chapterIndex = 0;
+  if (chapterIndex < 0) {
+    check(engine, "chapter-seek", false, "No manifest chapter target was available for a real click.");
+    return;
+  }
+  const chapterTargetTime = chapters[chapterIndex].time;
+  try {
+    await page.locator("[data-film-chapters] [data-film-chapter]").nth(chapterIndex).click({ timeout: 5_000 });
+    await page.waitForFunction((expected) => {
+      const node = document.querySelector("[data-film-player] > video[data-film-video]");
+      return Boolean(node && Math.abs(node.currentTime - expected) < 0.35);
+    }, chapterTargetTime, { timeout: 8_000 });
+    check(engine, "chapter-seek", true, "Chapter activation sought to the manifest time.");
+  } catch (error) {
+    let geometry = null;
+    try {
+      geometry = await page.evaluate((index) => {
+        const buttons = [...document.querySelectorAll("[data-film-chapters] [data-film-chapter]")];
+        const target = buttons[index];
+        if (!target) return null;
+        const describe = (element) => {
+          if (!element) return null;
+          const rect = element.getBoundingClientRect();
+          return {
+            tag: element.tagName.toLowerCase(),
+            id: element.id || "",
+            className: typeof element.className === "string" ? element.className : "",
+            rect: [rect.left, rect.top, rect.right, rect.bottom].map((value) => Math.round(value)),
+          };
+        };
+        const rect = target.getBoundingClientRect();
+        const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+        return { target: describe(target), blocker: hit && !target.contains(hit) ? describe(hit) : null };
+      }, chapterIndex);
+    } catch { /* Keep the click failure even if the target was removed. */ }
+    check(engine, "chapter-seek", false,
+      `chapter=${chapterIndex},time=${chapterTargetTime.toFixed(3)}s,target=${compactGeometry([geometry?.target])},blocker=${compactGeometry([geometry?.blocker])},wait=${safeDiagnosticTail(error).slice(-70)}`);
   }
 }
 
@@ -589,7 +795,7 @@ async function checkHeroDefaults(page, engine, data) {
   const hero = page.locator("video[data-film-hero]");
   const toggle = page.locator("button[data-film-hero-toggle]");
   try { await toggle.waitFor({ state: "visible", timeout: 8_000 }); }
-  catch (error) { check(engine, "hero-toggle-present", false, error.message); }
+  catch (error) { check(engine, "hero-toggle-present", false, safeDiagnosticTail(error)); }
   const state = await hero.evaluate((node) => ({ muted: node.muted, loop: node.loop, playsInline: node.playsInline, paused: node.paused, poster: node.poster }));
   check(engine, "hero-defaults", state.muted && state.loop && state.playsInline && state.poster === artifactHref(page.url(), data.videoBase, data.byId.get("05-hero").poster),
     "Hero defaults or poster disagree with the manifest.");
@@ -622,14 +828,98 @@ async function checkHeroInteraction(page, engine, data) {
       await page.waitForFunction(() => document.querySelector("video[data-film-hero]")?.paused === true, null, { timeout: 5_000 });
     }
     check(engine, "hero-toggle-stop", await hero.evaluate((node) => node.paused), "Hero toggle did not pause the hero video.");
-  } catch (error) { check(engine, "hero-toggle", false, error.message); }
+  } catch (error) { check(engine, "hero-toggle", false, safeDiagnosticTail(error)); }
 }
 
-async function checkEngine(name, launcher, channel, base, data) {
+async function checkPreviewTourAlias(browser, localBase, engine) {
+  const aliasEngine = `${engine} isolated HTTPS preview alias`;
+  const publishedRoot = new URL(FIXED_PUBLISHED_BASE);
+  const localRoot = new URL(localBase);
+  const blocked = { external: 0, method: 0, media: 0, unsafe: 0, localFetch: 0 };
+  const localFiles = new Set();
+  let context;
+  try {
+    context = await browser.newContext({ viewport: { width: 1280, height: 800 }, serviceWorkers: "block" });
+    await context.route("**/*", async (route) => {
+      const request = route.request();
+      const reject = async (kind) => {
+        blocked[kind] += 1;
+        try { await route.abort("blockedbyclient"); } catch { /* The request is already closed. */ }
+      };
+      let url;
+      try { url = new URL(request.url()); }
+      catch { await reject("unsafe"); return; }
+      if (url.origin !== publishedRoot.origin || url.username || url.password || !url.pathname.startsWith(publishedRoot.pathname) || url.search.length > 4096) {
+        await reject("external");
+        return;
+      }
+      if (request.method() !== "GET" && request.method() !== "HEAD") {
+        await reject("method");
+        return;
+      }
+      if (request.resourceType() === "media" || /\.(?:mp4|webm|mp3|m4a|wav|ogg|opus|aac|flac)$/i.test(url.pathname)) {
+        await reject("media");
+        return;
+      }
+      let relativePath;
+      try { relativePath = decodeURIComponent(url.pathname.slice(publishedRoot.pathname.length)); }
+      catch { await reject("unsafe"); return; }
+      if (relativePath.startsWith("/") || relativePath.includes("\\") || relativePath.includes("\0") || relativePath.split("/").includes("..")) {
+        await reject("unsafe");
+        return;
+      }
+      const localTarget = new URL(relativePath || "./", localRoot);
+      localTarget.search = url.search;
+      if (localTarget.origin !== localRoot.origin || !localTarget.pathname.startsWith(localRoot.pathname)) {
+        await reject("unsafe");
+        return;
+      }
+      try {
+        const response = await route.fetch({ url: localTarget.href, maxRedirects: 0, timeout: BASE_TIMEOUT_MS });
+        const responseUrl = new URL(response.url());
+        if (responseUrl.origin !== localRoot.origin || !responseUrl.pathname.startsWith(localRoot.pathname) || response.status() < 200 || response.status() >= 300) {
+          blocked.localFetch += 1;
+          try { await route.abort("blockedbyclient"); } catch { /* The request is already closed. */ }
+          return;
+        }
+        localFiles.add(relativePath || "index.html");
+        await route.fulfill({ response });
+      } catch {
+        blocked.localFetch += 1;
+        try { await route.abort("failed"); } catch { /* The request is already closed. */ }
+      }
+    });
+    const page = await context.newPage();
+    let pageErrorCount = 0;
+    const pageErrorTails = [];
+    page.on("pageerror", (error) => {
+      pageErrorCount += 1;
+      if (pageErrorTails.length < 2) pageErrorTails.push(safeDiagnosticTail(error));
+    });
+    await page.goto(FIXED_PUBLISHED_BASE, { waitUntil: "domcontentloaded", timeout: BASE_TIMEOUT_MS });
+    check(aliasEngine, "fixed-official-url", page.url() === FIXED_PUBLISHED_BASE, "Alias page did not retain the fixed official HTTPS root URL.");
+    await rejectOptionalStorage(page);
+    await checkTourEntry(page, aliasEngine, true);
+    await page.waitForTimeout(150);
+    const localSourceServed = localFiles.has("index.html") && localFiles.has("assets/tour.js");
+    const noMediaServed = [...localFiles].every((relative) => !/\.(?:mp4|webm|mp3|m4a|wav|ogg|opus|aac|flac)$/i.test(relative));
+    const requestBoundary = localSourceServed && noMediaServed && blocked.localFetch === 0;
+    check(aliasEngine, "fixed-root-loopback-only", requestBoundary,
+      `Local files=${localFiles.size}; blocked external=${blocked.external}, method=${blocked.method}, media=${blocked.media}, unsafe=${blocked.unsafe}, local failures=${blocked.localFetch}.`);
+    check(aliasEngine, "tour-page-errors", pageErrorCount === 0,
+      pageErrorCount ? `Page errors=${pageErrorCount}; ${pageErrorTails.join(" | ")}` : "No uncaught page errors.");
+  } catch (error) {
+    check(aliasEngine, "preview-alias-run", false, safeDiagnosticTail(error));
+  } finally {
+    if (context) await context.close();
+  }
+}
+
+async function checkEngine(name, launcher, channel, mode, base, data) {
   let browser;
   try { browser = await launcher.launch({ headless: true, ...(channel ? { channel } : {}) }); }
   catch (error) {
-    check(name, "browser-launch", false, error.message);
+    check(name, "browser-launch", false, safeDiagnosticTail(error));
     return;
   }
   try {
@@ -641,7 +931,7 @@ async function checkEngine(name, launcher, channel, base, data) {
       await gotoWithRetry(reducedPage, base);
       await rejectOptionalStorage(reducedPage);
       await checkInitialMediaPolicy(reducedPage, name, reducedRequests, true);
-    } catch (error) { check(name, "reduced-motion-setup", false, error.message); }
+    } catch (error) { check(name, "reduced-motion-setup", false, safeDiagnosticTail(error)); }
     finally { await reducedContext.close(); }
 
     const mediaRequests = [];
@@ -651,7 +941,7 @@ async function checkEngine(name, launcher, channel, base, data) {
     try {
       const page = await context.newPage();
       const pageErrors = [];
-      page.on("pageerror", (error) => pageErrors.push(error.message));
+      page.on("pageerror", (error) => pageErrors.push(safeDiagnosticTail(error)));
       await gotoWithRetry(page, base);
       await rejectOptionalStorage(page);
       const filmControlsCount = await page.locator("[data-film-player] > video[data-film-video]").count();
@@ -662,7 +952,7 @@ async function checkEngine(name, launcher, channel, base, data) {
       await checkHeroDefaults(page, name, data);
       await checkInitialMediaPolicy(page, name, mediaRequests, false);
       if (channel === "chrome") await checkHeroInteraction(page, name, data);
-      await checkTourEntry(page, name);
+      await checkTourEntry(page, name, mode === "published");
       await checkLayoutAndLocales(page, name);
 
       if (channel === "chrome") {
@@ -683,9 +973,8 @@ async function checkEngine(name, launcher, channel, base, data) {
         await page.keyboard.press("Enter");
         check(name, "keyboard-selection", await keyboardCard.getAttribute("aria-pressed") === "true", "Enter did not activate a focused film selection button.");
         const first = await checkDecodedFilm(page, name, data, "01-tour", { activate: false, expectedPlaying: true });
-        if (first.metadata) {
-          await checkPlaybackAndCue(page, name, first, data);
-        }
+        await checkPlaybackAndCue(page, name, first, data);
+        await checkExpandedPlayerLayout(page, name);
         const playbackRate = page.locator("[data-film-rate]");
         await playbackRate.selectOption("1.25");
         const firstRate = await playbackRate.evaluate((node) => ({ selected: node.value, playbackRate: document.querySelector("[data-film-player] > video[data-film-video]").playbackRate }));
@@ -742,11 +1031,13 @@ async function checkEngine(name, launcher, channel, base, data) {
       await page.locator("[data-film-close]").click();
       check(name, "close-clears-player", await page.locator("[data-film-player]").isHidden() && await page.locator("[data-film-select][aria-pressed='true']").count() === 0,
         "Closing the player left it visible or retained a selected card.");
-      check(name, "page-script-errors", pageErrors.length === 0, `Page raised ${pageErrors.length} uncaught script error(s).`);
+      check(name, "page-script-errors", pageErrors.length === 0,
+        pageErrors.length ? `Page raised ${pageErrors.length} uncaught script error(s): ${pageErrors.slice(0, 2).join(" | ")}` : "No uncaught page errors.");
       const summary = results.filter((entry) => entry.engine === name);
       console.log(`${name}: ${summary.filter((entry) => entry.passed).length}/${summary.length} checks; ${mediaRequests.length} video request(s) observed.`);
-    } catch (error) { check(name, "engine-run", false, error.message); }
+    } catch (error) { check(name, "engine-run", false, safeDiagnosticTail(error)); }
     finally { await context.close(); }
+    if (mode === "preview" && channel === "chrome") await checkPreviewTourAlias(browser, base, name);
   } finally { await browser.close(); }
 }
 
@@ -797,9 +1088,9 @@ async function main() {
         { name: "WebKit", launcher: webkit, channel: null },
         { name: "Google Chrome", launcher: chromium, channel: "chrome" },
       ];
-    for (const engine of engines) await checkEngine(engine.name, engine.launcher, engine.channel, base, data);
+    for (const engine of engines) await checkEngine(engine.name, engine.launcher, engine.channel, mode, base, data);
   } catch (error) {
-    check("setup", "manifest-or-server", false, error.message);
+    check("setup", "manifest-or-server", false, safeDiagnosticTail(error));
   } finally {
     if (server) {
       await new Promise((resolve) => {

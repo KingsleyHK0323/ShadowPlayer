@@ -115,6 +115,8 @@ if (page && hero) {
     page.querySelectorAll("[data-film-copy]").forEach((element) => {
       element.textContent = copy(element.dataset.filmCopy);
     });
+    const filmJumpLabel = hero.querySelector('[data-film-jump] [data-film-copy="sectionTitle"]');
+    if (filmJumpLabel) filmJumpLabel.textContent = copy("sectionTitle");
     ui.cards.forEach((button) => {
       const suffix = button.dataset.filmSelect.slice(0, 2);
       button.setAttribute("aria-label", interpolate(copy("watchFilm"), { title: copy(`title${suffix}`) }));
@@ -748,6 +750,8 @@ if (page && hero) {
   window.addEventListener("shadowplayer:localechange", () => {
     applyCopy();
     renderCatalog();
+    const statusKey = state.statusKind === "media" ? "loadError" : state.statusKind === "details" ? "manifestError" : "";
+    if (statusKey) setStatus(copy(statusKey), Boolean(ui.retry && !ui.retry.hidden), state.statusKind);
     if (state.selectedId && Number.isFinite(ui.video.currentTime)) writeShareUrl(state.selectedId, ui.video.currentTime);
   });
 
