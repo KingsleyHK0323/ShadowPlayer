@@ -859,12 +859,79 @@ class AppWiringTests(unittest.TestCase):
         self.assertLess(prepare.lineno, review.lineno)
         self.assertLess(review.lineno, confirmed.lineno)
         self.assertLess(confirmed.lineno, arm.lineno)
-        guard("not authorized_source_is_current(api, target, source_label)", 0, prepare.lineno)
+        guard("not _current_visual_source_is_current(target, source_label)", 0, prepare.lineno)
         guard('ai_config.modality == "vision" and not vision_scope_reviewed.get()', 0, prepare.lineno)
         guard("confirmed is not True", confirmed.lineno, arm.lineno)
         guard("not request_scope_is_current()", confirmed.lineno, arm.lineno)
         guard('request_config.modality == "vision" and not vision_scope_reviewed.get()',
               confirmed.lineno, arm.lineno)
+
+        # OpenAI-Codex_SourceCode03: bind both initial and in-flight checks to the authorized source.
+        source_check = functions["_current_visual_source_is_current"]
+        window_branch = next(n for n in source_check.body
+                             if isinstance(n, ast.If) and expression(n.test, "check_target is not None"))
+        self.assertTrue(any(isinstance(n, ast.Return)
+                            and expression(n.value, "authorized_source_is_current(api, check_target, check_source)")
+                            for n in window_branch.body))
+        self.assertTrue(any(isinstance(n, ast.Return) and expression(
+            n.value,
+            "authorized_visual_source_is_current(api, None, check_source, visual_scope_display_geometry, "
+            "source_size, primary_display_dpi_window[0])",
+        ) for n in source_check.body))
+        display_check = next(n for n in module.body
+                             if isinstance(n, ast.FunctionDef)
+                             and n.name == "authorized_visual_source_is_current")
+        self.assertTrue(any(expression(
+            n, "authorized_source_is_current(api, target, source_label, application_pid)"
+        ) for n in call_named(display_check, "authorized_source_is_current")))
+        self.assertTrue(any(expression(
+            n, "primary_display_scope_is_current(api, dpi_window, expected_geometry, expected_size)"
+        ) for n in call_named(display_check, "primary_display_scope_is_current")))
+        display_authorization_guard = next(
+            n for n in display_check.body if isinstance(n, ast.If)
+            and expression(n.test, "not authorized_source_is_current(api, target, source_label, application_pid)")
+        )
+        self.assertTrue(any(isinstance(n, ast.Return) and expression(n.value, "False")
+                            for n in display_authorization_guard.body))
+        display_window_branch = next(
+            n for n in display_check.body if isinstance(n, ast.If)
+            and expression(n.test, "target is not None")
+        )
+        self.assertTrue(any(isinstance(n, ast.Return) and expression(n.value, "True")
+                            for n in display_window_branch.body))
+        self.assertTrue(expression(
+            display_check.body[-1].value,
+            "primary_display_scope_is_current(api, dpi_window, expected_geometry, expected_size)",
+        ))
+
+        request_source_check = functions["request_visual_source_is_current"]
+        self.assertTrue(any(isinstance(n, ast.Return) and expression(
+            n.value,
+            "_source_callback_is_current(lambda: _request_visual_source_is_current("
+            "request_target, request_source, request_display_geometry, request_source_size, "
+            "request_display_dpi_window), api, request_target, request_source, None)",
+        ) for n in request_source_check.body))
+        request_snapshot_check = functions["_request_visual_source_is_current"]
+        self.assertTrue(any(isinstance(n, ast.If) and expression(
+            n.test,
+            "check_target is not target or check_source != source_label or "
+            "expected_geometry is not visual_scope_display_geometry or "
+            "expected_size != source_size or dpi_window != primary_display_dpi_window[0]",
+        ) and any(isinstance(s, ast.Return) and expression(s.value, "False") for s in n.body)
+            for n in request_snapshot_check.body))
+        self.assertTrue(any(expression(
+            n, "primary_display_scope_is_current(api, dpi_window, expected_geometry, expected_size)"
+        ) for n in call_named(request_snapshot_check, "primary_display_scope_is_current")))
+        snapshot_window_branch = next(
+            n for n in request_snapshot_check.body if isinstance(n, ast.If)
+            and expression(n.test, "check_target is not None")
+        )
+        self.assertTrue(any(isinstance(n, ast.Return) and expression(n.value, "True")
+                            for n in snapshot_window_branch.body))
+        self.assertTrue(expression(
+            request_snapshot_check.body[-1].value,
+            "primary_display_scope_is_current(api, dpi_window, expected_geometry, expected_size)",
+        ))
 
         live_review = next(n for n in inspect.body
                            if isinstance(n, ast.FunctionDef) and n.name == "review_is_current")
@@ -877,14 +944,82 @@ class AppWiringTests(unittest.TestCase):
                            if isinstance(n, ast.FunctionDef) and n.name == "request_scope_is_current")
         self.assertTrue(call_named(scope_check, "ai_review_epoch.current"))
         self.assertTrue(call_named(scope_check, "ai_result_scope_is_current"))
+        scope_result_calls = call_named(scope_check, "ai_result_scope_is_current")
+        self.assertEqual(len(scope_result_calls), 1)
+        self.assertTrue(any(k.arg == "source_is_current"
+                            and expression(k.value, "request_visual_source_is_current")
+                            for k in scope_result_calls[0].keywords))
+        result_scope = next(n for n in module.body
+                            if isinstance(n, ast.FunctionDef)
+                            and n.name == "ai_result_scope_is_current")
+        self.assertTrue(any(expression(
+            n, "target_identity_matches(api, request_target, current_target)"
+        ) for n in call_named(result_scope, "target_identity_matches")))
+        self.assertTrue(any(expression(
+            n, "_source_callback_is_current(source_is_current, api, request_target, "
+            "request_source, application_pid)"
+        ) for n in call_named(result_scope, "_source_callback_is_current")))
+        for condition in (
+                "request_source == current_source",
+                "current_frame is request_frame",
+                "current_rect == request_rect",
+                "current_source_size == request_source_size",
+                "tuple(current_masks) == tuple(request_masks)",
+                "current_config is request_config"):
+            self.assertTrue(any(expression(n, condition) for n in ast.walk(result_scope)), condition)
+        callback_validator = next(n for n in module.body
+                                  if isinstance(n, ast.FunctionDef)
+                                  and n.name == "_source_callback_is_current")
+        callback_authorization_guards = [
+            n for n in callback_validator.body if isinstance(n, ast.If)
+            and expression(n.test, "not authorized_source_is_current(api, target, source_label, application_pid)")
+        ]
+        self.assertEqual(len(callback_authorization_guards), 1)
+        callback_authorization_guard = callback_authorization_guards[0]
+        self.assertEqual(callback_validator.body[0], callback_authorization_guard)
+        self.assertEqual(len(callback_authorization_guard.body), 1)
+        self.assertTrue(isinstance(callback_authorization_guard.body[0], ast.Return)
+                        and expression(callback_authorization_guard.body[0].value, "False"))
+        self.assertTrue(any(expression(n, "source_is_current() is True")
+                            for n in ast.walk(callback_validator)))
+
         transport = next(n for n in module.body
                          if isinstance(n, ast.FunctionDef) and n.name == "authorize_ai_transport")
-        self.assertEqual(len(call_named(transport, "authorized_source_is_current")), 2)
+        source_callback_calls = call_named(transport, "_source_callback_is_current")
+        self.assertEqual(len(source_callback_calls), 2)
+        expected_source_callback = (
+            "_source_callback_is_current(source_is_current, api, target, source_label, application_pid)"
+        )
+        self.assertTrue(all(expression(n, expected_source_callback)
+                            for n in source_callback_calls))
+        source_guards = [n for n in transport.body if isinstance(n, ast.If)
+                         and expression(n.test, "not " + expected_source_callback)]
+        self.assertEqual(len(source_guards), 2)
+        for source_guard in source_guards:
+            self.assertEqual(len(source_guard.body), 2)
+            self.assertTrue(isinstance(source_guard.body[0], ast.Expr)
+                            and expression(source_guard.body[0].value, "gate.revoke(token)"))
+            self.assertTrue(isinstance(source_guard.body[1], ast.Return)
+                            and expression(source_guard.body[1].value, "False"))
+        authorization_guard = next(
+            n for n in transport.body if isinstance(n, ast.If)
+            and expression(n.test, "not gate.authorize(token)")
+        )
+        self.assertEqual(len(authorization_guard.body), 1)
+        self.assertTrue(isinstance(authorization_guard.body[0], ast.Return)
+                        and expression(authorization_guard.body[0].value, "False"))
+        self.assertLess(source_guards[0].lineno, authorization_guard.lineno)
+        self.assertLess(authorization_guard.lineno, source_guards[1].lineno)
+        self.assertTrue(expression(transport.body[-1].value, "True"))
         self.assertEqual(len(call_named(transport, "gate.authorize")), 1)
         send = next(n for n in ast.walk(inspect)
                     if isinstance(n, ast.FunctionDef) and n.name == "request_once")
         self.assertTrue(call_named(send, "mailbox.authorize_send"))
-        self.assertTrue(call_named(send, "authorize_ai_transport"))
+        send_authorization_calls = call_named(send, "authorize_ai_transport")
+        self.assertEqual(len(send_authorization_calls), 1)
+        self.assertTrue(any(k.arg == "source_is_current"
+                            and expression(k.value, "request_visual_source_is_current")
+                            for k in send_authorization_calls[0].keywords))
         self.assertTrue(call_named(send, "request_scope_is_current"))
         self.assertTrue(call_named(send, "request_reading_reference_is_current"))
         sends = call_named(send, "request_client.inspect")
@@ -892,6 +1027,9 @@ class AppWiringTests(unittest.TestCase):
         self.assertTrue(any(k.arg == "confirmed" and expression(k.value, "True")
                             for k in sends[0].keywords))
         self.assertTrue(any(k.arg == "prepared_request" and expression(k.value, "prepared_request")
+                            for k in sends[0].keywords))
+        self.assertTrue(any(k.arg == "preflight_is_current"
+                            and expression(k.value, "request_scope_is_current")
                             for k in sends[0].keywords))
         self.assertTrue(any(k.arg == "authorize_send" for k in sends[0].keywords))
 
@@ -929,7 +1067,12 @@ class AppWiringTests(unittest.TestCase):
         path = (Path(__file__).resolve().parents[3] / "src" / "python"
                 / "shadowplayer_worker" / "app" / "scope_preview.py")
         original = ast.parse(path.read_text(encoding="utf-8"))
-        for mutation in ("truthy_confirmation", "always_current"):
+        for mutation in (
+                "truthy_confirmation", "always_current", "source_guard_removed",
+                "source_authorization_bypassed", "source_callback_removed",
+                "preflight_callback_removed", "source_callback_authorization_bypassed",
+                "transport_first_check_bypassed", "transport_second_check_bypassed",
+                "transport_revoke_removed"):
             altered = copy.deepcopy(original)
             inspect = next(n for n in ast.walk(altered)
                            if isinstance(n, ast.FunctionDef) and n.name == "inspect_with_ai")
@@ -937,10 +1080,69 @@ class AppWiringTests(unittest.TestCase):
                 guard = next(n for n in inspect.body if isinstance(n, ast.If)
                              and ast.unparse(n.test) == "confirmed is not True")
                 guard.test = ast.parse("confirmed is False", mode="eval").body
-            else:
-                live = next(n for n in inspect.body if isinstance(n, ast.FunctionDef)
-                            and n.name == "review_is_current")
+            elif mutation == "always_current":
+                live = next(n for n in inspect.body
+                            if isinstance(n, ast.FunctionDef) and n.name == "review_is_current")
                 live.body = [ast.Return(value=ast.Constant(value=True))]
+            elif mutation == "source_guard_removed":
+                guard = next(n for n in inspect.body if isinstance(n, ast.If)
+                             and ast.unparse(n.test)
+                             == "not _current_visual_source_is_current(target, source_label)")
+                guard.test = ast.Constant(value=False)
+            elif mutation == "source_authorization_bypassed":
+                source_check = next(n for n in ast.walk(altered)
+                                    if isinstance(n, ast.FunctionDef)
+                                    and n.name == "_current_visual_source_is_current")
+                window_branch = next(n for n in source_check.body
+                                     if isinstance(n, ast.If)
+                                     and ast.unparse(n.test) == "check_target is not None")
+                window_return = next(n for n in window_branch.body if isinstance(n, ast.Return))
+                window_return.value = ast.Constant(value=True)
+            elif mutation == "source_callback_removed":
+                scope_check = next(n for n in inspect.body
+                                   if isinstance(n, ast.FunctionDef)
+                                   and n.name == "request_scope_is_current")
+                result_call = next(n for n in ast.walk(scope_check)
+                                   if isinstance(n, ast.Call)
+                                   and isinstance(n.func, ast.Name)
+                                   and n.func.id == "ai_result_scope_is_current")
+                source_keyword = next(k for k in result_call.keywords if k.arg == "source_is_current")
+                source_keyword.value = ast.Constant(value=None)
+            elif mutation == "preflight_callback_removed":
+                request_once = next(n for n in ast.walk(inspect)
+                                    if isinstance(n, ast.FunctionDef) and n.name == "request_once")
+                inspect_call = next(n for n in ast.walk(request_once)
+                                    if isinstance(n, ast.Call)
+                                    and isinstance(n.func, ast.Attribute)
+                                    and isinstance(n.func.value, ast.Name)
+                                    and n.func.value.id == "request_client"
+                                    and n.func.attr == "inspect")
+                preflight_keyword = next(k for k in inspect_call.keywords
+                                         if k.arg == "preflight_is_current")
+                preflight_keyword.value = ast.Constant(value=None)
+            elif mutation == "source_callback_authorization_bypassed":
+                callback_validator = next(n for n in altered.body
+                                          if isinstance(n, ast.FunctionDef)
+                                          and n.name == "_source_callback_is_current")
+                callback_guard = next(n for n in callback_validator.body
+                                      if isinstance(n, ast.If)
+                                      and ast.unparse(n.test)
+                                      == "not authorized_source_is_current(api, target, source_label, application_pid)")
+                callback_guard.test = ast.Constant(value=False)
+            else:
+                transport = next(n for n in altered.body
+                                 if isinstance(n, ast.FunctionDef)
+                                 and n.name == "authorize_ai_transport")
+                source_guards = [n for n in transport.body if isinstance(n, ast.If)
+                                 and ast.unparse(n.test)
+                                 == "not _source_callback_is_current(source_is_current, api, target, source_label, application_pid)"]
+                self.assertEqual(len(source_guards), 2)
+                if mutation == "transport_first_check_bypassed":
+                    source_guards[0].test = ast.Constant(value=False)
+                elif mutation == "transport_second_check_bypassed":
+                    source_guards[1].test = ast.Constant(value=False)
+                else:
+                    source_guards[0].body.pop(0)
             with self.subTest(mutation=mutation), self.assertRaises(AssertionError):
                 self.assert_ai_consent_contract(altered)
 

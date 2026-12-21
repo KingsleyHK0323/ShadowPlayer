@@ -318,6 +318,7 @@ class _UIHarness:
         self.config = SimpleNamespace(modality="vision", api_key="", provider="test")
         self.clear_reasons = []
         self.scope_current = True
+        self.source_checks = []
         stop_hook = {"callback": lambda **_kwargs: None}
         self.rendered = []
         self.status = _Variable("")
@@ -329,6 +330,27 @@ class _UIHarness:
             kind="window", size=(100, 100), geometry=None,
         )
         initial_frame = _Image("frame-10")
+
+        def request_source_is_current(check_target, check_source, expected_geometry,
+                                      expected_size, dpi_window):
+            current = self.state
+            self.source_checks.append((
+                check_target, check_source, expected_geometry, expected_size, dpi_window,
+            ))
+            return (
+                check_target is current["target"]
+                and check_source == current["source_label"]
+                and expected_geometry is None
+                and expected_size == tuple(current["source_size"])
+                and dpi_window is None
+            )
+
+        def result_scope_is_current(*_args, source_is_current=None):
+            return (
+                self.scope_current and callable(source_is_current)
+                and source_is_current() is True
+            )
+
         self.base_globals = {
             "Empty": Empty,
             "PreviewCaptureStamp": scope_preview_module.PreviewCaptureStamp,
@@ -337,7 +359,8 @@ class _UIHarness:
             "visual_response_contains_configured_secret": lambda *_args: False,
             "_contains_configured_secret": lambda *_args: False,
             "_safe_configured_text": lambda value, *_args: value,
-            "ai_result_scope_is_current": lambda *_args: self.scope_current,
+            "ai_result_scope_is_current": result_scope_is_current,
+            "_request_visual_source_is_current": request_source_is_current,
             "foreground_scope_is_current": lambda *_args: True,
             "preview_delivery_is_current": lambda *_args: True,
             "discard_dimension_mismatch": lambda *_args: False,
@@ -454,8 +477,8 @@ class _UIHarness:
         frame = state["frame"]
         return (
             state["target"], state["source_label"], frame,
-            tuple(state["source_rect"]), tuple(state["source_size"]), tuple(frame.size),
-            tuple(state["vision_masks"]), state["ai_config"], "scope_reading",
+            tuple(state["source_rect"]), tuple(state["source_size"]), None, None,
+            tuple(frame.size), tuple(state["vision_masks"]), state["ai_config"], "scope_reading",
             tuple(frame.size), f"capture-{state['visual_frame_id']}", None,
             state["visual_frame_id"], state["visual_frame_captured_at_ms"],
             0, None, None, False, None, None,
@@ -511,6 +534,10 @@ class SceneHistoryCallbackTests(unittest.TestCase):
         with unittest.mock.patch.object(
                 scene_history, "SceneHistorySession", _TrackedSceneHistorySession):
             first_mailbox, _, _ = harness.deliver_scene_result("icon", 41)
+            self.assertEqual(
+                harness.source_checks[-1],
+                (harness.state["target"], "synthetic selected window", None, (100, 100), None),
+            )
             self.assertEqual(first_mailbox.take_calls, 1)
             session = harness.state["scene_history_session"][0]
             self.assertIsInstance(session, _TrackedSceneHistorySession)

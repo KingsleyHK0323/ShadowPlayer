@@ -4882,7 +4882,8 @@ class ScopeTests(unittest.TestCase):
         )
         namespace = vars(scope_module).copy()
         namespace.update(
-            Queue=Queue, Empty=Empty, SimpleNamespace=SimpleNamespace, examples=examples,
+            Queue=Queue, Empty=Empty, SimpleNamespace=SimpleNamespace,
+            Epoch=Epoch, Value=Value, examples=examples,
             selected_ids=selected_ids,
             imitation_strategy=SimpleNamespace(get=lambda: "PlayStyle"),
             model=model, current_holdout=current_holdout, imported_holdout=imported_holdout,
@@ -7657,6 +7658,12 @@ class ObservationLocationCallbackTests(unittest.TestCase):
             choice, picture, message = Mock(), Mock(), Mock()
             choice.current.return_value = 0
             views[key] = {"selector": choice, "picture": picture, "message": message, "rows": ()}
+        target = object()
+        source_live = [True]
+
+        def current_visual_source_is_current(check_target, check_source):
+            return source_live[0] and check_target is target and check_source == "test"
+
         selected = Mock()
         selected.selection.return_value = ("1",)
         item = SimpleNamespace(slot=1, pixel_region=(10, 10, 30, 20),
@@ -7675,8 +7682,9 @@ class ObservationLocationCallbackTests(unittest.TestCase):
                 "frame": frame, "visual_frame_id": 1, "visual_frame_captured_at_ms": 10,
                 "visual_scope_generation": 1, "visual_scope_revision": 1,
                 "visual_scope_mode": "selected_window", "vision_masks": (),
-                "api": object(), "target": object(), "source_label": "test",
+                "api": object(), "target": target, "source_label": "test",
                 "authorized_source_is_current": lambda *_: True,
+                "_current_visual_source_is_current": current_visual_source_is_current,
                 "screen_review_result_tree": selected, "screen_review_snapshots": [(snapshot, "context")],
                 "_screen_review_api": lambda: SimpleNamespace(FrameReviewSnapshot=type(snapshot)),
                 "_live_screen_review_context": lambda _: "context",
@@ -7694,6 +7702,14 @@ class ObservationLocationCallbackTests(unittest.TestCase):
             callbacks["open_location_preview"]("screen")
             self.assertTrue(views["screen"]["picture"].configure.called)
             self.assertIn("Project region 1", views["screen"]["message"].set.call_args.args[0])
+            source_live[0] = False
+            callbacks["check_location_preview"]()
+            views["screen"]["picture"].configure.assert_called_with(image="")
+            source_live[0] = True
+            callbacks["open_location_preview"]("screen")
+            self.assertNotEqual(
+                views["screen"]["picture"].configure.call_args.kwargs.get("image"), "",
+            )
             state["preview_running"] = True
             callbacks["check_location_preview"]()
             views["screen"]["picture"].configure.assert_called_with(image="")
