@@ -45,6 +45,7 @@ class VisualTeachingFrameLedger:
 
 
 _LEGACY_PREDICTION_SOURCE = object()
+_MISSING_MOUSE_STRENGTH_PERCENT = object()
 
 
 def format_visual_prediction(prediction) -> str:
@@ -267,17 +268,33 @@ class VisualTeachingProject:
         self._fit_available_model()
         return row
 
-    def capture_aligned(self, frame, *, action_ticket, action_scope_token,
-                        action_captured_at_ms, action_now_ms, mouse_action=None, **values):
+    def capture_aligned(
+        self, frame, *, action_ticket, action_scope_token, action_captured_at_ms,
+        action_now_ms, mouse_action=None,
+        mouse_strength_percent=_MISSING_MOUSE_STRENGTH_PERCENT, **values,
+    ):
         """Record only evidence bound to the exact displayed frame and consent.
 
         The frame's elapsed timestamp remains separate from the monotonic
         timestamp used for alignment. A failed capture consumes the evidence.
+        Mouse strength is a signed integer percentage: negative is left, zero stops, and positive is right.
         """
         if not self.action_alignment.owns(action_ticket):
             raise PermissionError("The visual action session has ended")
-        mouse_mark_requested = mouse_action is not None
-        if (mouse_mark_requested
+        strength_requested = mouse_strength_percent is not _MISSING_MOUSE_STRENGTH_PERCENT
+        mouse_mark_requested = mouse_action is not None or strength_requested
+        if strength_requested and mouse_action is not None:
+            self.action_alignment.clear_input_evidence(action_ticket)
+            raise ValueError("Specify a mouse action or strength percentage, not both")
+        if strength_requested:
+            if (type(mouse_strength_percent) is not int
+                    or not -100 <= mouse_strength_percent <= 100):
+                self.action_alignment.clear_input_evidence(action_ticket)
+                raise ValueError("Mouse strength must be an integer percentage from -100 to 100")
+            marked_mouse_action = float(mouse_strength_percent / 100.0)
+        else:
+            marked_mouse_action = mouse_action
+        if (not strength_requested and mouse_mark_requested
                 and (type(mouse_action) is not float or not isfinite(mouse_action)
                      or mouse_action not in (-1.0, 0.0, 1.0))):
             self.action_alignment.clear_input_evidence(action_ticket)
@@ -293,7 +310,7 @@ class VisualTeachingProject:
         try:
             if mouse_mark_requested:
                 marked = self.action_alignment.mark_frame(
-                    action_ticket, mouse_action,
+                    action_ticket, marked_mouse_action,
                     frame_id=values.get("frame_id"),
                     captured_at_ms=action_captured_at_ms, now_ms=action_now_ms,
                     source_generation=generation, scope_token=action_scope_token,
@@ -310,7 +327,7 @@ class VisualTeachingProject:
             )
             if (mouse_mark_requested
                     and (source != "mouse" or type(action) is not float
-                         or action != mouse_action)):
+                         or action != marked_mouse_action)):
                 raise PermissionError("The manual mouse action could not be verified for this frame")
             self.recorder.set_action(
                 action, source, source_generation=generation,
@@ -374,3 +391,4 @@ class VisualTeachingProject:
 
 
 # Signature: OpenAI-Codex
+# Signature: OpenAI-Codex_SourceCode03

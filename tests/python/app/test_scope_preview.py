@@ -8153,11 +8153,13 @@ class VisualTeachingAlignmentCallbackTests(unittest.TestCase):
                 visual_scope_time_origin=1.0, visual_frame_id=1,
                 visual_frame_captured_at_ms=10, visual_frame_ledger=None,
                 visual_keyboard_focus=True, visual_pressed_keys=set(), active_page="monitor",
-                visual_teach_consent=SimpleNamespace(get=lambda: True), vision_masks=(),
+                visual_teach_consent=SimpleNamespace(get=lambda: True),
+                visual_mouse_strength_var=SimpleNamespace(set=Mock()), vision_masks=(),
                 visual_label_text=SimpleNamespace(get=lambda: "menu"), frame=image,
                 target=None, source_rect=(0, 0, 80, 60), source_size=(80, 60),
                 _visual_enabled_sources=lambda: frozenset(("keyboard",)),
                 visual_controller_session=None, status=status, visual_region_status=Mock(),
+                visual_project_status=SimpleNamespace(set=Mock()),
                 _visual_action_source_token=lambda: "keyboard", _visual_scope_is_current=lambda: True,
                 _visual_scope_or_clear=lambda **_: True, monotonic=lambda: clock[0] / 1000,
                 relative_capture_milliseconds=scope_module.relative_capture_milliseconds,
@@ -8877,12 +8879,15 @@ class VisualEvaluationCallbackTests(unittest.TestCase):
         chosen = ["keyboard"]
         enabled = [frozenset(("keyboard",))]
         prediction_text, status = Mock(), Mock()
+        strength_value = [65]
         project = SimpleNamespace(model=object(), region_selection=object(),
                                   recorder=SimpleNamespace(state="stopped"), predict=Mock(return_value="result"))
         state = dict(
             visual_project=project, frame=object(), visual_frame_id=1,
             visual_scope_generation=1, vision_masks=(), visual_prediction_text=prediction_text,
             status=status, _visual_scope_or_clear=lambda **_: True, _visual_scope_is_current=lambda: True,
+            visual_mouse_strength_var=SimpleNamespace(set=lambda value: strength_value.__setitem__(0, value)),
+            update_mouse_record_controls=Mock(),
             _visual_action_source_token=lambda: chosen[0], _visual_enabled_sources=lambda: enabled[0],
             format_visual_prediction=lambda result: result,
             VisualPrediction=VisualPrediction, update_one_direction_controls=Mock(),
@@ -8894,6 +8899,8 @@ class VisualEvaluationCallbackTests(unittest.TestCase):
         prediction_text.set.assert_called_with("result")
         chosen[0] = "controller"
         callbacks["visual_action_source_changed"]()
+        self.assertEqual(strength_value[0], 0)
+        state["update_mouse_record_controls"].assert_called_once()
         self.assertIn("source changed", prediction_text.set.call_args.args[0])
         callbacks["predict_visual_example"]()
         self.assertIsNone(project.predict.call_args.kwargs["action_source"])
@@ -9224,9 +9231,14 @@ class VisualKeyboardInputCallbackTests(unittest.TestCase):
             selected_inputs=("keyboard",), scope_authorized=True,
             explicit_teach_consent=True, focused=True,
         )
-        clock = [1.001]
+        clock = [1.010]
         consent = [True]
         current = [True]
+        strength_value = [0]
+        strength_var = SimpleNamespace(
+            get=lambda: strength_value[0],
+            set=lambda value: strength_value.__setitem__(0, value),
+        )
 
         class FakeButton:
             def __init__(self):
@@ -9286,6 +9298,9 @@ class VisualKeyboardInputCallbackTests(unittest.TestCase):
             visual_mouse_left_button=FakeButton(),
             visual_mouse_stop_button=FakeButton(),
             visual_mouse_right_button=FakeButton(),
+            visual_mouse_strength_var=strength_var,
+            visual_mouse_strength_scale=FakeButton(),
+            visual_mouse_strength_button=FakeButton(),
             visual_project_status=Mock(), visual_region_status=Mock(), status=Mock(),
             visual_controller_session=None,
             _visual_enabled_sources=lambda: frozenset(("keyboard",)),
@@ -9307,7 +9322,7 @@ class VisualKeyboardInputCallbackTests(unittest.TestCase):
         fixture = SimpleNamespace(
             project=project, state=state, callbacks={name: state[name] for name in names},
             clock=clock, consent=consent, current=current, canvas=canvas,
-            focus_button=focus_button,
+            focus_button=focus_button, strength_value=strength_value, strength_var=strength_var,
         )
         self.assertTrue(fixture.callbacks["begin_visual_alignment"]("keyboard"))
         self.assertTrue(fixture.callbacks["bind_visual_alignment_frame"]())
@@ -9329,6 +9344,30 @@ class VisualKeyboardInputCallbackTests(unittest.TestCase):
         fixture.state["visual_frame_captured_at_ms"] = frame_id * 10
         fixture.clock[0] = 1.0 + frame_id / 100.0
         self.assertTrue(fixture.callbacks["bind_visual_alignment_frame"]())
+
+    def test_direction_started_after_displayed_frame_is_recorded_only_on_next_frame(self):
+        fixture = self._fixture(scope_mode="selected_window")
+        fixture.callbacks["visual_canvas_focus_in"]()
+        fixture.clock[0] = 1.015
+        fixture.callbacks["visual_key_press"](self._key("Right"))
+        fixture.callbacks["visual_key_press"](self._key("Return"))
+        self.assertEqual(len(fixture.project.examples), 1)
+        self.assertEqual(
+            (fixture.project.examples[0].action,
+             fixture.project.examples[0].input_source),
+            (None, "no_action"),
+        )
+
+        fixture.callbacks["visual_key_release"](self._key("Return"))
+        self.assertIn("Right", fixture.state["visual_pressed_keys"])
+        self._advance_frame(fixture, 2)
+        fixture.callbacks["visual_key_press"](self._key("Return"))
+        self.assertEqual(len(fixture.project.examples), 2)
+        self.assertEqual(
+            (fixture.project.examples[1].action,
+             fixture.project.examples[1].input_source),
+            (1.0, "keyboard"),
+        )
 
     def test_non_direction_release_preserves_mark_but_direction_release_clears_it(self):
         preserved = self._fixture()
@@ -9435,6 +9474,9 @@ class VisualKeyboardInputCallbackTests(unittest.TestCase):
         valid.callbacks["visual_canvas_focus_in"]()
         valid.callbacks["visual_key_press"](self._key("Return"))
         self.assertEqual(len(valid.project.examples), 1)
+        valid.strength_var.set(65)
+        valid.callbacks["clear_visual_alignment"]()
+        self.assertEqual(valid.strength_var.get(), 0)
         self.assertEqual(
             valid.state["visual_project_status"].set.call_args.args[0],
             "Keyboard recording active · 1 reviewed example(s) retained. "
@@ -9468,6 +9510,38 @@ class VisualKeyboardInputCallbackTests(unittest.TestCase):
         revoked.callbacks["visual_key_press"](self._key("Right"))
         self.assertEqual(revoked.canvas.focus_calls, 0)
         self.assertEqual(len(revoked.project.examples), 0)
+
+    def test_application_focus_loss_resets_unconfirmed_mouse_strength(self):
+        tree = ast.parse(inspect.getsource(scope_module.main))
+        main = next(
+            node for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name == "main"
+        )
+        callback = next(
+            node for node in ast.walk(main)
+            if isinstance(node, ast.FunctionDef) and node.name == "handle_focus_loss"
+        )
+        root = object()
+        value = [65]
+        namespace = {
+            "root": root,
+            "visual_mouse_strength_var": SimpleNamespace(
+                set=lambda new_value: value.__setitem__(0, new_value),
+            ),
+            "tk": SimpleNamespace(TclError=RuntimeError),
+            "practice_run": None,
+            "one_direction_focus_handoff": [False],
+            "active_page": "monitor",
+            "preview_running": False,
+            "frame": None,
+        }
+        exec(compile(ast.Module(body=[callback], type_ignores=[]),
+                     "<synthetic application focus callback>", "exec"), namespace)
+
+        namespace["handle_focus_loss"](SimpleNamespace(widget=object()))
+        self.assertEqual(value[0], 65)
+        namespace["handle_focus_loss"](SimpleNamespace(widget=root))
+        self.assertEqual(value[0], 0)
 
 class HistoricalPreSendFailureClassificationTests(unittest.TestCase):
     def test_stale_worker_preflight_has_its_own_failure_code(self):

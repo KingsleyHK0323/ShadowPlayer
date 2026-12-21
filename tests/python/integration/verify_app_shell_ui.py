@@ -377,6 +377,50 @@ def _place_monitor_scroll_edge(root, viewport, bounds, step_x, step_y,
     return view_left, view_top
 
 
+def _check_monitor_mouse_strength_controls(root, selected_pages) -> None:
+    stage = "MONITOR_MOUSE_STRENGTH"
+    _check(selected_pages() == ("Game Monitor",),
+           stage, "MONITOR_PAGE_NOT_SELECTED")
+    monitor_page = _page_from_title(root, "Game Monitor")
+    strength_labels = _labels(monitor_page, "Mouse strength (%)")
+    _check(len(strength_labels) == 1,
+           stage, "MOUSE_STRENGTH_LABEL_NOT_UNIQUE")
+    strength_label = strength_labels[0]
+    row = strength_label.master
+    _check(strength_label.winfo_viewable() == 1,
+           stage, "MOUSE_STRENGTH_LABEL_NOT_VISIBLE")
+
+    legend_labels = _labels(row, "Left -100 · Stop 0 · Right +100")
+    _check(len(legend_labels) == 1 and legend_labels[0].winfo_viewable() == 1,
+           stage, "MOUSE_STRENGTH_LEGEND_NOT_VISIBLE")
+    scales = [widget for widget in _widgets(row) if widget.winfo_class() == "Scale"]
+    _check(len(scales) == 1, stage, "MOUSE_STRENGTH_SCALE_NOT_UNIQUE")
+    scale = scales[0]
+    strength_buttons = _buttons(row, "Record strength")
+    _check(len(strength_buttons) == 1,
+           stage, "MOUSE_STRENGTH_BUTTON_NOT_UNIQUE")
+    button = strength_buttons[0]
+    _check(scale.master is row and button.master is row,
+           stage, "MOUSE_STRENGTH_CONTROLS_NOT_IN_ONE_ROW")
+    _check(scale.winfo_viewable() == 1 and button.winfo_viewable() == 1,
+           stage, "MOUSE_STRENGTH_CONTROL_NOT_VISIBLE")
+    _check(str(scale.cget("state")) == "disabled",
+           stage, "MOUSE_STRENGTH_SCALE_ENABLED_WITHOUT_SCOPE")
+    _check(str(button.cget("state")) == "disabled",
+           stage, "MOUSE_STRENGTH_BUTTON_ENABLED_WITHOUT_SCOPE")
+    _check(float(scale.cget("from")) == -100.0
+           and float(scale.cget("to")) == 100.0
+           and float(scale.cget("resolution")) == 1.0,
+           stage, "MOUSE_STRENGTH_SCALE_RANGE_MISMATCH")
+    _check(str(scale.cget("orient")) == "horizontal",
+           stage, "MOUSE_STRENGTH_SCALE_ORIENTATION_MISMATCH")
+    _check(str(scale.cget("showvalue")).lower() in {"1", "true"},
+           stage, "MOUSE_STRENGTH_SCALE_VALUE_HIDDEN")
+    strength = scale.get()
+    _check(type(strength) is int and strength == 0,
+           stage, "MOUSE_STRENGTH_SCALE_NOT_AT_ZERO")
+
+
 def _check_monitor_keyboard_focus(root, selected_pages, state) -> None:
     stage = "MONITOR_KEYBOARD_FOCUS"
     original_geometry = root.geometry()
@@ -1008,6 +1052,7 @@ def _run_ui(runner_temp: Path, source_root: Path) -> int:
                         _check(str(action_matches[0].cget("state")) == "disabled",
                                "MONITOR_ACTIONS", "MOUSE_ACTION_ENABLED_WITHOUT_SCOPE")
 
+                    _check_monitor_mouse_strength_controls(root, selected_pages)
                     _check_monitor_keyboard_focus(root, selected_pages, state)
 
                 if label == "AI assist":

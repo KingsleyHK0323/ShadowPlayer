@@ -60,6 +60,15 @@ These source-candidate changes do not establish live Ollama behavior, physical c
 3. Keep the direction held and press Enter or Keypad Enter once to record one example. Release before pressing again. A/D releases match regardless of case, and releasing an unrelated key does not clear a pending one-shot mark. Keyboard input is accepted only while the ShadowPlayer preview has focus; focus loss clears its evidence. These teaching keys are not sent to the selected window, and existing visible controls keep their behavior.
 <!-- Signature: OpenAI-Codex_SourceCode01 -->
 
+#### Game Monitor — manual mouse strength
+
+1. In Game Monitor, select an authorized visual region and enter its **Confirmed label**. Choose and enable **Mouse**, grant consent for this teaching session, and start teaching.
+
+2. Set **Mouse strength (%)** to a whole number from -100 to +100. The guide reads **Left -100 · Stop 0 · Right +100**. Example: -35% is stored as `-0.35`. Zero records an explicit stop action. **No action** means no action label was recorded. Changing the scale alone records nothing.
+
+3. Click **Record strength** once. It records the chosen strength on the authorized frame current at the click. Continuous preview may advance while you adjust the scale. The scale resets to 0 after recording, when teaching ends, when the app loses focus, or when the source changes. Cursor coordinates and movement are not recorded. Existing Left / Stop 0 / Right buttons and Record shown example behavior remain unchanged.
+<!-- Signature: OpenAI-Codex_SourceCode01 -->
+
 ### 1.0.0 Public Beta — published Windows acceptance package
 
 The published v1.0.0 package is an unsigned Windows x64 Setup EXE or MSI for Windows 10 and Windows 11. It is for acceptance checks and does not mean the product has passed acceptance. For this version, use only the [v1.0.0 GitHub Release](https://github.com/KingsleyHK0323/ShadowPlayer/releases/tag/v1.0.0). Confirm its title is exactly **ShadowPlayer 1.0.0 Public Beta** before downloading. The [latest releases page](https://github.com/KingsleyHK0323/ShadowPlayer/releases/latest) is only a pointer. If you use it, first verify that the selected release has tag `v1.0.0` and the exact title above. The 0.0.1 UI-only preview is separate. Follow the [Windows acceptance instructions](packaging/windows/beta/ReleaseInstructions.md). Download either the EXE or MSI attached to that release. Before installation, verify the selected installer SHA-256 against its matching entry in SHA256SUMS.txt. After installation, **Settings > About, license and privacy** must show **Acceptance build · source commit <40hex>**. Compare all 40 hexadecimal characters with the full public commit for that release. The commit and installer checksum are separate checks. The installer is unsigned. Do not use the v1.0.0 release to identify or obtain the unpublished v1.0.1 candidate. <!-- OpenAI-Codex -->

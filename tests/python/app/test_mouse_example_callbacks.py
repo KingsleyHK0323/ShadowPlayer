@@ -42,7 +42,7 @@ class MouseExampleCallbackTests(unittest.TestCase):
             "visual_key_press",
             "update_mouse_record_controls",
             "clear_mouse_record_evidence",
-            "capture_visual_example",
+            "capture_visual_example", "record_visual_mouse_strength",
         )
         main = self._main_tree()
         callbacks = {
@@ -82,7 +82,9 @@ class MouseExampleCallbackTests(unittest.TestCase):
                 continue
             if (row_name == "visual_mouse_record_row"
                     or (row_name == "visual_toolbar_record_row"
-                        and text_node.value in ("Record shown example", "Focus preview"))):
+                        and text_node.value in ("Record shown example", "Focus preview"))
+                    or (row_name == "visual_mouse_strength_row"
+                        and text_node.value == "Record strength")):
                 expression = ast.Expression(body=copy.deepcopy(command_node))
                 ast.fix_missing_locations(expression)
                 commands[text_node.value] = eval(
@@ -144,6 +146,31 @@ class MouseExampleCallbackTests(unittest.TestCase):
         record_button = Mock()
         keyboard_focus_button = Mock()
         focus_target = [None]
+        strength_value = [0]
+        strength_get_raises = [False]
+
+        class FakeIntVar:
+            def get(self):
+                return strength_value[0]
+
+            def set(self, value):
+                strength_value[0] = value
+
+        class FakeScale:
+            def __init__(self):
+                self.options = {}
+
+            def get(self):
+                if strength_get_raises[0]:
+                    raise RuntimeError("synthetic scale read failure")
+                return strength_value[0]
+
+            def configure(self, **values):
+                self.options.update(values)
+
+        strength_var = FakeIntVar()
+        strength_scale = FakeScale()
+        strength_button = Mock()
         canvas = Mock()
         canvas.focus_set.side_effect = lambda: focus_target.__setitem__(0, canvas)
         root = SimpleNamespace(focus_get=lambda: focus_target[0])
@@ -178,6 +205,9 @@ class MouseExampleCallbackTests(unittest.TestCase):
             visual_mouse_left_button=buttons["Left"],
             visual_mouse_stop_button=buttons["Stop 0"],
             visual_mouse_right_button=buttons["Right"],
+            visual_mouse_strength_var=strength_var,
+            visual_mouse_strength_scale=strength_scale,
+            visual_mouse_strength_button=strength_button,
             visual_region_status=SimpleNamespace(set=Mock()),
             _visual_action_source_token=lambda: selected_source[0],
             _visual_enabled_sources=lambda: enabled_sources[0],
@@ -213,6 +243,11 @@ class MouseExampleCallbackTests(unittest.TestCase):
             record_button=record_button,
             keyboard_focus_button=keyboard_focus_button,
             canvas=canvas,
+            strength_value=strength_value,
+            strength_get_raises=strength_get_raises,
+            strength_var=strength_var,
+            strength_scale=strength_scale,
+            strength_button=strength_button,
             stop_visual_teaching=stop_visual_teaching,
             commands=self._button_commands(main, state),
         )
@@ -223,7 +258,8 @@ class MouseExampleCallbackTests(unittest.TestCase):
             with self.subTest(label=label):
                 fixture = self._fixture()
                 self.assertEqual(
-                    set(fixture.commands), set(expected) | {"Record shown example", "Focus preview"},
+                    set(fixture.commands),
+                    set(expected) | {"Record shown example", "Focus preview", "Record strength"},
                 )
                 fixture.state["update_mouse_record_controls"]()
                 self.assertEqual(
@@ -240,6 +276,8 @@ class MouseExampleCallbackTests(unittest.TestCase):
                 self.assertEqual(fixture.state["invalidate_teach_round_state"].call_count, 1)
                 for button in fixture.buttons.values():
                     self.assertEqual(button.configure.call_args.kwargs["state"], "disabled")
+                self.assertEqual(fixture.strength_button.configure.call_args.kwargs["state"], "disabled")
+                self.assertEqual(fixture.strength_scale.options["state"], "disabled")
 
                 fixture.commands[label]()
                 self.assertEqual(len(fixture.project.examples), 1)
@@ -325,6 +363,39 @@ class MouseExampleCallbackTests(unittest.TestCase):
         self.assertEqual((fixture.project.examples[0].action,
                           fixture.project.examples[0].input_source), (None, "no_action"))
         self.assertIsNone(fixture.context.get("mouse_action_attempted_frame_id"))
+
+    def test_legacy_mouse_and_label_records_discard_unconfirmed_strength(self):
+        cases = (
+            ("Left", -1.0, "mouse", -1.0),
+            ("Stop 0", 0.0, "mouse", 0.0),
+            ("Right", 1.0, "mouse", 1.0),
+            ("Record shown example", None, "no_action", None),
+        )
+        for label, expected_action, expected_source, expected_mouse_action in cases:
+            with self.subTest(label=label):
+                fixture = self._fixture()
+                fixture.strength_var.set(65)
+                calls = []
+                original_capture = fixture.project.capture_aligned
+
+                def capture_spy(frame, **values):
+                    calls.append(dict(values))
+                    return original_capture(frame, **values)
+
+                fixture.project.capture_aligned = capture_spy
+                fixture.commands[label]()
+
+                self.assertEqual(len(fixture.project.examples), 1)
+                row = fixture.project.examples[0]
+                self.assertEqual((row.action, row.input_source),
+                                 (expected_action, expected_source))
+                self.assertNotIn("mouse_strength_percent", calls[0])
+                if expected_mouse_action is None:
+                    self.assertNotIn("mouse_action", calls[0])
+                else:
+                    self.assertEqual(calls[0]["mouse_action"], expected_mouse_action)
+                self.assertEqual(fixture.strength_var.get(), 0)
+                self.assertEqual(fixture.strength_scale.get(), 0)
 
     def test_record_shown_button_starts_disabled_in_the_production_toolbar(self):
         main = self._main_tree()
@@ -418,6 +489,8 @@ class MouseExampleCallbackTests(unittest.TestCase):
             mouse.keyboard_focus_button.configure.call_args.kwargs["state"], "disabled",
         )
         self.assertEqual(mouse.record_button.configure.call_args.kwargs["state"], "normal")
+        self.assertEqual(mouse.strength_button.configure.call_args.kwargs["state"], "normal")
+        self.assertEqual(mouse.strength_scale.options["state"], "normal")
         self.assertEqual(set(mouse.buttons), {"Left", "Stop 0", "Right"})
         for button in mouse.buttons.values():
             self.assertEqual(button.configure.call_args.kwargs["state"], "normal")
@@ -431,6 +504,8 @@ class MouseExampleCallbackTests(unittest.TestCase):
             keyboard.keyboard_focus_button.configure.call_args.kwargs["state"], "normal",
         )
         self.assertEqual(keyboard.record_button.configure.call_args.kwargs["state"], "normal")
+        self.assertEqual(keyboard.strength_button.configure.call_args.kwargs["state"], "disabled")
+        self.assertEqual(keyboard.strength_scale.options["state"], "disabled")
         for button in keyboard.buttons.values():
             self.assertEqual(button.configure.call_args.kwargs["state"], "disabled")
         self.assertIn("Focus preview", keyboard.commands)
@@ -476,6 +551,153 @@ class MouseExampleCallbackTests(unittest.TestCase):
         self.assertNotEqual(fixture.context.get("mouse_action_attempted_frame_id"), 2)
         fixture.stop_visual_teaching.assert_called_once()
 
+    # MouseStrength_08 callback regressions. OpenAI-Codex_SourceCode02.
+    def test_strength_adjustment_is_read_only_and_explicit_click_records_signed_percentages(self):
+        for percent in (-35, 0, 65):
+            with self.subTest(percent=percent):
+                fixture = self._fixture()
+                self.assertIn("Record strength", fixture.commands)
+                self.assertEqual(fixture.strength_var.get(), 0)
+                fixture.strength_var.set(percent)
+                fixture.state["update_mouse_record_controls"]()
+                self.assertEqual(fixture.strength_scale.options["state"], "normal")
+                self.assertEqual(fixture.strength_button.configure.call_args.kwargs["state"], "normal")
+                self.assertEqual(len(fixture.project.examples), 0)
+                self.assertIsNone(fixture.context.get("mouse_action_attempted_frame_id"))
+
+                calls = []
+                original_capture = fixture.project.capture_aligned
+
+                def capture_spy(frame, **values):
+                    calls.append(dict(values))
+                    return original_capture(frame, **values)
+
+                fixture.project.capture_aligned = capture_spy
+                fixture.commands["Record strength"]()
+                self.assertEqual(len(fixture.project.examples), 1)
+                row = fixture.project.examples[0]
+                self.assertEqual((row.action, row.input_source), (percent / 100.0, "mouse"))
+                self.assertIs(type(row.action), float)
+                self.assertEqual(calls[0]["mouse_strength_percent"], percent)
+                self.assertNotIn("mouse_action", calls[0])
+                for button in fixture.buttons.values():
+                    self.assertEqual(button.configure.call_args.kwargs["state"], "disabled")
+                self.assertEqual(fixture.strength_button.configure.call_args.kwargs["state"], "disabled")
+                self.assertEqual(fixture.strength_scale.options["state"], "disabled")
+                self.assertEqual(fixture.strength_var.get(), 0)
+                self.assertEqual(fixture.strength_scale.get(), 0)
+                messages = [call.args[0] for call in fixture.state["status"].set.call_args_list
+                            if call.args]
+                expected_messages = {
+                    f"Recorded mouse strength of {percent}%. No source image was saved.",
+                    f"Recorded mouse strength of +{percent}%. No source image was saved.",
+                }
+                self.assertTrue(expected_messages.intersection(messages), messages)
+                fixture.commands["Record strength"]()
+                self.assertEqual(len(fixture.project.examples), 1)
+
+    def test_strength_rejects_non_integer_out_of_range_and_unreadable_scale_values(self):
+        for value in (True, 1.5, "45", None, -101, 101):
+            with self.subTest(value=value):
+                fixture = self._fixture()
+                fixture.strength_var.set(value)
+                fixture.commands["Record strength"]()
+                self.assertEqual(len(fixture.project.examples), 0)
+                self.assertIsNone(fixture.context.get("mouse_action_attempted_frame_id"))
+                messages = [call.args[0] for call in fixture.state["status"].set.call_args_list
+                            if call.args]
+                self.assertIn(
+                    "Choose a whole number from -100 to +100 for mouse strength.",
+                    messages,
+                )
+
+        unreadable = self._fixture()
+        unreadable.strength_get_raises[0] = True
+        unreadable.commands["Record strength"]()
+        self.assertEqual(len(unreadable.project.examples), 0)
+        self.assertIsNone(unreadable.context.get("mouse_action_attempted_frame_id"))
+        messages = [call.args[0] for call in unreadable.state["status"].set.call_args_list
+                    if call.args]
+        self.assertIn(
+            "Choose a whole number from -100 to +100 for mouse strength.", messages,
+        )
+
+    def test_unconfirmed_strength_survives_continuous_frame_change_and_binds_new_frame(self):
+        fixture = self._fixture(scope_mode="selected_window")
+        fixture.strength_var.set(45)
+        next_frame = Image.new("RGB", (80, 60), "green")
+        self.addCleanup(next_frame.close)
+        fixture.state["frame"] = next_frame
+        fixture.state["visual_frame_id"] = 2
+        fixture.state["visual_frame_captured_at_ms"] = 20
+        fixture.clock[0] = 1.020
+        self.assertTrue(fixture.state["bind_visual_alignment_frame"]())
+        fixture.state["update_mouse_record_controls"]()
+        self.assertEqual(fixture.strength_var.get(), 45)
+        self.assertEqual(len(fixture.project.examples), 0)
+
+        calls = []
+        original_capture = fixture.project.capture_aligned
+
+        def capture_spy(frame, **values):
+            calls.append(dict(values))
+            return original_capture(frame, **values)
+
+        fixture.project.capture_aligned = capture_spy
+        fixture.commands["Record strength"]()
+        self.assertEqual(len(fixture.project.examples), 1)
+        self.assertEqual((fixture.project.examples[0].action,
+                          fixture.project.examples[0].input_source), (0.45, "mouse"))
+        self.assertEqual(calls[0]["frame_id"], 2)
+        self.assertEqual(calls[0]["frame_timestamp_ms"], 20)
+        self.assertEqual(calls[0]["mouse_strength_percent"], 45)
+        self.assertNotIn("mouse_action", calls[0])
+        self.assertEqual(fixture.strength_var.get(), 0)
+
+    def test_strength_requires_mouse_consent_current_scope_and_non_one_shot_retry(self):
+        for invalid in ("keyboard", "revoked", "stale", "stale-one-shot"):
+            with self.subTest(invalid=invalid):
+                fixture = self._fixture(
+                    source=("keyboard" if invalid == "keyboard" else "mouse"),
+                    scope_mode=("one_shot_region" if invalid == "stale-one-shot"
+                                else "selected_window"),
+                )
+                fixture.strength_var.set(-35)
+                if invalid == "keyboard":
+                    fixture.state["update_mouse_record_controls"]()
+                    self.assertEqual(fixture.strength_button.configure.call_args.kwargs["state"], "disabled")
+                elif invalid == "revoked":
+                    fixture.consent[0] = False
+                elif invalid == "stale":
+                    fixture.scope_current[0] = False
+                else:
+                    fixture.state["visual_region_frame_id"] = 2
+                fixture.state["update_mouse_record_controls"]()
+                self.assertEqual(fixture.strength_button.configure.call_args.kwargs["state"], "disabled")
+                self.assertEqual(fixture.strength_scale.options["state"], "disabled")
+                fixture.commands["Record strength"]()
+                self.assertEqual(len(fixture.project.examples), 0)
+                self.assertIsNone(fixture.context.get("mouse_action_attempted_frame_id"))
+
+    def test_one_shot_strength_stops_after_one_explicit_record(self):
+        fixture = self._fixture(scope_mode="one_shot_region")
+        fixture.strength_var.set(0)
+        fixture.commands["Record strength"]()
+        self.assertEqual(len(fixture.project.examples), 1)
+        self.assertEqual((fixture.project.examples[0].action,
+                          fixture.project.examples[0].input_source), (0.0, "mouse"))
+        fixture.stop_visual_teaching.assert_called_once()
+        self.assertEqual(fixture.strength_var.get(), 0)
+        self.assertEqual(
+            set(fixture.commands),
+            {"Left", "Stop 0", "Right", "Record shown example", "Focus preview", "Record strength"},
+        )
+        messages = [call.args[0] for call in fixture.state["status"].set.call_args_list
+                    if call.args]
+        self.assertIn(
+            "Recorded mouse strength of 0% and stopped. Select a new image to continue.",
+            messages,
+        )
 
 if __name__ == "__main__":
     unittest.main()

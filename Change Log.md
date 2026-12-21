@@ -1,5 +1,11 @@
 # Change Log
 
+## 2026-12-22 — Game Monitor mouse strength examples (#35)
+
+- Add a **Mouse strength (%)** scale and **Record strength** confirmation for whole-number values from -100 to +100. Record the chosen value on the authorized frame current at the click. Zero is an explicit stop action. **No action** means no action label was recorded.
+- Preserve the existing discrete mouse buttons and Record shown example behavior. Reset the scale after recording, when teaching ends, when the app loses focus, or when the source changes. Cursor coordinates and movement are not recorded.
+<!-- Signature: OpenAI-Codex_SourceCode01 -->
+
 ## 2026-12-22 — Keyboard-focused Game Monitor Teach examples (#35)
 
 - Bind Keyboard teaching to the focused preview and record once per explicit Enter or Keypad Enter press.

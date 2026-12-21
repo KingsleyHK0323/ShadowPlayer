@@ -257,6 +257,12 @@ MESSAGES: dict[str, tuple[str, str, str, str]] = {
     "Hold Left or A for left, Right or D for right, or Space or Down for neutral. Press Enter once per example.": ("Hold Left or A for left, Right or D for right, or Space or Down for neutral. Press Enter once per example.", "按住 Left 或 A 表示向左，Right 或 D 表示向右，Space 或 Down 表示中立。每個示例按一次 Enter。", "按住 Left 或 A 表示向左，Right 或 D 表示向右，Space 或 Down 表示中立。每個示例按一次 Enter。", "按住 Left 或 A 表示向左，Right 或 D 表示向右，Space 或 Down 表示中立。每个示例按一次 Enter。"),
     "Keyboard recording needs a current frame, consent and an active teaching region.": ("Keyboard recording needs a current frame, consent and an active teaching region.", "鍵盤記錄需要目前影格、有效同意及已啟用的教學範圍。", "鍵盤紀錄需要目前影格、有效同意及已啟用的教學範圍。", "键盘记录需要当前帧、有效同意及已启用的教学区域。"),
     "Keyboard recording active · {0} reviewed example(s) retained. Choose Record shown example or press Enter in the focused preview.": ("Keyboard recording active · {0} reviewed example(s) retained. Choose Record shown example or press Enter in the focused preview.", "鍵盤記錄進行中 · 已保留 {0} 個已覆核示例。請選擇「記錄目前畫面示範」，或在已聚焦的預覽中按 Enter。", "鍵盤紀錄進行中 · 已保留 {0} 個已覆核範例。請選擇「紀錄目前畫面示範」，或在已聚焦的預覽中按 Enter。", "键盘记录进行中 · 已保留 {0} 个已复核示例。请选择“记录当前画面示范”，或在已聚焦的预览中按 Enter。"),
+    "Mouse strength (%)": ("Mouse strength (%)", "滑鼠力度 (%)", "滑鼠力度 (%)", "鼠标力度 (%)"),
+    "Left -100 · Stop 0 · Right +100": ("Left -100 · Stop 0 · Right +100", "向左 -100 · 停止 0 · 向右 +100", "向左 -100 · 停止 0 · 向右 +100", "向左 -100 · 停止 0 · 向右 +100"),
+    "Record strength": ("Record strength", "記錄力度", "紀錄力度", "记录力度"),
+    "Choose a whole number from -100 to +100 for mouse strength.": ("Choose a whole number from -100 to +100 for mouse strength.", "請選擇 -100 至 +100 之間的整數滑鼠力度。", "請選擇 -100 至 +100 之間的整數滑鼠力度。", "请选择 -100 至 +100 之间的整数鼠标力度。"),
+    "Recorded mouse strength of {0}%. No source image was saved.": ("Recorded mouse strength of {0}%. No source image was saved.", "已記錄滑鼠力度 {0}%。沒有儲存來源影像。", "已紀錄滑鼠力度 {0}%。沒有儲存來源影像。", "已记录鼠标力度 {0}%。未保存来源图像。"),
+    "Recorded mouse strength of {0}% and stopped. Select a new image to continue.": ("Recorded mouse strength of {0}% and stopped. Select a new image to continue.", "已記錄滑鼠力度 {0}% 並停止。請選取新影格以繼續。", "已紀錄滑鼠力度 {0}% 並停止。請選取新影格以繼續。", "已记录鼠标力度 {0}% 并停止。请选择新帧以继续。")
 }
 
 # Signature: OpenAI-Codex_SourceCode04

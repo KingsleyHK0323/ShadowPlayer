@@ -12,6 +12,7 @@ from shadowplayer_worker.teaching.visual_teaching_runtime import (
 )
 
 _MISSING_MOUSE_ACTION = object()
+_MISSING_MOUSE_STRENGTH_PERCENT = object()
 
 
 def pattern(label, offset=0):
@@ -70,15 +71,20 @@ class VisualTeachingRuntimeTests(unittest.TestCase):
         self, project, ticket, token, generation, *, frame_id=1,
         captured_at_ms=1010, now_ms=1012, frame_elapsed_ms=10,
         mouse_action=_MISSING_MOUSE_ACTION,
+        mouse_strength_percent=_MISSING_MOUSE_STRENGTH_PERCENT,
+        scope_current=True, label_id=1, confirmed_label="menu", image_label="menu",
     ):
         values = dict(
-            label_id=1, confirmed_label="menu", frame_timestamp_ms=frame_elapsed_ms,
+            label_id=label_id, confirmed_label=confirmed_label,
+            frame_timestamp_ms=frame_elapsed_ms,
             frame_id=frame_id, source_generation=generation,
-            scope_current=True, focused=True,
+            scope_current=scope_current, focused=True,
         )
         if mouse_action is not _MISSING_MOUSE_ACTION:
             values["mouse_action"] = mouse_action
-        with pattern("menu") as image:
+        if mouse_strength_percent is not _MISSING_MOUSE_STRENGTH_PERCENT:
+            values["mouse_strength_percent"] = mouse_strength_percent
+        with pattern(image_label) as image:
             return project.capture_aligned(
                 image, action_ticket=ticket, action_scope_token=token,
                 action_captured_at_ms=captured_at_ms, action_now_ms=now_ms,
@@ -496,7 +502,7 @@ class VisualTeachingRuntimeTests(unittest.TestCase):
                 self.assertEqual(len(project.examples), 1)
 
     def test_manual_mouse_marks_reject_bool_integer_and_nonfinite_values(self):
-        for action in (True, 1, float("nan"), float("inf"), float("-inf")):
+        for action in (True, 1, 0.5, float("nan"), float("inf"), float("-inf")):
             with self.subTest(action=action):
                 project, ticket, token, generation = self.aligned_project()
                 with self.assertRaises(ValueError):
@@ -505,6 +511,156 @@ class VisualTeachingRuntimeTests(unittest.TestCase):
                     )
                 self.assertEqual(project.examples, ())
                 self.assertEqual(project.recorder.pending_action, (None, "no_action"))
+
+    def test_mouse_strength_percent_records_signed_float_actions(self):
+        for percent in (-100, -37, 0, 42, 100):
+            with self.subTest(percent=percent):
+                project, ticket, token, generation = self.aligned_project()
+                row = self.aligned_capture(
+                    project, ticket, token, generation,
+                    mouse_strength_percent=percent,
+                )
+                self.assertIs(type(row.action), float)
+                self.assertEqual((row.action, row.input_source), (percent / 100.0, "mouse"))
+                self.assertEqual(len(project.examples), 1)
+                self.assertIsNone(project.action_alignment._frame_action)
+
+        project, ticket, token, generation = self.aligned_project()
+        row = self.aligned_capture(
+            project, ticket, token, generation,
+            mouse_action=None, mouse_strength_percent=25,
+        )
+        self.assertEqual((row.action, row.input_source), (0.25, "mouse"))
+
+    def test_mouse_strength_percent_rejects_invalid_values_and_dual_actions(self):
+        for percent in (True, 1.0, None, -101, 101, "50"):
+            with self.subTest(percent=percent):
+                project, ticket, token, generation = self.aligned_project()
+                with self.assertRaises(ValueError):
+                    self.aligned_capture(
+                        project, ticket, token, generation,
+                        mouse_strength_percent=percent,
+                    )
+                self.assertEqual(project.examples, ())
+                self.assertEqual(project.recorder.pending_action, (None, "no_action"))
+                self.assertIsNone(project.action_alignment._frame_action)
+
+        project, ticket, token, generation = self.aligned_project()
+        with self.assertRaises(ValueError):
+            self.aligned_capture(
+                project, ticket, token, generation,
+                mouse_action=1.0, mouse_strength_percent=50,
+            )
+        self.assertEqual(project.examples, ())
+        self.assertIsNone(project.action_alignment._frame_action)
+
+    def test_mouse_strength_percent_rejects_stale_revoked_and_wrong_sources(self):
+        for options in ({"frame_id": 2}, {"now_ms": 1511}):
+            with self.subTest(options=options):
+                project, ticket, token, generation = self.aligned_project()
+                with self.assertRaises(PermissionError):
+                    self.aligned_capture(
+                        project, ticket, token, generation,
+                        mouse_strength_percent=50, **options,
+                    )
+                self.assertEqual(project.examples, ())
+                self.assertIsNone(project.action_alignment._frame_action)
+
+        project, ticket, token, generation = self.aligned_project()
+        with self.assertRaises(PermissionError):
+            self.aligned_capture(
+                project, ticket, token, generation,
+                mouse_strength_percent=50, scope_current=False,
+            )
+        self.assertEqual(project.examples, ())
+        self.assertIsNone(project.action_alignment._frame_action)
+
+        for source, scope_mode in (
+            ("keyboard", "selected_window"),
+            ("keyboard", "one_shot_region"),
+            ("no_action", "selected_window"),
+        ):
+            with self.subTest(source=source, scope_mode=scope_mode):
+                project, ticket, token, generation = self.aligned_project(
+                    source=source, scope_mode=scope_mode,
+                )
+                with self.assertRaises(PermissionError):
+                    self.aligned_capture(
+                        project, ticket, token, generation,
+                        mouse_strength_percent=50,
+                    )
+                self.assertEqual(project.examples, ())
+                self.assertEqual(project.recorder.pending_action, (None, "no_action"))
+                self.assertIsNone(project.action_alignment._frame_action)
+
+    def test_mouse_strength_percent_clears_mark_when_capture_raises(self):
+        project, ticket, token, generation = self.aligned_project()
+
+        def fail_capture(*args, **kwargs):
+            raise RuntimeError("synthetic capture failure")
+
+        project.capture = fail_capture
+        with self.assertRaises(RuntimeError):
+            self.aligned_capture(
+                project, ticket, token, generation,
+                mouse_strength_percent=-25,
+            )
+        self.assertEqual(project.examples, ())
+        self.assertEqual(project.recorder.pending_action, (None, "no_action"))
+        self.assertIsNone(project.action_alignment._frame_action)
+
+    def test_mouse_strength_percent_is_one_shot_and_predicts_median_strength(self):
+        project, ticket, token, generation = self.aligned_project()
+        for frame_id, percent in ((1, 20), (2, 40), (3, 60), (4, 80), (5, None), (6, None)):
+            captured_at_ms = 1010 + (frame_id - 1) * 10
+            frame_elapsed_ms = 10 + (frame_id - 1) * 10
+            if frame_id > 1:
+                project.action_alignment.bind_frame(
+                    ticket, frame_id=frame_id, captured_at_ms=captured_at_ms,
+                    frame_elapsed_ms=frame_elapsed_ms,
+                    source_generation=generation, scope_token=token,
+                    now_ms=captured_at_ms, scope_current=True, focused=True,
+                )
+            label = "menu" if frame_id <= 4 else "play"
+            strength_values = {} if percent is None else {
+                "mouse_strength_percent": percent,
+            }
+            row = self.aligned_capture(
+                project, ticket, token, generation, frame_id=frame_id,
+                captured_at_ms=captured_at_ms, now_ms=captured_at_ms + 1,
+                frame_elapsed_ms=frame_elapsed_ms,
+                label_id=1 if label == "menu" else 2,
+                confirmed_label=label, image_label=label,
+                **strength_values,
+            )
+            expected_source = "mouse" if percent is not None else "no_action"
+            expected_action = percent / 100.0 if percent is not None else None
+            self.assertEqual((row.action, row.input_source), (expected_action, expected_source))
+        with pattern("menu") as image:
+            prediction = project.predict(
+                image, scope_current=True, focused=True, action_source="mouse",
+            )
+        self.assertEqual(prediction.status, "supported")
+        self.assertEqual((prediction.action, prediction.action_support_count), (0.5, 4))
+
+        with self.assertRaises(PermissionError):
+            self.aligned_capture(
+                project, ticket, token, generation, frame_id=6,
+                captured_at_ms=1060, now_ms=1061, frame_elapsed_ms=60,
+                mouse_strength_percent=90,
+            )
+        self.assertEqual(len(project.examples), 6)
+
+    def test_mouse_strength_percent_single_example_is_not_a_prediction(self):
+        project, ticket, token, generation = self.aligned_project()
+        self.aligned_capture(
+            project, ticket, token, generation, mouse_strength_percent=40,
+        )
+        with pattern("menu") as image:
+            prediction = project.predict(
+                image, scope_current=True, focused=True, action_source="mouse",
+            )
+        self.assertIsNone(prediction)
 
     def test_manual_mouse_mark_cannot_replace_a_selected_window_keyboard_source(self):
         project, ticket, token, generation = self.aligned_project(source="keyboard")
@@ -527,6 +683,21 @@ class VisualTeachingRuntimeTests(unittest.TestCase):
             captured_at_ms=1020, now_ms=1021, frame_elapsed_ms=20,
         )
         self.assertEqual((row.action, row.input_source), (None, "no_action"))
+
+    def test_one_shot_scope_records_mouse_strength_percent_once(self):
+        project, ticket, token, generation = self.aligned_project(
+            scope_mode="one_shot_region",
+        )
+        row = self.aligned_capture(
+            project, ticket, token, generation, mouse_strength_percent=-75,
+        )
+        self.assertEqual((row.action, row.input_source), (-0.75, "mouse"))
+        with self.assertRaises(PermissionError):
+            self.aligned_capture(
+                project, ticket, token, generation, mouse_strength_percent=25,
+            )
+        self.assertEqual(len(project.examples), 1)
+        self.assertEqual(project.recorder.pending_action, (None, "no_action"))
 
     def test_manual_mouse_mark_cannot_forge_a_nonmouse_one_shot_source(self):
         project, ticket, token, generation = self.aligned_project(
@@ -600,4 +771,5 @@ if __name__ == "__main__":
 
 
 # Signature: OpenAI-Codex
+# Signature: OpenAI-Codex_SourceCode03
 # Layout: OpenAI-Codex_layout_architect

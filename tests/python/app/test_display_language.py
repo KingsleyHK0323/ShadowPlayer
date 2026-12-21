@@ -363,6 +363,57 @@ class DisplayLanguageCoreTests(unittest.TestCase):
                                         expected_text.format(count),
                                     )
 
+    def test_mouse_strength_messages_are_registered_and_interpolate_all_languages(self):
+        from shadowplayer_worker.app.locale_teaching import MESSAGES as teaching_messages
+
+        expected = {
+            "Mouse strength (%)": (
+                "Mouse strength (%)", "滑鼠力度 (%)", "滑鼠力度 (%)", "鼠标力度 (%)",
+            ),
+            "Left -100 · Stop 0 · Right +100": (
+                "Left -100 · Stop 0 · Right +100",
+                "向左 -100 · 停止 0 · 向右 +100",
+                "向左 -100 · 停止 0 · 向右 +100",
+                "向左 -100 · 停止 0 · 向右 +100",
+            ),
+            "Record strength": ("Record strength", "記錄力度", "紀錄力度", "记录力度"),
+            "Choose a whole number from -100 to +100 for mouse strength.": (
+                "Choose a whole number from -100 to +100 for mouse strength.",
+                "請選擇 -100 至 +100 之間的整數滑鼠力度。",
+                "請選擇 -100 至 +100 之間的整數滑鼠力度。",
+                "请选择 -100 至 +100 之间的整数鼠标力度。",
+            ),
+            "Recorded mouse strength of {0}%. No source image was saved.": (
+                "Recorded mouse strength of {0}%. No source image was saved.",
+                "已記錄滑鼠力度 {0}%。沒有儲存來源影像。",
+                "已紀錄滑鼠力度 {0}%。沒有儲存來源影像。",
+                "已记录鼠标力度 {0}%。未保存来源图像。",
+            ),
+            "Recorded mouse strength of {0}% and stopped. Select a new image to continue.": (
+                "Recorded mouse strength of {0}% and stopped. Select a new image to continue.",
+                "已記錄滑鼠力度 {0}% 並停止。請選取新影格以繼續。",
+                "已紀錄滑鼠力度 {0}% 並停止。請選取新影格以繼續。",
+                "已记录鼠标力度 {0}% 并停止。请选择新帧以继续。",
+            ),
+        }
+        codes = (("en-GB", 0), ("en-US", None), ("zh-HK", 1), ("zh-TW", 2), ("zh-CN", 3))
+        for english, translations in expected.items():
+            with self.subTest(message=english):
+                self.assertEqual(teaching_messages[english], translations)
+                self.assertEqual(language.MESSAGES[english], translations)
+                if "{0}" in english:
+                    self.assertEqual(language._placeholder_signature(english), Counter({"0": 1}))
+                for code, index in codes:
+                    expected_text = english if index is None else translations[index]
+                    with self.subTest(language=code):
+                        self.assertEqual(language.text(english, code), expected_text)
+                        if "{0}" in english:
+                            for strength in (-35, 0, 65):
+                                with self.subTest(language=code, strength=strength):
+                                    self.assertEqual(
+                                        language.text(english.format(strength), code),
+                                        expected_text.format(strength),
+                                    )
     def _placeholder_signature(self, value):
         fields = []
         for _, name, format_spec, conversion in Formatter().parse(value):

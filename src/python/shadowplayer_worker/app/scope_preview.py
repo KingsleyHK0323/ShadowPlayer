@@ -5428,6 +5428,7 @@ def main(argv=None, *, _dpi_context_active=False):
         master=root, value="Authorize a window and pause a current frame before choosing a direction."
     )
     visual_project_status = tk.StringVar(master=root, value="No visual examples recorded.")
+    visual_mouse_strength_var = tk.IntVar(master=root, value=0)
     visual_region_status = tk.StringVar(master=root, value="No visual region selected.")
     screen_review_status = tk.StringVar(
         master=root, value="No screen review. Select up to eight fitted projects explicitly."
@@ -5779,6 +5780,26 @@ def main(argv=None, *, _dpi_context_active=False):
         command=lambda: capture_visual_example(mouse_action=1.0),
     )
     visual_mouse_right_button.pack(side="left", padx=2)
+    visual_mouse_strength_row = ttk.Frame(visual_toolbar_second, style="Raised.TFrame")
+    visual_mouse_strength_row.pack(fill="x", pady=(2, 0))
+    visual_mouse_strength_row.columnconfigure(1, weight=1)
+    ttk.Label(visual_mouse_strength_row, text="Mouse strength (%)").grid(
+        row=0, column=0, sticky="w", padx=(4, 6), pady=(1, 0),
+    )
+    visual_mouse_strength_scale = tk.Scale(
+        visual_mouse_strength_row, from_=-100, to=100, resolution=1,
+        orient="horizontal", showvalue=True, variable=visual_mouse_strength_var,
+        state="disabled", length=280,
+    )
+    visual_mouse_strength_scale.grid(row=0, column=1, sticky="ew", padx=2, pady=(0, 1))
+    visual_mouse_strength_button = ttk.Button(
+        visual_mouse_strength_row, text="Record strength", state="disabled",
+        command=lambda: record_visual_mouse_strength(),
+    )
+    visual_mouse_strength_button.grid(row=0, column=2, sticky="e", padx=(4, 4), pady=(1, 0))
+    ttk.Label(visual_mouse_strength_row, text="Left -100 · Stop 0 · Right +100").grid(
+        row=1, column=0, columnspan=3, sticky="w", padx=(4, 4), pady=(0, 2),
+    )
     visual_toolbar_action_row = ttk.Frame(visual_toolbar_second, style="Raised.TFrame")
     visual_toolbar_action_row.pack(fill="x", pady=(4, 0))
     visual_predict_button = ttk.Button(
@@ -12541,6 +12562,7 @@ def main(argv=None, *, _dpi_context_active=False):
         update_one_direction_controls(panel.last_message)
 
     def visual_input_source_changed(_source=None):
+        visual_mouse_strength_var.set(0)
         clear_visual_prediction("Input sources changed. Preview the authorized region again.")
         if visual_project.recorder.state in ("recording", "paused") or visual_teach_consent.get():
             stop_visual_teaching(
@@ -12549,6 +12571,7 @@ def main(argv=None, *, _dpi_context_active=False):
             status.set("Input-source selection changed; teaching stopped and pending inputs were released.")
 
     def visual_action_source_changed(_event=None):
+        visual_mouse_strength_var.set(0)
         clear_visual_prediction("Action source changed. Preview the authorized region again.")
         if visual_project.recorder.state in ("recording", "paused"):
             stop_visual_teaching(
@@ -12632,6 +12655,7 @@ def main(argv=None, *, _dpi_context_active=False):
     def clear_visual_alignment():
         nonlocal visual_alignment_context
         context, visual_alignment_context = visual_alignment_context, None
+        visual_mouse_strength_var.set(0)
         if context is not None and context["project"].action_alignment.owns(context["ticket"]):
             context["project"].action_alignment.clear()
 
@@ -12654,6 +12678,7 @@ def main(argv=None, *, _dpi_context_active=False):
                 frame_elapsed_ms=elapsed, **scope,
             )
         except (ValueError, PermissionError):
+            visual_mouse_strength_var.set(0)
             return False
         context["frame_id"] = visual_frame_id
         context["captured"] = captured
@@ -12838,7 +12863,10 @@ def main(argv=None, *, _dpi_context_active=False):
         if monitor_focus_scroll_active or active_page != "monitor":
             return
         widget = getattr(event, "widget", None)
-        if widget not in (visual_label_entry, visual_keyboard_focus_button, canvas):
+        if widget not in (
+                visual_label_entry, visual_keyboard_focus_button,
+                visual_mouse_strength_scale, visual_mouse_strength_button, canvas,
+        ):
             return
         try:
             if (not monitor_scroll_canvas.winfo_exists()
@@ -13194,9 +13222,16 @@ def main(argv=None, *, _dpi_context_active=False):
             pass
 
         ready = False
+        scope_current = False
+        one_shot_current = False
+        mouse_context_candidate = False
         try:
             enabled_sources = _visual_enabled_sources()
-            ready = (
+            one_shot_current = (
+                visual_scope_mode != "one_shot_region"
+                or visual_region_frame_id == visual_frame_id
+            )
+            mouse_context_candidate = (
                 visual_teach_consent.get() is True
                 and visual_project.recorder.state == "recording"
                 and _visual_action_source_token() == "mouse"
@@ -13207,13 +13242,22 @@ def main(argv=None, *, _dpi_context_active=False):
                 and context.get("mouse_action_attempted_frame_id") != visual_frame_id
                 and frame is not None
                 and visual_frame_captured_at_ms is not None
-                and (visual_scope_mode != "one_shot_region" or visual_region_frame_id == visual_frame_id)
-                and visual_alignment_scope() is not None
+                and one_shot_current
             )
+            if mouse_context_candidate:
+                scope_current = visual_alignment_scope() is not None
+            ready = mouse_context_candidate and scope_current
         except Exception:
             ready = False
+        if (context is not None and context.get("source") == "mouse"
+                and context.get("frame_id") == visual_frame_id
+                and (not one_shot_current or (mouse_context_candidate and not scope_current))):
+            visual_mouse_strength_var.set(0)
         state = "normal" if ready else "disabled"
-        for button in (visual_mouse_left_button, visual_mouse_stop_button, visual_mouse_right_button):
+        for button in (
+                visual_mouse_left_button, visual_mouse_stop_button, visual_mouse_right_button,
+                visual_mouse_strength_scale, visual_mouse_strength_button,
+        ):
             try:
                 button.configure(state=state)
             except Exception:
@@ -13231,21 +13275,57 @@ def main(argv=None, *, _dpi_context_active=False):
             clear_visual_alignment()
             update_mouse_record_controls()
 
-    def capture_visual_example(*, mouse_action=None):
+    def record_visual_mouse_strength():
+        try:
+            strength_percent = visual_mouse_strength_scale.get()
+        except Exception:
+            strength_percent = None
+        if type(strength_percent) is not int or not -100 <= strength_percent <= 100:
+            clear_mouse_record_evidence(visual_alignment_context, visual_frame_id)
+            try:
+                visual_mouse_strength_var.set(0)
+            except tk.TclError:
+                pass
+            status.set("Choose a whole number from -100 to +100 for mouse strength.")
+            update_mouse_record_controls()
+            return
+        try:
+            capture_visual_example(mouse_strength_percent=strength_percent)
+        finally:
+            try:
+                visual_mouse_strength_var.set(0)
+            except tk.TclError:
+                pass
+            update_mouse_record_controls()
+
+    def capture_visual_example(*, mouse_action=None, mouse_strength_percent=None):
         mouse_context = visual_alignment_context
         mouse_frame_id = visual_frame_id
+        mouse_strength_requested = mouse_strength_percent is not None
+        mouse_input_requested = mouse_action is not None or mouse_strength_requested
+        if mouse_input_requested or (mouse_context is not None and mouse_context.get("source") == "mouse"):
+            visual_mouse_strength_var.set(0)
         if mouse_action is not None:
             if type(mouse_action) is not float or mouse_action not in (-1.0, 0.0, 1.0):
                 clear_mouse_record_evidence(mouse_context, mouse_frame_id)
                 status.set("Choose Left, Stop 0, or Right to record a mouse example.")
                 return
-            if (mouse_context is None or mouse_context["source"] != "mouse"
-                    or _visual_action_source_token() != "mouse"
-                    or "mouse" not in _visual_enabled_sources()):
-                clear_mouse_record_evidence(mouse_context, mouse_frame_id)
-                status.set("Select Mouse as the enabled action source before recording a mouse example.")
-                return
-        if mouse_action is None:
+        if mouse_strength_requested and (
+                mouse_action is not None or type(mouse_strength_percent) is not int
+                or not -100 <= mouse_strength_percent <= 100):
+            clear_mouse_record_evidence(mouse_context, mouse_frame_id)
+            visual_mouse_strength_var.set(0)
+            status.set("Choose a whole number from -100 to +100 for mouse strength.")
+            return
+        if mouse_input_requested and (
+                mouse_context is None or mouse_context.get("source") != "mouse"
+                or _visual_action_source_token() != "mouse"
+                or "mouse" not in _visual_enabled_sources()
+        ):
+            clear_mouse_record_evidence(mouse_context, mouse_frame_id)
+            status.set("Select Mouse as the enabled action source before recording a mouse example.")
+            return
+        if not mouse_input_requested:
             if not visual_teach_consent.get() or not _visual_scope_or_clear(require_region=True):
                 return
         else:
@@ -13262,18 +13342,18 @@ def main(argv=None, *, _dpi_context_active=False):
                     status.set("The authorized mouse frame is no longer current. Wait for a valid frame.")
                 return
         if visual_project.recorder.state != "recording":
-            if mouse_action is not None:
+            if mouse_input_requested:
                 clear_mouse_record_evidence(mouse_context, mouse_frame_id)
             status.set("Start visual teaching and explicitly consent before recording an example.")
             return
         if frame is None or visual_frame_captured_at_ms is None:
-            if mouse_action is not None:
+            if mouse_input_requested:
                 clear_mouse_record_evidence(mouse_context, mouse_frame_id)
             status.set("No current authorized frame is available; no example was recorded.")
             return
         if (visual_scope_mode == "one_shot_region"
                 and visual_region_frame_id != visual_frame_id):
-            if mouse_action is not None:
+            if mouse_input_requested:
                 clear_mouse_record_evidence(mouse_context, mouse_frame_id)
                 if (mouse_context is not None and visual_alignment_context is mouse_context
                         and visual_frame_id == mouse_frame_id):
@@ -13284,7 +13364,7 @@ def main(argv=None, *, _dpi_context_active=False):
             return
         label = visual_label_text.get()
         if _contains_configured_secret(label, current_configured_secrets()):
-            if mouse_action is not None:
+            if mouse_input_requested:
                 clear_mouse_record_evidence(mouse_context, mouse_frame_id)
             status.set(
                 "Visual teaching label rejected because it matches configured sensitive data; "
@@ -13302,18 +13382,18 @@ def main(argv=None, *, _dpi_context_active=False):
             current_id = visual_frame_id
             current_scope = visual_alignment_scope()
             if (context is None or context["frame_id"] != current_id or current_scope is None
-                    or (mouse_action is not None
+                    or (mouse_input_requested
                         and (context is not mouse_context or current_id != mouse_frame_id
                              or visual_frame_id != mouse_frame_id
                              or context["frame_id"] != mouse_frame_id))):
-                if mouse_action is not None:
+                if mouse_input_requested:
                     clear_mouse_record_evidence(mouse_context, mouse_frame_id)
-                if mouse_action is None or (
+                if not mouse_input_requested or (
                         context is mouse_context and visual_alignment_context is mouse_context
                         and visual_frame_id == mouse_frame_id):
                     status.set("The displayed frame is no longer current. Wait for a new authorized frame.")
                 return
-            if (mouse_action is not None
+            if (mouse_input_requested
                     and (context is not mouse_context
                          or context.get("mouse_action_attempted_frame_id") == current_id)):
                 clear_mouse_record_evidence(mouse_context, mouse_frame_id)
@@ -13322,19 +13402,19 @@ def main(argv=None, *, _dpi_context_active=False):
                 return
             if (context["source"] == "controller" and visual_scope_mode == "selected_window"
                     and not refresh_visual_controller_sample(context, visual_controller_session)):
-                if mouse_action is not None:
+                if mouse_input_requested:
                     clear_mouse_record_evidence(mouse_context, mouse_frame_id)
                 status.set("The current controller input could not be verified. No example was recorded.")
                 return
             if not stop_active_teach_supplement(
                     "A new visual teaching row is being recorded; the Signal Catch supplement was stopped first."):
-                if mouse_action is not None:
+                if mouse_input_requested:
                     clear_mouse_record_evidence(mouse_context, mouse_frame_id)
                 return
             scope = visual_alignment_scope()
             if (scope is None or context is not visual_alignment_context or frame is not current_frame
                     or visual_frame_id != current_id or label != visual_label_text.get()
-                    or (mouse_action is not None
+                    or (mouse_input_requested
                         and (context is not mouse_context
                              or current_id != mouse_frame_id
                              or visual_frame_id != mouse_frame_id
@@ -13343,9 +13423,9 @@ def main(argv=None, *, _dpi_context_active=False):
                              or _visual_action_source_token() != "mouse"
                              or "mouse" not in _visual_enabled_sources()
                              or context.get("mouse_action_attempted_frame_id") == current_id))):
-                if mouse_action is not None:
+                if mouse_input_requested:
                     clear_mouse_record_evidence(mouse_context, mouse_frame_id)
-                if mouse_action is None or context is visual_alignment_context:
+                if not mouse_input_requested or context is visual_alignment_context:
                     status.set("The visual selection changed. No example was recorded.")
                 return
             capture_values = dict(
@@ -13356,7 +13436,7 @@ def main(argv=None, *, _dpi_context_active=False):
                 frame_id=visual_frame_id, source_generation=visual_scope_generation,
                 scope_current=True, focused=True, frame_ledger=visual_frame_ledger,
             )
-            if mouse_action is not None:
+            if mouse_input_requested:
                 latest_scope = visual_alignment_scope()
                 if (latest_scope is None or context is not mouse_context
                         or visual_alignment_context is not mouse_context
@@ -13370,7 +13450,10 @@ def main(argv=None, *, _dpi_context_active=False):
                         status.set("The authorized mouse frame changed. No example was recorded.")
                     return
                 capture_values["action_now_ms"] = latest_scope["now_ms"]
-                capture_values["mouse_action"] = mouse_action
+                if mouse_strength_requested:
+                    capture_values["mouse_strength_percent"] = mouse_strength_percent
+                else:
+                    capture_values["mouse_action"] = mouse_action
                 context["mouse_action_attempted_frame_id"] = current_id
             row = visual_project.capture_aligned(current_frame, **capture_values)
             invalidate_teach_round_state(
@@ -13384,25 +13467,25 @@ def main(argv=None, *, _dpi_context_active=False):
                 and mouse_context.get("frame_id") == mouse_frame_id
                 and visual_frame_id == mouse_frame_id
             )
-            if mouse_action is None or mouse_context_current:
+            if not mouse_input_requested or mouse_context_current:
                 stop_visual_teaching("The region or frame permission was invalidated; select it again.")
-            elif mouse_action is not None:
+            elif mouse_input_requested:
                 clear_mouse_record_evidence(mouse_context, mouse_frame_id)
-            if mouse_action is None or mouse_context_current:
+            if not mouse_input_requested or mouse_context_current:
                 status.set("No visual example was recorded. " + str(error))
-                if mouse_action is not None:
+                if mouse_input_requested:
                     update_mouse_record_controls()
             return
         except (OSError, TypeError, ValueError, RuntimeError, MemoryError) as error:
-            if mouse_action is not None:
+            if mouse_input_requested:
                 clear_mouse_record_evidence(mouse_context, mouse_frame_id)
-            if mouse_action is None or (
+            if not mouse_input_requested or (
                     mouse_context is not None
                     and visual_alignment_context is mouse_context
                     and mouse_context.get("frame_id") == mouse_frame_id
                     and visual_frame_id == mouse_frame_id):
                 status.set("No visual example was recorded; the existing rows were kept. " + str(error))
-                if mouse_action is not None:
+                if mouse_input_requested:
                     update_mouse_record_controls()
             return
         render_visual_examples()
@@ -13416,6 +13499,12 @@ def main(argv=None, *, _dpi_context_active=False):
                 status.set(
                     f"One-shot mouse example recorded with {direction} action and stopped. "
                     "Select a new image to continue."
+                )
+            elif mouse_strength_requested:
+                status.set(
+                    "Recorded mouse strength of {0}% and stopped. Select a new image to continue.".format(
+                        mouse_strength_percent,
+                    )
                 )
             else:
                 status.set(
@@ -13431,6 +13520,12 @@ def main(argv=None, *, _dpi_context_active=False):
                 direction = {-1.0: "Left", 0.0: "Stop", 1.0: "Right"}[mouse_action]
                 status.set(
                     f"One mouse example was recorded with {direction} action. No source image was saved."
+                )
+            elif mouse_strength_requested:
+                status.set(
+                    "Recorded mouse strength of {0}%. No source image was saved.".format(
+                        mouse_strength_percent,
+                    )
                 )
             else:
                 status.set(
@@ -14138,6 +14233,11 @@ def main(argv=None, *, _dpi_context_active=False):
         update_bar_measurement_controls()
 
     def handle_focus_loss(_event=None):
+        if getattr(_event, "widget", None) is root:
+            try:
+                visual_mouse_strength_var.set(0)
+            except tk.TclError:
+                pass
         if practice_run is not None and practice_run.is_active:
             stop_active_practice("focus")
         if one_direction_focus_handoff[0]:
@@ -20685,6 +20785,8 @@ def main(argv=None, *, _dpi_context_active=False):
     canvas.bind("<FocusIn>", reveal_monitor_keyboard_focus, add="+")
     visual_label_entry.bind("<FocusIn>", reveal_monitor_keyboard_focus, add="+")
     visual_keyboard_focus_button.bind("<FocusIn>", reveal_monitor_keyboard_focus, add="+")
+    visual_mouse_strength_scale.bind("<FocusIn>", reveal_monitor_keyboard_focus, add="+")
+    visual_mouse_strength_button.bind("<FocusIn>", reveal_monitor_keyboard_focus, add="+")
     canvas.bind("<FocusOut>", visual_canvas_focus_out)
     canvas.bind("<KeyPress>", visual_key_press)
     canvas.bind("<KeyRelease>", visual_key_release)
