@@ -1,0 +1,108 @@
+{
+  "id": "01-tour",
+  "title": "ShadowPlayer Project Tour",
+  "bpm": 92,
+  "scenes": [
+    {
+      "id": "one-move",
+      "title": "A move worth teaching",
+      "chapter": "Why a move matters",
+      "speech": "A move is worth teaching when it is hard to repeat by hand.",
+      "caption": "A move is worth teaching when it is hard to repeat by hand.",
+      "beats": 11,
+      "visual": "A player capsule crosses an isometric ledge toward a warm signal; two quiet echoes show a move worth studying."
+    },
+    {
+      "id": "clear-example",
+      "title": "One clear example",
+      "speech": "A demonstration turns that move into something you can review.",
+      "caption": "A demonstration turns that move into something you can review.",
+      "beats": 11,
+      "visual": "A continuous gold route resolves into five physical sampling points, moving from a lived action to a visible example."
+    },
+    {
+      "id": "personal-choice",
+      "title": "Choose the view",
+      "speech": "ShadowPlayer is built around your examples and your choices.",
+      "caption": "ShadowPlayer is built around your examples and your choices.",
+      "beats": 11,
+      "visual": "A bright observation aperture isolates one small landscape while the surrounding terrain recedes into shadow."
+    },
+    {
+      "id": "signal-catch",
+      "title": "A first-party place to begin",
+      "chapter": "From example to model",
+      "speech": "Signal Catch gives the first steps a clear, first-party playground.",
+      "caption": "Signal Catch gives the first steps a clear, first-party playground.",
+      "beats": 11,
+      "visual": "A neutral capsule arcs between two original platforms and catches a warm signal inside an abstract practice world."
+    },
+    {
+      "id": "teach-rhythm",
+      "title": "Teach the sequence",
+      "speech": "Teach records an action sequence you can inspect before using.",
+      "caption": "Teach records an action sequence you can inspect before using.",
+      "beats": 11,
+      "visual": "Three physical key presses land in time with three lit points along the demonstrated route."
+    },
+    {
+      "id": "local-model",
+      "title": "Build a local pattern",
+      "speech": "A local model learns patterns from examples you confirm.",
+      "caption": "A local model learns patterns from examples you confirm.",
+      "beats": 11,
+      "visual": "The example route folds into layered translucent planes, then opens toward a second ledge."
+    },
+    {
+      "id": "imitation-preview",
+      "title": "Try the learned pattern",
+      "chapter": "Review before repeating",
+      "speech": "Imitation tries a learned pattern inside the first-party practice round.",
+      "caption": "Imitation tries a learned pattern inside the first-party practice round.",
+      "beats": 11,
+      "visual": "A warm demonstration trace and an aqua imitation trace begin together, then show a small visible divergence."
+    },
+    {
+      "id": "optional-assistance",
+      "title": "Ask for another view",
+      "speech": "An optional AI request can suggest a label for your review.",
+      "caption": "An optional AI request can suggest a label for your review.",
+      "beats": 11,
+      "visual": "A restrained amber suggestion branch reaches a review pane and pauses before the player's cursor."
+    },
+    {
+      "id": "review-boundary",
+      "title": "Keep the decision visible",
+      "speech": "You decide what to accept and what stays unknown.",
+      "caption": "You decide what to accept and what stays unknown.",
+      "beats": 11,
+      "visual": "One supported path remains bright while a second unresolved path ends softly at a dashed marker."
+    },
+    {
+      "id": "learning-bundle",
+      "title": "Keep a reviewable project",
+      "chapter": "A guide and a workspace",
+      "speech": "Learning data keeps reviewed examples, model, and history together.",
+      "caption": "Learning data keeps reviewed examples, model, and history together.",
+      "beats": 11,
+      "visual": "An isometric project case opens to reveal a demonstration sheet, a model core, and a separate history strip."
+    },
+    {
+      "id": "website-and-app",
+      "title": "Two parts, one path",
+      "speech": "The website explains the project; the Windows app guides local practice.",
+      "caption": "The website explains the project; the Windows app guides local practice.",
+      "beats": 11,
+      "visual": "An open guide on the left and an illustrative Windows workspace on the right connect through one calm aqua bridge."
+    },
+    {
+      "id": "next-step",
+      "title": "Choose one next move",
+      "speech": "Start with the guide, then choose one Signal Catch move to teach.",
+      "caption": "Start with the guide, then choose one Signal Catch move to teach.",
+      "beats": 11,
+      "visual": "The guide's path returns to the first platform and settles beside a single player ready to begin."
+    }
+  ],
+  "modifiedBy": "OpenAI-Codex"
+}

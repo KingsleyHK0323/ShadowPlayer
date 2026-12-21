@@ -1,0 +1,200 @@
+{
+  "id": "02-website",
+  "title": "A guided path through ShadowPlayer",
+  "bpm": 92,
+  "scenes": [
+    {
+      "id": "home-overview",
+      "title": "Start with the overview",
+      "chapter": "Find your way",
+      "speech": "Start with a clear overview of what ShadowPlayer is and where it stands.",
+      "caption": "Start with a clear overview of what ShadowPlayer is and where it stands.",
+      "beats": 10,
+      "visual": "The homepage hero settles into its project summary and primary paths.",
+      "capture": "home-hero",
+      "camera": { "zoom": [1.04, 1.12], "entry": "left" },
+      "cursor": { "from": [0.77, 0.72] }
+    },
+    {
+      "id": "project-status",
+      "title": "Separate prototypes from claims",
+      "speech": "The status section separates working prototypes from unverified capabilities.",
+      "caption": "The status section separates working prototypes from unverified capabilities.",
+      "beats": 8,
+      "visual": "The host and worker status block receives a measured push-in.",
+      "capture": "project-status",
+      "camera": { "zoom": [1.04, 1.18], "entry": "right" },
+      "cursor": { "from": [0.19, 0.2] }
+    },
+    {
+      "id": "route-demonstration",
+      "title": "See a learning idea",
+      "speech": "Try a small browser-local route to see the learning idea in action.",
+      "caption": "Try a small browser-local route to see the learning idea in action.",
+      "beats": 10,
+      "visual": "The local route board becomes the focal point without implying game control.",
+      "capture": "route-demo",
+      "camera": { "zoom": [1.04, 1.22], "entry": "up" },
+      "cursor": { "from": [0.79, 0.23] }
+    },
+    {
+      "id": "site-navigation",
+      "title": "Follow the site navigation",
+      "speech": "The main navigation leads to guides, architecture, and technical references.",
+      "caption": "The main navigation leads to guides, architecture, and technical references.",
+      "beats": 10,
+      "visual": "A short cursor pass traces the real top-level navigation links.",
+      "capture": "site-navigation",
+      "camera": { "zoom": [1.04, 1.35], "entry": "right" },
+      "cursor": { "from": [0.23, 0.08] }
+    },
+    {
+      "id": "app-home",
+      "title": "Enter the App UI preview",
+      "chapter": "Preview the workspaces",
+      "speech": "The six App UI pages preview workspaces without connecting a game.",
+      "caption": "The six App UI pages preview workspaces without connecting a game.",
+      "beats": 10,
+      "visual": "The App UI overview links its tabs to separate example workspaces.",
+      "capture": "app-home",
+      "camera": { "zoom": [1.04, 1.18], "entry": "left" },
+      "cursor": { "from": [0.78, 0.18] }
+    },
+    {
+      "id": "monitor-preview",
+      "title": "Choose a bounded view",
+      "speech": "Monitor frames the selected view and its clear stop boundary.",
+      "caption": "Monitor frames the selected view and its clear stop boundary.",
+      "beats": 9,
+      "visual": "The sample-view selector and stop controls stay in the same captured workspace.",
+      "capture": "app-monitor",
+      "camera": { "zoom": [1.04, 1.22], "entry": "right" },
+      "cursor": { "from": [0.8, 0.28] }
+    },
+    {
+      "id": "teach-actions",
+      "title": "Build an example sequence",
+      "speech": "Teach organizes example actions into a sequence you can inspect.",
+      "caption": "Teach organizes example actions into a sequence you can inspect.",
+      "beats": 9,
+      "visual": "The action controls and recorded-sequence area share one deliberate frame.",
+      "capture": "app-teach",
+      "camera": { "zoom": [1.04, 1.22], "entry": "up" },
+      "cursor": { "from": [0.22, 0.68] }
+    },
+    {
+      "id": "imitate-comparison",
+      "title": "Compare two paths",
+      "speech": "Imitate compares the player's route with a separate illustrative prediction.",
+      "caption": "Imitate compares the player's route with a separate illustrative prediction.",
+      "beats": 9,
+      "visual": "The two route lines and their legend remain visible as the camera closes in.",
+      "capture": "app-imitate",
+      "camera": { "zoom": [1.04, 1.24], "entry": "left" },
+      "cursor": { "from": [0.8, 0.72] }
+    },
+    {
+      "id": "optional-ai-review",
+      "title": "Keep AI optional",
+      "chapter": "Inspect the optional tools",
+      "speech": "The optional AI page shows a review flow built from sample data.",
+      "caption": "The optional AI page shows a review flow built from sample data.",
+      "beats": 10,
+      "visual": "The sample analysis and accept-or-reject controls sit in the same view.",
+      "capture": "app-ai",
+      "camera": { "zoom": [1.04, 1.24], "entry": "right" },
+      "cursor": { "from": [0.77, 0.24] }
+    },
+    {
+      "id": "learning-data",
+      "title": "Keep examples together",
+      "speech": "Learning Data explains how example files and a KNN model fit together.",
+      "caption": "Learning Data explains how example files and a KNN model fit together.",
+      "beats": 10,
+      "visual": "The workspace tree and export area introduce the sample package structure.",
+      "capture": "app-learning-data",
+      "camera": { "zoom": [1.04, 1.2], "entry": "up" },
+      "cursor": { "from": [0.72, 0.7] }
+    },
+    {
+      "id": "feature-guidance",
+      "title": "Open a feature detail",
+      "speech": "Feature pages connect individual controls to detailed operating guidance.",
+      "caption": "Feature pages connect individual controls to detailed operating guidance.",
+      "beats": 8,
+      "visual": "The Observe feature page points from a control detail to its limits.",
+      "capture": "feature-observe",
+      "camera": { "zoom": [1.04, 1.18], "entry": "left" },
+      "cursor": { "from": [0.24, 0.2] }
+    },
+    {
+      "id": "project-guide",
+      "title": "Read the project guide",
+      "chapter": "Read before you try",
+      "speech": "The project guide explains current status, direction, and evidence.",
+      "caption": "The project guide explains current status, direction, and evidence.",
+      "beats": 8,
+      "visual": "The guide opens on current status, not an installation promise.",
+      "capture": "project-guide",
+      "camera": { "zoom": [1.04, 1.16], "entry": "right" },
+      "cursor": { "from": [0.2, 0.75] }
+    },
+    {
+      "id": "usage-guide",
+      "title": "Separate demos from prototypes",
+      "speech": "The user guide separates documented prototypes from browser demonstrations.",
+      "caption": "The user guide separates documented prototypes from browser demonstrations.",
+      "beats": 8,
+      "visual": "The overview establishes what the guide does and does not cover.",
+      "capture": "usage-guide",
+      "camera": { "zoom": [1.04, 1.16], "entry": "left" },
+      "cursor": { "from": [0.82, 0.22] }
+    },
+    {
+      "id": "architecture-overview",
+      "title": "Trace the current boundary",
+      "speech": "Architecture maps the current host worker health-check boundary.",
+      "caption": "Architecture maps the current host worker health-check boundary.",
+      "beats": 8,
+      "visual": "The host-worker diagram is shown as the implemented prototype boundary.",
+      "capture": "architecture",
+      "camera": { "zoom": [1.04, 1.22], "entry": "up" },
+      "cursor": { "from": [0.25, 0.65] }
+    },
+    {
+      "id": "api-reference",
+      "title": "Find command references",
+      "chapter": "Find the references",
+      "speech": "The API reference lists prototype commands and their documented limits.",
+      "caption": "The API reference lists prototype commands and their documented limits.",
+      "beats": 9,
+      "visual": "The worker health command is presented with its documented identity and response.",
+      "capture": "api-reference",
+      "camera": { "zoom": [1.04, 1.2], "entry": "right" },
+      "cursor": { "from": [0.77, 0.22] }
+    },
+    {
+      "id": "windows-policies",
+      "title": "Review separate Windows policies",
+      "speech": "Windows app terms live alongside the website's own terms and privacy.",
+      "caption": "Windows app terms live alongside the website's own terms and privacy.",
+      "beats": 10,
+      "visual": "The app-terms section is framed as a separate policy within the legal page.",
+      "capture": "legal-app-terms",
+      "camera": { "zoom": [1.04, 1.22], "entry": "left" },
+      "cursor": { "from": [0.19, 0.78] }
+    },
+    {
+      "id": "github-releases",
+      "title": "Locate published downloads",
+      "speech": "The homepage footer points to GitHub Releases for package availability.",
+      "caption": "The homepage footer points to GitHub Releases for package availability.",
+      "beats": 9,
+      "visual": "The real GitHub Releases link in the homepage footer closes the visitor route.",
+      "capture": "home-releases",
+      "camera": { "zoom": [1.04, 2.8], "entry": "right" },
+      "cursor": { "from": [0.21, 0.22] }
+    }
+  ],
+  "modifiedBy": "OpenAI-Codex"
+}

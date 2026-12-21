@@ -1,0 +1,4 @@
+# OpenAI-Codex
+numpy==2.2.6
+Pillow==12.3.0
+piper-tts==1.3.0

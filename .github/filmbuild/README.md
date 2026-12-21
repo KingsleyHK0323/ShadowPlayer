@@ -1,0 +1,15 @@
+# Hosted video production support
+
+This directory contains small controls for the GitHub-hosted video pipeline. The workflow runs only for a push to the public `Website` branch whose commit message contains `[film-build]`. It has read-only repository permissions and uploads artifacts without creating releases, tags, commits, or deployments.
+
+`requirements-linux.txt` fixes the direct Python versions used for voice synthesis and image QA. The hosted preparation job resolves and records the complete Python environment once per run. It also creates an npm lockfile from `videos/package.json` and the existing `.github/playwright/package.json`, verifies exact top-level versions and npm registry integrity metadata, then uploads those lock records as a short-lived review artifact. Each video job installs from those same records.
+
+The current dependency pins are Remotion `4.0.409`, React `18.3.1`, GSAP `3.13.0`, Inter `5.2.5`, Piper TTS `1.3.0`, NumPy `2.2.6`, and Pillow `12.3.0`. The `en_US-ljspeech-high` voice is fetched only on GitHub-hosted runners from the immutable `rhasspy/piper-voices` commit `bae641dcb5a608cff81ccaf7ff018baaca1a33e1` and checked against SHA-256 `5d4f08ba6a2a48c44592eed3ce56bf85e9de3dd4e20df90541ae68a8310c029a`. The model card identifies the training dataset as public domain. The voice files remain in runner temporary storage and are not uploaded as artifacts.
+
+For `02-website`, the capture job archives website commit `7828e07249f6f5c2af13ba535e77f29628c969c0`, serves only that snapshot on loopback, and blocks browser requests to every other origin. Each page uses a fresh browser context and selects the existing `Reject optional` privacy control, then confirms the panel closes and optional preferences remain disabled. It never accepts optional data or writes consent directly. Screenshots use a 1440 by 810 CSS-pixel viewport at device scale factor 1.5. Capture IDs, selector paths, and offsets come from `videos/02-website/captures.json`. The home hero and navigation are captured from the top of the page. Other selectors are positioned with about 100 CSS pixels of space above them when the page permits. The GitHub Releases selector is queried on the archived page and is never followed. Font readiness and image loading have bounded waits, and a local page or resource error fails capture. The capture step writes `targets.json` from each selector's visible rectangle in the final viewport; `videos/tools/render.mjs` reads that file only for `02-website` and passes the normalized target to the scene without changing the scored timeline.
+
+Successful matrix jobs keep their per-video evidence for one day. The aggregation job verifies all five outputs and uploads `shadowplayer-film-<run_id>` for three days. The artifact includes rendered deliverables and QA review files, but no dependency directories or voice model.
+
+The workflow is intentionally non-publishing. A maintainer reviews the hosted artifact before any later integration or deployment.
+
+<!-- OpenAI-Codex -->

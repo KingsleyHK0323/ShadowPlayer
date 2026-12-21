@@ -1,0 +1,10 @@
+*.json text eol=lf
+*.vtt text eol=lf
+*.py text eol=lf
+*.jsx text eol=lf
+*.mjs text eol=lf
+*.md text eol=lf
+*.mp4 binary
+*.webm binary
+*.webp binary
+# OpenAI-Codex

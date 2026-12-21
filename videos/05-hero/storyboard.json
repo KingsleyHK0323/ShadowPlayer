@@ -1,0 +1,16 @@
+{
+  "id": "05-hero",
+  "title": "ShadowPlayer Hero Loop",
+  "bpm": 80,
+  "scenes": [
+    {
+      "id": "continuous-response",
+      "title": "Continuous response",
+      "speech": "",
+      "caption": "",
+      "beats": 16,
+      "visual": "A light point and its offset shadow move along a sculpted arc on a dark sphere; the trajectory returns to an identical opening frame."
+    }
+  ],
+  "modifiedBy": "OpenAI-Codex"
+}

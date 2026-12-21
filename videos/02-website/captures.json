@@ -1,0 +1,22 @@
+{
+  "modifiedBy": "OpenAI-Codex",
+  "captures": [
+    { "id": "home-hero", "path": "index.html", "selector": "#hero-h", "offset": 0 },
+    { "id": "project-status", "path": "index.html", "selector": "#status", "offset": 0 },
+    { "id": "route-demo", "path": "index.html", "selector": "#route-demo", "offset": -24 },
+    { "id": "site-navigation", "path": "index.html", "selector": "#site-nav", "offset": 0 },
+    { "id": "app-home", "path": "app-ui/index.html", "selector": "#home-tab-overview", "offset": -72 },
+    { "id": "app-monitor", "path": "app-ui/monitor.html", "selector": "#session-controls", "offset": -72 },
+    { "id": "app-teach", "path": "app-ui/teach.html", "selector": "#teach-title", "offset": -72 },
+    { "id": "app-imitate", "path": "app-ui/imitate.html", "selector": "#imitate-title", "offset": -72 },
+    { "id": "app-ai", "path": "app-ui/ai-assist.html", "selector": "#ai-output-title", "offset": -72 },
+    { "id": "app-learning-data", "path": "app-ui/learning-data.html", "selector": "[data-tree]", "offset": -72 },
+    { "id": "feature-observe", "path": "features/nav-observe.html", "selector": "#control-details", "offset": -72 },
+    { "id": "project-guide", "path": "guide.html", "selector": "#current-status", "offset": -52 },
+    { "id": "usage-guide", "path": "usage-guide.html", "selector": "#overview", "offset": -52 },
+    { "id": "architecture", "path": "architecture.html", "selector": "#overview", "offset": -52 },
+    { "id": "api-reference", "path": "api-docs.html", "selector": "#worker-cli", "offset": -52 },
+    { "id": "legal-app-terms", "path": "legal.html", "selector": "#app-terms", "offset": -52 },
+    { "id": "home-releases", "path": "index.html", "selector": "a[href=\"https://github.com/KingsleyHK0323/ShadowPlayer/releases\"]", "offset": 0 }
+  ]
+}

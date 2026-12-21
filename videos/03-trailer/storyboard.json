@@ -1,0 +1,116 @@
+{
+  "id": "03-trailer",
+  "title": "ShadowPlayer — Windows Beta Trailer",
+  "bpm": 120,
+  "scenes": [
+    {
+      "id": "start-with-a-move",
+      "title": "Start with a move",
+      "titleText": "MOVE",
+      "speech": "",
+      "caption": "Start with a move you want to repeat.",
+      "beats": 6,
+      "visual": "A Signal Catch ball arcs toward the paddle as one deliberate movement is traced."
+    },
+    {
+      "id": "teach-a-round",
+      "title": "Teach a round",
+      "titleText": "TEACH",
+      "speech": "",
+      "caption": "Teach through a complete Signal Catch round.",
+      "beats": 6,
+      "visual": "Three observed moments light in sequence along one continuous route."
+    },
+    {
+      "id": "aligned-actions",
+      "title": "Aligned actions",
+      "titleText": "ALIGN",
+      "speech": "",
+      "caption": "See aligned actions across the round.",
+      "beats": 6,
+      "visual": "A moving playhead crosses a restrained input waveform and its action marks."
+    },
+    {
+      "id": "imitate-signal",
+      "title": "Imitate the signal",
+      "titleText": "IMITATE",
+      "speech": "",
+      "caption": "Try Imitate with the selected model.",
+      "beats": 6,
+      "visual": "The demonstrated path and an imitation path travel together with a small visible offset."
+    },
+    {
+      "id": "compare-attempts",
+      "title": "Compare attempts",
+      "titleText": "COMPARE",
+      "speech": "",
+      "caption": "Compare catches, travel and direction changes.",
+      "beats": 6,
+      "visual": "Two action paths share a start and reveal their differences without declaring a win."
+    },
+    {
+      "id": "stop-unknown",
+      "title": "Stop on unknown",
+      "titleText": "STOP ON UNKNOWN",
+      "speech": "",
+      "caption": "Unsupported predictions stop the round.",
+      "beats": 6,
+      "visual": "A supported path reaches a clear boundary; the unresolved continuation stays dashed."
+    },
+    {
+      "id": "select-window",
+      "title": "Select one window",
+      "titleText": "ONE WINDOW",
+      "speech": "",
+      "caption": "Select one window before observing.",
+      "beats": 6,
+      "visual": "One abstract window is brought forward while surrounding windows remain dim."
+    },
+    {
+      "id": "choose-region",
+      "title": "Choose a region",
+      "titleText": "SELECT A REGION",
+      "speech": "",
+      "caption": "Choose the visible region to teach.",
+      "beats": 6,
+      "visual": "A single continuous region is framed inside a synthetic window."
+    },
+    {
+      "id": "mask-before-review",
+      "title": "Mask before review",
+      "titleText": "MASK FIRST",
+      "speech": "",
+      "caption": "Mask pixels before review.",
+      "beats": 6,
+      "visual": "A dark mask covers one part of the selected region while the remaining area stays visible."
+    },
+    {
+      "id": "optional-ai",
+      "title": "Optional AI assist",
+      "titleText": "OPTIONAL AI",
+      "speech": "",
+      "caption": "AI assistance remains optional.",
+      "beats": 6,
+      "visual": "A subdued model suggestion branches from a player-owned example without crossing the review boundary."
+    },
+    {
+      "id": "review-suggestion",
+      "title": "Review a suggestion",
+      "titleText": "YOU DECIDE",
+      "speech": "",
+      "caption": "Review a suggestion before adding its label.",
+      "beats": 6,
+      "visual": "A suggested label waits between accept and reject paths; neither is chosen automatically."
+    },
+    {
+      "id": "export-and-try",
+      "title": "Export and explore",
+      "titleText": "GET THE WINDOWS BETA",
+      "speech": "",
+      "caption": "Export learning data. Explore the Windows Beta.",
+      "beats": 6,
+      "visual": "A local learning package moves toward a folder as the scene resolves to a calm final frame."
+    }
+  ],
+  "modifiedBy": "OpenAI-Codex"
+}
