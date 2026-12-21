@@ -500,6 +500,7 @@ if (page && hero) {
         if (token !== state.selectionToken || !state.currentSources.includes(source)) return;
         state.failedSources.add(source);
         if (state.currentSources.length && state.currentSources.every((candidate) => state.failedSources.has(candidate))) {
+          ui.video.pause();
           setStatus(copy("loadError"), true, "media");
         }
       });
@@ -731,7 +732,10 @@ if (page && hero) {
     if (state.selectedId && sourceMatchesActive() && state.statusKind === "media") setStatus("", false);
   });
   ui.video?.addEventListener("error", () => {
-    if (state.selectedId && ui.video.error && sourceMatchesActive()) setStatus(copy("loadError"), true, "media");
+    if (state.selectedId && ui.video.error && sourceMatchesActive()) {
+      ui.video.pause();
+      setStatus(copy("loadError"), true, "media");
+    }
   });
   ui.video?.addEventListener("timeupdate", () => {
     if (!state.selectedId || !sourceMatchesActive() || !Number.isFinite(ui.video.currentTime)) return;

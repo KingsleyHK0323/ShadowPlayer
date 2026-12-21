@@ -426,17 +426,28 @@ async function checkFilmControls(page, engine, base, data, id, allowDecode, acti
     controls: node.controls,
     paused: node.paused,
     poster: node.poster,
-    sources: [...node.querySelectorAll(":scope > source")].map((source) => ({ marker: source.hasAttribute("data-film-mp4") ? "mp4" : source.hasAttribute("data-film-webm") ? "webm" : "other", src: source.src })),
+    sources: [...node.querySelectorAll(":scope > source")].map((source) => ({ type: source.type, src: source.src })),
     track: [...node.querySelectorAll(":scope > track[data-film-track]")].map((track) => ({ src: track.src, kind: track.kind, language: track.srclang, isDefault: track.default })),
   }));
   const expectedMp4 = artifactHref(base, data.videoBase, item.src);
+  const expectedWebm = item.webm ? artifactHref(base, data.videoBase, item.webm) : "";
   const expectedPoster = artifactHref(base, data.videoBase, item.poster);
-  const actualMp4 = state.sources.find((source) => source.marker === "mp4")?.src;
-  const actualWebm = state.sources.find((source) => source.marker === "webm")?.src || "";
+  const mp4Sources = state.sources.filter((source) => source.type === "video/mp4");
+  const webmSources = state.sources.filter((source) => source.type === "video/webm");
+  const actualMp4 = mp4Sources.length === 1 ? mp4Sources[0].src : "";
+  const actualWebm = webmSources.length === 1 ? webmSources[0].src : "";
+  const expectedSourceCount = item.webm ? 2 : 1;
+  const nativeSourcesMatch = state.sources.length === expectedSourceCount
+    && mp4Sources.length === 1
+    && mp4Sources[0].src === expectedMp4
+    && webmSources.length === (item.webm ? 1 : 0)
+    && (!item.webm || webmSources[0].src === expectedWebm);
   check(engine, `native-controls-${id}`, state.controls, `Native video controls are absent for ${id}.`);
+  check(engine, `native-source-types-count-and-urls-${id}`, nativeSourcesMatch,
+    `Native MP4/WebM source MIME types, count, or URLs disagree with manifest for ${id}.`);
   check(engine, `src-poster-${id}`, actualMp4 === expectedMp4 && state.poster === expectedPoster,
     `Player MP4 or poster URL disagrees with manifest for ${id}.`);
-  check(engine, `webm-${id}`, item.webm ? actualWebm === artifactHref(base, data.videoBase, item.webm) : actualWebm === "",
+  check(engine, `webm-${id}`, item.webm ? actualWebm === expectedWebm : actualWebm === "",
     `Optional WebM source disagrees with manifest for ${id}.`);
   check(engine, `card-poster-${id}`, await page.locator(`[data-film-poster="${id}"]`).evaluate((node) => node.currentSrc || node.src) === expectedPoster,
     `Card poster URL disagrees with manifest for ${id}.`);
@@ -482,26 +493,30 @@ async function checkFilmControls(page, engine, base, data, id, allowDecode, acti
   return { video, item, chapters };
 }
 
-async function waitForMetadata(page) {
-  await page.waitForFunction(() => {
+async function waitForMetadata(page, minimumReadyState = 1, expectedSource = null) {
+  await page.waitForFunction(({ minimum, source }) => {
     const node = document.querySelector("[data-film-player] > video[data-film-video]");
-    return Boolean(node && (node.readyState >= 1 || node.error));
-  }, null, { timeout: 20_000 });
-  return page.locator("[data-film-player] > video[data-film-video]").evaluate((node) => ({ readyState: node.readyState, duration: node.duration, error: node.error?.code ?? null }));
+    return Boolean(node && (node.error || (node.readyState >= minimum && (!source || node.currentSrc === source))));
+  }, { minimum: minimumReadyState, source: expectedSource }, { timeout: 20_000 });
+  return page.locator("[data-film-player] > video[data-film-video]").evaluate((node) => ({ readyState: node.readyState, duration: node.duration, error: node.error?.code ?? null, currentSrc: node.currentSrc }));
 }
 
 async function checkDecodedFilm(page, engine, data, id, { activate = true, expectedPlaying = true, expectedTime = null } = {}) {
   const { video, item, chapters } = await checkFilmControls(page, engine, page.url(), data, id, true, activate);
+  const expectedSource = artifactHref(page.url(), data.videoBase, item.src);
   let metadata;
-  try { metadata = await waitForMetadata(page); }
+  try { metadata = await waitForMetadata(page, expectedPlaying ? 2 : 1, expectedPlaying ? expectedSource : null); }
   catch (error) {
-    check(engine, `metadata-${id}`, false, `Timed out waiting for ${id} metadata: ${error.message}`);
+    check(engine, `metadata-${id}`, false, `Timed out waiting for ${id} metadata.`);
+    if (expectedPlaying) check(engine, `decoded-frame-${id}`, false, `Timed out waiting for a decoded frame from ${id}.`);
     return { video, item, chapters, metadata: null };
   }
   const tolerance = Math.max(0.15, 2 / 60);
   check(engine, `metadata-${id}`, metadata.readyState >= 1 && metadata.error === null && Number.isFinite(metadata.duration) && Math.abs(metadata.duration - item.duration) <= tolerance,
     `Browser duration or decode state disagrees with manifest for ${id}.`);
   if (expectedPlaying) {
+    check(engine, `decoded-frame-${id}`, metadata.readyState >= 2 && metadata.error === null && metadata.currentSrc === expectedSource,
+      `Chrome did not reach decoded readyState 2 for the selected ${id} source.`);
     try {
       await page.waitForFunction(() => {
         const node = document.querySelector("[data-film-player] > video[data-film-video]");
@@ -672,16 +687,13 @@ async function checkEngine(name, launcher, channel, base, data) {
           await checkPlaybackAndCue(page, name, first, data);
         }
         const playbackRate = page.locator("[data-film-rate]");
-        const ratePersistenceEnabled = first.metadata?.readyState >= 2 && first.metadata.error === null;
-        if (ratePersistenceEnabled) {
-          await playbackRate.selectOption("1.25");
-          const firstRate = await playbackRate.evaluate((node) => ({ selected: node.value, playbackRate: document.querySelector("[data-film-player] > video[data-film-video]").playbackRate }));
-          check(name, "playback-rate-select-1.25", firstRate.selected === "1.25" && firstRate.playbackRate === 1.25,
-            "Selecting 1.25× did not update the control and first film playback rate.");
-        }
+        await playbackRate.selectOption("1.25");
+        const firstRate = await playbackRate.evaluate((node) => ({ selected: node.value, playbackRate: document.querySelector("[data-film-player] > video[data-film-video]").playbackRate }));
+        check(name, "playback-rate-select-1.25", first.metadata?.readyState >= 2 && first.metadata.error === null && firstRate.selected === "1.25" && firstRate.playbackRate === 1.25,
+          "Selecting 1.25× did not update the decoded first film and playback rate.");
         for (const id of ["02-website", "03-trailer", "04-tutorial"]) {
           const selected = await checkDecodedFilm(page, name, data, id);
-          if (id === "02-website" && ratePersistenceEnabled) {
+          if (id === "02-website") {
             const nextRate = await playbackRate.evaluate((node) => ({ selected: node.value, playbackRate: document.querySelector("[data-film-player] > video[data-film-video]").playbackRate }));
             check(name, "playback-rate-persists-on-next-decoded-film", selected.metadata?.readyState >= 2 && selected.metadata.error === null && nextRate.selected === "1.25" && nextRate.playbackRate === 1.25,
               "The 1.25× selection or media playback rate did not persist on the next decoded film.");
