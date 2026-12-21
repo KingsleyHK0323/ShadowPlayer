@@ -280,9 +280,9 @@ async function requirePinnedPackages() {
   }
 }
 
-async function loadInterFontCss() {
+async function loadInterFontSources() {
   const weights = [400, 600, 700, 800];
-  const rules = [];
+  const fonts = [];
   for (const weight of weights) {
     const fontFile = path.join(NODE_MODULES, "@fontsource", "inter", "files", `inter-latin-${weight}-normal.woff2`);
     const metadata = await requireFile(fontFile, `Inter ${weight} Latin WOFF2`);
@@ -291,9 +291,9 @@ async function loadInterFontCss() {
     if (data.byteLength !== metadata.size || data.toString("ascii", 0, 4) !== "wOF2") {
       fail(`Inter ${weight} Latin WOFF2 is incomplete or has an invalid signature.`);
     }
-    rules.push(`@font-face{font-family:"Inter";font-style:normal;font-weight:${weight};font-display:block;src:url("data:font/woff2;base64,${data.toString("base64")}") format("woff2");}`);
+    fonts.push({ weight, byteLength: data.byteLength, base64: data.toString("base64") });
   }
-  return rules.join("\n");
+  return fonts;
 }
 
 async function copyPublicTree(source, destination) {
@@ -442,7 +442,7 @@ function addCaptureReferences(scenes, captureMap) {
   });
 }
 
-function entrySource({ shotPath, slug, scenes, totalFrames, watermark, diagnostics, fontCss }) {
+function entrySource({ shotPath, slug, scenes, totalFrames, watermark, diagnostics, fontSources }) {
   const props = JSON.stringify({ slug, scenes, totalFrames, fps: FPS, watermark, diagnostics });
   return `import React from "react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
@@ -453,7 +453,92 @@ const WIDTH = ${WIDTH};
 const HEIGHT = ${HEIGHT};
 const FPS = ${FPS};
 const DEFAULT_PROPS = ${props};
-const FONT_CSS = ${JSON.stringify(fontCss)};
+const FONT_SOURCES = ${JSON.stringify(fontSources)};
+
+let pinnedFontPromise = null;
+const fontFailure = (stage, weight, status, registeredCount, matchCount, causeType) => {
+  const error = new Error("Pinned Inter FontFace failure; stage=" + stage + "; weight=" + weight + "; status=" + status + "; registered=" + registeredCount + "; matches=" + matchCount + "; cause=" + causeType);
+  error.name = "PinnedInterFontError";
+  return error;
+};
+
+const ensurePinnedFonts = () => {
+  if (pinnedFontPromise) return pinnedFontPromise;
+  pinnedFontPromise = (async () => {
+    if (typeof document === "undefined" || !document.fonts || typeof document.fonts.add !== "function" || typeof document.fonts.has !== "function" || typeof document.fonts.load !== "function" || typeof document.fonts.check !== "function" || typeof FontFace !== "function" || typeof atob !== "function") {
+      throw fontFailure("api", "all", "unavailable", 0, 0, "UnsupportedAPI");
+    }
+    const expectedWeights = [400, 600, 700, 800];
+    if (!Array.isArray(FONT_SOURCES) || FONT_SOURCES.length !== expectedWeights.length) {
+      throw fontFailure("manifest", "all", "invalid", 0, 0, "UnexpectedFontCount");
+    }
+    const faces = [];
+    for (let index = 0; index < expectedWeights.length; index += 1) {
+      const source = FONT_SOURCES[index];
+      const weight = expectedWeights[index];
+      if (!source || source.weight !== weight || !Number.isSafeInteger(source.byteLength) || source.byteLength < 256 || source.byteLength > 512000 || typeof source.base64 !== "string") {
+        throw fontFailure("manifest", weight, "invalid", faces.length, 0, "InvalidFontRecord");
+      }
+      let binary;
+      try {
+        binary = atob(source.base64);
+      } catch (error) {
+        throw fontFailure("decode", weight, "rejected", faces.length, 0, error && typeof error.name === "string" ? error.name : "UnknownError");
+      }
+      if (binary.length !== source.byteLength || binary.slice(0, 4) !== "wOF2") {
+        throw fontFailure("signature", weight, "invalid", faces.length, 0, "InvalidWoff2Data");
+      }
+      const bytes = new Uint8Array(binary.length);
+      for (let byteIndex = 0; byteIndex < binary.length; byteIndex += 1) bytes[byteIndex] = binary.charCodeAt(byteIndex);
+      let face;
+      try {
+        face = new FontFace("Inter", bytes, { style: "normal", weight: String(weight), display: "block" });
+      } catch (error) {
+        throw fontFailure("construct", weight, "rejected", faces.length, 0, error && typeof error.name === "string" ? error.name : "UnknownError");
+      }
+      faces.push({ weight, face });
+    }
+    let loadedFaces;
+    try {
+      loadedFaces = await Promise.all(faces.map((item) => item.face.load()));
+    } catch (error) {
+      const failed = faces.find((item) => item.face.status !== "loaded");
+      throw fontFailure("load", failed ? failed.weight : "unknown", failed ? failed.face.status : "rejected", faces.filter((item) => item.face.status === "loaded").length, 0, error && typeof error.name === "string" ? error.name : "UnknownError");
+    }
+    for (let index = 0; index < faces.length; index += 1) {
+      const item = faces[index];
+      if (loadedFaces[index] !== item.face || item.face.status !== "loaded" || item.face.family !== "Inter" || item.face.weight !== String(item.weight) || item.face.style !== "normal") {
+        throw fontFailure("loaded-reference", item.weight, item.face.status, index, 0, "FaceMismatch");
+      }
+      try {
+        document.fonts.add(item.face);
+      } catch (error) {
+        throw fontFailure("register", item.weight, item.face.status, index, 0, error && typeof error.name === "string" ? error.name : "UnknownError");
+      }
+      if (!document.fonts.has(item.face)) throw fontFailure("register-check", item.weight, item.face.status, index + 1, 0, "FaceNotRegistered");
+    }
+    try {
+      await document.fonts.ready;
+    } catch (error) {
+      throw fontFailure("font-set-ready", "all", document.fonts.status, faces.length, 0, error && typeof error.name === "string" ? error.name : "UnknownError");
+    }
+    for (const item of faces) {
+      const descriptor = String(item.weight) + " 16px Inter";
+      let matches;
+      try {
+        matches = await document.fonts.load(descriptor, "ShadowPlayer 012345");
+      } catch (error) {
+        throw fontFailure("weight-sample", item.weight, item.face.status, faces.length, 0, error && typeof error.name === "string" ? error.name : "UnknownError");
+      }
+      const exactReferenceLoaded = Array.isArray(matches) && matches.includes(item.face) && item.face.status === "loaded";
+      if (!document.fonts.has(item.face) || !exactReferenceLoaded || !document.fonts.check(descriptor, "ShadowPlayer 012345")) {
+        throw fontFailure("weight-sample-check", item.weight, item.face.status, faces.length, Array.isArray(matches) ? matches.length : 0, exactReferenceLoaded ? "FontSetCheckFailed" : "ExactFaceNotSelected");
+      }
+    }
+    return faces;
+  })();
+  return pinnedFontPromise;
+};
 
 const resolveScene = (scenes, position) => {
   let low = 0;
@@ -574,22 +659,26 @@ const Film = ({ slug, scenes, totalFrames, fps, watermark, diagnostics }) => {
   const sceneFrame = Math.max(0, Math.min(current.scene.durationInFrames - 1, globalFrame - current.scene.from));
   useEffect(() => {
     let active = true;
-    const weights = [400, 600, 700, 800];
-    Promise.all(weights.map(async (weight) => {
-      const descriptor = String(weight) + " 16px Inter";
-      const loaded = await document.fonts.load(descriptor, "ShadowPlayer 012345");
-      if (loaded.length === 0 || loaded.some((face) => face.status !== "loaded") || !document.fonts.check(descriptor, "ShadowPlayer 012345")) {
-        throw new Error("Pinned Inter " + weight + " Latin font did not load.");
-      }
-    })).then(() => {
-      if (active) {
+    let settled = false;
+    ensurePinnedFonts().then(() => {
+      if (active && !settled) {
+        settled = true;
         setFontsReady(true);
         continueRender(fontHandle);
       }
     }).catch((error) => {
-      if (active) cancelRender(error);
+      if (active && !settled) {
+        settled = true;
+        cancelRender(error);
+      }
     });
-    return () => { active = false; };
+    return () => {
+      active = false;
+      if (!settled) {
+        settled = true;
+        continueRender(fontHandle);
+      }
+    };
   }, [fontHandle]);
   useLayoutEffect(() => {
     if (!diagnostics || !fontsReady || sceneFrame !== Math.floor(current.scene.durationInFrames / 2)) return;
@@ -598,7 +687,6 @@ const Film = ({ slug, scenes, totalFrames, fps, watermark, diagnostics }) => {
   }, [diagnostics, fontsReady, globalFrame, current.index, current.scene, sceneFrame]);
   return (
     <AbsoluteFill style={{ backgroundColor: "#061017", color: "#f1fbff", fontFamily: "Inter, Arial, sans-serif", overflow: "hidden" }}>
-      <style>{FONT_CSS}</style>
       <div ref={shotRoot} style={{ position: "absolute", inset: 0, width: "100%", height: "100%" }}>
         <Shot
           scene={current.scene}
@@ -649,10 +737,10 @@ registerRoot(Root);
 `;
 }
 
-async function buildComposition({ workDir, publicDir, slug, scenes, totalFrames, watermark, diagnostics, filmDir, fontCss }) {
+async function buildComposition({ workDir, publicDir, slug, scenes, totalFrames, watermark, diagnostics, filmDir, fontSources }) {
   const entryPath = path.join(VIDEO_ROOT, `.render-entry-${slug}-${randomUUID()}.jsx`);
   const shotPath = path.join(filmDir, "index.jsx");
-  const entryText = entrySource({ shotPath, slug, scenes, totalFrames, watermark, diagnostics, fontCss });
+  const entryText = entrySource({ shotPath, slug, scenes, totalFrames, watermark, diagnostics, fontSources });
   const entryHandle = await open(entryPath, "wx");
   try {
     await entryHandle.writeFile(entryText, "utf8");
@@ -947,7 +1035,7 @@ async function run(slug, outputArg) {
   await runCommand("python3", [path.join(VIDEO_ROOT, "tools", "score.py"), slug, workDir], { cwd: REPO_ROOT });
   const score = await validateScoreFiles(workDir, config, storyboard);
   await requirePinnedPackages();
-  const fontCss = await loadInterFontCss();
+  const fontSources = await loadInterFontSources();
 
   const publicDir = await preparePublicDir(workDir, filmDir, config);
   let captureMap = null;
@@ -969,7 +1057,7 @@ async function run(slug, outputArg) {
     watermark: config.watermark,
     diagnostics: !config.hero,
     filmDir,
-    fontCss,
+    fontSources,
   });
   const visualFile = path.join(workDir, `${slug}-visual-only.mp4`);
   let reportedProgress = -10;
