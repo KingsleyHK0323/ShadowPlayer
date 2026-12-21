@@ -32,6 +32,23 @@ SUPPLEMENT_REASONS = {
 }
 
 
+def _input_settings_window_bounds(screen_width, screen_height):
+    """Return a centered, screen-bounded initial input-settings rectangle."""
+    if (type(screen_width) is not int or type(screen_height) is not int
+            or screen_width <= 0 or screen_height <= 0):
+        raise ValueError("Screen dimensions must be positive integers")
+    width = min(1280, max(1, screen_width - 32))
+    height = min(730, max(1, screen_height - 64))
+    return (
+        width, height,
+        max(0, (screen_width - width) // 2),
+        max(0, (screen_height - height) // 2),
+    )
+
+
+# Signature: OpenAI-Codex
+
+
 def _is_finite_number(value):
     if type(value) not in (int, float):
         return False
@@ -1220,38 +1237,113 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
         stop("Teach paused while input settings are open.")
         dialog = tk.Toplevel(root)
         dialog.title("Teach input devices · this session only")
-        dialog.geometry("1280x730")
-        dialog.minsize(960, 620)
+        width, height, left, top = _input_settings_window_bounds(
+            dialog.winfo_screenwidth(), dialog.winfo_screenheight(),
+        )
+        dialog.geometry(f"{width}x{height}+{left}+{top}")
+        dialog.minsize(min(width, 760), min(height, 480))
         dialog.transient(root)
         dialog.grab_set()
         content = ttk.Frame(dialog, padding=14)
         content.pack(fill="both", expand=True)
-        ttk.Label(content, text="Explicitly selected inputs are read only while Teach is running and its Signal Catch canvas has focus.",
-                  wraplength=1100, justify="left").pack(anchor="w", pady=(0, 8))
-        ttk.Label(content, text="Settings stay in memory for this app session. Device names and identifiers are not stored.",
-                  wraplength=1100, justify="left").pack(anchor="w", pady=(0, 10))
+        footer = ttk.Frame(content)
+        footer.pack(side="bottom", fill="x", pady=(8, 0))
+        scroll_area = ttk.Frame(content)
+        scroll_area.pack(fill="both", expand=True)
+        scroll_area.rowconfigure(0, weight=1)
+        scroll_area.columnconfigure(0, weight=1)
+        settings_canvas = tk.Canvas(scroll_area, highlightthickness=0, takefocus=False)
+        settings_canvas.grid(row=0, column=0, sticky="nsew")
+        vertical_scrollbar = ttk.Scrollbar(
+            scroll_area, orient="vertical", command=settings_canvas.yview,
+        )
+        vertical_scrollbar.grid(row=0, column=1, sticky="ns")
+        horizontal_scrollbar = ttk.Scrollbar(
+            scroll_area, orient="horizontal", command=settings_canvas.xview,
+        )
+        horizontal_scrollbar.grid(row=1, column=0, sticky="ew")
+        settings_canvas.configure(
+            yscrollcommand=vertical_scrollbar.set,
+            xscrollcommand=horizontal_scrollbar.set,
+        )
+        settings_body = ttk.Frame(settings_canvas)
+        settings_canvas.create_window((0, 0), window=settings_body, anchor="nw")
 
-        source_frame = ttk.LabelFrame(content, text="Input sources", padding=8)
+        def update_settings_scroll_region(_event=None):
+            bounds = settings_canvas.bbox("all")
+            if bounds is not None:
+                settings_canvas.configure(scrollregion=bounds)
+
+        settings_body.bind("<Configure>", update_settings_scroll_region, add="+")
+
+        def keep_focused_input_visible(event):
+            try:
+                widget = event.widget
+                canvas_width = settings_canvas.winfo_width()
+                canvas_height = settings_canvas.winfo_height()
+                bounds = settings_canvas.bbox("all")
+                if bounds is None or canvas_width <= 1 or canvas_height <= 1:
+                    return
+                region_width = max(1, bounds[2] - bounds[0])
+                region_height = max(1, bounds[3] - bounds[1])
+                item_left = settings_canvas.canvasx(
+                    widget.winfo_rootx() - settings_canvas.winfo_rootx(),
+                )
+                item_top = settings_canvas.canvasy(
+                    widget.winfo_rooty() - settings_canvas.winfo_rooty(),
+                )
+                item_right = item_left + max(1, widget.winfo_width())
+                item_bottom = item_top + max(1, widget.winfo_height())
+                visible_left = settings_canvas.canvasx(0)
+                visible_top = settings_canvas.canvasy(0)
+                visible_right = settings_canvas.canvasx(canvas_width)
+                visible_bottom = settings_canvas.canvasy(canvas_height)
+                if item_left < visible_left:
+                    settings_canvas.xview_moveto(max(0.0, (item_left - bounds[0]) / region_width))
+                elif item_right > visible_right:
+                    target = item_right - canvas_width
+                    settings_canvas.xview_moveto(max(0.0, (target - bounds[0]) / region_width))
+                if item_top < visible_top:
+                    settings_canvas.yview_moveto(max(0.0, (item_top - bounds[1]) / region_height))
+                elif item_bottom > visible_bottom:
+                    target = item_bottom - canvas_height
+                    settings_canvas.yview_moveto(max(0.0, (target - bounds[1]) / region_height))
+            except (tk.TclError, AttributeError, TypeError, ValueError):
+                return
+
+        def bind_settings_focus(widget):
+            widget.bind("<FocusIn>", keep_focused_input_visible, add="+")
+            return widget
+
+        settings_wraplength = max(320, width - 96)
+        ttk.Label(settings_body, text="Explicitly selected inputs are read only while Teach is running and its Signal Catch canvas has focus.",
+                  wraplength=settings_wraplength, justify="left").pack(anchor="w", pady=(0, 8))
+        ttk.Label(settings_body, text="Settings stay in memory for this app session. Device names and identifiers are not stored.",
+                  wraplength=settings_wraplength, justify="left").pack(anchor="w", pady=(0, 10))
+
+        source_frame = ttk.LabelFrame(settings_body, text="Input sources", padding=8)
         source_frame.pack(fill="x", pady=(0, 10))
         source_vars = {}
         for index, source in enumerate(SUPPORTED_SOURCES):
             variable = tk.BooleanVar(master=dialog, value=source in input_session.enabled_sources)
             source_vars[source] = variable
-            ttk.Checkbutton(source_frame, text=source, variable=variable).grid(
+            source_control = ttk.Checkbutton(source_frame, text=source, variable=variable)
+            source_control.grid(
                 row=index // 4, column=index % 4, sticky="w", padx=6, pady=2,
             )
+            bind_settings_focus(source_control)
         ttk.Label(source_frame, text="Touchpad cursor movement may be indistinguishable from a mouse. Windows 11 PT_TOUCHPAD support is used only if available.",
-                  wraplength=1080, justify="left").grid(
+                  wraplength=max(320, width - 128), justify="left").grid(
             row=(len(SUPPORTED_SOURCES) + 3) // 4, column=0, columnspan=4,
             sticky="w", padx=6, pady=(7, 0),
         )
 
-        mapping_frame = ttk.LabelFrame(content, text="WinMM slot and control mapping", padding=8)
-        mapping_frame.pack(fill="both", expand=True)
+        mapping_frame = ttk.LabelFrame(settings_body, text="WinMM slot and control mapping", padding=8)
+        mapping_frame.pack(fill="x", pady=(0, 2))
         ttk.Label(mapping_frame, text="Each row maps one selected joystick slot to horizontal practice control. Calibrate min/center/max, dead zone, inversion, buttons and POV. For accelerator, brake, clutch or other one-way pedals, select Unipolar and choose whether rest is at min or max.",
-                  wraplength=1080, justify="left").pack(anchor="w", pady=(0, 8))
+                  wraplength=max(320, width - 128), justify="left").pack(anchor="w", pady=(0, 8))
         table = ttk.Frame(mapping_frame)
-        table.pack(fill="both", expand=True)
+        table.pack(anchor="w")
         headings = ("Source", "Slot", "Axis", "Min", "Center", "Max", "Dead zone", "Invert", "Left button", "Right button", "Unipolar", "Zero at max", "POV")
         widths = (20, 6, 7, 8, 8, 8, 9, 7, 11, 12, 8, 11, 6)
         for column, (heading, width) in enumerate(zip(headings, widths)):
@@ -1261,7 +1353,7 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
         binding_vars = {}
 
         def entry(parent, variable, width=7):
-            return ttk.Entry(parent, textvariable=variable, width=width)
+            return bind_settings_focus(ttk.Entry(parent, textvariable=variable, width=width))
 
         for row, source in enumerate(JOYSTICK_SOURCES, 1):
             binding = input_session.bindings[source]
@@ -1281,22 +1373,35 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
             }
             binding_vars[source] = values
             ttk.Label(table, text=source, width=widths[0]).grid(row=row, column=0, sticky="w", padx=2, pady=2)
-            ttk.Spinbox(table, from_=0, to=15, textvariable=values["slot"], width=widths[1]).grid(row=row, column=1, padx=2)
-            ttk.Combobox(table, values=("None", *JOYSTICK_AXES), state="readonly",
-                         textvariable=values["axis"], width=widths[2] - 1).grid(row=row, column=2, padx=2)
+            slot_control = ttk.Spinbox(table, from_=0, to=15,
+                                       textvariable=values["slot"], width=widths[1])
+            slot_control.grid(row=row, column=1, padx=2)
+            bind_settings_focus(slot_control)
+            axis_control = ttk.Combobox(
+                table, values=("None", *JOYSTICK_AXES), state="readonly",
+                textvariable=values["axis"], width=widths[2] - 1,
+            )
+            axis_control.grid(row=row, column=2, padx=2)
+            bind_settings_focus(axis_control)
             for column, name in enumerate(("minimum", "center", "maximum"), 3):
                 entry(table, values[name], widths[column] - 1).grid(row=row, column=column, padx=2)
             entry(table, values["deadzone"], widths[6] - 1).grid(row=row, column=6, padx=2)
-            ttk.Checkbutton(table, variable=values["inverted"]).grid(row=row, column=7, padx=2)
+            inverted_control = ttk.Checkbutton(table, variable=values["inverted"])
+            inverted_control.grid(row=row, column=7, padx=2)
+            bind_settings_focus(inverted_control)
             entry(table, values["left"], widths[8] - 1).grid(row=row, column=8, padx=2)
             entry(table, values["right"], widths[9] - 1).grid(row=row, column=9, padx=2)
-            ttk.Checkbutton(table, variable=values["unipolar"]).grid(row=row, column=10, padx=2)
-            ttk.Checkbutton(table, variable=values["zero_at_max"]).grid(row=row, column=11, padx=2)
-            ttk.Checkbutton(table, variable=values["pov"]).grid(row=row, column=12, padx=2)
+            unipolar_control = ttk.Checkbutton(table, variable=values["unipolar"])
+            unipolar_control.grid(row=row, column=10, padx=2)
+            bind_settings_focus(unipolar_control)
+            zero_at_max_control = ttk.Checkbutton(table, variable=values["zero_at_max"])
+            zero_at_max_control.grid(row=row, column=11, padx=2)
+            bind_settings_focus(zero_at_max_control)
+            pov_control = ttk.Checkbutton(table, variable=values["pov"])
+            pov_control.grid(row=row, column=12, padx=2)
+            bind_settings_focus(pov_control)
 
-        footer = ttk.Frame(content)
-        footer.pack(fill="x", pady=(10, 0))
-        ttk.Label(footer, textvariable=input_status, wraplength=850, justify="left").pack(side="left", fill="x", expand=True)
+
 
         def parse_button(value):
             value = value.get().strip().lower()
@@ -1340,8 +1445,24 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
             except (ValueError, TypeError, tk.TclError) as error:
                 messagebox.showerror("Invalid input mapping", str(error), parent=dialog)
 
-        ttk.Button(footer, text="Apply", command=apply_settings).pack(side="right", padx=(8, 0))
-        ttk.Button(footer, text="Cancel", command=dialog.destroy).pack(side="right")
+        apply_button = ttk.Button(footer, text="Apply", command=apply_settings)
+        apply_button.pack(side="right", padx=(8, 0))
+        cancel_button = ttk.Button(footer, text="Cancel", command=dialog.destroy)
+        cancel_button.pack(side="right")
+        input_status_wraplength = [max(120, width - 280)]
+        input_status_label = ttk.Label(
+            footer, textvariable=input_status, wraplength=input_status_wraplength[0],
+            justify="left",
+        )
+        input_status_label.pack(side="left", fill="x", expand=True)
+
+        def resize_input_status_label(event):
+            wraplength = max(120, event.width - 8)
+            if wraplength != input_status_wraplength[0]:
+                input_status_wraplength[0] = wraplength
+                input_status_label.configure(wraplength=wraplength)
+
+        input_status_label.bind("<Configure>", resize_input_status_label, add="+")
         dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
 
     def publish_quality(summary, *, sampling=None):

@@ -18,6 +18,22 @@ The spec takes the current public commit from `GITHUB_SHA` and includes it as `_
 
 The validator checks the exact top-level layout, every file path and size, Windows case-insensitive collisions, links, runtime files, the staged commit, and the required notices. During final TOC merging, the spec omits only ordinary zero-length DATA files whose destination and source suffix match the recognized Pillow markers `PIL/py.typed`, `Pillow-13.0.0.dist-info/REQUESTED`, and `pillow-13.0.0.dist-info/REQUESTED`. A non-empty file with one of these names is retained. The validator rejects every other zero-length payload file before writing the manifest. It writes a new UTF-8 JSON manifest outside the payload and prints only the manifest SHA-256. The manifest uses schema `shadowplayer-windows-payload/1` and lists every file present in the payload in fixed sorted order. Pass that digest to the separate installer packaging step.
 
+## Hosted UI integration checks
+
+The eligible windows-beta.yml build has five independent hosted UI integration steps after the complete Python suite and before packaging. Each step uses the condition !cancelled() and steps.unit.outcome == success, so all five run independently after the unit suite succeeds even if an earlier UI step fails. A separate required gate fails unless all five UI step outcomes are success, and downstream packaging keeps its normal success requirements. A single repository-controlled tests/windows/Invoke-HostedUiCheck.ps1 wrapper uses a case-sensitive fixed mapping so each step invokes exactly one of tests/python/integration/verify_workspace_ui.py, tests/python/integration/verify_inputs_ui.py, tests/python/integration/verify_app_shell_ui.py, tests/python/integration/verify_language_ui.py, or tests/python/integration/verify_teach_ui.py. The teaching check exercises the Tk controls for a synthetic demonstration-to-learning-to-imitation flow and ZIP readback without real capture, hardware, or a game. Each step has a four-minute timeout, invokes the isolated SHADOWPLAYER_PYTHON executable with -I -B, uses a distinct new profile beneath RUNNER_TEMP, and sets SHADOWPLAYER_HOSTED_UI=1 only for that step. Each process must exit with code 0 and emit exactly one matching whole line: WORKSPACE_UI_OK, INPUTS_UI_OK, APP_SHELL_UI_OK, LANGUAGE_UI_OK, or TEACH_UI_OK. Failure output is limited to recognized markers, fixed alphanumeric codes, the test script basename, and a recognized line number. The workspace check also accepts only its fixed WORKSPACE_UI_FAIL:<marker>:line=<line> diagnostic form, with the marker and line constrained before reporting. Arbitrary captured test output is not written to the step summary. These checks use synthetic data and do not establish physical-device, game, or AI-service acceptance.
+
+The build also statically parses each inline PowerShell block in the publisher workflow with the built-in PowerShell parser. It does not execute the publisher or prove that a release has been created.
+
+## Versioned release path
+
+The publisher is configured to create v1.0.0 from the same verified Source_Code push commit and mark its non-draft, non-prerelease release as the latest release. It preserves the historical latest tag at e462416473fe76907f9c0396cea4919f0b682869 and the legacy release with ID 480019534, title Error Version 0.0.1 Public Beta. The 0.0.1 tag and release names remain unused. Publication and legacy-state checks must succeed before this policy can be considered verified.
+
+After an authorized successful publication, the public installer and checksum paths are:
+
+- ShadowPlayer_1.0.0_x64_en-US.msi: https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/v1.0.0/ShadowPlayer_1.0.0_x64_en-US.msi
+- ShadowPlayer_1.0.0_x64-setup.exe: https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/v1.0.0/ShadowPlayer_1.0.0_x64-setup.exe
+- SHA256SUMS.txt: https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/v1.0.0/SHA256SUMS.txt
+
 ## Entry behavior
 
 Starting `ShadowPlayer.exe` without arguments imports and calls the existing six-page `shadowplayer_worker.app.scope_preview.main` entry. `--check` and `--self-check` run the same silent offline self-check. They do not create a Tk window, read user files, start the practice child, or access a service. Exit code `0` means the checks passed. Exit code `2` means a check failed or an unsupported argument was supplied.

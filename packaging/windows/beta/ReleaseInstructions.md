@@ -1,6 +1,6 @@
 # ShadowPlayer 1.0.0 Public Beta — Acceptance Guide
 
-Before downloading, confirm the public [latest GitHub Release](https://github.com/KingsleyHK0323/ShadowPlayer/releases/latest) is titled **ShadowPlayer 1.0.0 Public Beta**. The 0.0.1 UI-only preview is separate. This acceptance build does not establish Windows 10/11, human, live-game, or real-AI acceptance.
+Use the [v1.0.0 release page](https://github.com/KingsleyHK0323/ShadowPlayer/releases/tag/v1.0.0) for this version. Confirm its title is **ShadowPlayer 1.0.0 Public Beta** before downloading. The [latest GitHub Release page](https://github.com/KingsleyHK0323/ShadowPlayer/releases/latest) is only a pointer. If you use it, first verify that the selected release has tag `v1.0.0` and the exact title above. The 0.0.1 UI-only preview is separate. This acceptance build does not establish Windows 10/11, human, live-game, or real-AI acceptance. <!-- OpenAI-Codex -->
 
 ## 1. Choose and verify one installer
 
@@ -8,6 +8,8 @@ Use Windows 10 or 11 x64 with a standard account. No Python, SDK, Git, or develo
 
 - ShadowPlayer_1.0.0_x64-setup.exe
 - ShadowPlayer_1.0.0_x64_en-US.msi
+
+The `_en-US.msi` suffix identifies the Windows installer language. It does not limit the in-app display language.
 
 Download SHA256SUMS.txt from that Release. After downloading, compare the selected filename and SHA-256 in that file, the Release text, and the local file’s computed hash; letter case does not matter. Optionally use Windows PowerShell’s built-in Get-FileHash, replacing the example with your actual download path and chosen filename:
 
@@ -20,6 +22,10 @@ The installer is unsigned. A matching hash does not verify publisher identity. I
 Open only the verified installer and follow its prompts. Expected per-user executable: %LOCALAPPDATA%\Programs\ShadowPlayer\ShadowPlayer.exe. Expected Start Menu entry: **ShadowPlayer 1.0.0 Public Beta**. Record any difference.
 
 At first launch, read the notice. If you accept the linked terms and privacy notice, check **I have read and agree to the linked terms and privacy notice**, then select **Continue**; otherwise select **Cancel**. Leave **Remember this decision on this device** unchecked; the notice will reappear after restart.
+
+When the notice is shown, it starts in **English (US)**. Its **Display language** selector offers **English (UK)** (`en-GB`), **English (US)** (`en-US`), **繁體中文（香港）** (`zh-HK`), **繁體中文（台灣）** (`zh-TW`), and **简体中文** (`zh-CN`). Select each choice to review the notice title, body and visible labels. Some technical fields and dynamic messages may remain in English. The bold English button names in this guide are the `en-US` labels. Use the equivalent translated label when another display language is selected. If you are only checking the notice, choose **Cancel** and reopen it before reviewing another language.
+
+After continuing, use **Settings → Home preferences → Display language** to review the same choices. **Close** discards unsaved Settings changes. To apply a language for the session only, leave **Save home and display language preferences and recent local ZIP metadata on this device** unchecked and choose **Save**. To remember the language, enable that option and choose **Save**. It is separate from **Remember this decision on this device**. Translated workspace and teaching or monitor dropdown labels are display text only. File and data names, model IDs, protocol values and provider values remain unchanged.
 
 In **Settings → About / license and privacy…**, check the product name and full 40-character source commit against the Release text. Stop if **Build source not verified** appears or the commit is missing or different.
 
@@ -53,6 +59,6 @@ Uninstall is optional. If you want to check removal, open Windows **Settings →
 
 ## What remains unverified
 
-Hosted checks cover only silent installation, offline self-check, and uninstall checks. Human acceptance remains outstanding for double-click graphical installation, real Windows 10/11 user hardware, real game scenes and actions, overall visual-understanding accuracy, and actual learning with each local and cloud AI provider.
+The planned hosted checks include a Tk workspace test using synthetic data from the same source SHA as the Windows build. After installation, the UI check is limited to the first-use notice and its **Cancel** action, alongside offline self-check and uninstall checks. These checks do not establish human acceptance for graphical installation, real Windows 10/11 hardware, real game scenes and actions, overall visual-understanding accuracy, or learning with local and cloud AI providers.
 
 <!-- OpenAI-Codex_release_user_path -->

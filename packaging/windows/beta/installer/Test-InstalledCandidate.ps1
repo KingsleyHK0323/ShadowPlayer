@@ -362,6 +362,102 @@ function Set-MinimalWindowsChildEnvironment {
     $environment['TMP'] = $TemporaryDirectory
 }
 
+function Test-InstalledFirstRunNotice {
+    param(
+        [Parameter(Mandatory = $true)][string]$ExecutablePath,
+        [Parameter(Mandatory = $true)][string]$WorkingDirectory
+    )
+
+    $profileRoot = Get-CanonicalPath (Join-Path $WorkingDirectory ('ShadowPlayer-first-run-' + [Guid]::NewGuid().ToString('N')))
+    if (Test-Path -LiteralPath $profileRoot) { throw 'The isolated first-run profile path is not fresh.' }
+    Assert-NoReparseAncestors -Path $profileRoot
+    [void][IO.Directory]::CreateDirectory($profileRoot)
+    $localAppData = Join-Path $profileRoot 'LocalAppData'
+    $roamingAppData = Join-Path $profileRoot 'RoamingAppData'
+    $temporaryDirectory = Join-Path $profileRoot 'Temp'
+    foreach ($directory in @($localAppData,$roamingAppData,$temporaryDirectory)) {
+        [void][IO.Directory]::CreateDirectory($directory)
+    }
+    $noticeAcceptancePath = Join-Path $localAppData 'ShadowPlayer\notice-acceptance.json'
+    if (Test-Path -LiteralPath $noticeAcceptancePath) { throw 'The isolated first-run profile already contains a notice decision.' }
+
+    $startInfo = [Diagnostics.ProcessStartInfo]::new()
+    $startInfo.FileName = $ExecutablePath
+    $startInfo.WorkingDirectory = $WorkingDirectory
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $false
+    $startInfo.WindowStyle = [Diagnostics.ProcessWindowStyle]::Normal
+    Set-MinimalWindowsChildEnvironment -StartInfo $startInfo -TemporaryDirectory $temporaryDirectory
+    $driveRoot = [IO.Path]::GetPathRoot($profileRoot)
+    $startInfo.Environment['USERPROFILE'] = $profileRoot
+    $startInfo.Environment['HOMEDRIVE'] = $driveRoot.TrimEnd([IO.Path]::DirectorySeparatorChar)
+    $startInfo.Environment['HOMEPATH'] = $profileRoot.Substring($driveRoot.TrimEnd([IO.Path]::DirectorySeparatorChar).Length)
+    $startInfo.Environment['HOME'] = $profileRoot
+    $startInfo.Environment['APPDATA'] = $roamingAppData
+    $startInfo.Environment['LOCALAPPDATA'] = $localAppData
+
+    $process = [Diagnostics.Process]::new()
+    $process.StartInfo = $startInfo
+    $started = $false
+    $expectedTitle = 'ShadowPlayer 1.0.0 Public Beta — Terms, privacy and data use'
+    $noticeWindow = $null
+    try {
+        if (-not $process.Start()) { throw 'The installed GUI process did not start.' }
+        $started = $true
+        $deadline = [Diagnostics.Stopwatch]::StartNew()
+        while ($deadline.ElapsedMilliseconds -lt 60000) {
+            if ($process.HasExited) {
+                $script:uiExitCode = [int]$process.ExitCode
+                throw 'The installed GUI exited before its first-run notice became visible.'
+            }
+            $windows = @([ShadowPlayerFirstRunUi.NativeWindow]::GetVisibleOwnedWindows([uint32]$process.Id))
+            $matchingWindows = @($windows | Where-Object {
+                $_.ProcessId -eq [uint32]$process.Id -and $_.Visible -and -not $_.Minimized -and
+                $_.Width -gt 0 -and $_.Height -gt 0 -and $_.Title -ceq $expectedTitle
+            })
+            if ($matchingWindows.Count -gt 1) { throw 'The installed GUI exposed an ambiguous first-run notice window.' }
+            if ($matchingWindows.Count -eq 1) {
+                $noticeWindow = $matchingWindows[0]
+                if (-not [ShadowPlayerFirstRunUi.NativeWindow]::IsResponsive($noticeWindow.Handle, 3000)) {
+                    throw 'The first-run notice window did not respond to a bounded window message.'
+                }
+                break
+            }
+            Start-Sleep -Milliseconds 200
+        }
+        if ($null -eq $noticeWindow) { throw 'The visible first-run notice window did not appear before the bounded deadline.' }
+
+        $confirmedWindow = @([ShadowPlayerFirstRunUi.NativeWindow]::GetVisibleOwnedWindows([uint32]$process.Id) | Where-Object {
+            $_.Handle -eq $noticeWindow.Handle -and $_.ProcessId -eq [uint32]$process.Id -and $_.Visible -and
+            -not $_.Minimized -and $_.Width -gt 0 -and $_.Height -gt 0 -and $_.Title -ceq $expectedTitle
+        })
+        if ($confirmedWindow.Count -ne 1 -or
+            -not [ShadowPlayerFirstRunUi.NativeWindow]::IsResponsive($noticeWindow.Handle, 3000)) {
+            throw 'The same visible first-run notice window could not be confirmed as responsive.'
+        }
+        if (-not [ShadowPlayerFirstRunUi.NativeWindow]::CloseWithWmClose($noticeWindow.Handle, 5000)) {
+            throw 'The first-run notice window did not accept a bounded close message.'
+        }
+        if (-not $process.WaitForExit(15000)) {
+            try { $process.Kill() } catch { }
+            [void]$process.WaitForExit(5000)
+            throw 'The installed GUI did not exit after the first-run notice close request.'
+        }
+        $script:uiExitCode = [int]$process.ExitCode
+        if ($script:uiExitCode -ne 0) { throw 'The installed GUI did not exit normally after the first-run notice close request.' }
+        if (Test-Path -LiteralPath $noticeAcceptancePath) {
+            throw 'The first-run notice Cancel path unexpectedly persisted a notice decision.'
+        }
+        return $script:uiExitCode
+    }
+    finally {
+        if ($started -and -not $process.HasExited) {
+            try { $process.Kill(); [void]$process.WaitForExit(5000) } catch { }
+        }
+        $process.Dispose()
+    }
+}
+
 function Get-InstallerReturnCode {
     param([Parameter(Mandatory = $true)][string]$Executable, [Parameter(Mandatory = $true)][string[]]$Arguments, [Parameter(Mandatory = $true)][string]$WorkingDirectory)
     $startInfo = [Diagnostics.ProcessStartInfo]::new()
@@ -537,6 +633,101 @@ function Assert-InstalledPayloadMatchesMsi {
 
 Assert-HostedCandidateTestEnvironment
 Add-Type -TypeDefinition $registrationInteropSource -Language CSharp -ErrorAction Stop
+$firstRunWindowInteropSource = @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Text;
+
+namespace ShadowPlayerFirstRunUi {
+    public sealed class WindowSnapshot {
+        public IntPtr Handle { get; set; }
+        public uint ProcessId { get; set; }
+        public string Title { get; set; }
+        public int Width { get; set; }
+        public int Height { get; set; }
+        public bool Visible { get; set; }
+        public bool Minimized { get; set; }
+    }
+
+    public static class NativeWindow {
+        private delegate bool EnumWindowsCallback(IntPtr hWnd, IntPtr lParam);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct RECT {
+            public int Left;
+            public int Top;
+            public int Right;
+            public int Bottom;
+        }
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool EnumWindows(EnumWindowsCallback callback, IntPtr lParam);
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool IsWindowVisible(IntPtr hWnd);
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool IsIconic(IntPtr hWnd);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int maxCount);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern int GetWindowTextLength(IntPtr hWnd);
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint message, UIntPtr wParam,
+            IntPtr lParam, uint flags, uint timeoutMilliseconds, out UIntPtr result);
+
+        private const uint WmNull = 0x0000;
+        private const uint WmClose = 0x0010;
+        private const uint SmtoAbortIfHung = 0x0002;
+
+        public static WindowSnapshot[] GetVisibleOwnedWindows(uint targetProcessId) {
+            var results = new List<WindowSnapshot>();
+            EnumWindowsCallback callback = delegate(IntPtr hWnd, IntPtr lParam) {
+                uint processId;
+                GetWindowThreadProcessId(hWnd, out processId);
+                if (processId != targetProcessId || !IsWindowVisible(hWnd)) return true;
+
+                int titleLength = GetWindowTextLength(hWnd);
+                var title = new StringBuilder(Math.Min(Math.Max(titleLength + 1, 1), 512));
+                GetWindowText(hWnd, title, title.Capacity);
+                RECT rect;
+                bool hasRect = GetWindowRect(hWnd, out rect);
+                results.Add(new WindowSnapshot {
+                    Handle = hWnd,
+                    ProcessId = processId,
+                    Title = title.ToString(),
+                    Width = hasRect ? rect.Right - rect.Left : 0,
+                    Height = hasRect ? rect.Bottom - rect.Top : 0,
+                    Visible = true,
+                    Minimized = IsIconic(hWnd)
+                });
+                return true;
+            };
+            if (!EnumWindows(callback, IntPtr.Zero)) {
+                throw new InvalidOperationException("Visible windows could not be enumerated.");
+            }
+            GC.KeepAlive(callback);
+            return results.ToArray();
+        }
+
+        public static bool IsResponsive(IntPtr hWnd, uint timeoutMilliseconds) {
+            UIntPtr result;
+            return SendMessageTimeout(hWnd, WmNull, UIntPtr.Zero, IntPtr.Zero,
+                SmtoAbortIfHung, timeoutMilliseconds, out result) != IntPtr.Zero;
+        }
+
+        public static bool CloseWithWmClose(IntPtr hWnd, uint timeoutMilliseconds) {
+            UIntPtr result;
+            return SendMessageTimeout(hWnd, WmClose, UIntPtr.Zero, IntPtr.Zero,
+                SmtoAbortIfHung, timeoutMilliseconds, out result) != IntPtr.Zero;
+        }
+    }
+}
+'@
+Add-Type -TypeDefinition $firstRunWindowInteropSource -Language CSharp -ErrorAction Stop
 if ($MsiSha256 -cnotmatch '^[0-9A-Fa-f]{64}$' -or $SetupSha256 -cnotmatch '^[0-9A-Fa-f]{64}$') { throw 'Artifact SHA-256 parameters must be 64 hexadecimal characters.' }
 $artifactRoot = Get-CanonicalPath $ArtifactDirectory
 if (-not (Test-Path -LiteralPath $artifactRoot -PathType Container)) { throw 'ArtifactDirectory does not exist.' }
@@ -618,6 +809,7 @@ $failureMsiSummary = $null
 $currentStep = 'pre-install state check'
 $installReturnCode = $null
 $selfCheckExitCode = $null
+$uiExitCode = $null
 $uninstallCode = $null
 $installedByThisTest = $false
 
@@ -701,6 +893,9 @@ try {
         }
         finally { $appProcess.Dispose() }
     }
+
+    $currentStep = 'GUI first-run terms and privacy notice check'
+    $uiExitCode = Test-InstalledFirstRunNotice -ExecutablePath $guiPath -WorkingDirectory $runnerTemp
 }
 catch {
     $failureStage = $currentStep
@@ -710,6 +905,9 @@ catch {
     if ($installReturnCode -is [int]) { $failure += " Installer exit code=$installReturnCode." }
     if ($failureStage -match ' executable self-check$' -and $selfCheckExitCode -is [int]) {
         $failure += " Self-check exit code=$selfCheckExitCode."
+    }
+    if ($failureStage -ceq 'GUI first-run terms and privacy notice check' -and $uiExitCode -is [int]) {
+        $failure += " GUI process exit code=$uiExitCode."
     }
     if ($Kind -eq 'msi' -and $failureStage -ceq 'artifact install' -and $installReturnCode -is [int] -and $installReturnCode -notin @(0,3010)) {
         try { $failureMsiSummary = Get-MsiFailureSummary -Path $logPath }
@@ -759,4 +957,5 @@ if ($null -ne $cleanupFailure) {
     Write-Output ($cleanupSummary + ' No manual file deletion was attempted.')
     exit 1
 }
-Write-Output ("Hosted {0} install, self-check, and identity-scoped uninstall passed (MSI return code {1})." -f $Kind,$installReturnCode)
+Write-Output 'SHADOWPLAYER_HOSTED_FIRST_RUN_UI_CANCEL_PASS'
+Write-Output ("Hosted {0} install, self-check, first-run UI Cancel-close, and identity-scoped uninstall passed (MSI return code {1})." -f $Kind,$installReturnCode)

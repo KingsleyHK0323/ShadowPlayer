@@ -1,0 +1,479 @@
+"""Display language core and UI adapter contract tests. OpenAI-Codex."""
+
+from collections import Counter
+from pathlib import Path
+from string import Formatter
+import sys
+import tkinter as tk
+from tkinter import ttk
+from types import SimpleNamespace
+import unittest
+
+SOURCE_ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(SOURCE_ROOT / "src" / "python"))
+
+from shadowplayer_worker.app import display_language as language
+from shadowplayer_worker.app import display_language_ui as language_ui
+
+
+class DisplayLanguageCoreTests(unittest.TestCase):
+    def setUp(self):
+        self.previous_language = language.current()
+
+    def tearDown(self):
+        language.select(self.previous_language)
+
+    def test_default_language_and_exact_option_names(self):
+        source = Path(language.__file__).read_text(encoding="utf-8")
+        self.assertIn('_CURRENT_LANGUAGE = "en-US"', source)
+        self.assertEqual(
+            tuple(language.LANGUAGE_NAMES.items()),
+            (
+                ("en-GB", "English (UK)"),
+                ("en-US", "English (US)"),
+                ("zh-HK", "繁體中文（香港）"),
+                ("zh-TW", "繁體中文（台灣）"),
+                ("zh-CN", "简体中文"),
+            ),
+        )
+
+    def test_required_navigation_and_action_terms(self):
+        expected = {
+            "Home": ("Home", "首頁", "首頁", "首页"),
+            "Game Monitor": ("Game Monitor", "遊戲監察", "遊戲監控", "游戏监控"),
+            "Teach": ("Teach", "示範教學", "示範教學", "示范教学"),
+            "Imitate": ("Imitate", "模仿", "模仿", "模仿"),
+            "AI assist": ("AI assist", "AI 輔助", "AI 輔助", "AI 辅助"),
+            "Learning data": ("Learning data", "學習資料", "學習資料", "学习数据"),
+            "Settings": ("Settings", "設定", "設定", "设置"),
+            "Save": ("Save", "儲存", "儲存", "保存"),
+            "Cancel": ("Cancel", "取消", "取消", "取消"),
+            "Apply": ("Apply", "套用", "套用", "应用"),
+        }
+        for english, translations in expected.items():
+            with self.subTest(english=english):
+                self.assertEqual(language.MESSAGES[english], translations)
+
+    def test_selection_rejects_invalid_codes_without_changing_current(self):
+        language.select("zh-HK")
+        for invalid in ("en", "EN-US", "", None, True, 1):
+            with self.subTest(invalid=invalid):
+                with self.assertRaises(ValueError):
+                    language.select(invalid)
+                self.assertEqual(language.current(), "zh-HK")
+
+    def test_selection_uses_fixed_supported_codes(self):
+        sentinel = object()
+        previous_name = language.LANGUAGE_NAMES.get("fr-FR", sentinel)
+        previous_language = language.current()
+        language.LANGUAGE_NAMES["fr-FR"] = "Français"
+        try:
+            with self.assertRaises(ValueError):
+                language.select("fr-FR")
+            self.assertEqual(language.current(), previous_language)
+        finally:
+            if previous_name is sentinel:
+                language.LANGUAGE_NAMES.pop("fr-FR", None)
+            else:
+                language.LANGUAGE_NAMES["fr-FR"] = previous_name
+
+    def test_placeholder_signature_accepts_continuous_plain_indices_zero_through_fifteen(self):
+        template = "Values " + " ".join("{" + str(index) + "}" for index in range(16))
+        self.assertEqual(language._placeholder_signature(template), Counter(str(index) for index in range(16)))
+        for invalid in ("{0} {2}", "{0!r}", "{0:>4}", "{name}", "{16}"):
+            with self.subTest(invalid=invalid):
+                with self.assertRaises(ValueError):
+                    language._placeholder_signature(invalid)
+
+    def test_text_and_lines_preserve_unknown_strings_parameters_and_newlines(self):
+        self.assertEqual(language.text("Home", "zh-HK"), "首頁")
+        unknown = "External text {0} / {1}"
+        self.assertNotIn(unknown, language.MESSAGES)
+        self.assertEqual(language.text(unknown, "zh-TW"), unknown)
+        source = "Home\r\nExternal text {0}\nCancel\r"
+        expected = "首頁\r\nExternal text {0}\n取消\r"
+        self.assertEqual(language.lines(source, "zh-HK"), expected)
+
+    def test_selection_serial_advances_for_success_and_not_for_rejection(self):
+        before = language.selection_serial()
+        selected = language.current()
+        language.select(selected)
+        self.assertEqual(language.selection_serial(), before + 1)
+        language.select(selected)
+        self.assertEqual(language.selection_serial(), before + 2)
+        with self.assertRaises(ValueError):
+            language.select("fr-FR")
+        self.assertEqual(language.selection_serial(), before + 2)
+
+    def test_us_spelling_is_limited_to_registered_fixed_ui_text(self):
+        colour_key = (
+            "Fields: reduced brightness and colour grids, aspect/contrast summaries, confirmed label, "
+            "normalized selected-region bounds, per-segment relative milliseconds, segment, action and input source."
+        )
+        cancelled_key = "Example removal cancelled. The current rows were kept."
+        cancelling_key = "Closing or cancelling keeps the pending round. No data is saved or appended."
+        self.assertIn(colour_key, language.MESSAGES)
+        self.assertIn(cancelled_key, language.MESSAGES)
+        self.assertIn(cancelling_key, language.MESSAGES)
+        self.assertIn("color grids", language.text(colour_key, "en-US"))
+        self.assertEqual(
+            language.text(cancelled_key, "en-US"),
+            "Example removal canceled. The current rows were kept.",
+        )
+        self.assertIn("canceling keeps", language.text(cancelling_key, "en-US"))
+        self.assertIn("cancelling", language.text(cancelling_key, "en-GB"))
+        unknown = "An unregistered colour was cancelled while cancelling."
+        file_name = "colour-cancelled-cancelling.zip"
+        self.assertEqual(language.text(unknown, "en-US"), unknown)
+        self.assertEqual(language.text(file_name, "en-US"), file_name)
+
+    def test_us_dynamic_spelling_changes_registered_literals_only(self):
+        template = "A registered colour item was cancelled while cancelling: {0}."
+        translations = (
+            template,
+            "已登記的顏色項目已取消：{0}。",
+            "已登錄的顏色項目已取消：{0}。",
+            "已登记的颜色项目已取消：{0}。",
+        )
+        previous_messages = language.MESSAGES
+        previous_index = language._DYNAMIC_TEMPLATES
+        try:
+            language.MESSAGES = dict(previous_messages)
+            language.MESSAGES[template] = translations
+            language._DYNAMIC_TEMPLATES = language._build_dynamic_index(language.MESSAGES)
+            dynamic_value = r"C:\Games\colour-cancelled-cancelling-{0}.zip"
+            expected_template = "A registered color item was canceled while canceling: {0}."
+            self.assertEqual(language.text(template, "en-US"), expected_template)
+            self.assertEqual(
+                language.text(template.format(dynamic_value), "en-US"),
+                expected_template.format(dynamic_value),
+            )
+        finally:
+            language.MESSAGES = previous_messages
+            language._DYNAMIC_TEMPLATES = previous_index
+
+    def test_locale_tables_are_strict_and_keep_matching_placeholders(self):
+        self.assertIs(type(language.MESSAGES), dict)
+        self.assertGreater(len(language.MESSAGES), 0)
+        for english, translations in language.MESSAGES.items():
+            with self.subTest(english=english):
+                self.assertIs(type(english), str)
+                self.assertIs(type(translations), tuple)
+                self.assertEqual(len(translations), 4)
+                self.assertTrue(all(type(value) is str for value in translations))
+                expected = self._placeholder_signature(english)
+                for translated in translations:
+                    self.assertEqual(self._placeholder_signature(translated), expected)
+
+    def test_conflicting_duplicate_locale_entries_are_rejected(self):
+        first = {"A sufficiently long fixed label {0}": ("A sufficiently long fixed label {0}", "甲{0}", "甲{0}", "甲{0}")}
+        second = {"A sufficiently long fixed label {0}": ("A sufficiently long fixed label {0}", "乙{0}", "乙{0}", "乙{0}")}
+        with self.assertRaises(ValueError):
+            language._merge_messages(first, second)
+
+    def test_registered_dynamic_template_translates_values_without_reformatting_them(self):
+        template = "The selected file could not be opened: {0}."
+        translated = (
+            template,
+            "無法開啟所選檔案：{0}。",
+            "無法開啟所選檔案：{0}。",
+            "无法打开所选文件：{0}。",
+        )
+        previous_messages = language.MESSAGES
+        previous_index = language._DYNAMIC_TEMPLATES
+        try:
+            language.MESSAGES = dict(previous_messages)
+            language.MESSAGES[template] = translated
+            language._DYNAMIC_TEMPLATES = language._build_dynamic_index(language.MESSAGES)
+            dynamic_value = r"C:\Games\{0}\save.v2"
+            localized_template = language.text(template, "zh-HK")
+            self.assertEqual(localized_template.format(dynamic_value), "無法開啟所選檔案：" + dynamic_value + "。")
+            self.assertEqual(
+                language.text(template.format(dynamic_value), "zh-HK"),
+                "無法開啟所選檔案：" + dynamic_value + "。",
+            )
+            self.assertEqual(
+                language.lines(template.format(dynamic_value) + "\r\nHome", "zh-HK"),
+                "無法開啟所選檔案：" + dynamic_value + "。\r\n首頁",
+            )
+        finally:
+            language.MESSAGES = previous_messages
+            language._DYNAMIC_TEMPLATES = previous_index
+
+    def test_dynamic_template_matching_rejects_generic_short_and_ambiguous_patterns(self):
+        self.assertIsNone(language._template_parts("{0}: {1} ({2})"))
+        self.assertIsNone(language._template_parts("Item {0}"))
+        parts = language._template_parts("The selected item changed from {0} to {1}.")
+        self.assertIsNotNone(parts)
+        self.assertIsNone(language._match_template(parts, "The selected item changed from A to B to C."))
+
+    def test_actual_locale_template_values_round_trip(self):
+        entries = [
+            (english, translations)
+            for english, translations in language.MESSAGES.items()
+            if language._template_parts(english) is not None
+        ]
+        self.assertTrue(entries, "The application locale tables must include a safe dynamic message example")
+        english, translations = entries[0]
+        indices = language._placeholder_signature(english)
+        arguments = tuple("sample-value-" + str(index) for index in range(len(indices)))
+        rendered = english.format(*arguments)
+        self.assertEqual(language.text(rendered, "zh-HK"), translations[1].format(*arguments))
+
+    def _placeholder_signature(self, value):
+        fields = []
+        for _, name, format_spec, conversion in Formatter().parse(value):
+            if name is None:
+                continue
+            self.assertIn(name, {str(index) for index in range(16)})
+            self.assertEqual(format_spec, "")
+            self.assertIsNone(conversion)
+            fields.append(name)
+        used = set(fields)
+        self.assertEqual(used, {str(index) for index in range(len(used))})
+        return Counter(fields)
+
+
+class DisplayLanguageUiAdapterTests(unittest.TestCase):
+    def setUp(self):
+        self.previous_language = language.current()
+        language.select("zh-HK")
+
+    def tearDown(self):
+        language.select(self.previous_language)
+
+    def test_dialog_proxy_translates_exact_title_and_message_without_mutation(self):
+        calls = []
+        sentinel = object()
+
+        def showinfo(title, message, **options):
+            calls.append((title, message, options))
+            return sentinel
+
+        module = SimpleNamespace(showinfo=showinfo, custom=object())
+        proxy = language_ui.localized_dialogs(module)
+        result = proxy.showinfo("Home", "Cancel", parent="fake-parent")
+        self.assertIs(result, sentinel)
+        self.assertEqual(calls, [("首頁", "取消", {"parent": "fake-parent"})])
+        self.assertIs(module.showinfo, showinfo)
+        self.assertIs(proxy.custom, module.custom)
+
+    def test_dialog_proxy_keeps_dynamic_or_unlisted_text_unchanged(self):
+        calls = []
+        module = SimpleNamespace(showerror=lambda title, message: calls.append((title, message)))
+        proxy = language_ui.localized_dialogs(module)
+        proxy.showerror("Settings", "External value {0}")
+        self.assertEqual(calls, [("設定", "External value {0}")])
+
+    def test_file_and_prompt_dialogs_translate_owned_fields_only(self):
+        calls = []
+
+        def askopenfilename(**options):
+            calls.append(("file", options))
+            return "selected-path"
+
+        def askstring(title, prompt, **options):
+            calls.append(("prompt", title, prompt, options))
+            return "typed-value"
+
+        proxy = language_ui.localized_dialogs(
+            SimpleNamespace(askopenfilename=askopenfilename, askstring=askstring)
+        )
+        self.assertEqual(
+            proxy.askopenfilename(title="Settings", initialfile="Save", initialdir="Home"),
+            "selected-path",
+        )
+        self.assertEqual(
+            proxy.askstring("Settings", "Home", initialvalue="Save"),
+            "typed-value",
+        )
+        self.assertEqual(calls[0], ("file", {"title": "設定", "initialfile": "Save", "initialdir": "Home"}))
+        self.assertEqual(calls[1], ("prompt", "設定", "首頁", {"initialvalue": "Save"}))
+
+    def test_file_dialog_translates_only_registered_filetype_labels(self):
+        calls = []
+
+        def askopenfilename(**options):
+            calls.append(options)
+            return "selected-path"
+
+        proxy = language_ui.localized_dialogs(SimpleNamespace(askopenfilename=askopenfilename))
+        filetypes = [("Home", "*.sp", "stable-id"), ["Other", "*.raw", "marker"], [], ("Save", "*.zip")]
+        self.assertEqual(proxy.askopenfilename(filetypes=filetypes, initialfile="colour-cancelled.zip"), "selected-path")
+        self.assertEqual(
+            calls[0]["filetypes"],
+            [("首頁", "*.sp", "stable-id"), ["Other", "*.raw", "marker"], [], ("儲存", "*.zip")],
+        )
+        self.assertEqual(filetypes, [("Home", "*.sp", "stable-id"), ["Other", "*.raw", "marker"], [], ("Save", "*.zip")])
+        tuple_filetypes = (("Cancel", ("*.zip", "*.sp")),)
+        proxy.askopenfilename(filetypes=tuple_filetypes)
+        self.assertEqual(calls[1]["filetypes"], (("取消", ("*.zip", "*.sp")),))
+        self.assertEqual(tuple_filetypes, (("Cancel", ("*.zip", "*.sp")),))
+
+    def test_widget_scope_excludes_editable_and_data_controls(self):
+        for widget_type in (tk.Entry, ttk.Entry, ttk.Combobox, tk.Text):
+            with self.subTest(widget_type=widget_type):
+                self.assertNotIn(widget_type, language_ui._STATIC_TEXT_WIDGETS)
+
+    def test_textvariable_cget_tcl_name_is_stringified_and_empty_names_stay_static(self):
+        captured = []
+
+        class FakeTclName:
+            def __str__(self):
+                return "app-owned-title"
+
+        class FakeWidget:
+            def __init__(self, variable_name):
+                self.variable_name = variable_name
+                self.configured = []
+
+            def cget(self, option):
+                return self.variable_name if option == "textvariable" else "Home"
+
+            def configure(self, **options):
+                self.configured.append(options)
+
+        controller = object.__new__(language_ui._RootLanguageController)
+        controller._widget_text = language_ui.WeakKeyDictionary()
+        controller._refresh_textvariable = lambda widget, name, code: captured.append(name)
+        controller._remove_variable_binding = lambda widget: None
+        tcl_widget = FakeWidget(FakeTclName())
+        controller._refresh_static_text(tcl_widget, "zh-HK")
+        self.assertEqual(captured, ["app-owned-title"])
+        self.assertEqual(tcl_widget.configured, [])
+
+        for empty_name in (None, ""):
+            static_widget = FakeWidget(empty_name)
+            controller._refresh_static_text(static_widget, "zh-HK")
+            self.assertEqual(static_widget.configured, [{"text": "首頁"}])
+        self.assertEqual(captured, ["app-owned-title"])
+
+    def test_refresh_calls_only_an_explicit_choice_label_callback(self):
+        calls = []
+
+        class FakeWidget:
+            def _shadowplayer_refresh_choice_labels(self, code):
+                calls.append(code)
+
+        widget = FakeWidget()
+        controller = object.__new__(language_ui._RootLanguageController)
+        controller._belongs_to_root = lambda item: item is widget
+        controller._refresh_widget(widget, "zh-TW")
+        self.assertEqual(calls, ["zh-TW"])
+
+        foreign_widget = FakeWidget()
+        controller._belongs_to_root = lambda item: item is widget
+        controller._refresh_widget(foreign_widget, "zh-CN")
+        self.assertEqual(calls, ["zh-TW"])
+
+    def test_widget_adapter_is_root_scoped_and_cleans_variable_traces(self):
+        source = Path(language_ui.__file__).read_text(encoding="utf-8")
+        self.assertIn('root.bind_class("all", sequence, callback, add="+")', source)
+        self.assertIn('root._unbind(("bind", "all", sequence), binding_id)', source)
+        self.assertIn("while current is not None:", source)
+        self.assertIn("current.tk is not root.tk", source)
+        self.assertIn("if current is root:", source)
+        self.assertIn("self._refresh_widget(widget, code)", source)
+        map_handler = source.split("def _on_map", 1)[1].split("def _on_destroy", 1)[0]
+        self.assertNotIn("self.refresh()", map_handler)
+        self.assertIn("isinstance(widget, (tk.Tk, tk.Toplevel))", source)
+        self.assertNotIn("bind_all(", source)
+        self.assertIn('"trace", "add", "variable"', source)
+        self.assertIn('"trace", "remove", "variable"', source)
+        self.assertIn("root.getvar(binding.source_name)", source)
+        self.assertIn("binding.mirror.set(visible)", source)
+        self.assertIn('widget.configure(textvariable=binding.mirror)', source)
+        self.assertNotIn("root.setvar(", source)
+        self.assertIn("root.title()", source)
+        self.assertIn("root.title(visible_title)", source)
+        self.assertIn("def refresh(self):", source)
+        self.assertIn("if not table:", Path(language.__file__).read_text(encoding="utf-8"))
+
+    def test_dispose_removes_only_its_bind_scripts(self):
+        class FakeRoot:
+            def __init__(self):
+                self.removed = []
+
+            def _unbind(self, what, funcid):
+                self.removed.append((what, funcid))
+
+        root = FakeRoot()
+        controller = object.__new__(language_ui._RootLanguageController)
+        controller._root_ref = lambda: root
+        controller._disposed = False
+        controller._variable_text = language_ui.WeakKeyDictionary()
+        controller._bind_ids = {"<Map>": "map-handler", "<Destroy>": "destroy-handler"}
+        controller._dispose()
+        self.assertEqual(
+            root.removed,
+            [
+                (("bind", "all", "<Map>"), "map-handler"),
+                (("bind", "all", "<Destroy>"), "destroy-handler"),
+            ],
+        )
+
+    def test_child_window_destroy_removes_only_its_mirror_trace(self):
+        class FakeInterpreter:
+            def __init__(self):
+                self.calls = []
+
+            def call(self, *arguments):
+                self.calls.append(arguments)
+
+        class FakeRoot:
+            def __init__(self, interpreter):
+                self.tk = interpreter
+                self.master = None
+                self._w = "."
+                self.deleted = []
+
+            def deletecommand(self, command_name):
+                self.deleted.append(command_name)
+
+        interpreter = FakeInterpreter()
+        root = FakeRoot(interpreter)
+
+        class FakeWindow:
+            def __init__(self, master):
+                self.tk = master.tk
+                self.master = master
+                self._w = ".!settings"
+
+        child_window = FakeWindow(root)
+        controller = object.__new__(language_ui._RootLanguageController)
+        controller._root_ref = lambda: root
+        controller._disposed = False
+        controller._variable_text = language_ui.WeakKeyDictionary()
+        controller._widget_text = language_ui.WeakKeyDictionary()
+        controller._notebook_text = language_ui.WeakKeyDictionary()
+        controller._tree_heading_text = language_ui.WeakKeyDictionary()
+        controller._menu_text = language_ui.WeakKeyDictionary()
+        controller._variable_text[child_window] = language_ui._VariableBinding(
+            "app-owned-title", object(), "display-trace-command"
+        )
+        controller._on_destroy(SimpleNamespace(widget=child_window))
+        self.assertEqual(
+            interpreter.calls,
+            [("trace", "remove", "variable", "app-owned-title", "write", "display-trace-command")],
+        )
+        self.assertEqual(root.deleted, ["display-trace-command"])
+        self.assertNotIn(child_window, controller._variable_text)
+
+    def test_membership_walk_covers_child_toplevels_without_crossing_roots(self):
+        interpreter = object()
+        other_interpreter = object()
+        root = SimpleNamespace(tk=interpreter, master=None, _w=".")
+        dialog = SimpleNamespace(tk=interpreter, master=root, _w=".!toplevel")
+        child = SimpleNamespace(tk=interpreter, master=dialog, _w=".!toplevel.!label")
+        foreign_root = SimpleNamespace(tk=interpreter, master=None, _w=".other")
+        foreign_widget = SimpleNamespace(tk=other_interpreter, master=root, _w=".foreign")
+        controller = object.__new__(language_ui._RootLanguageController)
+        controller._root_ref = lambda: root
+        controller._disposed = False
+        self.assertTrue(controller._belongs_to_root(dialog))
+        self.assertTrue(controller._belongs_to_root(child))
+        self.assertFalse(controller._belongs_to_root(foreign_root))
+        self.assertFalse(controller._belongs_to_root(foreign_widget))
+
+
+# Signature: OpenAI-Codex

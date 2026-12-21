@@ -268,7 +268,7 @@ class VisualTeachingProject:
         return row
 
     def capture_aligned(self, frame, *, action_ticket, action_scope_token,
-                        action_captured_at_ms, action_now_ms, **values):
+                        action_captured_at_ms, action_now_ms, mouse_action=None, **values):
         """Record only evidence bound to the exact displayed frame and consent.
 
         The frame's elapsed timestamp remains separate from the monotonic
@@ -276,20 +276,42 @@ class VisualTeachingProject:
         """
         if not self.action_alignment.owns(action_ticket):
             raise PermissionError("The visual action session has ended")
+        mouse_mark_requested = mouse_action is not None
+        if (mouse_mark_requested
+                and (type(mouse_action) is not float or not isfinite(mouse_action)
+                     or mouse_action not in (-1.0, 0.0, 1.0))):
+            self.action_alignment.clear_input_evidence(action_ticket)
+            raise ValueError("A manual mouse action must be exactly -1.0, 0.0, or 1.0")
         generation = values.get("source_generation")
         current = values.get("scope_current")
         focused = values.get("focused")
         if not self.recorder._scope_current(generation, current, focused):
             self.clear_region_selection()
+            if mouse_mark_requested:
+                self.action_alignment.clear_input_evidence(action_ticket)
             raise PermissionError("The visual teaching scope is no longer current")
-        action, source = self.action_alignment.consume(
-            action_ticket, frame_id=values.get("frame_id"),
-            frame_elapsed_ms=values.get("frame_timestamp_ms"),
-            captured_at_ms=action_captured_at_ms, now_ms=action_now_ms,
-            source_generation=generation, scope_token=action_scope_token,
-            scope_current=current, focused=focused,
-        )
         try:
+            if mouse_mark_requested:
+                marked = self.action_alignment.mark_frame(
+                    action_ticket, mouse_action,
+                    frame_id=values.get("frame_id"),
+                    captured_at_ms=action_captured_at_ms, now_ms=action_now_ms,
+                    source_generation=generation, scope_token=action_scope_token,
+                    scope_current=current, focused=focused,
+                )
+                if marked is not True:
+                    raise PermissionError("The current displayed frame could not be marked")
+            action, source = self.action_alignment.consume(
+                action_ticket, frame_id=values.get("frame_id"),
+                frame_elapsed_ms=values.get("frame_timestamp_ms"),
+                captured_at_ms=action_captured_at_ms, now_ms=action_now_ms,
+                source_generation=generation, scope_token=action_scope_token,
+                scope_current=current, focused=focused,
+            )
+            if (mouse_mark_requested
+                    and (source != "mouse" or type(action) is not float
+                         or action != mouse_action)):
+                raise PermissionError("The manual mouse action could not be verified for this frame")
             self.recorder.set_action(
                 action, source, source_generation=generation,
                 scope_current=current, focused=focused,
@@ -297,6 +319,8 @@ class VisualTeachingProject:
             return self.capture(frame, **values)
         finally:
             self.recorder.clear_action()
+            if mouse_mark_requested:
+                self.action_alignment.clear_input_evidence(action_ticket)
 
     def _fit_available_model(self):
         if not self.examples:

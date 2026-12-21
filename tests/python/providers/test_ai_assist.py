@@ -128,6 +128,77 @@ class ModelSelectionTests(unittest.TestCase):
                 self.assertEqual(json.loads(prepared.body)["model"], "vendor/manual")
                 transport.assert_not_called()
 
+    def test_text_signal_prompt_uses_numeric_direction_contract_without_sending(self):
+        # OpenAI-Codex
+        mode, endpoint = provider_defaults("openrouter")
+        model = default_model_selection("openrouter")
+        transport = Mock()
+        client = MultimodalClient(
+            ProviderConfig(
+                mode, endpoint, model, "offline-test-key",
+                provider="openrouter", modality="text",
+            ),
+            transport,
+        )
+        context = {"dx": 12.5, "dy": 7}
+        prepared = client.prepare_request(None, context)
+        body = json.loads(prepared.body)
+        self.assertEqual(prepared.model, "openrouter/free")
+        self.assertEqual(body["model"], "openrouter/free")
+        self.assertEqual(prepared.context_json, '{"dx":12.5,"dy":7.0}')
+        self.assertEqual(prepared.image_bytes, 0)
+        self.assertEqual(
+            body["messages"][1]["content"],
+            "Current bounded observation JSON: " + prepared.context_json,
+        )
+        prompt = body["messages"][0]["content"]
+        for required in (
+                "dx = signal_x minus paddle_x in pixels",
+                "positive dx means the signal is to the right of the paddle",
+                "dy = max(0, paddle_y minus signal_y) in pixels",
+                "align the paddle horizontally with the signal",
+                "from the paddle's perspective",
+                "Use unknown when data is missing or ambiguous",
+                "Do not infer unseen speed",
+                "exactly one top-level suggestion object",
+                "Its action must be left, stay, right, or unknown",
+                "Its reason must be a short non-empty string",
+                "Its confidence must be a number from 0 to 1",
+                "Do not include Markdown",
+        ):
+            with self.subTest(required=required):
+                self.assertIn(required, prompt)
+        self.assertNotIn("0.75", prompt)
+        self.assertNotIn("expected action", prompt)
+        self.assertNotIn("image_url", body)
+
+        with self.assertRaises(ProviderError):
+            client.prepare_request(None, context, purpose="historical_review")
+        transport.assert_not_called()
+
+        local_mode, local_endpoint = provider_defaults("ollama_local")
+        local_transport = Mock()
+        local_client = MultimodalClient(
+            ProviderConfig(
+                local_mode, local_endpoint, "offline-model", "",
+                provider="ollama_local", modality="text",
+            ),
+            local_transport,
+        )
+        historical = local_client.prepare_request(None, context, purpose="historical_review")
+        historical_body = json.loads(historical.body)
+        self.assertEqual(historical.purpose, "historical_review")
+        self.assertEqual(
+            historical_body["messages"][0]["content"],
+            _MultimodalClient.HISTORICAL_REVIEW_SYSTEM_PROMPT,
+        )
+        self.assertNotEqual(historical_body["messages"][0]["content"], prompt)
+        self.assertTrue(
+            historical_body["messages"][1]["content"].startswith("Historical Teach position JSON: ")
+        )
+        transport.assert_not_called()
+        local_transport.assert_not_called()
+
     def test_local_client_defaults_to_production_metadata_verifier(self):
         config = ProviderConfig("local", PROVIDER_DEFAULTS["ollama_local"][1],
                                 "llava:7b", provider="ollama_local")

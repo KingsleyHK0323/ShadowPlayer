@@ -1,0 +1,555 @@
+"""Verify the real app shell on an isolated GitHub-hosted Windows runner.
+
+This check is inert when imported. It uses real Tk and ttk widgets while
+replacing window enumeration, device input, target actions, consent storage,
+settings paths, and provider transports with fail-closed test doubles.
+
+OpenAI-Codex
+"""
+
+from __future__ import annotations
+
+from contextlib import ExitStack
+import os
+from pathlib import Path
+import sys
+import tempfile
+import traceback
+
+
+EXPECTED_PAGE_LABELS = (
+    "Home",
+    "Game Monitor",
+    "Teach",
+    "Imitate",
+    "AI assist",
+    "Learning data",
+)
+UNAUTHORIZED_ACTION_BUTTONS = (
+    "AI review selected scope…",
+    "Read selected region (vision)…",
+    "Accept training label…",
+    "Reject suggestion…",
+)
+EXPECTED_PROVIDER_LABELS = (
+    "DeepSeek",
+    "Anthropic",
+    "OpenAI",
+    "OpenRouter",
+    "Kimi (Moonshot)",
+    "Ollama Cloud",
+    "Ollama local",
+)
+UI_TIMEOUT_MS = 20_000
+
+
+class _CheckFailure(RuntimeError):
+    def __init__(self, stage: str, code: str, line: int) -> None:
+        super().__init__(code)
+        self.stage = stage
+        self.code = code
+        self.line = line
+
+
+def _check(condition: bool, stage: str, code: str) -> None:
+    if condition is not True:
+        raise _CheckFailure(stage, code, sys._getframe(1).f_lineno)
+
+
+def _last_traceback_line(tb) -> int:
+    line = 0
+    while tb is not None:
+        line = tb.tb_lineno
+        tb = tb.tb_next
+    return line
+
+
+def _emit_failure(stage: str, code: str, line: int) -> int:
+    print(f"APP_SHELL_UI_FAILED stage={stage} code={code} line={line}", file=sys.stderr)
+    return 1
+
+
+def _validate_host() -> Path:
+    _check(sys.platform == "win32", "HOST", "WINDOWS_REQUIRED")
+    _check(len(sys.argv) == 1, "HOST", "ARGUMENTS_NOT_ALLOWED")
+    _check(sys.flags.isolated == 1, "HOST", "ISOLATED_MODE_REQUIRED")
+    _check(sys.flags.dont_write_bytecode == 1, "HOST", "NO_BYTECODE_MODE_REQUIRED")
+
+    expected = {
+        "GITHUB_ACTIONS": "true",
+        "GITHUB_REPOSITORY": "KingsleyHK0323/ShadowPlayer",
+        "GITHUB_REF": "refs/heads/Source_Code",
+        "RUNNER_ENVIRONMENT": "github-hosted",
+        "RUNNER_OS": "Windows",
+        "SHADOWPLAYER_HOSTED_UI": "1",
+    }
+    for name, value in expected.items():
+        _check(os.environ.get(name) == value, "HOST", "RUNNER_IDENTITY_MISMATCH")
+
+    runner_temp_value = os.environ.get("RUNNER_TEMP")
+    _check(isinstance(runner_temp_value, str) and bool(runner_temp_value),
+           "HOST", "RUNNER_TEMP_REQUIRED")
+    runner_temp = Path(runner_temp_value).resolve()
+    _check(runner_temp.is_dir(), "HOST", "RUNNER_TEMP_UNAVAILABLE")
+    return runner_temp
+
+
+def _widgets(root):
+    pending = [root]
+    while pending:
+        parent = pending.pop()
+        children = parent.winfo_children()
+        pending.extend(children)
+        yield from children
+
+
+def _buttons(root, label: str, *, mapped: bool = False):
+    matches = []
+    for widget in _widgets(root):
+        if widget.winfo_class() != "TButton":
+            continue
+        if str(widget.cget("text")) != label:
+            continue
+        if mapped and widget.winfo_ismapped() != 1:
+            continue
+        matches.append(widget)
+    return matches
+
+
+def _labels(root, label: str):
+    return [
+        widget for widget in _widgets(root)
+        if widget.winfo_class() == "TLabel" and str(widget.cget("text")) == label
+    ]
+
+
+def _page_from_title(root, title: str):
+    matches = [
+        widget for widget in _labels(root, title)
+        if str(widget.cget("style")) == "Title.TLabel"
+    ]
+    _check(len(matches) == 1, "PAGE_SCOPE", "PAGE_TITLE_NOT_UNIQUE")
+    return matches[0].master.master.master
+
+
+def _grid_child(parent, widget_class: str, row: int, column: int):
+    matches = []
+    for widget in parent.winfo_children():
+        if widget.winfo_class() != widget_class:
+            continue
+        info = widget.grid_info()
+        try:
+            child_row = int(info.get("row", -1))
+            child_column = int(info.get("column", -1))
+        except (TypeError, ValueError):
+            continue
+        if child_row == row and child_column == column:
+            matches.append(widget)
+    return matches
+
+
+def _widget_values(widget):
+    value = widget.cget("values")
+    if isinstance(value, (tuple, list)):
+        return tuple(str(item) for item in value)
+    try:
+        return tuple(widget.tk.splitlist(value))
+    except Exception:
+        return ()
+
+
+def _check_provider_dialog(root, state, ai_assist):
+    dialogs = [
+        widget for widget in _widgets(root)
+        if widget.winfo_class() == "Toplevel"
+        and str(widget.title()) == "Configure AI provider"
+    ]
+    _check(len(dialogs) == 1, "PROVIDER_DIALOG", "CONFIGURE_DIALOG_NOT_UNIQUE")
+    dialog = dialogs[0]
+
+    def remember_dialog_destroy(event) -> None:
+        if event.widget is dialog:
+            state["config_dialog_destroyed"] = True
+
+    dialog.bind("<Destroy>", remember_dialog_destroy, add="+")
+    provider_labels = _labels(dialog, "Provider")
+    model_labels = _labels(dialog, "Model")
+    _check(len(provider_labels) == 1 and len(model_labels) == 1,
+           "PROVIDER_DIALOG", "CONFIGURATION_LABELS_NOT_UNIQUE")
+    panel = provider_labels[0].master
+    _check(model_labels[0].master is panel,
+           "PROVIDER_DIALOG", "MODEL_FIELD_PANEL_MISMATCH")
+    provider_boxes = _grid_child(panel, "TCombobox", 1, 1)
+    mode_boxes = _grid_child(panel, "TCombobox", 2, 1)
+    model_panels = _grid_child(panel, "TFrame", 5, 1)
+    _check(len(provider_boxes) == 1 and len(mode_boxes) == 1 and len(model_panels) == 1,
+           "PROVIDER_DIALOG", "PROVIDER_FIELDS_NOT_UNIQUE")
+    provider_box = provider_boxes[0]
+    mode_box = mode_boxes[0]
+    model_panel = model_panels[0]
+    model_boxes = _grid_child(model_panel, "TCombobox", 0, 0)
+    local_model_boxes = _grid_child(model_panel, "TCombobox", 3, 0)
+    _check(len(model_boxes) == 1 and len(local_model_boxes) == 1,
+           "PROVIDER_DIALOG", "MODEL_FIELDS_NOT_UNIQUE")
+    model_box = model_boxes[0]
+    local_model_box = local_model_boxes[0]
+
+    provider_values = _widget_values(provider_box)
+    _check(all(label in provider_values for label in EXPECTED_PROVIDER_LABELS),
+           "PROVIDER_DEFAULTS", "EXPECTED_PROVIDER_NOT_AVAILABLE")
+    for label in EXPECTED_PROVIDER_LABELS:
+        provider_box.set(label)
+        dialog.update_idletasks()
+        _check(str(provider_box.get()) == label,
+               "PROVIDER_DEFAULTS", "PROVIDER_SELECTION_NOT_APPLIED")
+        expected_mode = "local" if label == "Ollama local" else "cloud"
+        _check(str(mode_box.get()) == expected_mode,
+               "PROVIDER_DEFAULTS", "PROVIDER_CONNECTION_MODE_MISMATCH")
+        if label == "OpenRouter":
+            values = _widget_values(model_box)
+            _check("Any Free model" in values and str(model_box.get()) == "Any Free model",
+                   "PROVIDER_DEFAULTS", "OPENROUTER_FREE_MODEL_NOT_DISPLAYED")
+            _check(
+                ai_assist.model_selection_value("openrouter", str(model_box.get()))
+                == "openrouter/free",
+                "PROVIDER_DEFAULTS", "OPENROUTER_FREE_MODEL_ID_MISMATCH",
+            )
+        else:
+            _check(str(model_box.get()) == "",
+                   "PROVIDER_DEFAULTS", "UNSELECTED_PROVIDER_HAS_MODEL")
+        if label == "Ollama local":
+            _check(str(mode_box.get()) == "local",
+                   "PROVIDER_DEFAULTS", "OLLAMA_LOCAL_MODE_MISMATCH")
+            _check(str(local_model_box.cget("state")) == "disabled"
+                   and not _widget_values(local_model_box),
+                   "PROVIDER_DEFAULTS", "OLLAMA_LOCAL_MODEL_LIST_NOT_EMPTY_DISABLED")
+
+    close_command = dialog.protocol("WM_DELETE_WINDOW")
+    _check(isinstance(close_command, str) and bool(close_command),
+           "PROVIDER_DIALOG", "DIALOG_CLOSE_PROTOCOL_MISSING")
+    dialog.tk.call(close_command)
+    _check(state["config_dialog_destroyed"] is True,
+           "PROVIDER_DIALOG", "DIALOG_DID_NOT_CLOSE_THROUGH_PROTOCOL")
+    state["provider_defaults_checked"] = True
+
+
+def _record_callback_error(result: dict, exc_type, exc_value, tb) -> None:
+    if result["failure"] is None:
+        result["failure"] = _CheckFailure(
+            "CALLBACK", "TK_CALLBACK_EXCEPTION", _last_traceback_line(tb),
+        )
+
+
+def _remember_failure(result: dict, failure: _CheckFailure) -> None:
+    if result["failure"] is None:
+        result["failure"] = failure
+
+
+def _run_ui(runner_temp: Path, source_root: Path) -> int:
+    source_python = source_root / "src" / "python"
+    entry = source_python / "shadowplayer_worker" / "app" / "scope_preview.py"
+    _check(entry.is_file(), "IMPORT", "APP_ENTRY_MISSING")
+    sys.path.insert(0, str(source_python))
+
+    try:
+        import tkinter as tk
+        from unittest.mock import patch
+
+        from shadowplayer_worker.app import privacy_notice_ui, scope_preview
+        from shadowplayer_worker.devices import input_devices, window_action_win32
+        from shadowplayer_worker.privacy import privacy_notice
+        from shadowplayer_worker.providers import ai_assist, ollama_local
+    except Exception as error:
+        return _emit_failure("IMPORT", "APP_IMPORT_FAILED", _last_traceback_line(error.__traceback__))
+
+    state = {
+        "failure": None,
+        "driver_started": False,
+        "driver_finished": False,
+        "root": None,
+        "root_destroyed": False,
+        "config_dialog_destroyed": False,
+        "provider_defaults_checked": False,
+        "page_trace": [],
+        "window_calls": [],
+        "blocked_calls": [],
+        "preference_paths": [],
+        "notice_paths": [],
+    }
+
+    class _EmptyWindowApi:
+        def targets(self):
+            state["window_calls"].append("targets")
+            return ()
+
+        def __getattr__(self, name):
+            state["blocked_calls"].append(f"window:{name}")
+            raise RuntimeError("The hosted shell check denies external window access")
+
+    class _BlockedTransport:
+        def __init__(self, *args, **kwargs):
+            state["blocked_calls"].append("provider_transport")
+            raise RuntimeError("The hosted shell check denies provider transport")
+
+    class _BlockedActionAdapter:
+        def __init__(self, selected_window_api):
+            self._selected_window_api = selected_window_api
+
+        def _deny(self, *args, **kwargs):
+            state["blocked_calls"].append("window_action")
+            return False
+
+        _application_is_foreground = _deny
+        _target_is_current = _deny
+        _target_scope_is_uncovered = _deny
+        _request_target_foreground = _deny
+        _target_is_foreground = _deny
+        _post_direction = _deny
+
+    isolated_settings = None
+    notice_path = None
+
+    def preference_path():
+        if isolated_settings is None:
+            raise RuntimeError("The hosted shell check has no isolated settings directory")
+        path = isolated_settings / "preferences.json"
+        state["preference_paths"].append(path)
+        return str(path)
+
+    def acceptance_path(*args, **kwargs):
+        if notice_path is None:
+            raise RuntimeError("The hosted shell check has no isolated notice path")
+        state["notice_paths"].append(notice_path)
+        return notice_path
+
+    def forbidden_notice_write(*args, **kwargs):
+        state["blocked_calls"].append("notice_write")
+        raise RuntimeError("The hosted shell check never records notice consent")
+
+    def forbidden_browser_open(*args, **kwargs):
+        state["blocked_calls"].append("browser_open")
+        raise RuntimeError("The hosted shell check denies external navigation")
+
+    def destroy_after_failure(root) -> None:
+        try:
+            root.after_idle(root.destroy)
+        except tk.TclError:
+            pass
+
+    def report_callback_exception(root, exc_type, exc_value, tb) -> None:
+        _record_callback_error(state, exc_type, exc_value, tb)
+        owner = state["root"]
+        destroy_after_failure(owner if owner is not None else root)
+
+    def drive(root) -> None:
+        state["driver_started"] = True
+
+        try:
+            root.update_idletasks()
+            _check(root.winfo_exists() == 1, "STARTUP", "ROOT_NOT_CREATED")
+            _check(tuple(scope_preview.APP_PAGE_LABELS.values()) == EXPECTED_PAGE_LABELS,
+                   "NAVIGATION", "PAGE_LABEL_SET_CHANGED")
+
+            navigation = {}
+            for label in EXPECTED_PAGE_LABELS:
+                matches = _buttons(root, label)
+                _check(len(matches) == 1, "NAVIGATION", "NAV_BUTTON_NOT_UNIQUE")
+                navigation[label] = matches[0]
+
+            def selected_pages():
+                return tuple(
+                    label for label, button in navigation.items()
+                    if str(button.cget("style")) == "Accent.TButton"
+                )
+
+            _check(selected_pages() == ("Home",), "NAVIGATION", "HOME_NOT_SELECTED")
+            state["page_trace"].append("Home")
+
+            for label in EXPECTED_PAGE_LABELS[1:]:
+                navigation[label].invoke()
+                root.update_idletasks()
+                _check(state["failure"] is None, "NAVIGATION", "CALLBACK_REPORTED_ERROR")
+                _check(selected_pages() == (label,), "NAVIGATION", "PAGE_SELECTION_MISMATCH")
+                state["page_trace"].append(label)
+
+                if label == "Game Monitor":
+                    authorized_window_labels = _labels(root, "AUTHORIZED WINDOW")
+                    _check(len(authorized_window_labels) == 1,
+                           "REFRESH", "WINDOW_SECTION_NOT_UNIQUE")
+                    window_section = authorized_window_labels[0].master
+                    refresh_matches = _buttons(window_section, "Refresh list")
+                    _check(len(refresh_matches) == 1, "REFRESH", "REFRESH_BUTTON_NOT_UNIQUE")
+                    before = len(state["window_calls"])
+                    refresh_matches[0].invoke()
+                    root.update_idletasks()
+                    _check(state["failure"] is None, "REFRESH", "REFRESH_CALLBACK_ERROR")
+                    _check(len(state["window_calls"]) == before + 1,
+                           "REFRESH", "SAFE_ENUMERATION_NOT_USED")
+
+                    mouse_labels = _labels(root, "Record mouse example")
+                    _check(len(mouse_labels) == 1,
+                           "MONITOR_ACTIONS", "MOUSE_RECORD_ROW_NOT_UNIQUE")
+                    mouse_row = mouse_labels[0].master
+                    for action_label in ("Left", "Stop 0", "Right"):
+                        action_matches = _buttons(mouse_row, action_label)
+                        _check(len(action_matches) == 1,
+                               "MONITOR_ACTIONS", "MOUSE_ACTION_NOT_UNIQUE")
+                        _check(str(action_matches[0].cget("state")) == "disabled",
+                               "MONITOR_ACTIONS", "MOUSE_ACTION_ENABLED_WITHOUT_SCOPE")
+
+                if label == "AI assist":
+                    ai_page = _page_from_title(root, "AI assist")
+                    for action_label in UNAUTHORIZED_ACTION_BUTTONS:
+                        action_matches = _buttons(ai_page, action_label)
+                        _check(len(action_matches) == 1,
+                               "UNAUTHORIZED", "ACTION_BUTTON_NOT_UNIQUE")
+                        _check(str(action_matches[0].cget("state")) == "disabled",
+                               "UNAUTHORIZED", "ACTION_BUTTON_ENABLED_WITHOUT_SCOPE")
+                    configure_matches = _buttons(ai_page, "Configure AI…")
+                    _check(len(configure_matches) == 1,
+                           "PROVIDER_DIALOG", "CONFIGURE_BUTTON_NOT_UNIQUE")
+                    configure_matches[0].invoke()
+                    root.update_idletasks()
+                    _check(state["failure"] is None,
+                           "PROVIDER_DIALOG", "CONFIGURE_CALLBACK_ERROR")
+                    _check_provider_dialog(root, state, ai_assist)
+
+            navigation["Home"].invoke()
+            root.update_idletasks()
+            _check(state["failure"] is None, "NAVIGATION", "RETURN_CALLBACK_ERROR")
+            _check(selected_pages() == ("Home",), "NAVIGATION", "HOME_RETURN_FAILED")
+            state["page_trace"].append("Home")
+
+            expected_trace = EXPECTED_PAGE_LABELS + ("Home",)
+            _check(tuple(state["page_trace"]) == expected_trace,
+                   "NAVIGATION", "PAGE_SEQUENCE_INCOMPLETE")
+            _check(len(state["window_calls"]) >= 2,
+                   "REFRESH", "MONITOR_REFRESH_NOT_OBSERVED")
+            _check(not state["blocked_calls"], "ISOLATION", "BLOCKED_SIDE_EFFECT_ATTEMPTED")
+
+            close_command = root.protocol("WM_DELETE_WINDOW")
+            _check(isinstance(close_command, str) and bool(close_command),
+                   "SHUTDOWN", "CLOSE_PROTOCOL_MISSING")
+            root.tk.call(close_command)
+            _check(state["root_destroyed"] is True,
+                   "SHUTDOWN", "CONTROLLED_CLOSE_FAILED")
+            state["driver_finished"] = True
+        except _CheckFailure as error:
+            _remember_failure(state, error)
+            destroy_after_failure(root)
+        except Exception as error:
+            _remember_failure(
+                state,
+                _CheckFailure(
+                    "DRIVER", "UNEXPECTED_DRIVER_EXCEPTION",
+                    _last_traceback_line(error.__traceback__),
+                ),
+            )
+            destroy_after_failure(root)
+
+    def timeout(root) -> None:
+        if state["driver_finished"]:
+            return
+        if state["failure"] is None:
+            state["failure"] = _CheckFailure(
+                "MAINLOOP", "UI_TIMEOUT", sys._getframe().f_lineno,
+            )
+        destroy_after_failure(root)
+
+    original_mainloop = tk.Tk.mainloop
+
+    def controlled_mainloop(root, n=0):
+        state["root"] = root
+
+        def remember_root_destroy(event) -> None:
+            if event.widget is root:
+                state["root_destroyed"] = True
+
+        root.bind("<Destroy>", remember_root_destroy, add="+")
+        root.after(0, lambda: drive(root))
+        root.after(UI_TIMEOUT_MS, lambda: timeout(root))
+        return original_mainloop(root, n)
+
+    with tempfile.TemporaryDirectory(
+        prefix="shadowplayer-app-shell-ui-", dir=str(runner_temp),
+    ) as temporary_directory:
+        isolated_settings = Path(temporary_directory)
+        notice_path = isolated_settings / "notice.json"
+        patchers = (
+            patch.object(scope_preview, "Windows", _EmptyWindowApi),
+            patch.object(window_action_win32, "Win32WindowActionAdapter", _BlockedActionAdapter),
+            patch.object(input_devices, "InputDeviceSession", _BlockedTransport),
+            patch.object(scope_preview, "app_preferences_path", side_effect=preference_path),
+            patch.object(scope_preview.webbrowser, "open", side_effect=forbidden_browser_open),
+            patch.object(privacy_notice, "notice_acceptance_path", side_effect=acceptance_path),
+            patch.object(privacy_notice, "notice_is_current", return_value=True),
+            patch.object(privacy_notice, "complete_notice_decision", side_effect=forbidden_notice_write),
+            patch.object(privacy_notice_ui, "run_startup_notice", side_effect=forbidden_notice_write),
+            patch.object(ai_assist, "MultimodalClient", _BlockedTransport),
+            patch.object(ollama_local, "OllamaLocalClient", _BlockedTransport),
+            patch.object(scope_preview, "OllamaLocalClient", _BlockedTransport),
+            patch.object(tk.Tk, "report_callback_exception", report_callback_exception),
+            patch.object(tk.Tk, "mainloop", controlled_mainloop),
+        )
+        try:
+            with ExitStack() as stack:
+                for patcher in patchers:
+                    stack.enter_context(patcher)
+                _check(isolated_settings.parent == runner_temp,
+                       "ISOLATION", "TEMPORARY_DIRECTORY_OUTSIDE_RUNNER_TEMP")
+                application_result = scope_preview.main([])
+                _check(application_result is None, "STARTUP", "APP_RETURNED_EARLY")
+        except SystemExit as error:
+            _remember_failure(
+                state,
+                _CheckFailure(
+                    "MAIN", "APP_SYSTEM_EXIT", _last_traceback_line(error.__traceback__),
+                ),
+            )
+        except _CheckFailure as error:
+            _remember_failure(state, error)
+        except Exception as error:
+            _remember_failure(
+                state,
+                _CheckFailure(
+                    "MAIN", "APP_STARTUP_EXCEPTION",
+                    _last_traceback_line(error.__traceback__),
+                ),
+            )
+
+        if state["failure"] is not None:
+            raise state["failure"]
+        _check(state["driver_started"] is True, "STARTUP", "UI_DRIVER_NOT_RUN")
+        _check(state["driver_finished"] is True, "SHUTDOWN", "UI_DRIVER_DID_NOT_FINISH")
+        _check(state["provider_defaults_checked"] is True,
+               "PROVIDER_DEFAULTS", "PROVIDER_DEFAULTS_NOT_CHECKED")
+        _check(len(state["preference_paths"]) >= 1,
+               "ISOLATION", "PREFERENCES_PATH_NOT_REDIRECTED")
+        _check(all(path.parent == isolated_settings for path in state["preference_paths"]),
+               "ISOLATION", "PREFERENCES_PATH_ESCAPED_TEMP")
+        _check(state["notice_paths"] and all(path == notice_path for path in state["notice_paths"]),
+               "ISOLATION", "NOTICE_PATH_NOT_REDIRECTED")
+        _check(not notice_path.exists(), "ISOLATION", "NOTICE_DECISION_WAS_WRITTEN")
+        _check(not state["blocked_calls"], "ISOLATION", "BLOCKED_SIDE_EFFECT_ATTEMPTED")
+
+    return 0
+
+
+def main() -> int:
+    try:
+        runner_temp = _validate_host()
+        source_root = Path(__file__).resolve().parents[3]
+        result = _run_ui(runner_temp, source_root)
+        if result != 0:
+            return result
+    except _CheckFailure as error:
+        return _emit_failure(error.stage, error.code, error.line)
+    except Exception as error:
+        return _emit_failure("HARNESS", "UNEXPECTED_EXCEPTION", _last_traceback_line(error.__traceback__))
+
+    print("APP_SHELL_UI_OK")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

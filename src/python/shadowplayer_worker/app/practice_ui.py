@@ -13,6 +13,8 @@ from time import monotonic
 import math
 import secrets
 
+from shadowplayer_worker.app import display_language
+from shadowplayer_worker.app.display_choices import bind_display_choices
 from shadowplayer_worker.practice.practice_host import _DispatchPermit
 
 
@@ -29,6 +31,19 @@ _MAX_IN_FLIGHT_MS = 450
 _CAPTURE_INTERVAL_MS = 250
 _MAX_SESSION_MS = 30_000
 _KEYBOARD_POLICY_NAME = "Keyboard decision tree (experimental)"
+_PRACTICE_POLICY_LABELS = (
+    "PlayStyle", _KEYBOARD_POLICY_NAME, "Temporal", "Fixed dx rule",
+)
+_PRACTICE_AUTHORIZATION_TEMPLATE = (
+    "Mode: {0}\nStart group: {1} · start number: {2}\n"
+    "Input source: {3}\n"
+    "Target: ShadowPlayer Practice child process, PID {4}, client {5}\n"
+    "{6}\n"
+    "Maximum session: 30 seconds · step timeout: 500 ms · capture rate: at most 4 images per second.\n"
+    "The first image waits until at least 250 ms after target readiness. Every action uses one fresh image.\n"
+    "This separate child process is not an in-process game. Stop, Escape, focus loss, page change, timeout, or target change revokes the round. No screenshot is saved.{7}\n\n"
+    "Authorize the first image and this one round?"
+)
 
 
 def _clock_milliseconds(clock):
@@ -235,6 +250,23 @@ def _action_text(action):
         label = "neutral" if action == 0 else "left" if action < 0 else "right"
         return f"{label} ({action:+.3f}, continuous)"
     return "unavailable"
+
+
+def _display_action_text(action, language_code):
+    if action is None:
+        return display_language.text("no action", language_code)
+    if type(action) is int:
+        label = {-1: "left", 0: "neutral", 1: "right"}.get(action)
+        if label is None:
+            return f"{action}"
+        return f"{display_language.text(label, language_code)} ({action})"
+    if type(action) is float and math.isfinite(action):
+        label = "neutral" if action == 0 else "left" if action < 0 else "right"
+        return (
+            f"{display_language.text(label, language_code)} ({action:+.3f}, "
+            f"{display_language.text('continuous', language_code)})"
+        )
+    return display_language.text("Unavailable", language_code)
 
 
 def _support_reason_text(reason):
@@ -1399,6 +1431,7 @@ class PracticeWindow:
             values=("Training set A", "Training set B", "Training set C"),
             textvariable=self.training_group_var,
         )
+        bind_display_choices(self.training_group, self.training_group_var)
         self.training_group.grid(row=3, column=0, sticky="w", padx=8, pady=3)
         self.training_index = ttk.Combobox(
             plan, state="readonly", width=10, values=tuple(str(n) for n in range(1, 16)),
@@ -1421,7 +1454,7 @@ class PracticeWindow:
         )
         self.evaluation_index.grid(row=6, column=0, sticky="w", padx=8, pady=3)
         for widget in (self.training_group, self.training_index, self.dry_index, self.evaluation_index):
-            widget.bind("<<ComboboxSelected>>", lambda _event: self._selection_changed())
+            widget.bind("<<ComboboxSelected>>", lambda _event: self._selection_changed(), add="+")
 
         source_row = ttk.Frame(plan)
         source_row.grid(row=7, column=0, columnspan=2, sticky="ew", padx=8, pady=3)
@@ -1451,8 +1484,9 @@ class PracticeWindow:
             plan, state="readonly", values=tuple(policy_values), width=45,
             textvariable=self.policy_var,
         )
+        bind_display_choices(self.policy_control, self.policy_var)
         self.policy_control.grid(row=9, column=1, sticky="ew", padx=8, pady=3)
-        self.policy_control.bind("<<ComboboxSelected>>", lambda _event: self._selection_changed())
+        self.policy_control.bind("<<ComboboxSelected>>", lambda _event: self._selection_changed(), add="+")
         self.plan_note = ttk.Label(
             plan,
             text=("Dry starts are the default for preview and imitation. Training starts are for manual Teach. "
@@ -1545,6 +1579,7 @@ class PracticeWindow:
 
     def _selection_changed(self):
         mode = self.mode_var.get()
+        language_code = display_language.current()
         planning = self._phase == "planning"
         policy_choice = self.policy_var.get()
         if mode == "teach" and policy_choice != self._default_strategy:
@@ -1581,19 +1616,26 @@ class PracticeWindow:
                      "Change the selected strategy manually before using a model."
             )
         elif policy_choice == _KEYBOARD_POLICY_NAME:
+            policy_label = display_language.text(_KEYBOARD_POLICY_NAME, language_code)
             if mode == "imitate" and self.formal_evaluation_var.get() is True:
                 self.strategy_note.configure(
-                    text=(f"{_KEYBOARD_POLICY_NAME} is unavailable for reserved formal evaluation. "
-                          "Select a dry start or choose PlayStyle manually; no policy will be substituted.")
+                    text=display_language.text(
+                        "{0} is unavailable for reserved formal evaluation. Select a dry start or choose PlayStyle manually; no policy will be substituted.",
+                        language_code,
+                    ).format(policy_label)
                 )
             elif self._keyboard_policy_available:
                 self.strategy_note.configure(
-                    text=(f"{_KEYBOARD_POLICY_NAME}: {self._keyboard_policy_samples} frozen manual-keyboard rows. "
-                          "It is built only after explicit selection and never replaces PlayStyle.")
+                    text=display_language.text(
+                        "{0}: {1} frozen manual-keyboard rows. It is built only after explicit selection and never replaces PlayStyle.",
+                        language_code,
+                    ).format(policy_label, self._keyboard_policy_samples)
                 )
             else:
                 self.strategy_note.configure(
-                    text=f"{_KEYBOARD_POLICY_NAME} is unavailable: {self._keyboard_policy_reason}"
+                    text=display_language.text("{0} is unavailable: {1}", language_code).format(
+                        policy_label, self._keyboard_policy_reason,
+                    )
                 )
         elif mode == "imitate" and not self._playstyle_ready:
             self.strategy_note.configure(
@@ -1799,31 +1841,49 @@ class PracticeWindow:
                 or self._target is None):
             return False
         mode, group, index, source = self._mode, self._group, self._index, self._source
+        language_code = display_language.current()
+        mode_labels = {"teach": "Teach", "preview": "Preview", "imitate": "Imitate"}
+        group_labels = {
+            "training": "Training", "dry": "Dry", "evaluation": "Formal evaluation",
+        }
+        mode_label = display_language.text(mode_labels[mode], language_code) if mode in mode_labels else mode
+        group_label = display_language.text(group_labels[group], language_code) if group in group_labels else group
         policy_name = self._active_policy_name
+        policy_label = (
+            display_language.text(policy_name, language_code)
+            if policy_name in _PRACTICE_POLICY_LABELS else policy_name
+        )
         policy_digest = self._active_policy_digest
         policy_details = (
-            f"Selected strategy: {policy_name} · {self._active_policy_samples} frozen row(s)\n"
-            f"Policy SHA-256: {policy_digest}"
+            display_language.text(
+                "Selected strategy: {0} · {1} frozen row(s)\nPolicy SHA-256: {2}",
+                language_code,
+            ).format(policy_label, self._active_policy_samples, policy_digest)
             if type(policy_digest) is str and len(policy_digest) == 64
-            else f"Selected strategy: {policy_name}\nPolicy fingerprint: not applicable (no policy is used)."
+            else display_language.text(
+                "Selected strategy: {0}\nPolicy fingerprint: not applicable (no policy is used).",
+                language_code,
+            ).format(policy_label)
         )
-        details = (
-            f"Mode: {mode}\nStart group: {group} · start number: {index + 1}\n"
-            f"Input source: {_input_source_text(source)}\n"
-            f"Target: ShadowPlayer Practice child process, PID {self._target.pid}, "
-            f"client {self._target.size}\n{policy_details}\n"
-            "Maximum session: 30 seconds · step timeout: 500 ms · capture rate: at most 4 images per second.\n"
-            "The first image waits until at least 250 ms after target readiness. Every action uses one fresh image.\n"
-            "This separate child process is not an in-process game. Stop, Escape, focus loss, page change, timeout, "
-            "or target change revokes the round. No screenshot is saved."
-        )
+        mode_note = ""
         if mode == "preview":
-            details += "\nPreview is read-only and sends no action."
+            mode_note = "\n" + display_language.text(
+                "Preview is read-only and sends no action.", language_code,
+            )
         elif mode == "teach":
-            details += "\nTeach rows remain pending for separate review and confirmation."
+            mode_note = "\n" + display_language.text(
+                "Teach rows remain pending for separate review and confirmation.", language_code,
+            )
+        details = display_language.text(
+            _PRACTICE_AUTHORIZATION_TEMPLATE, language_code,
+        ).format(
+            mode_label, group_label, index + 1,
+            display_language.text(_input_source_text(source), language_code),
+            self._target.pid, self._target.size, policy_details, mode_note,
+        )
         if self._messagebox.askyesno(
-                "Authorize one practice round",
-                details + "\n\nAuthorize the first image and this one round?",
+                display_language.text("Authorize one practice round", language_code),
+                details,
                 parent=self.window,
         ) is not True:
             return False
@@ -1871,15 +1931,25 @@ class PracticeWindow:
             self._frame_ready = self._mode == "teach"
             frame_id = getattr(observation, "frame_id", None)
             dx, dy = getattr(observation, "dx", None), getattr(observation, "dy", None)
+            language_code = display_language.current()
             self.status_var.set(
-                f"Authorized image {frame_id} · visible observation dx={dx}, dy={dy}. "
-                "The model receives only this current observation."
+                display_language.text(
+                    "Authorized image {0} · visible observation dx={1}, dy={2}. The model receives only this current observation.",
+                    language_code,
+                ).format(frame_id, dx, dy)
             )
             if self._mode == "imitate":
                 action = getattr(getattr(state, "pending", None), "action", None)
+                policy_name = self._active_policy_name
+                policy_label = (
+                    display_language.text(policy_name, language_code)
+                    if policy_name in _PRACTICE_POLICY_LABELS else policy_name
+                )
                 self.result_var.set(
-                    f"{self._active_policy_name} proposes {_action_text(action)}; "
-                    "one action is pending acknowledgement. No fallback policy is used."
+                    display_language.text(
+                        "{0} proposes {1}; one action is pending acknowledgement. No fallback policy is used.",
+                        language_code,
+                    ).format(policy_label, _display_action_text(action, language_code))
                 )
             elif self._mode == "preview":
                 result = getattr(state, "result", None)
@@ -2038,7 +2108,10 @@ class PracticeWindow:
                 self._controller_value = None
                 self._controller_value_at = None
                 self.controller_button.configure(state="disabled")
-                self.status_var.set("No controller sample is available for this image. No zero action was recorded.")
+                self.status_var.set(display_language.text(
+                    "No controller sample is available for this image. No zero action was recorded.",
+                    display_language.current(),
+                ))
             else:
                 if type(value) not in (int, float) or not math.isfinite(float(value)):
                     raise ValueError("Controller value is invalid")
@@ -2046,8 +2119,10 @@ class PracticeWindow:
                 self._controller_value_at = _clock_milliseconds(self._clock_for_ui)
                 self.controller_button.configure(state="normal")
                 self.status_var.set(
-                    f"Controller sample {self._controller_value:.6g} is ready for this image. "
-                    "Click Use sampled controller value once to record it."
+                    display_language.text(
+                        "Controller sample {0} is ready for this image. Click Use sampled controller value once to record it.",
+                        display_language.current(),
+                    ).format(f"{self._controller_value:.6g}")
                 )
             self._schedule_controller_poll()
         except Exception:

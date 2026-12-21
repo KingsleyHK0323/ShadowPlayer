@@ -11,6 +11,8 @@ from shadowplayer_worker.teaching.visual_teaching_runtime import (
     resolve_visual_action,
 )
 
+_MISSING_MOUSE_ACTION = object()
+
 
 def pattern(label, offset=0):
     image = Image.new("RGB", (80, 60), (22, 26, 34))
@@ -41,6 +43,47 @@ class VisualTeachingRuntimeTests(unittest.TestCase):
             frame_timestamp_ms=timestamp, frame_id=frame_id, source_generation=1,
             scope_current=True, focused=True,
         )
+
+    def aligned_project(self, *, source="mouse", scope_mode="selected_window"):
+        project = VisualTeachingProject()
+        project.select_region((80, 60), self.bounds)
+        generation = 7 if scope_mode == "one_shot_region" else 1
+        selected_inputs = () if source == "no_action" else (source,)
+        project.start(
+            scope_mode=scope_mode, source_generation=generation,
+            selected_inputs=selected_inputs, scope_authorized=True,
+            explicit_teach_consent=True, focused=True,
+        )
+        token = object()
+        scope = dict(
+            source_generation=generation, scope_token=token, now_ms=1000,
+            scope_current=True, focused=True,
+        )
+        ticket = project.begin_action_alignment(source, **scope)
+        project.action_alignment.bind_frame(
+            ticket, frame_id=1, captured_at_ms=1010, frame_elapsed_ms=10,
+            **{**scope, "now_ms": 1010},
+        )
+        return project, ticket, token, generation
+
+    def aligned_capture(
+        self, project, ticket, token, generation, *, frame_id=1,
+        captured_at_ms=1010, now_ms=1012, frame_elapsed_ms=10,
+        mouse_action=_MISSING_MOUSE_ACTION,
+    ):
+        values = dict(
+            label_id=1, confirmed_label="menu", frame_timestamp_ms=frame_elapsed_ms,
+            frame_id=frame_id, source_generation=generation,
+            scope_current=True, focused=True,
+        )
+        if mouse_action is not _MISSING_MOUSE_ACTION:
+            values["mouse_action"] = mouse_action
+        with pattern("menu") as image:
+            return project.capture_aligned(
+                image, action_ticket=ticket, action_scope_token=token,
+                action_captured_at_ms=captured_at_ms, action_now_ms=now_ms,
+                **values,
+            )
 
 
     def test_aligned_capture_keeps_labels_without_unproven_actions(self):
@@ -440,6 +483,116 @@ class VisualTeachingRuntimeTests(unittest.TestCase):
             resolve_visual_action("controller", {"keyboard", "mouse"}, active)
         with self.assertRaises(ValueError):
             resolve_visual_action("keyboard", selected, {"keyboard": float("nan")})
+
+    def test_manual_mouse_marks_accept_only_exact_float_directions_and_neutral(self):
+        for action in (-1.0, 0.0, 1.0):
+            with self.subTest(action=action):
+                project, ticket, token, generation = self.aligned_project()
+                row = self.aligned_capture(
+                    project, ticket, token, generation, mouse_action=action,
+                )
+                self.assertIs(type(row.action), float)
+                self.assertEqual((row.action, row.input_source), (action, "mouse"))
+                self.assertEqual(len(project.examples), 1)
+
+    def test_manual_mouse_marks_reject_bool_integer_and_nonfinite_values(self):
+        for action in (True, 1, float("nan"), float("inf"), float("-inf")):
+            with self.subTest(action=action):
+                project, ticket, token, generation = self.aligned_project()
+                with self.assertRaises(ValueError):
+                    self.aligned_capture(
+                        project, ticket, token, generation, mouse_action=action,
+                    )
+                self.assertEqual(project.examples, ())
+                self.assertEqual(project.recorder.pending_action, (None, "no_action"))
+
+    def test_manual_mouse_mark_cannot_replace_a_selected_window_keyboard_source(self):
+        project, ticket, token, generation = self.aligned_project(source="keyboard")
+        project.action_alignment.keyboard_event(
+            ticket, "Right", True, source_generation=generation,
+            scope_token=token, now_ms=1011, scope_current=True, focused=True,
+        )
+        with self.assertRaises(PermissionError):
+            self.aligned_capture(
+                project, ticket, token, generation, mouse_action=0.0,
+            )
+        self.assertEqual(project.examples, ())
+        project.action_alignment.bind_frame(
+            ticket, frame_id=2, captured_at_ms=1020, frame_elapsed_ms=20,
+            source_generation=generation, scope_token=token, now_ms=1020,
+            scope_current=True, focused=True,
+        )
+        row = self.aligned_capture(
+            project, ticket, token, generation, frame_id=2,
+            captured_at_ms=1020, now_ms=1021, frame_elapsed_ms=20,
+        )
+        self.assertEqual((row.action, row.input_source), (None, "no_action"))
+
+    def test_manual_mouse_mark_cannot_forge_a_nonmouse_one_shot_source(self):
+        project, ticket, token, generation = self.aligned_project(
+            source="keyboard", scope_mode="one_shot_region",
+        )
+        with self.assertRaises(PermissionError):
+            self.aligned_capture(
+                project, ticket, token, generation, mouse_action=0.0,
+            )
+        self.assertEqual(project.examples, ())
+        self.assertEqual(project.recorder.pending_action, (None, "no_action"))
+
+    def test_manual_mouse_mark_rejects_expired_or_unmatched_frames(self):
+        for options in (
+            {"frame_id": 2},
+            {"now_ms": 1511},
+        ):
+            with self.subTest(options=options):
+                project, ticket, token, generation = self.aligned_project()
+                with self.assertRaises(PermissionError):
+                    self.aligned_capture(
+                        project, ticket, token, generation,
+                        mouse_action=-1.0, **options,
+                    )
+                self.assertEqual(project.examples, ())
+                self.assertEqual(project.recorder.pending_action, (None, "no_action"))
+
+    def test_manual_mouse_mark_is_consumed_once_for_a_displayed_frame(self):
+        project, ticket, token, generation = self.aligned_project()
+        row = self.aligned_capture(
+            project, ticket, token, generation, mouse_action=1.0,
+        )
+        self.assertEqual((row.action, row.input_source), (1.0, "mouse"))
+        with self.assertRaises(PermissionError):
+            self.aligned_capture(
+                project, ticket, token, generation, mouse_action=1.0,
+                now_ms=1013,
+            )
+        self.assertEqual(len(project.examples), 1)
+
+    def test_manual_mouse_mark_consume_failure_rejects_the_row_and_clears_action(self):
+        project, ticket, token, generation = self.aligned_project()
+        with self.assertRaises(PermissionError):
+            self.aligned_capture(
+                project, ticket, token, generation,
+                mouse_action=-1.0, frame_elapsed_ms=11,
+            )
+        self.assertEqual(project.examples, ())
+        self.assertEqual(project.recorder.pending_action, (None, "no_action"))
+        self.assertIsNone(project.action_alignment._frame_action)
+
+    def test_one_shot_scope_can_record_an_explicit_mouse_mark_once(self):
+        project, ticket, token, generation = self.aligned_project(
+            scope_mode="one_shot_region",
+        )
+        row = self.aligned_capture(
+            project, ticket, token, generation, mouse_action=0.0,
+        )
+        self.assertIs(type(row.action), float)
+        self.assertEqual((row.action, row.input_source), (0.0, "mouse"))
+        with self.assertRaises(PermissionError):
+            self.aligned_capture(
+                project, ticket, token, generation, mouse_action=0.0,
+                now_ms=1013,
+            )
+        self.assertEqual(len(project.examples), 1)
 
 
 if __name__ == "__main__":

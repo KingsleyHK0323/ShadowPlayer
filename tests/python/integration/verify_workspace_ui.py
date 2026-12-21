@@ -1,0 +1,712 @@
+"""Hosted Windows acceptance for the real learning workspace widgets. OpenAI-Codex."""
+
+from __future__ import annotations
+
+from collections import deque
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import time
+
+
+class VerificationFailure(AssertionError):
+    """A fixed, non-sensitive acceptance marker failed."""
+
+    def __init__(self, marker: str, line: int | None = None) -> None:
+        super().__init__(marker)
+        self.marker = marker
+        self.line = line if line is not None else sys._getframe(1).f_lineno
+
+
+def require(condition: bool, marker: str) -> None:
+    if not condition:
+        raise VerificationFailure(marker, sys._getframe(1).f_lineno)
+
+
+def verify_hosted_gate() -> str:
+    if sys.platform != "win32":
+        raise VerificationFailure("hosted_windows_required")
+    expected = {
+        "GITHUB_ACTIONS": "true",
+        "GITHUB_REPOSITORY": "KingsleyHK0323/ShadowPlayer",
+        "GITHUB_REF": "refs/heads/Source_Code",
+        "RUNNER_ENVIRONMENT": "github-hosted",
+        "SHADOWPLAYER_HOSTED_UI": "1",
+    }
+    for name, value in expected.items():
+        if os.environ.get(name) != value:
+            raise VerificationFailure("hosted_environment_not_authorized")
+    runner_temp = os.environ.get("RUNNER_TEMP")
+    if not runner_temp or not Path(runner_temp).is_dir():
+        raise VerificationFailure("runner_temp_unavailable")
+    return runner_temp
+
+
+class ControlledDialogs:
+    """Return only preloaded synthetic answers and record unexpected requests."""
+
+    def __init__(self) -> None:
+        self.directories: deque[tuple[str, str]] = deque()
+        self.strings: deque[tuple[str, str | None]] = deque()
+        self.open_files: deque[tuple[str, str]] = deque()
+        self.confirmations: deque[tuple[str, bool]] = deque()
+        self.unsaved_answers: deque[tuple[str, bool | None]] = deque()
+        self.unexpected: list[str] = []
+
+    def _take(self, values: deque, title: str | None, marker: str):
+        if not values:
+            self.unexpected.append(marker)
+            raise VerificationFailure(marker)
+        expected_title, answer = values.popleft()
+        if expected_title != title:
+            self.unexpected.append(marker)
+            raise VerificationFailure(marker)
+        return answer
+
+    def expect_directory(self, title: str, answer: str) -> None:
+        self.directories.append((title, answer))
+
+    def expect_string(self, title: str, answer: str | None) -> None:
+        self.strings.append((title, answer))
+
+    def expect_open_file(self, title: str, answer: str) -> None:
+        self.open_files.append((title, answer))
+
+    def expect_confirmation(self, title: str, answer: bool) -> None:
+        self.confirmations.append((title, answer))
+
+    def expect_unsaved_answer(self, title: str, answer: bool | None) -> None:
+        self.unsaved_answers.append((title, answer))
+
+    def askdirectory(self, **_kwargs):
+        return self._take(
+            self.directories, _kwargs.get("title"), "unexpected_folder_dialog",
+        )
+
+    def askstring(self, title, *_args, **_kwargs):
+        return self._take(self.strings, title, "unexpected_text_dialog")
+
+    def askopenfilename(self, **_kwargs):
+        return self._take(
+            self.open_files, _kwargs.get("title"), "unexpected_open_file_dialog",
+        )
+
+    def askyesno(self, title, *_args, **_kwargs):
+        return self._take(self.confirmations, title, "unexpected_confirmation_dialog")
+
+    def askyesnocancel(self, title, *_args, **_kwargs):
+        return self._take(self.unsaved_answers, title, "unexpected_unsaved_dialog")
+
+    def check_consumed(self) -> None:
+        require(
+            not (
+                self.directories or self.strings or self.open_files
+                or self.confirmations or self.unsaved_answers or self.unexpected
+            ),
+            "dialog_expectations_not_consumed",
+        )
+
+
+class NoNativeDropTarget:
+    """Keep the hosted test independent of native Explorer drag-and-drop input."""
+
+    available = False
+
+    def __init__(self, *_args, **_kwargs) -> None:
+        pass
+
+    def detach(self) -> None:
+        pass
+
+
+def pump(root, milliseconds: int = 25) -> None:
+    deadline = time.monotonic() + milliseconds / 1000
+    while True:
+        root.update()
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.01)
+    root.update()
+
+
+def wait_until(root, predicate, marker: str, timeout: float = 3.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        root.update()
+        if predicate():
+            return
+        time.sleep(0.01)
+    root.update()
+    require(predicate(), marker)
+
+
+def walk_widgets(parent):
+    yield parent
+    for child in parent.winfo_children():
+        yield from walk_widgets(child)
+
+
+def find_button(parent, text: str):
+    matches = [
+        widget for widget in walk_widgets(parent)
+        if widget.winfo_class() == "TButton" and widget.cget("text") == text
+    ]
+    require(len(matches) == 1, "visible_button_missing_or_ambiguous")
+    return matches[0]
+
+
+def click(button, root, marker: str = "ui_button_unreachable") -> None:
+    root.update_idletasks()
+    root.update()
+    require(button.winfo_exists(), marker)
+    require(button.winfo_viewable(), marker)
+    toplevel = button.winfo_toplevel()
+    require(toplevel.winfo_exists() and toplevel.winfo_viewable(), marker)
+    x = button.winfo_rootx()
+    y = button.winfo_rooty()
+    width = button.winfo_width()
+    height = button.winfo_height()
+    require(width > 0 and height > 0, marker)
+    require(
+        x >= 0 and y >= 0
+        and x + width <= toplevel.winfo_screenwidth()
+        and y + height <= toplevel.winfo_screenheight(),
+        marker,
+    )
+    ancestor = button.master
+    while ancestor is not None:
+        require(ancestor.winfo_exists() and ancestor.winfo_viewable(), marker)
+        left = ancestor.winfo_rootx()
+        top = ancestor.winfo_rooty()
+        right = left + ancestor.winfo_width()
+        bottom = top + ancestor.winfo_height()
+        require(
+            x >= left and y >= top and x + width <= right and y + height <= bottom,
+            marker,
+        )
+        if str(ancestor) == str(toplevel):
+            break
+        ancestor = ancestor.master
+    require(str(ancestor) == str(toplevel), marker)
+    require(button.cget("state") != "disabled", marker)
+    button.invoke()
+    pump(root)
+
+
+def select_root(panel, root_path: Path, root) -> None:
+    iid = panel.root_iid_by_path.get(panel._key(root_path))
+    require(iid is not None, "workspace_root_row_missing")
+    panel.tree.selection_set(iid)
+    panel.tree.event_generate("<<TreeviewSelect>>")
+    pump(root)
+    require(panel.active_root == root_path, "workspace_root_selection_failed")
+
+
+def select_file(panel, root_path: Path, file_path: Path, root) -> None:
+    matches = [
+        iid for iid, view in panel.path_by_iid.items()
+        if view[0] == root_path and view[1] == file_path and not view[2]
+    ]
+    require(len(matches) == 1, "workspace_file_row_missing_or_ambiguous")
+    panel.tree.selection_set(matches[0])
+    panel.tree.event_generate("<<TreeviewSelect>>")
+    pump(root)
+    require(panel.active_root == root_path, "workspace_file_root_selection_failed")
+
+
+def create_editor_file(panel, dialogs, root, name: str) -> Path:
+    dialogs.expect_string("New data file", name)
+    click(panel.action_buttons["New JSON/JSONL…"], root, "new_json_jsonl_button_unreachable")
+    candidate = panel.active_root / name
+    require(candidate.is_file(), "jsonl_file_not_created")
+    return candidate
+
+
+def open_row_form(root, panel, action: str):
+    existing = {
+        str(widget) for widget in root.winfo_children()
+        if widget.winfo_class() == "Toplevel"
+    }
+    markers = {
+        "Add row…": "sqlite_add_button_unreachable",
+        "Edit row…": "sqlite_edit_button_unreachable",
+    }
+    click(find_button(panel.frame, action), root, markers[action])
+    tops = [
+        widget for widget in root.winfo_children()
+        if widget.winfo_class() == "Toplevel" and str(widget) not in existing
+    ]
+    require(len(tops) == 1, "database_form_window_missing_or_ambiguous")
+    dialog = tops[0]
+    entries = [widget for widget in walk_widgets(dialog) if widget.winfo_class() == "TEntry"]
+    texts = [widget for widget in walk_widgets(dialog) if widget.winfo_class() == "Text"]
+    require(len(entries) == 2 and len(texts) == 1, "database_form_controls_missing")
+    return dialog, entries, texts[0]
+
+
+def fill_row_form(dialog, entries, payload_widget, label: str, kind: str, payload: str) -> None:
+    for entry, value in zip(entries, (label, kind), strict=True):
+        entry.delete(0, "end")
+        entry.insert(0, value)
+    payload_widget.delete("1.0", "end")
+    payload_widget.insert("1.0", payload)
+
+
+def rows_in_steps_view(view) -> tuple[tuple, ...]:
+    return tuple(
+        view.tree.item(iid, "values")
+        for iid in view.tree.get_children("")
+    )
+
+
+def run_hosted_ui_acceptance(runner_temp: str) -> None:
+    repo_root = Path(__file__).resolve().parents[3]
+    source_root = repo_root / "src" / "python"
+    require(source_root.is_dir(), "source_import_root_missing")
+    sys.path.insert(0, str(source_root))
+
+    import tkinter as tk
+    from tkinter import ttk
+
+    from shadowplayer_worker.app import learning_workspace_ui
+    from shadowplayer_worker.workspace import learning_workspace_store
+
+    temporary = tempfile.TemporaryDirectory(
+        prefix="shadowplayer-workspace-ui-", dir=runner_temp,
+    )
+    root = None
+    callback_errors: list[tuple[str, int]] = []
+    try:
+        base = Path(temporary.name)
+        parent_a = base / "parents" / "alpha"
+        parent_b = base / "parents" / "beta"
+        parent_a.mkdir(parents=True)
+        parent_b.mkdir(parents=True)
+        dialogs = ControlledDialogs()
+
+        root = tk.Tk()
+        root.title("ShadowPlayer synthetic workspace acceptance")
+        screen_width = max(900, root.winfo_screenwidth())
+        screen_height = max(650, root.winfo_screenheight())
+        root.geometry(f"{min(1280, screen_width)}x{min(820, screen_height)}+0+0")
+        def record_callback_exception(exception_type, _value, traceback) -> None:
+            line = 0
+            while traceback is not None:
+                line = traceback.tb_lineno
+                traceback = traceback.tb_next
+            callback_errors.append((exception_type.__name__, line))
+
+        root.report_callback_exception = record_callback_exception
+        host = ttk.Frame(root)
+        host.pack(fill="both", expand=True)
+        root.update_idletasks()
+        root.update()
+
+        original_drop_target = learning_workspace_ui.NativeFileDropTarget
+        learning_workspace_ui.NativeFileDropTarget = NoNativeDropTarget
+        try:
+            panel = learning_workspace_ui.LearningWorkspacePanel(
+                host, tk, ttk, dialogs, dialogs, dialogs,
+                lambda _path: (_ for _ in ()).throw(
+                    VerificationFailure("unexpected_learning_zip_callback")
+                ),
+            )
+        finally:
+            learning_workspace_ui.NativeFileDropTarget = original_drop_target
+        pump(root, 50)
+        require(root.winfo_viewable() and panel.shell.winfo_viewable(), "workspace_ui_not_visible")
+
+        parent_dialog = "Choose a parent folder for the new game-data folder"
+        dialogs.expect_directory(parent_dialog, str(parent_a))
+        dialogs.expect_string("Create game folder", "Game")
+        click(find_button(panel.shell, "Create game folder…"), root)
+        root_a = panel.active_root
+        require(root_a == parent_a / "Game", "first_game_root_not_created")
+
+        dialogs.expect_directory(parent_dialog, str(parent_b))
+        dialogs.expect_string("Create game folder", "Game")
+        click(find_button(panel.shell, "Create game folder…"), root)
+        root_b = panel.active_root
+        require(root_b == parent_b / "Game", "second_game_root_not_created")
+        require(root_a != root_b and len(panel.roots) == 2, "game_roots_not_independent")
+        label_a = panel.tree.item(panel.root_iid_by_path[panel._key(root_a)], "text")
+        label_b = panel.tree.item(panel.root_iid_by_path[panel._key(root_b)], "text")
+        require(label_a != label_b, "same_named_game_roots_not_disambiguated")
+
+        select_root(panel, root_a, root)
+        history = panel.step_history
+        require(history is not None, "step_history_not_initialized")
+        game_a = learning_workspace_store.game_identity(root_a)
+        game_b = learning_workspace_store.game_identity(root_b)
+        require(game_a != game_b, "game_identities_collide")
+
+        before_cancel = len(history.for_game(game_a))
+        dialogs.expect_string("New data file", None)
+        click(
+            panel.action_buttons["New JSON/JSONL…"], root,
+            "new_json_jsonl_button_unreachable",
+        )
+        require(
+            len(history.for_game(game_a)) == before_cancel
+            and not tuple(root_a.glob("*.jsonl")),
+            "cancelled_jsonl_creation_changed_workspace",
+        )
+
+        file_a = create_editor_file(panel, dialogs, root, "events.jsonl")
+        state_a = panel.documents[panel._key(file_a)]
+        click(panel.action_buttons["Steps"], root, "steps_button_unreachable")
+        view_a = panel.step_views[game_a]
+        require(panel.editor_tabs.select() == view_a.tab, "steps_view_not_opened")
+        panel.editor_tabs.select(state_a["tab"])
+        pump(root)
+        first_text = '{"game":"alpha","score":1}\n'
+        state_a["editor"].insert("1.0", first_text)
+        wait_until(
+            root, lambda: bool(history.for_game(game_a, scope="draft")),
+            "jsonl_draft_step_not_recorded",
+        )
+        require(file_a.read_bytes() == b"", "draft_edit_reached_disk_before_save")
+        dialogs.expect_unsaved_answer("Unsaved learning data", False)
+        panel.editor_tabs.select(view_a.tab)
+        pump(root)
+        draft_rows = rows_in_steps_view(view_a)
+        require(
+            any(row[1] == "edit_draft" and row[3] == "draft" for row in draft_rows),
+            "draft_step_not_visible",
+        )
+        panel.editor_tabs.select(state_a["tab"])
+        pump(root)
+        click(panel.action_buttons["Save"], root, "save_button_unreachable")
+        require(file_a.read_bytes() == first_text.encode("utf-8"), "jsonl_save_not_written")
+        saved_steps = [
+            step for step in history.for_game(game_a)
+            if step.action == "save_text" and step.scope == "saved"
+        ]
+        require(len(saved_steps) == 1, "successful_save_step_missing")
+        step_count_after_save = len(history.for_game(game_a))
+        click(panel.action_buttons["Save"], root, "save_button_unreachable")
+        require(
+            len(history.for_game(game_a)) == step_count_after_save,
+            "no_op_jsonl_save_created_step",
+        )
+
+        second_text = '{"game":"alpha","score":2}\n'
+        state_a["editor"].delete("1.0", "end")
+        state_a["editor"].insert("1.0", second_text)
+        wait_until(
+            root,
+            lambda: len(history.for_game(game_a, scope="draft")) >= 2,
+            "second_jsonl_draft_step_not_recorded",
+        )
+        bytes_before_failed_save = file_a.read_bytes()
+        save_document = learning_workspace_ui.workspace.save_document
+
+        def fail_synthetic_save(*_args, **_kwargs):
+            raise OSError("synthetic_save_failure")
+
+        learning_workspace_ui.workspace.save_document = fail_synthetic_save
+        try:
+            click(panel.action_buttons["Save"], root, "save_button_unreachable")
+        finally:
+            learning_workspace_ui.workspace.save_document = save_document
+        require(file_a.read_bytes() == bytes_before_failed_save, "failed_save_changed_disk")
+        require(
+            len([
+                step for step in history.for_game(game_a)
+                if step.action == "save_text" and step.scope == "saved"
+            ]) == 1,
+            "failed_save_created_successful_write_step",
+        )
+        require("Save failed" in panel.status_var.get(), "failed_save_not_reported")
+
+        dialogs.expect_unsaved_answer("Unsaved learning data", False)
+        file_json = create_editor_file(panel, dialogs, root, "profile.json")
+        state_json = panel.documents[panel._key(file_json)]
+        profile_text = '{"profile":{"score":3}}\n'
+        state_json["editor"].insert("1.0", profile_text)
+        wait_until(
+            root,
+            lambda: len(history.for_game(game_a, scope="draft")) >= 3,
+            "json_draft_step_not_recorded",
+        )
+        click(panel.action_buttons["Save"], root, "save_button_unreachable")
+        require(file_json.read_bytes() == profile_text.encode("utf-8"), "json_save_not_written")
+        require(
+            sum(
+                step.action == "save_text" and step.scope == "saved"
+                for step in history.for_game(game_a)
+            ) == 2,
+            "json_save_step_missing",
+        )
+
+        select_root(panel, root_b, root)
+        file_b = create_editor_file(panel, dialogs, root, "events.jsonl")
+        state_b = panel.documents[panel._key(file_b)]
+        second_game_text = '{"game":"beta","score":9}\n'
+        state_b["editor"].insert("1.0", second_game_text)
+        wait_until(
+            root, lambda: bool(history.for_game(game_b, scope="draft")),
+            "second_game_draft_step_not_recorded",
+        )
+        click(panel.action_buttons["Save"], root, "save_button_unreachable")
+        require(file_b.read_bytes() == second_game_text.encode("utf-8"), "second_game_save_failed")
+        require(
+            file_a.read_bytes() == b'{"game":"alpha","score":1}\n',
+            "one_game_write_changed_the_other_game",
+        )
+        require(
+            not dialogs.unsaved_answers,
+            "dirty_editor_switch_did_not_use_expected_cancel_answer",
+        )
+
+        select_root(panel, root_a, root)
+        dialogs.expect_string("Create SQLite database", "training.sqlite3")
+        click(
+            panel.action_buttons["Create SQLite database…"], root,
+            "sqlite_create_button_unreachable",
+        )
+        database_path = root_a / "training.sqlite3"
+        require(database_path.is_file(), "sqlite_database_not_created")
+        database_key = panel._key(database_path)
+        database_panel = panel.database_panels.get(database_key)
+        require(database_panel is not None, "sqlite_editor_not_opened")
+        require(type(database_panel.document.rows) is tuple, "sqlite_document_contract_invalid")
+
+        initial_history_count = len(history.for_game(game_a))
+        dialog, entries, payload = open_row_form(root, database_panel, "Add row…")
+        fill_row_form(dialog, entries, payload, "cancelled", "synthetic", '{"value":0}')
+        dialogs.expect_confirmation("Confirm database change", False)
+        click(
+            find_button(dialog, "Confirm and save"), root,
+            "sqlite_confirm_button_unreachable",
+        )
+        require(
+            len(database_panel.document.rows) == 0
+            and len(history.for_game(game_a)) == initial_history_count,
+            "cancelled_sqlite_insert_changed_data_or_steps",
+        )
+        click(find_button(dialog, "Cancel"), root)
+
+        dialog, entries, payload = open_row_form(root, database_panel, "Add row…")
+        fill_row_form(dialog, entries, payload, "invalid", "synthetic", "{invalid")
+        database_bytes_before_invalid = database_path.read_bytes()
+        click(
+            find_button(dialog, "Confirm and save"), root,
+            "sqlite_confirm_button_unreachable",
+        )
+        require(
+            database_path.read_bytes() == database_bytes_before_invalid
+            and len(database_panel.document.rows) == 0
+            and len(history.for_game(game_a)) == initial_history_count,
+            "invalid_sqlite_form_changed_data_or_steps",
+        )
+        require("failed" in database_panel.status_var.get().casefold(), "invalid_sqlite_form_not_reported")
+        click(find_button(dialog, "Cancel"), root)
+
+        dialog, entries, payload = open_row_form(root, database_panel, "Add row…")
+        fill_row_form(dialog, entries, payload, "synthetic row", "sample", '{"value":1}')
+        dialogs.expect_confirmation("Confirm database change", True)
+        click(
+            find_button(dialog, "Confirm and save"), root,
+            "sqlite_confirm_button_unreachable",
+        )
+        require(
+            len(database_panel.document.rows) == 1
+            and database_panel.document.rows[0].label == "synthetic row",
+            "sqlite_insert_not_visible",
+        )
+        require(
+            sum(step.action == "database_row_insert" for step in history.for_game(game_a)) == 1,
+            "sqlite_insert_step_missing_or_duplicated",
+        )
+
+        row = database_panel.document.rows[0]
+        database_panel.tree.selection_set(str(row.id))
+        dialog, entries, payload = open_row_form(root, database_panel, "Edit row…")
+        fill_row_form(dialog, entries, payload, row.label, row.kind, row.payload)
+        count_before_noop_edit = len(history.for_game(game_a))
+        dialogs.expect_confirmation("Confirm database change", True)
+        click(
+            find_button(dialog, "Confirm and save"), root,
+            "sqlite_confirm_button_unreachable",
+        )
+        require(
+            len(history.for_game(game_a)) == count_before_noop_edit,
+            "no_op_sqlite_edit_created_step",
+        )
+        click(find_button(dialog, "Cancel"), root)
+
+        row = database_panel.document.rows[0]
+        database_panel.tree.selection_set(str(row.id))
+        dialog, entries, payload = open_row_form(root, database_panel, "Edit row…")
+        fill_row_form(dialog, entries, payload, row.label, row.kind, '{"value":2}')
+        dialogs.expect_confirmation("Confirm database change", True)
+        click(
+            find_button(dialog, "Confirm and save"), root,
+            "sqlite_confirm_button_unreachable",
+        )
+        require(
+            json.loads(database_panel.document.rows[0].payload) == {"value": 2}
+            and sum(step.action == "database_row_update" for step in history.for_game(game_a)) == 1,
+            "sqlite_update_not_saved_or_recorded",
+        )
+
+        row = database_panel.document.rows[0]
+        database_panel.tree.selection_set(str(row.id))
+        database_bytes_before_cancelled_delete = database_path.read_bytes()
+        delete_steps_before_cancel = len(history.for_game(game_a))
+        dialogs.expect_confirmation("Confirm row removal", False)
+        click(
+            find_button(database_panel.frame, "Delete row…"), root,
+            "sqlite_delete_button_unreachable",
+        )
+        require(
+            database_path.read_bytes() == database_bytes_before_cancelled_delete
+            and len(database_panel.document.rows) == 1
+            and len(history.for_game(game_a)) == delete_steps_before_cancel,
+            "cancelled_sqlite_delete_changed_data_or_steps",
+        )
+        database_panel.tree.selection_set(str(row.id))
+        dialogs.expect_confirmation("Confirm row removal", True)
+        click(
+            find_button(database_panel.frame, "Delete row…"), root,
+            "sqlite_delete_button_unreachable",
+        )
+        require(
+            not database_panel.document.rows
+            and sum(step.action == "database_row_delete" for step in history.for_game(game_a)) == 1,
+            "sqlite_delete_not_saved_or_recorded",
+        )
+
+        bulk_path = root_a / "bulk.jsonl"
+        bulk_text = "".join(
+            json.dumps({"value": index}, separators=(",", ":")) + "\n"
+            for index in range(101)
+        )
+        bulk_path.write_text(bulk_text, encoding="utf-8", newline="\n")
+        bulk_bytes = bulk_path.read_bytes()
+        import_title = "Choose JSON/JSONL from this game folder"
+        dialogs.expect_open_file(import_title, str(bulk_path))
+        dialogs.expect_confirmation("Confirm database import", False)
+        click(
+            find_button(database_panel.frame, "Import JSON/JSONL…"), root,
+            "sqlite_import_button_unreachable",
+        )
+        require(
+            not database_panel.document.rows
+            and bulk_path.read_bytes() == bulk_bytes
+            and sum(step.action == "database_import_json" for step in history.for_game(game_a)) == 0,
+            "cancelled_sqlite_import_changed_data_or_steps",
+        )
+        dialogs.expect_open_file(import_title, str(bulk_path))
+        dialogs.expect_confirmation("Confirm database import", True)
+        click(
+            find_button(database_panel.frame, "Import JSON/JSONL…"), root,
+            "sqlite_import_button_unreachable",
+        )
+        require(
+            len(database_panel.document.rows) == 101
+            and bulk_path.read_bytes() == bulk_bytes
+            and sum(step.action == "database_import_json" for step in history.for_game(game_a)) == 1,
+            "sqlite_import_not_saved_or_recorded",
+        )
+
+        click(database_panel.next_button, root)
+        require(
+            database_panel.page == 1
+            and len(database_panel.tree.get_children("")) == 1
+            and "Page 2 of 2" in database_panel.page_var.get(),
+            "sqlite_next_page_not_visible",
+        )
+        click(database_panel.previous_button, root)
+        require(database_panel.page == 0, "sqlite_previous_page_failed")
+        click(find_button(database_panel.frame, "Reload"), root)
+        require(
+            len(database_panel.document.rows) == 101 and database_panel.page == 0,
+            "sqlite_reload_failed",
+        )
+
+        click(find_button(database_panel.frame, "Close tab"), root)
+        require(database_key not in panel.database_panels, "sqlite_tab_did_not_close")
+        select_file(panel, root_a, database_path, root)
+        click(
+            panel.action_buttons["Open selected database"], root,
+            "sqlite_open_button_unreachable",
+        )
+        reopened = panel.database_panels.get(database_key)
+        require(
+            reopened is not None and len(reopened.document.rows) == 101,
+            "sqlite_reopen_did_not_restore_rows",
+        )
+        require(
+            not (root_b / "training.sqlite3").exists()
+            and not (root_b / "bulk.jsonl").exists(),
+            "sqlite_data_crossed_game_roots",
+        )
+
+        select_root(panel, root_a, root)
+        click(panel.action_buttons["Steps"], root, "steps_button_unreachable")
+        visible_a = rows_in_steps_view(panel.step_views[game_a])
+        require(
+            any(row[1] == "save_text" and row[3] == "saved" for row in visible_a)
+            and any(row[1] == "edit_draft" and row[3] == "draft" for row in visible_a),
+            "json_draft_and_saved_steps_not_visible",
+        )
+        select_root(panel, root_b, root)
+        click(panel.action_buttons["Steps"], root, "steps_button_unreachable")
+        visible_b = rows_in_steps_view(panel.step_views[game_b])
+        require(bool(visible_b), "second_game_steps_not_visible")
+        require(
+            all(step.game_id == game_b for step in history.for_game(game_b))
+            and not any(step.action.startswith("database_") for step in history.for_game(game_b)),
+            "steps_crossed_game_roots",
+        )
+        require(
+            sum(step.action == "save_text" and step.scope == "saved"
+                for step in history.for_game(game_a)) == 2,
+            "failed_or_no_op_json_save_created_write_step",
+        )
+        require(
+            not (
+                dialogs.directories or dialogs.strings or dialogs.open_files
+                or dialogs.confirmations or dialogs.unsaved_answers
+            ),
+            "dialog_answers_not_consumed",
+        )
+        if callback_errors:
+            raise VerificationFailure("tk_callback_exception", callback_errors[0][1])
+        dialogs.check_consumed()
+    finally:
+        try:
+            if root is not None:
+                root.destroy()
+        finally:
+            temporary.cleanup()
+
+
+def main() -> int:
+    try:
+        runner_temp = verify_hosted_gate()
+        run_hosted_ui_acceptance(runner_temp)
+    except VerificationFailure as error:
+        print(f"WORKSPACE_UI_FAIL:{error.marker}:line={error.line}", file=sys.stderr)
+        return 1
+    except Exception as error:
+        traceback = error.__traceback__
+        line = 0
+        while traceback is not None:
+            line = traceback.tb_lineno
+            traceback = traceback.tb_next
+        print(f"WORKSPACE_UI_FAIL:unexpected_error:line={line}", file=sys.stderr)
+        return 1
+    print("WORKSPACE_UI_CHECK:roots_isolated")
+    print("WORKSPACE_UI_CHECK:json_and_jsonl_draft_and_saved_steps")
+    print("WORKSPACE_UI_CHECK:sqlite_crud_cancel_failure_paging_reload")
+    print("WORKSPACE_UI_OK")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

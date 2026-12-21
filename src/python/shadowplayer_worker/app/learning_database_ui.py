@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from shadowplayer_worker.app import display_language as language
 from shadowplayer_worker.workspace import learning_workspace as workspace
 from shadowplayer_worker.workspace import learning_workspace_store as store
 from shadowplayer_worker.workspace import learning_workspace_steps as steps
@@ -191,7 +192,9 @@ class LearningDatabaseEditor:
             if len(preview) > self.PAYLOAD_PREVIEW_CHARS:
                 preview = preview[:self.PAYLOAD_PREVIEW_CHARS] + "…"
             self.tree.insert("", "end", iid=str(row.id), values=(row.id, row.label, row.kind, preview))
-        self.page_var.set(f"Page {self.page + 1} of {page_count} · {len(rows):,} row(s)")
+        self.page_var.set(language.text("Page {0} · {1} row(s)").format(
+            f"{self.page + 1}/{page_count}", f"{len(rows):,}",
+        ))
         self.previous_button.configure(state="normal" if self.page > 0 else "disabled")
         self.next_button.configure(state="normal" if self.page + 1 < page_count else "disabled")
         self._show_details(
@@ -223,13 +226,13 @@ class LearningDatabaseEditor:
         self.refresh_rows()
         self.status_var.set(
             "Database reloaded after validation." if changed
-            else "No external database change was found; the current rows remain unchanged."
+            else language.text("No external database change was found; the current rows remain unchanged.")
         )
         return True
 
     def _record_database_step(self, action, previous, current, *, count=1):
         if current.rows == previous.rows:
-            self.status_var.set("No database values changed; no backup or Step was created.")
+            self.status_var.set(language.text("No database values changed; no backup or Step was created."))
             return False
         relative = self.path.relative_to(self.root).as_posix()
         before = steps.StepSnapshot(
@@ -256,7 +259,7 @@ class LearningDatabaseEditor:
 
     def _record_row_step(self, action, previous, current, old_row, new_row):
         if current.rows == previous.rows:
-            self.status_var.set("No database values changed; no backup or Step was created.")
+            self.status_var.set(language.text("No database values changed; no backup or Step was created."))
             return False
         before, after = steps.row_snapshots(old_row, new_row)
         self.on_step(

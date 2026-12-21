@@ -65,7 +65,13 @@ jobs:
             'packaging/windows/beta/prepare_bundle.py',
             'packaging/windows/beta/installer/Build-WindowsCandidate.ps1',
             'packaging/windows/beta/installer/Test-InstalledCandidate.ps1',
-            'tests/python/integration/verify_learning_baseline.py'
+            'tests/python/integration/verify_workspace_ui.py',
+            'tests/python/integration/verify_inputs_ui.py',
+            'tests/python/integration/verify_app_shell_ui.py',
+            'tests/python/integration/verify_language_ui.py',
+            'tests/python/integration/verify_teach_ui.py',
+            'tests/python/integration/verify_learning_baseline.py',
+            'tests/windows/Invoke-HostedUiCheck.ps1'
           )
           foreach ($relativePath in $required) {
             if (-not (Test-Path -LiteralPath $relativePath -PathType Leaf)) { throw "Required candidate input is missing: $relativePath" }
@@ -114,6 +120,172 @@ jobs:
           if (-not (Test-Path -LiteralPath $python -PathType Leaf)) { throw 'The isolated Python executable is unavailable.' }
           & $python -B -m unittest discover -s tests/python -t . -v
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify hosted workspace UI integration
+        id: workspace_ui
+        if: ${{ !cancelled() && steps.unit.outcome == 'success' }}
+        timeout-minutes: 4
+        shell: pwsh
+        env:
+          SHADOWPLAYER_HOSTED_UI: '1'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $helperPath = Join-Path $env:GITHUB_WORKSPACE 'tests/windows/Invoke-HostedUiCheck.ps1'
+          & pwsh -NoProfile -NonInteractive -File $helperPath -Kind workspace
+          $runnerExitCode = $LASTEXITCODE
+          if ($null -eq $runnerExitCode) { exit 1 }
+          exit $runnerExitCode
+      - name: Verify hosted input UI integration
+        id: inputs_ui
+        if: ${{ !cancelled() && steps.unit.outcome == 'success' }}
+        timeout-minutes: 4
+        shell: pwsh
+        env:
+          SHADOWPLAYER_HOSTED_UI: '1'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $helperPath = Join-Path $env:GITHUB_WORKSPACE 'tests/windows/Invoke-HostedUiCheck.ps1'
+          & pwsh -NoProfile -NonInteractive -File $helperPath -Kind inputs
+          $runnerExitCode = $LASTEXITCODE
+          if ($null -eq $runnerExitCode) { exit 1 }
+          exit $runnerExitCode
+      - name: Verify hosted app shell UI integration
+        id: app_shell_ui
+        if: ${{ !cancelled() && steps.unit.outcome == 'success' }}
+        timeout-minutes: 4
+        shell: pwsh
+        env:
+          SHADOWPLAYER_HOSTED_UI: '1'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $helperPath = Join-Path $env:GITHUB_WORKSPACE 'tests/windows/Invoke-HostedUiCheck.ps1'
+          & pwsh -NoProfile -NonInteractive -File $helperPath -Kind app_shell
+          $runnerExitCode = $LASTEXITCODE
+          if ($null -eq $runnerExitCode) { exit 1 }
+          exit $runnerExitCode
+      - name: Verify hosted language UI integration
+        id: language_ui
+        if: ${{ !cancelled() && steps.unit.outcome == 'success' }}
+        timeout-minutes: 4
+        shell: pwsh
+        env:
+          SHADOWPLAYER_HOSTED_UI: '1'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $helperPath = Join-Path $env:GITHUB_WORKSPACE 'tests/windows/Invoke-HostedUiCheck.ps1'
+          & pwsh -NoProfile -NonInteractive -File $helperPath -Kind language
+          $runnerExitCode = $LASTEXITCODE
+          if ($null -eq $runnerExitCode) { exit 1 }
+          exit $runnerExitCode
+      - name: Verify hosted teaching UI integration
+        id: teach_ui
+        if: ${{ !cancelled() && steps.unit.outcome == 'success' }}
+        timeout-minutes: 4
+        shell: pwsh
+        env:
+          SHADOWPLAYER_HOSTED_UI: '1'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $helperPath = Join-Path $env:GITHUB_WORKSPACE 'tests/windows/Invoke-HostedUiCheck.ps1'
+          & pwsh -NoProfile -NonInteractive -File $helperPath -Kind teach
+          $runnerExitCode = $LASTEXITCODE
+          if ($null -eq $runnerExitCode) { exit 1 }
+          exit $runnerExitCode
+      - name: Require all hosted UI integrations
+        id: hosted_ui_gate
+        if: ${{ !cancelled() && steps.unit.outcome == 'success' }}
+        shell: pwsh
+        env:
+          WORKSPACE_UI_RESULT: ${{ steps.workspace_ui.outcome }}
+          INPUTS_UI_RESULT: ${{ steps.inputs_ui.outcome }}
+          APP_SHELL_UI_RESULT: ${{ steps.app_shell_ui.outcome }}
+          LANGUAGE_UI_RESULT: ${{ steps.language_ui.outcome }}
+          TEACH_UI_RESULT: ${{ steps.teach_ui.outcome }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $results = @(
+            [pscustomobject]@{ Name = 'workspace'; Outcome = $env:WORKSPACE_UI_RESULT }
+            [pscustomobject]@{ Name = 'inputs'; Outcome = $env:INPUTS_UI_RESULT }
+            [pscustomobject]@{ Name = 'app_shell'; Outcome = $env:APP_SHELL_UI_RESULT }
+            [pscustomobject]@{ Name = 'language'; Outcome = $env:LANGUAGE_UI_RESULT }
+            [pscustomobject]@{ Name = 'teach'; Outcome = $env:TEACH_UI_RESULT }
+          )
+          $failed = @($results | Where-Object { $_.Outcome -cne 'success' })
+          if ($failed.Count -gt 0) {
+            $failedNames = ($failed | ForEach-Object { $_.Name + '=' + $_.Outcome }) -join ','
+            throw "Hosted UI gate failed: $failedNames"
+          }
+          'All five hosted UI integration checks passed.'
+      - name: Parse publisher PowerShell blocks without executing them
+        id: publisher_syntax
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $publisherPath = Join-Path $env:GITHUB_WORKSPACE '.github/workflows/publish-windows-candidate.yml'
+          if (-not (Test-Path -LiteralPath $publisherPath -PathType Leaf)) { throw 'The publisher workflow is missing.' }
+          $publisherItem = Get-Item -LiteralPath $publisherPath -Force
+          if (($publisherItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or $publisherItem.Length -le 0 -or $publisherItem.Length -gt 131072) { throw 'The publisher workflow is not a bounded regular file.' }
+          $publisherBytes = [IO.File]::ReadAllBytes($publisherPath)
+          if ($publisherBytes.Length -ge 3 -and $publisherBytes[0] -eq 0xEF -and $publisherBytes[1] -eq 0xBB -and $publisherBytes[2] -eq 0xBF) { throw 'The publisher workflow must be UTF-8 without a byte-order mark.' }
+          $utf8 = [Text.UTF8Encoding]::new($false, $true)
+          $publisherText = $utf8.GetString($publisherBytes)
+          $lines = [IO.File]::ReadAllLines($publisherPath, $utf8)
+          $blockCount = 0
+          for ($lineIndex = 0; $lineIndex -lt $lines.Length; $lineIndex++) {
+            $runMatch = [regex]::Match($lines[$lineIndex], '^(?<indent> *)run:\s*\|\s*$')
+            if (-not $runMatch.Success) { continue }
+            $keyIndent = $runMatch.Groups['indent'].Length
+            $stepLines = [Collections.Generic.List[string]]::new()
+            $stepStart = $lineIndex - 1
+            while ($stepStart -ge 0 -and $lines[$stepStart] -cnotmatch '^ {6}- name:\s*\S') { $stepStart-- }
+            if ($stepStart -lt 0) { throw 'A publisher PowerShell block is outside a named workflow step.' }
+            for ($stepLine = $stepStart; $stepLine -le $lineIndex; $stepLine++) { [void]$stepLines.Add($lines[$stepLine]) }
+            $shellPattern = '^' + (' ' * $keyIndent) + 'shell:\s*pwsh\s*$'
+            if (@($stepLines | Where-Object { $_ -cmatch $shellPattern }).Count -ne 1) { throw 'Every publisher script block must use the pwsh shell.' }
+
+            $bodyLines = [Collections.Generic.List[string]]::new()
+            $minimumIndent = [int]::MaxValue
+            $bodyIndex = $lineIndex + 1
+            while ($bodyIndex -lt $lines.Length) {
+              $bodyLine = $lines[$bodyIndex]
+              if ([string]::IsNullOrWhiteSpace($bodyLine)) {
+                [void]$bodyLines.Add('')
+                $bodyIndex++
+                continue
+              }
+              $indentMatch = [regex]::Match($bodyLine, '^(?<indent> *)')
+              $bodyIndent = $indentMatch.Groups['indent'].Length
+              if ($bodyIndent -le $keyIndent) { break }
+              if ($bodyIndent -lt $minimumIndent) { $minimumIndent = $bodyIndent }
+              [void]$bodyLines.Add($bodyLine)
+              $bodyIndex++
+            }
+            if ($bodyLines.Count -eq 0 -or $minimumIndent -le $keyIndent) { throw 'A publisher PowerShell block is empty or incorrectly indented.' }
+            $scriptLines = [Collections.Generic.List[string]]::new()
+            foreach ($bodyLine in $bodyLines) {
+              if ([string]::IsNullOrWhiteSpace($bodyLine)) {
+                [void]$scriptLines.Add('')
+              } else {
+                $actualIndent = [regex]::Match($bodyLine, '^(?<indent> *)').Groups['indent'].Length
+                if ($actualIndent -lt $minimumIndent) { throw 'A publisher PowerShell block has inconsistent indentation.' }
+                [void]$scriptLines.Add($bodyLine.Substring($minimumIndent))
+              }
+            }
+            $scriptText = [string]::Join([string][char]10, $scriptLines)
+            $scriptText = [regex]::Replace($scriptText, '\$\{\{.*?\}\}', '0', [Text.RegularExpressions.RegexOptions]::Singleline)
+            $tokens = $null
+            $parseErrors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseInput($scriptText, [ref]$tokens, [ref]$parseErrors)
+            if ($parseErrors.Count -gt 0) {
+              $firstError = $parseErrors[0]
+              throw "Publisher PowerShell parse failed in block $($blockCount + 1) at line $($firstError.Extent.StartLineNumber), column $($firstError.Extent.StartColumnNumber)."
+            }
+            $blockCount++
+            $lineIndex = $bodyIndex - 1
+          }
+          $runKeyCount = @($lines | Where-Object { $_ -cmatch '^\s*run:' }).Count
+          if ($blockCount -lt 1 -or $blockCount -ne $runKeyCount) { throw 'Not every publisher PowerShell block was parsed.' }
+          "Parsed $blockCount publisher PowerShell blocks without execution."
 
       - name: Run the synthetic learning baseline gate
         id: baseline
@@ -329,6 +501,13 @@ jobs:
         env:
           SOURCE_SHA: ${{ github.sha }}
           UNIT_RESULT: ${{ steps.unit.outcome }}
+          WORKSPACE_UI_RESULT: ${{ steps.workspace_ui.outcome }}
+          INPUTS_UI_RESULT: ${{ steps.inputs_ui.outcome }}
+          APP_SHELL_UI_RESULT: ${{ steps.app_shell_ui.outcome }}
+          LANGUAGE_UI_RESULT: ${{ steps.language_ui.outcome }}
+          TEACH_UI_RESULT: ${{ steps.teach_ui.outcome }}
+          HOSTED_UI_GATE_RESULT: ${{ steps.hosted_ui_gate.outcome }}
+          PUBLISHER_PARSE_RESULT: ${{ steps.publisher_syntax.outcome }}
           BASELINE_RESULT: ${{ steps.baseline.outcome }}
           PACKAGE_RESULT: ${{ steps.package.outcome }}
           MSI_SHA256: ${{ steps.package.outputs.msi_sha256 }}
@@ -347,6 +526,13 @@ jobs:
             '- Python suite: python -B -m unittest discover -s tests/python -t . -v',
             '- Synthetic QA: python -I -B tests/python/integration/verify_learning_baseline.py (five synthetic seeds)',
             "- Python suite result: $env:UNIT_RESULT",
+            "- Hosted workspace UI result: $env:WORKSPACE_UI_RESULT",
+            "- Hosted input UI result: $env:INPUTS_UI_RESULT",
+            "- Hosted app shell UI result: $env:APP_SHELL_UI_RESULT",
+            "- Hosted language UI result: $env:LANGUAGE_UI_RESULT",
+            "- Hosted teaching UI result: $env:TEACH_UI_RESULT",
+            "- Hosted UI gate result: $env:HOSTED_UI_GATE_RESULT",
+            "- Publisher PowerShell syntax result: $env:PUBLISHER_PARSE_RESULT",
             "- Synthetic QA result: $env:BASELINE_RESULT",
             "- Candidate packaging result: $env:PACKAGE_RESULT",
             "- Payload manifest SHA-256: $env:MANIFEST_SHA256",

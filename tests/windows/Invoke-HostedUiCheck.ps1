@@ -1,0 +1,207 @@
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)]
+    [ValidateSet('workspace', 'inputs', 'app_shell', 'language', 'teach', IgnoreCase = $false)]
+    [string]$Kind
+)
+
+$ErrorActionPreference = 'Stop'
+
+switch -CaseSensitive ($Kind) {
+    'workspace' {
+        $spec = [pscustomobject]@{
+            ScriptBase = 'verify_workspace_ui.py'
+            SuccessMarker = 'WORKSPACE_UI_OK'
+            CheckMarkers = @('WORKSPACE_UI_CHECK')
+            FailureMarkers = @('WORKSPACE_UI_FAIL')
+        }
+    }
+    'inputs' {
+        $spec = [pscustomobject]@{
+            ScriptBase = 'verify_inputs_ui.py'
+            SuccessMarker = 'INPUTS_UI_OK'
+            CheckMarkers = @('INPUTS_UI_CHECK')
+            FailureMarkers = @('INPUTS_UI_FAIL')
+        }
+    }
+    'app_shell' {
+        $spec = [pscustomobject]@{
+            ScriptBase = 'verify_app_shell_ui.py'
+            SuccessMarker = 'APP_SHELL_UI_OK'
+            CheckMarkers = @('APP_SHELL_UI_CHECK')
+            FailureMarkers = @('APP_SHELL_UI_FAIL', 'APP_SHELL_UI_FAILED')
+        }
+    }
+    'language' {
+        $spec = [pscustomobject]@{
+            ScriptBase = 'verify_language_ui.py'
+            SuccessMarker = 'LANGUAGE_UI_OK'
+            CheckMarkers = @('LANGUAGE_UI_CHECK')
+            FailureMarkers = @('LANGUAGE_UI_FAIL', 'LANGUAGE_UI_FAILED')
+        }
+    }
+    'teach' {
+        $spec = [pscustomobject]@{
+            ScriptBase = 'verify_teach_ui.py'
+            SuccessMarker = 'TEACH_UI_OK'
+            CheckMarkers = @()
+            FailureMarkers = @('TEACH_UI_FAILED')
+        }
+    }
+    default {
+        throw 'Unsupported hosted UI check.'
+    }
+}
+
+$scriptBase = [string]$spec.ScriptBase
+$allowedMarkers = @($spec.CheckMarkers) + @($spec.FailureMarkers)
+$markerAlternation = (@($allowedMarkers | ForEach-Object { [regex]::Escape([string]$_) }) -join '|')
+$diagnosticPattern = '^(?<marker>' + $markerAlternation + ') stage=(?<stage>[A-Za-z0-9_]{1,64}) code=(?<code>[A-Za-z0-9_]{1,64}) line=(?<line>[1-9][0-9]{0,5})$'
+$workspaceDiagnosticPattern = '\AWORKSPACE_UI_FAIL:(?<code>[A-Za-z0-9_]{1,64}):line=(?<line>[1-9][0-9]{0,5})\z'
+
+function Stop-HostedUiCheck {
+    param(
+        [Parameter(Mandatory)][string]$Stage,
+        [Parameter(Mandatory)][string]$Code,
+        [int]$LineNumber = 0
+    )
+
+    if ($Stage -cnotmatch '\A[A-Za-z0-9_]{1,64}\z') { $Stage = 'unknown' }
+    if ($Code -cnotmatch '\A[A-Za-z0-9_]{1,64}\z') { $Code = 'unclassified' }
+    if ($LineNumber -lt 0 -or $LineNumber -gt 999999) { $LineNumber = 0 }
+    $safeDiagnostic = "$($spec.FailureMarkers[0]) stage=$Stage code=$Code file=$scriptBase line=$LineNumber"
+    try {
+        if (-not [string]::IsNullOrWhiteSpace($env:GITHUB_STEP_SUMMARY)) {
+            Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value ("- " + $safeDiagnostic) -Encoding utf8 -ErrorAction Stop
+        }
+    } catch {
+    }
+    Write-Output $safeDiagnostic
+    exit 1
+}
+
+try {
+    if ($env:GITHUB_REPOSITORY -cne 'KingsleyHK0323/ShadowPlayer' -or $env:GITHUB_REF -cne 'refs/heads/Source_Code') {
+        Stop-HostedUiCheck -Stage 'preflight' -Code 'invalid_target'
+    }
+    if ($env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows') {
+        Stop-HostedUiCheck -Stage 'preflight' -Code 'invalid_runner'
+    }
+    if ($env:SHADOWPLAYER_HOSTED_UI -cne '1') {
+        Stop-HostedUiCheck -Stage 'preflight' -Code 'missing_test_mode'
+    }
+    if ($env:GITHUB_RUN_ID -cnotmatch '\A[1-9][0-9]*\z' -or $env:GITHUB_RUN_ATTEMPT -cnotmatch '\A[1-9][0-9]*\z') {
+        Stop-HostedUiCheck -Stage 'preflight' -Code 'invalid_run_identity'
+    }
+    if ([string]::IsNullOrWhiteSpace($env:RUNNER_TEMP) -or [string]::IsNullOrWhiteSpace($env:GITHUB_WORKSPACE)) {
+        Stop-HostedUiCheck -Stage 'preflight' -Code 'missing_runner_path'
+    }
+
+    $python = $env:SHADOWPLAYER_PYTHON
+    if ([string]::IsNullOrWhiteSpace($python) -or -not (Test-Path -LiteralPath $python -PathType Leaf)) {
+        Stop-HostedUiCheck -Stage 'preflight' -Code 'missing_python'
+    }
+
+    $profileName = 'shadowplayer-hosted-ui-' + $Kind + '-' + $env:GITHUB_RUN_ID + '-' + $env:GITHUB_RUN_ATTEMPT
+    try {
+        $profilePath = [IO.Path]::GetFullPath((Join-Path $env:RUNNER_TEMP $profileName))
+    } catch {
+        Stop-HostedUiCheck -Stage 'profile' -Code 'invalid_path'
+    }
+    if (Test-Path -LiteralPath $profilePath) {
+        Stop-HostedUiCheck -Stage 'profile' -Code 'profile_exists'
+    }
+
+    $appDataPath = Join-Path $profilePath 'AppData\Roaming'
+    $localAppDataPath = Join-Path $profilePath 'AppData\Local'
+    $tempPath = Join-Path $profilePath 'Temp'
+    try {
+        [void][IO.Directory]::CreateDirectory($profilePath)
+        [void][IO.Directory]::CreateDirectory($appDataPath)
+        [void][IO.Directory]::CreateDirectory($localAppDataPath)
+        [void][IO.Directory]::CreateDirectory($tempPath)
+    } catch {
+        Stop-HostedUiCheck -Stage 'profile' -Code 'create_failed'
+    }
+
+    $env:USERPROFILE = $profilePath
+    $env:APPDATA = $appDataPath
+    $env:LOCALAPPDATA = $localAppDataPath
+    $env:TEMP = $tempPath
+    $env:TMP = $tempPath
+    $env:HOME = $profilePath
+
+    $testPath = Join-Path $env:GITHUB_WORKSPACE ('tests/python/integration/' + $scriptBase)
+    if (-not (Test-Path -LiteralPath $testPath -PathType Leaf)) {
+        Stop-HostedUiCheck -Stage 'preflight' -Code 'missing_script'
+    }
+
+    $output = @()
+    $testExitCode = 1
+    try {
+        $output = @(& $python -I -B $testPath 2>&1)
+        $testExitCode = $LASTEXITCODE
+        if ($null -eq $testExitCode) { $testExitCode = 1 }
+    } catch {
+        $testExitCode = 1
+    }
+
+    $safeFailure = $null
+    $safeCheck = $null
+    foreach ($item in $output) {
+        if ($Kind -ceq 'workspace') {
+            $workspaceMatch = [regex]::Match([string]$item, $workspaceDiagnosticPattern)
+            if ($workspaceMatch.Success) {
+                if ($null -eq $safeFailure) {
+                    $safeFailure = "$($spec.FailureMarkers[0]) stage=workspace code=$($workspaceMatch.Groups['code'].Value) file=$scriptBase line=$([int]$workspaceMatch.Groups['line'].Value)"
+                }
+                continue
+            }
+        }
+        $match = [regex]::Match([string]$item, $diagnosticPattern)
+        if (-not $match.Success) { continue }
+        $marker = $match.Groups['marker'].Value
+        $lineNumber = [int]$match.Groups['line'].Value
+        $record = "$marker stage=$($match.Groups['stage'].Value) code=$($match.Groups['code'].Value) file=$scriptBase line=$lineNumber"
+        if ($spec.FailureMarkers -ccontains $marker) {
+            if ($null -eq $safeFailure) { $safeFailure = $record }
+        } elseif ($spec.CheckMarkers -ccontains $marker) {
+            if ($null -eq $safeCheck) { $safeCheck = $record }
+        }
+    }
+
+    if ($testExitCode -ne 0 -or $null -ne $safeFailure) {
+        if ($null -ne $safeFailure) {
+            $safeDiagnostic = $safeFailure
+        } elseif ($testExitCode -ne 0 -and $null -ne $safeCheck) {
+            $safeDiagnostic = $safeCheck
+        } else {
+            $tracePattern = '^\s*File ".*[\\/]' + [regex]::Escape($scriptBase) + '", line (?<line>[1-9][0-9]{0,5})(?:, in [A-Za-z0-9_<>]+)?\s*$'
+            $traceLine = 0
+            foreach ($item in $output) {
+                $traceMatch = [regex]::Match([string]$item, $tracePattern)
+                if ($traceMatch.Success) { $traceLine = [int]$traceMatch.Groups['line'].Value }
+            }
+            $safeDiagnostic = "$($spec.FailureMarkers[0]) stage=process_exit code=nonzero file=$scriptBase line=$traceLine"
+        }
+        try {
+            Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value ("- " + $safeDiagnostic) -Encoding utf8 -ErrorAction Stop
+        } catch {
+        }
+        Write-Output $safeDiagnostic
+        exit 1
+    }
+
+    $markerCount = @($output | Where-Object { [string]$_ -ceq $spec.SuccessMarker }).Count
+    if ($markerCount -ne 1) {
+        Stop-HostedUiCheck -Stage 'marker_count' -Code 'unexpected_count'
+    }
+
+    $safeSuccess = "$($spec.SuccessMarker) file=$scriptBase"
+    Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value ("- " + $safeSuccess) -Encoding utf8 -ErrorAction Stop
+    Write-Output $safeSuccess
+} catch {
+    Stop-HostedUiCheck -Stage 'internal' -Code 'unhandled'
+}
+
+# OpenAI-Codex

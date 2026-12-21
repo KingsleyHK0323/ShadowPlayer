@@ -56,6 +56,7 @@ HOME_SECTION_LABELS = (
     ("learning", "Learning and AI"),
     ("scope", "Safety and scope"),
 )
+DISPLAY_LANGUAGE_CODES = frozenset(("en-GB", "en-US", "zh-HK", "zh-TW", "zh-CN"))
 
 
 def historical_request_wait_remaining(started_at, now, wait_selection=None) -> float:
@@ -4606,6 +4607,64 @@ def app_preferences_path(local_app_data=None):
     return candidate / "ShadowPlayer" / "app-preferences.json"
 
 
+def _valid_display_language_code(value):
+    return type(value) is str and value in DISPLAY_LANGUAGE_CODES
+
+
+def _read_consented_app_preferences(path):
+    if path is None:
+        return None
+    try:
+        with Path(path).open("rb") as stream:
+            payload = stream.read(16 * 1024 + 1)
+        if len(payload) > 16 * 1024:
+            return None
+        document = json.loads(payload.decode("utf-8"))
+        if (not isinstance(document, dict)
+                or document.get("schema") != APP_PREFERENCE_SCHEMA
+                or document.get("storage_consent") is not True
+                or document.get("sidebar_mode") not in HOME_PANEL_MODES):
+            return None
+        return document
+    except (OSError, UnicodeError, ValueError, TypeError):
+        return None
+
+
+def load_saved_display_language(path):
+    """Read only a previously consented, bounded display-language preference."""
+    document = _read_consented_app_preferences(path)
+    if document is None:
+        return None
+    value = document.get("display_language")
+    return value if _valid_display_language_code(value) else None
+
+
+def _startup_display_language(saved_code):
+    return saved_code if _valid_display_language_code(saved_code) else "en-US"
+
+
+def _apply_saved_startup_language(language_module, initial_selection_serial, saved_code):
+    if language_module.selection_serial() == initial_selection_serial:
+        language_module.select(_startup_display_language(saved_code))
+    return saved_code
+
+
+def _display_language_code_for_name(name, language_names):
+    if type(name) is not str or not isinstance(language_names, dict):
+        raise ValueError("Choose a supported display language")
+    matches = [code for code, label in language_names.items() if label == name]
+    if len(matches) != 1 or not _valid_display_language_code(matches[0]):
+        raise ValueError("Choose a supported display language")
+    return matches[0]
+
+
+def _apply_display_language_choice(name, language_module, controller):
+    code = _display_language_code_for_name(name, language_module.LANGUAGE_NAMES)
+    language_module.select(code)
+    controller.refresh()
+    return code
+
+
 def _valid_recent_projects(value):
     if not isinstance(value, list):
         return []
@@ -4633,29 +4692,24 @@ def _valid_recent_projects(value):
 def load_app_preferences(path):
     """Load only preferences that were previously saved with explicit consent."""
     defaults = {"storage_consent": False, "sidebar_mode": "quick_links", "recent_projects": []}
-    if path is None:
+    document = _read_consented_app_preferences(path)
+    if document is None:
         return defaults
-    try:
-        payload = Path(path).read_bytes()
-        if len(payload) > 16 * 1024:
-            return defaults
-        document = json.loads(payload.decode("utf-8"))
-        if (not isinstance(document, dict) or document.get("schema") != APP_PREFERENCE_SCHEMA
-                or document.get("storage_consent") is not True
-                or document.get("sidebar_mode") not in HOME_PANEL_MODES):
-            return defaults
-        return {
-            "storage_consent": True,
-            "sidebar_mode": document["sidebar_mode"],
-            "recent_projects": _valid_recent_projects(document.get("recent_projects", [])),
-        }
-    except (OSError, UnicodeError, ValueError, TypeError):
-        return defaults
+    return {
+        "storage_consent": True,
+        "sidebar_mode": document["sidebar_mode"],
+        "recent_projects": _valid_recent_projects(document.get("recent_projects", [])),
+    }
 
 
-def save_app_preferences(path, sidebar_mode, storage_consent, recent_projects=()):
-    """Save local sidebar preferences only after the user selects storage consent."""
-    if sidebar_mode not in HOME_PANEL_MODES or type(storage_consent) is not bool:
+def save_app_preferences(
+        path, sidebar_mode, storage_consent, recent_projects=(), *, display_language=None):
+    """Save local home preferences only after the user selects storage consent."""
+    if (
+        sidebar_mode not in HOME_PANEL_MODES
+        or type(storage_consent) is not bool
+        or (display_language is not None and not _valid_display_language_code(display_language))
+    ):
         raise ValueError("Invalid app preference")
     if path is None:
         return False
@@ -4663,6 +4717,8 @@ def save_app_preferences(path, sidebar_mode, storage_consent, recent_projects=()
     if storage_consent:
         document["sidebar_mode"] = sidebar_mode
         document["recent_projects"] = _valid_recent_projects(list(recent_projects))
+        if display_language is not None:
+            document["display_language"] = display_language
     encoded = json.dumps(document, ensure_ascii=False, allow_nan=False, indent=2).encode("utf-8")
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -4899,6 +4955,9 @@ def main(argv=None, *, _dpi_context_active=False):
     import tkinter as tk
     from tkinter import ttk, messagebox, simpledialog, filedialog
     from tkinter import font as tkfont
+    from shadowplayer_worker.app import display_language as language
+    from shadowplayer_worker.app import display_language_ui as language_ui
+    from shadowplayer_worker.app.display_choices import bind_display_choices
     from PIL import ImageTk, Image
     from shadowplayer_worker.providers.ai_request_preview import (
         REVIEW_ERROR, RequestReviewError, ReviewEpoch, build_request_review, review_ai_request,
@@ -4990,6 +5049,8 @@ def main(argv=None, *, _dpi_context_active=False):
         build_settings_data_summary, open_about_dialog, run_startup_notice,
     )
 
+    language.select("en-US")
+    initial_language_selection_serial = language.selection_serial()
     notice_path = notice_acceptance_path()
     notice_storage_warning = False
     if not notice_is_current(notice_path):
@@ -4999,9 +5060,19 @@ def main(argv=None, *, _dpi_context_active=False):
         decision = complete_notice_decision(notice_path, True, remember_notice)
         notice_storage_warning = remember_notice and not decision.persistence_succeeded
 
+    preferences_file = None if ui_test_screen2 else app_preferences_path()
+    persisted_language = load_saved_display_language(preferences_file)
+    _apply_saved_startup_language(
+        language, initial_language_selection_serial, persisted_language,
+    )
+
     region_enabled = _dpi_context_active is True
     api = Windows()
     root = tk.Tk()
+    language_controller = language_ui.install(root)
+    messagebox = language_ui.localized_dialogs(messagebox)
+    simpledialog = language_ui.localized_dialogs(simpledialog)
+    filedialog = language_ui.localized_dialogs(filedialog)
     if ui_test_screen2:
         root.withdraw()
     window_title, window_geometry = window_presentation(ui_test_screen2)
@@ -5046,7 +5117,6 @@ def main(argv=None, *, _dpi_context_active=False):
     except (OSError, ValueError):
         pass
 
-    preferences_file = None if ui_test_screen2 else app_preferences_path()
     saved_preferences = load_app_preferences(preferences_file)
     home_panel_mode = tk.StringVar(value=saved_preferences["sidebar_mode"])
     home_storage_consent = tk.BooleanVar(value=saved_preferences["storage_consent"])
@@ -5530,6 +5600,7 @@ def main(argv=None, *, _dpi_context_active=False):
         values=("Left to right", "Right to left", "Top to bottom", "Bottom to top"),
         state="readonly", width=24, takefocus=True,
     )
+    bind_display_choices(bar_direction_box, bar_direction_var)
     ttk.Label(bar_measurement_panel, text="Fill starts at:").pack(anchor="w")
     bar_direction_box.pack(anchor="w", fill="x", pady=(1, 5))
     bar_geometry = ttk.Frame(bar_measurement_panel)
@@ -5644,6 +5715,24 @@ def main(argv=None, *, _dpi_context_active=False):
         command=lambda: capture_visual_example(),
     )
     visual_record_button.pack(side="left", padx=2)
+    visual_mouse_record_row = ttk.Frame(visual_toolbar_second, style="Raised.TFrame")
+    visual_mouse_record_row.pack(fill="x", pady=(3, 0))
+    ttk.Label(visual_mouse_record_row, text="Record mouse example").pack(side="left", padx=(2, 5))
+    visual_mouse_left_button = ttk.Button(
+        visual_mouse_record_row, text="Left", width=7, state="disabled",
+        command=lambda: capture_visual_example(mouse_action=-1.0),
+    )
+    visual_mouse_left_button.pack(side="left", padx=2)
+    visual_mouse_stop_button = ttk.Button(
+        visual_mouse_record_row, text="Stop 0", width=8, state="disabled",
+        command=lambda: capture_visual_example(mouse_action=0.0),
+    )
+    visual_mouse_stop_button.pack(side="left", padx=2)
+    visual_mouse_right_button = ttk.Button(
+        visual_mouse_record_row, text="Right", width=7, state="disabled",
+        command=lambda: capture_visual_example(mouse_action=1.0),
+    )
+    visual_mouse_right_button.pack(side="left", padx=2)
     visual_toolbar_action_row = ttk.Frame(visual_toolbar_second, style="Raised.TFrame")
     visual_toolbar_action_row.pack(fill="x", pady=(4, 0))
     visual_predict_button = ttk.Button(
@@ -5657,6 +5746,7 @@ def main(argv=None, *, _dpi_context_active=False):
         values=("No action", "Keyboard", "Mouse", "Controller"),
         state="readonly", width=12,
     )
+    bind_display_choices(visual_action_source_combo, visual_action_source)
     visual_action_source_combo.pack(side="left", padx=2)
     visual_toolbar_consent = ttk.Frame(learning_toolbar, style="Raised.TFrame")
     visual_toolbar_consent.pack(fill="x", pady=(5, 0))
@@ -7539,6 +7629,7 @@ def main(argv=None, *, _dpi_context_active=False):
                 actions, state="readonly", width=19,
                 values=("PlayStyle", "Temporal", "Fixed dx rule"),
             )
+            bind_display_choices(timing_choice)
             timing_choice.current(0)
             timing_choice.pack(side="left", padx=(8, 2))
             ttk.Button(
@@ -8141,11 +8232,13 @@ def main(argv=None, *, _dpi_context_active=False):
         view_choice = ttk.Combobox(filters, state="readonly", values=(
             "All rows", "Direction changes", "Direct reversals", "Zero starts", "Zero rows",
         ), width=17)
+        bind_display_choices(view_choice)
         view_choice.current(0)
         view_choice.grid(row=0, column=0, sticky="ew", padx=(0, 4))
         source_choice = ttk.Combobox(filters, state="readonly", values=(
             "All sources", "Keyboard", "Pointer", "Game controller", "Mixed sources",
         ), width=17)
+        bind_display_choices(source_choice)
         source_choice.current(0)
         source_choice.grid(row=0, column=1, sticky="ew")
         rows_frame = ttk.Frame(body)
@@ -8574,6 +8667,7 @@ def main(argv=None, *, _dpi_context_active=False):
         update_local_change_controls()
         update_bar_measurement_controls()
         update_one_direction_controls()
+        update_mouse_record_controls()
 
     export_operation_active = [False]
 
@@ -12741,25 +12835,105 @@ def main(argv=None, *, _dpi_context_active=False):
         )
         visual_project_status.set(
             f"Recording · {len(visual_project.examples)} reviewed example(s) retained; "
-            "new rows are stored only after Record shown example."
+            "new rows are stored only after you choose a Record example button."
         )
+        update_mouse_record_controls()
 
-    def capture_visual_example():
-        if not visual_teach_consent.get() or not _visual_scope_or_clear(require_region=True):
+    def update_mouse_record_controls():
+        context = visual_alignment_context
+        ready = False
+        try:
+            enabled_sources = _visual_enabled_sources()
+            ready = (
+                visual_teach_consent.get() is True
+                and visual_project.recorder.state == "recording"
+                and _visual_action_source_token() == "mouse"
+                and "mouse" in enabled_sources
+                and context is not None
+                and context["source"] == "mouse"
+                and context["frame_id"] == visual_frame_id
+                and context.get("mouse_action_attempted_frame_id") != visual_frame_id
+                and frame is not None
+                and visual_frame_captured_at_ms is not None
+                and (visual_scope_mode != "one_shot_region" or visual_region_frame_id == visual_frame_id)
+                and visual_alignment_scope() is not None
+            )
+        except Exception:
+            ready = False
+        state = "normal" if ready else "disabled"
+        for button in (visual_mouse_left_button, visual_mouse_stop_button, visual_mouse_right_button):
+            try:
+                button.configure(state=state)
+            except Exception:
+                pass
+
+    def clear_mouse_record_evidence(context, expected_frame_id):
+        if (context is None or context is not visual_alignment_context
+                or context.get("source") != "mouse"
+                or context.get("frame_id") != expected_frame_id
+                or visual_frame_id != expected_frame_id):
             return
+        try:
+            context["project"].action_alignment.clear_input_evidence(context["ticket"])
+        except (AttributeError, KeyError, PermissionError, RuntimeError, ValueError):
+            clear_visual_alignment()
+            update_mouse_record_controls()
+
+    def capture_visual_example(*, mouse_action=None):
+        mouse_context = visual_alignment_context
+        mouse_frame_id = visual_frame_id
+        if mouse_action is not None:
+            if type(mouse_action) is not float or mouse_action not in (-1.0, 0.0, 1.0):
+                clear_mouse_record_evidence(mouse_context, mouse_frame_id)
+                status.set("Choose Left, Stop 0, or Right to record a mouse example.")
+                return
+            if (mouse_context is None or mouse_context["source"] != "mouse"
+                    or _visual_action_source_token() != "mouse"
+                    or "mouse" not in _visual_enabled_sources()):
+                clear_mouse_record_evidence(mouse_context, mouse_frame_id)
+                status.set("Select Mouse as the enabled action source before recording a mouse example.")
+                return
+        if mouse_action is None:
+            if not visual_teach_consent.get() or not _visual_scope_or_clear(require_region=True):
+                return
+        else:
+            current_scope = visual_alignment_scope()
+            if (not visual_teach_consent.get() or current_scope is None
+                    or visual_alignment_context is not mouse_context
+                    or mouse_context is None or mouse_context.get("source") != "mouse"
+                    or mouse_context.get("frame_id") != mouse_frame_id
+                    or visual_frame_id != mouse_frame_id):
+                clear_mouse_record_evidence(mouse_context, mouse_frame_id)
+                if (mouse_context is not None and visual_alignment_context is mouse_context
+                        and mouse_context.get("frame_id") == mouse_frame_id
+                        and visual_frame_id == mouse_frame_id):
+                    status.set("The authorized mouse frame is no longer current. Wait for a valid frame.")
+                return
         if visual_project.recorder.state != "recording":
+            if mouse_action is not None:
+                clear_mouse_record_evidence(mouse_context, mouse_frame_id)
             status.set("Start visual teaching and explicitly consent before recording an example.")
             return
         if frame is None or visual_frame_captured_at_ms is None:
+            if mouse_action is not None:
+                clear_mouse_record_evidence(mouse_context, mouse_frame_id)
             status.set("No current authorized frame is available; no example was recorded.")
             return
         if (visual_scope_mode == "one_shot_region"
                 and visual_region_frame_id != visual_frame_id):
+            if mouse_action is not None:
+                clear_mouse_record_evidence(mouse_context, mouse_frame_id)
+                if (mouse_context is not None and visual_alignment_context is mouse_context
+                        and visual_frame_id == mouse_frame_id):
+                    status.set("The selected one-shot image is no longer current. No mouse example was recorded.")
+                return
             stop_visual_teaching("The one-shot image changed; select and authorize a new region.")
             status.set("The selected one-shot image is no longer current; no example was recorded.")
             return
         label = visual_label_text.get()
         if _contains_configured_secret(label, current_configured_secrets()):
+            if mouse_action is not None:
+                clear_mouse_record_evidence(mouse_context, mouse_frame_id)
             status.set(
                 "Visual teaching label rejected because it matches configured sensitive data; "
                 "no example was recorded."
@@ -12774,38 +12948,110 @@ def main(argv=None, *, _dpi_context_active=False):
             context = visual_alignment_context
             current_frame = frame
             current_id = visual_frame_id
-            if context is None or context["frame_id"] != current_id or visual_alignment_scope() is None:
-                status.set("The displayed frame is no longer current. Wait for a new authorized frame.")
+            current_scope = visual_alignment_scope()
+            if (context is None or context["frame_id"] != current_id or current_scope is None
+                    or (mouse_action is not None
+                        and (context is not mouse_context or current_id != mouse_frame_id
+                             or visual_frame_id != mouse_frame_id
+                             or context["frame_id"] != mouse_frame_id))):
+                if mouse_action is not None:
+                    clear_mouse_record_evidence(mouse_context, mouse_frame_id)
+                if mouse_action is None or (
+                        context is mouse_context and visual_alignment_context is mouse_context
+                        and visual_frame_id == mouse_frame_id):
+                    status.set("The displayed frame is no longer current. Wait for a new authorized frame.")
+                return
+            if (mouse_action is not None
+                    and (context is not mouse_context
+                         or context.get("mouse_action_attempted_frame_id") == current_id)):
+                clear_mouse_record_evidence(mouse_context, mouse_frame_id)
+                if context is mouse_context and context is visual_alignment_context:
+                    status.set("A mouse example was already attempted on this frame. Wait for a new frame.")
                 return
             if (context["source"] == "controller" and visual_scope_mode == "selected_window"
                     and not refresh_visual_controller_sample(context, visual_controller_session)):
+                if mouse_action is not None:
+                    clear_mouse_record_evidence(mouse_context, mouse_frame_id)
                 status.set("The current controller input could not be verified. No example was recorded.")
                 return
             if not stop_active_teach_supplement(
                     "A new visual teaching row is being recorded; the Signal Catch supplement was stopped first."):
+                if mouse_action is not None:
+                    clear_mouse_record_evidence(mouse_context, mouse_frame_id)
                 return
             scope = visual_alignment_scope()
             if (scope is None or context is not visual_alignment_context or frame is not current_frame
-                    or visual_frame_id != current_id or label != visual_label_text.get()):
-                status.set("The visual selection changed. No example was recorded.")
+                    or visual_frame_id != current_id or label != visual_label_text.get()
+                    or (mouse_action is not None
+                        and (context is not mouse_context
+                             or current_id != mouse_frame_id
+                             or visual_frame_id != mouse_frame_id
+                             or context["frame_id"] != mouse_frame_id
+                             or context["source"] != "mouse"
+                             or _visual_action_source_token() != "mouse"
+                             or "mouse" not in _visual_enabled_sources()
+                             or context.get("mouse_action_attempted_frame_id") == current_id))):
+                if mouse_action is not None:
+                    clear_mouse_record_evidence(mouse_context, mouse_frame_id)
+                if mouse_action is None or context is visual_alignment_context:
+                    status.set("The visual selection changed. No example was recorded.")
                 return
-            row = visual_project.capture_aligned(
-                current_frame, action_ticket=context["ticket"], action_scope_token=context["token"],
+            capture_values = dict(
+                action_ticket=context["ticket"], action_scope_token=context["token"],
                 action_captured_at_ms=context["captured"], action_now_ms=scope["now_ms"],
                 masks=tuple(vision_masks), label_id=label_id,
                 confirmed_label=label, frame_timestamp_ms=visual_frame_captured_at_ms,
                 frame_id=visual_frame_id, source_generation=visual_scope_generation,
                 scope_current=True, focused=True, frame_ledger=visual_frame_ledger,
             )
+            if mouse_action is not None:
+                latest_scope = visual_alignment_scope()
+                if (latest_scope is None or context is not mouse_context
+                        or visual_alignment_context is not mouse_context
+                        or context["source"] != "mouse"
+                        or current_id != mouse_frame_id or visual_frame_id != mouse_frame_id
+                        or context["frame_id"] != mouse_frame_id or frame is not current_frame):
+                    clear_mouse_record_evidence(mouse_context, mouse_frame_id)
+                    if (mouse_context is not None and visual_alignment_context is mouse_context
+                            and mouse_context.get("frame_id") == mouse_frame_id
+                            and visual_frame_id == mouse_frame_id):
+                        status.set("The authorized mouse frame changed. No example was recorded.")
+                    return
+                capture_values["action_now_ms"] = latest_scope["now_ms"]
+                capture_values["mouse_action"] = mouse_action
+                context["mouse_action_attempted_frame_id"] = current_id
+            row = visual_project.capture_aligned(current_frame, **capture_values)
             invalidate_teach_round_state(
                 "Visual teaching data changed. Supplement plans and undo were invalidated."
             )
         except PermissionError as error:
-            stop_visual_teaching("The region or frame permission was invalidated; select it again.")
-            status.set("No visual example was recorded. " + str(error))
+            mouse_context_current = (
+                mouse_context is not None
+                and visual_alignment_context is mouse_context
+                and mouse_context.get("source") == "mouse"
+                and mouse_context.get("frame_id") == mouse_frame_id
+                and visual_frame_id == mouse_frame_id
+            )
+            if mouse_action is None or mouse_context_current:
+                stop_visual_teaching("The region or frame permission was invalidated; select it again.")
+            elif mouse_action is not None:
+                clear_mouse_record_evidence(mouse_context, mouse_frame_id)
+            if mouse_action is None or mouse_context_current:
+                status.set("No visual example was recorded. " + str(error))
+                if mouse_action is not None:
+                    update_mouse_record_controls()
             return
-        except (OSError, ValueError, RuntimeError, MemoryError) as error:
-            status.set("No visual example was recorded; the existing rows were kept. " + str(error))
+        except (OSError, TypeError, ValueError, RuntimeError, MemoryError) as error:
+            if mouse_action is not None:
+                clear_mouse_record_evidence(mouse_context, mouse_frame_id)
+            if mouse_action is None or (
+                    mouse_context is not None
+                    and visual_alignment_context is mouse_context
+                    and mouse_context.get("frame_id") == mouse_frame_id
+                    and visual_frame_id == mouse_frame_id):
+                status.set("No visual example was recorded; the existing rows were kept. " + str(error))
+                if mouse_action is not None:
+                    update_mouse_record_controls()
             return
         render_visual_examples()
         if visual_scope_mode == "one_shot_region":
@@ -12813,20 +13059,34 @@ def main(argv=None, *, _dpi_context_active=False):
                 "One visual example was recorded from this single authorized image. "
                 "Select a new source generation for another image."
             )
-            status.set(
-                "One-shot visual teaching recorded one row and stopped. Select a new image to continue."
-                if row.action is not None else
-                "The label was recorded without an action. Select a new image to continue."
-            )
+            if mouse_action is not None:
+                direction = {-1.0: "Left", 0.0: "Stop", 1.0: "Right"}[mouse_action]
+                status.set(
+                    f"One-shot mouse example recorded with {direction} action and stopped. "
+                    "Select a new image to continue."
+                )
+            else:
+                status.set(
+                    "One-shot visual teaching recorded one row and stopped. Select a new image to continue."
+                    if row.action is not None else
+                    "The label was recorded without an action. Select a new image to continue."
+                )
         else:
             visual_region_status.set(
                 f"Selected region {row.normalized_region} · {len(visual_project.examples)} reviewed example(s)."
             )
-            status.set(
-                "One user-confirmed visual example was recorded. No source image was saved."
-                if row.action is not None else
-                "The label was recorded without an action because no current action could be verified."
-            )
+            if mouse_action is not None:
+                direction = {-1.0: "Left", 0.0: "Stop", 1.0: "Right"}[mouse_action]
+                status.set(
+                    f"One mouse example was recorded with {direction} action. No source image was saved."
+                )
+            else:
+                status.set(
+                    "One user-confirmed visual example was recorded. No source image was saved."
+                    if row.action is not None else
+                    "The label was recorded without an action because no current action could be verified."
+                )
+        update_mouse_record_controls()
 
     def predict_visual_example():
         nonlocal visual_prediction_token, visual_prediction, visual_prediction_binding
@@ -13260,6 +13520,7 @@ def main(argv=None, *, _dpi_context_active=False):
         visual_region_generation = None
         clear_visual_prediction("No visual prediction. Select and authorize a region again.")
         visual_region_status.set("No visual region selected.")
+        update_mouse_record_controls()
         if message:
             visual_project_status.set(message)
         elif visual_project.examples:
@@ -13295,6 +13556,7 @@ def main(argv=None, *, _dpi_context_active=False):
             return
         _release_visual_inputs()
         clear_visual_prediction("Visual teaching is paused. No input is pending.")
+        update_mouse_record_controls()
         visual_project_status.set(
             f"Paused · {len(visual_project.examples)} reviewed example(s) retained; resume starts a new time segment."
         )
@@ -14603,6 +14865,7 @@ def main(argv=None, *, _dpi_context_active=False):
                 return None
             return save_app_preferences(
                 preferences_file, home_panel_mode.get(), True, recent_learning_projects,
+                display_language=persisted_language,
             )
 
         persisted, result = run_recent_project_update_safely(
@@ -14688,9 +14951,22 @@ def main(argv=None, *, _dpi_context_active=False):
                         variable=mode, value="quick_links", takefocus=True).pack(anchor="w", pady=2)
         ttk.Radiobutton(preferences, text="Recent learning projects — local ZIP shortcuts",
                         variable=mode, value="recent_projects", takefocus=True).pack(anchor="w", pady=2)
+        language_names = language.LANGUAGE_NAMES
+        current_language = language.current()
+        if current_language not in language_names:
+            current_language = "en-US"
+        display_language_choice = tk.StringVar(
+            value=language_names[current_language],
+        )
+        ttk.Label(preferences, text="Display language").pack(anchor="w", pady=(5, 2))
+        ttk.Combobox(
+            preferences, name="display_language", textvariable=display_language_choice,
+            values=tuple(language_names.values()), state="readonly", takefocus=True,
+        ).pack(fill="x", pady=(0, 4))
         consent = tk.BooleanVar(value=home_storage_consent.get())
         ttk.Checkbutton(
-            preferences, text="Save this preference and recent local ZIP metadata on this device",
+            preferences,
+            text="Save home and display language preferences and recent local ZIP metadata on this device",
             variable=consent, takefocus=True,
         ).pack(anchor="w", pady=(6, 2))
         ttk.Label(
@@ -14712,7 +14988,9 @@ def main(argv=None, *, _dpi_context_active=False):
         data_text.configure(yscrollcommand=data_scroll.set)
         data_text.grid(row=0, column=0, sticky="nsew")
         data_scroll.grid(row=0, column=1, sticky="ns")
-        data_text.insert("1.0", build_settings_data_summary(datetime.now().year))
+        data_text.insert(
+            "1.0", language.lines(build_settings_data_summary(datetime.now().year)),
+        )
         data_text.configure(state="disabled")
 
         def focus_next(_event=None):
@@ -14749,6 +15027,7 @@ def main(argv=None, *, _dpi_context_active=False):
                 try:
                     saved = save_app_preferences(
                         preferences_file, home_panel_mode.get(), True, [],
+                        display_language=persisted_language,
                     )
                 except (OSError, ValueError, TypeError) as error:
                     messagebox.showerror("Could not clear recent links", str(error), parent=dialog)
@@ -14772,13 +15051,27 @@ def main(argv=None, *, _dpi_context_active=False):
                    command=clear_recent_metadata).pack(side="left", padx=4)
 
         def save_settings():
+            nonlocal persisted_language
+            try:
+                selected_display_language = _display_language_code_for_name(
+                    display_language_choice.get(), language_names,
+                )
+            except ValueError:
+                home_feedback.set("Choose a supported display language.")
+                return
+            previous_storage_consent = home_storage_consent.get()
             home_panel_mode.set(mode.get() if mode.get() in HOME_PANEL_MODES else "quick_links")
             home_storage_consent.set(consent.get())
+            write_succeeded = False
             try:
                 persisted = save_app_preferences(
                     preferences_file, home_panel_mode.get(), home_storage_consent.get(),
                     recent_learning_projects,
+                    display_language=(
+                        selected_display_language if home_storage_consent.get() else None
+                    ),
                 )
+                write_succeeded = persisted is True
             except (OSError, ValueError, TypeError) as error:
                 home_feedback.set(f"Settings apply for this session; local save failed: {error}")
             else:
@@ -14789,6 +15082,15 @@ def main(argv=None, *, _dpi_context_active=False):
                     )
                 else:
                     home_feedback.set("Settings apply for this session; local preferences storage is unavailable.")
+            if not home_storage_consent.get():
+                persisted_language = None
+            elif write_succeeded:
+                persisted_language = selected_display_language
+            elif not previous_storage_consent:
+                persisted_language = None
+            _apply_display_language_choice(
+                display_language_choice.get(), language, language_controller,
+            )
             show_home_panel()
             dialog.destroy()
 
@@ -19766,7 +20068,9 @@ def main(argv=None, *, _dpi_context_active=False):
     canvas.bind("<KeyPress>", visual_key_press)
     canvas.bind("<KeyRelease>", visual_key_release)
     visual_project_combo.bind("<<ComboboxSelected>>", visual_project_changed)
-    visual_action_source_combo.bind("<<ComboboxSelected>>", visual_action_source_changed)
+    visual_action_source_combo.bind(
+        "<<ComboboxSelected>>", visual_action_source_changed, add="+",
+    )
     screen_review_project_tree.bind(
         "<<TreeviewSelect>>", screen_review_selection_changed,
     )

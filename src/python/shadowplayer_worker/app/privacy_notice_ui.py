@@ -7,6 +7,9 @@ from __future__ import annotations
 
 from datetime import datetime
 
+from shadowplayer_worker.app import display_language as language
+from shadowplayer_worker.app import display_language_ui as language_ui
+
 try:
     from shadowplayer_worker.privacy.privacy_notice import (
         DEPENDENCY_LINKS, LEGAL_LINKS, PRODUCT_VERSION_LABEL,
@@ -21,6 +24,47 @@ except ImportError:
         build_disclosure_text,
         notice_dialog_geometry, scaled_font_size,
     )
+
+
+_DISPLAY_LANGUAGE_CODES = ("en-GB", "en-US", "zh-HK", "zh-TW", "zh-CN")
+
+
+def _localized_template(template, code, *values):
+    return language.text(template, code).format(*values)
+
+
+def _localized_disclosure_text(current_year, code=None):
+    selected_code = language.current() if code is None else code
+    source = build_disclosure_text(current_year)
+    rendered = []
+    identity = build_identity_label()
+    for line in source.splitlines(keepends=True):
+        content = line.rstrip("\r\n")
+        ending = line[len(content):]
+        if content.startswith("Notice version: "):
+            translated = _localized_template(
+                "Notice version: {0} · Last updated: {1}",
+                selected_code,
+                NOTICE_VERSION,
+                NOTICE_LAST_UPDATED,
+            )
+        elif content.startswith("Build: "):
+            translated = _localized_template("Build: {0}", selected_code, identity)
+        elif content.startswith(f"© {current_year} Kingsley."):
+            template = content.replace(
+                f"© {current_year} Kingsley.", "© {0} Kingsley.", 1,
+            )
+            translated = _localized_template(template, selected_code, current_year)
+        else:
+            translated = language.text(content, selected_code)
+        rendered.append(translated + ending)
+    return "".join(rendered)
+
+
+def _install_language_ui(window):
+    if getattr(window, "tk", None) is None:
+        return None
+    return language_ui.install(window)
 
 
 def _geometry(window, tk, width, height):
@@ -95,7 +139,11 @@ def run_startup_notice(tk, ttk, link_open):
 
     result = {"accepted": False, "remember": False}
     window = tk.Tk()
-    window.title(f"{PRODUCT_VERSION_LABEL} — Terms, privacy and data use")
+    language_controller = _install_language_ui(window)
+    selected_code = language.current()
+    window.title(_localized_template(
+        "{0} — Terms, privacy and data use", selected_code, PRODUCT_VERSION_LABEL,
+    ))
     _geometry(window, tk, window.winfo_screenwidth(), window.winfo_screenheight())
     window.configure(background="#0D0D0D")
     window.columnconfigure(0, weight=1)
@@ -105,19 +153,25 @@ def run_startup_notice(tk, ttk, link_open):
     header.columnconfigure(0, weight=1)
     ttk.Label(header, text=PRODUCT_VERSION_LABEL,
               font=("Segoe UI", 15, "bold")).grid(row=0, column=0, sticky="w")
-    ttk.Label(
+    version_label = ttk.Label(
         header,
-        text=f"Notice version {NOTICE_VERSION} · Last updated {NOTICE_LAST_UPDATED} · "
-             f"{build_identity_label()}",
+        text=_localized_template(
+            "Notice version {0} · Last updated {1} · {2}",
+            selected_code,
+            NOTICE_VERSION,
+            NOTICE_LAST_UPDATED,
+            build_identity_label(),
+        ),
         wraplength=900, justify="left",
-    ).grid(row=1, column=0, sticky="w", pady=(4, 0))
+    )
+    version_label.grid(row=1, column=0, sticky="w", pady=(4, 0))
     base_size = 11
     scale_state = [0]
     reader_font = tkfont.Font(window, family="Segoe UI", size=base_size)
     controls = _font_controls(header, ttk, reader_font, base_size, scale_state)
     controls.grid(row=0, column=1, rowspan=2, sticky="e", padx=(8, 0))
     reader = _text_area(
-        window, tk, ttk, build_disclosure_text(datetime.now().year), reader_font,
+        window, tk, ttk, _localized_disclosure_text(datetime.now().year, selected_code), reader_font,
         label="Offline notice — scroll to read",
     )
     _add_links(window, ttk, link_open)
@@ -126,6 +180,67 @@ def run_startup_notice(tk, ttk, link_open):
     remember = tk.BooleanVar(master=window, value=False)
     choices = ttk.Frame(window, padding=(12, 0, 12, 4))
     choices.grid(row=3, column=0, sticky="ew")
+    combobox_factory = getattr(ttk, "Combobox", None)
+    if combobox_factory is not None:
+        language_row = ttk.Frame(choices)
+        language_row.pack(anchor="w", fill="x", pady=(2, 2))
+        ttk.Label(language_row, text="Display language").pack(side="left", padx=(0, 6))
+        language_names = tuple(language.LANGUAGE_NAMES[code] for code in _DISPLAY_LANGUAGE_CODES)
+        code_by_name = dict(zip(language_names, _DISPLAY_LANGUAGE_CODES))
+        language_selector = combobox_factory(
+            language_row,
+            name="display_language",
+            state="readonly",
+            values=language_names,
+            width=28,
+        )
+        language_selector.pack(side="left", padx=(0, 8))
+        if selected_code in _DISPLAY_LANGUAGE_CODES:
+            language_selector.current(_DISPLAY_LANGUAGE_CODES.index(selected_code))
+        language_note = ttk.Label(
+            choices,
+            text=language.text(
+                "To remember this language, enable preference storage in Settings and select Save. "
+                "Otherwise, it applies only to this session.",
+                selected_code,
+            ),
+            wraplength=900,
+            justify="left",
+        )
+        language_note.pack(anchor="w", pady=(0, 4))
+
+        def change_display_language(_event=None):
+            nonlocal selected_code
+            code = code_by_name.get(language_selector.get())
+            if code is None:
+                return "break"
+            language.select(code)
+            selected_code = code
+            if language_controller is not None:
+                language_controller.refresh()
+            language_note.configure(text=language.text(
+                "To remember this language, enable preference storage in Settings and select Save. "
+                "Otherwise, it applies only to this session.",
+                selected_code,
+            ))
+            window.title(_localized_template(
+                "{0} — Terms, privacy and data use", selected_code, PRODUCT_VERSION_LABEL,
+            ))
+            version_label.configure(text=_localized_template(
+                "Notice version {0} · Last updated {1} · {2}",
+                selected_code,
+                NOTICE_VERSION,
+                NOTICE_LAST_UPDATED,
+                build_identity_label(),
+            ))
+            reader.configure(state="normal")
+            reader.delete("1.0", "end")
+            reader.insert("1.0", _localized_disclosure_text(datetime.now().year, selected_code))
+            reader.configure(state="disabled")
+            return "break"
+
+        language_selector.bind("<<ComboboxSelected>>", change_display_language)
+
     agree = ttk.Checkbutton(
         choices, text="I have read and agree to the linked terms and privacy notice",
         variable=consent, takefocus=True,
@@ -177,7 +292,13 @@ def open_about_dialog(parent, tk, ttk, link_open, revoke_callback):
     from tkinter import font as tkfont
 
     dialog = tk.Toplevel(parent)
-    dialog.title(f"{PRODUCT_VERSION_LABEL} — About, license and privacy")
+    language_controller = _install_language_ui(dialog)
+    if language_controller is not None:
+        dialog._display_language_controller = language_controller
+    selected_code = language.current()
+    dialog.title(_localized_template(
+        "{0} — About, license and privacy", selected_code, PRODUCT_VERSION_LABEL,
+    ))
     dialog.transient(parent)
     _geometry(dialog, tk, dialog.winfo_screenwidth(), dialog.winfo_screenheight())
     dialog.configure(background="#0D0D0D")
@@ -188,16 +309,25 @@ def open_about_dialog(parent, tk, ttk, link_open, revoke_callback):
     header.columnconfigure(0, weight=1)
     ttk.Label(header, text="About, license and privacy",
               font=("Segoe UI", 15, "bold")).grid(row=0, column=0, sticky="w")
-    ttk.Label(header,
-              text=f"{PRODUCT_VERSION_LABEL} · Notice version {NOTICE_VERSION} · "
-                   f"Last updated {NOTICE_LAST_UPDATED} · {build_identity_label()}",
-              wraplength=720, justify="left").grid(row=1, column=0, sticky="w", pady=(3, 0))
+    ttk.Label(
+        header,
+        text=_localized_template(
+            "{0} · Notice version {1} · Last updated {2} · {3}",
+            selected_code,
+            PRODUCT_VERSION_LABEL,
+            NOTICE_VERSION,
+            NOTICE_LAST_UPDATED,
+            build_identity_label(),
+        ),
+        wraplength=720,
+        justify="left",
+    ).grid(row=1, column=0, sticky="w", pady=(3, 0))
     base_size = 11
     reader_font = tkfont.Font(dialog, family="Segoe UI", size=base_size)
     controls = _font_controls(header, ttk, reader_font, base_size, [0])
     controls.grid(row=0, column=1, rowspan=2, sticky="e", padx=(8, 0))
     reader = _text_area(
-        dialog, tk, ttk, build_disclosure_text(datetime.now().year), reader_font,
+        dialog, tk, ttk, _localized_disclosure_text(datetime.now().year, selected_code), reader_font,
         label="About and local data practices — scroll to read",
     )
     _add_links(dialog, ttk, link_open)
@@ -214,12 +344,25 @@ def open_about_dialog(parent, tk, ttk, link_open, revoke_callback):
 
 def build_settings_data_summary(current_year: int) -> str:
     """Return settings text with current copyright year and local retention facts."""
-    body = build_disclosure_text(current_year)
+    selected_code = language.current()
+    body = _localized_disclosure_text(current_year, selected_code)
     return "\n\n".join((
-        "Home panel selection is session-only unless you separately enable preference storage.",
-        "The preference file stores only the selected panel and up to ten local ZIP paths, names, sample counts, and dates.",
-        f"Notice acceptance is a separate decision. The app stores only notice version {NOTICE_VERSION} when you explicitly choose to remember it.",
-        "Use ‘Withdraw notice acceptance and close app’ in About to invalidate that version. This does not delete projects or modify preference settings.",
+        language.text("Home panel selection is session-only unless you separately enable preference storage.", selected_code),
+        language.text(
+            "With preference storage enabled, the file can store your selected home panel, "
+            "the display language you save in Settings, and up to ten local ZIP paths, "
+            "names, sample counts, and dates.",
+            selected_code,
+        ),
+        _localized_template(
+            "Notice acceptance is a separate decision. The app stores only notice version {0} when you explicitly choose to remember it.",
+            selected_code,
+            NOTICE_VERSION,
+        ),
+        language.text(
+            "Use ‘Withdraw notice acceptance and close app’ in About to invalidate that version. This does not delete projects or modify preference settings.",
+            selected_code,
+        ),
         body,
     ))
 

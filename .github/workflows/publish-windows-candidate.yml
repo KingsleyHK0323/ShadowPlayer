@@ -107,6 +107,71 @@ jobs:
             return [pscustomobject]@{ Status = $status; Body = $bodyObject }
           }
 
+          function Get-ReleaseSnapshotSha256 {
+            param([Parameter(Mandatory)]$Release)
+            if ($null -eq $Release -or $null -eq $Release.id -or [Int64]$Release.id -le 0) { throw 'A legacy release identity is incomplete.' }
+            $assetRows = @(
+              $Release.assets | Sort-Object -Property { [Int64]$_.id } | ForEach-Object {
+                $asset = $_
+                if ($null -eq $asset -or [Int64]$asset.id -le 0 -or [string]::IsNullOrEmpty([string]$asset.name)) { throw 'A legacy release asset identity is incomplete.' }
+                [ordered]@{
+                  id = [Int64]$asset.id
+                  name = [string]$asset.name
+                  label = [string]$asset.label
+                  size = [Int64]$asset.size
+                  state = [string]$asset.state
+                  content_type = [string]$asset.content_type
+                  digest = [string]$asset.digest
+                  browser_download_url = [string]$asset.browser_download_url
+                }
+              }
+            )
+            $snapshot = [ordered]@{
+              id = [Int64]$Release.id
+              tag_name = [string]$Release.tag_name
+              target_commitish = [string]$Release.target_commitish
+              name = [string]$Release.name
+              body = [string]$Release.body
+              draft = [bool]$Release.draft
+              prerelease = [bool]$Release.prerelease
+              created_at = [string]$Release.created_at
+              published_at = [string]$Release.published_at
+              updated_at = [string]$Release.updated_at
+              author_login = [string]$Release.author.login
+              assets = $assetRows
+            }
+            $snapshotJson = ConvertTo-Json -InputObject $snapshot -Depth 8 -Compress
+            $snapshotBytes = [Text.UTF8Encoding]::new($false).GetBytes($snapshotJson)
+            return [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($snapshotBytes)).ToLowerInvariant()
+          }
+
+          function Assert-LegacyReleaseState {
+            param(
+              [string]$ExpectedSnapshotSha256 = '',
+              [long]$ExpectedLatestReleaseId = 480019534
+            )
+            $legacyTag = Invoke-GitHubApi -Path 'git/ref/tags/latest' -AllowedStatus @(200, 404)
+            $legacyByTag = Invoke-GitHubApi -Path 'releases/tags/latest' -AllowedStatus @(200, 404)
+            $legacyById = Invoke-GitHubApi -Path 'releases/480019534' -AllowedStatus @(200, 404)
+            $latestPointer = Invoke-GitHubApi -Path 'releases/latest' -AllowedStatus @(200, 404)
+            if ($legacyTag.Status -ne 200 -or $legacyByTag.Status -ne 200 -or $legacyById.Status -ne 200 -or $latestPointer.Status -ne 200) { throw 'The preserved legacy tag or release is missing.' }
+            if ($legacyTag.Body.ref -cne 'refs/tags/latest' -or $legacyTag.Body.object.type -cne 'commit' -or $legacyTag.Body.object.sha -cne 'e462416473fe76907f9c0396cea4919f0b682869') { throw 'The legacy latest tag no longer points to its protected commit.' }
+            if ([Int64]$legacyByTag.Body.id -ne 480019534 -or [Int64]$legacyById.Body.id -ne 480019534 -or [Int64]$latestPointer.Body.id -ne $ExpectedLatestReleaseId) { throw 'The legacy release ID or latest-release pointer is unexpected.' }
+            if ($legacyByTag.Body.tag_name -cne 'latest' -or $legacyByTag.Body.name -cne 'Error Version 0.0.1 Public Beta') { throw 'The preserved legacy release title or tag changed.' }
+            $byTagSha256 = Get-ReleaseSnapshotSha256 -Release $legacyByTag.Body
+            $byIdSha256 = Get-ReleaseSnapshotSha256 -Release $legacyById.Body
+            if ($byTagSha256 -cne $byIdSha256) { throw 'Legacy release metadata differs between its tag and ID endpoints.' }
+            if (-not [string]::IsNullOrEmpty($ExpectedSnapshotSha256) -and $byTagSha256 -cne $ExpectedSnapshotSha256) { throw 'The legacy release metadata or status changed during publication.' }
+            return $byTagSha256
+          }
+
+          function Assert-TagAndReleaseAbsent {
+            param([Parameter(Mandatory)][ValidateSet('0.0.1', 'v1.0.0')][string]$Version)
+            $tagResponse = Invoke-GitHubApi -Path ('git/ref/tags/' + $Version) -AllowedStatus @(200, 404)
+            $releaseResponse = Invoke-GitHubApi -Path ('releases/tags/' + $Version) -AllowedStatus @(200, 404)
+            if ($tagResponse.Status -ne 404 -or $releaseResponse.Status -ne 404) { throw 'A protected or new version tag/release already exists.' }
+          }
+
           function Assert-SourcePushWorkflowEvidence {
             param(
               [Parameter(Mandatory)][string]$SourceSha,
@@ -255,11 +320,9 @@ jobs:
           $downloadPath = Join-Path $env:RUNNER_TEMP 'shadowplayer-release-artifact'
           if (Test-Path -LiteralPath $downloadPath) { throw 'The artifact extraction directory must be new.' }
 
-          $latestTag = Invoke-GitHubApi -Path 'git/ref/tags/latest' -AllowedStatus @(200, 404)
-          $latestByTag = Invoke-GitHubApi -Path 'releases/tags/latest' -AllowedStatus @(200, 404)
-          $latestRelease = Invoke-GitHubApi -Path 'releases/latest' -AllowedStatus @(200, 404)
-          $oldRelease = Invoke-GitHubApi -Path 'releases/tags/0.0.1' -AllowedStatus @(200, 404)
-          if ($latestTag.Status -ne 404 -or $latestByTag.Status -ne 404 -or $latestRelease.Status -ne 404 -or $oldRelease.Status -ne 404) { throw 'Existing latest or 0.0.1 release state blocks publication.' }
+          $legacyReleaseSha256 = Assert-LegacyReleaseState
+          Assert-TagAndReleaseAbsent -Version '0.0.1'
+          Assert-TagAndReleaseAbsent -Version 'v1.0.0'
           $currentRef = Invoke-GitHubApi -Path 'git/ref/heads/Source_Code'
           if ($currentRef.Body.object.sha -cne $env:EXPECTED_SHA) { throw 'Source_Code advanced beyond the verified build commit.' }
 
@@ -268,6 +331,7 @@ jobs:
           "build_run_id=$buildRunId" >> $env:GITHUB_OUTPUT
           "build_attempt=$buildAttempt" >> $env:GITHUB_OUTPUT
           "source_sha=$($env:EXPECTED_SHA)" >> $env:GITHUB_OUTPUT
+          "legacy_release_sha256=$legacyReleaseSha256" >> $env:GITHUB_OUTPUT
           "msi_sha256=$msiSha256" >> $env:GITHUB_OUTPUT
           "setup_sha256=$setupSha256" >> $env:GITHUB_OUTPUT
 
@@ -316,7 +380,7 @@ jobs:
           "msi_size=$((Get-Item -LiteralPath $msiPath).Length)" >> $env:GITHUB_OUTPUT
           "setup_size=$((Get-Item -LiteralPath $setupPath).Length)" >> $env:GITHUB_OUTPUT
 
-      - name: Create the one-time latest tag and publish the exact verified files
+      - name: Create the one-time v1.0.0 tag and publish the exact verified files
         id: publish
         shell: pwsh
         env:
@@ -328,6 +392,7 @@ jobs:
           ARTIFACT_NAME: ${{ steps.preflight.outputs.artifact_name }}
           MSI_SHA256: ${{ steps.preflight.outputs.msi_sha256 }}
           SETUP_SHA256: ${{ steps.preflight.outputs.setup_sha256 }}
+          LEGACY_RELEASE_SHA256: ${{ steps.preflight.outputs.legacy_release_sha256 }}
           ARTIFACT_DIRECTORY: ${{ runner.temp }}/shadowplayer-release-artifact
         run: |
           $ErrorActionPreference = 'Stop'
@@ -340,15 +405,15 @@ jobs:
             'X-GitHub-Api-Version' = '2022-11-28'
             'User-Agent' = 'ShadowPlayer-Windows-Beta-Publisher'
           }
-          if ($env:GITHUB_REPOSITORY -cne $repository -or $env:GITHUB_REF -cne 'refs/heads/Source_Code' -or $env:GITHUB_EVENT_NAME -cne 'workflow_dispatch') { throw 'Publishing is restricted to the official Source_Code manual dispatch.' }
-          if ($env:GITHUB_ACTOR -cne 'KingsleyHK0323' -or $env:GITHUB_TRIGGERING_ACTOR -cne 'KingsleyHK0323' -or $env:GITHUB_RUN_ATTEMPT -cne '1') { throw 'Publisher identity or attempt is not authorized.' }
-          if ($env:SOURCE_SHA -cnotmatch '\A[0-9a-f]{40}\z' -or $env:MSI_SHA256 -cnotmatch '\A[0-9a-f]{64}\z' -or $env:SETUP_SHA256 -cnotmatch '\A[0-9a-f]{64}\z') { throw 'Verified source or artifact outputs are malformed.' }
+          if ($env:GITHUB_REPOSITORY -cne $repository -or $env:GITHUB_REF -cne 'refs/heads/Source_Code' -or $env:GITHUB_EVENT_NAME -cne 'workflow_dispatch') { throw 'Source_Code dispatch required.' }
+          if ($env:GITHUB_ACTOR -cne 'KingsleyHK0323' -or $env:GITHUB_TRIGGERING_ACTOR -cne 'KingsleyHK0323' -or $env:GITHUB_RUN_ATTEMPT -cne '1') { throw 'Publisher/attempt unauthorized.' }
+          if ($env:SOURCE_SHA -cnotmatch '\A[0-9a-f]{40}\z' -or $env:MSI_SHA256 -cnotmatch '\A[0-9a-f]{64}\z' -or $env:SETUP_SHA256 -cnotmatch '\A[0-9a-f]{64}\z' -or $env:LEGACY_RELEASE_SHA256 -cnotmatch '\A[0-9a-f]{64}\z') { throw 'Source/artifact/release invalid.' }
           $msiPath = Join-Path $env:ARTIFACT_DIRECTORY 'ShadowPlayer_1.0.0_x64_en-US.msi'
           $setupPath = Join-Path $env:ARTIFACT_DIRECTORY 'ShadowPlayer_1.0.0_x64-setup.exe'
           $sumsPath = Join-Path $env:ARTIFACT_DIRECTORY 'SHA256SUMS.txt'
           $msiHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $msiPath).Hash.ToLowerInvariant()
           $setupHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $setupPath).Hash.ToLowerInvariant()
-          if ($msiHash -cne $env:MSI_SHA256 -or $setupHash -cne $env:SETUP_SHA256) { throw 'Artifact bytes changed after their initial verification.' }
+          if ($msiHash -cne $env:MSI_SHA256 -or $setupHash -cne $env:SETUP_SHA256) { throw 'Artifact changed after check.' }
 
           function Invoke-GitHubApi {
             param(
@@ -368,16 +433,81 @@ jobs:
               ErrorAction = 'Stop'
             }
             if ($Method -ceq 'POST') {
-              if ([string]::IsNullOrEmpty($Body)) { throw 'A JSON body is required for POST requests.' }
+              if ([string]::IsNullOrEmpty($Body)) { throw 'POST requires JSON.' }
               $request.Body = $Body
               $request.ContentType = 'application/json'
             } elseif ($PSBoundParameters.ContainsKey('Body')) {
-              throw 'GET requests cannot include a request body.'
+              throw 'GET body forbidden.'
             }
             $bodyObject = Invoke-RestMethod @request
             $status = [int]$httpStatus
             if ($status -notin $AllowedStatus) { throw "GitHub API returned HTTP $status during final publication checks." }
             return [pscustomobject]@{ Status = $status; Body = $bodyObject }
+          }
+
+          function Get-ReleaseSnapshotSha256 {
+            param([Parameter(Mandatory)]$Release)
+            if ($null -eq $Release -or $null -eq $Release.id -or [Int64]$Release.id -le 0) { throw 'Legacy release ID incomplete.' }
+            $assetRows = @(
+              $Release.assets | Sort-Object -Property { [Int64]$_.id } | ForEach-Object {
+                $asset = $_
+                if ($null -eq $asset -or [Int64]$asset.id -le 0 -or [string]::IsNullOrEmpty([string]$asset.name)) { throw 'Legacy asset ID incomplete.' }
+                [ordered]@{
+                  id = [Int64]$asset.id
+                  name = [string]$asset.name
+                  label = [string]$asset.label
+                  size = [Int64]$asset.size
+                  state = [string]$asset.state
+                  content_type = [string]$asset.content_type
+                  digest = [string]$asset.digest
+                  browser_download_url = [string]$asset.browser_download_url
+                }
+              }
+            )
+            $snapshot = [ordered]@{
+              id = [Int64]$Release.id
+              tag_name = [string]$Release.tag_name
+              target_commitish = [string]$Release.target_commitish
+              name = [string]$Release.name
+              body = [string]$Release.body
+              draft = [bool]$Release.draft
+              prerelease = [bool]$Release.prerelease
+              created_at = [string]$Release.created_at
+              published_at = [string]$Release.published_at
+              updated_at = [string]$Release.updated_at
+              author_login = [string]$Release.author.login
+              assets = $assetRows
+            }
+            $snapshotJson = ConvertTo-Json -InputObject $snapshot -Depth 8 -Compress
+            $snapshotBytes = [Text.UTF8Encoding]::new($false).GetBytes($snapshotJson)
+            return [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($snapshotBytes)).ToLowerInvariant()
+          }
+
+          function Assert-LegacyReleaseState {
+            param(
+              [string]$ExpectedSnapshotSha256 = '',
+              [long]$ExpectedLatestReleaseId = 480019534
+            )
+            $legacyTag = Invoke-GitHubApi -Path 'git/ref/tags/latest' -AllowedStatus @(200, 404)
+            $legacyByTag = Invoke-GitHubApi -Path 'releases/tags/latest' -AllowedStatus @(200, 404)
+            $legacyById = Invoke-GitHubApi -Path 'releases/480019534' -AllowedStatus @(200, 404)
+            $latestPointer = Invoke-GitHubApi -Path 'releases/latest' -AllowedStatus @(200, 404)
+            if ($legacyTag.Status -ne 200 -or $legacyByTag.Status -ne 200 -or $legacyById.Status -ne 200 -or $latestPointer.Status -ne 200) { throw 'Legacy tag/release missing.' }
+            if ($legacyTag.Body.ref -cne 'refs/tags/latest' -or $legacyTag.Body.object.type -cne 'commit' -or $legacyTag.Body.object.sha -cne 'e462416473fe76907f9c0396cea4919f0b682869') { throw 'Protected latest tag changed.' }
+            if ([Int64]$legacyByTag.Body.id -ne 480019534 -or [Int64]$legacyById.Body.id -ne 480019534 -or [Int64]$latestPointer.Body.id -ne $ExpectedLatestReleaseId) { throw 'Legacy ID/latest pointer mismatch.' }
+            if ($legacyByTag.Body.tag_name -cne 'latest' -or $legacyByTag.Body.name -cne 'Error Version 0.0.1 Public Beta') { throw 'Legacy title/tag changed.' }
+            $byTagSha256 = Get-ReleaseSnapshotSha256 -Release $legacyByTag.Body
+            $byIdSha256 = Get-ReleaseSnapshotSha256 -Release $legacyById.Body
+            if ($byTagSha256 -cne $byIdSha256) { throw 'Legacy tag/release mismatch.' }
+            if (-not [string]::IsNullOrEmpty($ExpectedSnapshotSha256) -and $byTagSha256 -cne $ExpectedSnapshotSha256) { throw 'Legacy release changed mid-publish.' }
+            return $byTagSha256
+          }
+
+          function Assert-TagAndReleaseAbsent {
+            param([Parameter(Mandatory)][ValidateSet('0.0.1', 'v1.0.0')][string]$Version)
+            $tagResponse = Invoke-GitHubApi -Path ('git/ref/tags/' + $Version) -AllowedStatus @(200, 404)
+            $releaseResponse = Invoke-GitHubApi -Path ('releases/tags/' + $Version) -AllowedStatus @(200, 404)
+            if ($tagResponse.Status -ne 404 -or $releaseResponse.Status -ne 404) { throw 'Protected/new tag or release exists.' }
           }
 
           function Assert-SourcePushWorkflowEvidence {
@@ -395,11 +525,11 @@ jobs:
               $definitionResponse = Invoke-GitHubApi -Path ('actions/workflows/' + [Uri]::EscapeDataString($workflowFile))
               $definition = $definitionResponse.Body
               if ($definition.path -cne $workflowPath -or $definition.state -cne 'active' -or [Int64]$definition.id -le 0) {
-                throw 'A required Source_Code workflow definition is missing, inactive or unexpected.'
+                throw 'Source workflow unavailable/invalid.'
               }
               $workflowId = [Int64]$definition.id
               foreach ($knownWorkflowId in $workflowIdsByFile.Values) {
-                if ([Int64]$knownWorkflowId -eq $workflowId) { throw 'Required workflow IDs are not unique.' }
+                if ([Int64]$knownWorkflowId -eq $workflowId) { throw 'Workflow IDs not unique.' }
               }
               $workflowIdsByFile[$workflowFile] = $workflowId
               $workflowIdKey = $workflowId.ToString([Globalization.CultureInfo]::InvariantCulture)
@@ -407,20 +537,20 @@ jobs:
             }
             $windowsBetaWorkflowId = [Int64]$workflowIdsByFile['windows-beta.yml']
             if ($WindowsBuildWorkflowId -ne $windowsBetaWorkflowId -or $WindowsBuildRunId -le 0 -or $WindowsBuildAttempt -lt 1) {
-              throw 'The verified Windows build identity or attempt is invalid.'
+              throw 'Build ID/attempt invalid.'
             }
 
             $encodedSourceSha = [Uri]::EscapeDataString($SourceSha)
             $firstPagePath = ('actions/runs?head_sha={0}&branch=Source_Code&event=push&per_page=100&page=1' -f $encodedSourceSha)
             $firstPageResponse = Invoke-GitHubApi -Path $firstPagePath
             $firstPageEnvelope = $firstPageResponse.Body
-            if ($null -eq $firstPageEnvelope -or $null -eq $firstPageEnvelope.total_count) { throw 'The Source_Code push-run response is incomplete.' }
+            if ($null -eq $firstPageEnvelope -or $null -eq $firstPageEnvelope.total_count) { throw 'Source push response incomplete.' }
             $expectedRunTotal = [Int64]$firstPageEnvelope.total_count
             if ($expectedRunTotal -lt $workflowFiles.Count -or $expectedRunTotal -gt 1000) {
-              throw 'The complete Source_Code push-run result cannot be verified within the API pagination limit.'
+              throw 'Push-run page limit exceeded.'
             }
             $pageCount = [int][Math]::Ceiling($expectedRunTotal / 100.0)
-            if ($pageCount -lt 1 -or $pageCount -gt 10) { throw 'Source_Code push-run pagination exceeds the supported limit.' }
+            if ($pageCount -lt 1 -or $pageCount -gt 10) { throw 'Push pagination limit exceeded.' }
 
             $allPushRuns = [Collections.Generic.List[object]]::new()
             $seenRunIds = @{}
@@ -434,25 +564,25 @@ jobs:
               }
               $pageEnvelope = $pageResponse.Body
               if ($null -eq $pageEnvelope -or [Int64]$pageEnvelope.total_count -ne $expectedRunTotal) {
-                throw 'Source_Code push-run pagination changed or returned an incomplete result.'
+                throw 'Push pagination changed/incomplete.'
               }
               $pageRuns = @($pageEnvelope.workflow_runs)
               $remainingRuns = $expectedRunTotal - ([Int64]($pageNumber - 1) * 100)
               if ($remainingRuns -gt 100) { $expectedPageCount = 100 } else { $expectedPageCount = [int]$remainingRuns }
-              if ($pageRuns.Count -ne $expectedPageCount) { throw 'A Source_Code push-run page is incomplete.' }
+              if ($pageRuns.Count -ne $expectedPageCount) { throw 'Push-run page incomplete.' }
               foreach ($workflowRun in $pageRuns) {
-                if ($null -eq $workflowRun) { throw 'A Source_Code push-run entry is empty.' }
+                if ($null -eq $workflowRun) { throw 'Push-run entry empty.' }
                 $runId = [Int64]$workflowRun.id
-                if ($runId -le 0) { throw 'A Source_Code push-run ID is invalid.' }
+                if ($runId -le 0) { throw 'Push-run ID invalid.' }
                 $runIdKey = $runId.ToString([Globalization.CultureInfo]::InvariantCulture)
-                if ($seenRunIds.ContainsKey($runIdKey)) { throw 'Source_Code push-run pagination returned a duplicate run.' }
+                if ($seenRunIds.ContainsKey($runIdKey)) { throw 'Duplicate push-run ID.' }
                 $seenRunIds[$runIdKey] = $true
                 if ($workflowRun.repository.full_name -cne $repository -or $workflowRun.head_repository.full_name -cne $repository -or
                     $workflowRun.event -cne 'push' -or $workflowRun.head_branch -cne 'Source_Code' -or $workflowRun.head_sha -cne $SourceSha) {
-                  throw 'A push run does not match the official Source_Code commit.'
+                  throw 'Push-run commit mismatch.'
                 }
                 if ($workflowRun.status -cne 'completed' -or $workflowRun.conclusion -cne 'success' -or [int]$workflowRun.run_attempt -lt 1) {
-                  throw 'A push workflow for this Source_Code commit is incomplete or unsuccessful.'
+                  throw 'Push workflow failed/incomplete.'
                 }
                 $runWorkflowId = [Int64]$workflowRun.workflow_id
                 $runWorkflowIdKey = $runWorkflowId.ToString([Globalization.CultureInfo]::InvariantCulture)
@@ -461,7 +591,7 @@ jobs:
                 }
                 if ($runId -eq $WindowsBuildRunId) {
                   if ($runWorkflowId -ne $windowsBetaWorkflowId -or [int]$workflowRun.run_attempt -ne $WindowsBuildAttempt) {
-                    throw 'The Windows build run or attempt differs from the verified artifact source.'
+                    throw 'Build run/attempt differs from artifact.'
                   }
                   $verifiedWindowsRunCount++
                 }
@@ -469,46 +599,44 @@ jobs:
               }
             }
             if ($allPushRuns.Count -ne $expectedRunTotal -or $seenRunIds.Count -ne $expectedRunTotal) {
-              throw 'The complete Source_Code push-run result could not be retrieved.'
+              throw 'Source push results unavailable.'
             }
             foreach ($workflowFile in $workflowFiles) {
               $workflowIdKey = ([Int64]$workflowIdsByFile[$workflowFile]).ToString([Globalization.CultureInfo]::InvariantCulture)
               if ([int]$requiredRunCounts[$workflowIdKey] -lt 1) {
-                throw 'A required Source_Code push workflow has no successful run for this commit.'
+                throw 'Required push run missing.'
               }
             }
-            if ($verifiedWindowsRunCount -ne 1) { throw 'The specified Windows build run and attempt were not found exactly once.' }
+            if ($verifiedWindowsRunCount -ne 1) { throw 'Build run/attempt missing or duplicated.' }
           }
 
           $sourceRef = Invoke-GitHubApi -Path 'git/ref/heads/Source_Code'
-          if ($sourceRef.Body.object.sha -cne $env:SOURCE_SHA) { throw 'Source_Code advanced; publication is blocked.' }
+          if ($sourceRef.Body.object.sha -cne $env:SOURCE_SHA) { throw 'Source advanced; publish blocked.' }
           $buildRun = (Invoke-GitHubApi -Path "actions/runs/$env:BUILD_RUN_ID").Body
-          if ($buildRun.repository.full_name -cne $repository -or $buildRun.head_repository.full_name -cne $repository -or [Int64]$buildRun.workflow_id -le 0) { throw 'The verified build run metadata is no longer valid.' }
-          if ($buildRun.event -cne 'push' -or $buildRun.head_branch -cne 'Source_Code' -or $buildRun.head_sha -cne $env:SOURCE_SHA -or $buildRun.status -cne 'completed' -or $buildRun.conclusion -cne 'success' -or [int]$buildRun.run_attempt -ne [int]$env:BUILD_ATTEMPT) { throw 'The successful build run no longer matches the verified source attempt.' }
+          if ($buildRun.repository.full_name -cne $repository -or $buildRun.head_repository.full_name -cne $repository -or [Int64]$buildRun.workflow_id -le 0) { throw 'Build metadata invalid.' }
+          if ($buildRun.event -cne 'push' -or $buildRun.head_branch -cne 'Source_Code' -or $buildRun.head_sha -cne $env:SOURCE_SHA -or $buildRun.status -cne 'completed' -or $buildRun.conclusion -cne 'success' -or [int]$buildRun.run_attempt -ne [int]$env:BUILD_ATTEMPT) { throw 'Build differs from source attempt.' }
           $jobs = @((Invoke-GitHubApi -Path "actions/runs/$env:BUILD_RUN_ID/jobs?per_page=100").Body.jobs)
-          if ($jobs.Count -ne 3 -or @($jobs | Where-Object { $_.status -cne 'completed' -or $_.conclusion -cne 'success' }).Count -ne 0) { throw 'Build and both installer verification jobs must still be successful.' }
+          if ($jobs.Count -ne 3 -or @($jobs | Where-Object { $_.status -cne 'completed' -or $_.conclusion -cne 'success' }).Count -ne 0) { throw 'Build and installer checks must pass.' }
           $artifacts = (Invoke-GitHubApi -Path "actions/runs/$env:BUILD_RUN_ID/artifacts?per_page=100").Body
           $verifiedArtifact = @($artifacts.artifacts | Where-Object { [Int64]$_.id -eq [Int64]$env:ARTIFACT_ID -and $_.name -ceq $env:ARTIFACT_NAME })
-          if ($verifiedArtifact.Count -ne 1) { throw 'The immutable artifact ID or name is missing.' }
-          if ($verifiedArtifact[0].expired -or [Int64]$verifiedArtifact[0].workflow_run.id -ne [Int64]$env:BUILD_RUN_ID -or $verifiedArtifact[0].workflow_run.head_branch -cne 'Source_Code' -or $verifiedArtifact[0].workflow_run.head_sha -cne $env:SOURCE_SHA) { throw 'The immutable artifact identity or source commit changed.' }
+          if ($verifiedArtifact.Count -ne 1) { throw 'Artifact ID/name missing.' }
+          if ($verifiedArtifact[0].expired -or [Int64]$verifiedArtifact[0].workflow_run.id -ne [Int64]$env:BUILD_RUN_ID -or $verifiedArtifact[0].workflow_run.head_branch -cne 'Source_Code' -or $verifiedArtifact[0].workflow_run.head_sha -cne $env:SOURCE_SHA) { throw 'Artifact identity/commit changed.' }
 
-          $latestTag = Invoke-GitHubApi -Path 'git/ref/tags/latest' -AllowedStatus @(200, 404)
-          $latestByTag = Invoke-GitHubApi -Path 'releases/tags/latest' -AllowedStatus @(200, 404)
-          $latestRelease = Invoke-GitHubApi -Path 'releases/latest' -AllowedStatus @(200, 404)
-          $oldRelease = Invoke-GitHubApi -Path 'releases/tags/0.0.1' -AllowedStatus @(200, 404)
-          if ($latestTag.Status -ne 404 -or $latestByTag.Status -ne 404 -or $latestRelease.Status -ne 404 -or $oldRelease.Status -ne 404) { throw 'A latest or 0.0.1 tag/release now exists; no publication was attempted.' }
+          [void](Assert-LegacyReleaseState -ExpectedSnapshotSha256 $env:LEGACY_RELEASE_SHA256)
+          Assert-TagAndReleaseAbsent -Version '0.0.1'
+          Assert-TagAndReleaseAbsent -Version 'v1.0.0'
 
           $instructionsPath = Join-Path $env:GITHUB_WORKSPACE 'packaging/windows/beta/ReleaseInstructions.md'
-          if (-not (Test-Path -LiteralPath $instructionsPath -PathType Leaf)) { throw 'The reviewed ReleaseInstructions.md is missing.' }
+          if (-not (Test-Path -LiteralPath $instructionsPath -PathType Leaf)) { throw 'Release instructions missing.' }
           $instructionItem = Get-Item -LiteralPath $instructionsPath -Force
-          if (($instructionItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or $instructionItem.Length -le 0) { throw 'Release instructions must be a non-empty regular file.' }
+          if (($instructionItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or $instructionItem.Length -le 0) { throw 'Release instructions not a regular file.' }
           $instructionBytes = [IO.File]::ReadAllBytes($instructionsPath)
-          if ($instructionBytes.Length -ge 3 -and $instructionBytes[0] -eq 0xEF -and $instructionBytes[1] -eq 0xBB -and $instructionBytes[2] -eq 0xBF) { throw 'Release instructions must be UTF-8 without a byte-order mark.' }
+          if ($instructionBytes.Length -ge 3 -and $instructionBytes[0] -eq 0xEF -and $instructionBytes[1] -eq 0xBB -and $instructionBytes[2] -eq 0xBF) { throw 'Release instructions must be UTF-8 without BOM.' }
           $instructionText = [Text.UTF8Encoding]::new($false, $true).GetString($instructionBytes)
-          if ([string]::IsNullOrWhiteSpace($instructionText) -or $instructionText -match '(?im)^\s*(TODO|TBD|DRAFT)\b|<\s*(SOURCE_SHA|MSI_SHA256|SETUP_SHA256)\s*>|\{\{') { throw 'Release instructions are empty or contain an unresolved placeholder.' }
+          if ([string]::IsNullOrWhiteSpace($instructionText) -or $instructionText -match '(?im)^\s*(TODO|TBD|DRAFT)\b|<\s*(SOURCE_SHA|MSI_SHA256|SETUP_SHA256)\s*>|\{\{') { throw 'Release instructions empty/unresolved.' }
           $lf = [string][char]10
           $notesPath = Join-Path $env:RUNNER_TEMP 'ShadowPlayer_1.0.0_Public_Beta_Release_Notes.md'
-          if (Test-Path -LiteralPath $notesPath) { throw 'The temporary release notes path must be new.' }
+          if (Test-Path -LiteralPath $notesPath) { throw 'Release notes path must be new.' }
           $notesSuffix = @(
             '## Verified build metadata',
             "- Source commit: $env:SOURCE_SHA",
@@ -524,45 +652,56 @@ jobs:
           $notesStream = [IO.File]::Open($notesPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
           try { $notesStream.Write($notesBytes, 0, $notesBytes.Length) } finally { $notesStream.Dispose() }
 
-          $secondSourceRef = Invoke-GitHubApi -Path 'git/ref/heads/Source_Code'
-          if ($secondSourceRef.Body.object.sha -cne $env:SOURCE_SHA) { throw 'Source_Code changed immediately before tag creation.' }
-          $secondOldRelease = Invoke-GitHubApi -Path 'releases/tags/0.0.1' -AllowedStatus @(200, 404)
-          $secondLatestRelease = Invoke-GitHubApi -Path 'releases/tags/latest' -AllowedStatus @(200, 404)
-          $secondLatestPointer = Invoke-GitHubApi -Path 'releases/latest' -AllowedStatus @(200, 404)
-          $secondLatestTag = Invoke-GitHubApi -Path 'git/ref/tags/latest' -AllowedStatus @(200, 404)
-          if ($secondOldRelease.Status -ne 404 -or $secondLatestRelease.Status -ne 404 -or $secondLatestPointer.Status -ne 404 -or $secondLatestTag.Status -ne 404) { throw 'The release/tag state changed during final pre-publication checks.' }
-
+          $tagBody = @{ ref = 'refs/tags/v1.0.0'; sha = $env:SOURCE_SHA } | ConvertTo-Json -Compress
           Assert-SourcePushWorkflowEvidence -SourceSha $env:SOURCE_SHA -WindowsBuildRunId ([Int64]$env:BUILD_RUN_ID) -WindowsBuildAttempt ([int]$env:BUILD_ATTEMPT) -WindowsBuildWorkflowId ([Int64]$buildRun.workflow_id)
-          $tagBody = @{ ref = 'refs/tags/latest'; sha = $env:SOURCE_SHA } | ConvertTo-Json -Compress
+
+          $ghCommand = Get-Command gh -CommandType Application -ErrorAction Stop
+          if ($ghCommand.CommandType -ne [System.Management.Automation.CommandTypes]::Application -or [string]::IsNullOrWhiteSpace($ghCommand.Source)) { throw 'GitHub CLI unavailable.' }
+          $ghVersionOutput = @(& $ghCommand.Source --version 2>&1)
+          $ghVersionExitCode = $LASTEXITCODE
+          if ($ghVersionExitCode -ne 0 -or $ghVersionOutput.Count -lt 1 -or [string]::IsNullOrWhiteSpace([string]$ghVersionOutput[0])) { throw 'GitHub CLI version check failed.' }
+
+          [void](Assert-LegacyReleaseState -ExpectedSnapshotSha256 $env:LEGACY_RELEASE_SHA256)
+          Assert-TagAndReleaseAbsent -Version '0.0.1'
+          Assert-TagAndReleaseAbsent -Version 'v1.0.0'
+
+          $secondSourceRef = Invoke-GitHubApi -Path 'git/ref/heads/Source_Code'
+          if ($secondSourceRef.Body.object.sha -cne $env:SOURCE_SHA) { throw 'Source changed before tag.' }
           $createdTag = Invoke-GitHubApi -Path 'git/refs' -Method POST -Body $tagBody -AllowedStatus @(201)
-          if ($createdTag.Body.ref -cne 'refs/tags/latest' -or $createdTag.Body.object.sha -cne $env:SOURCE_SHA -or $createdTag.Body.object.type -cne 'commit') { throw 'The newly created latest tag does not point directly to the verified source commit.' }
+          if ($createdTag.Body.ref -cne 'refs/tags/v1.0.0' -or $createdTag.Body.object.sha -cne $env:SOURCE_SHA -or $createdTag.Body.object.type -cne 'commit') { throw 'New tag target mismatch.' }
 
-          $tagRef = Invoke-GitHubApi -Path 'git/ref/tags/latest'
-          if ($tagRef.Body.object.type -cne 'commit' -or $tagRef.Body.object.sha -cne $env:SOURCE_SHA) { throw 'The latest tag read-back does not match the verified source commit.' }
+          $tagRef = Invoke-GitHubApi -Path 'git/ref/tags/v1.0.0'
+          if ($tagRef.Body.object.type -cne 'commit' -or $tagRef.Body.object.sha -cne $env:SOURCE_SHA) { throw 'Tag read-back mismatch.' }
           $postTagSourceRef = Invoke-GitHubApi -Path 'git/ref/heads/Source_Code'
-          $postTagOldRelease = Invoke-GitHubApi -Path 'releases/tags/0.0.1' -AllowedStatus @(200, 404)
-          $postTagLatestRelease = Invoke-GitHubApi -Path 'releases/tags/latest' -AllowedStatus @(200, 404)
-          if ($postTagSourceRef.Body.object.sha -cne $env:SOURCE_SHA -or $postTagOldRelease.Status -ne 404 -or $postTagLatestRelease.Status -ne 404) { throw 'A publication precondition changed after tag creation; the workflow will not retry.' }
+          if ($postTagSourceRef.Body.object.sha -cne $env:SOURCE_SHA) { throw 'Source changed after tag; no retry.' }
+          [void](Assert-LegacyReleaseState -ExpectedSnapshotSha256 $env:LEGACY_RELEASE_SHA256)
+          Assert-TagAndReleaseAbsent -Version '0.0.1'
+          $postTagRelease = Invoke-GitHubApi -Path 'releases/tags/v1.0.0' -AllowedStatus @(200, 404)
+          if ($postTagRelease.Status -ne 404) { throw 'Release appeared before tag creation.' }
 
-          & gh release create latest --verify-tag --latest --title 'ShadowPlayer 1.0.0 Public Beta' --notes-file $notesPath --repo $repository $msiPath $setupPath $sumsPath
+          & gh release create v1.0.0 --verify-tag --latest --title 'ShadowPlayer 1.0.0 Public Beta' --notes-file $notesPath --repo $repository $msiPath $setupPath $sumsPath
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          $release = (Invoke-GitHubApi -Path 'releases/tags/latest').Body
-          $latestReleaseReadBack = (Invoke-GitHubApi -Path 'releases/latest').Body
-          $finalTag = (Invoke-GitHubApi -Path 'git/ref/tags/latest').Body
-          $finalOldRelease = Invoke-GitHubApi -Path 'releases/tags/0.0.1' -AllowedStatus @(200, 404)
-          if ($finalOldRelease.Status -ne 404 -or $release.tag_name -cne 'latest' -or $release.name -cne 'ShadowPlayer 1.0.0 Public Beta' -or $release.draft -or $release.prerelease) { throw 'Published release metadata does not match the public beta contract.' }
-          if ([Int64]$latestReleaseReadBack.id -ne [Int64]$release.id -or $finalTag.object.type -cne 'commit' -or $finalTag.object.sha -cne $env:SOURCE_SHA) { throw 'Latest release or tag read-back does not match the verified publication.' }
-          if (-not $release.body.Contains($env:SOURCE_SHA) -or -not $release.body.Contains($msiHash) -or -not $release.body.Contains($setupHash) -or -not $release.body.Contains('ShadowPlayer_1.0.0_x64_en-US.msi') -or -not $release.body.Contains('ShadowPlayer_1.0.0_x64-setup.exe')) { throw 'Published release notes do not contain the verified source and asset metadata.' }
+          $publishedReleaseResponse = Invoke-GitHubApi -Path 'releases/tags/v1.0.0' -AllowedStatus @(200, 404)
+          $latestReleaseReadBack = Invoke-GitHubApi -Path 'releases/latest' -AllowedStatus @(200, 404)
+          $finalTagResponse = Invoke-GitHubApi -Path 'git/ref/tags/v1.0.0' -AllowedStatus @(200, 404)
+          if ($publishedReleaseResponse.Status -ne 200 -or $latestReleaseReadBack.Status -ne 200 -or $finalTagResponse.Status -ne 200) { throw 'New release/latest/tag missing.' }
+          $release = $publishedReleaseResponse.Body
+          $finalTag = $finalTagResponse.Body
+          if ([Int64]$release.id -le 0 -or [Int64]$release.id -eq 480019534 -or $release.tag_name -cne 'v1.0.0' -or $release.name -cne 'ShadowPlayer 1.0.0 Public Beta' -or $release.draft -or $release.prerelease) { throw 'Release violates beta contract.' }
+          if ([Int64]$latestReleaseReadBack.Body.id -ne [Int64]$release.id -or $finalTag.object.type -cne 'commit' -or $finalTag.object.sha -cne $env:SOURCE_SHA) { throw 'Release pointer/tag read-back mismatch.' }
+          [void](Assert-LegacyReleaseState -ExpectedSnapshotSha256 $env:LEGACY_RELEASE_SHA256 -ExpectedLatestReleaseId ([Int64]$release.id))
+          Assert-TagAndReleaseAbsent -Version '0.0.1'
+          if (-not $release.body.Contains($env:SOURCE_SHA) -or -not $release.body.Contains($msiHash) -or -not $release.body.Contains($setupHash) -or -not $release.body.Contains('ShadowPlayer_1.0.0_x64_en-US.msi') -or -not $release.body.Contains('ShadowPlayer_1.0.0_x64-setup.exe')) { throw 'Release notes lack source/asset metadata.' }
           $releaseAssets = @($release.assets)
-          if ($releaseAssets.Count -ne 3) { throw 'The published release must contain exactly three assets.' }
+          if ($releaseAssets.Count -ne 3) { throw 'Release requires exactly three assets.' }
           $assetNames = [string[]]@($releaseAssets | ForEach-Object { $_.name })
           $expectedAssetNames = [string[]]@('ShadowPlayer_1.0.0_x64_en-US.msi', 'ShadowPlayer_1.0.0_x64-setup.exe', 'SHA256SUMS.txt')
           [Array]::Sort($assetNames, [StringComparer]::Ordinal)
           [Array]::Sort($expectedAssetNames, [StringComparer]::Ordinal)
-          if (($assetNames -join '|') -cne ($expectedAssetNames -join '|')) { throw 'The published release asset set is unexpected.' }
+          if (($assetNames -join '|') -cne ($expectedAssetNames -join '|')) { throw 'Published asset set mismatch.' }
           foreach ($asset in $releaseAssets) {
-            if ($asset.state -cne 'uploaded' -or [Int64]$asset.size -le 0) { throw 'A published release asset is incomplete.' }
+            if ($asset.state -cne 'uploaded' -or [Int64]$asset.size -le 0) { throw 'Published asset incomplete.' }
           }
           $output = @(
             "source_sha=$env:SOURCE_SHA",
@@ -595,7 +734,7 @@ jobs:
           )
           foreach ($file in $files) {
             $destination = Join-Path $downloadRoot $file.Name
-            $uri = "https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/latest/$($file.Name)"
+            $uri = "https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/v1.0.0/$($file.Name)"
             $response = Invoke-WebRequest -Uri $uri -Method Get -MaximumRedirection 5 -TimeoutSec 300 -OutFile $destination -PassThru -ErrorAction Stop
             if ($response.StatusCode -ne 200) { throw "Public download failed for $($file.Name) with HTTP $($response.StatusCode)." }
             $item = Get-Item -LiteralPath $destination
@@ -605,7 +744,7 @@ jobs:
           }
           $sumsName = 'SHA256SUMS.txt'
           $sumsPath = Join-Path $downloadRoot $sumsName
-          $sumsUri = "https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/latest/$sumsName"
+          $sumsUri = "https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/v1.0.0/$sumsName"
           $sumsResponse = Invoke-WebRequest -Uri $sumsUri -Method Get -MaximumRedirection 5 -TimeoutSec 60 -OutFile $sumsPath -PassThru -ErrorAction Stop
           if ($sumsResponse.StatusCode -ne 200) { throw "Public checksum download returned HTTP $($sumsResponse.StatusCode)." }
           $sumsBytes = [IO.File]::ReadAllBytes($sumsPath)

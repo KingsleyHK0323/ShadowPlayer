@@ -1,5 +1,18 @@
 # Change Log
 
+## 2026-12-21 — Display language guidance (#43)
+
+- Document the five display-language names and codes, the `en-US` default, session selection and consented preference storage.
+- Distinguish the display-language preference from remembered notice acceptance and clarify that translated labels do not change stored values.
+- Add a concise installed-app language review path without claiming complete localization or hosted results. <!-- OpenAI-Codex -->
+
+## 2026-12-21 — Workspace and Windows acceptance guidance (#35, #36, #40, #41)
+
+- Document the one-step mouse teaching example, shared mouse and touchpad choice, scrollable input settings, and fixed Apply and Cancel footer.
+- State the OpenRouter `openrouter/free` default, the unset model defaults for other providers, and the Signal Catch numeric review JSON contract.
+- Distinguish draft edits from saved workspace steps and describe the hosted synthetic Tk check and first-notice Cancel scope without claiming results.
+- Direct version-specific downloads to the `v1.0.0` release page and keep the `latest` page as a pointer that requires tag and title verification. <!-- OpenAI-Codex -->
+
 ## 2026-12-17 — Confirmed scene-category comparison (#35)
 
 - Document the opt-in comparison of category reports from two separately confirmed vision requests in the same authorized region and request configuration.

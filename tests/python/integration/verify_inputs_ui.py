@@ -1,0 +1,594 @@
+"""Hosted Windows UI verification for the embedded Signal Catch input settings."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import sys
+
+
+EXPECTED_UI_SOURCES = (
+    "Keyboard",
+    "Mouse / touchpad pointer",
+    "Touchscreen",
+    "Stylus / pen",
+    "Game controller",
+    "Steering wheel",
+    "Accelerator pedal",
+    "Brake pedal",
+    "Clutch pedal",
+    "Gear shifter",
+    "Flight stick",
+    "Throttle lever",
+    "Rudder pedals",
+    "Arcade stick",
+)
+
+EXPECTED_JOYSTICK_SOURCES = (
+    "Game controller",
+    "Steering wheel",
+    "Accelerator pedal",
+    "Brake pedal",
+    "Clutch pedal",
+    "Gear shifter",
+    "Flight stick",
+    "Throttle lever",
+    "Rudder pedals",
+    "Arcade stick",
+)
+
+
+def _require(condition: bool, message: str) -> None:
+    if not condition:
+        raise AssertionError(message)
+
+
+def _require_hosted_windows() -> None:
+    if __name__ != "__main__":
+        raise RuntimeError("The hosted UI check must run as a standalone script")
+    if len(sys.argv) != 1:
+        raise RuntimeError("The hosted UI check accepts no command-line arguments")
+    expected_environment = {
+        "GITHUB_ACTIONS": "true",
+        "GITHUB_REPOSITORY": "KingsleyHK0323/ShadowPlayer",
+        "GITHUB_REF": "refs/heads/Source_Code",
+        "RUNNER_ENVIRONMENT": "github-hosted",
+        "SHADOWPLAYER_HOSTED_UI": "1",
+    }
+    if sys.platform != "win32":
+        raise RuntimeError("The hosted UI check requires Windows")
+    if any(os.environ.get(name) != value for name, value in expected_environment.items()):
+        raise RuntimeError("The hosted GitHub Windows UI gate is not enabled")
+
+
+def _walk_widgets(parent):
+    for child in parent.winfo_children():
+        yield child
+        yield from _walk_widgets(child)
+
+
+def _widget_text(widget) -> str:
+    try:
+        return str(widget.cget("text"))
+    except Exception:
+        return ""
+
+
+def _find_widget(parent, predicate, description: str):
+    matches = [widget for widget in _walk_widgets(parent) if predicate(widget)]
+    _require(len(matches) == 1, f"Expected one reachable {description}, found {len(matches)}")
+    return matches[0]
+
+
+def _pump(root, callback_errors) -> None:
+    root.update_idletasks()
+    root.update()
+    if callback_errors:
+        names = ", ".join(callback_errors)
+        raise AssertionError(f"Tk callback error was intercepted: {names}")
+
+
+def _require_inside_dialog(widget, dialog, description: str) -> None:
+    left = widget.winfo_rootx() - dialog.winfo_rootx()
+    top = widget.winfo_rooty() - dialog.winfo_rooty()
+    right = left + widget.winfo_width()
+    bottom = top + widget.winfo_height()
+    _require(
+        widget.winfo_viewable()
+        and left >= 0 and top >= 0
+        and right <= dialog.winfo_width() and bottom <= dialog.winfo_height(),
+        f"The {description} is not reachable inside the settings dialog",
+    )
+
+
+def _focus_and_require_inside_viewport(root, dialog, viewport, widget, description: str,
+                                       callback_errors) -> None:
+    widget.focus_set()
+    _pump(root, callback_errors)
+    if root.focus_get() is not widget:
+        widget.focus_force()
+        _pump(root, callback_errors)
+    _require(root.focus_get() is widget, f"The {description} could not receive Tk focus")
+    left = widget.winfo_rootx() - viewport.winfo_rootx()
+    top = widget.winfo_rooty() - viewport.winfo_rooty()
+    right = left + widget.winfo_width()
+    bottom = top + widget.winfo_height()
+    _require(
+        viewport.winfo_viewable()
+        and left >= 0 and top >= 0
+        and right <= viewport.winfo_width() and bottom <= viewport.winfo_height(),
+        f"The focused {description} did not scroll into the visible settings viewport",
+    )
+
+
+def _run_hosted_ui_check() -> tuple[str, str]:
+    _require_hosted_windows()
+
+    repository_root = Path(__file__).resolve().parents[3]
+    source_root = repository_root / "src" / "python"
+    _require(source_root.is_dir(), "The checkout source package directory is missing")
+    sys.path.insert(0, str(source_root))
+
+    import tkinter as tk
+    from tkinter import messagebox
+    from shadowplayer_worker.devices import input_devices
+    from shadowplayer_worker.practice import visual_play
+
+    _require(tuple(input_devices.SUPPORTED_SOURCES) == EXPECTED_UI_SOURCES,
+             "The input settings UI source list changed")
+    _require(tuple(input_devices.JOYSTICK_SOURCES) == EXPECTED_JOYSTICK_SOURCES,
+             "The joystick input source list changed")
+    semantic_paths = (
+        "Keyboard",
+        "Mouse",
+        "Touchpad",
+        "Touchscreen",
+        "Stylus / pen",
+        *EXPECTED_JOYSTICK_SOURCES,
+    )
+    _require(len(semantic_paths) == 15 and len(set(semantic_paths)) == 15,
+             "The fifteen semantic input paths are incomplete")
+    _require(EXPECTED_UI_SOURCES.count("Mouse / touchpad pointer") == 1,
+             "Mouse and touchpad must share one settings checkbox")
+
+    original_input_session = input_devices.InputDeviceSession
+    session_instances = []
+
+    class SyntheticJoystickBackend:
+        def __init__(self):
+            self.poll_calls = []
+
+        def poll(self, slots, *, enabled: bool, focused: bool):
+            _require(enabled is True and focused is True,
+                     "The app did not request focused, enabled synthetic input")
+            selected_slots = tuple(slots)
+            self.poll_calls.append(selected_slots)
+            reading = input_devices.JoystickReading(
+                (65535, 32767, 32767, 32767, 32767, 32767), 0,
+            )
+            return (
+                {slot: reading for slot in selected_slots},
+                {slot: "connected" for slot in selected_slots},
+            )
+
+    class RecordingInputDeviceSession(original_input_session):
+        def __init__(self):
+            self.synthetic_backend = SyntheticJoystickBackend()
+            super().__init__(joystick_backend=self.synthetic_backend)
+            session_instances.append(self)
+
+    class SyntheticPointerBridge:
+        def __init__(self, on_event, get_focus, get_enabled_sources):
+            self.on_event = on_event
+            self.get_focus = get_focus
+            self.get_enabled_sources = get_enabled_sources
+            self.enabled_sources = frozenset()
+            self.handle = None
+            self.attached = False
+
+        def install(self, hwnd: int, enabled_sources=None):
+            self.handle = hwnd
+            self.enabled_sources = frozenset(enabled_sources or ())
+            self.attached = True
+            return "Synthetic canvas pointer bridge enabled."
+
+        def emit(self, event):
+            source_for_event = {
+                "touchpad": input_devices.SOURCE_SHARED_POINTER,
+                "touch": input_devices.SOURCE_TOUCHSCREEN,
+                "pen": input_devices.SOURCE_STYLUS,
+                "mouse": input_devices.SOURCE_SHARED_POINTER,
+            }
+            selected_source = source_for_event.get(event.source)
+            if (self.attached and self.get_focus()
+                    and selected_source in self.enabled_sources):
+                self.on_event(event)
+
+        def uninstall(self):
+            self.attached = False
+            self.enabled_sources = frozenset()
+            return True
+
+    class SyntheticCanvasCaptureWorker:
+        def __init__(self):
+            self.generation = 0
+            self.busy = False
+
+        def invalidate(self):
+            self.generation += 1
+            self.busy = False
+
+        def request(self, _canvas_handle):
+            raise AssertionError("The input UI check must not request a screen capture")
+
+        def poll(self):
+            return None
+
+        def _close_frame(self, _frame):
+            return None
+
+    root = tk.Tk()
+    root.title("ShadowPlayer hosted input UI check")
+    screen_width = root.winfo_screenwidth()
+    screen_height = root.winfo_screenheight()
+    root_width = max(320, min(1680, screen_width - 48))
+    root_height = max(320, min(1000, screen_height - 80))
+    root.geometry(f"{root_width}x{root_height}+0+0")
+    callback_errors = []
+    root.report_callback_exception = lambda kind, value, _traceback: callback_errors.append(
+        kind.__name__
+    )
+    python_version = ".".join(str(part) for part in sys.version_info[:3])
+    tk_version = str(root.tk.call("info", "patchlevel"))
+    host = tk.Frame(root)
+    host.pack(fill="both", expand=True)
+    controller = None
+
+    try:
+        with (
+            mock_patch(input_devices, "InputDeviceSession", RecordingInputDeviceSession),
+            mock_patch(input_devices, "Win32CanvasPointerBridge", SyntheticPointerBridge),
+            mock_patch(visual_play, "CanvasCaptureWorker", SyntheticCanvasCaptureWorker),
+            mock_patch(messagebox, "showerror", _unexpected_messagebox),
+            mock_patch(messagebox, "showinfo", _unexpected_messagebox),
+            mock_patch(messagebox, "showwarning", _unexpected_messagebox),
+            mock_patch(messagebox, "askokcancel", _unexpected_messagebox),
+            mock_patch(messagebox, "askquestion", _unexpected_messagebox),
+            mock_patch(messagebox, "askretrycancel", _unexpected_messagebox),
+            mock_patch(messagebox, "askyesno", _unexpected_messagebox),
+            mock_patch(messagebox, "askyesnocancel", _unexpected_messagebox),
+        ):
+            controller = visual_play.main(parent=host, embedded_mode="Teach")
+            _require(controller is not None, "Embedded Teach did not return its controller")
+            _pump(root, callback_errors)
+            _require(len(session_instances) == 1,
+                     "Embedded Teach did not create exactly one input session")
+            session = session_instances[0]
+
+            canvas = _find_widget(
+                root, lambda widget: widget.winfo_class() == "Canvas", "Teach canvas",
+            )
+            _require(canvas.winfo_viewable(), "The embedded Teach canvas is not mapped")
+            key_press_binding = canvas.bind("<KeyPress>")
+            key_release_binding = canvas.bind("<KeyRelease>")
+            _require(bool(key_press_binding) and bool(key_release_binding),
+                     "Keyboard input is not bound to the embedded Teach canvas")
+            key_events = []
+            canvas.bind("<KeyPress>", lambda event: key_events.append(event.keysym), add="+")
+            canvas.bind("<KeyRelease>", lambda event: key_events.append(event.keysym), add="+")
+
+            settings_button = _find_widget(
+                root,
+                lambda widget: widget.winfo_class() == "Button"
+                and _widget_text(widget) == "Input device settings…",
+                "Input device settings button",
+            )
+            _require(settings_button.winfo_viewable(),
+                     "The Input device settings button is not mapped")
+
+            def open_settings():
+                settings_button.invoke()
+                _pump(root, callback_errors)
+                dialog = _find_widget(
+                    root,
+                    lambda widget: widget.winfo_class() == "Toplevel"
+                    and widget.title() == "Teach input devices · this session only",
+                    "Teach input settings dialog",
+                )
+                _require(dialog.winfo_viewable(), "The input settings dialog is not mapped")
+                return dialog
+
+            def settings_viewport(dialog):
+                return _find_widget(
+                    dialog,
+                    lambda widget: widget.winfo_class() == "Canvas",
+                    "scrollable input settings viewport",
+                )
+
+            def resize_dialog_for_small_screen(dialog):
+                available_width = max(1, screen_width - 32)
+                available_height = max(1, screen_height - 64)
+                small_width = min(
+                    850, max(min(760, available_width), screen_width - 48),
+                )
+                small_height = min(
+                    540, max(min(480, available_height), screen_height - 80),
+                )
+                dialog.geometry(f"{small_width}x{small_height}+0+0")
+                _pump(root, callback_errors)
+                _require(
+                    dialog.winfo_width() == small_width
+                    and dialog.winfo_height() == small_height,
+                    "The input dialog did not fit the small-screen test size",
+                )
+                viewport = settings_viewport(dialog)
+                bounds = viewport.bbox("all")
+                _require(bounds is not None,
+                         "The small-screen dialog did not create a settings viewport")
+                _require(
+                    bounds[2] - bounds[0] > viewport.winfo_width()
+                    or bounds[3] - bounds[1] > viewport.winfo_height(),
+                    "The small-screen dialog did not exercise its scrollable settings area",
+                )
+
+            def source_buttons(dialog):
+                found = {}
+                viewport = settings_viewport(dialog)
+                for widget in _walk_widgets(dialog):
+                    if widget.winfo_class() != "TCheckbutton":
+                        continue
+                    label = _widget_text(widget)
+                    if label in EXPECTED_UI_SOURCES:
+                        _require(label not in found, f"Duplicate input checkbox for {label}")
+                        _focus_and_require_inside_viewport(
+                            root, dialog, viewport, widget,
+                            f"{label} checkbox", callback_errors,
+                        )
+                        found[label] = widget
+                _require(set(found) == set(EXPECTED_UI_SOURCES),
+                         "One or more input source checkboxes are missing")
+                return found
+
+            def set_selected(widget, selected: bool):
+                if bool(widget.instate(("selected",))) != selected:
+                    widget.invoke()
+
+            def dialog_button(dialog, label):
+                button = _find_widget(
+                    dialog,
+                    lambda widget: widget.winfo_class() == "TButton"
+                    and _widget_text(widget) == label,
+                    f"{label} button",
+                )
+                _require_inside_dialog(button, dialog, f"{label} button")
+                return button
+
+            def controller_axis_widget(dialog):
+                source_label = _find_widget(
+                    dialog,
+                    lambda widget: widget.winfo_class() == "TLabel"
+                    and _widget_text(widget) == "Game controller",
+                    "Game controller mapping label",
+                )
+                row = int(source_label.grid_info()["row"])
+                axis_widget = _find_widget(
+                    dialog,
+                    lambda widget: widget.winfo_class() == "TCombobox"
+                    and widget.master is source_label.master
+                    and int(widget.grid_info().get("row", -1)) == row
+                    and int(widget.grid_info().get("column", -1)) == 2,
+                    "Game controller axis selector",
+                )
+                return axis_widget
+
+            def farthest_mapping_control(dialog):
+                source_label = _find_widget(
+                    dialog,
+                    lambda widget: widget.winfo_class() == "TLabel"
+                    and _widget_text(widget) == "Arcade stick",
+                    "Arcade stick mapping label",
+                )
+                row = int(source_label.grid_info()["row"])
+                return _find_widget(
+                    dialog,
+                    lambda widget: widget.winfo_class() == "TCheckbutton"
+                    and widget.master is source_label.master
+                    and int(widget.grid_info().get("row", -1)) == row
+                    and int(widget.grid_info().get("column", -1)) == 12,
+                    "farthest joystick mapping control",
+                )
+
+            first_dialog = open_settings()
+            resize_dialog_for_small_screen(first_dialog)
+            first_sources = source_buttons(first_dialog)
+            initial_selection = {
+                label for label, widget in first_sources.items()
+                if widget.instate(("selected",))
+            }
+            _require(initial_selection == {input_devices.SOURCE_KEYBOARD},
+                     "The initial input selection is not keyboard only")
+            for label, widget in first_sources.items():
+                set_selected(widget, True)
+            axis_widget = controller_axis_widget(first_dialog)
+            viewport = settings_viewport(first_dialog)
+            _focus_and_require_inside_viewport(
+                root, first_dialog, viewport, axis_widget,
+                "Game controller Y selector", callback_errors,
+            )
+            raw_axis_values = axis_widget.cget("values")
+            axis_values = (
+                tuple(raw_axis_values.split())
+                if isinstance(raw_axis_values, str) else tuple(raw_axis_values)
+            )
+            _require("Y" in axis_values, "The axis selector does not offer the Y axis")
+            axis_widget.current(axis_values.index("Y"))
+            farthest = farthest_mapping_control(first_dialog)
+            _focus_and_require_inside_viewport(
+                root, first_dialog, viewport, farthest,
+                "farthest joystick mapping control", callback_errors,
+            )
+            dialog_button(first_dialog, "Apply").invoke()
+            _pump(root, callback_errors)
+
+            selected_inputs = frozenset(EXPECTED_UI_SOURCES)
+            _require(session.enabled_sources == selected_inputs,
+                     "Apply did not save all selected input sources for this session")
+            _require(session.bindings["Game controller"].axis == "Y",
+                     "Apply did not save the chosen Game controller axis")
+            applied_bindings = dict(session.bindings)
+
+            second_dialog = open_settings()
+            resize_dialog_for_small_screen(second_dialog)
+            second_sources = source_buttons(second_dialog)
+            _require(
+                {label for label, widget in second_sources.items()
+                 if widget.instate(("selected",))} == set(EXPECTED_UI_SOURCES),
+                "Reopened settings did not show the applied input selections",
+            )
+            second_axis = controller_axis_widget(second_dialog)
+            second_viewport = settings_viewport(second_dialog)
+            _focus_and_require_inside_viewport(
+                root, second_dialog, second_viewport, second_axis,
+                "reopened Game controller Y selector", callback_errors,
+            )
+            _require(second_axis.get() == "Y",
+                     "Reopened settings did not show the applied axis mapping")
+            set_selected(second_sources[input_devices.SOURCE_SHARED_POINTER], False)
+            second_axis.current(axis_values.index("X"))
+            dialog_button(second_dialog, "Cancel").invoke()
+            _pump(root, callback_errors)
+            _require(session.enabled_sources == selected_inputs,
+                     "Cancel changed the saved input source selection")
+            _require(session.bindings == applied_bindings,
+                     "Cancel changed the saved joystick mappings")
+
+            third_dialog = open_settings()
+            third_sources = source_buttons(third_dialog)
+            _require(
+                {label for label, widget in third_sources.items()
+                 if widget.instate(("selected",))} == set(EXPECTED_UI_SOURCES),
+                "Cancelled edits changed the next settings view",
+            )
+            third_axis = controller_axis_widget(third_dialog)
+            _focus_and_require_inside_viewport(
+                root, third_dialog, settings_viewport(third_dialog), third_axis,
+                "third-dialog Game controller Y selector", callback_errors,
+            )
+            _require(third_axis.get() == "Y",
+                     "Cancelled axis edits changed the saved mapping")
+            third_sources["Steering wheel"].invoke()
+            dialog_button(third_dialog, "Apply").invoke()
+            _pump(root, callback_errors)
+            disabled_inputs = selected_inputs - {"Steering wheel"}
+            _require(session.enabled_sources == disabled_inputs,
+                     "Apply did not disable the deselected steering wheel source")
+
+            canvas.focus_set()
+            _pump(root, callback_errors)
+            if root.focus_get() is not canvas:
+                canvas.focus_force()
+                _pump(root, callback_errors)
+            _require(root.focus_get() is canvas,
+                     "The test could not focus its own embedded Teach canvas")
+            session.poll(
+                focused=True, canvas_handle=canvas.winfo_id(),
+                paddle_x=240, canvas_width=480,
+            )
+            expected_disabled_poll = frozenset(EXPECTED_JOYSTICK_SOURCES) - {"Steering wheel"}
+            _require(session.last_control_sources == expected_disabled_poll,
+                     "The disabled source remained active or a selected source was lost")
+
+            fourth_dialog = open_settings()
+            fourth_sources = source_buttons(fourth_dialog)
+            _require(not fourth_sources["Steering wheel"].instate(("selected",)),
+                     "The disabled steering wheel source was not shown as off")
+            set_selected(fourth_sources["Steering wheel"], True)
+            dialog_button(fourth_dialog, "Apply").invoke()
+            _pump(root, callback_errors)
+            _require(session.enabled_sources == selected_inputs,
+                     "The steering wheel source could not be enabled again")
+
+            canvas.focus_set()
+            _pump(root, callback_errors)
+            if root.focus_get() is not canvas:
+                canvas.focus_force()
+                _pump(root, callback_errors)
+            _require(root.focus_get() is canvas,
+                     "The test could not focus its own embedded Teach canvas")
+            session.poll(
+                focused=True, canvas_handle=canvas.winfo_id(),
+                paddle_x=240, canvas_width=480,
+            )
+            _require(bool(session.synthetic_backend.poll_calls),
+                     "The synthetic controller backend was not polled")
+            _require(session.last_control_sources == frozenset(EXPECTED_JOYSTICK_SOURCES),
+                     "One or more simulated controller source paths were not recorded")
+            pointer_bridge = session.pointer_bridge
+            _require(pointer_bridge.attached,
+                     "The fake canvas pointer adapter was not installed")
+
+            canvas.event_generate("<KeyPress>", keysym="Right", when="now")
+            canvas.event_generate("<KeyRelease>", keysym="Right", when="now")
+            _pump(root, callback_errors)
+            _require(key_events == ["Right", "Right"],
+                     "The synthetic keyboard path did not reach the Teach canvas")
+
+            canvas.event_generate("<Motion>", x=420, y=200, when="now")
+            _pump(root, callback_errors)
+            _require(("mouse", 0) in session.pointers._pointers,
+                     "Canvas mouse motion did not reach the shared pointer input path")
+
+            pointer_bridge.emit(input_devices.PointerInput(
+                "touchpad", 1, 400.0, 190.0, True,
+            ))
+            _require(("touchpad", 1) in session.pointers._pointers
+                     and ("mouse", 0) not in session.pointers._pointers,
+                     "The touchpad path was not distinct from the mouse motion path")
+            pointer_bridge.emit(input_devices.PointerInput(
+                "touch", 2, 360.0, 180.0, True,
+            ))
+            pointer_bridge.emit(input_devices.PointerInput(
+                "pen", 3, 340.0, 170.0, True,
+            ))
+            _require(("touch", 2) in session.pointers._pointers,
+                     "The touchscreen path did not reach the input session")
+            _require(("pen", 3) in session.pointers._pointers,
+                     "The stylus path did not reach the input session")
+            _require(
+                {source for source, _value in session.last_control_values}
+                >= set(EXPECTED_JOYSTICK_SOURCES)
+                | {
+                    input_devices.SOURCE_SHARED_POINTER,
+                    input_devices.SOURCE_TOUCHSCREEN,
+                    input_devices.SOURCE_STYLUS,
+                },
+                "One or more synthetic input categories were absent from the active snapshot",
+            )
+            _pump(root, callback_errors)
+        return python_version, tk_version
+    finally:
+        for session in session_instances:
+            session.stop()
+        try:
+            root.destroy()
+        except tk.TclError:
+            pass
+
+
+def mock_patch(target, name: str, replacement):
+    from unittest.mock import patch
+
+    return patch.object(target, name, replacement)
+
+
+def _unexpected_messagebox(*_args, **_kwargs):
+    raise AssertionError("The hosted input settings flow opened an unexpected dialog")
+
+
+if __name__ == "__main__":
+    python_version, tk_version = _run_hosted_ui_check()
+    print(f"PYTHON_TK={python_version},{tk_version}")
+    print("INPUTS_UI_OK")
+
+
+# Signature: OpenAI-Codex

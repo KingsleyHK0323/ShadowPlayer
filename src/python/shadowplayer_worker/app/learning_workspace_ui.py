@@ -7,6 +7,8 @@ import os
 from pathlib import Path, PurePosixPath
 from collections import deque
 
+from shadowplayer_worker.app import display_language as language
+from shadowplayer_worker.app.display_choices import bind_display_choices
 from shadowplayer_worker.workspace import learning_workspace as workspace
 from shadowplayer_worker.workspace.learning_workspace_drop import NativeFileDropTarget
 
@@ -96,6 +98,7 @@ class LearningWorkspacePanel:
             search, textvariable=self.scope_var, values=("Current root", "All open roots"),
             width=17, state="readonly",
         )
+        bind_display_choices(self.scope_box, self.scope_var)
         self.scope_box.pack(side="left", padx=(0, 6))
         ttk.Label(search, text="Type").pack(side="left", padx=(4, 4))
         self.filter_box = ttk.Combobox(
@@ -103,12 +106,14 @@ class LearningWorkspacePanel:
             values=("All files", "JSON", "JSONL", "Learning ZIP", "SQLite database", "Folders"),
             width=15, state="readonly",
         )
+        bind_display_choices(self.filter_box, self.filter_var)
         self.filter_box.pack(side="left", padx=(0, 6))
         ttk.Label(search, text="Sort").pack(side="left", padx=(4, 4))
         self.sort_box = ttk.Combobox(
             search, textvariable=self.sort_var, values=("Name", "Type", "Size", "Modified"),
             width=12, state="readonly",
         )
+        bind_display_choices(self.sort_box, self.sort_var)
         self.sort_box.pack(side="left", padx=(0, 6))
         ttk.Button(search, text="Apply", command=self.refresh_tree).pack(side="left", padx=4)
         ttk.Checkbutton(
@@ -630,7 +635,9 @@ class LearningWorkspacePanel:
         if root_changed and self.scope_var.get() == "Current root":
             self.refresh_tree(select_root=selected_root)
         if len(views) > 1:
-            self._set_details(f"{len(views)} items selected. Batch actions require one root and do not allow selecting a folder together with its children.")
+            self._set_details(language.text(
+                "{0} selected · batch move, export, and recoverable delete require one root and non-overlapping paths."
+            ).format(len(views)))
         elif selected[1] == selected_root:
             self._set_details("Workspace root selected. Choose Analyze data for bounded read-only statistics.")
         elif selected[2]:
@@ -796,7 +803,9 @@ class LearningWorkspacePanel:
             self.action_hint_var.set("Add or select an explicitly chosen workspace root.")
         elif len(selected_views) > 1:
             self.action_hint_var.set(
-                f"{len(selected_views)} selected · batch move, export, and recoverable delete require one root and non-overlapping paths."
+                language.text(
+                    "{0} selected · batch move, export, and recoverable delete require one root and non-overlapping paths."
+                ).format(len(selected_views))
             )
         elif selected is None:
             self.action_hint_var.set(
@@ -856,7 +865,9 @@ class LearningWorkspacePanel:
         self._refresh_root_labels()
         self._set_active_root(root)
         self.refresh_tree(select_root=root)
-        self._set_status(f"Connected {self._root_display_label(root)} for this session only.")
+        self._set_status(language.text("Connected {0} for this session only.").format(
+            self._root_display_label(root),
+        ))
 
     def create_game_root_dialog(self):
         if not self._before_file_dialog():
@@ -888,7 +899,9 @@ class LearningWorkspacePanel:
         steps = self._steps_api()
         before, after = steps.path_snapshots(((None, "."),))
         self._record_step("create_game_folder", root, ".", before, after, scope="saved", count=1)
-        self._set_status(f"Created and connected {self._root_display_label(root)} for this session.")
+        self._set_status(language.text("Created and connected {0} for this session.").format(
+            self._root_display_label(root),
+        ))
 
     def close_root(self):
         if self.active_root is None:
@@ -1012,9 +1025,13 @@ class LearningWorkspacePanel:
         if truncated_roots or skipped or skipped_sensitive:
             details = []
             if skipped:
-                details.append(f"Skipped {skipped} inaccessible or linked entries")
+                details.append(language.text(
+                    "Skipped {0} inaccessible or linked entries"
+                ).format(skipped))
             if skipped_sensitive:
-                details.append(f"Skipped {skipped_sensitive} protected secret or credential paths")
+                details.append(language.text(
+                    "Skipped {0} protected secret or credential paths"
+                ).format(skipped_sensitive))
             if truncated_roots:
                 details.append("Scan limit reached for " + ", ".join(truncated_roots))
             self._set_status("; ".join(details) + ".")
@@ -1052,7 +1069,7 @@ class LearningWorkspacePanel:
                 return
             document = workspace.open_document(root, path)
             self._create_editor(document)
-            self._set_status(f"Opened {document.path}; original text was not changed.")
+            self._set_status(language.text("Opened {0}; original text was not changed.").format(document.path))
         except (OSError, ValueError, UnicodeError) as error:
             self._set_status(str(error))
 
@@ -1200,13 +1217,13 @@ class LearningWorkspacePanel:
             state["validation"].set(
                 "No changes to save. The file bytes and existing recovery history were preserved."
             )
-            self._set_status(f"No changes to save for {saved.path}; no new recovery copy was created.")
+            self._set_status(language.text("No changes to save for {0}; no new recovery copy was created.").format(saved.path))
         else:
             state["validation"].set(
-                f"Saved with a recoverable backup: {saved.backup_path}"
-                if saved.backup_path else "Saved; no previous bytes were available to recover."
+                language.text("Saved with a recoverable backup: {0}").format(saved.backup_path)
+                if saved.backup_path else language.text("Saved; no previous bytes were available to recover.")
             )
-            self._set_status(f"Saved {saved.path}; previous bytes are in the selected root's recovery folder.")
+            self._set_status(language.text("Saved {0}; previous bytes are in the selected root's recovery folder.").format(saved.path))
             steps = self._steps_api()
             before, after = steps.text_snapshots(
                 previous.text, saved.text,
@@ -1474,7 +1491,7 @@ class LearningWorkspacePanel:
                     "Row payloads were not displayed or changed by this integrity inspection.",
                 ]
                 self._set_details("\n".join(lines))
-                self._set_status(f"Inspected {path.name} without changing it.")
+                self._set_status(language.text("Inspected {0} without changing it.").format(path.name))
             except (OSError, ValueError) as error:
                 self._set_status(f"Database integrity inspection failed without changing the file. {error}")
             return
@@ -1583,7 +1600,7 @@ class LearningWorkspacePanel:
         else:
             lines.append("Content hash and supported data format checks completed; SHA-256 does not prove authorship.")
         self._set_details("\n".join(lines))
-        self._set_status(f"Inspected {path.name} without changing it.")
+        self._set_status(language.text("Inspected {0} without changing it.").format(path.name))
 
     def analyze_workspace(self):
         if self.active_root is None:
@@ -1675,7 +1692,7 @@ class LearningWorkspacePanel:
             )
             self.refresh_tree(select_root=root)
             self._open_path(root, path)
-            self._set_status(f"Created {path} without replacing existing files.")
+            self._set_status(language.text("Created {0} without replacing existing files.").format(path))
         except (OSError, ValueError) as error:
             self._set_status(str(error))
 
@@ -1695,7 +1712,7 @@ class LearningWorkspacePanel:
                 "create_folder", root, ((None, relative),), target=relative, count=1,
             )
             self.refresh_tree(select_root=root)
-            self._set_status(f"Created folder {path}.")
+            self._set_status(language.text("Created folder {0}.").format(path))
         except (OSError, ValueError) as error:
             self._set_status(str(error))
 
@@ -1917,7 +1934,7 @@ class LearningWorkspacePanel:
                 target=target.relative_to(root).as_posix(), count=1,
             )
             self.refresh_tree()
-            self._set_status(f"Renamed to {target}.")
+            self._set_status(language.text("Renamed to {0}.").format(target))
         except (OSError, ValueError) as error:
             self._set_status(str(error))
 
@@ -1949,7 +1966,7 @@ class LearningWorkspacePanel:
             if len(plan) > 8:
                 targets += f"\n…and {len(plan) - 8} more item(s)"
             if not self.messagebox.askyesno(
-                "Confirm move", f"Move {len(paths)} item(s) within the selected root?\n\n{targets}\n\nExisting items are never overwritten. A failed batch is rolled back.",
+                "Confirm move", language.text("Move {0} item(s) within the selected root?\n\n{1}\n\nExisting items are never overwritten. A failed batch is rolled back.").format(len(paths), targets),
                 parent=self._parent(),
             ):
                 return
@@ -1972,7 +1989,9 @@ class LearningWorkspacePanel:
             )
             self.checked_paths.clear()
             self.refresh_tree(select_root=root)
-            self._set_status(f"Moved {len(moved)} item(s). Existing paths were not overwritten.")
+            self._set_status(language.text(
+                "Moved {0} item(s). Existing paths were not overwritten."
+            ).format(len(moved)))
         except (OSError, ValueError) as error:
             self._set_status(str(error))
 
@@ -1998,7 +2017,7 @@ class LearningWorkspacePanel:
                 preview += f"\n…and {len(paths) - 8} more item(s)"
             if not self.messagebox.askyesno(
                 "Move to recoverable workspace trash?",
-                f"Move {len(paths)} item(s) to the recovery folder? Nothing is permanently deleted.\n\n{preview}\n\nA failed batch is rolled back. Use Recycle bin to restore individual items or Undo delete for the latest batch.",
+                language.text("Move {0} item(s) to the recovery folder? Nothing is permanently deleted.\n\n{1}\n\nA failed batch is rolled back. Use Recycle bin to restore individual items or Undo delete for the latest batch.").format(len(paths), preview),
                 parent=self._parent(),
             ):
                 return
@@ -2025,7 +2044,9 @@ class LearningWorkspacePanel:
             for state in tuple(states):
                 self._close_state_now(state)
             self.refresh_tree(select_root=root)
-            self._set_status(f"Moved {len(trashed)} item(s) to recoverable workspace trash; no data was permanently deleted.")
+        self._set_status(language.text(
+            "Moved {0} item(s) to recoverable workspace trash; no data was permanently deleted."
+        ).format(len(trashed)))
         except (OSError, ValueError) as error:
             self._set_status(str(error))
 
@@ -2055,7 +2076,9 @@ class LearningWorkspacePanel:
                 target=Path(relative_paths[0]).as_posix(), count=len(relative_paths),
             )
             self.refresh_tree(select_root=root)
-            self._set_status(f"Restored {restored}; no existing path was overwritten.")
+        self._set_status(language.text(
+            "Restored {0}; no existing path was overwritten."
+        ).format(restored))
         except (OSError, ValueError) as error:
             self._set_status(str(error))
 
@@ -2105,7 +2128,9 @@ class LearningWorkspacePanel:
                 tree.insert("", "end", iid=iid, text=item["relative_path"],
                             values=("Folder" if item["is_directory"] else "File", moved_at))
                 items_by_id[iid] = item
-            feedback.set(f"{len(items)} recoverable item(s). Restore is explicit; files are never overwritten.")
+            feedback.set(language.text(
+                "{0} recoverable item(s). Restore is explicit; files are never overwritten."
+            ).format(len(items)))
 
         def restore_selected():
             selected = tree.selection()
@@ -2128,7 +2153,9 @@ class LearningWorkspacePanel:
                 ((None, Path(before_relative).as_posix()),),
                 target=Path(before_relative).as_posix(), count=1,
             )
-            feedback.set(f"Restored {restored}; no existing path was overwritten.")
+            feedback.set(language.text(
+                "Restored {0}; no existing path was overwritten."
+            ).format(restored))
 
         actions = self.ttk.Frame(dialog, style="Panel.TFrame")
         actions.grid(row=2, column=0, columnspan=2, sticky="ew", padx=8, pady=8)
@@ -2159,7 +2186,7 @@ class LearningWorkspacePanel:
                 preview += f"\n…and {len(plan.items) - 8} more item(s)"
             if not self.messagebox.askyesno(
                 "Confirm batch export",
-                f"Copy {len(plan.items)} item(s) to this local folder?\n\n{preview}\n\nExisting items are never overwritten; a failed batch is rolled back.",
+                language.text("Copy {0} item(s) to this local folder?\n\n{1}\n\nExisting items are never overwritten; a failed batch is rolled back.").format(len(plan.items), preview),
                 parent=self._parent(),
             ):
                 return
@@ -2177,7 +2204,9 @@ class LearningWorkspacePanel:
             self._record_paths_step(
                 "export_items", root, changes, target="external backup copy", count=len(exported),
             )
-            self._set_status(f"Exported {len(exported)} item(s) as copies. Workspace originals were unchanged.")
+            self._set_status(language.text(
+                "Exported {0} item(s) as copies. Workspace originals were unchanged."
+            ).format(len(exported)))
         except (OSError, ValueError) as error:
             self._set_status(str(error))
 
@@ -2292,7 +2321,9 @@ class LearningWorkspacePanel:
                 target=folder.relative_to(root).as_posix(), count=len(imported),
             )
             self.refresh_tree(select_root=root)
-            self._set_status(f"Copied {len(imported)} dropped item(s) into {plan.destination}; source files remain in place.")
+            self._set_status(language.text(
+                "Copied {0} dropped item(s) into {1}; source files remain in place."
+            ).format(len(imported), plan.destination))
             return True
         except (OSError, ValueError, TypeError) as error:
             self._set_status(f"Drop rejected; no workspace files were changed. {error}")
@@ -2326,7 +2357,7 @@ class LearningWorkspacePanel:
                 ((source.relative_to(root).as_posix(), str(result)),),
                 target=source.relative_to(root).as_posix(), count=1,
             )
-            self._set_status(f"Exported a copy to {result}.")
+            self._set_status(language.text("Exported a copy to {0}.").format(result))
         except (OSError, ValueError) as error:
             self._set_status(str(error))
 
@@ -2357,7 +2388,7 @@ class LearningWorkspacePanel:
                 ((source.relative_to(root).as_posix(), str(result)),),
                 target=source.relative_to(root).as_posix(), count=1,
             )
-            self._set_status(f"Exported a folder copy to {result}.")
+            self._set_status(language.text("Exported a folder copy to {0}.").format(result))
         except (OSError, ValueError) as error:
             self._set_status(str(error))
 

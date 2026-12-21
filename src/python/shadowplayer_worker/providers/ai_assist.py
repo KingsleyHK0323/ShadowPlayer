@@ -764,10 +764,15 @@ class MultimodalClient:
     TEXT_SYSTEM_PROMPT = (
         "Use only the supplied bounded numeric Signal Catch observation. No image, pixels, "
         "recognized text, OCR, UI events, or hidden game state are supplied. Do not claim "
-        "to inspect or recognize any of them. Suggest left, stay, right, or unknown only "
-        "from the numeric values, with a short reason and confidence. Never execute actions. "
-        "Return only JSON with an optional suggestion object containing action, reason, "
-        "and confidence."
+        "to inspect or recognize any of them. dx = signal_x minus paddle_x in pixels, "
+        "so positive dx means the signal is to the right of the paddle. dy = max(0, "
+        "paddle_y minus signal_y) in pixels. The goal is to align the paddle horizontally "
+        "with the signal. Choose left, stay, right, or unknown from the paddle's perspective. "
+        "Use unknown when data is missing or ambiguous. Do not infer unseen speed or hidden "
+        "game state. Never execute actions. Return only plain JSON with exactly one top-level "
+        "suggestion object. Its action must be left, stay, right, or unknown. Its reason must "
+        "be a short non-empty string. Its confidence must be a number from 0 to 1. Do not "
+        "include Markdown."
     )
 
     def __init__(self, config: ProviderConfig, transport=None, *, local_verifier=None):

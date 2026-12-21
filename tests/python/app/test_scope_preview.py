@@ -7397,6 +7397,7 @@ class VisualTeachingAlignmentCallbackTests(unittest.TestCase):
                 validate_confirmed_label=validate_confirmed_label,
                 stop_active_teach_supplement=lambda *_: True,
                 invalidate_teach_round_state=Mock(), render_visual_examples=Mock(),
+                update_mouse_record_controls=Mock(),
             )
             exec(compile(module, "<synthetic teaching callbacks>", "exec"), state)
             key = lambda name: SimpleNamespace(keysym=name)
@@ -8045,6 +8046,7 @@ class OneDirectionActionCallbackTests(unittest.TestCase):
                     "update_local_change_controls": Mock(),
                     "update_bar_measurement_controls": Mock(),
                     "update_one_direction_controls": show_direction_message,
+                    "update_mouse_record_controls": Mock(),
                     "Direction": lambda value: value,
                     "messagebox": messagebox,
                     "root": object(),

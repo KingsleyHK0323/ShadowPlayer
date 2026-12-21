@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from shadowplayer_worker.app import display_language as language
+from shadowplayer_worker.app.display_choices import bind_display_choices
 from shadowplayer_worker.workspace import learning_workspace_steps as step_model
 
 
@@ -58,7 +60,12 @@ class LearningStepsView:
             state="readonly", width=12,
         )
         self.scope_box.pack(side="left", padx=(0, 5))
-        self.scope_box.bind("<<ComboboxSelected>>", lambda _event: self.refresh())
+        bind_display_choices(self.scope_box, self.scope_var)
+        scope_selected = lambda _event: self.refresh()
+        try:
+            self.scope_box.bind("<<ComboboxSelected>>", scope_selected, add="+")
+        except TypeError:
+            self.scope_box.bind("<<ComboboxSelected>>", scope_selected)
         ttk.Button(toolbar, text="Refresh", command=self.refresh).pack(side="left", padx=3)
         ttk.Button(toolbar, text="Close Steps", command=self.close).pack(side="right", padx=3)
         self.tree = ttk.Treeview(
@@ -163,11 +170,9 @@ class LearningStepsView:
             self._show_step(history[-1])
         else:
             self._show_details("No successful changes are recorded for this game in the current session.")
-        self.status_var.set(
-            f"{len(history):,} Step(s) shown · maximum {self.history.max_steps:,} across open games. "
-            "JSONL detail scans stop at 4,096 lines and path detail is capped at 64 entries. "
-            "Session history clears when this game closes."
-        )
+        self.status_var.set(language.text(
+            "{0} Step(s) shown · maximum {1} across open games. JSONL detail scans stop at 4,096 lines and path detail is capped at 64 entries. Session history clears when this game closes."
+        ).format(f"{len(history):,}", f"{self.history.max_steps:,}"))
 
     def _show_details(self, text):
         self.details.configure(state="normal")

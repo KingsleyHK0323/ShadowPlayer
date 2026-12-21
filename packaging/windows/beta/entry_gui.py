@@ -134,6 +134,18 @@ def _runtime_self_check(
 
     required_modules = (
         "shadowplayer_worker.app.scope_preview",
+        "shadowplayer_worker.app.display_language",
+        "shadowplayer_worker.app.display_language_ui",
+        "shadowplayer_worker.app.display_choices",
+        "shadowplayer_worker.app.locale_shell",
+        "shadowplayer_worker.app.locale_monitor",
+        "shadowplayer_worker.app.locale_teaching",
+        "shadowplayer_worker.app.locale_models",
+        "shadowplayer_worker.app.locale_learning",
+        "shadowplayer_worker.app.locale_notice",
+        "shadowplayer_worker.app.locale_practice",
+        "shadowplayer_worker.app.locale_workspace",
+        "shadowplayer_worker.app.locale_feedback",
         "shadowplayer_worker.app.learning_database_ui",
         "shadowplayer_worker.app.learning_workspace_ui",
         "shadowplayer_worker.learning.learning_comparison",
@@ -159,11 +171,30 @@ def _runtime_self_check(
     try:
         modules = {name: importer(name) for name in required_modules}
         scope_module = modules["shadowplayer_worker.app.scope_preview"]
+        language_module = modules["shadowplayer_worker.app.display_language"]
+        choices_module = modules["shadowplayer_worker.app.display_choices"]
         host_module = modules["shadowplayer_worker.practice.practice_host"]
         target_module = modules["shadowplayer_worker.practice.practice_target"]
         if (not callable(getattr(scope_module, "main", None))
                 or not callable(getattr(host_module, "PracticeHost", None))
-                or not callable(getattr(target_module, "practice_child_command", None))):
+                or not callable(getattr(target_module, "practice_child_command", None))
+                or not all(callable(getattr(choices_module, name, None)) for name in (
+                    "bind_display_choices", "display_language", "selection_serial",
+                ))):
+            return False
+        language_codes = ("en-GB", "en-US", "zh-HK", "zh-TW", "zh-CN")
+        language_names = getattr(language_module, "LANGUAGE_NAMES", None)
+        language_text = getattr(language_module, "text", None)
+        if (type(language_names) is not dict or len(language_names) != len(language_codes)
+                or set(language_names) != set(language_codes) or not callable(language_text)):
+            return False
+        expected_learning_labels = (
+            "Learning data", "Learning data", "學習資料", "學習資料", "学习数据",
+        )
+        actual_learning_labels = tuple(
+            language_text("Learning data", language_code) for language_code in language_codes
+        )
+        if actual_learning_labels != expected_learning_labels:
             return False
         connection = sqlite3.connect(":memory:")
         try:
@@ -193,6 +224,25 @@ def _runtime_self_check(
             return False
 
         package_root = Path(scope_module.__file__).resolve().parents[1]
+        app_root = (package_root / "app").resolve(strict=False)
+        for module_name in (
+            "display_language", "display_language_ui", "display_choices", "locale_shell", "locale_monitor",
+            "locale_teaching", "locale_models", "locale_learning", "locale_notice",
+            "locale_practice", "locale_workspace", "locale_feedback",
+        ):
+            module = modules[f"shadowplayer_worker.app.{module_name}"]
+            module_file = getattr(module, "__file__", None)
+            if not isinstance(module_file, str):
+                return False
+            module_path = Path(module_file).resolve(strict=False)
+            if (module_path.stem.casefold() != module_name.casefold()
+                    or module_path.suffix.casefold() not in (".py", ".pyc")
+                    or module_path.parent != app_root):
+                return False
+            try:
+                module_path.relative_to(internal)
+            except (OSError, RuntimeError, ValueError):
+                return False
         icon_root = package_root / "assets"
         if not _within(icon_root, internal):
             return False

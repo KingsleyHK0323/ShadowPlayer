@@ -53,6 +53,8 @@ def fake_gui_bundle(root: Path, *, commit=PUBLIC_COMMIT, notices=True):
     internal = bundle_root / "_internal"
     assets = internal / "shadowplayer_worker" / "assets"
     assets.mkdir(parents=True, exist_ok=True)
+    app_root = internal / "shadowplayer_worker" / "app"
+    app_root.mkdir(parents=True, exist_ok=True)
     (bundle_root / "ShadowPlayer.exe").write_bytes(b"host")
     (bundle_root / "ShadowPlayerPractice.exe").write_bytes(b"child")
     (bundle_root / "LICENSE").write_bytes(b"project license")
@@ -81,10 +83,47 @@ def fake_gui_bundle(root: Path, *, commit=PUBLIC_COMMIT, notices=True):
             (notice_dir / name).write_bytes(b"notice")
     else:
         (bundle_root / "ThirdPartyNotices").mkdir()
+    (app_root / "scope_preview.py").write_bytes(b"synthetic scope module")
     scope_module = types.SimpleNamespace(
-        __file__=str(internal / "shadowplayer_worker" / "app" / "scope_preview.py"),
+        __file__=str(app_root / "scope_preview.py"),
         main=lambda _argv=None: None,
     )
+    language_codes = ("en-GB", "en-US", "zh-HK", "zh-TW", "zh-CN")
+    language_labels = {
+        "en-GB": "Learning data",
+        "en-US": "Learning data",
+        "zh-HK": "學習資料",
+        "zh-TW": "學習資料",
+        "zh-CN": "学习数据",
+    }
+    language_module = types.SimpleNamespace(
+        __file__=str(app_root / "display_language.py"),
+        LANGUAGE_NAMES={code: code for code in language_codes},
+        text=lambda key, code: language_labels.get(code, key) if key == "Learning data" else key,
+    )
+    (app_root / "display_language.py").write_bytes(b"synthetic display language module")
+    language_ui_module = types.SimpleNamespace(
+        __file__=str(app_root / "display_language_ui.py"),
+    )
+    (app_root / "display_language_ui.py").write_bytes(b"synthetic display language UI module")
+    display_choices_module = types.SimpleNamespace(
+        __file__=str(app_root / "display_choices.py"),
+        bind_display_choices=lambda *args, **kwargs: None,
+        display_language=lambda *args, **kwargs: None,
+        selection_serial=lambda *args, **kwargs: 0,
+    )
+    (app_root / "display_choices.py").write_bytes(b"synthetic display choices module")
+    locale_modules = (
+        "locale_shell", "locale_monitor", "locale_teaching", "locale_models",
+        "locale_learning", "locale_notice", "locale_practice", "locale_workspace", "locale_feedback",
+    )
+    imported_locale_modules = {}
+    for module_name in locale_modules:
+        module_path = app_root / f"{module_name}.py"
+        module_path.write_bytes(b"synthetic locale module")
+        imported_locale_modules[f"shadowplayer_worker.app.{module_name}"] = types.SimpleNamespace(
+            __file__=str(module_path),
+        )
     host_module = types.SimpleNamespace(PracticeHost=type("PracticeHost", (), {}))
     target_module = types.SimpleNamespace(
         practice_child_command=lambda: (str(bundle_root / "ShadowPlayerPractice.exe"),
@@ -121,6 +160,10 @@ def fake_gui_bundle(root: Path, *, commit=PUBLIC_COMMIT, notices=True):
     interpreter = TclInterpreter()
     modules = {
         "shadowplayer_worker.app.scope_preview": scope_module,
+        "shadowplayer_worker.app.display_language": language_module,
+        "shadowplayer_worker.app.display_language_ui": language_ui_module,
+        "shadowplayer_worker.app.display_choices": display_choices_module,
+        **imported_locale_modules,
         "shadowplayer_worker.app.learning_database_ui": types.SimpleNamespace(),
         "shadowplayer_worker.app.learning_workspace_ui": types.SimpleNamespace(),
         "shadowplayer_worker.learning.learning_comparison": types.SimpleNamespace(),
@@ -316,6 +359,107 @@ class EntryPointTests(unittest.TestCase):
                     frozen=True, executable=str(bundle / "ShadowPlayer.exe"),
                     internal_root=str(internal), version_info=(3, 14, 11),
                 ))
+
+    def test_gui_runtime_check_requires_complete_bundled_language_catalog(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            bundle, internal, modules, _opened, _interpreter = fake_gui_bundle(Path(temporary))
+            modules.pop("shadowplayer_worker.app.display_language_ui")
+            self.assertFalse(entry_gui._runtime_self_check(
+                import_module=modules.__getitem__, platform_name="win32", pointer_bytes=8,
+                frozen=True, executable=str(bundle / "ShadowPlayer.exe"),
+                internal_root=str(internal), version_info=(3, 14, 11),
+            ))
+
+        with tempfile.TemporaryDirectory() as temporary:
+            bundle, internal, modules, _opened, _interpreter = fake_gui_bundle(Path(temporary))
+            modules.pop("shadowplayer_worker.app.locale_workspace")
+            self.assertFalse(entry_gui._runtime_self_check(
+                import_module=modules.__getitem__, platform_name="win32", pointer_bytes=8,
+                frozen=True, executable=str(bundle / "ShadowPlayer.exe"),
+                internal_root=str(internal), version_info=(3, 14, 11),
+            ))
+
+        with tempfile.TemporaryDirectory() as temporary:
+            bundle, internal, modules, _opened, _interpreter = fake_gui_bundle(Path(temporary))
+            modules["shadowplayer_worker.app.display_language"].LANGUAGE_NAMES.pop("zh-CN")
+            self.assertFalse(entry_gui._runtime_self_check(
+                import_module=modules.__getitem__, platform_name="win32", pointer_bytes=8,
+                frozen=True, executable=str(bundle / "ShadowPlayer.exe"),
+                internal_root=str(internal), version_info=(3, 14, 11),
+            ))
+
+        with tempfile.TemporaryDirectory() as temporary:
+            bundle, internal, modules, _opened, _interpreter = fake_gui_bundle(Path(temporary))
+            language_module = modules["shadowplayer_worker.app.display_language"]
+            language_module.text = lambda key, code: "wrong label" if code == "zh-TW" else key
+            self.assertFalse(entry_gui._runtime_self_check(
+                import_module=modules.__getitem__, platform_name="win32", pointer_bytes=8,
+                frozen=True, executable=str(bundle / "ShadowPlayer.exe"),
+                internal_root=str(internal), version_info=(3, 14, 11),
+            ))
+
+        with tempfile.TemporaryDirectory() as temporary:
+            bundle, internal, modules, _opened, _interpreter = fake_gui_bundle(Path(temporary))
+            modules["shadowplayer_worker.app.locale_workspace"].__file__ = str(
+                internal / "shadowplayer_worker" / "locale_workspace.py"
+            )
+            self.assertFalse(entry_gui._runtime_self_check(
+                import_module=modules.__getitem__, platform_name="win32", pointer_bytes=8,
+                frozen=True, executable=str(bundle / "ShadowPlayer.exe"),
+                internal_root=str(internal), version_info=(3, 14, 11),
+            ))
+
+    def test_gui_runtime_check_requires_bundled_display_choices_contract(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            bundle, internal, modules, _opened, _interpreter = fake_gui_bundle(Path(temporary))
+            modules.pop("shadowplayer_worker.app.display_choices")
+            self.assertFalse(entry_gui._runtime_self_check(
+                import_module=modules.__getitem__, platform_name="win32", pointer_bytes=8,
+                frozen=True, executable=str(bundle / "ShadowPlayer.exe"),
+                internal_root=str(internal), version_info=(3, 14, 11),
+            ))
+
+        for api_name in ("bind_display_choices", "display_language", "selection_serial"):
+            with self.subTest(missing_api=api_name), tempfile.TemporaryDirectory() as temporary:
+                bundle, internal, modules, _opened, _interpreter = fake_gui_bundle(Path(temporary))
+                setattr(modules["shadowplayer_worker.app.display_choices"], api_name, None)
+                self.assertFalse(entry_gui._runtime_self_check(
+                    import_module=modules.__getitem__, platform_name="win32", pointer_bytes=8,
+                    frozen=True, executable=str(bundle / "ShadowPlayer.exe"),
+                    internal_root=str(internal), version_info=(3, 14, 11),
+                ))
+
+        with tempfile.TemporaryDirectory() as temporary:
+            bundle, internal, modules, _opened, _interpreter = fake_gui_bundle(Path(temporary))
+            modules["shadowplayer_worker.app.display_choices"].__file__ = str(
+                internal / "shadowplayer_worker" / "display_choices.py"
+            )
+            self.assertFalse(entry_gui._runtime_self_check(
+                import_module=modules.__getitem__, platform_name="win32", pointer_bytes=8,
+                frozen=True, executable=str(bundle / "ShadowPlayer.exe"),
+                internal_root=str(internal), version_info=(3, 14, 11),
+            ))
+
+    def test_gui_runtime_check_requires_bundled_feedback_locale(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            bundle, internal, modules, _opened, _interpreter = fake_gui_bundle(Path(temporary))
+            modules.pop("shadowplayer_worker.app.locale_feedback")
+            self.assertFalse(entry_gui._runtime_self_check(
+                import_module=modules.__getitem__, platform_name="win32", pointer_bytes=8,
+                frozen=True, executable=str(bundle / "ShadowPlayer.exe"),
+                internal_root=str(internal), version_info=(3, 14, 11),
+            ))
+
+        with tempfile.TemporaryDirectory() as temporary:
+            bundle, internal, modules, _opened, _interpreter = fake_gui_bundle(Path(temporary))
+            modules["shadowplayer_worker.app.locale_feedback"].__file__ = str(
+                internal / "shadowplayer_worker" / "locale_feedback.py"
+            )
+            self.assertFalse(entry_gui._runtime_self_check(
+                import_module=modules.__getitem__, platform_name="win32", pointer_bytes=8,
+                frozen=True, executable=str(bundle / "ShadowPlayer.exe"),
+                internal_root=str(internal), version_info=(3, 14, 11),
+            ))
 
     def test_child_runtime_check_requires_matching_frozen_executable(self):
         with tempfile.TemporaryDirectory() as temporary:
