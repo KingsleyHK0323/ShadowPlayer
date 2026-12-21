@@ -208,9 +208,24 @@ def _scroll_control_into_view(root, viewport, control) -> None:
            "TEACH_VIEWPORT", "TEACH_CONTROL_NOT_FULLY_VISIBLE")
 
 
+def _wait_for_client_geometry(root, width: int, height: int) -> bool:
+    stable_polls = 0
+    for _ in range(20):
+        root.update_idletasks()
+        root.update()
+        if (root.winfo_width(), root.winfo_height()) == (width, height):
+            stable_polls += 1
+            if stable_polls == 2:
+                return True
+        else:
+            stable_polls = 0
+    return False
+
 def _check_teach_viewport(root, selected_pages) -> None:
     original_geometry = root.geometry()
     original_size = (root.winfo_width(), root.winfo_height())
+    original_maxsize = root.maxsize()
+    test_maxsize = (max(original_maxsize[0], 1600), max(original_maxsize[1], 900))
     original_page = selected_pages()
     _check(original_page == ("Teach",),
            "TEACH_VIEWPORT", "TEACH_PAGE_NOT_SELECTED")
@@ -224,10 +239,10 @@ def _check_teach_viewport(root, selected_pages) -> None:
     original_scroll = viewport.yview()
 
     try:
+        root.maxsize(*test_maxsize)
         for width, height in ((1180, 760), (1600, 900)):
             root.geometry(f"{width}x{height}")
-            root.update_idletasks()
-            _check((root.winfo_width(), root.winfo_height()) == (width, height),
+            _check(_wait_for_client_geometry(root, width, height),
                    "TEACH_VIEWPORT", "CLIENT_GEOMETRY_NOT_APPLIED")
             _check(selected_pages() == ("Teach",),
                    "TEACH_VIEWPORT", "TEACH_PAGE_CHANGED_DURING_RESIZE")
@@ -282,14 +297,20 @@ def _check_teach_viewport(root, selected_pages) -> None:
                        "TEACH_VIEWPORT", "TEACH_PAGE_CHANGED_DURING_SCROLL")
 
     finally:
+        root.maxsize(*test_maxsize)
         root.geometry(original_geometry)
-        root.update_idletasks()
+        _wait_for_client_geometry(root, *original_size)
+        root.maxsize(*original_maxsize)
+        _wait_for_client_geometry(root, *original_size)
         if viewport is not None and original_scroll is not None:
             viewport.yview_moveto(original_scroll[0])
             root.update_idletasks()
+            root.update()
 
     _check((root.winfo_width(), root.winfo_height()) == original_size,
            "TEACH_VIEWPORT", "CLIENT_GEOMETRY_NOT_RESTORED")
+    _check(root.maxsize() == original_maxsize,
+           "TEACH_VIEWPORT", "WINDOW_MAXSIZE_NOT_RESTORED")
     _check(selected_pages() == original_page == ("Teach",),
            "TEACH_VIEWPORT", "TEACH_PAGE_NOT_RESTORED")
     if viewport is not None and original_scroll is not None:
