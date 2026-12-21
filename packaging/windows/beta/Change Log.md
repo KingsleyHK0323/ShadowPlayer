@@ -1,5 +1,11 @@
 # Change Log
 
+## Hosted GUI display API self-check
+
+- Corrected the frozen GUI self-check to match the application's display-choice module contract.
+- The check requires `display_choices.display_language` to reference the imported `display_language` module, `bind_display_choices` to be callable on the choices module, and `current`, `selection_serial`, and `text` to be callable on the language module.
+- GitHub-hosted installation jobs must revalidate this correction. No runtime result is claimed here.
+
 ## Standard numeric ZIP acceptance steps
 
 - Updated the public guide to match the standard single-source numeric ZIP export and its single replacement dialog.

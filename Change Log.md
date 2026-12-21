@@ -5,6 +5,7 @@
 - Document the five display-language names and codes, the `en-US` default, session selection and consented preference storage.
 - Distinguish the display-language preference from remembered notice acceptance and clarify that translated labels do not change stored values.
 - Add a concise installed-app language review path without claiming complete localization or hosted results. <!-- OpenAI-Codex -->
+- Fix a false failure in the installed GUI self-check by verifying the display controls against the actual language module. Add a regression test that imports both modules. <!-- OpenAI-Codex -->
 
 ## 2026-12-21 — Workspace and Windows acceptance guidance (#35, #36, #40, #41)
 

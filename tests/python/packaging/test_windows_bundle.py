@@ -24,6 +24,8 @@ sys.path.insert(0, str(BETA_DIR))
 
 import entry_gui
 import entry_practice
+from shadowplayer_worker.app import display_choices as app_display_choices
+from shadowplayer_worker.app import display_language as app_display_language
 import prepare_bundle
 import stage_bundle
 import validate_bundle
@@ -99,6 +101,8 @@ def fake_gui_bundle(root: Path, *, commit=PUBLIC_COMMIT, notices=True):
     language_module = types.SimpleNamespace(
         __file__=str(app_root / "display_language.py"),
         LANGUAGE_NAMES={code: code for code in language_codes},
+        current=lambda: "en-US",
+        selection_serial=lambda: 0,
         text=lambda key, code: language_labels.get(code, key) if key == "Learning data" else key,
     )
     (app_root / "display_language.py").write_bytes(b"synthetic display language module")
@@ -109,8 +113,7 @@ def fake_gui_bundle(root: Path, *, commit=PUBLIC_COMMIT, notices=True):
     display_choices_module = types.SimpleNamespace(
         __file__=str(app_root / "display_choices.py"),
         bind_display_choices=lambda *args, **kwargs: None,
-        display_language=lambda *args, **kwargs: None,
-        selection_serial=lambda *args, **kwargs: 0,
+        display_language=language_module,
     )
     (app_root / "display_choices.py").write_bytes(b"synthetic display choices module")
     locale_modules = (
@@ -303,6 +306,61 @@ class EntryPointTests(unittest.TestCase):
         with patch.object(entry_practice, "_child_runtime_self_check", return_value=False):
             self.assertEqual(entry_practice.main(["--check"]), 2)
 
+    def test_display_api_ready_accepts_the_real_module_pair(self):
+        self.assertIs(app_display_choices.display_language, app_display_language)
+        self.assertIs(
+            entry_gui._display_api_ready(app_display_choices, app_display_language),
+            True,
+        )
+
+    def test_display_api_ready_rejects_old_identity_and_missing_callables(self):
+        legacy_choices = types.SimpleNamespace(
+            bind_display_choices=lambda *args, **kwargs: None,
+            display_language=lambda *args, **kwargs: None,
+            selection_serial=lambda: 0,
+        )
+        self.assertIs(
+            entry_gui._display_api_ready(legacy_choices, app_display_language),
+            False,
+        )
+
+        other_language = types.SimpleNamespace(
+            current=lambda: "en-US",
+            selection_serial=lambda: 0,
+            text=lambda value, code=None: value,
+        )
+        mismatched_choices = types.SimpleNamespace(
+            bind_display_choices=lambda *args, **kwargs: None,
+            display_language=other_language,
+        )
+        self.assertIs(
+            entry_gui._display_api_ready(mismatched_choices, app_display_language),
+            False,
+        )
+
+        missing_binding = types.SimpleNamespace(
+            bind_display_choices=None,
+            display_language=app_display_language,
+        )
+        self.assertIs(
+            entry_gui._display_api_ready(missing_binding, app_display_language),
+            False,
+        )
+
+        for api_name in ("current", "selection_serial", "text"):
+            with self.subTest(missing_language_api=api_name):
+                language = types.SimpleNamespace(
+                    current=lambda: "en-US",
+                    selection_serial=lambda: 0,
+                    text=lambda value, code=None: value,
+                )
+                setattr(language, api_name, None)
+                choices = types.SimpleNamespace(
+                    bind_display_choices=lambda *args, **kwargs: None,
+                    display_language=language,
+                )
+                self.assertIs(entry_gui._display_api_ready(choices, language), False)
+
     def test_gui_runtime_check_covers_frozen_modules_assets_sqlite_and_tcl_without_tk(self):
         with tempfile.TemporaryDirectory() as temporary:
             bundle, internal, modules, opened, interpreter = fake_gui_bundle(Path(temporary))
@@ -419,15 +477,39 @@ class EntryPointTests(unittest.TestCase):
                 internal_root=str(internal), version_info=(3, 14, 11),
             ))
 
-        for api_name in ("bind_display_choices", "display_language", "selection_serial"):
+        missing_apis = (
+            ("choices", "bind_display_choices"),
+            ("language", "current"),
+            ("language", "selection_serial"),
+            ("language", "text"),
+        )
+        for module_kind, api_name in missing_apis:
             with self.subTest(missing_api=api_name), tempfile.TemporaryDirectory() as temporary:
                 bundle, internal, modules, _opened, _interpreter = fake_gui_bundle(Path(temporary))
-                setattr(modules["shadowplayer_worker.app.display_choices"], api_name, None)
+                module_name = (
+                    "shadowplayer_worker.app.display_choices"
+                    if module_kind == "choices"
+                    else "shadowplayer_worker.app.display_language"
+                )
+                setattr(modules[module_name], api_name, None)
                 self.assertFalse(entry_gui._runtime_self_check(
                     import_module=modules.__getitem__, platform_name="win32", pointer_bytes=8,
                     frozen=True, executable=str(bundle / "ShadowPlayer.exe"),
                     internal_root=str(internal), version_info=(3, 14, 11),
                 ))
+
+        with tempfile.TemporaryDirectory() as temporary:
+            bundle, internal, modules, _opened, _interpreter = fake_gui_bundle(Path(temporary))
+            modules["shadowplayer_worker.app.display_choices"].display_language = types.SimpleNamespace(
+                current=lambda: "en-US",
+                selection_serial=lambda: 0,
+                text=lambda value, code=None: value,
+            )
+            self.assertFalse(entry_gui._runtime_self_check(
+                import_module=modules.__getitem__, platform_name="win32", pointer_bytes=8,
+                frozen=True, executable=str(bundle / "ShadowPlayer.exe"),
+                internal_root=str(internal), version_info=(3, 14, 11),
+            ))
 
         with tempfile.TemporaryDirectory() as temporary:
             bundle, internal, modules, _opened, _interpreter = fake_gui_bundle(Path(temporary))

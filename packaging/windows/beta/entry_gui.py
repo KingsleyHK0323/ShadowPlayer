@@ -57,6 +57,18 @@ def _archive_has_bounded_file(archive_path: Path, member_name: str, *, limit: in
         return False
 
 
+def _display_api_ready(choices_module, language_module) -> bool:
+    """Check the display-choice API contract without invoking UI behavior."""
+    return (
+        callable(getattr(choices_module, "bind_display_choices", None))
+        and getattr(choices_module, "display_language", None) is language_module
+        and all(
+            callable(getattr(language_module, name, None))
+            for name in ("current", "selection_serial", "text")
+        )
+    )
+
+
 def _runtime_self_check(
     *,
     import_module=None,
@@ -178,9 +190,7 @@ def _runtime_self_check(
         if (not callable(getattr(scope_module, "main", None))
                 or not callable(getattr(host_module, "PracticeHost", None))
                 or not callable(getattr(target_module, "practice_child_command", None))
-                or not all(callable(getattr(choices_module, name, None)) for name in (
-                    "bind_display_choices", "display_language", "selection_serial",
-                ))):
+                or not _display_api_ready(choices_module, language_module)):
             return False
         language_codes = ("en-GB", "en-US", "zh-HK", "zh-TW", "zh-CN")
         language_names = getattr(language_module, "LANGUAGE_NAMES", None)

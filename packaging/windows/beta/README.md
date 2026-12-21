@@ -38,6 +38,8 @@ After an authorized successful publication, the public installer and checksum pa
 
 Starting `ShadowPlayer.exe` without arguments imports and calls the existing six-page `shadowplayer_worker.app.scope_preview.main` entry. `--check` and `--self-check` run the same silent offline self-check. They do not create a Tk window, read user files, start the practice child, or access a service. Exit code `0` means the checks passed. Exit code `2` means a check failed or an unsupported argument was supplied.
 
+The self-check follows the display API used by the application. `display_choices.display_language` must reference the imported `display_language` module. It checks `bind_display_choices` on the choices module and the callable `current`, `selection_serial`, and `text` functions on the language module.
+
 The GUI self-check requires a frozen 64-bit Windows Python 3.14.11 runtime. It imports the main entry, Learning Data and workspace modules, provider modules, PracticeHost, Pillow image modules, Tkinter, and `_tkinter`. It opens only an in-memory SQLite database and creates a Tcl interpreter without creating a Tk window or loading the Tk package. It verifies Tcl 9.0.5 through `info patchlevel`, checks `init.tcl` through Tcl's zipfs file commands, and reads the exact `tk_library/tk.tcl` member from `tcl9tk90.dll` without extracting it. It also decodes both bundled icons with Pillow and verifies the child executable, project license, third-party notices, and build commit file. It emits no stdout or stderr so it also works with the windowed GUI executable.
 
 `ShadowPlayerPractice.exe --self-check` checks the frozen child entry and its Pillow runtime without opening a practice window. The only operational child argument is `--practice-child`.
