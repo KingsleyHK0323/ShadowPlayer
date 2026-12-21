@@ -224,9 +224,27 @@ if (page && hero) {
       const poster = page.querySelector(`[data-film-poster="${id}"]`);
       const duration = page.querySelector(`[data-film-duration="${id}"]`);
       if (poster && record) {
-        poster.hidden = false;
-        poster.src = record.poster.href;
-        poster.onerror = () => { poster.hidden = true; };
+        const posterUrl = record.poster.href;
+        if (poster.dataset.filmPosterErrorBound !== "true") {
+          poster.dataset.filmPosterErrorBound = "true";
+          poster.addEventListener("error", () => {
+            if (!poster.complete || poster.naturalWidth !== 0) return;
+            poster.dataset.filmPosterFailedUrl = poster.src;
+            poster.hidden = true;
+          });
+        }
+        if (poster.src !== posterUrl) {
+          delete poster.dataset.filmPosterFailedUrl;
+          poster.src = posterUrl;
+          poster.hidden = false;
+        } else if (poster.complete && poster.naturalWidth === 0) {
+          poster.dataset.filmPosterFailedUrl = posterUrl;
+          poster.hidden = true;
+        } else if (poster.dataset.filmPosterFailedUrl === posterUrl) {
+          poster.hidden = true;
+        } else if (poster.complete && poster.naturalWidth > 0) {
+          poster.hidden = false;
+        }
       }
       if (duration && record) {
         duration.textContent = interpolate(copy("duration"), { time: formatTime(record.duration) });
@@ -573,10 +591,22 @@ if (page && hero) {
     }
   }
 
-  async function selectFilm(id, { seekSeconds = 0, updateUrl = true, focus = true, autoplay = false, intentToken = null, focusIntentToken = null } = {}) {
+  function reuseActiveFilm(id, { focus = true, focusIntentToken = null, cardActivation = false } = {}) {
+    if (state.selectedId !== id || !state.selectedRecord || ui.player.hidden) return false;
+    if (focus && (focusIntentToken === null || focusIntentToken === state.focusIntentToken) && document.visibilityState === "visible") focusPlayer();
+    const hasUsableSource = state.currentSources.some((source) => !state.failedSources.has(source));
+    if (cardActivation && (ui.video.paused || ui.video.ended) && !ui.video.error && state.statusKind !== "media" && hasUsableSource) tryPlaySelected(state.selectionToken);
+    return true;
+  }
+
+  async function selectFilm(id, { seekSeconds = 0, updateUrl = true, focus = true, autoplay = false, intentToken = null, focusIntentToken = null, cardActivation = false, forceReload = false } = {}) {
     if (!allowedFilmIds.has(id)) return;
+    if (intentToken !== null && intentToken !== state.intentToken) return;
+    if (!forceReload && reuseActiveFilm(id, { focus, focusIntentToken, cardActivation })) return;
+
     const records = state.manifest || await loadManifest();
     if (intentToken !== null && intentToken !== state.intentToken) return;
+    if (!forceReload && reuseActiveFilm(id, { focus, focusIntentToken, cardActivation })) return;
     const record = records?.get(id);
     if (!record) { setStatus(copy("manifestError"), true, "details"); return; }
     state.selectionToken += 1;
@@ -733,10 +763,10 @@ if (page && hero) {
     });
   }
 
-  ui.cards.forEach((button) => button.addEventListener("click", () => {
+  ui.cards.forEach((button) => button.addEventListener("click", (event) => {
     const intentToken = ++state.intentToken;
     const focusIntentToken = ++state.focusIntentToken;
-    void selectFilm(button.dataset.filmSelect, { autoplay: true, intentToken, focusIntentToken });
+    void selectFilm(button.dataset.filmSelect, { autoplay: event.isTrusted, intentToken, focusIntentToken, cardActivation: event.isTrusted });
   }));
   ui.downloads.forEach((link) => {
     link.addEventListener("click", () => restoreDownloadLink(link));
@@ -747,7 +777,7 @@ if (page && hero) {
     if (state.selectedId) {
       const id = state.selectedId;
       const position = Number.isFinite(ui.video.currentTime) ? ui.video.currentTime : 0;
-      void selectFilm(id, { seekSeconds: position, updateUrl: false, focus: false });
+      void selectFilm(id, { seekSeconds: position, updateUrl: false, focus: false, forceReload: true });
     } else {
       void loadManifest(true);
     }

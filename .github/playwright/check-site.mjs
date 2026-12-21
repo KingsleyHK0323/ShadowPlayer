@@ -303,6 +303,64 @@ async function scrollForLazyAssets(page) {
   await page.waitForTimeout(250);
 }
 
+// Verify the four lazy-loaded homepage film posters before the browser page is closed.
+async function verifyHomeFilmPosters(page, engine, viewport) {
+  // OpenAI-Codex_website02
+  const ids = ["01-tour", "02-website", "03-trailer", "04-tutorial"];
+  const category = "home-film-posters";
+  try {
+    const structureValid = await page.evaluate((expectedIds) => {
+      const images = [...document.querySelectorAll("img[data-film-poster]")];
+      return images.length === expectedIds.length && expectedIds.every((id) =>
+        images.filter((image) => image.dataset.filmPoster === id).length === 1);
+    }, ids);
+    if (!structureValid) throw new Error("Expected exactly one poster for each of the four films.");
+
+    await page.waitForFunction((expectedIds) => expectedIds.every((id) => {
+      const image = document.querySelector(`img[data-film-poster="${id}"]`);
+      return image instanceof HTMLImageElement && image.complete;
+    }), ids, { timeout: 10000 });
+
+    const posterStates = await page.evaluate(async (expectedIds) => {
+      const images = expectedIds.map((id) => document.querySelector(`img[data-film-poster="${id}"]`));
+      let timeoutId;
+      const decoded = await Promise.race([
+        Promise.all(images.map(async (image) => {
+          if (!(image instanceof HTMLImageElement) || !image.complete ||
+              image.naturalWidth <= 0 || image.naturalHeight <= 0 || typeof image.decode !== "function") return false;
+          try {
+            await image.decode();
+            return true;
+          } catch {
+            return false;
+          }
+        })),
+        new Promise((resolve) => {
+          timeoutId = window.setTimeout(() => resolve(null), 3000);
+        }),
+      ]);
+      if (timeoutId !== undefined) window.clearTimeout(timeoutId);
+      return expectedIds.map((id, index) => ({
+        id,
+        complete: images[index]?.complete === true,
+        width: images[index]?.naturalWidth || 0,
+        height: images[index]?.naturalHeight || 0,
+        decodable: Array.isArray(decoded) && decoded[index] === true,
+      }));
+    }, ids);
+
+    const invalid = posterStates.filter((poster) =>
+      !poster.complete || poster.width <= 0 || poster.height <= 0 || !poster.decodable);
+    if (invalid.length) {
+      throw new Error("Posters were missing, zero-sized or undecodable: " +
+        invalid.map(({ id, width, height }) => `${id} (${width}x${height})`).join(", "));
+    }
+    probe(engine, "./", viewport, category, true, "All four homepage film posters loaded and decoded.");
+  } catch (error) {
+    probe(engine, "./", viewport, category, false,
+      `Homepage film posters did not load and decode within the bound: ${error.message}`);
+  }
+}
 async function inspectAppNavigation(page, engine, route) {
   const viewport = "mobile";
   const toggle = page.locator("[data-mobile-nav-toggle]");
@@ -1438,6 +1496,7 @@ async function checkPage(context, engine, viewport, route) {
   if (mayInspectTour) await inspectTour(page, engine, route, viewport.name);
 
   await scrollForLazyAssets(page);
+  if (route === './') await verifyHomeFilmPosters(page, engine, viewport.name);
   const layout = await page.evaluate(() => ({
     clientWidth: document.documentElement.clientWidth,
     documentWidth: document.documentElement.scrollWidth,
@@ -1467,7 +1526,7 @@ function markdownSummary(routeSource, expectedPages) {
       const probeStats = stats.probes[key] || { passed: 0, total: 0 };
       return `${probeStats.passed}/${probeStats.total}`;
     };
-    return `| ${name} ${stats.browserVersion} | ${stats.pageRuns}/${expectedPages * VIEWPORTS.length} | ${probeCell("http-200")} | ${probeCell("page-title")} | ${probeCell("visible-content")} | ${probeCell("horizontal-overflow")} | ${probeCell("hero-webm-frame")} | ${probeCell("hero-webm-abort-proof")} | ${stats.assetResponses}/${stats.assetFailures} | ${stats.pageErrors} | ${stats.consoleErrors} | ${probeCell("app-navigation")} | ${probeCell("guide-replay-complete")} | ${probeCell("locale-return-to-english")} | ${probeCell("tour-entry")} | ${probeCell("tour-assets")} | ${probeCell("tour-landscape")} | ${probeCell("tour-progress")} | ${probeCell("tour-chapter")} | ${probeCell("tour-return")} | ${probeCell("tour-route-coverage")} |`;
+    return `| ${name} ${stats.browserVersion} | ${stats.pageRuns}/${expectedPages * VIEWPORTS.length} | ${probeCell("http-200")} | ${probeCell("page-title")} | ${probeCell("visible-content")} | ${probeCell("horizontal-overflow")} | ${probeCell("hero-webm-frame")} | ${probeCell("hero-webm-abort-proof")} | ${stats.assetResponses}/${stats.assetFailures} | ${stats.pageErrors} | ${stats.consoleErrors} | ${probeCell("app-navigation")} | ${probeCell("guide-replay-complete")} | ${probeCell("locale-return-to-english")} | ${probeCell("tour-entry")} | ${probeCell("tour-assets")} | ${probeCell("tour-landscape")} | ${probeCell("tour-progress")} | ${probeCell("tour-chapter")} | ${probeCell("tour-return")} | ${probeCell("tour-route-coverage")} | ${probeCell("home-film-posters")} |`;
   });
 
   const lines = [
@@ -1477,8 +1536,8 @@ function markdownSummary(routeSource, expectedPages) {
     `Route source: ${routeSource}`,
     `Route count: ${expectedPages}; viewport sizes: 1366×768 and 390×844; engines: Chromium, Firefox, WebKit.`,
     "",
-    "| Engine | Page loads | HTTP 200 | Title | Visible content | No horizontal overflow | Hero WebM frame | Hero WebM abort proof | Assets checked/failed | Page errors | Console errors | App navigation | Guide replay | Locale round trip | Tour entry | Tour assets | Tour landscape | Tour playback | Tour chapter | Tour return | Tour routes |",
-    "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    "| Engine | Page loads | HTTP 200 | Title | Visible content | No horizontal overflow | Hero WebM frame | Hero WebM abort proof | Assets checked/failed | Page errors | Console errors | App navigation | Guide replay | Locale round trip | Tour entry | Tour assets | Tour landscape | Tour playback | Tour chapter | Tour return | Tour routes | Home film posters |",
+    "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ...rows,
     "",
     `Result: ${failures.length === 0 ? "PASS" : `FAIL (${failures.length} issue(s))`}.`,

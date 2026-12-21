@@ -1153,6 +1153,202 @@ async function checkTutorialLateChapterVisibility(page, engine, data, decoded) {
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.waitForFunction(() => window.innerWidth === 1280 && window.innerHeight === 800, null, { timeout: 3_000 });
 }
+async function checkActiveFilmReselection(page, engine, base, data) {
+  const id = "04-tutorial";
+  const item = data.byId.get(id);
+  const chapterTimes = (data.chaptersById.get(id) || []).map((chapter) => chapter.time);
+  const expectedSource = item ? artifactHref(base, data.videoBase, item.src) : "";
+  const expectedTrack = item ? artifactHref(base, data.videoBase, item.vtt) : "";
+  const video = page.locator("[data-film-player] > video[data-film-video]");
+  const card = page.locator(`[data-film-select="${id}"]`);
+  const rate = page.locator("[data-film-rate]");
+  const probeName = "__shadowPlayerD8FilmReselectionProbe";
+  let fixtureChecked = false;
+  let stateChecked = false;
+  let visibleChecked = false;
+  let probeArmed = false;
+
+  try {
+    if (!item || !Number.isFinite(item.duration) || item.duration < 8 || chapterTimes.length < 2) throw new Error("The 04 tutorial lacks a valid multi-second reselect fixture.");
+    const targetTime = Math.min(157, item.duration - 5);
+    if (targetTime < 3) throw new Error("The 04 tutorial reselect position is too close to its opening.");
+    await page.setViewportSize({ width: 320, height: 568 });
+    await page.waitForFunction(() => window.innerWidth === 320 && window.innerHeight === 568, null, { timeout: 3_000 });
+    const deepUrl = new URL(base);
+    deepUrl.searchParams.set("film", id);
+    deepUrl.searchParams.set("lang", "zh-Hant");
+    deepUrl.searchParams.set("t", String(targetTime));
+    deepUrl.hash = "films";
+    await gotoWithRetry(page, deepUrl.href);
+    await card.waitFor({ state: "visible", timeout: 5_000 });
+    await card.scrollIntoViewIfNeeded({ timeout: 5_000 });
+    await page.waitForFunction(({ source, trackSource, target, chapters }) => {
+      const node = document.querySelector("[data-film-player] > video[data-film-video]");
+      const tracks = [...(node?.querySelectorAll(":scope > track[data-film-track]") || [])];
+      const chapterNodes = [...document.querySelectorAll("[data-film-chapters] [data-film-chapter]")];
+      const card = document.querySelector('[data-film-select="04-tutorial"]');
+      const chaptersReady = chapterNodes.length === chapters.length && chapterNodes.every((chapter, index) => {
+        const time = Number(chapter.dataset.filmChapter);
+        return Number.isFinite(time) && Math.abs(time - chapters[index]) < 0.001;
+      });
+      const params = new URLSearchParams(location.search);
+      return Boolean(node && card?.getAttribute("aria-pressed") === "true" && document.documentElement.lang === "zh-Hant" && params.get("film") === "04-tutorial" && params.get("lang") === "zh-Hant"
+        && node.readyState >= 2 && node.error === null && node.currentSrc === source && node.paused && Math.abs(node.currentTime - target) < 0.3
+        && tracks.length === 1 && tracks[0].src === trackSource && tracks[0].readyState === 2 && chaptersReady);
+    }, { source: expectedSource, trackSource: expectedTrack, target: targetTime, chapters: chapterTimes }, { timeout: 20_000 });
+
+    await rate.waitFor({ state: "visible", timeout: 5_000 });
+    await rate.selectOption("1.25");
+    await card.scrollIntoViewIfNeeded({ timeout: 5_000 });
+    const before = await video.evaluate((node, key) => {
+      const trackNodes = [...node.querySelectorAll(":scope > track[data-film-track]")];
+      const textTracks = [...node.textTracks];
+      const chapterNodes = [...document.querySelectorAll("[data-film-chapters] [data-film-chapter]")];
+      const cardNode = document.querySelector('[data-film-select="04-tutorial"]');
+      const cardRect = cardNode?.getBoundingClientRect();
+      const probe = { node, trackNodes, textTracks, loadStarts: 0, emptied: 0, trackLoads: 0, trackErrors: 0 };
+      probe.onLoadStart = () => { probe.loadStarts += 1; };
+      probe.onEmptied = () => { probe.emptied += 1; };
+      probe.onTrackLoad = () => { probe.trackLoads += 1; };
+      probe.onTrackError = () => { probe.trackErrors += 1; };
+      node.addEventListener("loadstart", probe.onLoadStart);
+      node.addEventListener("emptied", probe.onEmptied);
+      for (const track of trackNodes) {
+        track.addEventListener("load", probe.onTrackLoad);
+        track.addEventListener("error", probe.onTrackError);
+      }
+      window[key] = probe;
+      return {
+        paused: node.paused,
+        time: node.currentTime,
+        source: node.currentSrc,
+        trackCount: trackNodes.length,
+        trackSource: trackNodes.length === 1 ? trackNodes[0].src : "",
+        rate: node.playbackRate,
+        selectedRate: document.querySelector("[data-film-rate]")?.value ?? "",
+        chapterTimes: chapterNodes.map((chapter) => Number(chapter.dataset.filmChapter)),
+        cardVisible: Boolean(cardNode && cardRect && cardRect.width > 0 && cardRect.height > 0 && cardRect.left >= -1 && cardRect.right <= document.documentElement.clientWidth + 1 && cardRect.top >= -1 && cardRect.bottom <= window.innerHeight + 1),
+      };
+    }, probeName);
+    probeArmed = true;
+    const fixtureReady = before.paused && Math.abs(before.time - targetTime) < 0.3 && before.source === expectedSource
+      && before.trackCount === 1 && before.trackSource === expectedTrack && before.selectedRate === "1.25" && before.rate === 1.25
+      && before.cardVisible && before.chapterTimes.length === chapterTimes.length
+      && before.chapterTimes.every((time, index) => Number.isFinite(time) && Math.abs(time - chapterTimes[index]) < 0.001);
+    fixtureChecked = true;
+    check(engine, "active-film-reselect-deep-link-fixture", fixtureReady,
+      `paused=${before.paused}, time=${Number.isFinite(before.time) ? before.time.toFixed(2) : "unavailable"}, expected=${targetTime.toFixed(2)}, sameSource=${before.source === expectedSource}, track=${before.trackCount}/${before.trackSource === expectedTrack}, rate=${before.selectedRate}/${before.rate}, chapters=${before.chapterTimes.length}, cardVisible=${before.cardVisible}.`);
+    if (!fixtureReady) throw new Error("The paused zh-Hant 04 deep link did not reach its decoded mobile fixture state.");
+
+    await card.click({ timeout: 5_000 });
+    await page.waitForFunction(({ source, startTime }) => {
+      const node = document.querySelector("[data-film-player] > video[data-film-video]");
+      const activeCard = document.querySelector('[data-film-select="04-tutorial"]');
+      const params = new URLSearchParams(location.search);
+      return Boolean(node && activeCard?.getAttribute("aria-pressed") === "true" && params.get("film") === "04-tutorial" && params.get("lang") === "zh-Hant" && node.readyState >= 2
+        && node.error === null && node.currentSrc === source && !node.paused && node.currentTime >= startTime + 0.05 && node.currentTime <= startTime + 8);
+    }, { source: expectedSource, startTime: before.time }, { timeout: 15_000 });
+    const after = await video.evaluate((node, key) => {
+      const probe = window[key];
+      const trackNodes = [...node.querySelectorAll(":scope > track[data-film-track]")];
+      const textTracks = [...node.textTracks];
+      const chapterNodes = [...document.querySelectorAll("[data-film-chapters] [data-film-chapter]")];
+      const params = new URLSearchParams(location.search);
+      return {
+        paused: node.paused,
+        time: node.currentTime,
+        source: node.currentSrc,
+        error: node.error?.code ?? null,
+        readyState: node.readyState,
+        urlFilm: params.get("film"),
+        urlLanguage: params.get("lang"),
+        urlTime: params.get("t") === null ? Number.NaN : Number(params.get("t")),
+        urlHash: location.hash,
+        cardSelected: document.querySelector('[data-film-select="04-tutorial"]')?.getAttribute("aria-pressed") === "true",
+        rate: node.playbackRate,
+        selectedRate: document.querySelector("[data-film-rate]")?.value ?? "",
+        chapterTimes: chapterNodes.map((chapter) => Number(chapter.dataset.filmChapter)),
+        sameVideo: Boolean(probe && probe.node === node),
+        loadStarts: probe?.loadStarts ?? -1,
+        emptied: probe?.emptied ?? -1,
+        trackLoads: probe?.trackLoads ?? -1,
+        trackErrors: probe?.trackErrors ?? -1,
+        sameTrackNodes: Boolean(probe && probe.trackNodes.length === trackNodes.length && probe.trackNodes.every((track, index) => track === trackNodes[index])),
+        sameTextTracks: Boolean(probe && probe.textTracks.length === textTracks.length && probe.textTracks.every((track, index) => track === textTracks[index])),
+      };
+    }, probeName);
+    const urlPreserved = after.urlFilm === id && after.urlLanguage === "zh-Hant" && Number.isFinite(after.urlTime)
+      && after.urlTime >= before.time - 1.25 && after.urlTime <= after.time + 1.25 && after.urlHash === "#films";
+    const chaptersPreserved = after.chapterTimes.length === before.chapterTimes.length
+      && after.chapterTimes.every((time, index) => Number.isFinite(time) && Math.abs(time - before.chapterTimes[index]) < 0.001);
+    const statePreserved = after.time >= before.time - 0.25 && after.time <= before.time + 8 && urlPreserved && !after.paused
+      && after.error === null && after.readyState >= 2 && after.source === expectedSource && after.sameVideo && after.cardSelected
+      && after.loadStarts === 0 && after.emptied === 0 && after.trackLoads === 0 && after.trackErrors === 0 && after.sameTrackNodes && after.sameTextTracks
+      && after.selectedRate === before.selectedRate && after.rate === before.rate && chaptersPreserved;
+    stateChecked = true;
+    check(engine, "active-film-reselect-preserves-playback-state", statePreserved,
+      `time=${before.time.toFixed(2)}→${Number.isFinite(after.time) ? after.time.toFixed(2) : "unavailable"}, url=${after.urlFilm}/${after.urlLanguage}/${Number.isFinite(after.urlTime) ? after.urlTime.toFixed(2) : "unavailable"}/${after.urlHash}, playing=${!after.paused}, selected=${after.cardSelected}, sameSource=${after.source === expectedSource}, loadstart=${after.loadStarts}, emptied=${after.emptied}, trackLoad=${after.trackLoads}, trackError=${after.trackErrors}, sameTrack=${after.sameTrackNodes}/${after.sameTextTracks}, rate=${after.selectedRate}/${after.rate}, chaptersPreserved=${chaptersPreserved}.`);
+
+    try {
+      const handle = await page.waitForFunction(() => {
+        const player = document.querySelector("[data-film-player]");
+        const node = document.querySelector("[data-film-player] > video[data-film-video]");
+        const header = document.querySelector("header.nav--home");
+        if (!player || !node || !header) return false;
+        const playerRect = player.getBoundingClientRect();
+        const rect = node.getBoundingClientRect();
+        const headerRect = header.getBoundingClientRect();
+        const visible = (element) => {
+          if (element.hidden || !element.getClientRects().length) return false;
+          for (let current = element; current; current = current.parentElement) {
+            const style = getComputedStyle(current);
+            if (style.display === "none" || style.visibility === "hidden" || Number(style.opacity) <= 0) return false;
+          }
+          return true;
+        };
+        if (!visible(player) || !visible(node) || rect.width <= 0 || rect.height <= 0 || rect.left < -1 || rect.right > document.documentElement.clientWidth + 1
+          || rect.top < headerRect.bottom - 1 || rect.bottom > window.innerHeight + 1) return false;
+        const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+        if (playerRect.width <= 0 || playerRect.height <= 0 || (hit !== node && !node.contains(hit))) return false;
+        return { videoRect: [rect.left, rect.top, rect.right, rect.bottom].map(Math.round), headerBottom: Math.round(headerRect.bottom), hitTag: hit?.tagName?.toLowerCase() || "none" };
+      }, null, { timeout: 8_000 });
+      const geometry = await handle.jsonValue();
+      visibleChecked = true;
+      check(engine, "active-film-reselect-player-visible", true, `video=${JSON.stringify(geometry.videoRect)}, headerBottom=${geometry.headerBottom}, unoccluded=${geometry.hitTag}.`);
+    } catch (error) {
+      visibleChecked = true;
+      check(engine, "active-film-reselect-player-visible", false, safeDiagnosticTail(error));
+    }
+  } catch (error) {
+    const detail = safeDiagnosticTail(error);
+    if (!fixtureChecked) { fixtureChecked = true; check(engine, "active-film-reselect-deep-link-fixture", false, detail); }
+    if (!stateChecked) { stateChecked = true; check(engine, "active-film-reselect-preserves-playback-state", false, detail); }
+    if (!visibleChecked) { visibleChecked = true; check(engine, "active-film-reselect-player-visible", false, detail); }
+  } finally {
+    if (probeArmed) {
+      try {
+        await video.evaluate((node, key) => {
+          const probe = window[key];
+          if (!probe) return;
+          node.removeEventListener("loadstart", probe.onLoadStart);
+          node.removeEventListener("emptied", probe.onEmptied);
+          for (const track of probe.trackNodes) {
+            track.removeEventListener("load", probe.onTrackLoad);
+            track.removeEventListener("error", probe.onTrackError);
+          }
+          delete window[key];
+        }, probeName);
+      } catch { /* Navigation may have discarded the page-local probe. */ }
+    }
+    try {
+      await page.setViewportSize({ width: 1280, height: 800 });
+      await page.waitForFunction(() => window.innerWidth === 1280 && window.innerHeight === 800, null, { timeout: 3_000 });
+      check(engine, "active-film-reselect-viewport-restored", true, "Viewport returned to 1280x800.");
+    } catch (error) {
+      check(engine, "active-film-reselect-viewport-restored", false, safeDiagnosticTail(error));
+    }
+  }
+}
 async function checkActiveFilmDownloadsAfterLocaleSwitch(page, engine, data) {
   const id = "01-tour";
   const item = data.byId.get(id);
@@ -1553,6 +1749,7 @@ async function checkEngine(name, launcher, channel, mode, base, data) {
       await checkLayoutAndLocales(page, name);
 
       if (channel === "chrome") {
+        await checkActiveFilmReselection(page, name, base, data);
         const firstCue = data.cuesById.get("01-tour")?.[0];
         const deepTime = firstCue ? Math.max(0.1, firstCue.start + Math.min(0.2, (firstCue.end - firstCue.start) / 2)) : 1.25;
         const deepUrl = new URL(base);
