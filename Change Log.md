@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- 2026-12-21 - Add a four-film library with 22 localized player strings across 18 Website languages, English captions and chapter navigation for films 01, 02 and 04. Revalidate the film manifest and chapter metadata whenever requested. Keep chapter buttons within the available player column and wrap long labels. Illustrate the released v1.0.0 Public Beta and capture homepage navigation in the Website walkthrough. Keep narrow-screen playback at 16:9 with controls that leave links unobstructed. Add a silent reduced-motion-aware Hero loop and fixed SP44 identifiers with visible Design 4 marks on films 01–04. <!-- OpenAI-Codex_film44_docs --> <!-- OpenAI-Codex_website01 -->
+- 2026-12-21 - Add a four-film library with 22 localized player strings across 18 Website languages, English captions and chapter navigation for films 01, 02 and 04. Revalidate the film manifest and chapter metadata whenever requested. Keep chapter buttons within the available player column and wrap long labels. Keep user-selected film and chapter views beneath the fixed navigation, avoiding scroll when the video already fits. Illustrate the released v1.0.0 Public Beta and capture homepage navigation in the Website walkthrough. Keep narrow-screen playback at 16:9 with controls that leave links unobstructed. Add a silent reduced-motion-aware Hero loop and fixed SP44 identifiers with visible Design 4 marks on films 01–04. <!-- OpenAI-Codex_film44_docs --> <!-- OpenAI-Codex_website01 -->
 
 - Hide the duplicate stage icon in lower-band previews while retaining the full-stage button, keyboard focus and separate playback control. <!-- OpenAI-Codex -->
 

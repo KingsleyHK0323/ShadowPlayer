@@ -63,6 +63,7 @@ if (page && hero) {
     heroStartingToken: 0,
     heroStarting: null,
     intentToken: 0,
+    focusIntentToken: 0,
     heroSourcesSet: false,
     heroUserChoice: null,
     heroVisible: !window.IntersectionObserver,
@@ -497,8 +498,23 @@ if (page && hero) {
   }
 
   function focusPlayer() {
-    if (!ui.player || !ui.video) return;
-    ui.player.scrollIntoView({ block: "nearest", behavior: "auto" });
+    if (!ui.player || ui.player.hidden || !ui.video || !state.selectedId) return;
+    const rect = ui.video.getBoundingClientRect();
+    const nav = document.querySelector(".nav");
+    const navRect = nav?.getBoundingClientRect();
+    const navPosition = nav ? window.getComputedStyle(nav).position : "";
+    const navBottom = navRect && (navPosition === "fixed" || navPosition === "sticky") && navRect.top <= 0 && navRect.bottom > 0
+      ? navRect.bottom : 0;
+    const visibleTop = Math.min(window.innerHeight, Math.max(0, navBottom) + 16);
+    const visibleBottom = Math.max(visibleTop, window.innerHeight - 16);
+    const visibleHeight = visibleBottom - visibleTop;
+    let scrollDelta = 0;
+    if (rect.height > visibleHeight) scrollDelta = rect.bottom - visibleBottom;
+    else if (rect.top < visibleTop) scrollDelta = rect.top - visibleTop;
+    else if (rect.bottom > visibleBottom) scrollDelta = rect.bottom - visibleBottom;
+    if (Math.abs(scrollDelta) >= 1) {
+      window.scrollTo({ top: Math.max(0, window.scrollY + scrollDelta), behavior: "instant" });
+    }
     ui.video.focus({ preventScroll: true });
   }
 
@@ -557,7 +573,7 @@ if (page && hero) {
     }
   }
 
-  async function selectFilm(id, { seekSeconds = 0, updateUrl = true, focus = true, autoplay = false, intentToken = null } = {}) {
+  async function selectFilm(id, { seekSeconds = 0, updateUrl = true, focus = true, autoplay = false, intentToken = null, focusIntentToken = null } = {}) {
     if (!allowedFilmIds.has(id)) return;
     const records = state.manifest || await loadManifest();
     if (intentToken !== null && intentToken !== state.intentToken) return;
@@ -592,7 +608,7 @@ if (page && hero) {
     void loadChapters(record, token);
     updateHeroPlayback();
     applyCopy();
-    if (focus) focusPlayer();
+    if (focus && (focusIntentToken === null || focusIntentToken === state.focusIntentToken) && document.visibilityState === "visible") focusPlayer();
     if (autoplay) tryPlaySelected(token);
   }
 
@@ -719,7 +735,8 @@ if (page && hero) {
 
   ui.cards.forEach((button) => button.addEventListener("click", () => {
     const intentToken = ++state.intentToken;
-    void selectFilm(button.dataset.filmSelect, { autoplay: true, intentToken });
+    const focusIntentToken = ++state.focusIntentToken;
+    void selectFilm(button.dataset.filmSelect, { autoplay: true, intentToken, focusIntentToken });
   }));
   ui.downloads.forEach((link) => {
     link.addEventListener("click", () => restoreDownloadLink(link));
@@ -740,9 +757,14 @@ if (page && hero) {
   });
   ui.chapters?.addEventListener("click", (event) => {
     const button = event.target.closest("[data-film-chapter]");
-    if (!button || !state.selectedRecord) return;
-    setPendingSeek(Number(button.dataset.filmChapter), state.selectionToken);
-    if (state.pendingSeek) applyPendingSeek(state.selectionToken);
+    if (!button || !state.selectedRecord || !ui.chapters.contains(button)) return;
+    const seconds = Number(button.dataset.filmChapter);
+    const token = state.selectionToken;
+    const selectedId = state.selectedId;
+    if (!Number.isFinite(seconds) || seconds < 0 || seconds > state.selectedRecord.duration) return;
+    setPendingSeek(seconds, token);
+    if (state.pendingSeek) applyPendingSeek(token);
+    if (event.isTrusted && token === state.selectionToken && selectedId === state.selectedId && ui.chapters.contains(button)) focusPlayer();
   });
   ui.video?.addEventListener("loadedmetadata", () => applyPendingSeek(state.selectionToken));
   ui.video?.addEventListener("ratechange", syncPlaybackRateFromMedia);
@@ -765,6 +787,7 @@ if (page && hero) {
   window.addEventListener("popstate", currentDeepLink);
   window.addEventListener("resize", () => keepFocusedChapterVisible(), { passive: true });
   window.addEventListener("shadowplayer:localechange", () => {
+    state.focusIntentToken += 1;
     applyCopy();
     renderCatalog();
     const statusKey = state.statusKind === "media" ? "loadError" : state.statusKind === "details" ? "manifestError" : state.statusKind === "captions" ? "captionsError" : "";

@@ -1049,6 +1049,110 @@ async function checkPlaybackAndCue(page, engine, decoded, data) {
   }
 }
 
+async function checkTutorialLateChapterVisibility(page, engine, data, decoded) {
+  const id = "04-tutorial";
+  const item = data.byId.get(id);
+  const chapters = data.chaptersById.get(id) || [];
+  const chapterIndex = chapters.length - 1;
+  const chapter = chapters[chapterIndex];
+  const firstChapterTime = chapters[0]?.time;
+  if (!item || decoded?.item?.id !== id || decoded.metadata?.readyState < 2 || decoded.metadata?.error !== null || chapterIndex < 1 || !Number.isFinite(chapter?.time) || !Number.isFinite(firstChapterTime) || !Number.isFinite(chapters[chapterIndex - 1]?.time) || chapter.time <= firstChapterTime + 0.75 || chapter.time <= chapters[chapterIndex - 1].time) {
+    check(engine, "tutorial-late-chapter-fixture", false, "The 04 tutorial lacks decoded media or a distinct final chapter target.");
+    return;
+  }
+
+  const expectedSource = artifactHref(page.url(), data.videoBase, item.src);
+  const video = page.locator("[data-film-player] > video[data-film-video]");
+  const chapterButtons = page.locator("[data-film-chapters] [data-film-chapter]");
+  const targetTime = chapter.time;
+  const startTime = Math.max(firstChapterTime, targetTime - 1);
+  for (const [width, height] of [[320, 568], [390, 844], [1280, 800]]) {
+    const label = `${width}x${height}`;
+    try {
+      await page.setViewportSize({ width, height });
+      await page.waitForFunction(({ expectedWidth, expectedHeight }) => window.innerWidth === expectedWidth && window.innerHeight === expectedHeight,
+        { expectedWidth: width, expectedHeight: height }, { timeout: 3_000 });
+      await video.waitFor({ state: "visible", timeout: 5_000 });
+      const metadata = await waitForMetadata(page, 2, expectedSource);
+      if (metadata.readyState < 2 || metadata.error !== null || metadata.currentSrc !== expectedSource) throw new Error("Tutorial video metadata or source is not ready.");
+      if (await chapterButtons.count() !== chapters.length) throw new Error("Tutorial chapter button count changed after selection.");
+      await video.evaluate((node, time) => { node.pause(); node.currentTime = time; }, startTime);
+      await page.waitForFunction(({ time, source }) => {
+        const node = document.querySelector("[data-film-player] > video[data-film-video]");
+        return Boolean(node && node.paused && node.error === null && node.currentSrc === source && Math.abs(node.currentTime - time) <= 0.25);
+      }, { time: startTime, source: expectedSource }, { timeout: 5_000 });
+      const before = await video.evaluate((node) => ({ paused: node.paused, currentTime: node.currentTime, error: node.error?.code ?? null }));
+      if (!before.paused || before.error !== null || Math.abs(before.currentTime - startTime) > 0.25) throw new Error("Tutorial video was not paused at the distinct pre-chapter time.");
+      const lateChapter = chapterButtons.nth(chapterIndex);
+      await lateChapter.waitFor({ state: "visible", timeout: 5_000 });
+      await lateChapter.click({ timeout: 5_000 });
+      await page.waitForFunction(({ time, source }) => {
+        const node = document.querySelector("[data-film-player] > video[data-film-video]");
+        return Boolean(node && node.readyState >= 2 && node.error === null && node.currentSrc === source && Math.abs(node.currentTime - time) <= 0.35);
+      }, { time: targetTime, source: expectedSource }, { timeout: 8_000 });
+      const after = await video.evaluate((node) => ({ paused: node.paused, currentTime: node.currentTime, readyState: node.readyState, error: node.error?.code ?? null, currentSrc: node.currentSrc }));
+      const seekMatches = after.readyState >= 2 && after.error === null && after.currentSrc === expectedSource && Math.abs(after.currentTime - targetTime) <= 0.35;
+      check(engine, `tutorial-late-chapter-seek-${label}`, seekMatches,
+        `target=${targetTime.toFixed(3)}s, actual=${Number.isFinite(after.currentTime) ? after.currentTime.toFixed(3) : "unavailable"}s, paused=${after.paused}, error=${after.error}.`);
+      check(engine, `tutorial-late-chapter-remains-paused-${label}`, after.paused,
+        `target=${targetTime.toFixed(3)}s, actual=${Number.isFinite(after.currentTime) ? after.currentTime.toFixed(3) : "unavailable"}s, paused=${after.paused}.`);
+
+      let visibleStateReached = false;
+      try {
+        await page.waitForFunction(() => {
+          const node = document.querySelector("[data-film-player] > video[data-film-video]");
+          const header = document.querySelector("header.nav--home");
+          if (!node || !header) return false;
+          const headerStyle = getComputedStyle(header);
+          const videoRect = node.getBoundingClientRect();
+          const headerRect = header.getBoundingClientRect();
+          const visible = (element) => {
+            if (element.hidden || !element.getClientRects().length) return false;
+            for (let current = element; current; current = current.parentElement) {
+              const style = getComputedStyle(current);
+              if (style.display === "none" || style.visibility === "hidden" || Number(style.opacity) <= 0) return false;
+            }
+            return true;
+          };
+          const videoVisible = visible(node);
+          const headerVisible = visible(header);
+          return videoVisible && headerVisible && (headerStyle.position === "fixed" || headerStyle.position === "sticky") && videoRect.width > 0 && videoRect.height > 0 && videoRect.left >= -1 && videoRect.right <= document.documentElement.clientWidth + 1 && videoRect.top >= headerRect.bottom - 1 && videoRect.bottom <= window.innerHeight + 1;
+        }, null, { timeout: 5_000 });
+        visibleStateReached = true;
+      } catch { /* Geometry below reports the actual final viewport state. */ }
+      const geometry = await page.evaluate(() => {
+        const node = document.querySelector("[data-film-player] > video[data-film-video]");
+        const header = document.querySelector("header.nav--home");
+        if (!node || !header) return { video: null, header: null, viewportWidth: document.documentElement.clientWidth, viewportHeight: window.innerHeight, headerPosition: "missing", videoVisible: false };
+        const videoRect = node.getBoundingClientRect();
+        const headerRect = header.getBoundingClientRect();
+        const headerStyle = getComputedStyle(header);
+        const visible = (element) => {
+          if (element.hidden || !element.getClientRects().length) return false;
+          for (let current = element; current; current = current.parentElement) {
+            const style = getComputedStyle(current);
+            if (style.display === "none" || style.visibility === "hidden" || Number(style.opacity) <= 0) return false;
+          }
+          return true;
+        };
+        const videoVisible = visible(node);
+        const headerVisible = visible(header);
+        const fullyVisible = videoVisible && headerVisible && (headerStyle.position === "fixed" || headerStyle.position === "sticky") && videoRect.width > 0 && videoRect.height > 0 && videoRect.left >= -1 && videoRect.right <= document.documentElement.clientWidth + 1 && videoRect.top >= headerRect.bottom - 1 && videoRect.bottom <= window.innerHeight + 1;
+        const describe = (element, rect) => ({ tag: element.tagName.toLowerCase(), id: element.id || "", className: typeof element.className === "string" ? element.className : "", rect: [rect.left, rect.top, rect.right, rect.bottom].map((value) => Math.round(value)) });
+        return { video: describe(node, videoRect), header: describe(header, headerRect), viewportWidth: document.documentElement.clientWidth, viewportHeight: window.innerHeight, headerPosition: headerStyle.position, videoVisible, headerVisible, fullyVisible };
+      });
+      check(engine, `tutorial-late-chapter-video-visible-${label}`, visibleStateReached && geometry.fullyVisible,
+        `video=${compactGeometry([geometry.video])}, header=${compactGeometry([geometry.header])}, viewport=${geometry.viewportWidth}x${geometry.viewportHeight}, headerPosition=${geometry.headerPosition}, videoVisible=${geometry.videoVisible}, headerVisible=${geometry.headerVisible}, fullFrameVisible=${geometry.fullyVisible}.`);
+    } catch (error) {
+      const detail = safeDiagnosticTail(error);
+      check(engine, `tutorial-late-chapter-seek-${label}`, false, detail);
+      check(engine, `tutorial-late-chapter-remains-paused-${label}`, false, "The late chapter action did not reach its paused-state check.");
+      check(engine, `tutorial-late-chapter-video-visible-${label}`, false, "The late chapter action did not reach its viewport check.");
+    }
+  }
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.waitForFunction(() => window.innerWidth === 1280 && window.innerHeight === 800, null, { timeout: 3_000 });
+}
 async function checkActiveFilmDownloadsAfterLocaleSwitch(page, engine, data) {
   const id = "01-tour";
   const item = data.byId.get(id);
@@ -1133,6 +1237,28 @@ async function checkHeroViewportLayout(page, engine) {
         await page.setViewportSize({ width, height });
         await page.waitForFunction(({ expectedWidth, expectedHeight }) => window.innerWidth === expectedWidth && window.innerHeight === expectedHeight,
           { expectedWidth: width, expectedHeight: height }, { timeout: 3_000 });
+        await page.waitForFunction(() => {
+          const row = document.querySelector(".hero--film .hero-text .btn-row");
+          const hero = row?.closest(".hero--film");
+          if (!row || !hero) return false;
+          const visible = (node) => {
+            if (!node || node.hidden || !node.getClientRects().length) return false;
+            for (let current = node; current; current = current.parentElement) {
+              const style = getComputedStyle(current);
+              const rect = current.getBoundingClientRect();
+              if (style.display === "none" || style.visibility === "hidden" || Number(style.opacity) <= 0 || rect.width <= 0 || rect.height <= 0) return false;
+            }
+            const rect = node.getBoundingClientRect();
+            return rect.right > 0 && rect.left < document.documentElement.clientWidth && rect.bottom > 0 && rect.top < window.innerHeight;
+          };
+          const ctas = [...row.querySelectorAll("a, button")].filter(visible);
+          if (!ctas.length) return false;
+          const animations = new Set(row.getAnimations({ subtree: true }));
+          for (let current = row; current; current = current.parentElement) {
+            for (const animation of current.getAnimations()) animations.add(animation);
+          }
+          return [...animations].every((animation) => animation.playState === "finished" || animation.playState === "idle");
+        }, null, { timeout: 8_000 });
         await toggle.waitFor({ state: "visible", timeout: 5_000 });
         const geometry = await page.evaluate(() => {
           const hero = document.querySelector(".hero--film");
@@ -1236,7 +1362,9 @@ async function checkHeroViewportLayout(page, engine) {
             `video=${compactGeometry([geometry.heroFilmRect])}, media=${compactGeometry([geometry.heroFilmMediaRect])}, visible=${geometry.heroFilmVisible}/${geometry.heroFilmMediaVisible}, size=${geometry.heroFilmPositiveSize}, inside=${geometry.heroFilmInsideViewport}, aspectErrorPx=${Number.isFinite(geometry.heroFilmAspectErrorPx) ? geometry.heroFilmAspectErrorPx.toFixed(2) : "unavailable"}, objectFit=${geometry.heroFilmObjectFit}, fullFrame=${geometry.heroFilmFullFrame}, belowCtas=${geometry.heroFilmBelowCtas}, noCtaOverlap=${geometry.heroFilmNoCtaOverlap}, ctas=${compactGeometry(geometry.heroFilmCtas)}.`);
         }
       } catch (error) {
-        check(engine, `hero-viewport-${width}x${height}`, false, safeDiagnosticTail(error));
+        const detail = safeDiagnosticTail(error);
+        check(engine, `hero-viewport-${width}x${height}`, false, detail);
+        if (width === 320 || width === 390) check(engine, `hero-film-viewport-${width}x${height}`, false, detail);
       }
     }
   } finally {
@@ -1254,9 +1382,19 @@ async function checkHeroDefaults(page, engine, data) {
   const toggle = page.locator("button[data-film-hero-toggle]");
   try { await toggle.waitFor({ state: "visible", timeout: 8_000 }); }
   catch (error) { check(engine, "hero-toggle-present", false, safeDiagnosticTail(error)); }
-  const state = await hero.evaluate((node) => ({ muted: node.muted, loop: node.loop, playsInline: node.playsInline, paused: node.paused, poster: node.poster }));
-  check(engine, "hero-defaults", state.muted && state.loop && state.playsInline && state.poster === artifactHref(page.url(), data.videoBase, data.byId.get("05-hero").poster),
-    "Hero defaults or poster disagree with the manifest.");
+  const state = await hero.evaluate((node) => ({
+    muted: node.muted,
+    loop: node.loop,
+    playsInlineAttribute: node.hasAttribute("playsinline"),
+    playsInlinePropertySupported: "playsInline" in node,
+    playsInlineProperty: "playsInline" in node ? node.playsInline : null,
+    paused: node.paused,
+    poster: node.poster,
+  }));
+  const posterMatches = state.poster === artifactHref(page.url(), data.videoBase, data.byId.get("05-hero").poster);
+  const playsInlineValid = state.playsInlineAttribute && (!state.playsInlinePropertySupported || state.playsInlineProperty === true);
+  check(engine, "hero-defaults", state.muted && state.loop && playsInlineValid && posterMatches,
+    `muted=${state.muted}, loop=${state.loop}, playsInlineAttribute=${state.playsInlineAttribute}, playsInlinePropertySupported=${state.playsInlinePropertySupported}, playsInlineProperty=${state.playsInlineProperty}, posterMatches=${posterMatches}.`);
   check(engine, "hero-toggle-present", await toggle.count() === 1 && await toggle.isVisible(), "Hero playback toggle is missing or hidden.");
 }
 
@@ -1452,6 +1590,7 @@ async function checkEngine(name, launcher, channel, mode, base, data) {
               "The playback speed did not return to 1× after the persistence check.");
           }
           if (selected.metadata) await selected.video.evaluate((node) => node.pause());
+          if (id === "04-tutorial") await checkTutorialLateChapterVisibility(page, name, data, selected);
         }
         const heroPausedBeforeSwitch = await page.locator("video[data-film-hero]").evaluate((node) => node.paused);
         check(name, "film-switch-keeps-hero-paused", heroPausedBeforeSwitch, "Selecting a film restarted the paused hero video.");
