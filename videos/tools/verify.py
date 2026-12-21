@@ -39,6 +39,25 @@ SILENCE_DB = -55.0
 SILENCE_MIN_SECONDS = 3.0
 MAX_SCENES = 2000
 MAX_SAMPLES = 4096
+PUBLIC_VIDEO_IDS = ("SP44-01", "SP44-02", "SP44-03", "SP44-04", "SP44-05")
+SLUG_PUBLIC_IDS = dict(zip(SLUGS, PUBLIC_VIDEO_IDS, strict=True))
+WATERMARK_ROWS = 16
+WATERMARK_COLUMNS = 30
+WATERMARK_SAMPLE_COUNT = 15
+WATERMARK_MIN_SAMPLES = 9
+WATERMARK_MAX_SAMPLES = 17
+WATERMARK_CONTRAST_CLIP = 2.0
+WATERMARK_MIN_SCORE = 0.12
+WATERMARK_MIN_MARGIN = 0.06
+WATERMARK_MIN_WINNER_FRACTION = 0.60
+WATERMARK_FRAME_WIDTH = 1920
+WATERMARK_FRAME_HEIGHT = 1080
+WATERMARK_GRID_HEIGHT = 1024
+VISIBLE_MARK_REGION = (1744, 22, 112, 112)
+VISIBLE_MARK_CONTRAST = 16.0
+VISIBLE_MARK_FRACTION = 0.25
+MAX_READ_ID_BYTES = 100_000_000
+MAX_READ_ID_FRAMES = 36_000
 SOURCE_FILES = (
     ".gitattributes",
     "package.json",
@@ -708,6 +727,371 @@ def _decode_selected_frames(path: Path, frames: list[int], width: int, height: i
     return [result.stdout[offset:offset + frame_bytes] for offset in range(0, expected, frame_bytes)]
 
 
+def _embedded_watermark_code(public_id: str, rows: int = WATERMARK_ROWS, columns: int = WATERMARK_COLUMNS) -> tuple[int, ...]:
+    if public_id not in PUBLIC_VIDEO_IDS:
+        raise VerificationError("Unknown public watermark id")
+    rows = _integer(rows, "watermark rows", 1)
+    columns = _integer(columns, "watermark columns", 1)
+    if rows * columns > MAX_SAMPLES:
+        raise VerificationError("Watermark code length exceeds the safe limit")
+    prefix = f"ShadowPlayer/KingsleyHK0323/{public_id}/v1/"
+    signs = []
+    for index in range(rows * columns):
+        bit = hashlib.sha256(f"{prefix}{index}".encode("utf-8")).digest()[0] & 1
+        signs.append(1 if bit else -1)
+    return tuple(signs)
+
+
+def _watermark_sample_indices(frame_count: int, sample_count: int = WATERMARK_SAMPLE_COUNT) -> tuple[int, ...]:
+    frame_count = _integer(frame_count, "watermark frame count", 1)
+    sample_count = _integer(sample_count, "watermark sample count", 1)
+    if not WATERMARK_MIN_SAMPLES <= sample_count <= WATERMARK_MAX_SAMPLES or frame_count < sample_count:
+        raise VerificationError("Watermark sample count is outside the supported frame range")
+    indices = tuple((index * (frame_count - 1) + (sample_count - 1) // 2) // (sample_count - 1) for index in range(sample_count))
+    if len(set(indices)) != sample_count:
+        raise VerificationError("Watermark sample frame indices are not unique")
+    return indices
+
+
+def _checker_contrasts(gray_frame: bytes, width: int, height: int, rows: int = WATERMARK_ROWS, columns: int = WATERMARK_COLUMNS) -> tuple[float, ...]:
+    if not isinstance(gray_frame, (bytes, bytearray, memoryview)):
+        raise VerificationError("Watermark frame must be grayscale bytes")
+    width = _integer(width, "watermark frame width", 1)
+    height = _integer(height, "watermark frame height", 1)
+    rows = _integer(rows, "watermark rows", 1)
+    columns = _integer(columns, "watermark columns", 1)
+    if len(gray_frame) != width * height or width % columns or height % rows:
+        raise VerificationError("Watermark frame dimensions do not match the checker grid")
+    cell_width = width // columns
+    cell_height = height // rows
+    if cell_width % 2 or cell_height % 2:
+        raise VerificationError("Watermark cells must have four equal quadrants")
+    half_width = cell_width // 2
+    half_height = cell_height // 2
+    quadrant_area = half_width * half_height
+    if quadrant_area <= 0:
+        raise VerificationError("Watermark cell quadrants are empty")
+    pixels = memoryview(gray_frame)
+    contrasts: list[float] = []
+    for cell_y in range(rows):
+        cell_top = cell_y * cell_height
+        for cell_x in range(columns):
+            cell_left = cell_x * cell_width
+            totals = [0, 0, 0, 0]
+            for y in range(half_height):
+                row_top = (cell_top + y) * width + cell_left
+                row_bottom = (cell_top + half_height + y) * width + cell_left
+                for x in range(half_width):
+                    totals[0] += pixels[row_top + x]
+                    totals[1] += pixels[row_top + half_width + x]
+                    totals[2] += pixels[row_bottom + x]
+                    totals[3] += pixels[row_bottom + half_width + x]
+            top_left, top_right, bottom_left, bottom_right = (total / quadrant_area for total in totals)
+            contrasts.append((top_left + bottom_right - top_right - bottom_left) / 2.0)
+    return tuple(contrasts)
+
+
+def _watermark_grid_sample(gray_frame: bytes) -> tuple[float, ...]:
+    expected = WATERMARK_FRAME_WIDTH * WATERMARK_FRAME_HEIGHT
+    if not isinstance(gray_frame, (bytes, bytearray, memoryview)) or len(gray_frame) != expected:
+        raise VerificationError("Watermark sample must be a full native 1920x1080 grayscale frame")
+    grid_end = WATERMARK_FRAME_WIDTH * WATERMARK_GRID_HEIGHT
+    return _checker_contrasts(gray_frame[:grid_end], WATERMARK_FRAME_WIDTH, WATERMARK_GRID_HEIGHT)
+
+
+def _watermark_code_correlation(observed: object, signs: object) -> float:
+    if not isinstance(observed, (tuple, list)) or not isinstance(signs, (tuple, list)) or not observed or len(observed) != len(signs):
+        raise VerificationError("Watermark observations and code lengths disagree")
+    values: list[float] = []
+    code: list[float] = []
+    for value, sign in zip(observed, signs, strict=True):
+        measured = _finite_number(value, "watermark contrast")
+        if isinstance(sign, bool) or not isinstance(sign, int) or sign not in (-1, 1):
+            raise VerificationError("Watermark code signs must be exactly -1 or 1")
+        values.append(max(-WATERMARK_CONTRAST_CLIP, min(WATERMARK_CONTRAST_CLIP, measured)))
+        code.append(float(sign))
+    value_mean = sum(values) / len(values)
+    code_mean = sum(code) / len(code)
+    centered_values = [value - value_mean for value in values]
+    centered_code = [sign - code_mean for sign in code]
+    value_norm = math.sqrt(sum(value * value for value in centered_values))
+    code_norm = math.sqrt(sum(sign * sign for sign in centered_code))
+    if value_norm <= 1e-12 or code_norm <= 1e-12:
+        return 0.0
+    correlation = sum(value * sign for value, sign in zip(centered_values, centered_code, strict=True)) / (value_norm * code_norm)
+    if not math.isfinite(correlation):
+        raise VerificationError("Watermark correlation is not finite")
+    return max(-1.0, min(1.0, correlation))
+
+
+def _score_watermark_samples(samples: object, codebooks: object) -> dict[str, object]:
+    if not isinstance(samples, (tuple, list)) or not isinstance(codebooks, dict) or not codebooks:
+        raise VerificationError("Watermark samples and codebooks are required")
+    if not samples:
+        raise VerificationError("Watermark samples cannot be empty")
+    if len(samples) > WATERMARK_MAX_SAMPLES:
+        raise VerificationError("Watermark sample count exceeds the safe limit")
+    if any(not isinstance(code_id, str) or not code_id for code_id in codebooks):
+        raise VerificationError("Watermark candidate ids must be non-empty strings")
+    code_lengths = {len(code) for code in codebooks.values() if isinstance(code, (tuple, list))}
+    if len(code_lengths) != 1 or any(not isinstance(code, (tuple, list)) for code in codebooks.values()):
+        raise VerificationError("Watermark candidate code lengths disagree")
+    code_length = next(iter(code_lengths))
+    if code_length <= 0:
+        raise VerificationError("Watermark candidate codes are empty")
+    correlations: dict[str, list[float]] = {code_id: [] for code_id in codebooks}
+    for sample in samples:
+        if not isinstance(sample, (tuple, list)) or len(sample) != code_length:
+            raise VerificationError("Watermark sample has an invalid checker-grid length")
+        for code_id, code in codebooks.items():
+            correlations[code_id].append(_watermark_code_correlation(sample, code))
+    aggregate_scores = {
+        code_id: sorted(values)[len(values) // 2] if len(values) % 2 else (sorted(values)[len(values) // 2 - 1] + sorted(values)[len(values) // 2]) / 2.0
+        for code_id, values in correlations.items()
+    }
+    ranked = sorted(aggregate_scores.items(), key=lambda pair: (-pair[1], pair[0]))
+    top_id, top_score = ranked[0]
+    second_score = ranked[1][1] if len(ranked) > 1 else -1.0
+    margin = top_score - second_score
+    winner_votes = 0
+    for sample_index in range(len(samples)):
+        per_sample = sorted(((values[sample_index], code_id) for code_id, values in correlations.items()), key=lambda pair: (-pair[0], pair[1]))
+        if len(per_sample) == 1 or per_sample[0][0] > per_sample[1][0] + 1e-12:
+            if per_sample[0][1] == top_id:
+                winner_votes += 1
+    required_votes = math.ceil(len(samples) * WATERMARK_MIN_WINNER_FRACTION)
+    reason = "identified"
+    if len(samples) < WATERMARK_MIN_SAMPLES:
+        reason = "insufficient-samples"
+    elif top_score < WATERMARK_MIN_SCORE:
+        reason = "weak-signal"
+    elif margin < WATERMARK_MIN_MARGIN:
+        reason = "ambiguous-codebook"
+    elif winner_votes < required_votes:
+        reason = "inconsistent-samples"
+    return {
+        "status": "identified" if reason == "identified" else "unknown",
+        "detectedId": top_id if reason == "identified" else None,
+        "topCandidateId": top_id,
+        "sampleCount": len(samples),
+        "minimumSamples": WATERMARK_MIN_SAMPLES,
+        "score": round(top_score, 6),
+        "margin": round(margin, 6),
+        "winnerSamples": winner_votes,
+        "requiredWinnerSamples": required_votes,
+        "thresholds": {
+            "scoreMinimum": WATERMARK_MIN_SCORE,
+            "marginMinimum": WATERMARK_MIN_MARGIN,
+            "winnerFractionMinimum": WATERMARK_MIN_WINNER_FRACTION,
+            "contrastClipLuma": WATERMARK_CONTRAST_CLIP,
+        },
+        "candidateScores": [{"id": code_id, "score": round(score, 6)} for code_id, score in ranked],
+        "reason": reason,
+    }
+
+
+def _decode_watermark_frames(path: Path, frames: tuple[int, ...], timeout: float) -> list[bytes]:
+    if not frames or len(frames) > WATERMARK_MAX_SAMPLES or any(isinstance(frame, bool) or not isinstance(frame, int) or frame < 0 for frame in frames):
+        raise VerificationError("Watermark frame selection is outside the safe limit")
+    selection = "+".join(f"eq(n\\,{frame})" for frame in sorted(set(frames)))
+    frame_bytes = WATERMARK_FRAME_WIDTH * WATERMARK_FRAME_HEIGHT
+    result = _run(
+        [
+            "ffmpeg", "-hide_banner", "-nostdin", "-nostats", "-v", "error", "-i", str(path), "-map", "0:v:0",
+            "-vf", f"select='{selection}'", "-fps_mode", "passthrough", "-frames:v", str(len(set(frames))),
+            "-pix_fmt", "gray", "-f", "rawvideo", "pipe:1",
+        ],
+        timeout,
+    )
+    expected = len(set(frames)) * frame_bytes
+    if len(result.stdout) != expected:
+        raise VerificationError("ffmpeg returned an unexpected number of watermark samples")
+    return [result.stdout[offset:offset + frame_bytes] for offset in range(0, expected, frame_bytes)]
+
+
+def _load_visible_mark_masks(path: Path) -> tuple[tuple[int, ...], tuple[int, ...], dict[str, int]]:
+    try:
+        from PIL import Image, ImageOps
+    except ImportError as exc:
+        raise VerificationError("Pillow is required for visible watermark checks") from exc
+    try:
+        with Image.open(path) as source:
+            source.verify()
+        with Image.open(path) as source:
+            if source.format != "WEBP" or source.width <= 0 or source.height <= 0 or source.width > 8192 or source.height > 8192 or source.width * source.height > 40_000_000:
+                raise VerificationError("Visible watermark reference image is invalid")
+            source_width, source_height = source.size
+            reference = source.convert("RGBA")
+            fitted = ImageOps.contain(reference, (VISIBLE_MARK_REGION[2], VISIBLE_MARK_REGION[3]), method=Image.Resampling.LANCZOS)
+            canvas = Image.new("RGBA", (VISIBLE_MARK_REGION[2], VISIBLE_MARK_REGION[3]), (0, 0, 0, 0))
+            canvas.alpha_composite(fitted, ((canvas.width - fitted.width) // 2, (canvas.height - fitted.height) // 2))
+            pixels = list(canvas.getdata())
+    except VerificationError:
+        raise
+    except Exception as exc:
+        raise VerificationError("Visible watermark reference image could not be decoded") from exc
+    bright: list[int] = []
+    dark: list[int] = []
+    for index, (red, green, blue, alpha) in enumerate(pixels):
+        luminance = 0.2126 * red + 0.7152 * green + 0.0722 * blue
+        if alpha >= 32 and luminance >= 160.0:
+            bright.append(index)
+        if alpha <= 16 or (alpha >= 32 and luminance <= 96.0):
+            dark.append(index)
+    if len(bright) < 20 or len(dark) < 20:
+        raise VerificationError("Visible watermark reference does not contain usable bright and dark masks")
+    return tuple(bright), tuple(dark), {"sourceWidth": source_width, "sourceHeight": source_height, "brightPixels": len(bright), "darkPixels": len(dark)}
+
+
+def _visible_mark_contrast(gray_frame: bytes, bright_mask: tuple[int, ...], dark_mask: tuple[int, ...], *, width: int = WATERMARK_FRAME_WIDTH, height: int = WATERMARK_FRAME_HEIGHT, region: tuple[int, int, int, int] = VISIBLE_MARK_REGION) -> float:
+    if not isinstance(gray_frame, (bytes, bytearray, memoryview)):
+        raise VerificationError("Visible watermark frame must be grayscale bytes")
+    width = _integer(width, "visible watermark frame width", 1)
+    height = _integer(height, "visible watermark frame height", 1)
+    if len(gray_frame) != width * height or not isinstance(region, tuple) or len(region) != 4:
+        raise VerificationError("Visible watermark frame geometry is invalid")
+    x, y, region_width, region_height = region
+    x = _integer(x, "visible watermark x", 0)
+    y = _integer(y, "visible watermark y", 0)
+    region_width = _integer(region_width, "visible watermark width", 1)
+    region_height = _integer(region_height, "visible watermark height", 1)
+    if x + region_width > width or y + region_height > height:
+        raise VerificationError("Visible watermark region exceeds the frame")
+    area = region_width * region_height
+    if not bright_mask or not dark_mask or any(index < 0 or index >= area for index in (*bright_mask, *dark_mask)):
+        raise VerificationError("Visible watermark masks are empty or out of bounds")
+    pixels = memoryview(gray_frame)
+
+    def mean(mask: tuple[int, ...]) -> float:
+        total = 0
+        for index in mask:
+            row, column = divmod(index, region_width)
+            total += pixels[(y + row) * width + x + column]
+        return total / len(mask)
+
+    result = mean(bright_mask) - mean(dark_mask)
+    if not math.isfinite(result):
+        raise VerificationError("Visible watermark contrast is not finite")
+    return result
+
+
+def _visible_mark_summary(contrasts: object, expected_visible: bool) -> dict[str, object]:
+    if not isinstance(contrasts, (tuple, list)) or not contrasts or len(contrasts) > WATERMARK_MAX_SAMPLES or not isinstance(expected_visible, bool):
+        raise VerificationError("Visible watermark measurements are invalid")
+    values = sorted(_finite_number(value, "visible watermark contrast") for value in contrasts)
+    required = max(3, math.ceil(len(values) * VISIBLE_MARK_FRACTION))
+    above = sum(value >= VISIBLE_MARK_CONTRAST for value in values)
+    detected = above >= required
+    median = values[len(values) // 2] if len(values) % 2 else (values[len(values) // 2 - 1] + values[len(values) // 2]) / 2.0
+    upper_quartile = values[math.ceil(0.75 * len(values)) - 1]
+    return {
+        "status": "visible" if detected else "not-visible",
+        "expectedVisible": expected_visible,
+        "passed": detected is expected_visible,
+        "sampleCount": len(values),
+        "visibleSamples": above,
+        "requiredVisibleSamples": required,
+        "medianContrastLuma": round(median, 4),
+        "upperQuartileContrastLuma": round(upper_quartile, 4),
+        "thresholds": {"contrastLumaMinimum": VISIBLE_MARK_CONTRAST, "sampleFractionMinimum": VISIBLE_MARK_FRACTION},
+    }
+
+
+def _watermark_frame_report(frames: list[bytes], frame_indices: tuple[int, ...], expected_id: str, logo_masks: tuple[tuple[int, ...], tuple[int, ...], dict[str, int]] | None, expected_logo: bool) -> dict[str, object]:
+    if len(frames) != len(frame_indices):
+        raise VerificationError("Watermark sample frame and index counts disagree")
+    codebooks = {public_id: _embedded_watermark_code(public_id) for public_id in PUBLIC_VIDEO_IDS}
+    grid_samples = [_watermark_grid_sample(frame) for frame in frames]
+    identity = _score_watermark_samples(grid_samples, codebooks)
+    if logo_masks is None:
+        visible_logo = {
+            "status": "unavailable",
+            "expectedVisible": expected_logo,
+            "passed": False,
+            "sampleCount": len(frames),
+            "visibleSamples": 0,
+            "reason": "reference-unavailable",
+        }
+    else:
+        bright_mask, dark_mask, mask_info = logo_masks
+        logo_contrasts = [_visible_mark_contrast(frame, bright_mask, dark_mask) for frame in frames]
+        visible_logo = {**_visible_mark_summary(logo_contrasts, expected_logo), "referenceMask": mask_info}
+    identity_passed = identity["detectedId"] == expected_id
+    return {
+        "expectedId": expected_id,
+        "identity": identity,
+        "visibleK": visible_logo,
+        "sampleFrameIndices": list(frame_indices),
+        "passed": identity_passed and visible_logo["passed"],
+    }
+
+
+def _read_watermark_identity(path: Path) -> dict[str, object]:
+    try:
+        media_path = path.resolve(strict=True)
+    except OSError as exc:
+        raise VerificationError("Input video cannot be resolved") from exc
+    if not media_path.is_file():
+        raise VerificationError("Input path must be a video file")
+    size = media_path.stat().st_size
+    if size <= 0 or size > MAX_READ_ID_BYTES:
+        raise VerificationError("Input video size is outside the safe readback limit")
+    timeout = 180.0
+    try:
+        data = _probe(media_path, timeout)
+    except Exception as exc:
+        raise VerificationError("Input video metadata could not be read") from exc
+    streams = data["streams"]
+    video_streams = [stream for stream in streams if isinstance(stream, dict) and stream.get("codec_type") == "video"]
+    if len(video_streams) != 1:
+        raise VerificationError("Input video must contain exactly one video stream")
+    video = video_streams[0]
+    if (_integer(video.get("width"), "input width", 1), _integer(video.get("height"), "input height", 1)) != (WATERMARK_FRAME_WIDTH, WATERMARK_FRAME_HEIGHT):
+        raise VerificationError("Readback supports native 1920x1080 video only")
+    if _fraction(video.get("avg_frame_rate"), "input frame rate") != Fraction(FPS, 1):
+        raise VerificationError("Readback supports fixed 60fps video only")
+    format_name = data["format"].get("format_name")
+    if not isinstance(format_name, str):
+        raise VerificationError("Input video container format is missing")
+    format_names = {name.strip().lower() for name in format_name.split(",")}
+    codec_name = video.get("codec_name")
+    if "webm" in format_names and codec_name == "vp9":
+        media_format = "webm"
+    elif format_names.intersection({"mov", "mp4"}) and codec_name == "h264":
+        media_format = "mp4"
+    else:
+        raise VerificationError("Readback supports the fixed H.264 MP4 or VP9 WebM outputs only")
+    frame_count = _frame_count(video, "input video")
+    if frame_count > MAX_READ_ID_FRAMES:
+        raise VerificationError("Input video exceeds the safe readback frame limit")
+    duration = _stream_duration(video, data["format"], "input video")
+    if duration > MAX_READ_ID_FRAMES / FPS:
+        raise VerificationError("Input video duration exceeds the safe readback limit")
+    indices = _watermark_sample_indices(frame_count)
+    frames = _decode_watermark_frames(media_path, indices, timeout)
+    samples = [_watermark_grid_sample(frame) for frame in frames]
+    identity = _score_watermark_samples(samples, {public_id: _embedded_watermark_code(public_id) for public_id in PUBLIC_VIDEO_IDS})
+    return {
+        "schemaVersion": 1,
+        "scheme": "SP44 checker-grid/1",
+        "mediaFormat": media_format,
+        "status": identity["status"],
+        "detectedId": identity["detectedId"],
+        "sampleCount": identity["sampleCount"],
+        "sampleFrameIndices": list(indices),
+        "score": identity["score"],
+        "margin": identity["margin"],
+        "winnerSamples": identity["winnerSamples"],
+        "candidateScores": identity["candidateScores"],
+        "thresholds": identity["thresholds"],
+        "reason": identity["reason"],
+    }
+
+
+def _watermark_cli_exit_code(result: object) -> int:
+    return 0 if isinstance(result, dict) and result.get("status") == "identified" and isinstance(result.get("detectedId"), str) else 1
+
+
 def _contact_sheets(path: Path, frames: list[int], total: int, review_dir: Path, timeout: float) -> list[Path]:
     try:
         from PIL import Image, ImageDraw, ImageFont
@@ -1052,6 +1436,46 @@ def _verify_slug(slug: str, out_root: Path) -> dict[str, object]:
     media_paths = [("mp4", mp4, outputs["mp4"])]
     if webm is not None:
         media_paths.append(("webm", webm, outputs["webm"]))
+    watermark_results: dict[str, object] = {}
+    watermark_errors: list[str] = []
+    logo_masks: tuple[tuple[int, ...], tuple[int, ...], dict[str, int]] | None = None
+    logo_reference_error: str | None = None
+    try:
+        logo_masks = _load_visible_mark_masks(Path(__file__).resolve().parents[2] / "assets" / "brand" / "kingsley-watermark.webp")
+    except Exception as exc:
+        logo_reference_error = _safe_failure(exc)
+    expected_public_id = SLUG_PUBLIC_IDS[slug]
+    for media_label, media_path, media_metrics in media_paths:
+        try:
+            if not isinstance(media_metrics, dict):
+                raise VerificationError("Video measurements are unavailable for watermark sampling")
+            frame_indices = _watermark_sample_indices(_integer(media_metrics.get("frames"), f"{media_label}.frames", 1))
+            sampled_frames = _decode_watermark_frames(media_path, frame_indices, timeout)
+            readback = _watermark_frame_report(sampled_frames, frame_indices, expected_public_id, logo_masks, slug != "05-hero")
+            if logo_reference_error is not None:
+                readback["visibleK"]["referenceError"] = logo_reference_error
+        except Exception as exc:
+            readback = {
+                "expectedId": expected_public_id,
+                "identity": {"status": "unavailable", "detectedId": None, "sampleCount": 0, "reason": "readback-failed"},
+                "visibleK": {"status": "unavailable", "expectedVisible": slug != "05-hero", "passed": False, "sampleCount": 0},
+                "sampleFrameIndices": [],
+                "passed": False,
+                "error": _safe_failure(exc),
+            }
+        watermark_results[media_label] = readback
+        identity_result = readback.get("identity")
+        logo_result = readback.get("visibleK")
+        if not isinstance(identity_result, dict) or identity_result.get("detectedId") != expected_public_id:
+            detected = identity_result.get("detectedId") if isinstance(identity_result, dict) else None
+            score = identity_result.get("score") if isinstance(identity_result, dict) else None
+            margin = identity_result.get("margin") if isinstance(identity_result, dict) else None
+            watermark_errors.append(f"{media_label}: expected hidden id {expected_public_id}; detected={detected!r}, score={score}, margin={margin}.")
+        if not isinstance(logo_result, dict) or logo_result.get("passed") is not True:
+            status = logo_result.get("status") if isinstance(logo_result, dict) else "unavailable"
+            count = logo_result.get("visibleSamples") if isinstance(logo_result, dict) else 0
+            watermark_errors.append(f"{media_label}: visible K watermark expectation failed; status={status}, visibleSamples={count}.")
+    outputs["watermarkReadback"] = watermark_results
     for media_label, media_path, media_metrics in media_paths:
         if not isinstance(media_metrics, dict):
             raise VerificationError(f"Missing probed measurements for {media_label}")
@@ -1119,7 +1543,8 @@ def _verify_slug(slug: str, out_root: Path) -> dict[str, object]:
         "sourceCommit": source_commit,
         "id": slug,
         "title": title,
-        "passed": True,
+        "passed": not watermark_errors,
+        **({"errors": watermark_errors} if watermark_errors else {}),
         "metrics": {
             "width": 1920,
             "height": 1080,
@@ -1137,6 +1562,9 @@ def _verify_slug(slug: str, out_root: Path) -> dict[str, object]:
                 "frameClockToleranceSeconds": 0.5 / FPS + 1e-6,
                 "audioDurationToleranceSeconds": 2 * 1024 / 48000,
                 "webmSeekToleranceSeconds": 0.25,
+                "watermarkGrid": {"rows": WATERMARK_ROWS, "columns": WATERMARK_COLUMNS, "cellPixels": 64, "scoredHeight": WATERMARK_GRID_HEIGHT, "ignoredBottomPixels": WATERMARK_FRAME_HEIGHT - WATERMARK_GRID_HEIGHT},
+                "watermarkReadback": {"sampleCount": WATERMARK_SAMPLE_COUNT, "scoreMinimum": WATERMARK_MIN_SCORE, "marginMinimum": WATERMARK_MIN_MARGIN, "winnerFractionMinimum": WATERMARK_MIN_WINNER_FRACTION},
+                "visibleK": {"region": list(VISIBLE_MARK_REGION), "contrastLumaMinimum": VISIBLE_MARK_CONTRAST, "sampleFractionMinimum": VISIBLE_MARK_FRACTION},
             },
             "heuristicNotice": "Black, freeze, silence, and temporal-change checks are objective heuristics; they do not replace human content review.",
         },
@@ -1151,11 +1579,13 @@ def _verify_slug(slug: str, out_root: Path) -> dict[str, object]:
 def _verify_single(slug: str, out_root: Path) -> bool:
     review_dir = out_root / "review" / slug
     review_dir.mkdir(parents=True, exist_ok=True)
+    error_emitted = False
     try:
         result = _verify_slug(slug, out_root)
     except (VerificationError, OSError, ValueError, TypeError, KeyError, OverflowError) as exc:
         safe_error = _safe_failure(exc)
         _emit_failure(f"single {slug}", [safe_error])
+        error_emitted = True
         result = {"schemaVersion": 1, "modifiedBy": MANIFEST_MODIFIED_BY, "verifiedBy": MODIFIED_BY, "id": slug, "passed": False, "errors": [safe_error]}
         try:
             timeline_path = review_dir / "timeline.json"
@@ -1181,8 +1611,93 @@ def _verify_single(slug: str, out_root: Path) -> bool:
             result["artifacts"] = {str(record["path"]): {"bytes": record["bytes"], "sha256": record["sha256"]} for record in (_file_record(page, out_root) for page in pages)}
         except (VerificationError, OSError, ValueError, TypeError, KeyError, StopIteration) as contact_exc:
             result["contactError"] = _safe_failure(contact_exc)
+    if not error_emitted and result.get("passed") is not True:
+        errors = result.get("errors")
+        if isinstance(errors, list):
+            safe_details = [detail for detail in errors if isinstance(detail, str)]
+            _emit_failure(f"single {slug}", safe_details or ["verification_failed: one or more quality checks failed."])
     _write_json_atomic(review_dir / "qa.json", result)
     return bool(result.get("passed"))
+
+
+def _validate_watermark_report(report: dict[str, object], slug: str) -> None:
+    metrics = report.get("metrics")
+    media = metrics.get("media") if isinstance(metrics, dict) else None
+    readbacks = media.get("watermarkReadback") if isinstance(media, dict) else None
+    thresholds = metrics.get("thresholds") if isinstance(metrics, dict) else None
+    grid = thresholds.get("watermarkGrid") if isinstance(thresholds, dict) else None
+    if not isinstance(grid, dict) or grid.get("rows") != WATERMARK_ROWS or grid.get("columns") != WATERMARK_COLUMNS or grid.get("cellPixels") != 64 or grid.get("scoredHeight") != WATERMARK_GRID_HEIGHT or grid.get("ignoredBottomPixels") != WATERMARK_FRAME_HEIGHT - WATERMARK_GRID_HEIGHT:
+        raise VerificationError("Watermark grid geometry is missing or differs from the release specification")
+    expected_labels = {"mp4", "webm"} if slug == "05-hero" else {"mp4"}
+    if not isinstance(readbacks, dict) or set(readbacks) != expected_labels:
+        raise VerificationError(f"Watermark readback entries are missing or invalid for {slug}")
+    expected_id = SLUG_PUBLIC_IDS[slug]
+    expected_visible = slug != "05-hero"
+    for media_label in expected_labels:
+        item = readbacks[media_label]
+        if not isinstance(item, dict) or item.get("passed") is not True or item.get("expectedId") != expected_id:
+            raise VerificationError(f"Watermark readback did not pass for {slug} {media_label}")
+        identity = item.get("identity")
+        if not isinstance(identity, dict) or identity.get("status") != "identified" or identity.get("detectedId") != expected_id:
+            raise VerificationError(f"Embedded watermark id was not independently identified for {slug} {media_label}")
+        sample_count = _integer(identity.get("sampleCount"), "watermark.sampleCount", WATERMARK_MIN_SAMPLES)
+        if sample_count > WATERMARK_MAX_SAMPLES:
+            raise VerificationError("Watermark sample count exceeds its release limit")
+        video_measure = media.get(media_label)
+        if not isinstance(video_measure, dict):
+            raise VerificationError(f"Video sample timing is missing for {slug} {media_label}")
+        frame_count = _integer(video_measure.get("frames"), f"{media_label}.frames", sample_count)
+        indices = item.get("sampleFrameIndices")
+        if not isinstance(indices, list) or len(indices) != sample_count or len(set(indices)) != sample_count or indices != list(_watermark_sample_indices(frame_count, sample_count)):
+            raise VerificationError("Watermark sample frame index report is incomplete")
+        for index in indices:
+            _integer(index, "watermark.sampleFrameIndex", 0)
+        candidates = identity.get("candidateScores")
+        if not isinstance(candidates, list) or len(candidates) != len(PUBLIC_VIDEO_IDS):
+            raise VerificationError("Watermark candidate scores are incomplete")
+        candidate_scores: dict[str, float] = {}
+        for candidate in candidates:
+            if not isinstance(candidate, dict) or not isinstance(candidate.get("id"), str) or candidate["id"] not in PUBLIC_VIDEO_IDS:
+                raise VerificationError("Watermark candidate score identity is invalid")
+            if candidate["id"] in candidate_scores:
+                raise VerificationError("Watermark candidate score ids are duplicated")
+            candidate_score = _finite_number(candidate.get("score"), "watermark.candidateScore")
+            if candidate_score < -1.0 or candidate_score > 1.0:
+                raise VerificationError("Watermark candidate correlation is outside [-1, 1]")
+            candidate_scores[candidate["id"]] = candidate_score
+        if set(candidate_scores) != set(PUBLIC_VIDEO_IDS):
+            raise VerificationError("Watermark candidate score ids do not match the five fixed ids")
+        top_score = candidate_scores[expected_id]
+        runner_up_score = max(score for code_id, score in candidate_scores.items() if code_id != expected_id)
+        reported_score = _finite_number(identity.get("score"), "watermark.score")
+        reported_margin = _finite_number(identity.get("margin"), "watermark.margin")
+        if top_score < max(candidate_scores.values()) or identity.get("topCandidateId") != expected_id:
+            raise VerificationError("Expected watermark id is not the highest-scoring candidate")
+        if reported_score < -1.0 or reported_score > 1.0 or reported_margin < 0.0 or reported_margin > 2.0:
+            raise VerificationError("Watermark score or margin is outside its correlation bounds")
+        if reported_score < WATERMARK_MIN_SCORE or reported_margin < WATERMARK_MIN_MARGIN:
+            raise VerificationError("Watermark score or margin is below the release threshold")
+        score_units = round(reported_score * 1_000_000)
+        expected_score_units = round(top_score * 1_000_000)
+        margin_units = round(reported_margin * 1_000_000)
+        expected_margin_units = round((top_score - runner_up_score) * 1_000_000)
+        if abs(score_units - expected_score_units) > 1 or abs(margin_units - expected_margin_units) > 1:
+            raise VerificationError("Watermark aggregate score does not match candidate scores")
+        winner_samples = _integer(identity.get("winnerSamples"), "watermark.winnerSamples", 0)
+        if winner_samples < math.ceil(sample_count * WATERMARK_MIN_WINNER_FRACTION) or winner_samples > sample_count:
+            raise VerificationError("Watermark winner is inconsistent across sampled frames")
+        visible = item.get("visibleK")
+        expected_status = "visible" if expected_visible else "not-visible"
+        if not isinstance(visible, dict) or visible.get("passed") is not True or visible.get("expectedVisible") is not expected_visible or visible.get("status") != expected_status:
+            raise VerificationError(f"Visible K watermark expectation failed for {slug} {media_label}")
+        if visible.get("sampleCount") != sample_count:
+            raise VerificationError("Visible K check does not use the same sampled frames as the hidden id")
+        visible_samples = _integer(visible.get("visibleSamples"), "visibleK.visibleSamples", 0)
+        required_visible = _integer(visible.get("requiredVisibleSamples"), "visibleK.requiredVisibleSamples", 1)
+        if visible_samples > sample_count or required_visible > sample_count:
+            raise VerificationError("Visible K sample counts are outside their frame range")
+        if (expected_visible and visible_samples < required_visible) or (not expected_visible and visible_samples >= required_visible):
+            raise VerificationError("Visible K sample evidence does not match the expected presence")
 
 
 def _validate_shard(slug: str, out_root: Path) -> dict[str, object]:
@@ -1192,6 +1707,7 @@ def _validate_shard(slug: str, out_root: Path) -> dict[str, object]:
         raise VerificationError(f"Shard QA report is missing, invalid, or failed for {slug}")
     if report.get("sourceCommit") != _source_commit():
         raise VerificationError(f"Shard source commit differs from this GitHub run for {slug}")
+    _validate_watermark_report(report, slug)
     artifacts = report.get("artifacts")
     if not isinstance(artifacts, dict) or not artifacts:
         raise VerificationError(f"Shard artifact hash map is missing for {slug}")
@@ -1489,8 +2005,8 @@ def _verify_published(root: Path) -> dict[str, object]:
 
 def _parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Verify ShadowPlayer video artifacts without lowering configured checks.")
-    parser.add_argument("command", choices=[*SLUGS, "all", "published"])
-    parser.add_argument("path", help="Output directory, or published video directory")
+    parser.add_argument("command", choices=[*SLUGS, "all", "published", "read-id"])
+    parser.add_argument("path", help="Output directory, published video directory, or one video file for read-id")
     return parser.parse_args(argv)
 
 
@@ -1498,6 +2014,10 @@ def main(argv: list[str] | None = None) -> int:
     args = _parse_args(sys.argv[1:] if argv is None else argv)
     path = Path(args.path)
     try:
+        if args.command == "read-id":
+            result = _read_watermark_identity(path)
+            print(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False))
+            return _watermark_cli_exit_code(result)
         if args.command == "published":
             result = _verify_published(path)
             print(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False))

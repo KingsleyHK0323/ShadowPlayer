@@ -82,10 +82,10 @@
       "id": "learning-bundle",
       "title": "Keep a reviewable project",
       "chapter": "A guide and a workspace",
-      "speech": "Learning data keeps reviewed examples, model, and history together.",
-      "caption": "Learning data keeps reviewed examples, model, and history together.",
+      "speech": "Learning data lets you review examples and export your model.",
+      "caption": "Learning data lets you review examples and export your model.",
       "beats": 11,
-      "visual": "An isometric project case opens to reveal a demonstration sheet, a model core, and a separate history strip."
+      "visual": "An isometric learning ZIP gathers reviewed example sheets and a model core while a separate history trail stays outside the archive."
     },
     {
       "id": "website-and-app",

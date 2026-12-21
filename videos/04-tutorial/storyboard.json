@@ -121,12 +121,12 @@
     },
     {
       "id": "scope-stop",
-      "title": "Stop and clear the preview",
-      "speech": "Stop the preview when finished; broad game support remains unverified.",
-      "caption": "Stop the preview when finished; broad game support remains unverified.",
+      "title": "Stop and revoke",
+      "speech": "Choose Stop and revoke to end the preview. Compatibility with other games remains unverified.",
+      "caption": "Choose Stop and revoke to end the preview. Compatibility with other games remains unverified.",
       "beats": 9,
-      "visual": "The preview state resolves to stopped and the selected-view outline clears.",
-      "ui": { "layout": "monitor-stop", "window": "Game Monitor", "page": "Game Monitor", "heading": "Preview boundary", "items": [{ "label": "Selected view", "detail": "One-shot preview" }, { "label": "Game compatibility", "detail": "Unverified" }], "actions": ["Stop"], "focus": [0.75, 0.7], "gesture": "click" }
+      "visual": "The Game Monitor preview stops, its selected-view authorization clears, and compatibility remains unverified.",
+      "ui": { "layout": "monitor-stop", "window": "Game Monitor", "page": "Game Monitor", "heading": "Preview boundary", "items": [{ "label": "Selected view", "detail": "One-shot preview" }, { "label": "Game compatibility", "detail": "Unverified" }], "actions": ["Stop and revoke"], "focus": [0.75, 0.7], "gesture": "click" }
     },
     {
       "id": "open-signal-catch",
@@ -159,8 +159,8 @@
     {
       "id": "model-threshold",
       "title": "Know the model threshold",
-      "speech": "A ready model needs twelve aligned samples and two distinct actions.",
-      "caption": "A ready model needs twelve aligned samples and two distinct actions.",
+      "speech": "A ready model needs at least twelve valid aligned samples and two distinct actions.",
+      "caption": "A ready model needs at least twelve valid aligned samples and two distinct actions.",
       "beats": 10,
       "visual": "The threshold is shown as a requirement, not as fabricated sample results.",
       "ui": { "layout": "model-threshold", "window": "Teach · PlayStyle", "page": "Teach", "heading": "Model readiness", "items": [{ "label": "12", "detail": "Valid aligned samples required" }, { "label": "2", "detail": "Distinct actions required" }], "actions": ["Check readiness"], "focus": [0.7, 0.52], "gesture": "review" }
@@ -213,12 +213,12 @@
     },
     {
       "id": "monitor-stop-separate",
-      "title": "Keep controls distinct",
-      "speech": "Game Monitor Stop is separate from the practice-canvas control.",
-      "caption": "Game Monitor Stop is separate from the practice-canvas control.",
+      "title": "Stop and revoke",
+      "speech": "In Game Monitor, choose Stop and revoke to end the preview and remove access to the selected source.",
+      "caption": "In Game Monitor, choose Stop and revoke to end the preview and remove access to the selected source.",
       "beats": 9,
-      "visual": "Two labelled Stop controls separate preview cleanup from practice cleanup.",
-      "ui": { "layout": "stop-compare", "window": "ShadowPlayer controls", "page": "Game Monitor", "heading": "Two separate controls", "items": [{ "label": "Game Monitor", "detail": "Stop preview" }, { "label": "Imitate", "detail": "Stop and clear session" }], "actions": [], "focus": [0.72, 0.66], "gesture": "review" }
+      "visual": "The Game Monitor Stop and revoke control is shown beside a stopped preview and revoked source.",
+      "ui": { "layout": "monitor-stop", "window": "Game Monitor", "page": "Game Monitor", "heading": "Stop and revoke", "items": [{ "label": "Selected source", "detail": "Authorization revoked" }], "actions": ["Stop and revoke"], "focus": [0.72, 0.66], "gesture": "review" }
     },
     {
       "id": "workspace-select",

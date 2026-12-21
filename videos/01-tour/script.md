@@ -17,7 +17,7 @@ The authoritative order, spoken lines, matching captions, and beat floors are in
 - **01–03 — Why a move matters:** Begin wide on one difficult-to-repeat move; move closer as a single demonstration becomes reviewable; isolate the chosen observation area.
 - **04–06 — From example to model:** Show the first-party Signal Catch setting, time three teaching inputs to three route samples, then fold the examples into a local model metaphor.
 - **07–09 — Review before repeating:** Compare the demonstrated and imitated routes, show AI assistance as an optional branch, and leave the accept-or-unknown decision with the player.
-- **10–12 — A guide and a workspace:** Gather reviewed examples, model, and history into a project; contrast the explanatory website with the Windows practice workspace; return the route to a simple starting move.
+- **10–12 — A guide and a workspace:** Show reviewed examples and a model in the learning project, keeping the history cue separate from the export case; contrast the explanatory website with the Windows practice workspace; return the route to a simple starting move.
 
 Use a match cut from each route endpoint to the next scene's first light. Let motion settle before a cut; avoid flashing, dense particles, or implying that an imitation always succeeds.
 

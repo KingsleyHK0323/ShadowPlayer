@@ -822,16 +822,6 @@ export default function Shot({ scene, index, frame, globalFrame, durationInFrame
         aria-hidden="true"
         style={{ position: "absolute", inset: 0, width: 1920, height: 1080, pointerEvents: "none", zIndex: 30 }}
       >
-        <path
-          d={`M ${startX} ${startY} Q ${(startX + targetX) / 2} ${Math.min(startY, targetY) - 54} ${targetX} ${targetY}`}
-          pathLength="1"
-          fill="none"
-          stroke={colors.aqua}
-          strokeWidth="4"
-          strokeLinecap="round"
-          strokeDasharray={`${pointerProgress} 1`}
-          opacity="0.52"
-        />
         <rect x="178" y="870" width="1564" height="7" rx="4" fill="#243c46" />
         <rect x="178" y="870" width={1564 * globalProgress} height="7" rx="4" fill={colors.aqua} opacity="0.8" />
         <circle cx={178 + 1564 * globalProgress} cy="873.5" r="9" fill={colors.ink} />

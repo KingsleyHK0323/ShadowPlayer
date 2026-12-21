@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdtemp, mkdir, readFile, readdir, realpath, lstat, stat, copyFile, writeFile, open, unlink } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -26,6 +26,13 @@ const FILMS = Object.freeze({
   "03-trailer": Object.freeze({ basename: "shadowplayer_03_app-trailer_v1", voice: false, chapters: false, watermark: true }),
   "04-tutorial": Object.freeze({ basename: "shadowplayer_04_app-tutorial_v1", voice: true, chapters: true, watermark: true }),
   "05-hero": Object.freeze({ basename: "shadowplayer_05_hero-loop_v1", voice: false, chapters: false, watermark: false, hero: true }),
+});
+const SP44_IDENTIFIERS = Object.freeze({
+  "01-tour": "SP44-01",
+  "02-website": "SP44-02",
+  "03-trailer": "SP44-03",
+  "04-tutorial": "SP44-04",
+  "05-hero": "SP44-05",
 });
 
 class RenderError extends Error {
@@ -442,8 +449,39 @@ function addCaptureReferences(scenes, captureMap) {
   });
 }
 
+// OpenAI-Codex: Generate the fixed SP44-v1 visual identifier once per film entry.
+function createSp44PatternDataUri(slug) {
+  const identifier = SP44_IDENTIFIERS[slug];
+  if (!identifier) fail(`No fixed SP44 identifier is mapped for ${slug}.`);
+  const white = [];
+  const black = [];
+  for (let index = 0; index < 30 * 16; index += 1) {
+    const digest = createHash("sha256")
+      .update(`ShadowPlayer/KingsleyHK0323/${identifier}/v1/${index}`, "utf8")
+      .digest();
+    const positive = (digest[0] & 1) === 1;
+    const x = (index % 30) * 64;
+    const y = Math.floor(index / 30) * 64;
+    const quadrants = [
+      { x, y },
+      { x: x + 32, y },
+      { x, y: y + 32 },
+      { x: x + 32, y: y + 32 },
+    ];
+    for (let quadrant = 0; quadrant < quadrants.length; quadrant += 1) {
+      const point = quadrants[quadrant];
+      const isWhite = positive ? quadrant === 0 || quadrant === 3 : quadrant === 1 || quadrant === 2;
+      (isWhite ? white : black).push(`<rect x="${point.x}" y="${point.y}" width="32" height="32"/>`);
+    }
+  }
+  const opacity = String(2 / 255);
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="1920" height="1024" viewBox="0 0 1920 1024" shape-rendering="crispEdges"><g fill="#000000" opacity="${opacity}">${black.join("")}</g><g fill="#ffffff" opacity="${opacity}">${white.join("")}</g></svg>`;
+  return `data:image/svg+xml;base64,${Buffer.from(svg, "utf8").toString("base64")}`;
+}
+
 function entrySource({ shotPath, slug, scenes, totalFrames, watermark, diagnostics, fontSources }) {
   const props = JSON.stringify({ slug, scenes, totalFrames, fps: FPS, watermark, diagnostics });
+  const sp44Pattern = JSON.stringify(createSp44PatternDataUri(slug));
   return `import React from "react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { AbsoluteFill, Composition, Img, cancelRender, continueRender, delayRender, registerRoot, staticFile, useCurrentFrame } from "remotion";
@@ -454,6 +492,7 @@ const HEIGHT = ${HEIGHT};
 const FPS = ${FPS};
 const DEFAULT_PROPS = ${props};
 const FONT_SOURCES = ${JSON.stringify(fontSources)};
+const SP44_PATTERN = ${sp44Pattern};
 
 let pinnedFontPromise = null;
 const fontFailure = (stage, weight, status, registeredCount, matchCount, causeType) => {
@@ -717,6 +756,12 @@ const Film = ({ slug, scenes, totalFrames, fps, watermark, diagnostics }) => {
           }}
         />
       ) : null}
+      <Img
+        src={SP44_PATTERN}
+        alt=""
+        aria-hidden="true"
+        style={{ position: "absolute", left: 0, top: 0, width: WIDTH, height: 1024, mixBlendMode: "normal", pointerEvents: "none", zIndex: 1001 }}
+      />
     </AbsoluteFill>
   );
 };
