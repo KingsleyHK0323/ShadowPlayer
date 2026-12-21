@@ -10,8 +10,20 @@ const textStyle = {
   fontSize: 44,
   fontWeight: 600,
   lineHeight: 1.16,
-  overflowWrap: "anywhere",
+  overflowWrap: "normal",
+  wordBreak: "normal",
 };
+
+function SafeBreakText({ children }) {
+  if (typeof children !== "string") return children;
+  const parts = children.split(/([\/\\_-])/g);
+  return parts.map((part, partIndex) => (
+    <React.Fragment key={`${partIndex}-${part}`}>
+      {part}
+      {/[\/\\_-]/.test(part) ? <wbr /> : null}
+    </React.Fragment>
+  ));
+}
 
 function chapterFor(scenes, index) {
   let active = "Walkthrough";
@@ -22,7 +34,7 @@ function chapterFor(scenes, index) {
 }
 
 function Title({ children, style = {} }) {
-  return <div style={{ ...textStyle, fontSize: 52, fontWeight: 800, ...style }}>{children}</div>;
+  return <div style={{ ...textStyle, fontSize: 52, fontWeight: 800, ...style }}><SafeBreakText>{children}</SafeBreakText></div>;
 }
 
 function Tile({ label, detail = "", selected = false, tone = "aqua", style = {} }) {
@@ -45,8 +57,8 @@ function Tile({ label, detail = "", selected = false, tone = "aqua", style = {} 
         ...style,
       }}
     >
-      <div style={{ color: selected ? accent : colors.ink, fontSize: 44, fontWeight: 800 }}>{label}</div>
-      {detail ? <div style={{ color: colors.muted, fontSize: 44, fontWeight: 500 }}>{detail}</div> : null}
+      <div style={{ color: selected ? accent : colors.ink, fontSize: 44, fontWeight: 800 }}><SafeBreakText>{label}</SafeBreakText></div>
+      {detail ? <div style={{ color: colors.muted, fontSize: 44, fontWeight: 500 }}><SafeBreakText>{detail}</SafeBreakText></div> : null}
     </div>
   );
 }
@@ -72,16 +84,17 @@ function Action({ label, primary = false, style = {} }) {
         fontWeight: 800,
         textAlign: "center",
         lineHeight: 1.08,
-        overflowWrap: "anywhere",
+        overflowWrap: "normal",
+        wordBreak: "normal",
         ...style,
       }}
     >
-      {label}
+      <SafeBreakText>{label}</SafeBreakText>
     </div>
   );
 }
 
-function ItemList({ items = [], checks = false, style = {} }) {
+function ItemList({ items = [], checks = false, stacked = false, style = {} }) {
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 12, minWidth: 0, ...style }}>
       {items.map((item, itemIndex) => {
@@ -94,7 +107,7 @@ function ItemList({ items = [], checks = false, style = {} }) {
               minHeight: 76,
               boxSizing: "border-box",
               display: "grid",
-              gridTemplateColumns: checks ? "38px minmax(0, 1fr)" : row.detail ? "minmax(0, 1fr) minmax(0, 1.08fr)" : "minmax(0, 1fr)",
+              gridTemplateColumns: checks ? "38px minmax(0, 1fr)" : row.detail && !stacked ? "minmax(0, 1fr) minmax(0, 1.08fr)" : "minmax(0, 1fr)",
               alignItems: "center",
               gap: 14,
               padding: "10px 14px",
@@ -117,14 +130,14 @@ function ItemList({ items = [], checks = false, style = {} }) {
                   }}
                 />
                 <div style={{ minWidth: 0, display: "flex", flexDirection: "column", gap: 5 }}>
-                  <div style={{ fontSize: 44, fontWeight: 750 }}>{row.label}</div>
-                  {row.detail ? <div style={{ color: colors.muted, fontSize: 44, fontWeight: 500 }}>{row.detail}</div> : null}
+                  <div style={{ fontSize: 44, fontWeight: 750 }}><SafeBreakText>{row.label}</SafeBreakText></div>
+                  {row.detail ? <div style={{ color: colors.muted, fontSize: 44, fontWeight: 500 }}><SafeBreakText>{row.detail}</SafeBreakText></div> : null}
                 </div>
               </>
             ) : (
               <>
-                <div style={{ minWidth: 0, fontSize: 44, fontWeight: 750 }}>{row.label}</div>
-                {row.detail ? <div style={{ minWidth: 0, color: colors.muted, fontSize: 44, fontWeight: 500 }}>{row.detail}</div> : null}
+                <div style={{ minWidth: 0, fontSize: 44, fontWeight: 750 }}><SafeBreakText>{row.label}</SafeBreakText></div>
+                {row.detail ? <div style={{ minWidth: 0, color: colors.muted, fontSize: 44, fontWeight: 500 }}><SafeBreakText>{row.detail}</SafeBreakText></div> : null}
               </>
             )}
           </div>
@@ -151,7 +164,7 @@ function WindowBar({ title }) {
         background: "#0c1c24",
       }}
     >
-      <div style={{ minWidth: 0, whiteSpace: "normal", overflowWrap: "anywhere" }}>{title}</div>
+      <div style={{ minWidth: 0, whiteSpace: "normal", overflowWrap: "normal", wordBreak: "normal" }}><SafeBreakText>{title}</SafeBreakText></div>
     </div>
   );
 }
@@ -272,8 +285,13 @@ function Buttons({ actions = [] }) {
 function MainContent({ scene, frame, durationInFrames, fps }) {
   const ui = scene.ui || {};
   const items = ui.items || [];
+  const displayItems = ui.layout === "preferences"
+    ? items.map((item) => item.label === "Display language"
+      ? { ...item, detail: "Examples: English (US), English (UK), Traditional Chinese, Simplified Chinese" }
+      : item)
+    : items;
   const actions = ui.actions || [];
-  const itemList = <ItemList items={items} checks={ui.layout === "workspace" || ui.layout === "preferences"} />;
+  const itemList = <ItemList items={displayItems} checks={ui.layout === "workspace" || ui.layout === "preferences"} stacked={ui.layout === "teach-start"} />;
   const actionRow = <Buttons actions={actions} />;
 
   if (["release", "release-tag"].includes(ui.layout)) {
@@ -357,7 +375,7 @@ function MainContent({ scene, frame, durationInFrames, fps }) {
             }}
           >
             <Title>{ui.heading}</Title>
-            <ItemList items={items} checks />
+            <ItemList items={displayItems} checks />
             <Buttons actions={actions} />
           </div>
         </div>
@@ -369,7 +387,7 @@ function MainContent({ scene, frame, durationInFrames, fps }) {
     return (
       <WindowFrame ui={ui}>
         <div style={{ height: "100%", display: "flex", flexDirection: "column", justifyContent: "center", gap: 16 }}>
-          <ItemList items={items} checks />
+          <ItemList items={displayItems} checks />
           {actionRow}
         </div>
       </WindowFrame>
@@ -581,18 +599,26 @@ function MainContent({ scene, frame, durationInFrames, fps }) {
     );
   }
 
-  if (["ai-optional", "privacy"].includes(ui.layout)) {
+  if (ui.layout === "ai-optional") {
     return (
       <AppContent ui={ui} page="AI assist">
-        <div style={{ height: "100%", display: "grid", gridTemplateColumns: "1fr 0.92fr", gap: 22, alignItems: "center" }}>
-          <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-            {items.map((item) => <Tile key={item.label} label={item.label} detail={item.detail} />)}
-            {actionRow}
+        <div style={{ height: "100%", display: "flex", flexDirection: "column", justifyContent: "center", gap: 20 }}>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 18 }}>
+            {items.map((item) => <Tile key={item.label} label={item.label} detail={item.detail} style={{ minHeight: 132 }} />)}
           </div>
-          <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-            <Tile label="Optional" detail="No request is sent in this tutorial" selected />
-            <StepStrip labels={["Review", "Confirm", "Then send"]} active={ui.layout === "privacy" ? 1 : 0} frame={frame} durationInFrames={durationInFrames} />
-          </div>
+          <div style={{ display: "flex", justifyContent: "center" }}>{actionRow}</div>
+        </div>
+      </AppContent>
+    );
+  }
+
+  if (ui.layout === "privacy") {
+    return (
+      <AppContent ui={ui} page="AI assist">
+        <div style={{ height: "100%", display: "flex", flexDirection: "column", justifyContent: "center", gap: 12 }}>
+          <StepStrip labels={["Review", "Confirm", "Then send"]} active={1} frame={frame} durationInFrames={durationInFrames} />
+          <ItemList items={displayItems} />
+          <div style={{ display: "flex", justifyContent: "center" }}>{actionRow}</div>
         </div>
       </AppContent>
     );
@@ -606,12 +632,11 @@ function MainContent({ scene, frame, durationInFrames, fps }) {
             <Title>{ui.heading}</Title>
             {items.map((item) => <Tile key={item.label} label={item.label} detail={item.detail} />)}
           </div>
-          <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 22 }}>
-            <Brand x={0} y={0} size={112} />
-            <div style={{ height: 112 }} />
+          <div style={{ display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 22 }}>
             <Action label="Close app" primary />
           </div>
         </div>
+        <Brand x={1450} y={8} size={60} />
       </WindowFrame>
     );
   }
@@ -710,25 +735,25 @@ function FileTree({ frame, durationInFrames }) {
   const nodes = [
     { label: "Learning data", detail: "Workspace", color: colors.aqua, selected: true },
     { label: "samples.json", detail: "Selected examples", color: colors.ink, selected: false },
-    { label: "KNN model", detail: "Included in learning ZIP", color: colors.mint, selected: false },
+    { label: "KNN model", detail: "In learning ZIP", color: colors.mint, selected: false },
   ];
   return (
     <div style={{ height: "100%", padding: 14, boxSizing: "border-box", border: "2px solid #31505d", borderRadius: 18, background: "#08141a", display: "flex", flexDirection: "column", justifyContent: "center", gap: 10 }}>
       {nodes.map((node, index) => (
-        <div key={node.label} style={{ ...textStyle, minHeight: 76, marginInlineStart: index ? 26 : 0, width: index === 1 ? `calc(${72 + 26 * p}% - 26px)` : "auto", padding: "10px 12px", boxSizing: "border-box", display: "grid", gridTemplateColumns: "minmax(0, 1fr) minmax(0, 1fr)", alignItems: "center", gap: 10, border: `2px solid ${node.selected ? colors.aqua : "#31505d"}`, borderRadius: 12, background: "#0a171e" }}>
-          <span style={{ minWidth: 0, color: node.color, fontWeight: 750 }}>{node.label}</span>
-          <span style={{ minWidth: 0, color: colors.muted }}>{node.detail}</span>
+        <div key={node.label} style={{ ...textStyle, minHeight: 80, marginInlineStart: index ? 26 : 0, width: index ? "calc(100% - 26px)" : "100%", padding: "8px 14px", boxSizing: "border-box", display: "flex", flexDirection: "column", justifyContent: "center", alignItems: "flex-start", gap: 3, border: `2px solid ${node.selected ? colors.aqua : "#31505d"}`, borderRadius: 12, background: "#0a171e", transform: `translateX(-${(1 - p) * (index ? 8 : 0)}px)` }}>
+          <span style={{ minWidth: 0, color: node.color, fontWeight: 750 }}><SafeBreakText>{node.label}</SafeBreakText></span>
+          <span style={{ minWidth: 0, color: colors.muted }}><SafeBreakText>{node.detail}</SafeBreakText></span>
         </div>
       ))}
     </div>
   );
 }
 
-function StepStrip({ labels = [], active = 0, frame, durationInFrames }) {
+function StepStrip({ labels = [], active = 0, frame, durationInFrames, style = {} }) {
   const p = ease(clamp(frame / Math.max(1, durationInFrames * 0.65)));
   return (
-    <div style={{ display: "grid", gridTemplateColumns: `repeat(${Math.max(1, labels.length)}, minmax(0, 1fr))`, gap: 10, alignItems: "stretch" }}>
-      {labels.map((label, index) => <Tile key={`${label}-${index}`} label={label} selected={index === Math.min(active, Math.floor(p * labels.length))} tone={index === labels.length - 1 ? "gold" : "aqua"} style={{ minHeight: 92, padding: "10px 12px" }} />)}
+    <div style={{ display: "grid", gridTemplateColumns: `repeat(${Math.max(1, labels.length)}, minmax(0, 1fr))`, gap: 10, alignItems: "stretch", minWidth: 0, ...style }}>
+      {labels.map((label, index) => <Tile key={`${label}-${index}`} label={label} selected={index === Math.min(active, Math.floor(p * labels.length))} tone={index === labels.length - 1 ? "gold" : "aqua"} style={{ minWidth: 0, minHeight: 92, padding: "10px 12px", overflowWrap: "normal", wordBreak: "normal", textAlign: "center" }} />)}
     </div>
   );
 }
@@ -784,7 +809,7 @@ export default function Shot({ scene, index, frame, globalFrame, durationInFrame
           top: PANEL.top + panelDrift + 10 * (1 - entrance),
           width: PANEL.width,
           height: PANEL.height,
-          opacity: 0.42 + 0.58 * entrance,
+          opacity: 1,
           transform: `scale(${0.992 + 0.008 * entrance})`,
           transformOrigin: "center center",
           zIndex: 10,

@@ -578,7 +578,7 @@ const measureLayout = (root, scene, index, localFrame) => {
     let hidden = false;
     for (let element = parent; element; element = element.parentElement) {
       const style = window.getComputedStyle(element);
-      if (style.display === "none" || style.visibility === "hidden" || Number(style.opacity) === 0 || element.getAttribute("aria-hidden") === "true") {
+      if (style.display === "none" || style.visibility === "hidden" || Number(style.opacity) === 0) {
         hidden = true;
         break;
       }
@@ -851,24 +851,37 @@ async function encodeH264({ visualFile, audioFile, outputFile, totalFrames, maxB
   fail(`${label} could not meet its ${maxBytes}-byte size limit after four bounded encodes.`);
 }
 
-async function encodeHeroWebm({ visualFile, outputFile, totalFrames, maxBytes, workDir }) {
-  let bitrate = 2_450_000;
-  const passLog = path.join(workDir, "05-hero-vp9-pass");
-  for (let attempt = 0; attempt < 4; attempt += 1) {
-    const common = [
+async function encodeHeroWebm({ visualFile, outputFile, totalFrames, maxBytes }) {
+  const minimumBytes = 2_000_000;
+  const durationSeconds = totalFrames / FPS;
+  if (!Number.isFinite(durationSeconds) || durationSeconds <= 0 || maxBytes < minimumBytes) {
+    fail("05-hero WebM requires a positive duration and a size range of at least 2,000,000 bytes.");
+  }
+  const minimumBitrate = Math.max(300_000, Math.ceil((minimumBytes * 8 / durationSeconds) * 0.55));
+  const maximumBitrate = Math.max(minimumBitrate, Math.floor((maxBytes * 8 / durationSeconds) * 1.2));
+  let bitrate = Math.min(maximumBitrate, Math.max(minimumBitrate, 2_450_000));
+  let lastBytes = 0;
+  let lastBitrate = bitrate;
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    lastBitrate = bitrate;
+    const args = [
       "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i", visualFile,
-      "-map", "0:v:0", "-an", "-frames:v", String(totalFrames), "-r", String(FPS),
+      "-map", "0:v:0", "-an", "-r", String(FPS),
       "-c:v", "libvpx-vp9", "-deadline", "good", "-cpu-used", "4", "-row-mt", "1", "-g", String(FPS),
       "-tile-columns", "2", "-pix_fmt", "yuv420p", "-b:v", String(bitrate),
-      "-passlogfile", passLog,
+      "-auto-alt-ref", "1", "-lag-in-frames", "25", "-map_metadata", "-1",
+      "-cues_to_front", "1", "-f", "webm", outputFile,
     ];
-    await runCommand("ffmpeg", [...common, "-pass", "1", "-f", "null", "-"]);
-    await runCommand("ffmpeg", [...common, "-pass", "2", "-auto-alt-ref", "1", "-lag-in-frames", "25", outputFile]);
+    await runCommand("ffmpeg", args);
     const bytes = (await stat(outputFile)).size;
-    if (bytes <= maxBytes) return { bytes, bitrate };
-    bitrate = Math.floor(bitrate * 0.88);
+    lastBytes = bytes;
+    if (bytes >= minimumBytes && bytes <= maxBytes) return { bytes, bitrate, attempt: attempt + 1 };
+    const ratio = bytes < minimumBytes ? (minimumBytes / Math.max(bytes, 1)) * 1.1 : (maxBytes / bytes) * 0.9;
+    const nextBitrate = Math.min(maximumBitrate, Math.max(minimumBitrate, Math.round(bitrate * ratio)));
+    if (nextBitrate === bitrate) break;
+    bitrate = nextBitrate;
   }
-  fail(`05-hero WebM could not meet its ${maxBytes}-byte size limit after four bounded encodes.`);
+  fail(`05-hero WebM remained outside the ${minimumBytes}-${maxBytes}-byte target after bounded single-pass encodes (last output ${lastBytes} bytes at ${lastBitrate} bps).`);
 }
 
 async function writePoster(videoFile, outputFile, frame = 0, width = WIDTH) {
@@ -979,7 +992,7 @@ function collectLayoutLog(entry, reports) {
   }
 }
 
-async function writeLayoutReport(reviewDir, scenes, reports, malformedCount) {
+async function writeLayoutReport(slug, reviewDir, scenes, reports, malformedCount) {
   const samples = scenes.map((scene, index) => reports.get(scene.id) ?? {
     id: scene.id,
     index,
@@ -987,6 +1000,10 @@ async function writeLayoutReport(reviewDir, scenes, reports, malformedCount) {
     measured: false,
     reason: "No valid fixed-prefix browser layout record was observed; this scene is not considered passed.",
   });
+  const measuredSamples = samples.filter((sample) => sample.measured === true && Number.isInteger(sample.textNodes) && sample.textNodes >= 0);
+  const missingSceneCount = samples.length - measuredSamples.length;
+  const textNodeTotal = measuredSamples.reduce((sum, sample) => sum + sample.textNodes, 0);
+  console.log(`${slug} layout text audit: ${textNodeTotal} visible text nodes across ${measuredSamples.length}/${samples.length} measured scenes; ${missingSceneCount} missing scenes.`);
   const report = {
     version: 1,
     modifiedBy: "OpenAI-Codex",
@@ -994,6 +1011,9 @@ async function writeLayoutReport(reviewDir, scenes, reports, malformedCount) {
     height: HEIGHT,
     fps: FPS,
     malformedProbeRecords: malformedCount,
+    textNodeTotal,
+    measuredSceneCount: measuredSamples.length,
+    missingSceneCount,
     scenes: samples,
   };
   await writeFile(path.join(reviewDir, "layout.json"), `${JSON.stringify(report, null, 2)}\n`, "utf8");
@@ -1090,7 +1110,7 @@ async function run(slug, outputArg) {
     },
   });
   await requireFile(visualFile, "Remotion visual intermediate");
-  if (!config.hero) await writeLayoutReport(reviewDir, scenes, layoutReports, malformedLayoutReports);
+  if (!config.hero) await writeLayoutReport(slug, reviewDir, scenes, layoutReports, malformedLayoutReports);
 
   const videoFile = path.join(outputDir, `${config.basename}.mp4`);
   const videoLimit = config.hero ? HERO_VIDEO_LIMIT : LONG_VIDEO_LIMIT;

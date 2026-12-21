@@ -255,15 +255,15 @@ function Artwork({ sceneId, t }) {
 
 const TITLE_LAYOUT = {
   'start-with-a-move': { left: 250, top: 112, width: 1120, align: 'left', direction: -1, accent: colors.aqua },
-  'teach-a-round': { left: 1020, top: 112, width: 570, align: 'right', direction: 1, accent: colors.gold },
+  'teach-a-round': { left: 970, top: 112, width: 660, align: 'right', direction: 1, accent: colors.gold },
   'aligned-actions': { left: 285, top: 112, width: 860, align: 'left', direction: -1, accent: colors.aqua },
-  'imitate-signal': { left: 1060, top: 112, width: 530, align: 'right', direction: 1, accent: colors.mint },
+  'imitate-signal': { left: 970, top: 112, width: 660, align: 'right', direction: 1, accent: colors.mint },
   'compare-attempts': { left: 280, top: 112, width: 820, align: 'left', direction: -1, accent: colors.gold },
   'stop-unknown': { left: 250, top: 112, width: 1100, align: 'left', direction: -1, accent: colors.aqua },
   'select-window': { left: 260, top: 112, width: 900, align: 'left', direction: -1, accent: colors.mint },
-  'choose-region': { left: 1000, top: 112, width: 590, align: 'right', direction: 1, accent: colors.aqua },
+  'choose-region': { left: 650, top: 112, width: 980, align: 'right', direction: 1, accent: colors.aqua },
   'mask-before-review': { left: 280, top: 112, width: 730, align: 'left', direction: -1, accent: colors.gold },
-  'optional-ai': { left: 1110, top: 112, width: 480, align: 'right', direction: 1, accent: colors.gold },
+  'optional-ai': { left: 980, top: 112, width: 650, align: 'right', direction: 1, accent: colors.gold },
   'review-suggestion': { left: 280, top: 112, width: 780, align: 'left', direction: -1, accent: colors.mint },
 };
 
@@ -273,27 +273,26 @@ function KineticTitle({ text, sceneId, t }) {
   const underline = 72 + 235 * entry + 13 * Math.sin(TAU * t);
   return (
     <div style={{ position: 'absolute', left: layout.left, top: layout.top, width: layout.width, textAlign: layout.align, color: colors.ink, fontFamily: 'Inter, Arial, sans-serif' }}>
-      <div style={{ fontSize: 88, lineHeight: 0.96, fontWeight: 800, letterSpacing: '0.01em', textTransform: 'uppercase', whiteSpace: 'nowrap', opacity: 0.24 + 0.76 * entry, scale: 0.92 + 0.08 * entry, translate: `${layout.direction * 54 * (1 - entry)}px ${18 * (1 - entry)}px`, textShadow: '0 4px 28px rgba(0, 0, 0, 0.82)' }}>
+      <div style={{ fontSize: 88, lineHeight: 0.96, fontWeight: 800, letterSpacing: '0.01em', textTransform: 'uppercase', whiteSpace: 'nowrap', opacity: 1, scale: 0.92 + 0.08 * entry, translate: `${layout.direction * 54 * (1 - entry)}px ${18 * (1 - entry)}px`, textShadow: '0 4px 28px rgba(0, 0, 0, 0.82)' }}>
         {text}
       </div>
-      <div style={{ display: 'inline-block', width: underline, height: 5, marginTop: 12, borderRadius: 999, background: layout.accent, opacity: 0.52 + 0.48 * entry }} />
+      <div style={{ display: 'inline-block', width: underline, height: 5, marginTop: 12, borderRadius: 999, background: layout.accent, opacity: 0.92, translate: `${layout.direction * 54 * (1 - entry)}px ${18 * (1 - entry)}px` }} />
     </div>
   );
 }
 
 function FinalCTA({ title, t }) {
   const entry = ease(clamp((t - 0.01) / 0.17));
-  const shimmer = 0.72 + 0.28 * (0.5 + 0.5 * Math.sin(TAU * t));
   return (
     <div style={{ position: 'absolute', left: 230, top: 100, width: 1350, color: colors.ink, fontFamily: 'Inter, Arial, sans-serif' }}>
-      <Brand x={230 + 42 * (1 - entry)} y={102} size={74} />
-      <div style={{ marginLeft: 98, fontSize: 72, lineHeight: 0.94, fontWeight: 800, letterSpacing: '-0.025em', opacity: 0.34 + 0.66 * entry, translate: `0px ${22 * (1 - entry)}px`, textShadow: '0 4px 28px rgba(0, 0, 0, 0.86)' }}>
+      <Brand x={-24 * (1 - entry)} y={2} size={74} />
+      <div style={{ marginLeft: 98, fontSize: 72, lineHeight: 0.94, fontWeight: 800, letterSpacing: '-0.025em', opacity: 1, translate: `0px ${22 * (1 - entry)}px`, textShadow: '0 4px 28px rgba(0, 0, 0, 0.86)' }}>
         ShadowPlayer
       </div>
-      <div style={{ marginLeft: 98, marginTop: 14, fontSize: 46, lineHeight: 1, fontWeight: 800, letterSpacing: '0.035em', textTransform: 'uppercase', color: colors.aqua, opacity: shimmer * entry, translate: `0px ${26 * (1 - entry)}px`, whiteSpace: 'nowrap' }}>
+      <div style={{ marginLeft: 98, marginTop: 22, fontSize: 46, lineHeight: 1, fontWeight: 800, letterSpacing: '0.035em', textTransform: 'uppercase', color: colors.aqua, opacity: 1, translate: `0px ${26 * (1 - entry)}px`, whiteSpace: 'nowrap' }}>
         {title} · GITHUB RELEASES
       </div>
-      <div style={{ width: 330 + 70 * entry, height: 5, marginLeft: 98, marginTop: 12, borderRadius: 999, background: colors.gold, opacity: 0.38 + 0.62 * entry }} />
+      <div style={{ width: 330 + 70 * entry, height: 5, marginLeft: 98, marginTop: 12, borderRadius: 999, background: colors.gold, opacity: 0.92, translate: `0px ${26 * (1 - entry)}px` }} />
     </div>
   );
 }

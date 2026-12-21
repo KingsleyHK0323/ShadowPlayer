@@ -5,8 +5,10 @@ import { Brand, Cursor, clamp, colors, ease } from "../shared/kit.jsx";
 
 const WIDTH = 1920;
 const HEIGHT = 1080;
+const SOURCE_WIDTH = 1440;
 const SOURCE_HEIGHT = 810;
-const SCREEN = { left: 240, top: 120, width: 1440, height: 780 };
+const SCREEN_BORDER = 1;
+const SCREEN = { left: 240, top: 142, width: 1440, height: 758 };
 const softEase = gsap.parseEase("power2.inOut");
 const mix = (from, to, progress) => gsap.utils.interpolate(from, to, progress);
 const within = (value, limit) => Math.max(-limit, Math.min(limit, value));
@@ -54,23 +56,34 @@ export default function Shot({ scene, index, frame, globalFrame, durationInFrame
   const targetY = Number.isFinite(targetYValue) ? clamp(targetYValue) : 0.5;
   const zoomRange = Array.isArray(camera.zoom) ? camera.zoom : [1.06, 1.14];
   const zoom = Math.max(1, Math.min(3.1, mix(zoomRange[0], zoomRange[1], progress)));
-  const visibleTargetY = clamp((targetY * SOURCE_HEIGHT - (SOURCE_HEIGHT - SCREEN.height) / 2) / SCREEN.height);
+  const keepCaptureTop = activeScene.id === "home-overview" || activeScene.id === "site-navigation";
+  const cameraWidth = keepCaptureTop ? SCREEN.width - 2 * SCREEN_BORDER : SCREEN.width;
+  const cameraHeight = keepCaptureTop ? SCREEN.height - 2 * SCREEN_BORDER : SCREEN.height;
+  const fittedImageHeight = cameraWidth * SOURCE_HEIGHT / SOURCE_WIDTH;
+  const visibleTargetY = keepCaptureTop
+    ? clamp((targetY * fittedImageHeight) / cameraHeight)
+    : clamp((targetY * SOURCE_HEIGHT - (SOURCE_HEIGHT - SCREEN.height) / 2) / SCREEN.height);
   const focusX = mix(0.5, targetX, progress);
   const focusY = mix(0.5, visibleTargetY, progress);
   const entryName = camera.entry || "left";
   const entryDirection = entryName === "right" ? 1 : entryName === "up" ? 0 : -1;
   const entryX = entryName === "up" ? 0 : entryDirection * 26 * (1 - progress);
   const entryY = entryName === "up" ? 18 * (1 - progress) : 0;
-  const maxX = SCREEN.width * (zoom - 1) * 0.5;
-  const maxY = SCREEN.height * (zoom - 1) * 0.5;
-  const translateX = within((0.5 - focusX) * SCREEN.width * zoom + entryX, maxX);
-  const translateY = within((0.5 - focusY) * SCREEN.height * zoom + entryY, maxY);
+  const maxX = cameraWidth * (zoom - 1) * 0.5;
+  const maxY = cameraHeight * (zoom - 1) * 0.5;
+  const translateX = within((0.5 - focusX) * cameraWidth * zoom + entryX, maxX);
+  const topAlignedY = Math.max(0, cameraHeight * (zoom - 1) * 0.5);
+  const translateY = keepCaptureTop
+    ? topAlignedY
+    : within((0.5 - focusY) * cameraHeight * zoom + entryY, maxY);
   const imageOpacity = 0.78 + 0.22 * clamp(localProgress / 0.16);
   const cursorFrom = Array.isArray(cursor.from) ? cursor.from : [0.78, 0.72];
-  const targetScreenX = 0.5 * SCREEN.width + (targetX - 0.5) * SCREEN.width * zoom + translateX;
-  const targetScreenY = 0.5 * SCREEN.height + (visibleTargetY - 0.5) * SCREEN.height * zoom + translateY;
-  const cursorX = SCREEN.left + mix(cursorFrom[0], targetScreenX / SCREEN.width, progress) * SCREEN.width;
-  const cursorY = SCREEN.top + mix(cursorFrom[1], targetScreenY / SCREEN.height, progress) * SCREEN.height;
+  const targetScreenX = 0.5 * cameraWidth + (targetX - 0.5) * cameraWidth * zoom + translateX;
+  const targetScreenY = 0.5 * cameraHeight + (visibleTargetY - 0.5) * cameraHeight * zoom + translateY;
+  const cursorX = SCREEN.left + (keepCaptureTop ? SCREEN_BORDER : 0) +
+    mix(cursorFrom[0], targetScreenX / cameraWidth, progress) * cameraWidth;
+  const cursorY = SCREEN.top + (keepCaptureTop ? SCREEN_BORDER : 0) +
+    mix(cursorFrom[1], targetScreenY / cameraHeight, progress) * cameraHeight;
   const safeFps = Math.max(1, Number(fps) || 60);
   const clickCenter = Math.round(frameCount * 0.72);
   const clickHalfWidth = Math.max(1, Math.round(safeFps * 0.08));
@@ -107,10 +120,10 @@ export default function Shot({ scene, index, frame, globalFrame, durationInFrame
       />
 
       <Brand x={66} y={20} size={56} />
-      <div style={{ position: "absolute", left: 138, top: 15, width: 1450, color: colors.ink, fontSize: 46, fontWeight: 700, lineHeight: 1.08, whiteSpace: "nowrap", zIndex: 20 }}>
+      <div style={{ position: "absolute", left: 138, top: 12, width: 1450, color: colors.ink, fontSize: 46, fontWeight: 700, lineHeight: 1.08, whiteSpace: "nowrap", zIndex: 20 }}>
         {title}
       </div>
-      <div style={{ position: "absolute", left: 138, top: 65, width: 1450, color: colors.aqua, fontSize: 44, fontWeight: 700, letterSpacing: 0.5, lineHeight: 1.08, fontVariantNumeric: "tabular-nums", whiteSpace: "nowrap", zIndex: 20 }}>
+      <div style={{ position: "absolute", left: 138, top: 74, width: 1450, color: colors.aqua, fontSize: 44, fontWeight: 700, letterSpacing: 0.5, lineHeight: 1.08, fontVariantNumeric: "tabular-nums", whiteSpace: "nowrap", zIndex: 20 }}>
         CHAPTER {String(chapter.number).padStart(2, "0")} / {String(chapter.total).padStart(2, "0")} · {chapter.title}
       </div>
 
@@ -119,7 +132,7 @@ export default function Shot({ scene, index, frame, globalFrame, durationInFrame
         style={{
           position: "absolute",
           left: SCREEN.left,
-          top: 112,
+          top: 132,
           width: SCREEN.width,
           height: 3,
           overflow: "hidden",
@@ -141,6 +154,7 @@ export default function Shot({ scene, index, frame, globalFrame, durationInFrame
           top: SCREEN.top,
           width: SCREEN.width,
           height: SCREEN.height,
+          boxSizing: "border-box",
           overflow: "hidden",
           border: "1px solid rgba(141,243,244,0.44)",
           borderRadius: 18,
@@ -158,7 +172,7 @@ export default function Shot({ scene, index, frame, globalFrame, durationInFrame
             width: "100%",
             height: "100%",
             objectFit: "cover",
-            objectPosition: "center center",
+            objectPosition: keepCaptureTop ? "center top" : "center center",
             opacity: imageOpacity,
             transform: `translate3d(${translateX}px, ${translateY}px, 0) scale(${zoom})`,
             transformOrigin: "center center",

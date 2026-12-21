@@ -160,12 +160,73 @@ def _segments(text: str) -> list[str]:
     normalized = " ".join(text.split())
     if not normalized:
         return []
+    return [sentence for sentence in re.split(r"(?<=[.!?])\s+", normalized) if sentence]
+
+
+def _split_caption_sentence(sentence: str, max_chars: int = 88) -> list[str]:
+    words = sentence.split()
     result: list[str] = []
-    for sentence in re.split(r"(?<=[.!?])\s+", normalized):
-        words = sentence.split()
-        for offset in range(0, len(words), 10):
-            result.append(" ".join(words[offset : offset + 10]))
+    while words:
+        remaining = " ".join(words)
+        if len(remaining) <= max_chars:
+            result.append(remaining)
+            break
+        group_count = max(2, math.ceil(len(remaining) / max_chars))
+        target_length = len(remaining) / group_count
+        candidates: list[tuple[float, int]] = []
+        for split_at in range(1, len(words)):
+            left = " ".join(words[:split_at])
+            right = " ".join(words[split_at:])
+            if len(left) > max_chars:
+                break
+            if len(right) > max_chars * (group_count - 1):
+                continue
+            clause_end = words[split_at - 1].endswith((",", ";", ":", "—", "–"))
+            score = abs(len(left) - target_length) - (8 if clause_end else 0)
+            candidates.append((score, split_at))
+        if candidates:
+            split_at = min(candidates, key=lambda candidate: candidate[0])[1]
+        else:
+            split_at = max(
+                (
+                    index
+                    for index in range(1, len(words) + 1)
+                    if len(" ".join(words[:index])) <= max_chars
+                ),
+                default=0,
+            )
+            if split_at == 0:
+                result.append(words.pop(0))
+                continue
+        result.append(" ".join(words[:split_at]))
+        words = words[split_at:]
     return result
+
+
+def _caption_segments(text: str, max_chars: int = 88) -> list[str]:
+    result: list[str] = []
+    for sentence in _segments(text):
+        result.extend(_split_caption_sentence(sentence, max_chars))
+    return result
+
+
+def _wrap_caption(text: str, max_chars: int = 44) -> str:
+    if len(text) <= max_chars:
+        return text
+    words = text.split()
+    candidates: list[tuple[float, int]] = []
+    for split_at in range(1, len(words)):
+        left = " ".join(words[:split_at])
+        right = " ".join(words[split_at:])
+        if len(left) > max_chars or len(right) > max_chars:
+            continue
+        clause_end = words[split_at - 1].endswith((",", ";", ":", "—", "–"))
+        score = abs(len(left) - len(right)) - (4 if clause_end else 0)
+        candidates.append((score, split_at))
+    if candidates:
+        split_at = min(candidates, key=lambda candidate: candidate[0])[1]
+        return " ".join(words[:split_at]) + "\n" + " ".join(words[split_at:])
+    return text
 
 
 def _work_directory(raw: str) -> Path:
@@ -274,11 +335,10 @@ def _synthesize_scene(
     temp: Path,
     np: Any,
 ) -> dict[str, Any]:
-    speech = scene["speech"].strip()
+    speech = " ".join(scene["speech"].split())
     caption = scene["caption"].strip()
-    speech_parts = _segments(speech)
-    caption_parts = _segments(caption)
-    if not speech_parts or not caption_parts:
+    caption_parts = _caption_segments(caption)
+    if not speech or not caption_parts:
         raise ScoreError(f"Scene {scene['id']} requires speech and caption text.")
 
     path = temp / f"voice-{index:03d}.wav"
@@ -291,48 +351,54 @@ def _synthesize_scene(
             audio_file.setsampwidth(2)
             audio_file.setframerate(SAMPLE_RATE)
             _silence(audio_file, cursor)
-            for part_index, phrase in enumerate(speech_parts):
-                if part_index:
-                    _silence(audio_file, gap)
-                    cursor += gap
-                start = cursor
-                phrase_samples = 0
-                try:
-                    for chunk in voice.synthesize(phrase, syn_config=config):
-                        audio = _resample_phrase(chunk, np)
-                        pcm = np.rint(np.clip(audio, -1.0, 1.0) * 32767.0).astype("<i2", copy=False)
-                        audio_file.writeframesraw(pcm.tobytes())
-                        phrase_samples += int(pcm.size)
-                except ScoreError:
-                    raise
-                except Exception as exc:
-                    raise ScoreError(f"Piper synthesis failed in scene {scene['id']}: {exc}") from exc
-                if phrase_samples <= 0:
-                    raise ScoreError(f"Piper produced no audio in scene {scene['id']}.")
-                end = start + phrase_samples
-                intervals.append((start, end))
-                cursor = end
+            phrase_index = 0
+            try:
+                for chunk in voice.synthesize(speech, syn_config=config):
+                    if phrase_index:
+                        _silence(audio_file, gap)
+                        cursor += gap
+                    start = cursor
+                    audio = _resample_phrase(chunk, np)
+                    pcm = np.rint(np.clip(audio, -1.0, 1.0) * 32767.0).astype("<i2", copy=False)
+                    audio_file.writeframesraw(pcm.tobytes())
+                    phrase_samples = int(pcm.size)
+                    if phrase_samples <= 0:
+                        raise ScoreError(f"Piper produced no audio in scene {scene['id']}.")
+                    end = start + phrase_samples
+                    intervals.append((start, end))
+                    cursor = end
+                    phrase_index += 1
+            except ScoreError:
+                raise
+            except Exception as exc:
+                raise ScoreError(f"Piper synthesis failed in scene {scene['id']}: {exc}") from exc
     except (OSError, wave.Error) as exc:
         raise ScoreError(f"Unable to stage Piper audio: {exc}") from exc
     if not intervals or cursor <= intervals[0][0]:
         raise ScoreError(f"Scene {scene['id']} contains no synthesized speech.")
 
-    first = intervals[0][0]
-    last = intervals[-1][1]
-    span = last - first
-    weights = [max(1, len(part.split())) for part in caption_parts]
-    total = sum(weights)
     captions: list[tuple[str, int, int]] = []
-    consumed = 0
-    for part, weight in zip(caption_parts, weights):
-        start = first + round(span * consumed / total)
-        consumed += weight
-        end = first + round(span * consumed / total)
-        if end <= start:
-            end = min(last, start + 1)
-        if end <= start:
-            raise ScoreError(f"Caption interval is too short in scene {scene['id']}.")
-        captions.append((part, start, end))
+    if len(caption_parts) == len(intervals):
+        captions = [
+            (part, start, end)
+            for part, (start, end) in zip(caption_parts, intervals)
+        ]
+    else:
+        first = intervals[0][0]
+        last = intervals[-1][1]
+        span = last - first
+        weights = [max(1, len(part.split())) for part in caption_parts]
+        total = sum(weights)
+        consumed = 0
+        for part, weight in zip(caption_parts, weights):
+            start = first + round(span * consumed / total)
+            consumed += weight
+            end = first + round(span * consumed / total)
+            if end <= start:
+                end = min(last, start + 1)
+            if end <= start:
+                raise ScoreError(f"Caption interval is too short in scene {scene['id']}.")
+            captions.append((part, start, end))
     return {
         "path": path,
         "sample_count": cursor,
@@ -352,6 +418,56 @@ def _voice_frames(samples: int, bpm: float) -> int:
 
 def _beat_frames(beats: int, bpm: float) -> int:
     return max(1, math.ceil(beats * 60.0 / bpm * FPS - 1e-9))
+
+
+def _frames_for_sample_duration(samples: int, bpm: float) -> int:
+    if samples <= 0:
+        return 0
+    beats = max(1, math.ceil(samples / SAMPLE_RATE * bpm / 60.0 - 1e-12))
+    return _beat_frames(beats, bpm)
+
+
+def _caption_required_frames(
+    intervals: list[tuple[str, int, int]],
+    bpm: float,
+) -> int:
+    minimum_cue_samples = SAMPLE_RATE
+    required_samples = sum(
+        max(minimum_cue_samples, end - start)
+        for _, start, end in intervals
+    )
+    return _frames_for_sample_duration(required_samples, bpm)
+
+
+def _schedule_caption_intervals(
+    anchors: list[tuple[str, int, int]],
+    scene_samples: int,
+    minimum_samples: int = SAMPLE_RATE,
+) -> list[tuple[str, int, int]]:
+    if scene_samples < 0 or minimum_samples <= 0:
+        raise ScoreError("Invalid scene or caption sample duration.")
+    durations: list[int] = []
+    for _, start, end in anchors:
+        if start < 0 or end <= start or end > scene_samples:
+            raise ScoreError("Caption anchor falls outside its scene.")
+        durations.append(max(minimum_samples, end - start))
+    if sum(durations) > scene_samples:
+        raise ScoreError("Scene is too short for readable, non-overlapping captions.")
+
+    scheduled: list[tuple[str, int, int]] = []
+    previous_end = 0
+    for index, ((text, anchor_start, anchor_end), duration) in enumerate(
+        zip(anchors, durations)
+    ):
+        remaining = sum(durations[index + 1 :])
+        latest_start = scene_samples - duration - remaining
+        center = (anchor_start + anchor_end) / 2.0
+        target_start = round(center - duration / 2.0)
+        start = max(previous_end, min(target_start, latest_start))
+        end = start + duration
+        scheduled.append((text, start, end))
+        previous_end = end
+    return scheduled
 
 
 def _timeline(slug: str, scenes: list[dict[str, Any]], durations: list[int]) -> dict[str, Any]:
@@ -399,19 +515,13 @@ def _validate(slug: str, data: dict[str, Any]) -> None:
 
 
 def _caption_intervals(scene: dict[str, Any], duration: int) -> list[tuple[str, int, int]]:
-    parts = _segments(scene.get("caption", ""))
+    parts = _caption_segments(scene.get("caption", ""))
     if not parts:
         return []
-    weights = [max(1, len(part.split())) for part in parts]
-    total = sum(weights)
     result: list[tuple[str, int, int]] = []
-    cursor = 0
-    for part, weight in zip(parts, weights):
-        start = round(duration * cursor / total)
-        cursor += weight
-        end = round(duration * cursor / total)
-        if end <= start:
-            end = min(duration, start + 1)
+    for index, part in enumerate(parts):
+        start = round(duration * index / len(parts))
+        end = round(duration * (index + 1) / len(parts))
         if end <= start:
             raise ScoreError(f"Caption interval is too short in scene {scene.get('id')}.")
         result.append((part, start, end))
@@ -428,7 +538,10 @@ def _build_captions(
         origin = scene["from"] * SAMPLES_PER_FRAME
         duration = scene["durationInFrames"] * SAMPLES_PER_FRAME
         local = (
-            voice_plans[index]["caption_intervals"]
+            _schedule_caption_intervals(
+                voice_plans[index]["caption_intervals"],
+                duration,
+            )
             if slug in SOFT_SLUGS
             else _caption_intervals(scene, duration)
         )
@@ -462,7 +575,7 @@ def _vtt_time(milliseconds: int) -> str:
 def _vtt(cues: list[dict[str, Any]]) -> str:
     blocks = ["WEBVTT"]
     for index, cue in enumerate(cues, start=1):
-        text = html.escape(str(cue["text"]), quote=False).replace("-->", "—")
+        text = html.escape(_wrap_caption(str(cue["text"])), quote=False).replace("-->", "—")
         blocks.append(
             f"{index}\n{_vtt_time(cue['startMs'])} --> {_vtt_time(cue['endMs'])}\n{text}"
         )
@@ -885,7 +998,15 @@ def _render(slug: str, work: Path) -> None:
                 beat_count = _beats(scene)
                 minimum_beat_frames = _beat_frames(beat_count, bpm)
                 voice_required_frames = _voice_frames(plan["sample_count"], bpm)
-                resolved_frames = max(minimum_beat_frames, voice_required_frames)
+                caption_minimum_frames = _caption_required_frames(
+                    plan["caption_intervals"],
+                    bpm,
+                )
+                resolved_frames = max(
+                    minimum_beat_frames,
+                    voice_required_frames,
+                    caption_minimum_frames,
+                )
                 durations.append(resolved_frames)
                 voice_timing.append({
                     "sceneId": scene["id"],
@@ -901,10 +1022,18 @@ def _render(slug: str, work: Path) -> None:
                     "minimumBeats": beat_count,
                     "minimumBeatFrames": minimum_beat_frames,
                     "voiceRequiredFrames": voice_required_frames,
+                    "captionCueCount": len(plan["caption_intervals"]),
+                    "captionMinimumFrames": caption_minimum_frames,
                     "resolvedFrames": resolved_frames,
                 })
             else:
-                durations.append(_beat_frames(_beats(scene), bpm))
+                minimum_beat_frames = _beat_frames(_beats(scene), bpm)
+                caption_count = len(_caption_segments(scene.get("caption", "")))
+                caption_minimum_frames = _frames_for_sample_duration(
+                    caption_count * SAMPLE_RATE,
+                    bpm,
+                )
+                durations.append(max(minimum_beat_frames, caption_minimum_frames))
 
         timeline = _timeline(slug, storyboard["scenes"], durations)
         if slug in SOFT_SLUGS:

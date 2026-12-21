@@ -70,6 +70,62 @@ class VerificationError(Exception):
     """A bounded, user-facing verification failure."""
 
 
+def _failure_code(exc: BaseException) -> str:
+    if isinstance(exc, VerificationError):
+        return "verification_failed"
+    if isinstance(exc, OSError):
+        return "filesystem_error"
+    if isinstance(exc, (TypeError, KeyError)):
+        return "invalid_structure"
+    if isinstance(exc, OverflowError):
+        return "numeric_limit"
+    if isinstance(exc, ValueError):
+        return "invalid_value"
+    return "unexpected_error"
+
+
+def _safe_failure(exc: BaseException) -> str:
+    code = _failure_code(exc)
+    if isinstance(exc, OSError):
+        return f"{code}: filesystem access failed."
+    if isinstance(exc, TypeError):
+        return f"{code}: input structure is invalid."
+    if isinstance(exc, KeyError):
+        return f"{code}: required structure is missing."
+    if isinstance(exc, OverflowError):
+        return f"{code}: numeric value exceeds the supported range."
+    if isinstance(exc, ValueError):
+        return f"{code}: input value is invalid."
+    if not isinstance(exc, VerificationError):
+        return f"{code}: verification operation failed."
+    message = " ".join(str(exc).replace("\x00", " ").splitlines())
+    message = re.sub(
+        r"(?i)\b(api[-_ ]?key|token|password|secret|authorization|bearer)\b\s*[:=]\s*(?:bearer\s+)?[^\s,;]+",
+        r"\1=[redacted]",
+        message,
+    )
+    message = re.sub(r"(?i)\bbearer\s+[^\s,;]+", "Bearer [redacted]", message)
+    message = re.sub(r"(?i)(Invalid [^:]{1,80}:)\s+[^,;]+", r"\1 [value omitted]", message)
+    message = re.sub(r"(?s)(?:::|##\[).*", "[instruction removed]", message)
+    message = re.sub(r"https?://[^\s]+", "[url]", message, flags=re.IGNORECASE)
+    message = re.sub(r"(?<![\w])/(?:[\w.-]+/)*[\w.-]+", "[path]", message)
+    message = re.sub(r"\b[A-Za-z]:[\\/][^,;]+", "[path]", message)
+    message = re.sub(r"(?<![\w])(?:\.\.?[\\/]|[\w.-]+[\\/])[\w./\\-]+", "[path]", message)
+    message = re.sub(r"(?i)\b[\w.-]+\.(?:mp4|webm|vtt|webp|json|mjs|py|md|jsx)\b", "[artifact]", message)
+    message = re.sub(r"\s+", " ", message).strip(" .")
+    if not message:
+        message = "No safe detail available."
+    return f"{code}: {message[:220]}"
+
+
+def _emit_failure(scope: str, details: list[str]) -> None:
+    summary = " | ".join(details)
+    if len(summary) > 520:
+        summary = summary[:517] + "..."
+    print(f"verify {scope}: {summary}", file=sys.stderr)
+
+
+
 def _source_commit() -> str:
     value = os.environ.get("GITHUB_SHA", "")
     if not re.fullmatch(r"[0-9a-f]{40}", value):
@@ -160,10 +216,9 @@ def _run(command: list[str], timeout: float, *, capture: bool = True) -> subproc
     except FileNotFoundError as exc:
         raise VerificationError(f"Required executable is unavailable: {command[0]}") from exc
     except subprocess.TimeoutExpired as exc:
-        raise VerificationError(f"Command exceeded its {timeout:g}s time limit: {command[0]}") from exc
+        raise VerificationError(f"Media check exceeded its {timeout:g}s time limit: {command[0]}") from exc
     if result.returncode != 0:
-        detail = (result.stderr or b"")[-1800:].decode("utf-8", "replace").strip()
-        raise VerificationError(f"Command failed ({result.returncode}): {command[0]}: {detail}")
+        raise VerificationError(f"Media check failed with exit code {result.returncode}: {command[0]}")
     return result
 
 
@@ -318,45 +373,114 @@ def _check_vtt(path: Path, duration: float) -> dict[str, object]:
     try:
         text = path.read_text(encoding="utf-8-sig")
     except (UnicodeDecodeError, OSError) as exc:
-        raise VerificationError(f"Cannot read WebVTT file {path.name}") from exc
+        raise VerificationError("Cannot read WebVTT file.") from exc
     lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     if not lines or lines[0].strip() != "WEBVTT":
-        raise VerificationError(f"{path.name} must begin with WEBVTT")
-    time_re = re.compile(r"^(?:(\d{2,}):)?(\d{2}):(\d{2})\.(\d{3})\s+-->\s+(?:(\d{2,}):)?(\d{2}):(\d{2})\.(\d{3})(?:\s+.*)?$")
+        raise VerificationError("WebVTT must begin with WEBVTT.")
+    time_re = re.compile(r"^(?:(\d{2,}):)?(\d{2}):(\d{2})\.(\d{3})\s+-->\s+(?:(\d{2,}):)?(\d{2}):(\d{2})\.(\d{3})(?:\s+.*)?$", re.ASCII)
 
     def stamp(groups: tuple[str | None, ...], start: int) -> float:
         hours = int(groups[start] or 0)
         minutes, seconds, millis = (int(groups[start + i] or 0) for i in (1, 2, 3))
         if minutes > 59 or seconds > 59:
-            raise VerificationError(f"Invalid WebVTT timestamp in {path.name}")
+            raise VerificationError("WebVTT contains an invalid timestamp.")
         return hours * 3600 + minutes * 60 + seconds + millis / 1000.0
 
+    body_start = 1
+    while body_start < len(lines) and lines[body_start].strip():
+        body_start += 1
+    if body_start == len(lines):
+        raise VerificationError("WebVTT header separator is missing.")
+    header_metadata = [line.strip() for line in lines[1:body_start] if line.strip()]
+    if any(":" not in line or "-->" in line for line in header_metadata):
+        raise VerificationError("WebVTT header metadata is malformed.")
+
+    blocks: list[list[str]] = []
+    current: list[str] = []
+    for raw_line in lines[body_start + 1:]:
+        if not raw_line.strip():
+            if current:
+                blocks.append(current)
+                current = []
+        else:
+            current.append(raw_line.strip())
+    if current:
+        blocks.append(current)
+
     cues: list[tuple[float, float]] = []
-    index = 1
-    while index < len(lines):
-        line = lines[index].strip()
-        if not line or line.startswith(("NOTE", "STYLE", "REGION")):
-            index += 1
-            while index < len(lines) and lines[index].strip():
-                index += 1
+    seen_cue = False
+    for block in blocks:
+        marker = block[0]
+        if re.fullmatch(r"NOTE(?:[ \t].*)?", marker):
             continue
-        match = time_re.match(line)
-        if not match and index + 1 < len(lines):
-            match = time_re.match(lines[index + 1].strip())
-            if match:
-                index += 1
-        if match:
-            groups = match.groups()
-            start_time = stamp(groups, 0)
-            end_time = stamp(groups, 4)
-            if start_time >= end_time or end_time > duration + 1e-6:
-                raise VerificationError(f"WebVTT cue is empty or outside the video in {path.name}")
-            if cues and (start_time <= cues[-1][0] or start_time < cues[-1][1] - 1e-6):
-                raise VerificationError(f"WebVTT cues overlap or are not strictly ordered in {path.name}")
-            cues.append((start_time, end_time))
-        index += 1
+        first_time = time_re.fullmatch(block[0])
+        second_time = time_re.fullmatch(block[1]) if len(block) > 1 else None
+        if first_time is not None:
+            timing_index = 0
+            match = first_time
+        elif second_time is not None:
+            if "-->" in block[0]:
+                raise VerificationError("WebVTT cue identifier is malformed.")
+            timing_index = 1
+            match = second_time
+        else:
+            if marker == "STYLE":
+                if seen_cue or len(block) < 2 or "{" not in " ".join(block[1:]) or "}" not in " ".join(block[1:]):
+                    raise VerificationError("WebVTT STYLE block is malformed or misplaced.")
+                continue
+            if marker == "REGION":
+                if seen_cue or len(block) < 2:
+                    raise VerificationError("WebVTT REGION block is malformed or misplaced.")
+                region_fields: dict[str, str] = {}
+                for line in block[1:]:
+                    if ":" not in line:
+                        raise VerificationError("WebVTT REGION field is malformed.")
+                    key, value = line.split(":", 1)
+                    key = key.strip().lower()
+                    value = value.strip()
+                    if not key or not value or key in region_fields:
+                        raise VerificationError("WebVTT REGION field is malformed.")
+                    region_fields[key] = value
+                if not region_fields.get("id"):
+                    raise VerificationError("WebVTT REGION requires an id.")
+                allowed_region_fields = {"id", "width", "lines", "regionanchor", "viewportanchor", "scroll"}
+                if set(region_fields).difference(allowed_region_fields):
+                    raise VerificationError("WebVTT REGION contains an unsupported field.")
+                if "width" in region_fields:
+                    width_text = region_fields["width"]
+                    if not re.fullmatch(r"(?:100|[1-9]?\d)(?:\.\d+)?%", width_text) or not 0 <= float(width_text[:-1]) <= 100:
+                        raise VerificationError("WebVTT REGION width is invalid.")
+                if "lines" in region_fields and not re.fullmatch(r"[1-9]\d*", region_fields["lines"]):
+                    raise VerificationError("WebVTT REGION line count is invalid.")
+                for anchor_name in ("regionanchor", "viewportanchor"):
+                    if anchor_name in region_fields:
+                        anchor = region_fields[anchor_name].split(",")
+                        if len(anchor) != 2 or any(not re.fullmatch(r"(?:100|[1-9]?\d)%", part.strip()) for part in anchor):
+                            raise VerificationError("WebVTT REGION anchor is invalid.")
+                if "scroll" in region_fields and region_fields["scroll"] != "up":
+                    raise VerificationError("WebVTT REGION scroll setting is invalid.")
+                continue
+            if any("-->" in line for line in block):
+                raise VerificationError("WebVTT cue timing is malformed.")
+            raise VerificationError("WebVTT contains an unrecognized block.")
+
+        start_time = stamp(match.groups(), 0)
+        end_time = stamp(match.groups(), 4)
+        if start_time >= end_time:
+            raise VerificationError("WebVTT cue has a non-positive duration.")
+        if end_time > duration + 1e-6:
+            raise VerificationError("WebVTT cue exceeds the video duration.")
+        cue_text = block[timing_index + 1:]
+        if any(time_re.fullmatch(line) for line in cue_text):
+            raise VerificationError("WebVTT has another cue timestamp without a blank separator.")
+        if not cue_text or not any(line.strip() for line in cue_text):
+            raise VerificationError("WebVTT cue text is empty.")
+        if cues and (start_time <= cues[-1][0] or start_time < cues[-1][1] - 1e-6):
+            raise VerificationError("WebVTT cues overlap or are not strictly ordered.")
+        cues.append((start_time, end_time))
+        seen_cue = True
     if not cues:
-        raise VerificationError(f"WebVTT contains no cues: {path.name}")
+        raise VerificationError("WebVTT contains no cues.")
     return {"cueCount": len(cues), "firstCue": cues[0][0], "lastCueEnd": cues[-1][1]}
 
 
@@ -941,7 +1065,9 @@ def _verify_single(slug: str, out_root: Path) -> bool:
     try:
         result = _verify_slug(slug, out_root)
     except (VerificationError, OSError, ValueError, TypeError, KeyError, OverflowError) as exc:
-        result = {"schemaVersion": 1, "modifiedBy": MANIFEST_MODIFIED_BY, "verifiedBy": MODIFIED_BY, "id": slug, "passed": False, "errors": [str(exc)[:1200]]}
+        safe_error = _safe_failure(exc)
+        _emit_failure(f"single {slug}", [safe_error])
+        result = {"schemaVersion": 1, "modifiedBy": MANIFEST_MODIFIED_BY, "verifiedBy": MODIFIED_BY, "id": slug, "passed": False, "errors": [safe_error]}
         try:
             timeline_path = review_dir / "timeline.json"
             try:
@@ -965,7 +1091,7 @@ def _verify_single(slug: str, out_root: Path) -> bool:
             result["contactSheets"] = [page.relative_to(out_root).as_posix() for page in pages]
             result["artifacts"] = {str(record["path"]): {"bytes": record["bytes"], "sha256": record["sha256"]} for record in (_file_record(page, out_root) for page in pages)}
         except (VerificationError, OSError, ValueError, TypeError, KeyError, StopIteration) as contact_exc:
-            result["contactError"] = str(contact_exc)[:600]
+            result["contactError"] = _safe_failure(contact_exc)
     _write_json_atomic(review_dir / "qa.json", result)
     return bool(result.get("passed"))
 
@@ -1071,7 +1197,7 @@ def _verify_all(out_root: Path) -> bool:
                 raise VerificationError(f"Duplicate publication paths: {sorted(overlap)}")
             file_map.update(files)
         except (VerificationError, OSError, ValueError, TypeError, KeyError) as exc:
-            errors.append(f"{slug}: {str(exc)[:900]}")
+            errors.append(f"{slug}: {_safe_failure(exc)}")
     source_commit: str | None = None
     source_files: dict[str, dict[str, object]] = {}
     if not errors:
@@ -1081,12 +1207,15 @@ def _verify_all(out_root: Path) -> bool:
                 raise VerificationError("Video shards were not verified from the same GitHub commit")
             source_files = _source_file_records()
         except (VerificationError, OSError, ValueError, TypeError, KeyError) as exc:
-            errors.append(f"source files: {str(exc)[:900]}")
+            errors.append(f"source files: {_safe_failure(exc)}")
     if errors:
+        _emit_failure("all", errors)
         _write_json_atomic(out_root / "qa_report.json", {"schemaVersion": 1, "passed": False, "modifiedBy": MANIFEST_MODIFIED_BY, "verifiedBy": MODIFIED_BY, "errors": errors})
         return False
     if set(source_files).intersection(file_map):
-        _write_json_atomic(out_root / "qa_report.json", {"schemaVersion": 1, "passed": False, "modifiedBy": MANIFEST_MODIFIED_BY, "verifiedBy": MODIFIED_BY, "errors": ["Source and consumer file paths overlap."]})
+        failure = "verification_failed: Source and consumer file paths overlap."
+        _emit_failure("all", [failure])
+        _write_json_atomic(out_root / "qa_report.json", {"schemaVersion": 1, "passed": False, "modifiedBy": MANIFEST_MODIFIED_BY, "verifiedBy": MODIFIED_BY, "errors": [failure]})
         return False
     manifest = {"version": 1, "fps": FPS, "modifiedBy": MANIFEST_MODIFIED_BY, "verifiedBy": MODIFIED_BY, "sourceCommit": source_commit, "videos": entries, "files": file_map, "sourceFiles": source_files}
     qa_report = {
@@ -1295,7 +1424,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{args.command}: {'PASS' if ok else 'FAIL'}", file=sys.stdout if ok else sys.stderr)
         return 0 if ok else 1
     except (VerificationError, OSError) as exc:
-        print(f"verify: {str(exc)[:1200]}", file=sys.stderr)
+        print(f"verify: {_safe_failure(exc)}", file=sys.stderr)
         return 2
 
 
