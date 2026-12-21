@@ -264,10 +264,11 @@ def _check_teach_viewport(root, selected_pages) -> None:
                    "TEACH_VIEWPORT", "SCROLL_VIEWPORT_CHANGED")
 
             game_canvases = [
-                widget for widget in _widgets(teach_page)
-                if widget.winfo_class() == "Canvas"
-                and int(widget.cget("width")) == 480
-                and int(widget.cget("height")) == 300
+                widget for widget in _widgets(current_viewport)
+                if widget is not current_viewport
+                and widget.winfo_class() == "Canvas"
+                and widget.winfo_pixels(str(widget.cget("width"))) == 480
+                and widget.winfo_pixels(str(widget.cget("height"))) == 300
             ]
             _check(len(game_canvases) == 1,
                    "TEACH_VIEWPORT", "TEACH_GAME_CANVAS_NOT_UNIQUE")
