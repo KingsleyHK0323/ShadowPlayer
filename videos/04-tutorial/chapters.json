@@ -6,32 +6,32 @@
   },
   {
     "title": "Install and first notice",
-    "time": 26.783,
+    "time": 25.483,
     "thumbnail": "thumbnails/02-install-launch.webp"
   },
   {
     "title": "Choose a safe view",
-    "time": 61.4,
+    "time": 60.75,
     "thumbnail": "thumbnails/03-close-private-windows.webp"
   },
   {
     "title": "Teach Signal Catch",
-    "time": 84.283,
+    "time": 84.933,
     "thumbnail": "thumbnails/04-open-signal-catch.webp"
   },
   {
     "title": "Imitate and stop",
-    "time": 115.65,
+    "time": 117.6,
     "thumbnail": "thumbnails/05-imitate-start.webp"
   },
   {
     "title": "Export and reload locally",
-    "time": 148.317,
+    "time": 152.217,
     "thumbnail": "thumbnails/06-workspace-select.webp"
   },
   {
     "title": "Optional AI and exit",
-    "time": 188.817,
+    "time": 192.717,
     "thumbnail": "thumbnails/07-ai-optional.webp"
   }
 ]

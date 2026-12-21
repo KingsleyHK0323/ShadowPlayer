@@ -327,12 +327,15 @@ jobs:
           persist-credentials: false
 
       - name: Install pinned Playwright package
+        id: install_playwright
         run: npm install --prefix .github/playwright --no-save --no-package-lock --ignore-scripts
 
       - name: Install browser binaries and system dependencies on the hosted VM
+        id: install_browsers
         run: node .github/playwright/node_modules/playwright/cli.js install --with-deps chromium firefox webkit
 
       - name: Prepare isolated audio output on the hosted VM
+        id: prepare_audio
         shell: bash
         run: |
           set -euo pipefail
@@ -355,5 +358,9 @@ jobs:
         run: node .github/playwright/check-site.mjs
 
       - name: Check the published film player and media
-        if: hashFiles('videos/manifest.json') != ''
+        if: >-
+          ${{ !cancelled() && hashFiles('videos/manifest.json') != '' &&
+          steps.install_playwright.outcome == 'success' &&
+          steps.install_browsers.outcome == 'success' &&
+          steps.prepare_audio.outcome == 'success' }}
         run: node .github/playwright/check-films.mjs published

@@ -111,11 +111,11 @@ Previews use a restricted same-origin sandbox without scripts or forms. Playback
 
 ## Film library
 
-The four-film player is integrated in the Website source at [#films](https://kingsleyhk0323.github.io/ShadowPlayer/#films). Player titles, controls, and navigation are translated in all 18 Website locales. Narration and WebVTT captions are English. Selected-film links preserve the film ID, playback time in seconds, and locale.
+The four-film player is integrated in the Website source at [#films](https://kingsleyhk0323.github.io/ShadowPlayer/#films). Its 22 player strings are translated across all 18 Website locales. Narration and WebVTT captions are in English. Selected-film links carry the film ID, playback time in seconds and current locale. If playback or captions fail, the player offers direct MP4 and English WebVTT downloads.
 
 The project tour uses original frame-driven animation. The Website walkthrough uses real Playwright captures of Website pages with separate camera and transition animation. The Windows Beta trailer pairs kinetic typography with an original score and has no voice-over. The app tutorial is an illustrated guide to the [v1.0.0 Public Beta](https://github.com/KingsleyHK0323/ShadowPlayer/releases/tag/v1.0.0). Game compatibility needs separate testing. Films 01, 02, and 04 include English narration and chapters with thumbnails. All four player films include English WebVTT captions. The separate silent, text-free hero loop supports MP4 and WebM with a poster and reduced-motion fallback. The existing 18-language interactive product tour remains separate.
 
-The GitHub-hosted production run for source commit 216723681cdbf3b8ff7a19887322e1311a698b32 [passed all seven jobs](https://github.com/KingsleyHK0323/ShadowPlayer/actions/runs/50815408039), including 56 tests and all five film checks. It generated the final manifest and QA report. See [film production and publication notes](videos/README.md) for the separate Pages handoff.
+The GitHub-hosted production run for source revision `58e0c3c517e5d77bbb28a04c32baa482d8afdb0f` [passed all seven jobs](https://github.com/KingsleyHK0323/ShadowPlayer/actions/runs/50858879363), including 67 tests in the prepare job. See [film production and publication notes](videos/README.md) for production QA results and the separate Pages handoff.
 
 <!-- OpenAI-Codex_film44_docs -->
 
@@ -155,7 +155,7 @@ The [legal and privacy page](legal.html) contains eight Website policy sections 
 
 The [Website Pages workflow](.github/workflows/website-pages.yml) runs checks on pull requests and pushes to `Website`. On a push, it packages and deploys the repository root to GitHub Pages when the root `index.html` exists and the tree contains no symbolic links. A pull request runs validation without deploying.
 
-The film production SHA and later Pages deployment SHA are tracked separately. See [film production and publication notes](videos/README.md) for the verified handoff.
+The film-production source SHA and any Pages deployment SHA are tracked separately.
 
 ## Search metadata and offline checks
 

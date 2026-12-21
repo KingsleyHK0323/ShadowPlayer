@@ -1,6 +1,6 @@
 // OpenAI-Codex_candidate_quality_review
 import { createReadStream } from "node:fs";
-import { appendFile, realpath, stat } from "node:fs/promises";
+import { appendFile, lstat, readFile, realpath, stat } from "node:fs/promises";
 import { createServer } from "node:http";
 import { createHash } from "node:crypto";
 import path from "node:path";
@@ -11,8 +11,23 @@ const APP_PATH = "/ShadowPlayer/";
 const VIDEO_IDS = ["01-tour", "02-website", "03-trailer", "04-tutorial"];
 const LAYOUT_WIDTHS = [320, 390, 768, 1280, 1440];
 const LOCALES = ["en", "zh-Hant", "ar", "de"];
+const ALL_LOCALES = ["zh-Hans", "ja", "ko", "fr", "de", "es", "pt-BR", "it", "ru", "pl", "tr", "ar", "hi", "id", "th", "vi", "en", "zh-Hant"];
+const FILM_COPY_KEYS = ["sectionTitle", "sectionIntro", "watchFilm", "title01", "title02", "title03", "title04", "duration", "playerLabel", "chaptersLabel", "chapterJump", "downloadMp4", "downloadCaptions", "englishAudioCaptions", "retry", "loadError", "captionsError", "manifestError", "heroPlay", "heroPause", "speedLabel", "closePlayer"];
+const DELIVERY_MEDIA = [
+  { id: "01-tour", field: "src", bytesField: "bytes", shaField: "sha256", relative: "01-tour/shadowplayer_01_project-tour_v1.mp4", minBytes: 1, maxBytes: 88_999_999 },
+  { id: "02-website", field: "src", bytesField: "bytes", shaField: "sha256", relative: "02-website/shadowplayer_02_website-walkthrough_v1.mp4", minBytes: 1, maxBytes: 88_999_999 },
+  { id: "03-trailer", field: "src", bytesField: "bytes", shaField: "sha256", relative: "03-trailer/shadowplayer_03_app-trailer_v1.mp4", minBytes: 1, maxBytes: 88_999_999 },
+  { id: "04-tutorial", field: "src", bytesField: "bytes", shaField: "sha256", relative: "04-tutorial/shadowplayer_04_app-tutorial_v1.mp4", minBytes: 1, maxBytes: 88_999_999 },
+  { id: "05-hero", field: "src", bytesField: "bytes", shaField: "sha256", relative: "05-hero/shadowplayer_05_hero-loop_v1.mp4", minBytes: 2_000_000, maxBytes: 5_000_000 },
+  { id: "05-hero", field: "webm", bytesField: "webmBytes", shaField: "webmSha256", relative: "05-hero/shadowplayer_05_hero-loop_v1.webm", minBytes: 2_000_000, maxBytes: 5_000_000 }
+];
 const MEDIA_RANGE_LIMIT = 4 * 1024 * 1024;
 const BASE_TIMEOUT_MS = 15_000;
+const DELIVERY_TIMEOUT_MS = 90_000;
+const DELIVERY_TOTAL_TIMEOUT_MS = 12 * 60 * 1000;
+const DELIVERY_RETRY_DELAYS_MS = [2_000, 6_000];
+const DELIVERY_MANIFEST_MAX_BYTES = 1_000_000;
+const DELIVERY_ATTEMPTS = 3;
 const failures = [];
 const results = [];
 const startedAt = Date.now();
@@ -89,6 +104,193 @@ async function fetchWithRetry(url, label, attempts = 3) {
   throw lastError || new Error(`${label} could not be fetched.`);
 }
 
+function deliveryError(message, retryable = false) {
+  const error = new Error(message);
+  error.retryable = retryable;
+  return error;
+}
+
+async function readBoundedResponse(response, maxBytes, collectBytes = false) {
+  if (!response.body) throw deliveryError("Published response had no body.", true);
+  const reader = response.body.getReader();
+  const digest = createHash("sha256");
+  const chunks = [];
+  let byteCount = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!(value instanceof Uint8Array)) throw deliveryError("Published response stream was invalid.");
+      byteCount += value.byteLength;
+      if (byteCount > maxBytes) {
+        try { await reader.cancel(); } catch { /* The bounded response is already rejected. */ }
+        throw deliveryError("Published response exceeded its fixed byte limit.");
+      }
+      digest.update(value);
+      if (collectBytes) chunks.push(Buffer.from(value));
+    }
+  } catch (error) {
+    if (error?.retryable === false) throw error;
+    throw deliveryError("Published response stream failed.", true);
+  } finally {
+    try { reader.releaseLock(); } catch { /* A cancelled stream has already released its reader. */ }
+  }
+  return { bytes: byteCount, sha256: digest.digest("hex"), body: collectBytes ? Buffer.concat(chunks, byteCount) : null };
+}
+
+async function fetchVerifiedBytes(url, label, { maxBytes, expectedBytes = null, expectedSha256 = null, collectBytes = false, deadlineMs = Number.POSITIVE_INFINITY }) {
+  if (!(url instanceof URL) || url.search || url.hash || url.origin !== new URL(FIXED_PUBLISHED_BASE).origin) {
+    throw new Error(`${label} URL is not a fixed query-free site URL.`);
+  }
+  let lastError = null;
+  for (let attempt = 0; attempt < DELIVERY_ATTEMPTS; attempt++) {
+    const remainingMs = deadlineMs - Date.now();
+    if (remainingMs <= 0) {
+      lastError = deliveryError(`${label} exceeded the overall delivery-check time limit.`);
+      break;
+    }
+    let response;
+    try {
+      response = await fetch(url, {
+        redirect: "manual",
+        cache: "no-store",
+        headers: { accept: "application/json, video/mp4, video/webm, application/octet-stream", "cache-control": "no-cache" },
+        signal: AbortSignal.timeout(Math.max(1, Math.floor(Math.min(DELIVERY_TIMEOUT_MS, remainingMs))))
+      });
+    } catch {
+      lastError = deliveryError(`${label} network request failed.`, true);
+    }
+    if (response) {
+      if (response.status !== 200) {
+        try { await response.body?.cancel(); } catch { /* The response is already rejected. */ }
+        const temporary = response.status === 404 || response.status === 408 || response.status === 425 || response.status === 429 || response.status >= 500;
+        lastError = deliveryError(`${label} returned HTTP ${response.status}; exact HTTP 200 is required.`, temporary);
+      } else if (response.url && response.url !== url.href) {
+        try { await response.body?.cancel(); } catch { /* The redirect response is already rejected. */ }
+        lastError = deliveryError(`${label} changed URL or redirected.`, false);
+      } else {
+        try {
+          const measured = await readBoundedResponse(response, maxBytes, collectBytes);
+          if (expectedBytes !== null && measured.bytes !== expectedBytes) {
+            lastError = deliveryError(`${label} byte count disagrees with the checkout manifest.`, true);
+          } else if (expectedSha256 !== null && measured.sha256 !== expectedSha256) {
+            lastError = deliveryError(`${label} SHA-256 disagrees with the checkout manifest.`, true);
+          } else {
+            return { status: response.status, url: response.url || url.href, ...measured };
+          }
+        } catch (error) {
+          lastError = error;
+        }
+      }
+    }
+    if (lastError?.retryable !== true || attempt + 1 >= DELIVERY_ATTEMPTS) break;
+    const retryDelay = Math.min(DELIVERY_RETRY_DELAYS_MS[attempt] ?? DELIVERY_RETRY_DELAYS_MS.at(-1), Math.max(0, deadlineMs - Date.now()));
+    if (retryDelay <= 0) break;
+    await new Promise((resolve) => setTimeout(resolve, retryDelay));
+  }
+  throw lastError || new Error(`${label} could not be verified.`);
+}
+
+function decodeManifestBytes(bytes, label) {
+  try {
+    return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+  } catch {
+    throw new Error(`${label} is not valid UTF-8 JSON.`);
+  }
+}
+
+async function checkPublishedDelivery(base) {
+  let checkoutBytes = null;
+  let checkoutManifest = null;
+  try {
+    const videosRoot = path.resolve(process.cwd(), "videos");
+    const manifestPath = path.join(videosRoot, "manifest.json");
+    const rootInfo = await lstat(videosRoot);
+    const manifestInfo = await lstat(manifestPath);
+    if (!rootInfo.isDirectory() || rootInfo.isSymbolicLink() || !manifestInfo.isFile() || manifestInfo.isSymbolicLink()) {
+      throw new Error("Checkout manifest is not a regular file beneath the videos directory.");
+    }
+    checkoutBytes = await readFile(manifestPath);
+    if (checkoutBytes.length < 1 || checkoutBytes.length > DELIVERY_MANIFEST_MAX_BYTES) {
+      throw new Error("Checkout manifest size is outside the fixed limit.");
+    }
+    checkoutManifest = decodeManifestBytes(checkoutBytes, "Checkout manifest");
+  } catch (error) {
+    check("Published delivery", "checkout-manifest", false, safeDiagnosticTail(error));
+  }
+
+  const manifestUrl = new URL("videos/manifest.json", base);
+  const deadlineMs = Date.now() + DELIVERY_TOTAL_TIMEOUT_MS;
+  let publishedBytes = null;
+  let publishedManifest = null;
+  try {
+    const measured = await fetchVerifiedBytes(manifestUrl, "Published manifest", {
+      maxBytes: DELIVERY_MANIFEST_MAX_BYTES,
+      expectedBytes: checkoutBytes?.length ?? null,
+      expectedSha256: checkoutBytes ? sha256(checkoutBytes) : null,
+      collectBytes: true,
+      deadlineMs,
+    });
+    publishedBytes = measured.body;
+    publishedManifest = decodeManifestBytes(publishedBytes, "Published manifest");
+  } catch (error) {
+    check("Published delivery", "manifest-fetch", false, safeDiagnosticTail(error));
+  }
+
+  const sameBytes = Boolean(checkoutBytes && publishedBytes && checkoutBytes.equals(publishedBytes));
+  check("Published delivery", "manifest-raw-bytes-match-checkout", sameBytes,
+    checkoutBytes && publishedBytes
+      ? `checkoutBytes=${checkoutBytes.length}, publishedBytes=${publishedBytes.length}, checkoutSha256=${sha256(checkoutBytes)}, publishedSha256=${sha256(publishedBytes)}.`
+      : "Checkout or published manifest bytes were unavailable.");
+  const checkoutCommit = checkoutManifest?.sourceCommit;
+  const publishedCommit = publishedManifest?.sourceCommit;
+  const commitMatches = /^[0-9a-f]{40}$/.test(checkoutCommit || "") && publishedCommit === checkoutCommit;
+  check("Published delivery", "manifest-source-commit-matches-checkout", commitMatches,
+    `checkoutSourceCommit=${/^[0-9a-f]{40}$/.test(checkoutCommit || "") ? checkoutCommit : "invalid-or-unavailable"}, publishedSourceCommit=${/^[0-9a-f]{40}$/.test(publishedCommit || "") ? publishedCommit : "invalid-or-unavailable"}.`);
+
+  const referenceManifest = checkoutManifest;
+  const records = referenceManifest?.files;
+  const videos = referenceManifest?.videos;
+  for (const specification of DELIVERY_MEDIA) {
+    try {
+      if (base !== FIXED_PUBLISHED_BASE || !checkoutManifest || !Array.isArray(videos) || !records || typeof records !== "object" || Array.isArray(records)) {
+        throw new Error("Checkout manifest is unavailable or has an invalid root structure.");
+      }
+      const matchingVideos = videos.filter((item) => item?.id === specification.id);
+      if (matchingVideos.length !== 1) throw new Error(`Manifest entry count is invalid for ${specification.id}.`);
+      const item = matchingVideos[0];
+      const relative = specification.relative;
+      if (item[specification.field] !== relative) throw new Error(`Manifest path is not the fixed path for ${specification.id}.`);
+      const fileRecord = records[relative];
+      if (!fileRecord || !Number.isSafeInteger(fileRecord.bytes) || fileRecord.bytes < specification.minBytes || fileRecord.bytes > specification.maxBytes || !/^[0-9a-f]{64}$/.test(fileRecord.sha256 || "")) {
+        throw new Error(`Manifest file record is invalid for ${specification.id}.`);
+      }
+      if (item[specification.bytesField] !== fileRecord.bytes || item[specification.shaField] !== fileRecord.sha256) {
+        throw new Error(`Video metadata and manifest file record disagree for ${specification.id}.`);
+      }
+      const url = new URL(`videos/${relative}`, base);
+      const exactUrl = new URL(`videos/${relative}`, FIXED_PUBLISHED_BASE);
+      if (url.href !== exactUrl.href || url.search || url.hash || exactUrl.search || exactUrl.hash) {
+        throw new Error(`Media URL is not the fixed query-free site URL for ${specification.id}.`);
+      }
+      const measured = await fetchVerifiedBytes(url, `Published ${specification.id} ${specification.field}`, {
+        maxBytes: specification.maxBytes,
+        expectedBytes: fileRecord.bytes,
+        expectedSha256: fileRecord.sha256,
+        deadlineMs,
+      });
+      if (measured.status !== 200 || measured.url !== exactUrl.href || measured.bytes < specification.minBytes) {
+        throw new Error(`Published response status, URL, or byte limit is invalid for ${specification.id}.`);
+      }
+      check("Published delivery", `media-${specification.id}-${specification.field}`, true,
+        `HTTP 200, bytes=${measured.bytes}, sha256=${measured.sha256}, fixed query-free URL verified.`);
+    } catch (error) {
+      check("Published delivery", `media-${specification.id}-${specification.field}`, false, safeDiagnosticTail(error));
+    }
+  }
+  return checkoutManifest ?? publishedManifest ?? {};
+}
+
 function sha256(bytes) {
   return createHash("sha256").update(bytes).digest("hex");
 }
@@ -142,10 +344,13 @@ async function checkedAsset(base, manifest, relative) {
   return bytes;
 }
 
-async function loadManifest(base) {
-  const manifestUrl = new URL("videos/manifest.json", base);
-  const response = await fetchWithRetry(manifestUrl, "Video manifest");
-  const manifest = await response.json();
+async function loadManifest(base, suppliedManifest = null) {
+  let manifest = suppliedManifest;
+  if (!manifest) {
+    const manifestUrl = new URL("videos/manifest.json", base);
+    const response = await fetchWithRetry(manifestUrl, "Video manifest");
+    manifest = await response.json();
+  }
   if (manifest?.version !== 1 || manifest?.fps !== 60 || !Array.isArray(manifest.videos) || manifest.videos.length !== 5) {
     throw new Error("Video manifest version, frame rate, or video count is invalid.");
   }
@@ -376,6 +581,18 @@ async function checkLayoutAndLocales(page, engine) {
     });
   } catch { /* The locale assertions below report an unavailable same-origin dictionary. */ }
   check(engine, "film-copy-dictionary", Boolean(messages?.en?.sectionTitle), "Same-origin film strings are unavailable for locale verification.");
+  const availableLocales = messages && typeof messages === "object" && !Array.isArray(messages) ? Object.keys(messages) : [];
+  const exactLocaleSet = [...availableLocales].sort().join("|") === [...ALL_LOCALES].sort().join("|");
+  const completeCopy = exactLocaleSet && ALL_LOCALES.every((locale) => {
+    const copy = messages?.[locale];
+    if (!copy || typeof copy !== "object" || Array.isArray(copy)) return false;
+    const keys = Object.keys(copy);
+    return keys.length === FILM_COPY_KEYS.length && FILM_COPY_KEYS.every((key) => typeof copy[key] === "string" && Boolean(copy[key].trim()));
+  });
+  check(engine, "film-copy-18-locales-22-keys-before-open", completeCopy,
+    `localeCount=${availableLocales.length}, expectedLocales=${ALL_LOCALES.length}, keyCount=${Object.keys(messages?.en || {}).length}, expectedKeys=${FILM_COPY_KEYS.length}, captionsError=${Boolean(messages?.en?.captionsError)}.`);
+  const selectedBeforeOpen = await page.locator('[data-film-select][aria-pressed="true"]').count();
+  check(engine, "film-copy-checked-before-open", selectedBeforeOpen === 0, `Selected film cards before translation coverage check=${selectedBeforeOpen}.`);
   for (const locale of LOCALES) {
     try {
       await picker.selectOption(locale, { timeout: 4_000 });
@@ -463,10 +680,13 @@ async function checkExpandedPlayerLayout(page, engine) {
   } catch (error) {
     check(engine, "expanded-player-locale-en", false, safeDiagnosticTail(error));
   }
-  const measure = async (locale, width, localeReady) => {
+  const measure = async (locale, width, localeReady, height = 800) => {
     try {
-      await page.setViewportSize({ width, height: 800 });
-      await page.waitForTimeout(60);
+      await page.setViewportSize({ width, height });
+      await page.waitForFunction(({ expectedWidth, expectedHeight }) => window.innerWidth === expectedWidth && window.innerHeight === expectedHeight,
+        { expectedWidth: width, expectedHeight: height }, { timeout: 3_000 });
+      await page.locator("[data-film-player]").waitFor({ state: "visible", timeout: 5_000 });
+      await page.locator("[data-film-player] > video[data-film-video]").waitFor({ state: "visible", timeout: 5_000 });
       const geometry = await page.evaluate(() => {
         const describe = (element) => {
           if (!element) return null;
@@ -480,14 +700,31 @@ async function checkExpandedPlayerLayout(page, engine) {
         };
         const viewport = document.documentElement.clientWidth;
         const player = document.querySelector("[data-film-player]");
+        const video = player?.querySelector(":scope > video[data-film-video]");
         const next = document.querySelector("#approach");
         const playerRect = player?.getBoundingClientRect();
+        const videoRect = video?.getBoundingClientRect();
         const nextRect = next?.getBoundingClientRect();
         const overflowElements = [...document.querySelectorAll("body *")].filter((element) => {
           const style = getComputedStyle(element);
           const rect = element.getBoundingClientRect();
           return element.getClientRects().length && style.display !== "none" && style.visibility !== "hidden" && rect.width > 0 && (rect.left < -1 || rect.right > viewport + 1);
         }).slice(0, 4).map(describe);
+        const isVisible = (element) => Boolean(element && !element.hidden && element.getClientRects().length && getComputedStyle(element).display !== "none" && getComputedStyle(element).visibility !== "hidden");
+        const interactive = [...(player?.querySelectorAll("button, a, select") || [])].filter(isVisible);
+        if (isVisible(video)) interactive.unshift(video);
+        const interactiveOverlaps = [];
+        for (let first = 0; first < interactive.length; first++) {
+          for (let second = first + 1; second < interactive.length; second++) {
+            const left = interactive[first].getBoundingClientRect();
+            const right = interactive[second].getBoundingClientRect();
+            if (left.left < right.right - 1 && left.right > right.left + 1 && left.top < right.bottom - 1 && left.bottom > right.top + 1) {
+              interactiveOverlaps.push([describe(interactive[first]), describe(interactive[second])]);
+            }
+          }
+        }
+        const videoWidth = videoRect?.width || 0;
+        const videoHeight = videoRect?.height || 0;
         return {
           viewport,
           scroll: document.documentElement.scrollWidth,
@@ -496,19 +733,36 @@ async function checkExpandedPlayerLayout(page, engine) {
           playerFits: Boolean(playerRect && playerRect.left >= -1 && playerRect.right <= viewport + 1),
           nextSectionExists: Boolean(nextRect),
           playerBeforeNext: Boolean(playerRect && nextRect && playerRect.bottom <= nextRect.top + 1),
+          videoVisible: isVisible(video),
+          videoAspectErrorPx: videoWidth > 0 && videoHeight > 0 ? Math.abs(videoWidth - videoHeight * 16 / 9) : Number.POSITIVE_INFINITY,
+          videoObjectFit: video ? getComputedStyle(video).objectFit : "missing",
+          interactiveOverlaps: interactiveOverlaps.slice(0, 6),
           player: describe(player),
+          video: describe(video),
           next: describe(next),
           overflowElements,
         };
       });
       const passes = localeReady && geometry.lang === locale && geometry.playerVisible && geometry.playerFits && geometry.nextSectionExists && geometry.playerBeforeNext && geometry.scroll <= geometry.viewport + 1;
-      check(engine, `expanded-player-${locale}-${width}`, passes,
-        `Viewport ${width}px: scroll=${geometry.scroll}/${geometry.viewport}, player=${compactGeometry([geometry.player])}, next=${compactGeometry([geometry.next])}, overflow=${compactGeometry(geometry.overflowElements)}.`);
+      check(engine, `expanded-player-${locale}-${width}x${height}`, passes,
+        `Viewport ${width}x${height}: scroll=${geometry.scroll}/${geometry.viewport}, player=${compactGeometry([geometry.player])}, next=${compactGeometry([geometry.next])}, overflow=${compactGeometry(geometry.overflowElements)}.`);
+      check(engine, `film-video-contain-${locale}-${width}x${height}`, geometry.videoVisible && geometry.videoObjectFit === "contain",
+        `Video=${compactGeometry([geometry.video])}, objectFit=${geometry.videoObjectFit}.`);
+      if (width === 320 || width === 390) {
+        check(engine, `film-video-16x9-${locale}-${width}x${height}`, geometry.videoVisible && geometry.videoAspectErrorPx <= 1.5,
+          `Video=${compactGeometry([geometry.video])}, aspectErrorPx=${Number.isFinite(geometry.videoAspectErrorPx) ? geometry.videoAspectErrorPx.toFixed(2) : "unavailable"}.`);
+      }
+
+      check(engine, `film-controls-unobscured-${locale}-${width}x${height}`, geometry.interactiveOverlaps.length === 0,
+        `Overlapping player controls=${geometry.interactiveOverlaps.flat().map((item) => compactGeometry([item])).join(";") || "none"}.`);
     } catch (error) {
       check(engine, `expanded-player-${locale}-${width}`, false, safeDiagnosticTail(error));
     }
   };
   for (const width of LAYOUT_WIDTHS) await measure("en", width, englishReady);
+  await measure("en", 320, englishReady, 568);
+  await measure("en", 390, englishReady, 844);
+  await measure("en", 1280, englishReady, 600);
   let germanReady = false;
   try {
     await picker.selectOption("de", { timeout: 4_000 });
@@ -791,6 +1045,206 @@ async function checkPlaybackAndCue(page, engine, decoded, data) {
   }
 }
 
+async function checkActiveFilmDownloadsAfterLocaleSwitch(page, engine, data) {
+  const id = "01-tour";
+  const item = data.byId.get(id);
+  const picker = page.locator("#locale-select");
+  const video = page.locator("[data-film-player] > video[data-film-video]");
+  const mp4 = page.locator('[data-film-download="mp4"]');
+  const vtt = page.locator('[data-film-download="vtt"]');
+  if (!item) {
+    check(engine, "active-film-download-links-locale-switch", false, "01-tour is missing from the validated manifest.");
+    return;
+  }
+  const expectedMp4 = artifactHref(page.url(), data.videoBase, item.src);
+  const expectedVtt = artifactHref(page.url(), data.videoBase, item.vtt);
+  const originalLocale = (await page.locator("html").getAttribute("lang")) || "en";
+  const sample = async () => page.evaluate(() => {
+    const videoNode = document.querySelector("[data-film-player] > video[data-film-video]");
+    const mp4Link = document.querySelector('[data-film-download="mp4"]');
+    const vttLink = document.querySelector('[data-film-download="vtt"]');
+    const track = videoNode?.querySelector(':scope > track[data-film-track]');
+    const linkState = (node) => {
+      if (!node?.href) return { href: "", query: "missing", hash: "missing" };
+      const url = new URL(node.href);
+      return { href: url.href, query: url.search, hash: url.hash };
+    };
+    const locationUrl = new URL(location.href);
+    return {
+      locale: document.documentElement.lang,
+      queryLocale: locationUrl.searchParams.get("lang"),
+      selectedId: [...document.querySelectorAll('[data-film-select][aria-pressed="true"]')].map((node) => node.getAttribute("data-film-select")),
+      paused: videoNode?.paused ?? true,
+      currentSrc: videoNode?.currentSrc || "",
+      error: videoNode?.error?.code ?? null,
+      trackSrc: track?.src || "",
+      mp4: linkState(mp4Link),
+      vtt: linkState(vttLink),
+    };
+  });
+  const linksAreExact = (state) => state.mp4.href === expectedMp4 && state.mp4.query === "" && state.mp4.hash === ""
+    && state.vtt.href === expectedVtt && state.vtt.query === "" && state.vtt.hash === "";
+  try {
+    const startTime = await video.evaluate((node) => Math.min(1, Math.max(0, node.duration - 0.5)));
+    await video.evaluate((node, target) => { node.pause(); node.currentTime = target; }, startTime);
+    await page.waitForFunction((target) => {
+      const node = document.querySelector("[data-film-player] > video[data-film-video]");
+      return Boolean(node && Math.abs(node.currentTime - target) < 0.2 && node.readyState >= 2);
+    }, startTime, { timeout: 5_000 });
+    await video.evaluate((node) => node.play());
+    await page.waitForFunction((previous) => {
+      const node = document.querySelector("[data-film-player] > video[data-film-video]");
+      return Boolean(node && !node.paused && node.currentTime > previous + 0.05 && node.error === null);
+    }, startTime, { timeout: 8_000 });
+    await picker.selectOption("zh-Hant", { timeout: 4_000 });
+    await page.waitForFunction(() => document.documentElement.lang === "zh-Hant", null, { timeout: 5_000 });
+    const switched = await sample();
+    const switchedValid = switched.locale === "zh-Hant" && switched.queryLocale === "zh-Hant" && switched.selectedId.length === 1 && switched.selectedId[0] === id
+      && !switched.paused && switched.error === null && switched.currentSrc === expectedMp4 && switched.trackSrc === expectedVtt && linksAreExact(switched);
+    check(engine, "active-film-download-links-no-query-after-locale-switch", switchedValid,
+      `locale=${switched.locale}, queryLocale=${switched.queryLocale}, selected=${switched.selectedId.join(",") || "none"}, playing=${!switched.paused}, MP4/VTT links=${linksAreExact(switched)}.`);
+  } catch (error) {
+    check(engine, "active-film-download-links-no-query-after-locale-switch", false, safeDiagnosticTail(error));
+  } finally {
+    try {
+      await picker.selectOption(originalLocale, { timeout: 4_000 });
+      await page.waitForFunction((expected) => document.documentElement.lang === expected, originalLocale, { timeout: 5_000 });
+      const restored = await sample();
+      const restoredValid = restored.locale === originalLocale && restored.queryLocale === originalLocale && restored.selectedId.length === 1 && restored.selectedId[0] === id
+        && restored.currentSrc === expectedMp4 && restored.trackSrc === expectedVtt && linksAreExact(restored);
+      check(engine, "active-film-download-links-locale-restored", restoredValid,
+        `locale=${restored.locale}, queryLocale=${restored.queryLocale}, selected=${restored.selectedId.join(",") || "none"}, MP4/VTT links=${linksAreExact(restored)}.`);
+    } catch (error) {
+      check(engine, "active-film-download-links-locale-restored", false, safeDiagnosticTail(error));
+    }
+  }
+}
+
+async function checkHeroViewportLayout(page, engine) {
+  const toggle = page.locator("button[data-film-hero-toggle]");
+  const cases = [[320, 568], [390, 844], [1280, 600]];
+  try {
+    for (const [width, height] of cases) {
+      try {
+        await page.setViewportSize({ width, height });
+        await page.waitForFunction(({ expectedWidth, expectedHeight }) => window.innerWidth === expectedWidth && window.innerHeight === expectedHeight,
+          { expectedWidth: width, expectedHeight: height }, { timeout: 3_000 });
+        await toggle.waitFor({ state: "visible", timeout: 5_000 });
+        const geometry = await page.evaluate(() => {
+          const hero = document.querySelector(".hero--film");
+          const toggleNode = document.querySelector("button[data-film-hero-toggle]");
+          const heroFilm = hero?.querySelector("video[data-film-hero]");
+          const heroFilmMedia = hero?.querySelector(".film-hero-media");
+          const visible = (node) => {
+            if (!node || node.hidden || !node.getClientRects().length) return false;
+            for (let current = node; current && current !== document.documentElement; current = current.parentElement) {
+              const style = getComputedStyle(current);
+              if (style.display === "none" || style.visibility === "hidden" || Number(style.opacity) <= 0) return false;
+            }
+            const rect = node.getBoundingClientRect();
+            return rect.width > 0 && rect.height > 0;
+          };
+          const describe = (node) => {
+            const rect = node.getBoundingClientRect();
+            return {
+              tag: node.tagName.toLowerCase(),
+              id: node.id || "",
+              className: typeof node.className === "string" ? node.className : "",
+              rect: [rect.left, rect.top, rect.right, rect.bottom].map((value) => Math.round(value)),
+            };
+          };
+          if (!hero || !toggleNode) return {
+            viewport: document.documentElement.clientWidth,
+            scroll: document.documentElement.scrollWidth,
+            normalMotion: !matchMedia("(prefers-reduced-motion: reduce)").matches,
+            toggleVisible: false,
+            toggleMinTarget: false,
+            toggleInside: false,
+            toggleRect: null,
+            overlaps: [],
+            heroFilmVisible: false,
+            heroFilmMediaVisible: false,
+            heroFilmPositiveSize: false,
+            heroFilmInsideViewport: false,
+            heroFilmAspectValid: false,
+            heroFilmAspectErrorPx: null,
+            heroFilmFullFrame: false,
+            heroFilmObjectFit: "missing",
+            heroFilmBelowCtas: false,
+            heroFilmNoCtaOverlap: false,
+            heroFilmRect: null,
+            heroFilmMediaRect: null,
+            heroFilmCtas: [],
+          };
+          const toggleRect = toggleNode.getBoundingClientRect();
+          const candidates = [...hero.querySelectorAll(".hero-text h1, .hero-text .hero__lead, .hero-text .btn-row a, .hero-text .btn-row button, .hero__facts dt, .hero__facts dd")]
+            .filter(visible);
+          const targets = candidates.filter((node) => !candidates.some((other) => other !== node && other.contains(node)));
+          const overlaps = targets.filter((target) => {
+            const rect = target.getBoundingClientRect();
+            return toggleRect.left < rect.right && toggleRect.right > rect.left && toggleRect.top < rect.bottom && toggleRect.bottom > rect.top;
+          }).slice(0, 6).map(describe);
+          const heroRect = hero.getBoundingClientRect();
+          const viewport = document.documentElement.clientWidth;
+          const heroFilmRect = heroFilm?.getBoundingClientRect();
+          const heroFilmMediaRect = heroFilmMedia?.getBoundingClientRect();
+          const ctaNodes = [...hero.querySelectorAll(".hero-text .btn-row a, .hero-text .btn-row button")].filter(visible);
+          const ctaRects = ctaNodes.map((node) => node.getBoundingClientRect());
+          const filmWidth = heroFilmRect?.width || 0;
+          const filmHeight = heroFilmRect?.height || 0;
+          const aspectErrorPx = filmWidth > 0 && filmHeight > 0 ? Math.abs(filmWidth - filmHeight * 16 / 9) : null;
+          const intrinsicWidth = heroFilm?.videoWidth || 0;
+          const intrinsicHeight = heroFilm?.videoHeight || 0;
+          const intrinsicAspectMatches = filmWidth > 0 && filmHeight > 0 && intrinsicWidth > 0 && intrinsicHeight > 0 && Math.abs(filmWidth / filmHeight - intrinsicWidth / intrinsicHeight) <= 0.015;
+          const heroFilmStyle = heroFilm ? getComputedStyle(heroFilm) : null;
+          const heroFilmNoCtaOverlap = Boolean(heroFilmMediaRect && ctaRects.length && ctaRects.every((cta) => heroFilmMediaRect.left >= cta.right || heroFilmMediaRect.right <= cta.left || heroFilmMediaRect.top >= cta.bottom || heroFilmMediaRect.bottom <= cta.top));
+          return {
+            viewport,
+            scroll: document.documentElement.scrollWidth,
+            normalMotion: !matchMedia("(prefers-reduced-motion: reduce)").matches,
+            toggleVisible: visible(toggleNode),
+            toggleRect: describe(toggleNode),
+            toggleMinTarget: toggleRect.width >= 44 && toggleRect.height >= 44,
+            toggleInside: toggleRect.left >= -1 && toggleRect.right <= viewport + 1 && toggleRect.top >= heroRect.top - 1 && toggleRect.bottom <= heroRect.bottom + 1,
+            overlaps,
+            heroFilmVisible: visible(heroFilm),
+            heroFilmMediaVisible: visible(heroFilmMedia),
+            heroFilmPositiveSize: Boolean(heroFilmRect && heroFilmRect.width > 0 && heroFilmRect.height > 0 && heroFilmMediaRect && heroFilmMediaRect.width > 0 && heroFilmMediaRect.height > 0),
+            heroFilmInsideViewport: Boolean(heroFilmRect && heroFilmRect.left >= -1 && heroFilmRect.right <= viewport + 1),
+            heroFilmAspectValid: aspectErrorPx !== null && aspectErrorPx <= 2,
+            heroFilmAspectErrorPx: aspectErrorPx,
+            heroFilmFullFrame: Boolean(heroFilmStyle && (heroFilmStyle.objectFit === "contain" || intrinsicAspectMatches)),
+            heroFilmObjectFit: heroFilmStyle?.objectFit || "missing",
+            heroFilmBelowCtas: Boolean(heroFilmMediaRect && ctaRects.length && heroFilmMediaRect.top >= Math.max(...ctaRects.map((rect) => rect.bottom)) - 1),
+            heroFilmNoCtaOverlap,
+            heroFilmRect: heroFilm ? describe(heroFilm) : null,
+            heroFilmMediaRect: heroFilmMedia ? describe(heroFilmMedia) : null,
+            heroFilmCtas: ctaNodes.slice(0, 6).map(describe),
+          };
+        });
+        const noOverflow = geometry.scroll <= geometry.viewport + 1;
+        const passes = geometry.normalMotion && geometry.toggleVisible && geometry.toggleMinTarget && geometry.toggleInside && noOverflow && geometry.overlaps.length === 0;
+        check(engine, `hero-viewport-${width}x${height}`, passes,
+          `motion=normal:${geometry.normalMotion}, visible=${geometry.toggleVisible}, target=${geometry.toggleMinTarget}, inside=${geometry.toggleInside}, scroll=${geometry.scroll}/${geometry.viewport}, toggle=${compactGeometry([geometry.toggleRect])}, overlaps=${compactGeometry(geometry.overlaps)}.`);
+        if (width === 320 || width === 390) {
+          const heroFilmPasses = geometry.heroFilmVisible && geometry.heroFilmMediaVisible && geometry.heroFilmPositiveSize && geometry.heroFilmInsideViewport && geometry.heroFilmAspectValid && geometry.heroFilmFullFrame && geometry.heroFilmBelowCtas && geometry.heroFilmNoCtaOverlap;
+          check(engine, `hero-film-viewport-${width}x${height}`, heroFilmPasses,
+            `video=${compactGeometry([geometry.heroFilmRect])}, media=${compactGeometry([geometry.heroFilmMediaRect])}, visible=${geometry.heroFilmVisible}/${geometry.heroFilmMediaVisible}, size=${geometry.heroFilmPositiveSize}, inside=${geometry.heroFilmInsideViewport}, aspectErrorPx=${Number.isFinite(geometry.heroFilmAspectErrorPx) ? geometry.heroFilmAspectErrorPx.toFixed(2) : "unavailable"}, objectFit=${geometry.heroFilmObjectFit}, fullFrame=${geometry.heroFilmFullFrame}, belowCtas=${geometry.heroFilmBelowCtas}, noCtaOverlap=${geometry.heroFilmNoCtaOverlap}, ctas=${compactGeometry(geometry.heroFilmCtas)}.`);
+        }
+      } catch (error) {
+        check(engine, `hero-viewport-${width}x${height}`, false, safeDiagnosticTail(error));
+      }
+    }
+  } finally {
+    try {
+      await page.setViewportSize({ width: 1280, height: 800 });
+      await page.waitForFunction(() => window.innerWidth === 1280 && window.innerHeight === 800, null, { timeout: 3_000 });
+    } catch (error) {
+      check(engine, "hero-viewport-restore", false, safeDiagnosticTail(error));
+    }
+  }
+}
+
 async function checkHeroDefaults(page, engine, data) {
   const hero = page.locator("video[data-film-hero]");
   const toggle = page.locator("button[data-film-hero-toggle]");
@@ -952,6 +1406,7 @@ async function checkEngine(name, launcher, channel, mode, base, data) {
       await checkHeroDefaults(page, name, data);
       await checkInitialMediaPolicy(page, name, mediaRequests, false);
       if (channel === "chrome") await checkHeroInteraction(page, name, data);
+      await checkHeroViewportLayout(page, name);
       await checkTourEntry(page, name, mode === "published");
       await checkLayoutAndLocales(page, name);
 
@@ -975,6 +1430,7 @@ async function checkEngine(name, launcher, channel, mode, base, data) {
         const first = await checkDecodedFilm(page, name, data, "01-tour", { activate: false, expectedPlaying: true });
         await checkPlaybackAndCue(page, name, first, data);
         await checkExpandedPlayerLayout(page, name);
+        await checkActiveFilmDownloadsAfterLocaleSwitch(page, name, data);
         const playbackRate = page.locator("[data-film-rate]");
         await playbackRate.selectOption("1.25");
         const firstRate = await playbackRate.evaluate((node) => ({ selected: node.value, playbackRate: document.querySelector("[data-film-player] > video[data-film-video]").playbackRate }));
@@ -1013,6 +1469,7 @@ async function checkEngine(name, launcher, channel, mode, base, data) {
           "Film deep-link selection or finite time was not applied.");
         const deepPlayback = await page.locator("[data-film-player] > video[data-film-video]").evaluate((node) => ({ paused: node.paused, error: node.error?.code ?? null }));
         check(name, "deep-link-paused-02-website", deepPlayback.paused || deepPlayback.error !== null, "Unclicked deep link unexpectedly kept a film playing.");
+        await checkExpandedPlayerLayout(page, name);
       }
 
       for (const id of ["01-tour", "02-website", "04-tutorial", "03-trailer"]) {
@@ -1079,7 +1536,15 @@ async function main() {
       server = local.server;
       base = local.base;
     }
-    const data = await loadManifest(base);
+    let suppliedManifest = null;
+    if (mode === "published") {
+      try { suppliedManifest = await checkPublishedDelivery(base); }
+      catch (error) {
+        check("Published delivery", "preflight", false, safeDiagnosticTail(error));
+        suppliedManifest = {};
+      }
+    }
+    const data = await loadManifest(base, suppliedManifest);
     const engines = mode === "preview"
       ? [{ name: "Google Chrome", launcher: chromium, channel: "chrome" }]
       : [

@@ -1,6 +1,6 @@
 # ShadowPlayer film production
 
-The four-film player is integrated in the Website source at [#films](https://kingsleyhk0323.github.io/ShadowPlayer/#films). Its titles, controls, and navigation are translated in all 18 Website locales. Narration and WebVTT captions are English. Selected-film URLs preserve the film ID, playback time in seconds, and locale.
+The four-film player is integrated into the Website source at [#films](https://kingsleyhk0323.github.io/ShadowPlayer/#films). Its 22 player strings are translated across all 18 Website locales. Narration and WebVTT captions are in English. Share links carry the selected film ID, a playback time in seconds and the current language. The player also offers direct MP4 and English VTT downloads if video or caption loading fails.
 
 ## Film lineup
 
@@ -9,14 +9,14 @@ The four-film player is integrated in the Website source at [#films](https://kin
 | 01-tour | Original frame-driven project animation. | English narration and WebVTT captions. Chapters include thumbnails. |
 | 02-website | Real Playwright captures of Website pages, with separately animated camera framing and transitions. | English narration and WebVTT captions. Chapters include thumbnails. |
 | 03-trailer | Independent kinetic typography and an original instrumental score. No voice-over. | English WebVTT captions. No chapter list. |
-| 04-tutorial | Illustrated guide to the released v1.0.0 Public Beta, not a capture of the Windows interface. Game compatibility needs separate testing. | English narration and WebVTT captions. Chapters include thumbnails. |
+| 04-tutorial | Illustrated walkthrough of the released v1.0.0 Public Beta. Game compatibility needs separate testing. | English narration and WebVTT captions. Chapters include thumbnails. |
 | 05-hero | Separate silent, text-free homepage loop. | MP4 and WebM, a poster, and a reduced-motion fallback. No narration or captions. |
 
 The four-title player contains films 01 through 04. The existing 18-language interactive Website tour remains separate.
 
 ## Production verification
 
-The [GitHub Actions production run](https://github.com/KingsleyHK0323/ShadowPlayer/actions/runs/50815408039) built from source commit 216723681cdbf3b8ff7a19887322e1311a698b32. All seven production jobs passed, including 56 tests and all five film checks. The run generated the final manifest and QA report. These results apply to that production source revision.
+The [GitHub Actions production run](https://github.com/KingsleyHK0323/ShadowPlayer/actions/runs/50858879363) used source revision `58e0c3c517e5d77bbb28a04c32baa482d8afdb0f`. All seven jobs passed, including 67 of 67 prepare tests. This production artifact covered 27,143 frames across 74 scenes and 13 QA sheets. All 90 embedded-ID samples (15 per video file) read correctly. The Design 4 mark appeared in 60 of 60 samples from films 01–04, and no visible K mark appeared in 30 of 30 Hero samples. The four WebVTT files contain 77 cues, and films 01, 02 and 04 have 16 chapters in total.
 
 Playwright captured the actual Website stills used by 02-website. Camera moves and transitions were added separately. This capture is production evidence for the film source and is not a browser acceptance result for the deployed film player.
 
@@ -24,9 +24,29 @@ Playwright captured the actual Website stills used by 02-website. Camera moves a
 
 The film-production workflow uploads a review artifact and does not publish it. A separate Website commit integrates the reviewed media and generated manifest. The Website Pages workflow verifies the manifest production SHA as an ancestor of the Website deployment SHA and checks the published artifact hashes. Keep the production source SHA and deployment SHA separate.
 
-The Website Pages workflow has a hosted preview check for the packaged player. A separate post-deployment Playwright check is gated by the browser-check commit marker. The film-production run does not establish a Pages deployment SHA or a post-deployment browser result.
+The Website Pages workflow has a hosted preview check for the packaged player. A separate post-deployment Playwright check is gated by the browser-check commit marker. Passing film-production checks do not verify the Website deployment or its browser behavior.
 
-Keep film production and QA on GitHub-hosted runners. Do not render, synthesize narration, or run film checks locally.
+Use GitHub-hosted runners for film rendering and production acceptance QA. The `read-id` command below is an optional single-file identifier inspection and does not replace production QA, Website publication checks or browser acceptance.
+
+## Film identifiers and inspection
+
+| Output | Fixed ID | Visible mark |
+| --- | --- | --- |
+| 01-tour | `SP44-01` | Design 4 |
+| 02-website | `SP44-02` | Design 4 |
+| 03-trailer | `SP44-03` | Design 4 |
+| 04-tutorial | `SP44-04` | Design 4 |
+| 05-hero MP4 and WebM | `SP44-05` | None |
+
+The fixed IDs identify public film outputs and do not encode personal or viewer-specific information. Both Hero formats carry the identifier only in the embedded checker grid. The marker is not DRM, and a crop or transcode can make it unrecognizable.
+
+From the Website repository root, the optional reader accepts one video file path:
+
+```text
+python videos/tools/verify.py read-id <video-file>
+```
+
+It requires `ffprobe` and `ffmpeg` to be available. The command accepts a single video stream in a 1920 × 1080, 60 fps H.264 MP4 or VP9 WebM file up to 100 MB and 10 minutes. It samples 15 frames and reports `detectedId` only when the score, margin and sample agreement pass. Weak or ambiguous evidence returns `unknown`. The reader checks the embedded ID only. Production QA checks the visible Design 4 mark separately.
 
 ## Licenses
 

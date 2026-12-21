@@ -1,12 +1,16 @@
 // OpenAI-Codex
-import { appendFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { appendFile, readFile } from "node:fs/promises";
 import { chromium, firefox, webkit } from "playwright";
 
 const FIXED_BASE_URL = "https://kingsleyhk0323.github.io/ShadowPlayer/";
 const BASE_URL = new URL(FIXED_BASE_URL);
+const HERO_WEBM_PATH = "05-hero/shadowplayer_05_hero-loop_v1.webm";
+const HERO_WEBM_URL = new URL(`videos/${HERO_WEBM_PATH}`, BASE_URL).href;
 const NAVIGATION_TIMEOUT_MS = 12_000;
 const SUITE_TIME_LIMIT_MS = 22 * 60 * 1_000;
 const startedAt = Date.now();
+let heroWebmVerificationPromise;
 
 if (BASE_URL.protocol !== "https:" || !BASE_URL.pathname.endsWith("/")) {
   throw new Error("The target must be the fixed HTTPS GitHub Pages URL with a trailing slash.");
@@ -105,6 +109,110 @@ function probe(engine, route, viewport, category, condition, message, url = asUr
   value.total += 1;
   if (condition) value.passed += 1;
   else recordFailure(engine, route, viewport, category, message, url);
+}
+
+async function verifyPublishedHeroWebm() {
+  if (!heroWebmVerificationPromise) {
+    heroWebmVerificationPromise = (async () => {
+      const manifest = JSON.parse(await readFile(new URL("../../videos/manifest.json", import.meta.url), "utf8"));
+      const hero = Array.isArray(manifest?.videos) ? manifest.videos.find((video) => video?.id === "05-hero") : null;
+      const record = manifest?.files?.[HERO_WEBM_PATH];
+      if (manifest?.version !== 1 || hero?.webm !== HERO_WEBM_PATH ||
+          !Number.isSafeInteger(record?.bytes) || record.bytes < 1 || record.bytes > 5_000_000 ||
+          typeof record.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(record.sha256) ||
+          hero.webmBytes !== record.bytes || hero.webmSha256 !== record.sha256) {
+        throw new Error("The checked-out Hero WebM manifest record is invalid.");
+      }
+
+      const response = await fetch(HERO_WEBM_URL, {
+        redirect: "error",
+        signal: AbortSignal.timeout(NAVIGATION_TIMEOUT_MS),
+      });
+      if (response.status !== 200 || response.url !== HERO_WEBM_URL || !response.body) {
+        throw new Error("The fixed Hero WebM did not return the expected HTTP response.");
+      }
+      const chunks = [];
+      let bytes = 0;
+      for await (const chunk of response.body) {
+        bytes += chunk.byteLength;
+        if (bytes > record.bytes || bytes > 5_000_000) {
+          throw new Error("The fixed Hero WebM response exceeded its manifest size.");
+        }
+        chunks.push(Buffer.from(chunk));
+      }
+      const body = Buffer.concat(chunks, bytes);
+      const digest = createHash("sha256").update(body).digest("hex");
+      if (bytes !== record.bytes || digest !== record.sha256) {
+        throw new Error("The fixed Hero WebM differs from the checked-out manifest.");
+      }
+    })();
+  }
+  return heroWebmVerificationPromise;
+}
+
+async function readHeroFrameState(page) {
+  try {
+    return await page.evaluate((expectedUrl) => {
+      const video = document.querySelector("video[data-film-hero]");
+      return {
+        currentSourceMatches: video?.currentSrc === expectedUrl,
+        readyState: video?.readyState ?? 0,
+        width: video?.videoWidth ?? 0,
+        height: video?.videoHeight ?? 0,
+        hasError: !video || video.error !== null,
+      };
+    }, HERO_WEBM_URL);
+  } catch {
+    return null;
+  }
+}
+
+function hasDecodedHeroFrame(state) {
+  return Boolean(state?.currentSourceMatches && state.readyState >= 2 &&
+    state.width === 1920 && state.height === 1080 && !state.hasError);
+}
+
+async function waitForDecodedHeroFrame(page) {
+  try {
+    await page.waitForFunction((expectedUrl) => {
+      const video = document.querySelector("video[data-film-hero]");
+      return Boolean(video && video.currentSrc === expectedUrl && video.readyState >= 2 &&
+        video.videoWidth === 1920 && video.videoHeight === 1080 && video.error === null);
+    }, HERO_WEBM_URL, { timeout: NAVIGATION_TIMEOUT_MS });
+  } catch {
+    // Callers report a fixed failure based on the native element state.
+  }
+  return readHeroFrameState(page);
+}
+
+async function verifyDeferredHeroAborts(diagnostics, engine, route, viewport, frameState) {
+  const count = diagnostics.deferredHeroAborts.length;
+  if (!count) return;
+
+  let hostedAssetMatchesManifest = false;
+  try {
+    await verifyPublishedHeroWebm();
+    hostedAssetMatchesManifest = true;
+  } catch {
+    // Report only the fixed validation outcome, never a network or filesystem exception.
+  }
+  const decoded = hasDecodedHeroFrame(frameState);
+  const passed = decoded && hostedAssetMatchesManifest;
+  if (!passed) results.get(engine).assetFailures += count;
+  probe(engine, route, viewport, "hero-webm-abort-proof", passed,
+    "A scoped Hero WebM abort lacked both a manifest-matched HTTP 200 body and a decoded native frame.");
+  console.log(`Hero WebM abort proof ${passed ? "passed" : "failed"} (${viewport}; matching aborts=${count}; decoded frame=${decoded ? "yes" : "no"}; manifest hash=${hostedAssetMatchesManifest ? "matched" : "unverified"}).`);
+}
+
+async function closePageWithHeroAbortProof(page, diagnostics, engine, route, viewport, frameState = null) {
+  if (engine === "Chromium" && route === "./" && page && !page.isClosed()) {
+    frameState = await readHeroFrameState(page);
+  }
+  try {
+    if (page && !page.isClosed()) await page.close();
+  } finally {
+    await verifyDeferredHeroAborts(diagnostics, engine, route, viewport, frameState);
+  }
 }
 
 function unescapeXml(value) {
@@ -528,17 +636,25 @@ async function inspectTour(page, engine, route, viewport) {
 async function inspectTourAudioAndEnding(context, engine, viewport) {
   const route = "./";
   const runStage = async (category, inspect, { lang, viewportSize } = {}) => {
-    let page, activity, step = "open homepage";
+    let page, activity, step = "open homepage", heroFrameState = null;
+    let diagnostics = { deferredHeroAborts: [] };
     const mark = (value) => { step = value; };
     try {
       page = await context.newPage();
-      attachPageDiagnostics(page, engine, route, viewport.name);
+      diagnostics = attachPageDiagnostics(page, engine, route, viewport.name);
       activity = trackTourRequests(page);
       if (viewportSize) await page.setViewportSize(viewportSize);
       const url = new URL(asUrl(route));
       if (lang) url.searchParams.set("lang", lang);
       const response = await page.goto(url.href, { waitUntil: "load", timeout: NAVIGATION_TIMEOUT_MS });
       if (response?.status() !== 200) throw new Error("Tour check could not load the homepage.");
+      if (engine === "Chromium") {
+        heroFrameState = await waitForDecodedHeroFrame(page);
+        const ready = hasDecodedHeroFrame(heroFrameState);
+        probe(engine, route, viewport.name, "hero-webm-frame", ready,
+          "The homepage Hero WebM did not expose a decoded native frame before tour interaction.", page.url());
+        if (!ready) throw new Error("Homepage Hero WebM frame was unavailable before tour interaction.");
+      }
       // The module continues importing homepage scripts after the load event.
       // Await its existing module evaluation before interacting or closing the page.
       await page.evaluate(async (expectedLang) => {
@@ -578,7 +694,7 @@ async function inspectTourAudioAndEnding(context, engine, viewport) {
       probe(engine, route, viewport.name, category, false, detail);
     } finally {
       activity?.dispose();
-      if (page) await page.close();
+      await closePageWithHeroAbortProof(page, diagnostics, engine, route, viewport.name, heroFrameState);
     }
   };
 
@@ -1223,6 +1339,7 @@ async function inspectTourAudioAndEnding(context, engine, viewport) {
 
 function attachPageDiagnostics(page, engine, route, viewport) {
   const stats = results.get(engine);
+  const deferredHeroAborts = [];
   page.on("pageerror", (error) => {
     stats.pageErrors += 1;
     recordFailure(engine, route, viewport, "page-error", error.message);
@@ -1254,30 +1371,41 @@ function attachPageDiagnostics(page, engine, route, viewport) {
     const externalAsset = ["image", "font"].includes(resourceType);
     if (resourceType === "document" || (!firstParty && !externalAsset)) return;
 
+    const scopedHeroAbort = engine === "Chromium" && route === "./" &&
+      (viewport === "desktop" || viewport === "mobile") && request.method() === "GET" &&
+      resourceType === "media" && requestUrl.href === HERO_WEBM_URL &&
+      request.failure()?.errorText === "net::ERR_ABORTED";
+    if (scopedHeroAbort) {
+      deferredHeroAborts.push(Date.now());
+      return;
+    }
+
     stats.assetFailures += 1;
     const insecure = !firstParty && requestUrl.protocol !== "https:";
     recordFailure(engine, route, viewport, insecure ? "insecure-external-asset" : "asset-request", request.failure()?.errorText || "request failed", request.url());
   });
+  return { deferredHeroAborts };
 }
 
 async function checkPage(context, engine, viewport, route) {
   const stats = results.get(engine);
   stats.pageRuns += 1;
   const page = await context.newPage();
-  attachPageDiagnostics(page, engine, route, viewport.name);
+  const diagnostics = attachPageDiagnostics(page, engine, route, viewport.name);
+  let heroFrameState = null;
 
   let response;
   try {
     response = await page.goto(asUrl(route), { waitUntil: "load", timeout: NAVIGATION_TIMEOUT_MS });
   } catch (error) {
     recordFailure(engine, route, viewport.name, "navigation", error.message);
-    await page.close();
+    await closePageWithHeroAbortProof(page, diagnostics, engine, route, viewport.name, heroFrameState);
     return;
   }
 
   probe(engine, route, viewport.name, "http-200", response?.status() === 200, `Expected HTTP 200; received ${response?.status() ?? "no response"}.`);
   if (response?.status() !== 200) {
-    await page.close();
+    await closePageWithHeroAbortProof(page, diagnostics, engine, route, viewport.name, heroFrameState);
     return;
   }
 
@@ -1300,7 +1428,14 @@ async function checkPage(context, engine, viewport, route) {
   probe(engine, route, viewport.name, "page-title", initialContent.title.length > 0, "Document title is empty.", page.url());
   probe(engine, route, viewport.name, "visible-content", initialContent.heading.length > 0 && initialContent.bodyTextLength >= 30, "Expected a visible H1 and at least 30 characters of page text.", page.url());
 
-  await inspectTour(page, engine, route, viewport.name);
+  let mayInspectTour = true;
+  if (engine === "Chromium" && route === "./") {
+    heroFrameState = await waitForDecodedHeroFrame(page);
+    mayInspectTour = hasDecodedHeroFrame(heroFrameState);
+    probe(engine, route, viewport.name, "hero-webm-frame", mayInspectTour,
+      "The homepage Hero WebM did not expose a decoded native frame before tour interaction.", page.url());
+  }
+  if (mayInspectTour) await inspectTour(page, engine, route, viewport.name);
 
   await scrollForLazyAssets(page);
   const layout = await page.evaluate(() => ({
@@ -1322,7 +1457,7 @@ async function checkPage(context, engine, viewport, route) {
   }
 
   await page.waitForTimeout(100);
-  await page.close();
+  await closePageWithHeroAbortProof(page, diagnostics, engine, route, viewport.name, heroFrameState);
 }
 
 function markdownSummary(routeSource, expectedPages) {
@@ -1332,7 +1467,7 @@ function markdownSummary(routeSource, expectedPages) {
       const probeStats = stats.probes[key] || { passed: 0, total: 0 };
       return `${probeStats.passed}/${probeStats.total}`;
     };
-    return `| ${name} ${stats.browserVersion} | ${stats.pageRuns}/${expectedPages * VIEWPORTS.length} | ${probeCell("http-200")} | ${probeCell("page-title")} | ${probeCell("visible-content")} | ${probeCell("horizontal-overflow")} | ${stats.assetResponses}/${stats.assetFailures} | ${stats.pageErrors} | ${stats.consoleErrors} | ${probeCell("app-navigation")} | ${probeCell("guide-replay-complete")} | ${probeCell("locale-return-to-english")} | ${probeCell("tour-entry")} | ${probeCell("tour-assets")} | ${probeCell("tour-landscape")} | ${probeCell("tour-progress")} | ${probeCell("tour-chapter")} | ${probeCell("tour-return")} | ${probeCell("tour-route-coverage")} |`;
+    return `| ${name} ${stats.browserVersion} | ${stats.pageRuns}/${expectedPages * VIEWPORTS.length} | ${probeCell("http-200")} | ${probeCell("page-title")} | ${probeCell("visible-content")} | ${probeCell("horizontal-overflow")} | ${probeCell("hero-webm-frame")} | ${probeCell("hero-webm-abort-proof")} | ${stats.assetResponses}/${stats.assetFailures} | ${stats.pageErrors} | ${stats.consoleErrors} | ${probeCell("app-navigation")} | ${probeCell("guide-replay-complete")} | ${probeCell("locale-return-to-english")} | ${probeCell("tour-entry")} | ${probeCell("tour-assets")} | ${probeCell("tour-landscape")} | ${probeCell("tour-progress")} | ${probeCell("tour-chapter")} | ${probeCell("tour-return")} | ${probeCell("tour-route-coverage")} |`;
   });
 
   const lines = [
@@ -1342,8 +1477,8 @@ function markdownSummary(routeSource, expectedPages) {
     `Route source: ${routeSource}`,
     `Route count: ${expectedPages}; viewport sizes: 1366×768 and 390×844; engines: Chromium, Firefox, WebKit.`,
     "",
-    "| Engine | Page loads | HTTP 200 | Title | Visible content | No horizontal overflow | Assets checked/failed | Page errors | Console errors | App navigation | Guide replay | Locale round trip | Tour entry | Tour assets | Tour landscape | Tour playback | Tour chapter | Tour return | Tour routes |",
-    "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    "| Engine | Page loads | HTTP 200 | Title | Visible content | No horizontal overflow | Hero WebM frame | Hero WebM abort proof | Assets checked/failed | Page errors | Console errors | App navigation | Guide replay | Locale round trip | Tour entry | Tour assets | Tour landscape | Tour playback | Tour chapter | Tour return | Tour routes |",
+    "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ...rows,
     "",
     `Result: ${failures.length === 0 ? "PASS" : `FAIL (${failures.length} issue(s))`}.`,

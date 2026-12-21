@@ -2,7 +2,7 @@
 const allowedFilmIds = new Set(["01-tour", "02-website", "03-trailer", "04-tutorial"]);
 const supportedLocales = new Set(["en", "zh-Hant", "zh-Hans", "ja", "ko", "fr", "de", "es", "pt-BR", "it", "ru", "pl", "tr", "ar", "hi", "id", "th", "vi"]);
 const manifestUrl = new URL("../videos/manifest.json", import.meta.url);
-const stringsUrl = new URL("./film-strings.json?v=20261221-1", import.meta.url);
+const stringsUrl = new URL("./film-strings.json?v=20261221-2", import.meta.url);
 const siteRoot = new URL("../", import.meta.url);
 
 const englishFallback = Object.freeze({
@@ -16,6 +16,7 @@ const englishFallback = Object.freeze({
   heroPause: "Pause hero film",
   heroPlay: "Play hero film",
   loadError: "This film could not be loaded. Try again or use the downloads.",
+  captionsError: "Captions did not load in the player. Try the English caption download.",
   manifestError: "Film details are unavailable. Try again later.",
   playerLabel: "Film player",
   retry: "Retry",
@@ -136,9 +137,16 @@ if (page && hero) {
     if (heroToggle) updateHeroToggle();
     renderChapters();
     if (focusedChapter !== undefined) {
-      [...(ui.chapters?.querySelectorAll("[data-film-chapter]") || [])]
-        .find((button) => button.dataset.filmChapter === focusedChapter)?.focus({ preventScroll: true });
+      const chapter = [...(ui.chapters?.querySelectorAll("[data-film-chapter]") || [])]
+        .find((button) => button.dataset.filmChapter === focusedChapter);
+      chapter?.focus({ preventScroll: true });
+      keepFocusedChapterVisible(chapter);
     }
+  }
+
+  function keepFocusedChapterVisible(chapter = document.activeElement) {
+    if (!chapter || !ui.chapters?.contains(chapter) || ui.chapterArea?.hidden) return;
+    chapter.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
   }
 
   function safeAsset(value, baseUrl) {
@@ -449,6 +457,13 @@ if (page && hero) {
     }
   }
 
+  function restoreDownloadLink(link) {
+    const record = state.selectedRecord;
+    if (!record || !link) return;
+    const url = link.dataset.filmDownload === "vtt" ? record.vtt : record.src;
+    if (url) link.href = url.href;
+  }
+
   function setDownload(link, url) {
     if (!link) return;
     if (!url) {
@@ -523,10 +538,7 @@ if (page && hero) {
       track.addEventListener("error", () => {
         if (token !== state.selectionToken || ui.track !== track || !state.selectedId) return;
         if (ui.languageNote) ui.languageNote.hidden = true;
-        const captionsLink = page.querySelector('[data-film-download="vtt"]');
-        captionsLink?.removeAttribute("href");
-        if (captionsLink) captionsLink.hidden = true;
-        setStatus(copy("manifestError"), true, "details");
+        setStatus(copy("captionsError"), true, "captions");
       });
     }
     ui.track.replaceWith(track);
@@ -709,6 +721,10 @@ if (page && hero) {
     const intentToken = ++state.intentToken;
     void selectFilm(button.dataset.filmSelect, { autoplay: true, intentToken });
   }));
+  ui.downloads.forEach((link) => {
+    link.addEventListener("click", () => restoreDownloadLink(link));
+    link.addEventListener("auxclick", () => restoreDownloadLink(link));
+  });
   ui.close?.addEventListener("click", () => closePlayer());
   ui.retry?.addEventListener("click", () => {
     if (state.selectedId) {
@@ -747,11 +763,13 @@ if (page && hero) {
     writeShareUrl(state.selectedId, second);
   });
   window.addEventListener("popstate", currentDeepLink);
+  window.addEventListener("resize", () => keepFocusedChapterVisible(), { passive: true });
   window.addEventListener("shadowplayer:localechange", () => {
     applyCopy();
     renderCatalog();
-    const statusKey = state.statusKind === "media" ? "loadError" : state.statusKind === "details" ? "manifestError" : "";
+    const statusKey = state.statusKind === "media" ? "loadError" : state.statusKind === "details" ? "manifestError" : state.statusKind === "captions" ? "captionsError" : "";
     if (statusKey) setStatus(copy(statusKey), Boolean(ui.retry && !ui.retry.hidden), state.statusKind);
+    if (state.selectedRecord) ui.downloads.forEach(restoreDownloadLink);
     if (state.selectedId && Number.isFinite(ui.video.currentTime)) writeShareUrl(state.selectedId, ui.video.currentTime);
   });
 
