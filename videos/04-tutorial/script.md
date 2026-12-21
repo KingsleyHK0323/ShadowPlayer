@@ -10,7 +10,7 @@ The seven chapters contain 32 scenes. Their 312 beat minima are about 3 minutes 
 
 ## Story and pacing
 
-1. **Release and verification** — reveal the exact release title, check its tag, choose one installer, and match the complete checksum. A Windows warning leads to Cancel, never a bypass.
+1. **Release and verification** — verify the GitHub repository owner, confirm the v1.0.0 tag, treat Latest only as a pointer, choose one installer, and match its complete checksum. A Windows warning leads to Cancel, never a bypass.
 2. **Install and first notice** — move from the verified installer to the versioned Start Menu entry, read and accept the first-use notice, and keep the remember choice unchecked. After entering the app, use Settings → About to compare all 40 source-commit characters with the release. Display language remains optional.
 3. **Choose a safe view** — clear private windows before Game Monitor, show only fictional example titles, distinguish a selected window from a screen region, and finish with Game Monitor’s **Stop and revoke**. It ends the preview and removes access to the selected source. Compatibility with other games remains unverified.
 4. **Teach Signal Catch** — enter from Home, start Teach, demonstrate with the left and right arrows, show the threshold of at least 12 valid aligned samples and two distinct actions, and review supplementary examples before appending.
@@ -20,7 +20,7 @@ The seven chapters contain 32 scenes. Their 312 beat minima are about 3 minutes 
 
 ## Visual direction
 
-Use a fixed 1920×1080 composition. Treat each scene as a deliberate continuation of the user's path: title/tag → installer choice → notice → About source check → selected scope → Teach → Imitate → local ZIP → optional AI → close. Keep one clear focus per scene, avoid repeating the same title and action, and size the hand-drawn interface to keep every visible label and decision in frame. The practice canvas uses frame-derived motion instead of particles. In Teach, the pointer yields to the left/right key indicators. In Imitate, the example path and illustrative model path share a visible start and remain inside the Signal Catch canvas.
+Use a fixed 1920×1080 composition. Treat each scene as a deliberate continuation of the user's path: repository/tag → installer choice → notice → About source check → selected scope → Teach → Imitate → local ZIP → optional AI → close. Keep one clear focus per scene, avoid repeating the same title and action, and size the hand-drawn interface to keep every visible label and decision in frame. The practice canvas uses frame-derived motion instead of particles. In Teach, the pointer yields to the left/right key indicators. In Imitate, the example path and illustrative model path share a visible start and remain inside the Signal Catch canvas.
 
 Keep all main copy at 44 px or larger, with the external subtitle safe band below y=900 and the watermark safe area at x≥1690, y≤145 clear. Use the shared palette and `Brand`, `Cursor`, `clamp`, and `ease` from `../shared/kit.jsx`. Motion must be a deterministic function of `frame`, `durationInFrames`, or `globalFrame`; do not use CSS animation, transitions, timers, random values, remote assets, or additional imports.
 

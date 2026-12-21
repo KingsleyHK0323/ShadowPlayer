@@ -10,22 +10,22 @@
   "scenes": [
     {
       "id": "release-title",
-      "title": "Start with the exact release",
+      "title": "Verify the repository",
       "chapter": "Release and verification",
-      "speech": "Start at the release titled ShadowPlayer 1.0.0 Public Beta.",
-      "caption": "Start at the release titled ShadowPlayer 1.0.0 Public Beta.",
+      "speech": "Open GitHub Releases for ShadowPlayer and check the repository owner.",
+      "caption": "Open GitHub Releases for ShadowPlayer and check the repository owner.",
       "beats": 9,
-      "visual": "A browser release page resolves to the exact published title.",
-      "ui": { "layout": "release", "window": "GitHub Releases", "heading": "ShadowPlayer 1.0.0 Public Beta", "items": [{ "label": "Published Windows release", "detail": "Title must match exactly" }], "actions": ["Open release page"], "focus": [0.7, 0.52], "gesture": "click" }
+      "visual": "Open GitHub Releases for ShadowPlayer and confirm the owner before choosing a version.",
+      "ui": { "layout": "release", "window": "GitHub Releases", "heading": "ShadowPlayer", "items": [{ "label": "Owner", "detail": "KingsleyHK0323" }], "actions": ["Open releases"], "focus": [0.7, 0.52], "gesture": "click" }
     },
     {
       "id": "release-tag",
-      "title": "Check the tag",
+      "title": "Verify the v1.0.0 tag",
       "speech": "Confirm the v1.0.0 tag; the latest page is only a pointer.",
       "caption": "Confirm the v1.0.0 tag; the latest page is only a pointer.",
       "beats": 10,
-      "visual": "The tag is checked before a nearby latest-release pointer is passed over.",
-      "ui": { "layout": "release-tag", "window": "Release details", "heading": "ShadowPlayer 1.0.0 Public Beta", "items": [{ "label": "Release tag", "detail": "v1.0.0" }, { "label": "Latest releases", "detail": "Pointer only — verify the selected tag" }], "actions": ["Verify title and tag"], "focus": [0.68, 0.4], "gesture": "click" }
+      "visual": "Highlight the v1.0.0 tag first, then show Latest as a pointer only.",
+      "ui": { "layout": "release-tag", "window": "Release details", "heading": "ShadowPlayer", "items": [{ "label": "Repository owner", "detail": "KingsleyHK0323" }], "actions": ["Verify the tag"], "focus": [0.68, 0.4], "gesture": "click" }
     },
     {
       "id": "installer-choice",
