@@ -280,6 +280,22 @@ async function requirePinnedPackages() {
   }
 }
 
+async function loadInterFontCss() {
+  const weights = [400, 600, 700, 800];
+  const rules = [];
+  for (const weight of weights) {
+    const fontFile = path.join(NODE_MODULES, "@fontsource", "inter", "files", `inter-latin-${weight}-normal.woff2`);
+    const metadata = await requireFile(fontFile, `Inter ${weight} Latin WOFF2`);
+    if (metadata.size < 256 || metadata.size > 512_000) fail(`Inter ${weight} Latin WOFF2 has an invalid size.`);
+    const data = await readFile(fontFile);
+    if (data.byteLength !== metadata.size || data.toString("ascii", 0, 4) !== "wOF2") {
+      fail(`Inter ${weight} Latin WOFF2 is incomplete or has an invalid signature.`);
+    }
+    rules.push(`@font-face{font-family:"Inter";font-style:normal;font-weight:${weight};font-display:block;src:url("data:font/woff2;base64,${data.toString("base64")}") format("woff2");}`);
+  }
+  return rules.join("\n");
+}
+
 async function copyPublicTree(source, destination) {
   let sourceEntries;
   try {
@@ -426,21 +442,18 @@ function addCaptureReferences(scenes, captureMap) {
   });
 }
 
-function entrySource({ shotPath, slug, scenes, totalFrames, watermark, diagnostics }) {
+function entrySource({ shotPath, slug, scenes, totalFrames, watermark, diagnostics, fontCss }) {
   const props = JSON.stringify({ slug, scenes, totalFrames, fps: FPS, watermark, diagnostics });
   return `import React from "react";
-import { useLayoutEffect, useRef } from "react";
-import { AbsoluteFill, Composition, Img, registerRoot, staticFile, useCurrentFrame } from "remotion";
-import "@fontsource/inter/latin-400-normal.css";
-import "@fontsource/inter/latin-600-normal.css";
-import "@fontsource/inter/latin-700-normal.css";
-import "@fontsource/inter/latin-800-normal.css";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { AbsoluteFill, Composition, Img, cancelRender, continueRender, delayRender, registerRoot, staticFile, useCurrentFrame } from "remotion";
 import Shot from ${JSON.stringify(shotPath)};
 
 const WIDTH = ${WIDTH};
 const HEIGHT = ${HEIGHT};
 const FPS = ${FPS};
 const DEFAULT_PROPS = ${props};
+const FONT_CSS = ${JSON.stringify(fontCss)};
 
 const resolveScene = (scenes, position) => {
   let low = 0;
@@ -553,17 +566,39 @@ const measureLayout = (root, scene, index, localFrame) => {
 };
 
 const Film = ({ slug, scenes, totalFrames, fps, watermark, diagnostics }) => {
+  const [fontHandle] = useState(() => delayRender("Loading pinned Inter Latin fonts"));
   const globalFrame = useCurrentFrame();
   const shotRoot = useRef(null);
+  const [fontsReady, setFontsReady] = useState(false);
   const current = resolveScene(scenes, globalFrame);
   const sceneFrame = Math.max(0, Math.min(current.scene.durationInFrames - 1, globalFrame - current.scene.from));
+  useEffect(() => {
+    let active = true;
+    const weights = [400, 600, 700, 800];
+    Promise.all(weights.map(async (weight) => {
+      const descriptor = String(weight) + " 16px Inter";
+      const loaded = await document.fonts.load(descriptor, "ShadowPlayer 012345");
+      if (loaded.length === 0 || loaded.some((face) => face.status !== "loaded") || !document.fonts.check(descriptor, "ShadowPlayer 012345")) {
+        throw new Error("Pinned Inter " + weight + " Latin font did not load.");
+      }
+    })).then(() => {
+      if (active) {
+        setFontsReady(true);
+        continueRender(fontHandle);
+      }
+    }).catch((error) => {
+      if (active) cancelRender(error);
+    });
+    return () => { active = false; };
+  }, [fontHandle]);
   useLayoutEffect(() => {
-    if (!diagnostics || sceneFrame !== Math.floor(current.scene.durationInFrames / 2)) return;
+    if (!diagnostics || !fontsReady || sceneFrame !== Math.floor(current.scene.durationInFrames / 2)) return;
     const report = measureLayout(shotRoot.current, current.scene, current.index, sceneFrame);
     console.log("SHADOWPLAYER_LAYOUT_V1:" + JSON.stringify(report));
-  }, [diagnostics, globalFrame, current.index, current.scene, sceneFrame]);
+  }, [diagnostics, fontsReady, globalFrame, current.index, current.scene, sceneFrame]);
   return (
     <AbsoluteFill style={{ backgroundColor: "#061017", color: "#f1fbff", fontFamily: "Inter, Arial, sans-serif", overflow: "hidden" }}>
+      <style>{FONT_CSS}</style>
       <div ref={shotRoot} style={{ position: "absolute", inset: 0, width: "100%", height: "100%" }}>
         <Shot
           scene={current.scene}
@@ -600,7 +635,7 @@ const Film = ({ slug, scenes, totalFrames, fps, watermark, diagnostics }) => {
 
 const Root = () => (
   <Composition
-    id={${JSON.stringify(`shadowplayer-${slug}`)}}
+    id={${JSON.stringify("shadowplayer-" + slug)}}
     component={Film}
     width={WIDTH}
     height={HEIGHT}
@@ -614,10 +649,10 @@ registerRoot(Root);
 `;
 }
 
-async function buildComposition({ workDir, publicDir, slug, scenes, totalFrames, watermark, diagnostics, filmDir }) {
+async function buildComposition({ workDir, publicDir, slug, scenes, totalFrames, watermark, diagnostics, filmDir, fontCss }) {
   const entryPath = path.join(VIDEO_ROOT, `.render-entry-${slug}-${randomUUID()}.jsx`);
   const shotPath = path.join(filmDir, "index.jsx");
-  const entryText = entrySource({ shotPath, slug, scenes, totalFrames, watermark, diagnostics });
+  const entryText = entrySource({ shotPath, slug, scenes, totalFrames, watermark, diagnostics, fontCss });
   const entryHandle = await open(entryPath, "wx");
   try {
     await entryHandle.writeFile(entryText, "utf8");
@@ -912,6 +947,7 @@ async function run(slug, outputArg) {
   await runCommand("python3", [path.join(VIDEO_ROOT, "tools", "score.py"), slug, workDir], { cwd: REPO_ROOT });
   const score = await validateScoreFiles(workDir, config, storyboard);
   await requirePinnedPackages();
+  const fontCss = await loadInterFontCss();
 
   const publicDir = await preparePublicDir(workDir, filmDir, config);
   let captureMap = null;
@@ -933,6 +969,7 @@ async function run(slug, outputArg) {
     watermark: config.watermark,
     diagnostics: !config.hero,
     filmDir,
+    fontCss,
   });
   const visualFile = path.join(workDir, `${slug}-visual-only.mp4`);
   let reportedProgress = -10;

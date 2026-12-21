@@ -237,10 +237,16 @@ async function main() {
         const page = await context.newPage();
         let pageError = false;
         let localResponseFailure = false;
+        let externalResponseObserved = false;
         page.on("pageerror", () => { pageError = true; });
         page.on("response", (received) => {
           try {
-            if (new URL(received.url()).origin === origin && received.status() >= 400) localResponseFailure = true;
+            const responseUrl = new URL(received.url());
+            if ((responseUrl.protocol === "http:" || responseUrl.protocol === "https:") && responseUrl.origin !== origin) {
+              externalResponseObserved = true;
+            } else if (responseUrl.origin === origin && received.status() >= 400) {
+              localResponseFailure = true;
+            }
           } catch {
             localResponseFailure = true;
           }
@@ -254,25 +260,53 @@ async function main() {
         });
         const response = await page.goto(`${origin}/${capture.path}`, { waitUntil: "load", timeout: 30_000 });
         if (!response || response.status() !== 200) fail(`capture ${capture.id} page did not load from the archived site`);
+        const privacyScriptPresent = await page.evaluate(() => Array.from(document.scripts).some((script) => {
+          if (!script.src) return false;
+          try {
+            const source = new URL(script.src, location.href);
+            return source.origin === location.origin && source.pathname.endsWith("/assets/privacy.js");
+          } catch {
+            return false;
+          }
+        }));
         const privacyPanel = page.locator(".sp-privacy");
-        await privacyPanel.waitFor({ state: "attached", timeout: 10_000 });
-        if (!(await privacyPanel.isVisible())) fail(`capture ${capture.id} did not begin with a visible privacy panel in a fresh context`);
-        await page.getByRole("button", { name: "Reject optional", exact: true }).click({ timeout: 5_000 });
-        await privacyPanel.waitFor({ state: "hidden", timeout: 5_000 });
-        const rejectedChoice = await page.evaluate(() => {
-          try { return JSON.parse(localStorage.getItem("shadowplayer-consent") ?? "null"); }
-          catch { return null; }
-        });
-        if (!rejectedChoice || rejectedChoice.version !== 1 || rejectedChoice.preferences !== false || rejectedChoice.fonts !== false) {
-          fail(`capture ${capture.id} did not record the existing reject-optional action`);
+        if (privacyScriptPresent) {
+          await privacyPanel.waitFor({ state: "attached", timeout: 10_000 });
+          if (await privacyPanel.count() !== 1 || !(await privacyPanel.isVisible())) {
+            fail(`capture ${capture.id} did not begin with one visible privacy panel in a fresh context`);
+          }
+          await page.getByRole("button", { name: "Reject optional", exact: true }).click({ timeout: 5_000 });
+          await privacyPanel.waitFor({ state: "hidden", timeout: 5_000 });
+          const rejectedChoice = await page.evaluate(() => {
+            try { return JSON.parse(localStorage.getItem("shadowplayer-consent") ?? "null"); }
+            catch { return null; }
+          });
+          if (!rejectedChoice || rejectedChoice.version !== 1 || rejectedChoice.preferences !== false || rejectedChoice.fonts !== false) {
+            fail(`capture ${capture.id} did not record the existing reject-optional action`);
+          }
+        } else {
+          const emptyChoice = await page.evaluate(() => {
+            try {
+              return {
+                storageAvailable: true,
+                storedConsent: localStorage.getItem("shadowplayer-consent"),
+                preferencesAllowed: window.shadowPrivacy?.preferences === true,
+              };
+            } catch {
+              return { storageAvailable: false, storedConsent: null, preferencesAllowed: false };
+            }
+          });
+          if (await privacyPanel.count() !== 0 || !emptyChoice.storageAvailable || emptyChoice.storedConsent !== null || emptyChoice.preferencesAllowed) {
+            fail(`capture ${capture.id} without the privacy component exposed a panel or optional preference`);
+          }
         }
         await waitForAssets(page);
         const { target, scrollTop } = await positionCapture(page, capture);
-        if (pageError || localResponseFailure) fail(`capture ${capture.id} has a local page or resource error`);
+        if (pageError || localResponseFailure || externalResponseObserved) fail(`capture ${capture.id} has a page or resource error`);
         const imagePath = path.join(snapshotRoot, `${capture.id}.png`);
         await writeFile(imagePath, await page.screenshot({ type: "png", fullPage: false, animations: "disabled", caret: "hide", scale: "device" }), { flag: "wx" });
         targets[capture.id] = target;
-        console.log(`FILM_CAPTURE_OK id=${capture.id} scroll=${Math.round(scrollTop)} target=${target.x.toFixed(4)},${target.y.toFixed(4)}`);
+        console.log(`FILM_CAPTURE_OK id=${capture.id} privacy=${privacyScriptPresent ? "rejected" : "absent"} scroll=${Math.round(scrollTop)} target=${target.x.toFixed(4)},${target.y.toFixed(4)}`);
       } finally {
         await context.close();
       }

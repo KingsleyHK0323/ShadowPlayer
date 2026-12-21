@@ -40,6 +40,14 @@ jobs:
         with:
           node-version: 22.18.0
 
+      - name: Check JavaScript syntax before installing dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --check videos/tools/render.mjs
+          node --check .github/playwright/capture-film.mjs
+          node --check .github/filmbuild/verify-npm-lock.mjs
+
       - name: Set up Python
         uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
         with:
