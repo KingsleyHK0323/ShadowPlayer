@@ -1,0 +1,164 @@
+WEBVTT
+
+1
+00:00:00.120 --> 00:00:05.054
+Start at the release titled
+ShadowPlayer 1.0.0 Public Beta.
+
+2
+00:00:06.653 --> 00:00:11.796
+Confirm the v1.0.0 tag; the
+latest page is only a pointer.
+
+3
+00:00:13.186 --> 00:00:18.306
+Choose one installer:
+the x64 Setup EXE or MSI.
+
+4
+00:00:19.720 --> 00:00:25.559
+Match its SHA-256 entry; cancel
+if Windows warns or blocks it.
+
+5
+00:00:26.903 --> 00:00:33.242
+Install the verified file, then
+open ShadowPlayer 1.0.0 Public Beta.
+
+6
+00:00:34.736 --> 00:00:38.068
+Read the first-use notice before
+entering the main interface.
+
+7
+00:00:40.620 --> 00:00:44.857
+Continue only after accepting the
+linked terms and privacy notice.
+
+8
+00:00:47.153 --> 00:00:50.430
+Leave Remember this decision
+on this device unchecked;
+
+9
+00:00:50.430 --> 00:00:52.888
+choose your display language if needed.
+
+10
+00:00:54.336 --> 00:01:00.257
+In Settings → About, compare all 40
+source-commit characters with the release.
+
+11
+00:01:01.520 --> 00:01:04.573
+Close private windows
+before opening Game Monitor.
+
+12
+00:01:06.753 --> 00:01:09.562
+Game Monitor may list visible window titles.
+
+13
+00:01:11.986 --> 00:01:17.095
+Review one selected view; screen
+regions can include overlapping windows.
+
+14
+00:01:18.520 --> 00:01:23.407
+Stop the preview when finished;
+broad game support remains unverified.
+
+15
+00:01:24.403 --> 00:01:27.839
+From Home, choose Try Signal
+Catch to open its canvas.
+
+16
+00:01:30.286 --> 00:01:35.720
+In Teach, choose Start Teach; cancel
+replacement unless examples are disposable.
+
+17
+00:01:36.820 --> 00:01:40.384
+Use the left and right arrows
+to finish an in-app round.
+
+18
+00:01:43.353 --> 00:01:48.659
+A ready model needs twelve aligned
+samples and two distinct actions.
+
+19
+00:01:49.886 --> 00:01:53.915
+When needed, review the supplementary
+round before confirming an append.
+
+20
+00:01:55.770 --> 00:02:00.402
+Open Imitate and choose Start Imitate
+when the selected model is ready.
+
+21
+00:02:03.603 --> 00:02:07.446
+The selected model runs on the
+in-app Signal Catch canvas.
+
+22
+00:02:09.486 --> 00:02:12.992
+Unsupported predictions may stop
+the round rather than guess.
+
+23
+00:02:15.370 --> 00:02:20.141
+Choose Stop and clear session, or press
+Escape while the canvas has focus.
+
+24
+00:02:22.553 --> 00:02:26.222
+Game Monitor Stop is separate
+from the practice-canvas control.
+
+25
+00:02:28.436 --> 00:02:33.800
+Open Learning data workspace; keep Learning
+data and its included model selected.
+
+26
+00:02:34.970 --> 00:02:38.882
+Choose Export selected and save
+the ZIP under a new filename.
+
+27
+00:02:41.503 --> 00:02:47.261
+Review local export, choose OK or Cancel,
+and keep the unencrypted ZIP private.
+
+28
+00:02:49.336 --> 00:02:54.433
+After restart, read any notice,
+then choose Load local learning ZIP.
+
+29
+00:02:55.870 --> 00:03:01.001
+Choose OK only when no examples need
+keeping; otherwise choose Cancel.
+
+30
+00:03:02.403 --> 00:03:07.709
+Check loaded rows and model status; a ZIP
+does not restore window authorization.
+
+31
+00:03:08.936 --> 00:03:14.161
+AI is optional; this walkthrough leaves
+it unconfigured and sends no request.
+
+32
+00:03:16.120 --> 00:03:21.065
+Review privacy before configuring a
+provider; confirm every request yourself.
+
+33
+00:03:22.653 --> 00:03:26.949
+When finished, close the app
+and keep any exported ZIP local.

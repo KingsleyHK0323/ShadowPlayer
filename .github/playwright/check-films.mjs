@@ -1,0 +1,805 @@
+// OpenAI-Codex_candidate_quality_review
+import { createReadStream } from "node:fs";
+import { appendFile, realpath, stat } from "node:fs/promises";
+import { createServer } from "node:http";
+import { createHash } from "node:crypto";
+import path from "node:path";
+import { chromium, firefox, webkit } from "playwright";
+
+const FIXED_PUBLISHED_BASE = "https://kingsleyhk0323.github.io/ShadowPlayer/";
+const APP_PATH = "/ShadowPlayer/";
+const VIDEO_IDS = ["01-tour", "02-website", "03-trailer", "04-tutorial"];
+const LAYOUT_WIDTHS = [320, 390, 768, 1280, 1440];
+const LOCALES = ["en", "zh-Hant", "ar", "de"];
+const MEDIA_RANGE_LIMIT = 4 * 1024 * 1024;
+const BASE_TIMEOUT_MS = 15_000;
+const failures = [];
+const results = [];
+const startedAt = Date.now();
+
+function check(engine, category, condition, detail) {
+  results.push({ engine, category, passed: Boolean(condition) });
+  if (!condition) failures.push({ engine, category, detail: String(detail || "Check failed.").slice(0, 220) });
+}
+
+function isInside(root, candidate) {
+  const relative = path.relative(root, candidate);
+  return relative === "" || (!relative.startsWith(`..${path.sep}`) && relative !== ".." && !path.isAbsolute(relative));
+}
+
+function isMediaUrl(value) {
+  try { return /\.(?:mp4|webm)$/i.test(new URL(value).pathname); }
+  catch { return false; }
+}
+
+function mediaId(value) {
+  try {
+    const match = new URL(value).pathname.match(/\/videos\/(05-hero|01-tour|02-website|03-trailer|04-tutorial)\//);
+    return match?.[1] || "unknown";
+  } catch { return "unknown"; }
+}
+
+function safeArtifactUrl(base, relative) {
+  if (typeof relative !== "string" || !relative || relative.startsWith("/") || relative.includes("\\") || relative.includes(":") || relative.split("/").includes("..")) {
+    throw new Error("Manifest contains an unsafe artifact path.");
+  }
+  const url = new URL(relative, base);
+  if (url.origin !== new URL(base).origin || !url.pathname.startsWith(new URL(base).pathname)) {
+    throw new Error("Manifest artifact escaped the website video directory.");
+  }
+  return url;
+}
+
+async function fetchWithRetry(url, label, attempts = 3) {
+  let lastError;
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    try {
+      const response = await fetch(url, { redirect: "error", signal: AbortSignal.timeout(BASE_TIMEOUT_MS) });
+      if (response.ok) return response;
+      lastError = new Error(`${label} returned HTTP ${response.status}.`);
+    } catch (error) {
+      lastError = error;
+    }
+    if (attempt + 1 < attempts) await new Promise((resolve) => setTimeout(resolve, 500 * (attempt + 1)));
+  }
+  throw lastError || new Error(`${label} could not be fetched.`);
+}
+
+function sha256(bytes) {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+function parseVttTime(value) {
+  const match = value.trim().match(/^(?:(\d{2,}):)?(\d{2}):(\d{2})\.(\d{3})$/);
+  if (!match) return NaN;
+  return Number(match[1] || 0) * 3600 + Number(match[2]) * 60 + Number(match[3]) + Number(match[4]) / 1000;
+}
+
+function formatTime(seconds) {
+  const value = Math.max(0, Math.floor(Number(seconds) || 0));
+  const hours = Math.floor(value / 3600);
+  const minutes = Math.floor((value % 3600) / 60);
+  const remainder = value % 60;
+  return hours
+    ? `${hours}:${String(minutes).padStart(2, "0")}:${String(remainder).padStart(2, "0")}`
+    : `${String(minutes).padStart(2, "0")}:${String(remainder).padStart(2, "0")}`;
+}
+
+function parseVtt(text, duration) {
+  if (!/^WEBVTT(?:\s|$)/.test(text)) throw new Error("English caption file has no WEBVTT header.");
+  const cues = [];
+  for (const line of text.split(/\r?\n/)) {
+    const match = line.trim().match(/^((?:\d{2,}:)?\d{2}:\d{2}\.\d{3})\s+-->\s+((?:\d{2,}:)?\d{2}:\d{2}\.\d{3})(?:\s+.*)?$/);
+    if (!match) continue;
+    const start = parseVttTime(match[1]);
+    const end = parseVttTime(match[2]);
+    if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start || end > duration + 0.15) {
+      throw new Error("English caption has an invalid or out-of-range cue.");
+    }
+    cues.push({ start, end });
+  }
+  if (!cues.length) throw new Error("English caption file has no cues.");
+  for (let index = 1; index < cues.length; index++) {
+    if (cues[index].start < cues[index - 1].end - 0.001) throw new Error("English caption cues overlap.");
+  }
+  return cues;
+}
+
+async function checkedAsset(base, manifest, relative) {
+  const record = manifest.files?.[relative];
+  if (!record || !Number.isSafeInteger(record.bytes) || record.bytes < 1 || record.bytes > 16 * 1024 * 1024 || !/^[0-9a-f]{64}$/.test(record.sha256 || "")) {
+    throw new Error(`Manifest hash record is missing for ${relative}.`);
+  }
+  const response = await fetchWithRetry(safeArtifactUrl(base, relative), `Asset ${relative}`);
+  const bytes = Buffer.from(await response.arrayBuffer());
+  if (bytes.byteLength !== record.bytes || sha256(bytes) !== record.sha256) {
+    throw new Error(`Asset bytes or SHA-256 disagree with the manifest for ${relative}.`);
+  }
+  return bytes;
+}
+
+async function loadManifest(base) {
+  const manifestUrl = new URL("videos/manifest.json", base);
+  const response = await fetchWithRetry(manifestUrl, "Video manifest");
+  const manifest = await response.json();
+  if (manifest?.version !== 1 || manifest?.fps !== 60 || !Array.isArray(manifest.videos) || manifest.videos.length !== 5) {
+    throw new Error("Video manifest version, frame rate, or video count is invalid.");
+  }
+  const videoBase = new URL("videos/", base);
+  const byId = new Map(manifest.videos.map((item) => [item?.id, item]));
+  for (const id of [...VIDEO_IDS, "05-hero"]) {
+    const item = byId.get(id);
+    if (!item || typeof item.title !== "string" || !Number.isFinite(item.duration) || !Number.isSafeInteger(item.frames) || item.frames <= 0 || item.fps !== 60) {
+      throw new Error(`Manifest video metadata is invalid for ${id}.`);
+    }
+    if (Math.abs(item.duration - item.frames / 60) > 1 / 60 + 0.001) throw new Error(`Manifest duration and frame count disagree for ${id}.`);
+    for (const field of ["src", "poster"]) safeArtifactUrl(videoBase, item[field]);
+    if (id !== "05-hero") {
+      if (typeof item.vtt !== "string") throw new Error(`English captions are missing for ${id}.`);
+      safeArtifactUrl(videoBase, item.vtt);
+    }
+    if (id === "05-hero" && typeof item.webm !== "string") throw new Error("Hero WebM is missing from the manifest.");
+    if (id === "03-trailer" && item.chapters !== null) throw new Error("The trailer must not declare stale chapter data.");
+  }
+  if (byId.size !== 5) throw new Error("Manifest contains duplicate or unexpected video ids.");
+
+  const chaptersById = new Map();
+  const cuesById = new Map();
+  for (const id of VIDEO_IDS) {
+    const item = byId.get(id);
+    const poster = await checkedAsset(videoBase, manifest, item.poster);
+    if (poster.byteLength < 64) throw new Error(`Poster is empty or too small for ${id}.`);
+    if (item.vtt) {
+      const vtt = (await checkedAsset(videoBase, manifest, item.vtt)).toString("utf8");
+      cuesById.set(id, parseVtt(vtt, item.duration));
+    }
+    const expectedChapters = ["01-tour", "02-website", "04-tutorial"].includes(id);
+    if (expectedChapters !== (typeof item.chapters === "string")) throw new Error(`Chapter manifest entry is missing or unexpected for ${id}.`);
+    if (item.chapters) {
+      const chapterBytes = await checkedAsset(videoBase, manifest, item.chapters);
+      const chapters = JSON.parse(chapterBytes.toString("utf8"));
+      if (!Array.isArray(chapters) || chapters.length === 0) throw new Error(`Chapter list is empty or invalid for ${id}.`);
+      const chapterUrl = safeArtifactUrl(videoBase, item.chapters);
+      for (const chapter of chapters) {
+        if (typeof chapter?.title !== "string" || !chapter.title.trim() || !Number.isFinite(chapter.time) || chapter.time < 0 || chapter.time >= item.duration || typeof chapter.thumbnail !== "string" || !chapter.thumbnail.toLowerCase().endsWith(".webp") || chapter.thumbnail.startsWith("/") || chapter.thumbnail.includes("\\") || chapter.thumbnail.includes("?") || chapter.thumbnail.includes("#") || chapter.thumbnail.split("/").includes("..")) {
+          throw new Error(`Chapter metadata is invalid for ${id}.`);
+        }
+        const thumbnailUrl = new URL(chapter.thumbnail, new URL("./", chapterUrl));
+        if (thumbnailUrl.origin !== chapterUrl.origin || !thumbnailUrl.pathname.startsWith(new URL("./", chapterUrl).pathname)) throw new Error(`Chapter thumbnail escaped its directory for ${id}.`);
+        const relative = thumbnailUrl.pathname.slice(videoBase.pathname.length);
+        const thumbnail = await checkedAsset(videoBase, manifest, relative);
+        if (thumbnail.byteLength < 64) throw new Error(`Chapter thumbnail is empty or too small for ${id}.`);
+      }
+      chaptersById.set(id, chapters);
+    } else chaptersById.set(id, []);
+  }
+  const hero = byId.get("05-hero");
+  await checkedAsset(videoBase, manifest, hero.poster);
+  return { manifest, manifestUrl, videoBase, byId, chaptersById, cuesById };
+}
+
+const MIME_TYPES = new Map([
+  [".html", "text/html; charset=utf-8"], [".css", "text/css; charset=utf-8"], [".js", "text/javascript; charset=utf-8"], [".mjs", "text/javascript; charset=utf-8"],
+  [".json", "application/json; charset=utf-8"], [".xml", "application/xml; charset=utf-8"], [".txt", "text/plain; charset=utf-8"], [".vtt", "text/vtt; charset=utf-8"],
+  [".svg", "image/svg+xml"], [".webp", "image/webp"], [".png", "image/png"], [".jpg", "image/jpeg"], [".jpeg", "image/jpeg"], [".gif", "image/gif"],
+  [".mp4", "video/mp4"], [".webm", "video/webm"], [".woff2", "font/woff2"], [".woff", "font/woff"], [".ico", "image/x-icon"],
+]);
+
+function sendText(response, status, message) {
+  const body = Buffer.from(`${message}\n`, "utf8");
+  response.writeHead(status, { "content-type": "text/plain; charset=utf-8", "content-length": body.length, "cache-control": "no-store", "x-content-type-options": "nosniff" });
+  response.end(body);
+}
+
+async function servePreviewRequest(root, request, response) {
+  if (request.method !== "GET" && request.method !== "HEAD") return sendText(response, 405, "Method not allowed");
+  let url;
+  try { url = new URL(request.url || "/", "http://127.0.0.1"); }
+  catch { return sendText(response, 400, "Bad request"); }
+  if (url.search.length > 4096 || !url.pathname.startsWith(APP_PATH)) return sendText(response, 404, "Not found");
+  let relative;
+  try { relative = decodeURIComponent(url.pathname.slice(APP_PATH.length)); }
+  catch { return sendText(response, 400, "Bad path encoding"); }
+  if (relative.includes("\0") || relative.includes("\\") || relative.split("/").includes("..")) return sendText(response, 403, "Path rejected");
+  let target = path.resolve(root, relative || ".");
+  if (!isInside(root, target)) return sendText(response, 403, "Path rejected");
+  try {
+    let resolved = await realpath(target);
+    if (!isInside(root, resolved)) return sendText(response, 403, "Path rejected");
+    let info = await stat(resolved);
+    if (info.isDirectory()) {
+      target = path.join(resolved, "index.html");
+      resolved = await realpath(target);
+      if (!isInside(root, resolved)) return sendText(response, 403, "Path rejected");
+      info = await stat(resolved);
+    }
+    if (!info.isFile()) return sendText(response, 404, "Not found");
+    const headers = {
+      "content-type": MIME_TYPES.get(path.extname(resolved).toLowerCase()) || "application/octet-stream",
+      "accept-ranges": "bytes",
+      "content-length": info.size,
+      "cache-control": "no-store",
+      "x-content-type-options": "nosniff",
+      "referrer-policy": "no-referrer",
+    };
+    let start = 0;
+    let end = Math.max(0, info.size - 1);
+    const range = request.headers.range;
+    if (range) {
+      const match = /^bytes=(\d*)-(\d*)$/.exec(range.trim());
+      if (!match || (!match[1] && !match[2]) || info.size === 0) {
+        response.writeHead(416, { ...headers, "content-range": `bytes */${info.size}`, "content-length": 0 });
+        return response.end();
+      }
+      if (!match[1]) {
+        const suffix = Number(match[2]);
+        if (!Number.isSafeInteger(suffix) || suffix <= 0) {
+          response.writeHead(416, { ...headers, "content-range": `bytes */${info.size}`, "content-length": 0 });
+          return response.end();
+        }
+        start = Math.max(0, info.size - suffix);
+      } else start = Number(match[1]);
+      if (match[1] && match[2]) end = Number(match[2]);
+      if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start >= info.size || end < start) {
+        response.writeHead(416, { ...headers, "content-range": `bytes */${info.size}`, "content-length": 0 });
+        return response.end();
+      }
+      end = Math.min(end, info.size - 1);
+      headers["content-length"] = end - start + 1;
+      headers["content-range"] = `bytes ${start}-${end}/${info.size}`;
+      response.writeHead(206, headers);
+    } else response.writeHead(200, headers);
+    if (request.method === "HEAD") return response.end();
+    const stream = createReadStream(resolved, { start, end });
+    stream.on("error", () => response.destroy());
+    stream.pipe(response);
+  } catch (error) {
+    sendText(response, error?.code === "ENOENT" ? 404 : 500, error?.code === "ENOENT" ? "Not found" : "Request failed");
+  }
+}
+
+async function startPreviewServer() {
+  const root = await realpath(process.cwd());
+  const index = path.join(root, "index.html");
+  const packageFile = path.join(root, ".github", "playwright", "package.json");
+  const [indexInfo, packageInfo] = await Promise.all([stat(index), stat(packageFile)]);
+  if (!indexInfo.isFile() || !packageInfo.isFile()) throw new Error("Preview must run with Website as the current working directory.");
+  const server = createServer((request, response) => { void servePreviewRequest(root, request, response); });
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => { server.removeListener("error", reject); resolve(); });
+  });
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("Preview server did not obtain a TCP port.");
+  return { server, root, base: `http://127.0.0.1:${address.port}${APP_PATH}` };
+}
+
+async function installNetworkGuard(context, base, mediaPolicy, requests) {
+  const allowed = new URL(base);
+  await context.route("**/*", async (route) => {
+    const request = route.request();
+    let url;
+    try { url = new URL(request.url()); }
+    catch { await route.abort("blockedbyclient"); return; }
+    if (url.origin !== allowed.origin || !url.pathname.startsWith(allowed.pathname)) {
+      await route.abort("blockedbyclient");
+      return;
+    }
+    if (!isMediaUrl(url.href)) { await route.continue(); return; }
+    requests.push({ id: mediaId(url.href), url: url.pathname });
+    if (mediaPolicy === "abort") {
+      await route.abort("failed");
+      return;
+    }
+    const headers = { ...request.headers() };
+    const current = headers.range;
+    const match = typeof current === "string" ? current.match(/^bytes=(?:(\d+)-(\d*)|-(\d+))$/) : null;
+    if (match?.[3]) {
+      const suffix = Number(match[3]);
+      if (!Number.isSafeInteger(suffix) || suffix <= 0) {
+        await route.abort("blockedbyclient");
+        return;
+      }
+      headers.range = `bytes=-${Math.min(suffix, MEDIA_RANGE_LIMIT)}`;
+      await route.continue({ headers });
+      return;
+    }
+    const start = match ? Number(match[1]) : 0;
+    if (!Number.isSafeInteger(start) || start < 0) {
+      await route.abort("blockedbyclient");
+      return;
+    }
+    const requestedEnd = match?.[2] ? Number(match[2]) : start + MEDIA_RANGE_LIMIT - 1;
+    headers.range = `bytes=${start}-${Math.min(requestedEnd, start + MEDIA_RANGE_LIMIT - 1)}`;
+    await route.continue({ headers });
+  });
+}
+
+async function gotoWithRetry(page, url) {
+  let lastError;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const response = await page.goto(url, { waitUntil: "domcontentloaded", timeout: BASE_TIMEOUT_MS });
+      if (response?.status() === 200) return response;
+      lastError = new Error(`Landing page returned HTTP ${response?.status() ?? "no response"}.`);
+    } catch (error) { lastError = error; }
+    if (attempt < 2) await page.waitForTimeout(500 * (attempt + 1));
+  }
+  throw lastError || new Error("Landing page could not be opened.");
+}
+
+async function rejectOptionalStorage(page) {
+  const choices = page.locator(".sp-privacy .sp-privacy-actions button");
+  await choices.first().waitFor({ state: "visible", timeout: 5_000 });
+  if (await choices.count() < 2) throw new Error("Privacy panel has no reject-optional action.");
+  await choices.nth(1).click();
+  const state = await page.evaluate(() => ({
+    consent: JSON.parse(localStorage.getItem("shadowplayer-consent") || "null"),
+    preferences: window.shadowPrivacy?.preferences,
+  }));
+  if (state.consent?.preferences !== false || state.preferences !== false) throw new Error("Synthetic reject-optional choice did not disable preference storage.");
+}
+
+async function checkLayoutAndLocales(page, engine) {
+  const picker = page.locator("#locale-select");
+  check(engine, "locale-selector", await picker.count() === 1, "Expected one accessible locale selector.");
+  for (const locale of LOCALES) {
+    try {
+      await picker.selectOption(locale, { timeout: 4_000 });
+      await page.waitForFunction((expected) => document.documentElement.lang === expected, locale, { timeout: 5_000 });
+      const expectedDirection = locale === "ar" ? "rtl" : "ltr";
+      const direction = await page.locator("html").getAttribute("dir");
+      check(engine, `locale-${locale}`, direction === expectedDirection, `Unexpected document direction for ${locale}.`);
+      if (locale === "de") {
+        const longCopy = await page.locator('[data-film-copy="sectionIntro"]').textContent();
+        check(engine, "long-copy", Boolean(longCopy?.trim()), "Localized long-copy sample is empty.");
+      }
+      for (const width of LAYOUT_WIDTHS) {
+        await page.setViewportSize({ width, height: 800 });
+        await page.waitForTimeout(60);
+        const geometry = await page.evaluate(() => {
+          const viewport = document.documentElement.clientWidth;
+          const cards = [...document.querySelectorAll("[data-film-select]")];
+          return {
+            viewport,
+            scroll: document.documentElement.scrollWidth,
+            cardCount: cards.length,
+            cardsInside: cards.every((node) => { const rect = node.getBoundingClientRect(); return rect.width > 0 && rect.left >= -1 && rect.right <= viewport + 1; }),
+          };
+        });
+        check(engine, `layout-${locale}-${width}`, geometry.scroll <= geometry.viewport + 1 && geometry.cardCount === 4 && geometry.cardsInside,
+          `Viewport ${width}px: scroll=${geometry.scroll}, client=${geometry.viewport}, film cards=${geometry.cardCount}.`);
+      }
+    } catch (error) {
+      check(engine, `locale-${locale}`, false, error.message);
+    }
+  }
+  await page.setViewportSize({ width: 1280, height: 800 });
+}
+
+async function checkTourEntry(page, engine) {
+  const entry = page.locator("button[data-tour-start]");
+  try {
+    await entry.waitFor({ state: "visible", timeout: 5_000 });
+    await entry.click();
+    const dialog = page.locator("dialog.tour-dialog");
+    await dialog.waitFor({ state: "visible", timeout: 5_000 });
+    const exit = dialog.locator("[data-tour-exit]");
+    if (await exit.count()) await exit.click();
+    else await page.keyboard.press("Escape");
+    await dialog.waitFor({ state: "hidden", timeout: 5_000 });
+    check(engine, "tour-entry", true, "Tour opened and closed.");
+  } catch (error) {
+    check(engine, "tour-entry", false, error.message);
+  }
+}
+
+function artifactHref(base, videoBase, relative) {
+  return safeArtifactUrl(videoBase, relative).href;
+}
+
+async function checkInitialMediaPolicy(page, engine, requests, reduced) {
+  await page.waitForTimeout(350);
+  if (reduced) {
+    check(engine, "reduced-motion-no-video", requests.length === 0, `Observed ${requests.length} media request(s) with reduced motion.`);
+    return;
+  }
+  const unexpected = requests.filter((request) => request.id !== "05-hero");
+  check(engine, "initial-only-hero", unexpected.length === 0, `Initial page requested non-hero video media: ${unexpected.map((entry) => entry.id).join(", ")}.`);
+}
+
+async function checkFilmControls(page, engine, base, data, id, allowDecode, activate = true) {
+  const item = data.byId.get(id);
+  const card = page.locator(`[data-film-select="${id}"]`);
+  const player = page.locator("[data-film-player]");
+  const video = page.locator("[data-film-player] > video[data-film-video]");
+  const mp4 = page.locator('[data-film-download="mp4"]');
+  const vtt = page.locator('[data-film-download="vtt"]');
+  if (activate) await card.click();
+  await page.waitForFunction((expected) => document.querySelector(`[data-film-select="${expected}"]`)?.getAttribute("aria-pressed") === "true", id, { timeout: 5_000 });
+  await page.waitForFunction((expected) => {
+    const params = new URLSearchParams(location.search);
+    return params.get("film") === expected && Number.isFinite(Number(params.get("t"))) && location.hash === "#films";
+  }, id, { timeout: 5_000 });
+  check(engine, `selected-${id}`, await player.isVisible(), `Selected player was not visible for ${id}.`);
+  const state = await video.evaluate((node) => ({
+    controls: node.controls,
+    paused: node.paused,
+    poster: node.poster,
+    sources: [...node.querySelectorAll(":scope > source")].map((source) => ({ marker: source.hasAttribute("data-film-mp4") ? "mp4" : source.hasAttribute("data-film-webm") ? "webm" : "other", src: source.src })),
+    track: [...node.querySelectorAll(":scope > track[data-film-track]")].map((track) => ({ src: track.src, kind: track.kind, language: track.srclang, isDefault: track.default })),
+  }));
+  const expectedMp4 = artifactHref(base, data.videoBase, item.src);
+  const expectedPoster = artifactHref(base, data.videoBase, item.poster);
+  const actualMp4 = state.sources.find((source) => source.marker === "mp4")?.src;
+  const actualWebm = state.sources.find((source) => source.marker === "webm")?.src || "";
+  check(engine, `native-controls-${id}`, state.controls, `Native video controls are absent for ${id}.`);
+  check(engine, `src-poster-${id}`, actualMp4 === expectedMp4 && state.poster === expectedPoster,
+    `Player MP4 or poster URL disagrees with manifest for ${id}.`);
+  check(engine, `webm-${id}`, item.webm ? actualWebm === artifactHref(base, data.videoBase, item.webm) : actualWebm === "",
+    `Optional WebM source disagrees with manifest for ${id}.`);
+  check(engine, `card-poster-${id}`, await page.locator(`[data-film-poster="${id}"]`).evaluate((node) => node.currentSrc || node.src) === expectedPoster,
+    `Card poster URL disagrees with manifest for ${id}.`);
+  check(engine, `english-track-${id}`, state.track.length === 1 && state.track[0].src === artifactHref(base, data.videoBase, item.vtt) && state.track[0].kind === "subtitles" && state.track[0].language.toLowerCase() === "en" && state.track[0].isDefault,
+    `English subtitle track disagrees with manifest for ${id}.`);
+  check(engine, `download-links-${id}`, await mp4.evaluate((node) => node.href) === expectedMp4 && await vtt.evaluate((node) => node.href) === artifactHref(base, data.videoBase, item.vtt),
+    `MP4/VTT fallback links disagree with manifest for ${id}.`);
+
+  const chapters = data.chaptersById.get(id) || [];
+  const actualChapterItems = page.locator("[data-film-chapters] [data-film-chapter]");
+  if (chapters.length) {
+    try {
+      await page.waitForFunction((expected) => document.querySelectorAll("[data-film-chapters] [data-film-chapter]").length === expected, chapters.length, { timeout: 7_000 });
+    } catch { /* The count check below reports the missing asynchronous render. */ }
+  }
+  const actualCount = await actualChapterItems.count();
+  check(engine, `chapter-count-${id}`, actualCount === chapters.length, `Expected ${chapters.length} chapters for ${id}; found ${actualCount}.`);
+  if (actualCount === chapters.length) {
+    for (let index = 0; index < chapters.length; index++) {
+      const node = actualChapterItems.nth(index);
+      const actual = await node.evaluate((element) => ({
+        text: (element.textContent || "").replace(/\s+/g, " ").trim(),
+        thumbs: [...element.querySelectorAll("img")].map((image) => image.src),
+      }));
+      const expected = chapters[index];
+      const expectedThumb = new URL(expected.thumbnail, new URL("./", safeArtifactUrl(data.videoBase, item.chapters))).href;
+      check(engine, `chapter-title-${id}-${index + 1}`, actual.text.includes(expected.title) && actual.text.includes(formatTime(expected.time)), `Chapter ${index + 1} title or time is missing for ${id}.`);
+      check(engine, `chapter-thumbnail-${id}-${index + 1}`, actual.thumbs.includes(expectedThumb), `Chapter ${index + 1} thumbnail disagrees with manifest for ${id}.`);
+    }
+  }
+  if (!allowDecode) {
+    let statusVisible = false;
+    try {
+      await page.waitForFunction(() => Boolean(document.querySelector("[data-film-status]")?.textContent?.trim()), null, { timeout: 3_000 });
+      statusVisible = true;
+    } catch { /* Fallback anchors remain the user-visible recovery path. */ }
+    check(engine, `fallback-after-media-block-${id}`, await mp4.isVisible() && await vtt.isVisible(), `Download fallback is unavailable after the synthetic media block for ${id}.`);
+    check(engine, `failure-status-${id}`, statusVisible, `No status message followed the synthetic media failure for ${id}.`);
+    const failedVideo = await video.evaluate((node) => ({ paused: node.paused, error: node.error?.code ?? null }));
+    check(engine, `blocked-media-silent-${id}`, failedVideo.paused || failedVideo.error !== null, `The failed media request did not leave ${id} stopped.`);
+  }
+  if (id === "03-trailer") check(engine, "trailer-language-note", await page.locator("[data-film-language-note]").isHidden(), "Trailer retained the normal English language note.");
+  return { video, item, chapters };
+}
+
+async function waitForMetadata(page) {
+  await page.waitForFunction(() => {
+    const node = document.querySelector("[data-film-player] > video[data-film-video]");
+    return Boolean(node && (node.readyState >= 1 || node.error));
+  }, null, { timeout: 20_000 });
+  return page.locator("[data-film-player] > video[data-film-video]").evaluate((node) => ({ readyState: node.readyState, duration: node.duration, error: node.error?.code ?? null }));
+}
+
+async function checkDecodedFilm(page, engine, data, id, { activate = true, expectedPlaying = true, expectedTime = null } = {}) {
+  const { video, item, chapters } = await checkFilmControls(page, engine, page.url(), data, id, true, activate);
+  let metadata;
+  try { metadata = await waitForMetadata(page); }
+  catch (error) {
+    check(engine, `metadata-${id}`, false, `Timed out waiting for ${id} metadata: ${error.message}`);
+    return { video, item, chapters, metadata: null };
+  }
+  const tolerance = Math.max(0.15, 2 / 60);
+  check(engine, `metadata-${id}`, metadata.readyState >= 1 && metadata.error === null && Number.isFinite(metadata.duration) && Math.abs(metadata.duration - item.duration) <= tolerance,
+    `Browser duration or decode state disagrees with manifest for ${id}.`);
+  if (expectedPlaying) {
+    try {
+      await page.waitForFunction(() => {
+        const node = document.querySelector("[data-film-player] > video[data-film-video]");
+        return Boolean(node && (!node.paused || node.error));
+      }, null, { timeout: 8_000 });
+    } catch { /* The playing-state assertion below reports a rejected or stuck start. */ }
+    const playback = await video.evaluate((node) => ({ paused: node.paused, error: node.error?.code ?? null, currentSrc: node.currentSrc }));
+    check(engine, `manual-selection-plays-${id}`, !playback.paused && playback.error === null, `Explicit selection did not play ${id}.`);
+    check(engine, `current-source-${id}`, playback.currentSrc === artifactHref(page.url(), data.videoBase, item.src), `The selected media source is not the requested ${id} clip.`);
+  } else {
+    if (expectedTime !== null) {
+      await page.waitForFunction((target) => {
+        const node = document.querySelector("[data-film-player] > video[data-film-video]");
+        return Boolean(node && Math.abs(node.currentTime - target) < 0.3);
+      }, expectedTime, { timeout: 8_000 });
+    }
+    const playback = await video.evaluate((node) => ({ paused: node.paused, currentTime: node.currentTime, error: node.error?.code ?? null }));
+    const timeMatches = expectedTime === null || Math.abs(playback.currentTime - expectedTime) < 0.3;
+    check(engine, `deep-link-paused-${id}`, playback.paused && playback.error === null && timeMatches, `Unclicked deep link did not remain paused at its requested position for ${id}.`);
+  }
+  return { video, item, chapters, metadata };
+}
+
+async function checkPlaybackAndCue(page, engine, decoded, data) {
+  const { video, item, chapters } = decoded;
+  if (!decoded.metadata || decoded.metadata.error !== null) return;
+  const cues = data.cuesById.get("01-tour") || [];
+  const cue = cues.find((entry) => entry.end - entry.start >= 0.15) || cues[0];
+  if (!cue) { check(engine, "cue-active", false, "No parsed English cue was available for playback verification."); return; }
+  const cueTime = Math.min(Math.max(cue.start + Math.min(0.15, (cue.end - cue.start) / 2), 0.05), item.duration - 0.25);
+  try {
+    await video.evaluate((node) => { node.pause(); node.currentTime = 0; });
+    await video.evaluate((node) => node.play());
+    await page.waitForFunction(() => {
+      const node = document.querySelector("[data-film-player] > video[data-film-video]");
+      return Boolean(node && node.currentTime > 0.25);
+    }, null, { timeout: 8_000 });
+    check(engine, "playback-advances", true, "Playback time advanced.");
+    await video.evaluate((node) => node.pause());
+    const pausedAt = await video.evaluate((node) => ({ paused: node.paused, time: node.currentTime }));
+    await page.waitForTimeout(300);
+    const pausedAfter = await video.evaluate((node) => node.currentTime);
+    check(engine, "pause-holds-time", pausedAt.paused && Math.abs(pausedAfter - pausedAt.time) < 0.12, "Pause did not hold the current playback time.");
+    await video.evaluate((node, target) => { node.currentTime = target; const track = node.querySelector("track[data-film-track]"); if (track?.track) track.track.mode = "showing"; }, cueTime);
+    await page.waitForFunction((target) => {
+      const node = document.querySelector("[data-film-player] > video[data-film-video]");
+      return Boolean(node && Math.abs(node.currentTime - target) < 0.2);
+    }, cueTime, { timeout: 8_000 });
+    await page.waitForFunction(() => {
+      const track = document.querySelector("[data-film-player] > video[data-film-video] track[data-film-track]")?.track;
+      return Boolean(track && track.activeCues && track.activeCues.length > 0);
+    }, null, { timeout: 6_000 });
+    check(engine, "seek-and-cue", true, "Seek landed in an active English cue.");
+    const chapterIndex = chapters.findIndex((chapter) => chapter.time > cueTime + 0.5);
+    if (chapterIndex >= 0) {
+      const target = chapters[chapterIndex].time;
+      await page.locator("[data-film-chapters] [data-film-chapter]").nth(chapterIndex).click();
+      await page.waitForFunction((expected) => {
+        const node = document.querySelector("[data-film-player] > video[data-film-video]");
+        return Boolean(node && Math.abs(node.currentTime - expected) < 0.35);
+      }, target, { timeout: 8_000 });
+      check(engine, "chapter-seek", true, "Chapter activation sought to the manifest time.");
+    }
+  } catch (error) {
+    check(engine, "playback-controls", false, error.message);
+  }
+}
+
+async function checkHeroDefaults(page, engine, data) {
+  const hero = page.locator("video[data-film-hero]");
+  const toggle = page.locator("button[data-film-hero-toggle]");
+  try { await toggle.waitFor({ state: "visible", timeout: 8_000 }); }
+  catch (error) { check(engine, "hero-toggle-present", false, error.message); }
+  const state = await hero.evaluate((node) => ({ muted: node.muted, loop: node.loop, playsInline: node.playsInline, paused: node.paused, poster: node.poster }));
+  check(engine, "hero-defaults", state.muted && state.loop && state.playsInline && state.poster === artifactHref(page.url(), data.videoBase, data.byId.get("05-hero").poster),
+    "Hero defaults or poster disagree with the manifest.");
+  check(engine, "hero-toggle-present", await toggle.count() === 1 && await toggle.isVisible(), "Hero playback toggle is missing or hidden.");
+}
+
+async function checkHeroInteraction(page, engine, data) {
+  const hero = page.locator("video[data-film-hero]");
+  const toggle = page.locator("button[data-film-hero-toggle]");
+  try {
+    await toggle.waitFor({ state: "visible", timeout: 5_000 });
+    if (!await hero.evaluate((node) => node.paused)) {
+      await toggle.click();
+      await page.waitForFunction(() => document.querySelector("video[data-film-hero]")?.paused === true, null, { timeout: 5_000 });
+    }
+    await toggle.click();
+    await page.waitForFunction(() => {
+      const node = document.querySelector("video[data-film-hero]");
+      return Boolean(node && (!node.paused || node.error));
+    }, null, { timeout: 10_000 });
+    const playing = await hero.evaluate((node) => !node.paused && !node.error);
+    check(engine, "hero-toggle-play", playing, "Hero toggle did not start the hero video.");
+    const heroSources = await hero.locator(":scope > source").evaluateAll((nodes) => nodes.map((node) => node.src).filter(Boolean));
+    const record = data.byId.get("05-hero");
+    const expectedSources = [record.webm, record.src].filter(Boolean).map((relative) => artifactHref(page.url(), data.videoBase, relative));
+    check(engine, "hero-source", heroSources.length === expectedSources.length && expectedSources.every((source) => heroSources.includes(source)),
+      "Hero did not load manifest-approved sources.");
+    if (playing) {
+      await toggle.click();
+      await page.waitForFunction(() => document.querySelector("video[data-film-hero]")?.paused === true, null, { timeout: 5_000 });
+    }
+    check(engine, "hero-toggle-stop", await hero.evaluate((node) => node.paused), "Hero toggle did not pause the hero video.");
+  } catch (error) { check(engine, "hero-toggle", false, error.message); }
+}
+
+async function checkEngine(name, launcher, channel, base, data) {
+  let browser;
+  try { browser = await launcher.launch({ headless: true, ...(channel ? { channel } : {}) }); }
+  catch (error) {
+    check(name, "browser-launch", false, error.message);
+    return;
+  }
+  try {
+    const reducedRequests = [];
+    const reducedContext = await browser.newContext({ viewport: { width: 390, height: 800 }, reducedMotion: "reduce", serviceWorkers: "block" });
+    await installNetworkGuard(reducedContext, base, "abort", reducedRequests);
+    try {
+      const reducedPage = await reducedContext.newPage();
+      await gotoWithRetry(reducedPage, base);
+      await rejectOptionalStorage(reducedPage);
+      await checkInitialMediaPolicy(reducedPage, name, reducedRequests, true);
+    } catch (error) { check(name, "reduced-motion-setup", false, error.message); }
+    finally { await reducedContext.close(); }
+
+    const mediaRequests = [];
+    const mediaPolicy = channel === "chrome" ? "limited" : "abort";
+    const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, serviceWorkers: "block" });
+    await installNetworkGuard(context, base, mediaPolicy, mediaRequests);
+    try {
+      const page = await context.newPage();
+      const pageErrors = [];
+      page.on("pageerror", (error) => pageErrors.push(error.message));
+      await gotoWithRetry(page, base);
+      await rejectOptionalStorage(page);
+      const filmControlsCount = await page.locator("[data-film-player] > video[data-film-video]").count();
+      check(name, "single-player", filmControlsCount === 1, `Found ${filmControlsCount} direct film player videos.`);
+      check(name, "film-controls-present", await page.locator("#films").count() === 1 && await page.locator("[data-film-status]").count() === 1 && await page.locator("[data-film-chapters]").count() === 1,
+        "Film section, status, or chapter container is missing.");
+      check(name, "film-cards-present", await page.locator("[data-film-select]").count() === 4, "Expected four film selection buttons.");
+      await checkHeroDefaults(page, name, data);
+      await checkInitialMediaPolicy(page, name, mediaRequests, false);
+      if (channel === "chrome") await checkHeroInteraction(page, name, data);
+      await checkTourEntry(page, name);
+      await checkLayoutAndLocales(page, name);
+
+      if (channel === "chrome") {
+        const firstCue = data.cuesById.get("01-tour")?.[0];
+        const deepTime = firstCue ? Math.max(0.1, firstCue.start + Math.min(0.2, (firstCue.end - firstCue.start) / 2)) : 1.25;
+        const deepUrl = new URL(base);
+        deepUrl.searchParams.set("film", "01-tour");
+        deepUrl.searchParams.set("t", String(Math.min(deepTime, data.byId.get("01-tour").duration - 1)));
+        deepUrl.hash = "films";
+        await gotoWithRetry(page, deepUrl.href);
+        await page.waitForFunction(() => document.querySelector('[data-film-select="01-tour"]')?.getAttribute("aria-pressed") === "true", null, { timeout: 8_000 });
+        const expectedDeepTime = Number(deepUrl.searchParams.get("t"));
+        await checkDecodedFilm(page, name, data, "01-tour", { activate: false, expectedPlaying: false, expectedTime: expectedDeepTime });
+        check(name, "finite-time-deep-link", new URL(page.url()).searchParams.get("film") === "01-tour" && Number.isFinite(Number(new URL(page.url()).searchParams.get("t"))) && new URL(page.url()).hash === "#films",
+          "Film deep-link parameters were not preserved as finite values.");
+        const keyboardCard = page.locator('[data-film-select="01-tour"]');
+        await keyboardCard.focus();
+        await page.keyboard.press("Enter");
+        check(name, "keyboard-selection", await keyboardCard.getAttribute("aria-pressed") === "true", "Enter did not activate a focused film selection button.");
+        const first = await checkDecodedFilm(page, name, data, "01-tour", { activate: false, expectedPlaying: true });
+        if (first.metadata) {
+          await checkPlaybackAndCue(page, name, first, data);
+        }
+        const playbackRate = page.locator("[data-film-rate]");
+        const ratePersistenceEnabled = first.metadata?.readyState >= 2 && first.metadata.error === null;
+        if (ratePersistenceEnabled) {
+          await playbackRate.selectOption("1.25");
+          const firstRate = await playbackRate.evaluate((node) => ({ selected: node.value, playbackRate: document.querySelector("[data-film-player] > video[data-film-video]").playbackRate }));
+          check(name, "playback-rate-select-1.25", firstRate.selected === "1.25" && firstRate.playbackRate === 1.25,
+            "Selecting 1.25× did not update the control and first film playback rate.");
+        }
+        for (const id of ["02-website", "03-trailer", "04-tutorial"]) {
+          const selected = await checkDecodedFilm(page, name, data, id);
+          if (id === "02-website" && ratePersistenceEnabled) {
+            const nextRate = await playbackRate.evaluate((node) => ({ selected: node.value, playbackRate: document.querySelector("[data-film-player] > video[data-film-video]").playbackRate }));
+            check(name, "playback-rate-persists-on-next-decoded-film", selected.metadata?.readyState >= 2 && selected.metadata.error === null && nextRate.selected === "1.25" && nextRate.playbackRate === 1.25,
+              "The 1.25× selection or media playback rate did not persist on the next decoded film.");
+            await playbackRate.selectOption("1");
+            const restoredRate = await playbackRate.evaluate((node) => ({ selected: node.value, playbackRate: document.querySelector("[data-film-player] > video[data-film-video]").playbackRate }));
+            check(name, "playback-rate-restored-1.0", restoredRate.selected === "1" && restoredRate.playbackRate === 1,
+              "The playback speed did not return to 1× after the persistence check.");
+          }
+          if (selected.metadata) await selected.video.evaluate((node) => node.pause());
+        }
+        const heroPausedBeforeSwitch = await page.locator("video[data-film-hero]").evaluate((node) => node.paused);
+        check(name, "film-switch-keeps-hero-paused", heroPausedBeforeSwitch, "Selecting a film restarted the paused hero video.");
+      } else {
+        const keyboardCard = page.locator('[data-film-select="01-tour"]');
+        await keyboardCard.focus();
+        await page.keyboard.press("Enter");
+        check(name, "keyboard-selection", await keyboardCard.getAttribute("aria-pressed") === "true", "Enter did not activate a focused film selection button.");
+        await checkFilmControls(page, name, base, data, "01-tour", false, false);
+        for (const id of VIDEO_IDS.slice(1)) await checkFilmControls(page, name, base, data, id, false);
+        const deepUrl = new URL(base);
+        deepUrl.searchParams.set("film", "02-website");
+        deepUrl.searchParams.set("t", "3.25");
+        deepUrl.hash = "films";
+        await gotoWithRetry(page, deepUrl.href);
+        await page.waitForFunction(() => document.querySelector('[data-film-select="02-website"]')?.getAttribute("aria-pressed") === "true", null, { timeout: 8_000 });
+        const opened = new URL(page.url());
+        check(name, "finite-time-deep-link", opened.searchParams.get("film") === "02-website" && Number.isFinite(Number(opened.searchParams.get("t"))) && opened.hash === "#films",
+          "Film deep-link selection or finite time was not applied.");
+        const deepPlayback = await page.locator("[data-film-player] > video[data-film-video]").evaluate((node) => ({ paused: node.paused, error: node.error?.code ?? null }));
+        check(name, "deep-link-paused-02-website", deepPlayback.paused || deepPlayback.error !== null, "Unclicked deep link unexpectedly kept a film playing.");
+      }
+
+      for (const id of ["01-tour", "02-website", "04-tutorial", "03-trailer"]) {
+        await page.locator(`[data-film-select="${id}"]`).click();
+      }
+      const finalSelection = await page.evaluate(() => [...document.querySelectorAll("[data-film-select]")].filter((node) => node.getAttribute("aria-pressed") === "true").map((node) => node.getAttribute("data-film-select")));
+      check(name, "rapid-switch-final-state", finalSelection.length === 1 && finalSelection[0] === "03-trailer", "Rapid film switching left a stale or mismatched selection.");
+      check(name, "trailer-no-stale-chapters", await page.locator("[data-film-chapters] [data-film-chapter]").count() === 0,
+        "Trailer selection retained chapter buttons from an earlier film.");
+      const storageState = await page.evaluate(() => ({
+        keys: Array.from({ length: localStorage.length }, (_, index) => localStorage.key(index)).filter(Boolean),
+        preferences: window.shadowPrivacy?.preferences,
+      }));
+      check(name, "storage-choice-respected", storageState.keys.every((key) => key === "shadowplayer-consent") && storageState.preferences === false,
+        "Film interaction wrote optional preferences after the synthetic reject choice.");
+      await page.locator("[data-film-close]").click();
+      check(name, "close-clears-player", await page.locator("[data-film-player]").isHidden() && await page.locator("[data-film-select][aria-pressed='true']").count() === 0,
+        "Closing the player left it visible or retained a selected card.");
+      check(name, "page-script-errors", pageErrors.length === 0, `Page raised ${pageErrors.length} uncaught script error(s).`);
+      const summary = results.filter((entry) => entry.engine === name);
+      console.log(`${name}: ${summary.filter((entry) => entry.passed).length}/${summary.length} checks; ${mediaRequests.length} video request(s) observed.`);
+    } catch (error) { check(name, "engine-run", false, error.message); }
+    finally { await context.close(); }
+  } finally { await browser.close(); }
+}
+
+function markdownSummary(mode, base) {
+  const lines = [
+    "## Film player browser QA",
+    "",
+    `Mode: ${mode}. Origin: ${new URL(base).origin}. Video responses are capped to ${MEDIA_RANGE_LIMIT} bytes per request in the Chrome decode run; non-Chrome media requests are intentionally blocked to verify graceful fallback.`,
+    "",
+    "| Engine | Passed | Failed |",
+    "| --- | ---: | ---: |",
+  ];
+  const engines = [...new Set(results.map((entry) => entry.engine))];
+  for (const engine of engines) {
+    const selected = results.filter((entry) => entry.engine === engine);
+    lines.push(`| ${engine} | ${selected.filter((entry) => entry.passed).length} | ${selected.filter((entry) => !entry.passed).length} |`);
+  }
+  lines.push("", `Overall: ${failures.length ? `FAIL (${failures.length} issue(s))` : "PASS"}. Elapsed: ${Math.round((Date.now() - startedAt) / 1000)} seconds.`, "");
+  if (failures.length) {
+    lines.push("### Failures", "", "| Engine | Check | Detail |", "| --- | --- | --- |");
+    for (const failure of failures.slice(0, 60)) lines.push(`| ${failure.engine} | ${failure.category} | ${failure.detail.replace(/\|/g, "\\|")} |`);
+    if (failures.length > 60) lines.push("", `${failures.length - 60} additional failures omitted.`);
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+async function main() {
+  const mode = process.argv[2];
+  if ((mode !== "preview" && mode !== "published") || process.argv.length !== 3) {
+    console.error("Usage: node check-films.mjs preview|published");
+    process.exitCode = 2;
+    return;
+  }
+  let server;
+  let base = FIXED_PUBLISHED_BASE;
+  try {
+    if (mode === "preview") {
+      const local = await startPreviewServer();
+      server = local.server;
+      base = local.base;
+    }
+    const data = await loadManifest(base);
+    const engines = mode === "preview"
+      ? [{ name: "Google Chrome", launcher: chromium, channel: "chrome" }]
+      : [
+        { name: "Chromium", launcher: chromium, channel: null },
+        { name: "Firefox", launcher: firefox, channel: null },
+        { name: "WebKit", launcher: webkit, channel: null },
+        { name: "Google Chrome", launcher: chromium, channel: "chrome" },
+      ];
+    for (const engine of engines) await checkEngine(engine.name, engine.launcher, engine.channel, base, data);
+  } catch (error) {
+    check("setup", "manifest-or-server", false, error.message);
+  } finally {
+    if (server) {
+      await new Promise((resolve) => {
+        server.close(resolve);
+        if (typeof server.closeAllConnections === "function") server.closeAllConnections();
+      });
+    }
+  }
+  const summary = markdownSummary(mode, base);
+  console.log(summary);
+  if (process.env.GITHUB_STEP_SUMMARY) await appendFile(process.env.GITHUB_STEP_SUMMARY, summary, "utf8");
+  if (failures.length) process.exitCode = 1;
+}
+
+await main();

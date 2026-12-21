@@ -1,0 +1,331 @@
+{
+  "version": 1,
+  "fps": 60,
+  "modifiedBy": "OpenAI-Codex",
+  "verifiedBy": "OpenAI-Codex_candidate_quality_review",
+  "sourceCommit": "216723681cdbf3b8ff7a19887322e1311a698b32",
+  "videos": [
+    {
+      "id": "01-tour",
+      "title": "ShadowPlayer Project Tour",
+      "src": "01-tour/shadowplayer_01_project-tour_v1.mp4",
+      "poster": "01-tour/poster.webp",
+      "vtt": "01-tour/shadowplayer_01_project-tour_v1.vtt",
+      "chapters": "01-tour/chapters.json",
+      "webm": null,
+      "width": 1920,
+      "height": 1080,
+      "fps": 60,
+      "duration": 86.2,
+      "frames": 5172,
+      "bytes": 8841061,
+      "sha256": "af3615a9c1c66888fda91a32b06cb348b7f9dcfe849a4e44433ddc1801a412f3",
+      "webmBytes": null,
+      "webmSha256": null
+    },
+    {
+      "id": "02-website",
+      "title": "A guided path through ShadowPlayer",
+      "src": "02-website/shadowplayer_02_website-walkthrough_v1.mp4",
+      "poster": "02-website/poster.webp",
+      "vtt": "02-website/shadowplayer_02_website-walkthrough_v1.vtt",
+      "chapters": "02-website/chapters.json",
+      "webm": null,
+      "width": 1920,
+      "height": 1080,
+      "fps": 60,
+      "duration": 105.216667,
+      "frames": 6313,
+      "bytes": 38596551,
+      "sha256": "c3c26ff1007707a006868dbe5e99ec35eeb89810d0b566f2fe8f32e1edae51fd",
+      "webmBytes": null,
+      "webmSha256": null
+    },
+    {
+      "id": "03-trailer",
+      "title": "ShadowPlayer — Windows Beta Trailer",
+      "src": "03-trailer/shadowplayer_03_app-trailer_v1.mp4",
+      "poster": "03-trailer/poster.webp",
+      "vtt": "03-trailer/shadowplayer_03_app-trailer_v1.vtt",
+      "chapters": null,
+      "webm": null,
+      "width": 1920,
+      "height": 1080,
+      "fps": 60,
+      "duration": 36.0,
+      "frames": 2160,
+      "bytes": 2934742,
+      "sha256": "069d327b3ab880223344c7f2cde955506cd0f3daa9727c1380fc82758285a60a",
+      "webmBytes": null,
+      "webmSha256": null
+    },
+    {
+      "id": "04-tutorial",
+      "title": "ShadowPlayer 1.0.0 Public Beta tutorial",
+      "src": "04-tutorial/shadowplayer_04_app-tutorial_v1.mp4",
+      "poster": "04-tutorial/poster.webp",
+      "vtt": "04-tutorial/shadowplayer_04_app-tutorial_v1.vtt",
+      "chapters": "04-tutorial/chapters.json",
+      "webm": null,
+      "width": 1920,
+      "height": 1080,
+      "fps": 60,
+      "duration": 209.066667,
+      "frames": 12544,
+      "bytes": 18736723,
+      "sha256": "e2ae5720cc46763a80f9225d5c833128c6eaaa705ffaa08feeb3c723aea919c1",
+      "webmBytes": null,
+      "webmSha256": null
+    },
+    {
+      "id": "05-hero",
+      "title": "ShadowPlayer Hero Loop",
+      "src": "05-hero/shadowplayer_05_hero-loop_v1.mp4",
+      "poster": "05-hero/shadowplayer_05_hero-poster.webp",
+      "vtt": null,
+      "chapters": null,
+      "webm": "05-hero/shadowplayer_05_hero-loop_v1.webm",
+      "width": 1920,
+      "height": 1080,
+      "fps": 60,
+      "duration": 12.0,
+      "frames": 720,
+      "bytes": 4597963,
+      "sha256": "5cb227d7b3f5251f85a0472946ea4b1be0ba2670866f1531457eb78e90ea8ebb",
+      "webmBytes": 3358598,
+      "webmSha256": "31a0a49ea1e31fb3d958732a6e3af1e80678bf09aef4c88f8334ec64623454b6"
+    }
+  ],
+  "files": {
+    "01-tour/shadowplayer_01_project-tour_v1.mp4": {
+      "bytes": 8841061,
+      "sha256": "af3615a9c1c66888fda91a32b06cb348b7f9dcfe849a4e44433ddc1801a412f3"
+    },
+    "01-tour/shadowplayer_01_project-tour_v1.vtt": {
+      "bytes": 1168,
+      "sha256": "c3a1de1b7f757f811a3db2672055ae243b65440e4dd707b9e4754eca294ab1b1"
+    },
+    "01-tour/poster.webp": {
+      "bytes": 29516,
+      "sha256": "ce88abee3469a4e8983e54919ca57fb3be1b7008d9e3eb168eccdbd51f633722"
+    },
+    "01-tour/chapters.json": {
+      "bytes": 471,
+      "sha256": "a5c1a82b078e01d0ba498b230f5d53ee611de4db09bf4a529121776cd49bca31"
+    },
+    "01-tour/thumbnails/01-one-move.webp": {
+      "bytes": 13314,
+      "sha256": "b33e2fb7f4204aa7384b006e53b96808de05ac8c3b4d49e40e4965a8a4647424"
+    },
+    "01-tour/thumbnails/02-signal-catch.webp": {
+      "bytes": 8966,
+      "sha256": "1e636c21db3ffb93fae0e0d4ab327f4805c15922b5259813c4cd0cddba84aef2"
+    },
+    "01-tour/thumbnails/03-imitation-preview.webp": {
+      "bytes": 8560,
+      "sha256": "9286dc3b1dac7db09392f587d4d9e44139b7c88fbd8a5a1dbf5baa8f0ad43b36"
+    },
+    "01-tour/thumbnails/04-learning-bundle.webp": {
+      "bytes": 14284,
+      "sha256": "192f4635a49f4703090549ea57fa631dc220d7c8a3a899f0914a6143b55a24f1"
+    },
+    "02-website/shadowplayer_02_website-walkthrough_v1.mp4": {
+      "bytes": 38596551,
+      "sha256": "c3c26ff1007707a006868dbe5e99ec35eeb89810d0b566f2fe8f32e1edae51fd"
+    },
+    "02-website/shadowplayer_02_website-walkthrough_v1.vtt": {
+      "bytes": 1776,
+      "sha256": "071441d339317a459d53a2c3056d740beee31af21afa5fb7a1a3a6aa3bf76290"
+    },
+    "02-website/poster.webp": {
+      "bytes": 62010,
+      "sha256": "61c831462ae27389411a8b5a74f7e6d7d12970eade834e73eaff7f8a31688ab5"
+    },
+    "02-website/chapters.json": {
+      "bytes": 587,
+      "sha256": "5739baad1aec6ff1133b0f9150626e00f254fcd5866a2b843aabb87450f4ecbd"
+    },
+    "02-website/thumbnails/01-home-overview.webp": {
+      "bytes": 25148,
+      "sha256": "e2f65e8823a0e7ad9aadf178b607d602d358dd56af68251372628a98744e6b68"
+    },
+    "02-website/thumbnails/02-app-home.webp": {
+      "bytes": 25302,
+      "sha256": "9707dbc2eb1c5cc89667ffd890d6e0a41649b7f4a03b134ef714b70c3e0e37d6"
+    },
+    "02-website/thumbnails/03-optional-ai-review.webp": {
+      "bytes": 20774,
+      "sha256": "b79c895d1dc1154b8a51527af441b6e31e37f125abeef855a51a2615b169708b"
+    },
+    "02-website/thumbnails/04-project-guide.webp": {
+      "bytes": 26430,
+      "sha256": "f8551302439fda81f414b1df21ca92793d8d23e15cb0d578444b46212bdf841a"
+    },
+    "02-website/thumbnails/05-api-reference.webp": {
+      "bytes": 28680,
+      "sha256": "4b223f0faea1690281f054e6695573f88760922749af20dbf5833eed42ad3567"
+    },
+    "03-trailer/shadowplayer_03_app-trailer_v1.mp4": {
+      "bytes": 2934742,
+      "sha256": "069d327b3ab880223344c7f2cde955506cd0f3daa9727c1380fc82758285a60a"
+    },
+    "03-trailer/shadowplayer_03_app-trailer_v1.vtt": {
+      "bytes": 909,
+      "sha256": "f77834fb696e3f674688064d7b9b0d33414437e61319bea4a0907d369e4df8a8"
+    },
+    "03-trailer/poster.webp": {
+      "bytes": 15622,
+      "sha256": "c93a45ab6854d581cdd3dfdf2e71663245511ce8b78bb7cada6a862cf927518c"
+    },
+    "04-tutorial/shadowplayer_04_app-tutorial_v1.mp4": {
+      "bytes": 18736723,
+      "sha256": "e2ae5720cc46763a80f9225d5c833128c6eaaa705ffaa08feeb3c723aea919c1"
+    },
+    "04-tutorial/shadowplayer_04_app-tutorial_v1.vtt": {
+      "bytes": 3295,
+      "sha256": "4597d7019cd0402bf6480b1bb92d19f0446b33b925cda61314af53c7001db0a3"
+    },
+    "04-tutorial/poster.webp": {
+      "bytes": 60190,
+      "sha256": "8033d940d79a14a0eb21595176ade8c4e95f523965d62b1ea36c55b62e7cca97"
+    },
+    "04-tutorial/chapters.json": {
+      "bytes": 843,
+      "sha256": "1ab3c5268c764a7ce74b1c7515573e4b016599c85ab3a8c778bb3d5fc5c8cd5c"
+    },
+    "04-tutorial/thumbnails/01-release-title.webp": {
+      "bytes": 29296,
+      "sha256": "740e61e19b0b8272bdd4391295e510821c17520c18582c08b3d41f1af41d8d17"
+    },
+    "04-tutorial/thumbnails/02-install-launch.webp": {
+      "bytes": 24750,
+      "sha256": "48cf5fb30619d0d6c680bc63a1e248a70487c18362b6548ba176f8665d1577b7"
+    },
+    "04-tutorial/thumbnails/03-close-private-windows.webp": {
+      "bytes": 36590,
+      "sha256": "4e0105567e474fd2ae2f9ab23ca08282626c6f4ba060a3e02efb93271b42bdbb"
+    },
+    "04-tutorial/thumbnails/04-open-signal-catch.webp": {
+      "bytes": 32188,
+      "sha256": "818cdec6e2ae79973898e6b3fca6beb1258eb87eccce461eccfd8c1f43877744"
+    },
+    "04-tutorial/thumbnails/05-imitate-start.webp": {
+      "bytes": 29066,
+      "sha256": "f528f3975436948384c2147377d0c72333dba1b2f67a9a14aee99345af42e670"
+    },
+    "04-tutorial/thumbnails/06-workspace-select.webp": {
+      "bytes": 38828,
+      "sha256": "a5172b657f321afb985730f51871d6b16639bf45fc4bc491e968df3f18971433"
+    },
+    "04-tutorial/thumbnails/07-ai-optional.webp": {
+      "bytes": 29106,
+      "sha256": "4af900d306f95971e6e9f4fcd4a29d6140f854e4ce4f01917bc82980f46061cb"
+    },
+    "05-hero/shadowplayer_05_hero-loop_v1.mp4": {
+      "bytes": 4597963,
+      "sha256": "5cb227d7b3f5251f85a0472946ea4b1be0ba2670866f1531457eb78e90ea8ebb"
+    },
+    "05-hero/shadowplayer_05_hero-loop_v1.webm": {
+      "bytes": 3358598,
+      "sha256": "31a0a49ea1e31fb3d958732a6e3af1e80678bf09aef4c88f8334ec64623454b6"
+    },
+    "05-hero/shadowplayer_05_hero-poster.webp": {
+      "bytes": 20284,
+      "sha256": "38d3993e1019a5d29b23146f135f7bb3c3cc522131a246ae90cf66f5482c93b7"
+    }
+  },
+  "sourceFiles": {
+    ".gitattributes": {
+      "bytes": 163,
+      "sha256": "dd59b4486629a3b925498ede687bdc9017d65b74fe85e6e5dd578452a5ede0cd"
+    },
+    "package.json": {
+      "bytes": 390,
+      "sha256": "a229735802032b5addb9d719a306138a37d32a6ace0514393d097e1efcc430c4"
+    },
+    "shared/kit.jsx": {
+      "bytes": 2068,
+      "sha256": "4afd704873f5fa33562c1aef8ec6a7a636751effa449b23cce7b7a47fa7ca6d7"
+    },
+    "01-tour/index.jsx": {
+      "bytes": 27951,
+      "sha256": "843a1bad7b4cd41dbcbdc726923a84bfd3d69717d6c6a911e6d952d1a8c2927e"
+    },
+    "01-tour/script.md": {
+      "bytes": 3102,
+      "sha256": "b18b4c35ebd4f26c0cf5954764a71bd76be8b7740ff7584220156974e3ddde73"
+    },
+    "01-tour/storyboard.json": {
+      "bytes": 4982,
+      "sha256": "526195d5f443b8342c77fdc7d59b52bf19bcb90ef515b26deb529914ba6197a3"
+    },
+    "02-website/index.jsx": {
+      "bytes": 8552,
+      "sha256": "f90f0910c5f5e49dd0f7349bd4358ab5939ee1aadbed26cdb75b87c5dcf6bd6e"
+    },
+    "02-website/script.md": {
+      "bytes": 4315,
+      "sha256": "780cb4a5b8169449563d64afb7a7b3ba7041e3c84d1126b91dae31184ef5c4b9"
+    },
+    "02-website/storyboard.json": {
+      "bytes": 8986,
+      "sha256": "614ece6dc9200b2dc32c6e5583d2148f595e1c56b2aa87972be12d2639cb23ba"
+    },
+    "02-website/captures.json": {
+      "bytes": 1805,
+      "sha256": "e71e023151e1dc9b4d7300bb07da6d2a570e88cada52349fa8db5b07be67be1d"
+    },
+    "03-trailer/index.jsx": {
+      "bytes": 21072,
+      "sha256": "0e7237e37c47322a55d33cb003f129a3f279be9b15dce41290f9f1ca4a2d858b"
+    },
+    "03-trailer/script.md": {
+      "bytes": 4108,
+      "sha256": "5751e3af3f22fa35fbe6195c7f5e6517e77aad0ae1b992f2b083489bb7a49712"
+    },
+    "03-trailer/storyboard.json": {
+      "bytes": 3866,
+      "sha256": "e647686cafed427811ed69b29715c1aa92610a788e3433b8f15a3d091f7e5c2b"
+    },
+    "04-tutorial/index.jsx": {
+      "bytes": 36607,
+      "sha256": "6af75a5841c8d7509c48f4c89cb223ffebee4ba670642db2e1a5f1f41c545565"
+    },
+    "04-tutorial/script.md": {
+      "bytes": 4800,
+      "sha256": "6853f6159a67c655575b1dca8b210e5cfa54d253890b41ce23a627730bc0d690"
+    },
+    "04-tutorial/storyboard.json": {
+      "bytes": 23262,
+      "sha256": "4e9a8e2f560825c37133aabf7209a670e9cd79c40f81547202b32bcecc738cc8"
+    },
+    "05-hero/index.jsx": {
+      "bytes": 5444,
+      "sha256": "e6c29f7b6944b0fe8973de93df2dd7290f0e0fb86f2c11309b36fb3fed0c6296"
+    },
+    "05-hero/script.md": {
+      "bytes": 1182,
+      "sha256": "5cca63e817accb4cd8df677dea951bda383adddeeabd1e91b9b4a725cab8aae9"
+    },
+    "05-hero/storyboard.json": {
+      "bytes": 420,
+      "sha256": "1e007c91b5d177aa3f598023940360e920c740c79beaef87fa030f58f1e86cd2"
+    },
+    "tools/guard.py": {
+      "bytes": 32146,
+      "sha256": "b3aa6f303148b8d7e55cb03631093edfcb376482154dd44c8b4eb30abc0d8d8e"
+    },
+    "tools/render.mjs": {
+      "bytes": 55136,
+      "sha256": "81f18a0294934c176240ef6452113e90affcbe9746e1e653857057419cd08bc1"
+    },
+    "tools/score.py": {
+      "bytes": 44265,
+      "sha256": "ef7b804809ebfa94f5b4508ddfa7ecf2560a6be2a011561fde8fa6c5a6210df4"
+    },
+    "tools/verify.py": {
+      "bytes": 79254,
+      "sha256": "1f122b9bac7b5e76b3ed9e64cfb9b450469902c8f481c33f6d2de3565a03d2d5"
+    }
+  }
+}

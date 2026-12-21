@@ -1,0 +1,27 @@
+[
+  {
+    "title": "Find your way",
+    "time": 0,
+    "thumbnail": "thumbnails/01-home-overview.webp"
+  },
+  {
+    "title": "Preview the workspaces",
+    "time": 26.133,
+    "thumbnail": "thumbnails/02-app-home.webp"
+  },
+  {
+    "title": "Inspect the optional tools",
+    "time": 50.317,
+    "thumbnail": "thumbnails/03-optional-ai-review.webp"
+  },
+  {
+    "title": "Read before you try",
+    "time": 69.267,
+    "thumbnail": "thumbnails/04-project-guide.webp"
+  },
+  {
+    "title": "Find the references",
+    "time": 86.267,
+    "thumbnail": "thumbnails/05-api-reference.webp"
+  }
+]

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- 2026-12-21 - Add a four-film library with controls and navigation in 18 Website languages, English captions, chapter previews and a silent hero loop with reduced-motion support. <!-- OpenAI-Codex_film44_docs -->
+
 - Hide the duplicate stage icon in lower-band previews while retaining the full-stage button, keyboard focus and separate playback control. <!-- OpenAI-Codex -->
 
 - Reserve separate source and cinema artwork bands across illustrated scenes. Fall back to the full source frame when the available space is insufficient. <!-- OpenAI-Codex -->

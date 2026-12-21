@@ -1,28 +1,32 @@
-# ShadowPlayer video production notes
+# ShadowPlayer film production
 
-This guide records the current film-source plan, output targets, and hosted-only production boundary. It is not a release announcement.
+The four-film player is integrated in the Website source at [#films](https://kingsleyhk0323.github.io/ShadowPlayer/#films). Its titles, controls, and navigation are translated in all 18 Website locales. Narration and WebVTT captions are English. Selected-film URLs preserve the film ID, playback time in seconds, and locale.
 
-## Film map
+## Film lineup
 
-| ID | Film | Planned deliverables |
+| ID | Visual treatment | Audio, captions, and navigation |
 | --- | --- | --- |
-| 01-tour | Project tour | shadowplayer_01_project-tour_v1.mp4, poster, English narration and WebVTT captions, chapters and chapter thumbnails. |
-| 02-website | Website walkthrough | shadowplayer_02_website-walkthrough_v1.mp4, poster, English narration and WebVTT captions, chapters and chapter thumbnails. |
-| 03-trailer | Windows Beta trailer | shadowplayer_03_app-trailer_v1.mp4 and poster, English WebVTT captions, kinetic typography, and a separate original instrumental score; no voice-over. |
-| 04-tutorial | v1.0.0 Public Beta tutorial | shadowplayer_04_app-tutorial_v1.mp4, poster, English narration and WebVTT captions, chapters and chapter thumbnails. The illustration follows an acceptance guide and does not establish that the beta was released or passed acceptance. |
-| 05-hero | Hero loop | shadowplayer_05_hero-loop_v1.mp4 and .webm, plus a poster and a still-image reduced-motion fallback. Silent and text-free. |
+| 01-tour | Original frame-driven project animation. | English narration and WebVTT captions. Chapters include thumbnails. |
+| 02-website | Real Playwright captures of Website pages, with separately animated camera framing and transitions. | English narration and WebVTT captions. Chapters include thumbnails. |
+| 03-trailer | Independent kinetic typography and an original instrumental score. No voice-over. | English WebVTT captions. No chapter list. |
+| 04-tutorial | Illustrated guide to the released v1.0.0 Public Beta, not a capture of the Windows interface. Game compatibility needs separate testing. | English narration and WebVTT captions. Chapters include thumbnails. |
+| 05-hero | Separate silent, text-free homepage loop. | MP4 and WebM, a poster, and a reduced-motion fallback. No narration or captions. |
 
-The four planned entries in #films are films 01 through 04. The hero loop is a separate background treatment. All five source compositions target 1920 × 1080 at 60 fps. The existing 18-language interactive product tour remains a separate Website feature. Each film owns its own scene, script, and storyboard; shared/kit.jsx supplies presentation primitives and does not provide scenes to reuse across films.
+The four-title player contains films 01 through 04. The existing 18-language interactive Website tour remains separate.
 
-WebVTT captions are planned in English for films 01 through 04. Chapter markers and thumbnails are planned for 01, 02, and 04. Narration is planned only for 01, 02, and 04. Their beat budgets are minimum holds, not final runtime measurements; final frame counts depend on hosted voice duration and the configured buffers.
+## Production verification
 
-## Hosted production and review
+The [GitHub Actions production run](https://github.com/KingsleyHK0323/ShadowPlayer/actions/runs/50815408039) built from source commit 216723681cdbf3b8ff7a19887322e1311a698b32. All seven production jobs passed, including 56 tests and all five film checks. The run generated the final manifest and QA report. These results apply to that production source revision.
 
-The current film-production workflow source is [.github/workflows/film-production.yml](../.github/workflows/film-production.yml). It is configured to run only on a push to the public KingsleyHK0323/ShadowPlayer repository, the Website branch, with [film-build] in the commit message. Its jobs use GitHub-hosted Ubuntu runners, render five separate film jobs, verify each output, aggregate the results, and upload a review artifact. The workflow grants read-only repository contents permission and does not create commits, tags, releases, or a deployment.
+Playwright captured the actual Website stills used by 02-website. Camera moves and transitions were added separately. This capture is production evidence for the film source and is not a browser acceptance result for the deployed film player.
 
-A push marked [film-build] is excluded from the normal Website Pages validation and deployment workflow. The film workflow is a hosted production path, not a website publishing path. A person must review the hosted artifact before any separate integration or publication.
+## Pages publication handoff
 
-Use free GitHub-hosted production and QA only. Do not run rendering, narration synthesis, or film QA locally. No successful hosted run or review artifact is recorded in this handoff. The current source snapshot has no final MP4/WebM deliverables or generated manifest; no production or publication result is claimed.
+The film-production workflow uploads a review artifact and does not publish it. A separate Website commit integrates the reviewed media and generated manifest. The Website Pages workflow verifies the manifest production SHA as an ancestor of the Website deployment SHA and checks the published artifact hashes. Keep the production source SHA and deployment SHA separate.
+
+The Website Pages workflow has a hosted preview check for the packaged player. A separate post-deployment Playwright check is gated by the browser-check commit marker. The film-production run does not establish a Pages deployment SHA or a post-deployment browser result.
+
+Keep film production and QA on GitHub-hosted runners. Do not render, synthesize narration, or run film checks locally.
 
 ## Licenses
 

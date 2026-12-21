@@ -24,14 +24,14 @@ jobs:
       ${{ !(github.event_name == 'push' &&
       contains(github.event.head_commit.message, '[film-build]')) }}
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 30
     outputs:
       site_ready: ${{ steps.site.outputs.ready }}
     steps:
       - name: Check out website
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          ref: ${{ github.event_name == 'push' && 'Website' || github.ref }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -53,9 +53,164 @@ jobs:
           else
             git show --format= --check "$GITHUB_SHA"
           fi
-          if [[ -f videos/manifest.json ]]; then
-            python3 -B videos/tools/verify.py published videos
+          actual_head="$(git rev-parse --verify HEAD)"
+          if [[ "$actual_head" != "$GITHUB_SHA" ]]; then
+            echo "::error::The checkout does not match the workflow event commit."
+            exit 1
           fi
+
+      - name: Verify published film source provenance and artifacts
+        if: hashFiles('videos/manifest.json') != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path, PurePosixPath
+          import re
+          import subprocess
+          import sys
+
+          def fail(message):
+              print(f"Film provenance check failed: {message}", file=sys.stderr)
+              raise SystemExit(1)
+
+          def git_bytes(*args):
+              result = subprocess.run(
+                  ["git", *args],
+                  stdout=subprocess.PIPE,
+                  stderr=subprocess.DEVNULL,
+                  check=False,
+              )
+              if result.returncode != 0:
+                  fail("Git provenance lookup failed.")
+              return result.stdout
+
+          repo_root = Path.cwd().resolve(strict=True)
+          videos_root = repo_root / "videos"
+          manifest_path = videos_root / "manifest.json"
+          if videos_root.is_symlink() or not videos_root.is_dir() or manifest_path.is_symlink() or not manifest_path.is_file():
+              fail("The published manifest path is not a regular checkout file.")
+          try:
+              manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+          except (OSError, UnicodeError, json.JSONDecodeError):
+              fail("The published manifest could not be read as UTF-8 JSON.")
+          if not isinstance(manifest, dict):
+              fail("The published manifest root is invalid.")
+          source_commit = manifest.get("sourceCommit")
+          if not isinstance(source_commit, str) or re.fullmatch(r"[0-9a-f]{40}", source_commit) is None:
+              fail("The production source commit is not a lowercase full commit id.")
+          event_sha = os.environ.get("GITHUB_SHA", "")
+          if re.fullmatch(r"[0-9a-f]{40}", event_sha) is None:
+              fail("The deployment event commit is invalid.")
+          actual_head = git_bytes("rev-parse", "--verify", "HEAD").decode("ascii", "strict").strip()
+          if actual_head != event_sha:
+              fail("The checkout differs from the deployment event commit.")
+          resolved_source = git_bytes("rev-parse", "--verify", f"{source_commit}^{{commit}}").decode("ascii", "strict").strip()
+          if resolved_source != source_commit:
+              fail("The production source commit did not resolve exactly.")
+          ancestry = subprocess.run(
+              ["git", "merge-base", "--is-ancestor", source_commit, actual_head],
+              stdout=subprocess.DEVNULL,
+              stderr=subprocess.DEVNULL,
+              check=False,
+          )
+          if ancestry.returncode != 0:
+              fail("The production source commit is not an ancestor of the deployment commit.")
+          subject = git_bytes("show", "-s", "--format=%s", source_commit).decode("utf-8", "replace").rstrip("\r\n")
+          if "[film-build]" not in subject:
+              fail("The production source commit lacks the film-build marker.")
+          expected_source_paths = {
+              ".gitattributes",
+              "package.json",
+              "shared/kit.jsx",
+              "01-tour/index.jsx",
+              "01-tour/script.md",
+              "01-tour/storyboard.json",
+              "02-website/index.jsx",
+              "02-website/script.md",
+              "02-website/storyboard.json",
+              "02-website/captures.json",
+              "03-trailer/index.jsx",
+              "03-trailer/script.md",
+              "03-trailer/storyboard.json",
+              "04-tutorial/index.jsx",
+              "04-tutorial/script.md",
+              "04-tutorial/storyboard.json",
+              "05-hero/index.jsx",
+              "05-hero/script.md",
+              "05-hero/storyboard.json",
+              "tools/guard.py",
+              "tools/render.mjs",
+              "tools/score.py",
+              "tools/verify.py",
+          }
+          source_files = manifest.get("sourceFiles")
+          if not isinstance(source_files, dict) or set(source_files) != expected_source_paths:
+              fail("The manifest source file inventory has an unexpected shape.")
+          for relative, record in source_files.items():
+              if (
+                  not isinstance(relative, str)
+                  or not relative
+                  or not relative.isascii()
+                  or "\\" in relative
+                  or "\x00" in relative
+                  or ":" in relative
+                  or any(ord(char) < 32 or ord(char) == 127 for char in relative)
+                  or relative.startswith("/")
+                  or PurePosixPath(relative).as_posix() != relative
+                  or any(part in ("", ".", "..", ".git") for part in relative.split("/"))
+              ):
+                  fail("The manifest contains an unsafe source path.")
+              if not isinstance(record, dict) or set(record) != {"bytes", "sha256"}:
+                  fail("A manifest source record has an unexpected shape.")
+              expected_size = record.get("bytes")
+              expected_digest = record.get("sha256")
+              if type(expected_size) is not int or expected_size < 0:
+                  fail("A manifest source size is invalid.")
+              if not isinstance(expected_digest, str) or re.fullmatch(r"[0-9a-f]{64}", expected_digest) is None:
+                  fail("A manifest source digest is invalid.")
+              current_path = videos_root.joinpath(*relative.split("/"))
+              cursor = videos_root
+              for part in relative.split("/"):
+                  cursor = cursor / part
+                  if cursor.is_symlink():
+                      fail("A manifest source path contains a symbolic link.")
+              try:
+                  resolved_path = current_path.resolve(strict=True)
+                  resolved_path.relative_to(videos_root)
+              except (OSError, ValueError):
+                  fail("A manifest source path is missing or escapes the video tree.")
+              if not resolved_path.is_file():
+                  fail("A manifest source path is not a regular file.")
+              try:
+                  current_bytes = resolved_path.read_bytes()
+              except OSError:
+                  fail("A manifest source file could not be read.")
+              committed_bytes = git_bytes("cat-file", "blob", f"{source_commit}:videos/{relative}")
+              if (
+                  len(committed_bytes) != expected_size
+                  or hashlib.sha256(committed_bytes).hexdigest() != expected_digest
+                  or current_bytes != committed_bytes
+                  or len(current_bytes) != expected_size
+                  or hashlib.sha256(current_bytes).hexdigest() != expected_digest
+              ):
+                  fail("A source file differs from its production commit or manifest record.")
+
+          print(f"Verified production video source commit: {source_commit}")
+          print(f"Verified deployment checkout commit: {actual_head}")
+          verify_env = os.environ.copy()
+          verify_env["GITHUB_SHA"] = source_commit
+          verification = subprocess.run(
+              [sys.executable, "-B", "videos/tools/verify.py", "published", "videos"],
+              env=verify_env,
+              check=False,
+          )
+          if verification.returncode != 0:
+              raise SystemExit(verification.returncode if verification.returncode > 0 else 1)
+          PY
 
       - name: Inspect static website
         id: site
@@ -73,8 +228,52 @@ jobs:
               echo "::error::The website contains a symbolic link."
               exit 1
             fi
+            if [[ -f videos/manifest.json ]]; then
+              echo "films=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "films=false" >> "$GITHUB_OUTPUT"
+            fi
             echo "ready=true" >> "$GITHUB_OUTPUT"
           fi
+
+      - name: Run existing JavaScript regressions
+        if: steps.site.outputs.ready == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          tests=(tests/*.mjs)
+          if (( ${#tests[@]} == 0 )); then
+            echo "No JavaScript regression files were found." >&2
+            exit 1
+          fi
+          for test_file in "${tests[@]}"; do
+            node "$test_file"
+          done
+
+      - name: Install pinned Playwright in runner temporary storage
+        if: steps.site.outputs.ready == 'true' && steps.site.outputs.films == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          check_dir="$RUNNER_TEMP/shadowplayer-film-preview-check"
+          if [[ -e "$check_dir" || -L "$check_dir" ]]; then
+            echo "The isolated film preview directory already exists." >&2
+            exit 1
+          fi
+          mkdir -m 700 "$check_dir"
+          cp .github/playwright/package.json .github/playwright/check-films.mjs "$check_dir/"
+          npm install --prefix "$check_dir" --no-save --no-package-lock --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org --cache "$RUNNER_TEMP/shadowplayer-film-preview-npm-cache"
+          command -v google-chrome >/dev/null
+          google-chrome --version | sed -n '1p'
+
+      - name: Verify the packaged film UI in hosted Chrome
+        if: steps.site.outputs.ready == 'true' && steps.site.outputs.films == 'true'
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          node "$RUNNER_TEMP/shadowplayer-film-preview-check/check-films.mjs" preview
 
       - name: Configure GitHub Pages
         if: github.event_name == 'push' && steps.site.outputs.ready == 'true'
@@ -154,3 +353,7 @@ jobs:
 
       - name: Check the deployed public site
         run: node .github/playwright/check-site.mjs
+
+      - name: Check the published film player and media
+        if: hashFiles('videos/manifest.json') != ''
+        run: node .github/playwright/check-films.mjs published

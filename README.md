@@ -12,6 +12,7 @@
     <a href="#overview">Overview</a> •
     <a href="#website-features">Website features</a> •
     <a href="#project-status">Project status</a> •
+    <a href="#film-library">Film library</a> •
     <a href="#local-preview">Local preview</a> •
     <a href="#deployment">Deployment</a> •
     <a href="#licenses">Licenses</a>
@@ -108,6 +109,16 @@ Previews use a restricted same-origin sandbox without scripts or forms. Playback
 | [Learning data preview](app-ui/learning-data.html) | Browse multiple sample roots with an adjustable tree pane, edit JSON/JSONL, recover deleted examples, and preview the ZIP plus separate log JSON without file access |
 | [Feature walkthroughs](features/) | Seventeen individually addressable demonstrations with dedicated links back to their matching app-preview screen |
 
+## Film library
+
+The four-film player is integrated in the Website source at [#films](https://kingsleyhk0323.github.io/ShadowPlayer/#films). Player titles, controls, and navigation are translated in all 18 Website locales. Narration and WebVTT captions are English. Selected-film links preserve the film ID, playback time in seconds, and locale.
+
+The project tour uses original frame-driven animation. The Website walkthrough uses real Playwright captures of Website pages with separate camera and transition animation. The Windows Beta trailer pairs kinetic typography with an original score and has no voice-over. The app tutorial is an illustrated guide to the [v1.0.0 Public Beta](https://github.com/KingsleyHK0323/ShadowPlayer/releases/tag/v1.0.0). Game compatibility needs separate testing. Films 01, 02, and 04 include English narration and chapters with thumbnails. All four player films include English WebVTT captions. The separate silent, text-free hero loop supports MP4 and WebM with a poster and reduced-motion fallback. The existing 18-language interactive product tour remains separate.
+
+The GitHub-hosted production run for source commit 216723681cdbf3b8ff7a19887322e1311a698b32 [passed all seven jobs](https://github.com/KingsleyHK0323/ShadowPlayer/actions/runs/50815408039), including 56 tests and all five film checks. It generated the final manifest and QA report. See [film production and publication notes](videos/README.md) for the separate Pages handoff.
+
+<!-- OpenAI-Codex_film44_docs -->
+
 ## Languages
 
 English is the default source, and the site includes translated catalogs for all 17 additional locales: `zh-Hant`, `zh-Hans`, `ja`, `ko`, `fr`, `de`, `es`, `pt-BR`, `it`, `ru`, `pl`, `tr`, `ar`, `hi`, `id`, `th`, and `vi`. All six app-preview screens and the 17 feature walkthroughs use the same language picker. Internal links receive the selected `?lang=` value as soon as a language is selected and immediately before navigation, so cross-page language retention does not depend on optional preference storage. Persistent locale storage remains opt-in. A locale without an available translated catalog falls back to English and announces that fallback. Arabic uses right-to-left layout while keeping game-scene coordinates left-to-right.
@@ -143,6 +154,8 @@ The [legal and privacy page](legal.html) contains eight Website policy sections 
 ## Deployment
 
 The [Website Pages workflow](.github/workflows/website-pages.yml) runs checks on pull requests and pushes to `Website`. On a push, it packages and deploys the repository root to GitHub Pages when the root `index.html` exists and the tree contains no symbolic links. A pull request runs validation without deploying.
+
+The film production SHA and later Pages deployment SHA are tracked separately. See [film production and publication notes](videos/README.md) for the verified handoff.
 
 ## Search metadata and offline checks
 

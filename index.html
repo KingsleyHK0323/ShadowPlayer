@@ -84,6 +84,7 @@
 <script type="application/ld+json" id="shadowplayer-seo">{"@context":"https://schema.org","@graph":[{"@type":"WebSite","@id":"https://kingsleyhk0323.github.io/ShadowPlayer/#website","name":"ShadowPlayer","url":"https://kingsleyhk0323.github.io/ShadowPlayer/","inLanguage":"en"},{"@type":"WebPage","@id":"https://kingsleyhk0323.github.io/ShadowPlayer/","url":"https://kingsleyhk0323.github.io/ShadowPlayer/","name":"ShadowPlayer: Player-Led Gameplay Learning & AI","description":"Explore ShadowPlayer’s goal of learning from player demonstrations with optional AI. Prototypes remain early, with no verified app, live model, or game support.","inLanguage":"en","isPartOf":{"@id":"https://kingsleyhk0323.github.io/ShadowPlayer/#website"}}]}</script>
 <!-- Modified by: OpenAI-Codex -->
   <link rel="stylesheet" href="assets/tour.css?v=20261215-19">
+  <link rel="stylesheet" href="assets/films.css?v=20261221-1"> <!-- OpenAI-Codex_website01 -->
   <script type="module" src="assets/tour.js?v=20261215-18"></script> <!-- OpenAI-Codex -->
 </head>
 <body data-locale-flow>
@@ -112,7 +113,11 @@
   </header>
 
   <main id="top" tabindex="-1">
-    <section class="hero hero--statement bg-horizon" data-enter style="--h: 1; --hm: 1" aria-labelledby="hero-h">
+    <section class="hero hero--statement hero--film" data-enter style="--h: 1; --hm: 1" aria-labelledby="hero-h">
+      <div class="film-hero-media" aria-hidden="true">
+        <video data-film-hero muted loop playsinline preload="none" poster="videos/05-hero/shadowplayer_05_hero-poster.webp"></video>
+        <div class="film-hero-shade"></div>
+      </div>
       <div class="wrap">
         <div class="hero-text hero__in">
           <div>
@@ -121,7 +126,7 @@
             <div class="btn-row">
               <a class="btn btn--primary" href="#route-demo">Train your shadow</a>
               <button type="button" class="tour-entry" data-tour-start hidden>Watch tour</button>
-              <a class="btn btn--secondary" href="guide.html">Read the project guide</a>
+              <a class="btn btn--secondary" href="#films" data-film-jump><span data-film-copy="sectionTitle">Watch films</span></a>
             </div>
           </div>
           <dl class="hero__facts">
@@ -130,6 +135,77 @@
             <div><dt>Integration</dt><dd>Host-worker health-check prototype</dd></div>
             <div><dt>Application</dt><dd>Prototype; not packaged</dd></div>
           </dl>
+        </div>
+      </div>
+      <button class="film-hero-toggle" type="button" data-film-hero-toggle aria-pressed="false" hidden>
+        <span class="film-toggle-icon" data-film-hero-icon aria-hidden="true"></span>
+        <span data-film-copy="heroPlay">Play hero film</span>
+      </button>
+    </section>
+
+    <section class="section film-library" id="films" data-film-library aria-labelledby="films-title">
+      <div class="wrap">
+        <header class="section-head">
+          <h2 id="films-title" data-film-copy="sectionTitle">Watch films</h2>
+          <p data-film-copy="sectionIntro">Four films. One shared player.</p>
+        </header>
+        <div class="film-grid" role="group" aria-labelledby="films-title">
+          <button class="film-card" type="button" data-film-select="01-tour" aria-pressed="false">
+            <span class="film-card-poster"><img data-film-poster="01-tour" alt="" loading="lazy" decoding="async"></span>
+            <span class="film-card-copy"><strong data-film-copy="title01">Project tour</strong><span data-film-duration="01-tour" hidden>Runtime —:—</span></span>
+          </button>
+          <button class="film-card" type="button" data-film-select="02-website" aria-pressed="false">
+            <span class="film-card-poster"><img data-film-poster="02-website" alt="" loading="lazy" decoding="async"></span>
+            <span class="film-card-copy"><strong data-film-copy="title02">Website walkthrough</strong><span data-film-duration="02-website" hidden>Runtime —:—</span></span>
+          </button>
+          <button class="film-card" type="button" data-film-select="03-trailer" aria-pressed="false">
+            <span class="film-card-poster"><img data-film-poster="03-trailer" alt="" loading="lazy" decoding="async"></span>
+            <span class="film-card-copy"><strong data-film-copy="title03">Windows Beta trailer</strong><span data-film-duration="03-trailer" hidden>Runtime —:—</span></span>
+          </button>
+          <button class="film-card" type="button" data-film-select="04-tutorial" aria-pressed="false">
+            <span class="film-card-poster"><img data-film-poster="04-tutorial" alt="" loading="lazy" decoding="async"></span>
+            <span class="film-card-copy"><strong data-film-copy="title04">App tutorial</strong><span data-film-duration="04-tutorial" hidden>Runtime —:—</span></span>
+          </button>
+        </div>
+
+        <div class="film-library-status">
+          <p data-film-status role="status" aria-live="polite" aria-atomic="true"></p>
+          <button class="btn btn--secondary film-retry" type="button" data-film-retry data-film-copy="retry" hidden>Retry</button>
+        </div>
+
+        <div class="film-player" data-film-player hidden aria-labelledby="film-player-title">
+          <header class="film-player-heading">
+            <div>
+              <h3 id="film-player-title" data-film-player-title>Film player</h3>
+              <p data-film-language-note data-film-copy="englishAudioCaptions">Audio and captions: English.</p>
+            </div>
+            <button class="btn btn--secondary film-close" type="button" data-film-close aria-label="Close player"><span data-film-copy="closePlayer">Close player</span></button>
+          </header>
+          <video class="film-video" data-film-video controls playsinline preload="none" aria-label="Film player">
+            <source data-film-webm type="video/webm">
+            <source data-film-mp4 type="video/mp4">
+            <track data-film-track kind="subtitles" srclang="en" label="English" default>
+          </video>
+          <div class="film-player-tools">
+            <label class="film-speed-label">
+              <span data-film-copy="speedLabel">Playback speed</span>
+              <select data-film-rate aria-label="Playback speed">
+                <option value="0.75">0.75×</option>
+                <option value="1" selected>1×</option>
+                <option value="1.25">1.25×</option>
+                <option value="1.5">1.5×</option>
+                <option value="2">2×</option>
+              </select>
+            </label>
+            <div class="film-chapter-area" data-film-chapter-area hidden>
+              <h4 id="film-chapters-title" data-film-copy="chaptersLabel">Chapters</h4>
+              <div class="film-chapters" data-film-chapters aria-labelledby="film-chapters-title"></div>
+            </div>
+            <div class="film-downloads" data-film-downloads hidden>
+              <a class="btn btn--secondary" data-film-download="mp4" download><span data-film-copy="downloadMp4">Download MP4</span></a>
+              <a class="btn btn--secondary" data-film-download="vtt" download><span data-film-copy="downloadCaptions">Download English captions</span></a>
+            </div>
+          </div>
         </div>
       </div>
     </section>
@@ -321,5 +397,6 @@
   </footer>
 
   <script type="module" src="assets/i18n-boot.js?v=20261215-qa-2"></script>
+  <script type="module" src="assets/films.mjs?v=20261221-1"></script> <!-- OpenAI-Codex_website01 -->
 </body>
 </html>
