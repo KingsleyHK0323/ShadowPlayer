@@ -2044,9 +2044,9 @@ class LearningWorkspacePanel:
             for state in tuple(states):
                 self._close_state_now(state)
             self.refresh_tree(select_root=root)
-        self._set_status(language.text(
-            "Moved {0} item(s) to recoverable workspace trash; no data was permanently deleted."
-        ).format(len(trashed)))
+            self._set_status(language.text(
+                "Moved {0} item(s) to recoverable workspace trash; no data was permanently deleted."
+            ).format(len(trashed)))
         except (OSError, ValueError) as error:
             self._set_status(str(error))
 
@@ -2076,9 +2076,9 @@ class LearningWorkspacePanel:
                 target=Path(relative_paths[0]).as_posix(), count=len(relative_paths),
             )
             self.refresh_tree(select_root=root)
-        self._set_status(language.text(
-            "Restored {0}; no existing path was overwritten."
-        ).format(restored))
+            self._set_status(language.text(
+                "Restored {0}; no existing path was overwritten."
+            ).format(restored))
         except (OSError, ValueError) as error:
             self._set_status(str(error))
 

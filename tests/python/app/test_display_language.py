@@ -384,8 +384,10 @@ class DisplayLanguageUiAdapterTests(unittest.TestCase):
         self.assertIn("binding.mirror.set(visible)", source)
         self.assertIn('widget.configure(textvariable=binding.mirror)', source)
         self.assertNotIn("root.setvar(", source)
-        self.assertIn("root.title()", source)
-        self.assertIn("root.title(visible_title)", source)
+        self.assertIn("window.title()", source)
+        self.assertIn("window.title(visible_title)", source)
+        self.assertIn("self._refresh_window_title(root, code)", source)
+        self.assertIn("self._refresh_window_title(widget, code)", source)
         self.assertIn("def refresh(self):", source)
         self.assertIn("if not table:", Path(language.__file__).read_text(encoding="utf-8"))
 

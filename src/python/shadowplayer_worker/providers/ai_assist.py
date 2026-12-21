@@ -761,6 +761,37 @@ class MultimodalClient:
         "required": ["suggestion"],
         "additionalProperties": False,
     }
+    OPENROUTER_SIGNAL_REVIEW_RESPONSE_FORMAT = {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "shadowplayer_signal_review",
+            "strict": True,
+            "schema": {
+                "type": "object",
+                "properties": {
+                    "suggestion": {
+                        "type": "object",
+                        "properties": {
+                            "action": {
+                                "type": "string",
+                                "enum": ["left", "stay", "right", "unknown"],
+                            },
+                            "reason": {
+                                "type": "string",
+                            },
+                            "confidence": {
+                                "type": "number",
+                            },
+                        },
+                        "required": ["action", "reason", "confidence"],
+                        "additionalProperties": False,
+                    },
+                },
+                "required": ["suggestion"],
+                "additionalProperties": False,
+            },
+        },
+    }
     TEXT_SYSTEM_PROMPT = (
         "Use only the supplied bounded numeric Signal Catch observation. No image, pixels, "
         "recognized text, OCR, UI events, or hidden game state are supplied. Do not claim "
@@ -1038,6 +1069,14 @@ class MultimodalClient:
             body["max_completion_tokens"] = 1200
         else:
             body["max_tokens"] = 1200
+        if (
+                self.config.provider == "openrouter"
+                and self.config.model == OPENROUTER_FREE_MODEL
+                and self.config.modality == "text"
+                and purpose == "signal_review"
+                and self.config.endpoint == PROVIDER_DEFAULTS["openrouter"][1]):
+            body["response_format"] = self.OPENROUTER_SIGNAL_REVIEW_RESPONSE_FORMAT
+            body["provider"] = {"require_parameters": True}
         return body
 
     def prepare_request(self, image_png: bytes | None, context: dict, *,

@@ -154,7 +154,7 @@ class MouseExampleCallbackTests(unittest.TestCase):
             visual_mouse_stop_button=buttons["Stop 0"],
             visual_mouse_right_button=buttons["Right"],
             visual_region_status=SimpleNamespace(set=Mock()),
-            visual_action_source_token=lambda: selected_source[0],
+            _visual_action_source_token=lambda: selected_source[0],
             _visual_enabled_sources=lambda: enabled_sources[0],
             _visual_scope_is_current=lambda: scope_current[0],
             _visual_scope_or_clear=lambda **_kwargs: True,

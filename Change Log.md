@@ -9,7 +9,8 @@
 ## 2026-12-21 — Workspace and Windows acceptance guidance (#35, #36, #40, #41)
 
 - Document the one-step mouse teaching example, shared mouse and touchpad choice, scrollable input settings, and fixed Apply and Cancel footer.
-- State the OpenRouter `openrouter/free` default, the unset model defaults for other providers, and the Signal Catch numeric review JSON contract.
+- Require the strict Signal Catch numeric-text `signal_review` JSON Schema and OpenRouter `require_parameters` routing only when the default official OpenRouter endpoint and `openrouter/free` are both selected. Unavailable free providers and invalid replies are not valid suggestions. The desktop app does not retry or switch its configured model, provider, or endpoint; service-side retry or rerouting is not ruled out.
+- Fix the workspace recovery status indentation that prevented workspace loading, and add regression coverage for the mouse callback fixture and display-language adapter. GitHub-hosted acceptance is not claimed.
 - Distinguish draft edits from saved workspace steps and describe the hosted synthetic Tk check and first-notice Cancel scope without claiming results.
 - Direct version-specific downloads to the `v1.0.0` release page and keep the `latest` page as a pointer that requires tag and title verification. <!-- OpenAI-Codex -->
 

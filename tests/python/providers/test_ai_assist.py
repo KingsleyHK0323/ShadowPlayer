@@ -15,6 +15,7 @@ sys.path.insert(0, str(_REPOSITORY_ROOT / "src" / "python"))
 # OpenAI-Codex
 
 from shadowplayer_worker.providers.ai_assist import (
+    ALLOWED_ACTIONS,
     ActionSuggestion,
     MultimodalClient as _MultimodalClient,
     ProviderConfig,
@@ -145,6 +146,41 @@ class ModelSelectionTests(unittest.TestCase):
         body = json.loads(prepared.body)
         self.assertEqual(prepared.model, "openrouter/free")
         self.assertEqual(body["model"], "openrouter/free")
+        self.assertEqual(body["provider"], {"require_parameters": True})
+        self.assertEqual(
+            body["response_format"],
+            {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "shadowplayer_signal_review",
+                    "strict": True,
+                    "schema": {
+                        "type": "object",
+                        "properties": {
+                            "suggestion": {
+                                "type": "object",
+                                "properties": {
+                                    "action": {
+                                        "type": "string",
+                                        "enum": ["left", "stay", "right", "unknown"],
+                                    },
+                                    "reason": {
+                                        "type": "string",
+                                    },
+                                    "confidence": {
+                                        "type": "number",
+                                    },
+                                },
+                                "required": ["action", "reason", "confidence"],
+                                "additionalProperties": False,
+                            },
+                        },
+                        "required": ["suggestion"],
+                        "additionalProperties": False,
+                    },
+                },
+            },
+        )
         self.assertEqual(prepared.context_json, '{"dx":12.5,"dy":7.0}')
         self.assertEqual(prepared.image_bytes, 0)
         self.assertEqual(
@@ -198,6 +234,124 @@ class ModelSelectionTests(unittest.TestCase):
         )
         transport.assert_not_called()
         local_transport.assert_not_called()
+
+    def test_openrouter_free_schema_is_limited_to_default_text_signal_review(self):
+        mode, endpoint = provider_defaults("openrouter")
+        free_model = default_model_selection("openrouter")
+        configurations = (
+            ProviderConfig(mode, endpoint, "manual-model", "offline-test-key",
+                           provider="openrouter", modality="text"),
+            ProviderConfig(mode, "https://example.invalid/v1/chat/completions",
+                           free_model, "offline-test-key", provider="openrouter",
+                           modality="text"),
+            ProviderConfig("cloud", provider_defaults("openai")[1], "manual-model",
+                           "offline-test-key", provider="openai", modality="text"),
+        )
+        for config in configurations:
+            with self.subTest(provider=config.provider, model=config.model,
+                              endpoint=config.endpoint):
+                prepared = MultimodalClient(config, Mock()).prepare_request(
+                    None, {"dx": 0, "dy": 0},
+                )
+                body = json.loads(prepared.body)
+                self.assertNotIn("response_format", body)
+                self.assertNotIn("provider", body)
+
+        if Image is None:
+            self.skipTest("Pillow is required for the existing synthetic PNG helper")
+        vision_client = MultimodalClient(
+            ProviderConfig(mode, endpoint, free_model, "offline-test-key",
+                           provider="openrouter", modality="vision"),
+            Mock(),
+        )
+        prepared_vision = vision_client.prepare_request(
+            png(), {}, purpose="signal_review",
+        )
+        self.assertNotIn("response_format", json.loads(prepared_vision.body))
+        prepared_scope = vision_client.prepare_request(
+            png(), {}, purpose="scope_reading",
+        )
+        self.assertNotIn("response_format", json.loads(prepared_scope.body))
+
+    def test_openrouter_free_mock_responses_remain_one_shot_and_review_gated(self):
+        mode, endpoint = provider_defaults("openrouter")
+        config = ProviderConfig(
+            mode, endpoint, default_model_selection("openrouter"), "offline-test-key",
+            provider="openrouter", modality="text",
+        )
+        context = {"dx": 0, "dy": 0}
+        cases = (
+            ({"action": "stay", "reason": "The horizontal positions match.",
+              "confidence": 0}, None, 0),
+            ({"action": "unknown", "reason": "The observation is unclear.",
+              "confidence": .95}, None, .95),
+            ({"action": "right", "reason": "The signal is to the right.",
+              "confidence": .95}, "right", .95),
+        )
+        for suggestion, expected_action, expected_confidence in cases:
+            with self.subTest(action=suggestion["action"],
+                              confidence=suggestion["confidence"]):
+                transport = Mock(return_value=FakeResponse(envelope({"suggestion": suggestion})))
+                client = MultimodalClient(config, transport)
+                prepared = client.prepare_request(None, context)
+                result = client.inspect(
+                    None, context, confirmed=True, prepared_request=prepared,
+                )
+                self.assertEqual(prepared.context_json, '{"dx":0.0,"dy":0.0}')
+                self.assertEqual(result.suggestion.action, expected_action)
+                self.assertEqual(result.suggestion.confidence, expected_confidence)
+                self.assertEqual(transport.call_args.args[0].data, prepared.body)
+                transport.assert_called_once()
+
+        vectors = ((-100.0, "left", -1), (0.0, "stay", 0), (100.0, "right", 1))
+        for dx, action, expected_integer in vectors:
+            with self.subTest(dx=dx, action=action):
+                vector_context = {"dx": dx, "dy": 60.0}
+                suggestion = {
+                    "action": action,
+                    "reason": "The signal position supports this direction.",
+                    "confidence": .95,
+                }
+                transport = Mock(return_value=FakeResponse(envelope({"suggestion": suggestion})))
+                client = MultimodalClient(config, transport)
+                prepared = client.prepare_request(None, vector_context)
+                result = client.inspect(
+                    None, vector_context, confirmed=True, prepared_request=prepared,
+                )
+                mapped_action = ALLOWED_ACTIONS[result.suggestion.action]
+                self.assertEqual(type(mapped_action), int)
+                self.assertEqual(mapped_action, expected_integer)
+                self.assertEqual(prepared.context_json, f'{{"dx":{dx},"dy":60.0}}')
+                transport.assert_called_once()
+
+        invalid_responses = (
+            b'{"choices":[',
+            json.dumps({
+                "choices": [{
+                    "finish_reason": "length",
+                    "message": {"content": json.dumps({"suggestion": {
+                        "action": "stay", "reason": "The positions match.",
+                        "confidence": .95,
+                    }})},
+                }],
+            }).encode("utf-8"),
+            envelope({"suggestion": {
+                "action": "stay", "reason": "   ", "confidence": .95,
+            }}),
+            envelope({"suggestion": {
+                "action": "stay", "reason": "The positions match.", "confidence": 1.1,
+            }}),
+        )
+        for raw in invalid_responses:
+            with self.subTest(response_prefix=raw[:20]):
+                transport = Mock(return_value=FakeResponse(raw))
+                client = MultimodalClient(config, transport)
+                prepared = client.prepare_request(None, context)
+                with self.assertRaises(ProviderError):
+                    client.inspect(
+                        None, context, confirmed=True, prepared_request=prepared,
+                    )
+                transport.assert_called_once()
 
     def test_local_client_defaults_to_production_metadata_verifier(self):
         config = ProviderConfig("local", PROVIDER_DEFAULTS["ollama_local"][1],
