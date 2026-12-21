@@ -50,6 +50,16 @@ class _PreviewResults:
         return self.items.pop(0)
 
 
+class _DigitStripPanel:
+    """Count frame invalidation callbacks without constructing a Tk widget."""
+
+    def __init__(self):
+        self.frame_changed_calls = 0
+
+    def frame_changed(self):
+        self.frame_changed_calls += 1
+
+
 class _Root:
     def __init__(self):
         self.next_id = 0
@@ -308,6 +318,7 @@ class _UIHarness:
         self.root = _Root()
         self.poll_loop = _PollLoop()
         self.preview_results = _PreviewResults()
+        self.digit_strip_panel = _DigitStripPanel()
         self.scene_opt_in = _Variable(True)
         self.scene_text = _Variable("")
         self.numeric_text = _Variable("previous numeric text")
@@ -384,6 +395,7 @@ class _UIHarness:
             "preview_results": self.preview_results,
             "preview_generation": 12,
             "preview_running": True,
+            "digit_strip_panel": self.digit_strip_panel,
             "active_page": "monitor",
             "visual_scope_generation": 7,
             "visual_scope_mode": "selected_window",
@@ -557,6 +569,7 @@ class SceneHistoryCallbackTests(unittest.TestCase):
             self.assertEqual(harness.state["visual_frame_id"], 11)
             self.assertEqual(harness.state["visual_frame_captured_at_ms"], 2000)
             self.assertEqual(previous_frame.close_calls, 1)
+            self.assertEqual(harness.digit_strip_panel.frame_changed_calls, 1)
             self.assertIs(harness.state["scene_history_session"][0], session)
             self.assertEqual(session.clear_calls, 0)
             self.assertEqual(harness.scene_text.get(), "")
@@ -598,6 +611,7 @@ class SceneHistoryCallbackTests(unittest.TestCase):
 
             harness.callbacks["poll_preview"](12)
 
+            self.assertEqual(harness.digit_strip_panel.frame_changed_calls, 1)
             self.assertIsNone(harness.state["scene_history_session"][0])
             self.assertIsNone(harness.state["scene_history_ticket"][0])
             self.assertEqual(harness.scene_text.get(), "")
@@ -830,3 +844,6 @@ class SceneHistoryCallbackTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# OpenAI-Codex_SourceCode04

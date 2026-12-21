@@ -363,6 +363,7 @@ class ScopeTests(unittest.TestCase):
         nodes = {node.name: node for node in ast.walk(main)
                  if isinstance(node, ast.FunctionDef)}
         callbacks = [nodes[name] for name in (
+            "cancel_digit_strip_selection", "invalidate_digit_strip",
             "begin", "finish", "retained_scope_snapshot",
             "retained_scope_snapshot_is_current", "retained_scope_source_is_current",
             "retained_scope_reauthorization_message", "clear_narrowed_scope_safely",
@@ -400,6 +401,9 @@ class ScopeTests(unittest.TestCase):
     narrow_gesture_snapshot = None
     fixed_crop_snapshot = None
     start = None
+    digit_strip_selection_mode = False
+    digit_strip_selection_snapshot = None
+    digit_strip_panel = None
     photo = FakePhoto()
     canvas = FakeCanvas()
     status = FakeStatus()
@@ -516,6 +520,7 @@ class ScopeTests(unittest.TestCase):
         namespace = {
             "ANALYSIS_SIZE": (4, 4),
             "SimpleNamespace": SimpleNamespace,
+            "tk": SimpleNamespace(TclError=RuntimeError),
             "selection": selection,
             "narrow_retained_scope_frame": narrow_retained_scope_frame,
             "authorized_source_is_current": lambda *_args: True,
@@ -6585,6 +6590,304 @@ class ScopeTests(unittest.TestCase):
         self.assertIn("clear_reading_baseline()", invalidate_reference)
 
 
+class DigitStripCallbackTests(unittest.TestCase):
+    def test_digit_region_callbacks_require_current_paused_scope(self):
+        import textwrap
+
+        from shadowplayer_worker.app.digit_strip_ui import DigitFrame
+
+        source_path = (
+            Path(__file__).resolve().parents[3]
+            / "src" / "python" / "shadowplayer_worker" / "app" / "scope_preview.py"
+        )
+        module = ast.parse(source_path.read_text(encoding="utf-8"))
+        main = next(node for node in module.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        nested = {node.name: node for node in ast.walk(main)
+                  if isinstance(node, ast.FunctionDef)}
+        callback_names = (
+            "current_reading_scope_key", "retained_scope_snapshot",
+            "retained_scope_snapshot_is_current", "retained_scope_source_is_current",
+            "current_digit_frame", "begin_digit_strip_selection",
+            "cancel_digit_strip_selection", "invalidate_digit_strip",
+            "begin", "drag", "finish",
+        )
+        callbacks = [nested[name] for name in callback_names]
+        nonlocals = sorted({
+            name for callback in callbacks for child in ast.walk(callback)
+            if isinstance(child, ast.Nonlocal) for name in child.names
+        })
+        declarations = "\n".join(f"    {name} = None" for name in nonlocals)
+        setup = """\
+    active_page = "monitor"
+    target = SimpleNamespace(
+        handle=55, pid=66, thread=77, title="Synthetic window", kind="window",
+        size=(200, 160), geometry=geometry,
+    )
+    frame = SimpleNamespace(size=(200, 160))
+    source_label = "Synthetic window"
+    source_rect = (0, 0, 200, 160)
+    source_size = (200, 160)
+    vision_masks = [(30, 30, 50, 50)]
+    visual_scope_generation = 3
+    visual_frame_id = 4
+    visual_frame_captured_at_ms = 125
+    visual_scope_mode = "selected_window"
+    visual_scope_display_geometry = geometry
+    frame_timestamp = "synthetic frame"
+    preview_running = False
+    photo = FakePhoto()
+    canvas = FakeCanvas()
+    digit_strip_panel = panel
+    digit_strip_selection_mode = False
+    digit_strip_selection_snapshot = None
+    region_selection_token = None
+    start = None
+    crop_mode = False
+    mask_mode = False
+    visual_region_mode = False
+    bar_measurement_mode = False
+    bar_selection_start = None
+    bar_selection_snapshot = None
+    bar_selection_generation = None
+    bar_selection_masks = ()
+    narrow_gesture_snapshot = None
+    fixed_crop_snapshot = None
+    visual_region_frame_id = None
+    visual_region_generation = None
+    clear_messages = []
+    api = SimpleNamespace(identify=lambda _handle: target)
+
+    def _current_visual_source_is_current(_target, _source_label):
+        return source_state[0] and identity_state[0]
+
+    def target_identity_matches(_api, _target, _identified):
+        return identity_state[0]
+
+    def clear(message):
+        clear_messages.append(message)
+        invalidate_digit_strip()
+
+    def advance_frame(next_frame, next_id, next_captured_at_ms):
+        nonlocal frame, visual_frame_id, visual_frame_captured_at_ms, frame_timestamp
+        frame = next_frame
+        visual_frame_id = next_id
+        visual_frame_captured_at_ms = next_captured_at_ms
+        frame_timestamp = f"synthetic frame {next_id}"
+
+    def set_guard_state(**changes):
+        nonlocal active_page, preview_running, start, crop_mode, mask_mode
+        nonlocal visual_region_mode, bar_measurement_mode, bar_selection_start
+        nonlocal region_selection_token, digit_strip_selection_mode
+        nonlocal digit_strip_selection_snapshot
+        active_page = changes.get("active_page", "monitor")
+        preview_running = changes.get("preview_running", False)
+        start = changes.get("start")
+        crop_mode = changes.get("crop_mode", False)
+        mask_mode = changes.get("mask_mode", False)
+        visual_region_mode = changes.get("visual_region_mode", False)
+        bar_measurement_mode = changes.get("bar_measurement_mode", False)
+        bar_selection_start = changes.get("bar_selection_start")
+        region_selection_token = changes.get("region_selection_token")
+        digit_strip_selection_mode = False
+        digit_strip_selection_snapshot = None
+
+    def inspect_state():
+        return {
+            "frame": frame,
+            "frame_id": visual_frame_id,
+            "selection_mode": digit_strip_selection_mode,
+            "selection_snapshot": digit_strip_selection_snapshot,
+            "start": start,
+        }
+"""
+        function_source = "\n\n".join(ast.unparse(node) for node in callbacks)
+        factory_source = (
+            "def _factory(panel, source_state, identity_state, geometry):\n"
+            + declarations + "\n"
+            + setup
+            + textwrap.indent(function_source, "    ")
+            + "\n    return (current_digit_frame, begin_digit_strip_selection, "
+              "cancel_digit_strip_selection, begin, drag, finish, "
+              "invalidate_digit_strip, advance_frame, set_guard_state, inspect_state, "
+              "clear_messages, canvas)\n"
+        )
+
+        class FakePhoto:
+            def width(self):
+                return 100
+
+            def height(self):
+                return 80
+
+        class FakeCanvas:
+            def __init__(self):
+                self.deleted = []
+                self.rectangles = []
+                self.focus_calls = 0
+
+            def delete(self, tag):
+                self.deleted.append(tag)
+
+            def create_rectangle(self, *coordinates, **options):
+                self.rectangles.append((coordinates, options))
+
+            def focus_set(self):
+                self.focus_calls += 1
+
+        class FakePanel:
+            def __init__(self):
+                self.regions = []
+                self.clear_calls = 0
+
+            def use_region(self, region):
+                self.regions.append(region)
+                return True
+
+            def clear(self):
+                self.clear_calls += 1
+
+        topology = (MonitorGeometry(7, (0, 0, 1920, 1080), True),)
+        geometry = make_window_geometry(
+            client_size=(200, 160), client_origin=(100, 100), client_end=(300, 260),
+            dpi=96, monitor_handle=7, monitor_bounds=(0, 0, 1920, 1080),
+            topology=topology,
+        )
+        panel = FakePanel()
+        namespace = {
+            "DigitFrame": DigitFrame,
+            "FakeCanvas": FakeCanvas,
+            "FakePhoto": FakePhoto,
+            "SimpleNamespace": SimpleNamespace,
+            "selection": selection,
+            "tk": SimpleNamespace(TclError=RuntimeError),
+        }
+        exec(factory_source, namespace)
+        source_state = [True]
+        identity_state = [True]
+        (current_digit_frame, begin_selection, cancel_selection, begin, drag, finish,
+         invalidate, advance_frame, set_guard_state, inspect_state,
+         clear_messages, canvas) = namespace["_factory"](
+             panel, source_state, identity_state, geometry,
+         )
+
+        current = current_digit_frame()
+        self.assertIsInstance(current, DigitFrame)
+        self.assertEqual(current.frame_id, 4)
+        self.assertEqual(current.captured_at_ms, 125)
+        self.assertEqual(current.masks, ((30, 30, 50, 50),))
+        self.assertEqual(current.image.size, (200, 160))
+
+        class Event:
+            def __init__(self, x, y):
+                self.x, self.y = x, y
+
+        self.assertTrue(begin_selection())
+        self.assertIsNone(current_digit_frame())
+        begin(Event(10, 12))
+        self.assertIsNone(current_digit_frame())
+        drag(Event(31, 22))
+        self.assertEqual(canvas.rectangles[-1][0], (10, 12, 31, 22))
+        finish(Event(31, 22))
+        self.assertEqual(panel.regions, [(20, 24, 62, 44)])
+        self.assertIsNotNone(current_digit_frame())
+
+        self.assertTrue(begin_selection())
+        begin(Event(3, 4))
+        cancel_selection()
+        self.assertIsNone(inspect_state()["start"])
+        self.assertFalse(inspect_state()["selection_mode"])
+        clears_before_cancel = panel.clear_calls
+        self.assertTrue(begin_selection())
+        finish(Event(5, 5))
+        self.assertFalse(inspect_state()["selection_mode"])
+        self.assertEqual(panel.clear_calls, clears_before_cancel)
+        self.assertTrue(begin_selection())
+        cancel_selection()
+        set_guard_state(start=(6, 7))
+        cancel_selection()
+        self.assertEqual(inspect_state()["start"], (6, 7))
+        set_guard_state()
+
+        for gesture in ("crop_mode", "mask_mode", "visual_region_mode", "bar_measurement_mode"):
+            set_guard_state(**{gesture: True})
+            self.assertIsNone(current_digit_frame(), gesture)
+            self.assertFalse(begin_selection(), gesture)
+        set_guard_state(region_selection_token=object())
+        self.assertIsNone(current_digit_frame())
+        self.assertFalse(begin_selection())
+        set_guard_state(start=(2, 3))
+        self.assertIsNone(current_digit_frame())
+        set_guard_state(preview_running=True)
+        self.assertIsNone(current_digit_frame())
+        set_guard_state(active_page="ai_assist")
+        self.assertIsNone(current_digit_frame())
+        set_guard_state()
+
+        self.assertTrue(begin_selection())
+        begin(Event(4, 5))
+        advance_frame(SimpleNamespace(size=(200, 160)), 5, 250)
+        self.assertIsNone(current_digit_frame())
+        finish(Event(20, 20))
+        self.assertEqual(len(panel.regions), 1)
+        self.assertGreater(panel.clear_calls, 0)
+        self.assertIsNone(inspect_state()["start"])
+        self.assertFalse(inspect_state()["selection_mode"])
+        self.assertIsNotNone(current_digit_frame())
+
+        source_state[0] = False
+        self.assertIsNone(current_digit_frame())
+        self.assertFalse(begin_selection())
+        source_state[0] = True
+        identity_state[0] = False
+        self.assertIsNone(current_digit_frame())
+        self.assertFalse(begin_selection())
+        identity_state[0] = True
+        self.assertTrue(begin_selection())
+        begin(Event(4, 5))
+        source_state[0] = False
+        finish(Event(20, 20))
+        self.assertEqual(len(panel.regions), 1)
+        self.assertTrue(clear_messages)
+        source_state[0] = True
+
+        self.assertTrue(begin_selection())
+        begin(Event(2, 3))
+        invalidate()
+        self.assertIsNone(inspect_state()["start"])
+        self.assertFalse(inspect_state()["selection_mode"])
+        self.assertGreaterEqual(panel.clear_calls, 2)
+        self.assertIn("digit-strip-selection-outline", canvas.deleted)
+
+        self.assertIn("def current_digit_frame", factory_source)
+        self.assertIn("region_selection_token", ast.unparse(nested["current_digit_frame"]))
+        self.assertIn("digit_strip_selection_mode", ast.unparse(nested["current_digit_frame"]))
+        self.assertIn("digit_strip_panel.use_region(area)", ast.unparse(nested["finish"]))
+        cancel_source = ast.unparse(nested["cancel_digit_strip_selection"])
+        self.assertIn("if selecting", cancel_source)
+        self.assertIn("digit-strip-selection-outline", cancel_source)
+        constructor = next(
+            node for node in ast.walk(main)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "DigitStripPanel"
+        )
+        constructor_keywords = {keyword.arg: ast.unparse(keyword.value)
+                                for keyword in constructor.keywords}
+        self.assertEqual(
+            constructor_keywords.get("cancel_selection"), "cancel_digit_strip_selection",
+        )
+
+        for name in (
+            "clear", "show_page", "commit_narrowed_scope",
+            "begin_visual_region_selection", "begin_bar_measurement_selection",
+            "select_fixed_crop", "begin_mask_selection",
+        ):
+            self.assertIn("invalidate_digit_strip()", ast.unparse(nested[name]), name)
+        self.assertIn("digit_strip_panel.frame_changed()", ast.unparse(nested["start_monitoring"]))
+        self.assertIn("digit_strip_panel.frame_changed()", ast.unparse(nested["poll_preview"]))
+
+
 class PracticeModelFingerprintTests(unittest.TestCase):
     @staticmethod
     def make_model(*, continuous=False):
@@ -7642,7 +7945,8 @@ class ObservationLocationCallbackTests(unittest.TestCase):
         module = ast.parse(source)
         main = next(node for node in module.body if isinstance(node, ast.FunctionDef) and node.name == "main")
         names = (
-            "clear_location_preview", "ai_location_fingerprint", "current_location_data",
+            "clear_location_preview", "ai_location_fingerprint", "_current_visual_source_is_current",
+            "current_location_data",
             "location_live_state", "open_location_preview", "check_location_preview",
         )
         callbacks = {node.name: node for node in ast.walk(main)
@@ -7660,9 +7964,17 @@ class ObservationLocationCallbackTests(unittest.TestCase):
             views[key] = {"selector": choice, "picture": picture, "message": message, "rows": ()}
         target = object()
         source_live = [True]
+        api = object()
+        source_checks = []
 
-        def current_visual_source_is_current(check_target, check_source):
-            return source_live[0] and check_target is target and check_source == "test"
+        def authorized_source_is_current(check_api, check_target, check_source):
+            source_checks.append((check_api, check_target, check_source))
+            return (
+                source_live[0]
+                and check_api is api
+                and check_target is target
+                and check_source == "test"
+            )
 
         selected = Mock()
         selected.selection.return_value = ("1",)
@@ -7682,9 +7994,8 @@ class ObservationLocationCallbackTests(unittest.TestCase):
                 "frame": frame, "visual_frame_id": 1, "visual_frame_captured_at_ms": 10,
                 "visual_scope_generation": 1, "visual_scope_revision": 1,
                 "visual_scope_mode": "selected_window", "vision_masks": (),
-                "api": object(), "target": target, "source_label": "test",
-                "authorized_source_is_current": lambda *_: True,
-                "_current_visual_source_is_current": current_visual_source_is_current,
+                "api": api, "target": target, "source_label": "test",
+                "authorized_source_is_current": authorized_source_is_current,
                 "screen_review_result_tree": selected, "screen_review_snapshots": [(snapshot, "context")],
                 "_screen_review_api": lambda: SimpleNamespace(FrameReviewSnapshot=type(snapshot)),
                 "_live_screen_review_context": lambda _: "context",
@@ -7702,9 +8013,11 @@ class ObservationLocationCallbackTests(unittest.TestCase):
             callbacks["open_location_preview"]("screen")
             self.assertTrue(views["screen"]["picture"].configure.called)
             self.assertIn("Project region 1", views["screen"]["message"].set.call_args.args[0])
+            self.assertEqual(source_checks[-1], (api, target, "test"))
             source_live[0] = False
             callbacks["check_location_preview"]()
             views["screen"]["picture"].configure.assert_called_with(image="")
+            self.assertEqual(source_checks[-1], (api, target, "test"))
             source_live[0] = True
             callbacks["open_location_preview"]("screen")
             self.assertNotEqual(
@@ -7718,6 +8031,9 @@ class ObservationLocationCallbackTests(unittest.TestCase):
             views["monitor_ai"]["rows"] = verification.observations
             callbacks["open_location_preview"]("monitor_ai")
             self.assertIn("Model-reported confidence", views["monitor_ai"]["message"].set.call_args.args[0])
+            self.assertNotEqual(
+                views["monitor_ai"]["picture"].configure.call_args.kwargs.get("image"), "",
+            )
             state["ai_result_request_token"] = 2
             callbacks["check_location_preview"]()
             views["monitor_ai"]["picture"].configure.assert_called_with(image="")
@@ -7727,8 +8043,17 @@ class ObservationLocationCallbackTests(unittest.TestCase):
             views["ai"]["rows"] = verification.observations
             callbacks["open_location_preview"]("ai")
             self.assertIn("Model-reported confidence", views["ai"]["message"].set.call_args.args[0])
-            state["authorized_source_is_current"] = lambda *_: False
+
+            def revoked_source(check_api, check_target, check_source):
+                source_checks.append((check_api, check_target, check_source))
+                return False
+
+            self.assertNotEqual(
+                views["ai"]["picture"].configure.call_args.kwargs.get("image"), "",
+            )
+            state["authorized_source_is_current"] = revoked_source
             callbacks["check_location_preview"]()
+            self.assertEqual(source_checks[-1], (api, target, "test"))
             views["ai"]["picture"].configure.assert_called_with(image="")
             self.assertEqual(frame.getpixel((0, 0)), (0, 0, 255))
 

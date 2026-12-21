@@ -7,6 +7,9 @@
 - Show fixed, non-sensitive Ollama model-check diagnostics on the AI settings page in the five existing display languages. Historical review maps model-check outcomes to broader pre-send failure categories and does not expose those detailed diagnostics. The earlier local request failure has not been re-tested, so its cause remains unverified.
 - Regression tests cover saving and loading the existing `.spcompare.json` comparison file, preserving its human holdout and local AI provenance, and refusing to overwrite an existing file.
 - Clarify that an imported `.spcompare.json` report remains reviewable with its stored human holdout but does not authorize historical AI review or source-policy preview. A new successful eligible comparison against the current Teach data is required before either action.
+- Document the Game Monitor digit-strip workflow and its equal-width cell limits, two-frame teaching requirement, leading-zero handling and scope/mask invalidation. Add a synthetic PIL-backed integration test for the actual reader and panel callbacks. No real-screen or game result is claimed. <!-- OpenAI-Codex_SourceCode05 -->
+- Document Ollama local response checks: general signal review and scope reading reject remote markers or an explicit response-model mismatch while allowing legacy replies without a `model` field. Historical review requires an exact response-model match. This does not indicate that a service was contacted. <!-- OpenAI-Codex_SourceCode05 -->
+
 - These source-candidate changes have not been verified with live Ollama or physical controller hardware and do not establish full real-user acceptance. <!-- OpenAI-Codex_Source_Code_05 -->
 
 ## 2026-12-21 — Windows 1.0.1 candidate identity

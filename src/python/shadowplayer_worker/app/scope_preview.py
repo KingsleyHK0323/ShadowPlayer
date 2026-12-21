@@ -4989,6 +4989,7 @@ def main(argv=None, *, _dpi_context_active=False):
     from shadowplayer_worker.app import display_language as language
     from shadowplayer_worker.app import display_language_ui as language_ui
     from shadowplayer_worker.app.display_choices import bind_display_choices
+    from shadowplayer_worker.app.digit_strip_ui import DigitFrame, DigitStripPanel
     from PIL import ImageTk, Image
     from shadowplayer_worker.providers.ai_request_preview import (
         REVIEW_ERROR, RequestReviewError, ReviewEpoch, build_request_review, review_ai_request,
@@ -5844,6 +5845,8 @@ def main(argv=None, *, _dpi_context_active=False):
     offset_y_box.pack(side="left", padx=2)
     status = tk.StringVar(value="Choose a window, then allow it to capture.")
     ttk.Label(center, textvariable=status, wraplength=720, justify="left").pack(anchor="w", pady=(5, 0))
+    digit_strip_host = ttk.Frame(center, style="Panel.TFrame")
+    digit_strip_host.pack(fill="x", pady=(4, 0))
 
     def make_location_panel(parent, key, *, selector=False):
         panel = ttk.Labelframe(parent, text="Locate a result on the frame", padding=5)
@@ -6186,6 +6189,9 @@ def main(argv=None, *, _dpi_context_active=False):
 
     items = []
     target = frame = photo = start = None
+    digit_strip_panel = None
+    digit_strip_selection_mode = False
+    digit_strip_selection_snapshot = None
     region_selection_token = None
     region_selection_cancel = None
     region_delivery_images = {}
@@ -6219,6 +6225,26 @@ def main(argv=None, *, _dpi_context_active=False):
     crop_mode = False
     mask_mode = False
     vision_masks = []
+    def cancel_digit_strip_selection():
+        nonlocal start, digit_strip_selection_mode, digit_strip_selection_snapshot
+        selecting = digit_strip_selection_mode
+        digit_strip_selection_mode = False
+        digit_strip_selection_snapshot = None
+        if selecting:
+            start = None
+        try:
+            canvas.delete("digit-strip-selection-outline")
+        except tk.TclError:
+            pass
+
+    def invalidate_digit_strip():
+        cancel_digit_strip_selection()
+        if digit_strip_panel is not None:
+            try:
+                digit_strip_panel.clear()
+            except tk.TclError:
+                pass
+
     reading_baseline = None
     reading_baseline_scope = None
     reading_baseline_frame_id = None
@@ -12540,6 +12566,7 @@ def main(argv=None, *, _dpi_context_active=False):
     def begin_visual_region_selection():
         nonlocal start, crop_mode, mask_mode, visual_region_mode
         nonlocal narrow_gesture_snapshot, fixed_crop_snapshot
+        invalidate_digit_strip()
         cancel_bar_measurement_gesture()
         if not _visual_scope_or_clear(require_region=False):
             return
@@ -13742,6 +13769,8 @@ def main(argv=None, *, _dpi_context_active=False):
             visual_frame_id += 1
             visual_frame_captured_at_ms = captured_at.elapsed_ms
             visual_frame_captured_at_monotonic = captured_at.captured_at_monotonic
+            if digit_strip_panel is not None:
+                digit_strip_panel.frame_changed()
             screen_review_plan = None
             screen_review_confirmed.set(False)
             screen_review_bounds_text.set(
@@ -13782,6 +13811,8 @@ def main(argv=None, *, _dpi_context_active=False):
             return
         if preview_running:
             return
+        if digit_strip_panel is not None:
+            digit_strip_panel.frame_changed()
         clear_frame_search("Preview is starting. Search the next paused frame after it stops.")
         clear_location_preview()
         cancel_bar_measurement_gesture()
@@ -13879,6 +13910,7 @@ def main(argv=None, *, _dpi_context_active=False):
 
     def clear(message="Preview cleared", *, _from_direction_panel=False):
         clear_scene_history()
+        invalidate_digit_strip()
         if not _from_direction_panel and one_direction_action_panel is not None:
             one_direction_clear_message[0] = message
             one_direction_clear_result[0] = None
@@ -14837,6 +14869,7 @@ def main(argv=None, *, _dpi_context_active=False):
         clear_numeric_reading()
         ai_review_epoch.invalidate()
         if previous_page == "monitor" and page != "monitor":
+            invalidate_digit_strip()
             stop_active_practice("page", close_window=True)
             clear_bar_measurement(
                 "Monitor was left. Bar selection, colors, and result were cleared; use the existing preview and pause on a newer frame before measuring again.",
@@ -15761,6 +15794,7 @@ def main(argv=None, *, _dpi_context_active=False):
     def begin_bar_measurement_selection():
         nonlocal bar_measurement_mode, bar_measurement_generation, bar_selection_start
         nonlocal bar_selection_snapshot, bar_selection_generation, bar_selection_masks
+        invalidate_digit_strip()
         direction = bar_direction_tokens.get(bar_direction_var.get())
         if direction is None:
             bar_measurement_status.set("Choose where the fill starts before drawing the rectangle.")
@@ -16648,6 +16682,41 @@ def main(argv=None, *, _dpi_context_active=False):
             return False
         return _current_visual_source_is_current(target, source_label)
 
+    def current_digit_frame():
+        if (active_page != "monitor" or target is None or frame is None or photo is None
+                or preview_running is not False or visual_scope_mode != "selected_window"
+                or digit_strip_selection_mode or start is not None
+                or crop_mode or mask_mode or visual_region_mode or bar_measurement_mode
+                or bar_selection_start is not None or region_selection_token is not None
+                or source_rect is None or source_size is None
+                or type(visual_frame_id) is not int or visual_frame_id <= 0
+                or type(visual_frame_captured_at_ms) is not int
+                or visual_frame_captured_at_ms < 0):
+            return None
+        if not retained_scope_source_is_current():
+            return None
+        return DigitFrame(
+            current_reading_scope_key(), visual_frame_id, visual_frame_captured_at_ms,
+            frame, tuple(vision_masks),
+        )
+
+    def begin_digit_strip_selection():
+        nonlocal digit_strip_selection_mode, digit_strip_selection_snapshot, start
+        if (digit_strip_panel is None or current_digit_frame() is None
+                or digit_strip_selection_mode or start is not None
+                or crop_mode or mask_mode or visual_region_mode or bar_measurement_mode
+                or bar_selection_start is not None or region_selection_token is not None):
+            return False
+        expected = retained_scope_snapshot()
+        if (not retained_scope_snapshot_is_current(expected)
+                or not retained_scope_source_is_current()):
+            return False
+        digit_strip_selection_snapshot = expected
+        digit_strip_selection_mode = True
+        canvas.delete("digit-strip-selection-outline")
+        canvas.focus_set()
+        return True
+
     def retained_scope_reauthorization_message():
         if target is None:
             return (
@@ -16672,6 +16741,7 @@ def main(argv=None, *, _dpi_context_active=False):
                         expected_generation, expected_generation + 1,
                     )):
                 return False
+            invalidate_digit_strip()
             for cleanup in (
                 lambda: stop_active_practice("page", close_window=True),
                 lambda: clear_bar_measurement(
@@ -16746,6 +16816,7 @@ def main(argv=None, *, _dpi_context_active=False):
                 retained_scope_reauthorization_message(), expected_snapshot[0], expected_snapshot[6],
             )
             return False
+        invalidate_digit_strip()
         previous = None
         try:
             child, child_rect, child_masks, visible_pixels = narrow_retained_scope_frame(
@@ -16889,6 +16960,17 @@ def main(argv=None, *, _dpi_context_active=False):
         nonlocal bar_selection_masks
         if frame is None or photo is None or not (0 <= event.x < photo.width() and 0 <= event.y < photo.height()):
             return
+        if digit_strip_selection_mode:
+            expected = digit_strip_selection_snapshot
+            if (preview_running or not retained_scope_snapshot_is_current(expected)):
+                invalidate_digit_strip()
+                return
+            if not retained_scope_source_is_current():
+                clear("Foreground or selected-window authorization changed; the previous scope was cleared.")
+                return
+            start = event.x, event.y
+            canvas.focus_set()
+            return
         if bar_measurement_mode:
             context = current_bar_measurement_context(allow_bar_gesture=True)
             if context is None:
@@ -16931,6 +17013,21 @@ def main(argv=None, *, _dpi_context_active=False):
         start = event.x, event.y
 
     def drag(event):
+        if digit_strip_selection_mode and start is not None:
+            if (preview_running
+                    or not retained_scope_snapshot_is_current(digit_strip_selection_snapshot)):
+                invalidate_digit_strip()
+                return
+            if not retained_scope_source_is_current():
+                clear("Foreground or selected-window authorization changed; the previous scope was cleared.")
+                return
+            canvas.delete("digit-strip-selection-outline")
+            canvas.create_rectangle(
+                *start, event.x, event.y,
+                outline="#87F4EF", width=2,
+                tags=("digit-strip-selection-outline",),
+            )
+            return
         if bar_measurement_mode and bar_selection_start is not None:
             canvas.delete("bar-outline")
             canvas.create_rectangle(
@@ -16965,6 +17062,38 @@ def main(argv=None, *, _dpi_context_active=False):
         nonlocal visual_region_mode, visual_region_frame_id, visual_region_generation
         nonlocal visual_scope_generation
         nonlocal visual_scope_mode
+        nonlocal digit_strip_selection_mode, digit_strip_selection_snapshot
+        if digit_strip_selection_mode:
+            first = start
+            expected = digit_strip_selection_snapshot
+            start = None
+            digit_strip_selection_mode = False
+            digit_strip_selection_snapshot = None
+            canvas.delete("digit-strip-selection-outline")
+            if first is None:
+                cancel_digit_strip_selection()
+                return
+            if (preview_running or not retained_scope_snapshot_is_current(expected)):
+                invalidate_digit_strip()
+                return
+            if not retained_scope_source_is_current():
+                clear("Foreground or selected-window authorization changed; the previous scope was cleared.")
+                return
+            if (target is None or not target_identity_matches(
+                    api, target, api.identify(target.handle))):
+                clear("Window changed. Select it again.")
+                return
+            try:
+                area = selection(
+                    first, (event.x, event.y),
+                    (photo.width(), photo.height()), frame.size,
+                )
+            except (OSError, TypeError, ValueError, RuntimeError, MemoryError):
+                invalidate_digit_strip()
+                return
+            if digit_strip_panel is None or digit_strip_panel.use_region(area) is not True:
+                invalidate_digit_strip()
+            return
         if bar_measurement_mode:
             first = bar_selection_start
             expected_token = bar_selection_snapshot
@@ -17029,6 +17158,7 @@ def main(argv=None, *, _dpi_context_active=False):
             if mask_mode:
                 if len(vision_masks) >= 64:
                     raise ValueError("No more than 64 exclusion masks can be applied to one selected image")
+                invalidate_digit_strip()
                 invalidate_local_change_comparison(
                     "The exclusion masks changed. Save a new local reference after reviewing this scope."
                 )
@@ -17070,6 +17200,7 @@ def main(argv=None, *, _dpi_context_active=False):
     def select_fixed_crop():
         nonlocal crop_mode, mask_mode, start, visual_region_mode
         nonlocal narrow_gesture_snapshot, fixed_crop_snapshot
+        invalidate_digit_strip()
         cancel_bar_measurement_gesture()
         if preview_running:
             pause_monitoring()
@@ -17112,6 +17243,7 @@ def main(argv=None, *, _dpi_context_active=False):
     def begin_mask_selection():
         nonlocal mask_mode, crop_mode, start, visual_region_mode
         nonlocal narrow_gesture_snapshot, fixed_crop_snapshot
+        invalidate_digit_strip()
         cancel_bar_measurement_gesture()
         if preview_running:
             pause_monitoring()
@@ -20375,6 +20507,12 @@ def main(argv=None, *, _dpi_context_active=False):
             )
             invalidate_comparison_view()
 
+    digit_strip_panel = DigitStripPanel(
+        digit_strip_host,
+        context_provider=current_digit_frame,
+        begin_selection=begin_digit_strip_selection,
+        cancel_selection=cancel_digit_strip_selection,
+    )
     one_direction_action_panel = OneDirectionActionPanel(
         WindowActionGate(clock=monotonic), Win32WindowActionAdapter(api),
         context_provider=current_one_direction_context,

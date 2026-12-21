@@ -1,0 +1,864 @@
+"""Explicit local teaching and reading controls for a fixed digit strip.
+
+This panel borrows the currently authorized paused image only while a command
+is running. It does not capture, persist, export, transmit, or control input.
+OpenAI-Codex_Source_Code_03
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import hashlib
+import secrets
+import tkinter as tk
+import weakref
+
+from tkinter import ttk
+
+from shadowplayer_worker.app import display_language
+from shadowplayer_worker.devices.window_geometry import MonitorGeometry, WindowGeometry
+from shadowplayer_worker.perception.digit_strip import DigitStripError, DigitStripReader
+
+
+_DIRECTION_VALUES = ("left_to_right", "right_to_left")
+_DIRECTION_LABELS = ("Left to right", "Right to left")
+_COUNT_LABELS = tuple(str(value) for value in range(1, 9))
+_MAX_IMAGE_EDGE = 4096
+_MAX_IMAGE_PIXELS = 16_777_216
+_MIN_CELL_EDGE = 8
+_MAX_CELL_EDGE = 128
+_MAX_REGION_PIXELS = 131_072
+_MAX_COORDINATE_DIGITS = 4
+
+
+@dataclass(frozen=True, slots=True)
+class DigitFrame:
+    """A borrowed frame supplied only for the duration of a UI operation."""
+
+    scope_key: tuple
+    frame_id: int
+    captured_at_ms: int
+    image: object
+    masks: tuple[tuple[int, int, int, int], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _FrameStamp:
+    scope_fingerprint: bytes
+    frame_id: int
+    captured_at_ms: int
+    image_ref: object
+    image_size: tuple[int, int]
+    image_mode: str
+
+
+@dataclass(frozen=True, slots=True)
+class _ReadingMark:
+    value: str
+    frame_id: int
+    captured_at_ms: int
+    scope_fingerprint: bytes
+
+
+def _pack_scope_value(value) -> bytes:
+    """Encode only supported primitive scope values for a keyed digest."""
+    if type(value) is MonitorGeometry:
+        return b"m" + _pack_scope_value((
+            value.handle, value.bounds, value.primary,
+        ))
+    if type(value) is WindowGeometry:
+        return b"w" + _pack_scope_value((
+            value.client_size, value.client_origin, value.client_end,
+            value.dpi, value.monitor_handle, value.monitor_bounds, value.topology,
+        ))
+    if value is None:
+        return b"n"
+    if type(value) is bool:
+        return b"b1" if value else b"b0"
+    if type(value) is int:
+        raw = str(value).encode("ascii")
+        return b"i" + len(raw).to_bytes(4, "big") + raw
+    if type(value) is str:
+        raw = value.encode("utf-8", "strict")
+        return b"s" + len(raw).to_bytes(4, "big") + raw
+    if type(value) is bytes:
+        return b"y" + len(value).to_bytes(4, "big") + value
+    if type(value) is tuple:
+        parts = tuple(_pack_scope_value(item) for item in value)
+        return b"t" + len(parts).to_bytes(4, "big") + b"".join(
+            len(part).to_bytes(4, "big") + part for part in parts
+        )
+    raise ValueError("unsupported scope value")
+
+
+def _valid_rect(rectangle) -> bool:
+    return (
+        type(rectangle) is tuple
+        and len(rectangle) == 4
+        and all(type(value) is int for value in rectangle)
+        and rectangle[0] < rectangle[2]
+        and rectangle[1] < rectangle[3]
+    )
+
+
+def _rectangles_intersect(left, right) -> bool:
+    return (
+        left[0] < right[2]
+        and right[0] < left[2]
+        and left[1] < right[3]
+        and right[1] < left[3]
+    )
+
+
+def _reading_mark(reading, scope_fingerprint, frame_id, captured_at_ms, count):
+    status = getattr(reading, "status", None)
+    value = getattr(reading, "value", None)
+    cells = getattr(reading, "cells", None)
+    if (status != "known" or type(value) is not str or len(value) != count
+            or not value.isascii() or not value.isdigit()
+            or type(cells) is not tuple or len(cells) != len(value)
+            or any(type(cell) is not str or len(cell) != 1
+                   or not cell.isascii() or not cell.isdigit() for cell in cells)
+            or "".join(cells) != value):
+        return None
+    return _ReadingMark(value, frame_id, captured_at_ms, scope_fingerprint)
+
+
+class DigitStripPanel:
+    """A collapsed, explicit digit-strip teaching panel for a parent frame."""
+
+    def __init__(self, parent, *, context_provider, begin_selection, cancel_selection=None):
+        if (not callable(context_provider) or not callable(begin_selection)
+                or (cancel_selection is not None and not callable(cancel_selection))):
+            raise TypeError("digit-strip callbacks must be callable")
+        self._context_provider = context_provider
+        self._begin_selection = begin_selection
+        self._cancel_selection = cancel_selection
+        self._scope_salt = secrets.token_bytes(32)
+        self._scope_fingerprint = None
+        self._generation = 0
+        self._busy = False
+        self._expanded = False
+        self._region = None
+        self._settings = None
+        self._sample_frame_id = None
+        self._sample_frame_ids = ()
+        self._last_activity_frame_id = None
+        self._baseline_reading = None
+        self._latest_reading = None
+        self._comparison = None
+        self._selection_stamp = None
+        self._reader = DigitStripReader()
+        self._toggle_text = tk.StringVar(master=parent, value="Read digit strip locally")
+        self._explanation_text = tk.StringVar(
+            master=parent,
+            value=("Choose a fixed, equal-width digit strip in the current paused, masked frame. "
+                   "Bounds include x0/y0 and exclude x1/y1. "
+                   "This is not general OCR. No image is saved or sent."),
+        )
+        self._region_text = tk.StringVar(master=parent, value="Region: not selected")
+        self._result_text_var = tk.StringVar(master=parent, value="")
+        self._status_text_var = tk.StringVar(
+            master=parent,
+            value="Select a region in the paused preview before teaching or reading.",
+        )
+
+        self.frame = ttk.Frame(parent)
+        self.frame.pack(fill="x")
+        self.toggle_button = ttk.Button(
+            self.frame, textvariable=self._toggle_text, command=self.toggle,
+        )
+        self.toggle_button.pack(fill="x", anchor="w")
+        self.body = ttk.Frame(self.frame)
+        self.body.pack_forget()
+
+        self.explanation_label = ttk.Label(
+            self.body,
+            textvariable=self._explanation_text,
+            wraplength=580, justify="left",
+        )
+        self.explanation_label.pack(anchor="w", fill="x", pady=(2, 4))
+
+        self.selection_row = ttk.Frame(self.body)
+        self.selection_row.pack(fill="x", anchor="w")
+        self.select_button = ttk.Button(
+            self.selection_row, text="Select digit region…", command=self.select_region,
+        )
+        self.select_button.pack(side="left", padx=(0, 5))
+        self.region_label = ttk.Label(
+            self.selection_row, textvariable=self._region_text,
+        )
+        self.region_label.pack(side="left", anchor="w")
+
+        self.coordinate_row = ttk.Frame(self.body)
+        self.coordinate_row.pack(fill="x", anchor="w", pady=(3, 2))
+        self.coordinate_entries = []
+        for label_text in ("x0", "y0", "x1", "y1"):
+            ttk.Label(self.coordinate_row, text=label_text).pack(side="left", padx=(2, 1))
+            entry = ttk.Entry(self.coordinate_row, width=7)
+            entry.pack(side="left", padx=(0, 4))
+            self.coordinate_entries.append(entry)
+        self.apply_region_button = ttk.Button(
+            self.coordinate_row, text="Apply region", command=self.apply_region,
+        )
+        self.apply_region_button.pack(side="left", padx=2)
+
+        self.settings_row = ttk.Frame(self.body)
+        self.settings_row.pack(fill="x", anchor="w", pady=(3, 2))
+        ttk.Label(self.settings_row, text="Cells").pack(side="left", padx=(2, 3))
+        self.count_choice = ttk.Combobox(
+            self.settings_row, values=_COUNT_LABELS, state="readonly", width=4,
+        )
+        self.count_choice.pack(side="left", padx=(0, 9))
+        self.count_choice.set("")
+        self.count_choice.bind("<<ComboboxSelected>>", self._settings_changed, add="+")
+        ttk.Label(self.settings_row, text="Direction").pack(side="left", padx=(0, 3))
+        self.direction_choice = ttk.Combobox(
+            self.settings_row, values=_DIRECTION_LABELS, state="readonly", width=18,
+        )
+        self.direction_choice.pack(side="left", padx=(0, 4))
+        self.direction_choice.set("")
+        self.direction_choice.bind("<<ComboboxSelected>>", self._settings_changed, add="+")
+        self.direction_choice._shadowplayer_refresh_choice_labels = (
+            self._refresh_direction_labels
+        )
+        self._refresh_direction_labels(display_language.current())
+
+        self.input_row = ttk.Frame(self.body)
+        self.input_row.pack(fill="x", anchor="w", pady=(3, 2))
+        ttk.Label(self.input_row, text="Digits (ASCII)").pack(side="left", padx=(2, 3))
+        self.digits_entry = ttk.Entry(self.input_row, width=12)
+        self.digits_entry.pack(side="left", padx=(0, 5))
+        self.sample_button = ttk.Button(
+            self.input_row, text="Confirm sample", command=self.confirm_sample,
+        )
+        self.sample_button.pack(side="left", padx=2)
+        self.action_row = ttk.Frame(self.body)
+        self.action_row.pack(fill="x", anchor="w", pady=(2, 2))
+        self.read_button = ttk.Button(
+            self.action_row, text="Read digits", command=self.read_digits,
+        )
+        self.read_button.pack(side="left", padx=2)
+        self.compare_button = ttk.Button(
+            self.action_row, text="Compare values", command=self.compare_values,
+        )
+        self.compare_button.pack(side="left", padx=2)
+        self.clear_button = ttk.Button(
+            self.action_row, text="Clear", command=self.clear,
+        )
+        self.clear_button.pack(side="left", padx=2)
+
+        self.result_label = ttk.Label(
+            self.body, textvariable=self._result_text_var,
+            wraplength=580, justify="left",
+        )
+        self.result_label.pack(anchor="w", fill="x", pady=(3, 1))
+        self.status_label = ttk.Label(
+            self.body,
+            textvariable=self._status_text_var,
+            wraplength=580, justify="left",
+        )
+        self.status_label.pack(anchor="w", fill="x", pady=(2, 4))
+        self._update_controls()
+
+    def toggle(self):
+        if self._expanded:
+            self.invalidate()
+            self._expanded = False
+            self.body.pack_forget()
+            self._toggle_text.set("Read digit strip locally")
+        else:
+            self._expanded = True
+            self.body.pack(fill="x", anchor="w")
+            self._toggle_text.set("Hide digit strip")
+            self._set_status("Select a region in the paused preview before teaching or reading.")
+
+    def select_region(self):
+        if self._busy or not self._expanded:
+            return False
+        context, stamp = self._current_context()
+        if context is None:
+            self.invalidate()
+            self._set_status("The current paused frame is unavailable.")
+            return False
+        self._selection_stamp = stamp
+        try:
+            started = self._begin_selection() is True
+        except Exception:
+            started = False
+        if not started and self._selection_stamp is stamp:
+            self._selection_stamp = None
+            self._set_status("Region selection was cancelled.")
+        return started
+
+    def use_region(self, region) -> bool:
+        if self._busy or not self._expanded:
+            return False
+        context, stamp = self._current_context()
+        if context is None:
+            self.invalidate()
+            self._set_status("The current paused frame is unavailable.")
+            return False
+        selection_stamp = self._selection_stamp
+        self._selection_stamp = None
+        if selection_stamp is None:
+            self._set_status("Start region selection before applying a selected region.")
+            return False
+        if not self._same_stamp(selection_stamp, context, stamp):
+            self.invalidate()
+            self._set_status("The frame changed during region selection. Select the region again.")
+            return False
+        settings = self._selected_settings()
+        count = settings[0] if settings is not None else None
+        if not self._region_fits(region, context, count):
+            self.invalidate()
+            self._set_status("Use a valid pixel region with 8–128 px cells and an 8–128 px height.")
+            return False
+        if any(_rectangles_intersect(region, mask) for mask in context.masks):
+            self.invalidate()
+            self._set_status("The selected region overlaps a masked area.")
+            return False
+        self._set_region(region, stamp.scope_fingerprint)
+        ticket = self._generation
+        if not self._context_is_same(context, stamp, ticket):
+            return False
+        return True
+
+    def apply_region(self):
+        values = tuple(entry.get() for entry in self.coordinate_entries)
+        if any(type(value) is not str or not value or not value.isascii()
+               or not value.isdigit() or len(value) > _MAX_COORDINATE_DIGITS
+               for value in values):
+            self._set_status("Enter four non-negative ASCII pixel coordinates.")
+            return False
+        region = tuple(int(value) for value in values)
+        context, stamp = self._current_context()
+        if context is None:
+            self.invalidate()
+            self._set_status("The current paused frame is unavailable.")
+            return False
+        settings = self._selected_settings()
+        count = settings[0] if settings is not None else None
+        if not self._region_fits(region, context, count):
+            self.invalidate()
+            self._set_status("Use a valid pixel region with 8–128 px cells and an 8–128 px height.")
+            return False
+        if any(_rectangles_intersect(region, mask) for mask in context.masks):
+            self.invalidate()
+            self._set_status("The selected region overlaps a masked area.")
+            return False
+        self._set_region(region, stamp.scope_fingerprint)
+        ticket = self._generation
+        return self._context_is_same(context, stamp, ticket)
+
+    def confirm_sample(self):
+        if self._busy:
+            return False
+        context, stamp = self._ready_context()
+        if context is None:
+            return False
+        settings = self._selected_settings()
+        if settings is None:
+            self._set_status("Choose the cell count and direction explicitly.")
+            return False
+        count, direction = settings
+        self._adopt_settings(settings)
+        if (self._last_activity_frame_id is not None
+                and context.frame_id <= self._last_activity_frame_id):
+            self._set_status("Resume then pause on a newer frame before confirming a sample.")
+            return False
+        if not self._region_fits(self._region, context, count):
+            self._set_status("The region width must divide evenly into supported cells.")
+            return False
+        digits = self.digits_entry.get()
+        if (type(digits) is not str or len(digits) != count
+                or not digits.isascii() or not digits.isdigit()):
+            self._set_status("Enter exactly {0} ASCII digits, one for each cell.".format(count))
+            return False
+        ticket = self._generation
+        self._busy = True
+        self._update_controls()
+        error = None
+        unexpected_failure = False
+        try:
+            self._reader.confirm(
+                context.image, self._region, digits,
+                count=count, direction=direction, frame_id=context.frame_id,
+                masks=context.masks,
+            )
+        except DigitStripError as exc:
+            error = exc
+        except Exception:
+            unexpected_failure = True
+        current = self._context_is_same(context, stamp, ticket)
+        self._busy = False
+        if not current:
+            self._update_controls()
+            return False
+        if error is not None:
+            self._set_error(error)
+            self._update_controls()
+            return False
+        if unexpected_failure:
+            self._set_status("The sample could not be confirmed. No result was kept.")
+            self._update_controls()
+            return False
+        self._sample_frame_id = context.frame_id
+        self._sample_frame_ids = (self._sample_frame_ids + (context.frame_id,))[-2:]
+        self._last_activity_frame_id = context.frame_id
+        self._clear_readings()
+        self.digits_entry.delete(0, "end")
+        if len(self._sample_frame_ids) < 2:
+            self._set_status("One sample confirmed in memory. Confirm a second, newer frame.")
+        else:
+            self._set_status(
+                "At least two samples confirmed. Resume then pause on another frame before reading."
+            )
+        self._update_controls()
+        if not self._context_is_same(context, stamp, ticket):
+            return False
+        return True
+
+    def read_digits(self):
+        if self._busy:
+            return False
+        settings = self._selected_settings()
+        if settings is None:
+            self._set_status("Choose the cell count and direction explicitly.")
+            return False
+        count, direction = settings
+        self._adopt_settings(settings)
+        context, stamp = self._ready_context()
+        if context is None:
+            return False
+        if len(self._sample_frame_ids) < 2:
+            self._set_status("Confirm samples from two newer frames before reading.")
+            return False
+        if not self._region_fits(self._region, context, count):
+            self._set_status("The region width must divide evenly into supported cells.")
+            return False
+        previous = self._latest_reading or self._baseline_reading
+        minimum_frame = max(
+            value for value in (self._sample_frame_id, self._last_activity_frame_id)
+            if type(value) is int
+        ) if any(type(value) is int for value in (self._sample_frame_id, self._last_activity_frame_id)) else None
+        if minimum_frame is not None and context.frame_id <= minimum_frame:
+            self._set_status("Resume then pause on another frame before reading.")
+            return False
+        if previous is not None and (
+                context.frame_id <= previous.frame_id
+                or context.captured_at_ms <= previous.captured_at_ms):
+            self._set_status("Resume then pause on a later frame before comparing values.")
+            return False
+        ticket = self._generation
+        self._busy = True
+        self._update_controls()
+        reading = None
+        error = None
+        try:
+            reading = self._reader.read(
+                context.image, self._region,
+                count=count, direction=direction, frame_id=context.frame_id,
+                masks=context.masks,
+            )
+        except DigitStripError as exc:
+            error = exc
+        except Exception:
+            self._set_status("The digits could not be read from this frame.")
+        current = self._context_is_same(context, stamp, ticket)
+        self._busy = False
+        if not current:
+            self._update_controls()
+            return False
+        if error is not None:
+            self._set_error(error)
+            self._update_controls()
+            return False
+        if reading is None:
+            self._update_controls()
+            return False
+        self._last_activity_frame_id = context.frame_id
+        mark = _reading_mark(
+            reading, stamp.scope_fingerprint, context.frame_id, context.captured_at_ms, count,
+        )
+        if mark is None:
+            status = getattr(reading, "status", None)
+            self._clear_readings()
+            if status == "conflict":
+                self._set_status("Digit samples conflict. Confirm samples again for this region.")
+            else:
+                self._set_status("One or more digits are unknown. Confirm more samples before comparing.")
+            self._update_controls()
+            self._context_is_same(context, stamp, ticket)
+            return False
+        if (self._baseline_reading is not None
+                and self._baseline_reading.scope_fingerprint != mark.scope_fingerprint):
+            self.invalidate()
+            self._set_status("The reading scope changed. Confirm samples again.")
+            return False
+        if self._latest_reading is not None:
+            self._baseline_reading = self._latest_reading
+        elif self._baseline_reading is not None and (
+                mark.frame_id <= self._baseline_reading.frame_id
+                or mark.captured_at_ms <= self._baseline_reading.captured_at_ms):
+            self._set_status("Resume then pause on a later frame before comparing values.")
+            self._update_controls()
+            return False
+        self._latest_reading = mark
+        self._comparison = (
+            (self._baseline_reading, self._latest_reading)
+            if self._baseline_reading is not None else None
+        )
+        if self._comparison is not None:
+            result = "Read {0}. Choose Compare values to see the change."
+        else:
+            result = "Read {0}. Resume then pause on another frame to compare."
+        self._set_result(result.format(mark.value))
+        self._set_status("The value is a local reading, not general OCR or an event history.")
+        self._update_controls()
+        if not self._context_is_same(context, stamp, ticket):
+            return False
+        return True
+
+    def compare_values(self):
+        if self._busy or self._comparison is None:
+            return False
+        first, second = self._comparison
+        context, stamp = self._current_context()
+        if (context is None or stamp.scope_fingerprint != first.scope_fingerprint
+                or first.scope_fingerprint != second.scope_fingerprint):
+            self.invalidate()
+            self._set_status("The reading scope changed. Read a new frame after confirming samples.")
+            return False
+        if (context.frame_id != second.frame_id
+                or context.captured_at_ms != second.captured_at_ms):
+            self.frame_changed()
+            return False
+        ticket = self._generation
+        difference = int(second.value) - int(first.value)
+        digits = len(first.value)
+        signed_difference = f"{difference:+0{digits + 1}d}"
+        result = "Value change: {0} − {1} = {2}".format(
+            second.value, first.value, signed_difference,
+        )
+        if not self._context_is_same(context, stamp, ticket):
+            return False
+        self._set_result(result)
+        self._set_status("Both values were read from separate, newer frames in this scope.")
+        if not self._context_is_same(context, stamp, ticket):
+            return False
+        return True
+
+    def frame_changed(self):
+        """Clear frame-local UI state without asking for another image."""
+        changed = False
+        if self._cancel_pending_selection():
+            changed = True
+        if self._digits_value():
+            self.digits_entry.delete(0, "end")
+            changed = True
+        if self._latest_reading is not None:
+            self._baseline_reading = self._latest_reading
+            self._latest_reading = None
+            changed = True
+        if self._comparison is not None:
+            self._comparison = None
+            changed = True
+        if self._result_text():
+            self._set_result("")
+            changed = True
+        if changed:
+            self._generation += 1
+            self._set_status("Resume then pause on another frame to compare.")
+        self._update_controls()
+
+    def invalidate(self):
+        """Immediately discard all panel state without consulting the provider."""
+        self._generation += 1
+        self._cancel_pending_selection()
+        try:
+            self._reader.clear()
+        except Exception:
+            pass
+        self._scope_fingerprint = None
+        self._region = None
+        self._settings = None
+        self._sample_frame_id = None
+        self._sample_frame_ids = ()
+        self._last_activity_frame_id = None
+        self._baseline_reading = None
+        self._latest_reading = None
+        self._comparison = None
+        self._selection_stamp = None
+        for entry in getattr(self, "coordinate_entries", ()):
+            entry.delete(0, "end")
+        if hasattr(self, "digits_entry"):
+            self.digits_entry.delete(0, "end")
+        if hasattr(self, "count_choice"):
+            self.count_choice.set("")
+            self.direction_choice.set("")
+        if hasattr(self, "region_label"):
+            self._region_text.set("Region: not selected")
+            self._set_result("")
+        self._update_controls()
+
+    def _cancel_pending_selection(self):
+        """Drop the local ticket before best-effort cancellation of its gesture."""
+        if self._selection_stamp is None:
+            return False
+        self._selection_stamp = None
+        if self._cancel_selection is not None:
+            try:
+                self._cancel_selection()
+            except Exception:
+                pass
+        return True
+
+    def clear(self):
+        self.invalidate()
+        self._set_status("Digit samples, region, and readings were cleared from memory.")
+
+    def _selected_settings(self):
+        try:
+            count_index = self.count_choice.current()
+            direction_index = self.direction_choice.current()
+        except Exception:
+            return None
+        if (type(count_index) is not int or not 0 <= count_index < 8
+                or type(direction_index) is not int
+                or not 0 <= direction_index < len(_DIRECTION_VALUES)):
+            return None
+        return count_index + 1, _DIRECTION_VALUES[direction_index]
+
+    def _refresh_direction_labels(self, code):
+        """Translate visible choices while retaining their stable index values."""
+        try:
+            selected_index = self.direction_choice.current()
+            labels = tuple(display_language.text(label, code) for label in _DIRECTION_LABELS)
+            self.direction_choice.configure(values=labels)
+            if type(selected_index) is int and 0 <= selected_index < len(labels):
+                self.direction_choice.current(selected_index)
+            else:
+                self.direction_choice.set("")
+        except Exception:
+            return
+
+    def _settings_changed(self, _event=None):
+        settings = self._selected_settings()
+        if settings != self._settings:
+            self._reset_learning()
+            self._settings = settings
+            self._set_status("Cell count or direction changed. Confirm samples again.")
+        self._update_controls()
+
+    def _adopt_settings(self, settings):
+        if settings != self._settings:
+            self._reset_learning()
+            self._settings = settings
+
+    def _reset_learning(self):
+        self._generation += 1
+        self._cancel_pending_selection()
+        try:
+            self._reader.clear()
+        except Exception:
+            pass
+        self._reader = DigitStripReader()
+        self._sample_frame_id = None
+        self._sample_frame_ids = ()
+        self._last_activity_frame_id = None
+        self._clear_readings()
+        self.digits_entry.delete(0, "end")
+
+    def _clear_readings(self):
+        self._baseline_reading = None
+        self._latest_reading = None
+        self._comparison = None
+        self._set_result("")
+
+    def _set_region(self, region, scope_fingerprint):
+        self._reset_learning()
+        self._region = region
+        self._scope_fingerprint = scope_fingerprint
+        self._selection_stamp = None
+        self._settings = self._selected_settings()
+        for entry, value in zip(self.coordinate_entries, region):
+            entry.delete(0, "end")
+            entry.insert(0, str(value))
+        self._region_text.set(
+            "Region: {0}".format(self._format_region(region))
+        )
+        self._set_status("Region selected. Choose cells and direction, then confirm samples.")
+        self._update_controls()
+
+    def _ready_context(self):
+        context, stamp = self._current_context()
+        if context is None:
+            self.invalidate()
+            self._set_status("The current paused frame is unavailable.")
+            return None, None
+        if self._region is None or self._scope_fingerprint is None:
+            self._set_status("Select a digit region in the paused preview first.")
+            return None, None
+        if stamp.scope_fingerprint != self._scope_fingerprint:
+            self.invalidate()
+            self._set_status("The reading scope changed. Select a region and confirm samples again.")
+            return None, None
+        settings = self._selected_settings()
+        count = settings[0] if settings is not None else None
+        if not self._region_fits(self._region, context, count):
+            self.invalidate()
+            self._set_status("The selected region no longer fits the current frame.")
+            return None, None
+        if any(_rectangles_intersect(self._region, mask) for mask in context.masks):
+            self.invalidate()
+            self._set_status("The selected region overlaps a masked area.")
+            return None, None
+        return context, stamp
+
+    def _current_context(self):
+        try:
+            context = self._context_provider()
+        except Exception:
+            return None, None
+        if context is None:
+            return None, None
+        if type(context) is not DigitFrame:
+            return None, None
+        if (type(context.scope_key) is not tuple
+                or type(context.frame_id) is not int or context.frame_id <= 0
+                or type(context.captured_at_ms) is not int or context.captured_at_ms < 0
+                or type(context.masks) is not tuple
+                or any(not _valid_rect(mask) for mask in context.masks)):
+            return None, None
+        image = context.image
+        try:
+            size = image.size
+            mode = image.mode
+        except Exception:
+            return None, None
+        if (mode not in ("RGB", "RGBA") or type(size) is not tuple or len(size) != 2
+                or any(type(value) is not int for value in size)
+                or not 1 <= size[0] <= _MAX_IMAGE_EDGE
+                or not 1 <= size[1] <= _MAX_IMAGE_EDGE
+                or size[0] * size[1] > _MAX_IMAGE_PIXELS):
+            return None, None
+        try:
+            scope_bytes = _pack_scope_value((context.scope_key, context.masks))
+            fingerprint = hashlib.blake2b(
+                scope_bytes, key=self._scope_salt, digest_size=24,
+            ).digest()
+            image_ref = weakref.ref(image)
+        except Exception:
+            return None, None
+        stamp = _FrameStamp(
+            fingerprint, context.frame_id, context.captured_at_ms, image_ref,
+            size, mode,
+        )
+        if self._scope_fingerprint is not None and fingerprint != self._scope_fingerprint:
+            self.invalidate()
+            return None, None
+        return context, stamp
+
+    @staticmethod
+    def _same_stamp(stamp, context, current_stamp):
+        return (
+            isinstance(stamp, _FrameStamp)
+            and stamp.scope_fingerprint == current_stamp.scope_fingerprint
+            and stamp.frame_id == context.frame_id
+            and stamp.captured_at_ms == context.captured_at_ms
+            and stamp.image_ref() is context.image
+            and stamp.image_size == context.image.size
+            and stamp.image_mode == context.image.mode
+        )
+
+    def _context_is_same(self, context, stamp, ticket):
+        if self._generation != ticket:
+            return False
+        current, current_stamp = self._current_context()
+        if (current is None or self._generation != ticket
+                or not self._same_stamp(stamp, current, current_stamp)):
+            if self._generation == ticket:
+                self.invalidate()
+                self._set_status("The frame or scope changed. Results were cleared.")
+            return False
+        return True
+
+    @staticmethod
+    def _region_fits(region, context, count=None):
+        if not _valid_rect(region):
+            return False
+        x0, y0, x1, y1 = region
+        width, height = context.image.size
+        if x0 < 0 or y0 < 0 or x1 > width or y1 > height:
+            return False
+        region_width = x1 - x0
+        region_height = y1 - y0
+        if not _MIN_CELL_EDGE <= region_height <= _MAX_CELL_EDGE:
+            return False
+        if region_width > _MAX_CELL_EDGE * 8 or region_width < _MIN_CELL_EDGE:
+            return False
+        if count is not None and (
+                type(count) is not int or not 1 <= count <= 8
+                or region_width % count != 0
+                or not _MIN_CELL_EDGE <= region_width // count <= _MAX_CELL_EDGE):
+            return False
+        if region_width * region_height > _MAX_REGION_PIXELS:
+            return False
+        return True
+
+    @staticmethod
+    def _format_region(region):
+        return "({0}, {1}, {2}, {3}) px".format(*region)
+
+    def _set_error(self, error):
+        messages = {
+            "region": "The selected digit region is invalid.",
+            "masked": "The selected region overlaps a masked area.",
+            "image": "The current paused frame is unavailable.",
+            "digits": "Enter exactly one ASCII digit for each cell.",
+            "frame": "Resume then pause on a newer frame before this operation.",
+            "limit": "Only 1–8 cells with supported pixel dimensions are available.",
+            "settings": "Cell count or direction changed. Confirm samples again.",
+        }
+        code = getattr(error, "code", None)
+        self._set_status(messages.get(code, "The digit-strip operation was not accepted."))
+
+    def _digits_value(self):
+        try:
+            return self.digits_entry.get()
+        except Exception:
+            return ""
+
+    def _result_text(self):
+        try:
+            return self._result_text_var.get()
+        except Exception:
+            return ""
+
+    def _set_result(self, text):
+        self._result_text_var.set(text)
+
+    def _set_status(self, text):
+        self._status_text_var.set(text)
+
+    def _update_controls(self):
+        if not hasattr(self, "sample_button"):
+            return
+        settings_ready = self._selected_settings() is not None
+        region_ready = self._region is not None and self._scope_fingerprint is not None
+        state = "disabled" if self._busy else "normal"
+        self.select_button.configure(state=state)
+        self.apply_region_button.configure(state=state)
+        enabled = "normal" if not self._busy and region_ready and settings_ready else "disabled"
+        self.sample_button.configure(state=enabled)
+        can_read = (not self._busy and region_ready and settings_ready
+                    and len(self._sample_frame_ids) >= 2)
+        self.read_button.configure(state="normal" if can_read else "disabled")
+        self.compare_button.configure(
+            state=("normal" if not self._busy and self._comparison is not None else "disabled"),
+        )
+        self.clear_button.configure(state=state)
+
+
+# OpenAI-Codex_Source_Code_03

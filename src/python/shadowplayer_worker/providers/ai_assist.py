@@ -1346,6 +1346,13 @@ class MultimodalClient:
             envelope = _response_json(
                 decoded, "The endpoint returned an unsupported chat response",
             )
+            if (self.config.provider == "ollama_local"
+                    and purpose != HISTORICAL_REVIEW_PURPOSE):
+                _reject_remote_model_markers(envelope)
+                if (isinstance(envelope, dict) and "model" in envelope
+                        and (type(envelope["model"]) is not str
+                             or envelope["model"] != self.config.model)):
+                    raise ProviderError("The selected local model response could not be verified")
             if purpose == HISTORICAL_REVIEW_PURPOSE:
                 _reject_remote_model_markers(envelope)
                 if (not isinstance(envelope, dict)
@@ -1425,3 +1432,4 @@ def add_accepted_action_label(policy, suggestion: ActionSuggestion, dx, dy,
 
 
 # Signature: OpenAI-Codex
+# Signature: OpenAI-Codex_Source_Code_04

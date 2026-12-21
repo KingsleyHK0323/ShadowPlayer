@@ -18,6 +18,8 @@ from shadowplayer_worker.providers.ai_assist import (
     ALLOWED_ACTIONS,
     ActionSuggestion,
     MultimodalClient as _MultimodalClient,
+    HistoricalReviewFailure,
+    HistoricalReviewFailureCode,
     ProviderConfig,
     ProviderError,
     PROVIDER_DEFAULTS,
@@ -391,6 +393,133 @@ class ModelSelectionTests(unittest.TestCase):
         self.assertEqual(transport.call_count, 1)
         request = transport.call_args.args[0]
         self.assertEqual(request.data, prepared.body)
+
+    def test_local_ollama_general_purposes_accept_exact_and_legacy_model_fields(self):
+        suggestion = {"suggestion": {
+            "action": "stay", "reason": "Synthetic bounded response.", "confidence": .9,
+        }}
+        cases = (
+            ("signal_review", "text", None, {"dx": 0, "dy": 1}, suggestion),
+            ("signal_review", "text", "llava:7b", {"dx": 0, "dy": 1}, suggestion),
+            ("scope_reading", "vision", None, {}, {"text": [], "events": []}),
+            ("scope_reading", "vision", "llava:7b", {}, {"text": [], "events": []}),
+        )
+        for purpose, modality, response_model, context, content in cases:
+            with self.subTest(purpose=purpose, response_model=response_model):
+                config = ProviderConfig(
+                    "local", PROVIDER_DEFAULTS["ollama_local"][1], "llava:7b",
+                    provider="ollama_local", modality=modality,
+                )
+                response = {"message": {"role": "assistant", "content": json.dumps(content)}}
+                if response_model is not None:
+                    response["model"] = response_model
+                transport = Mock(return_value=FakeResponse(json.dumps(response).encode("utf-8")))
+                client = MultimodalClient(config, transport)
+                image = png() if modality == "vision" else None
+                prepared = client.prepare_request(image, context, purpose=purpose)
+                result = client.inspect(
+                    image, context, confirmed=True, prepared_request=prepared, purpose=purpose,
+                )
+                self.assertEqual(result.modality, "scope_reading" if purpose == "scope_reading" else modality)
+                transport.assert_called_once()
+
+    def test_local_ollama_general_purposes_reject_bad_identity_and_nested_remote_markers(self):
+        suggestion = {"suggestion": {
+            "action": "stay", "reason": "Synthetic bounded response.", "confidence": .9,
+        }}
+        invalid_fields = (
+            {"model": "different:7b"},
+            {"model": None},
+            {"model": 7},
+            {"metadata": {"Remote-Host": "synthetic-private-host"}},
+        )
+        cases = (
+            ("signal_review", "text", {"dx": 0, "dy": 1}, None),
+            ("scope_reading", "vision", {}, png()),
+        )
+        for purpose, modality, context, image in cases:
+            for invalid in invalid_fields:
+                with self.subTest(purpose=purpose, invalid=invalid):
+                    config = ProviderConfig(
+                        "local", PROVIDER_DEFAULTS["ollama_local"][1], "llava:7b",
+                        provider="ollama_local", modality=modality,
+                    )
+                    response = {"model": "llava:7b", "message": {
+                        "role": "assistant", "content": json.dumps(
+                            suggestion if purpose == "signal_review" else {"text": [], "events": []},
+                        ),
+                    }}
+                    response.update(invalid)
+                    transport = Mock(return_value=FakeResponse(json.dumps(response).encode("utf-8")))
+                    client = MultimodalClient(config, transport)
+                    prepared = client.prepare_request(image, context, purpose=purpose)
+                    with self.assertRaisesRegex(
+                            ProviderError, "The selected local model response could not be verified") as raised:
+                        client.inspect(
+                            image, context, confirmed=True, prepared_request=prepared, purpose=purpose,
+                        )
+                    self.assertNotIn("different:7b", str(raised.exception))
+                    self.assertNotIn("synthetic-private-host", str(raised.exception))
+                    transport.assert_called_once()
+
+    def test_historical_local_review_still_requires_exact_response_model(self):
+        config = ProviderConfig(
+            "local", PROVIDER_DEFAULTS["ollama_local"][1], "llava:7b",
+            provider="ollama_local", modality="text",
+        )
+        content = {"suggestion": {
+            "action": "unknown", "reason": "Synthetic response needs review.", "confidence": .8,
+        }}
+        context = {"dx": 0, "dy": 1}
+        cases = (
+            ({}, False),
+            ({"model": None}, False),
+            ({"model": "different:7b"}, False),
+            ({"model": "llava:7b"}, True),
+        )
+        for identity_fields, accepted in cases:
+            with self.subTest(identity_fields=identity_fields):
+                response = {
+                    **identity_fields,
+                    "message": {"role": "assistant", "content": json.dumps(content)},
+                }
+                transport = Mock(return_value=FakeResponse(json.dumps(response).encode("utf-8")))
+                client = MultimodalClient(config, transport)
+                prepared = client.prepare_request(None, context, purpose="historical_review")
+                if accepted:
+                    result = client.inspect(
+                        None, context, confirmed=True, prepared_request=prepared,
+                        purpose="historical_review",
+                    )
+                    self.assertEqual(result.suggestion.action, "unknown")
+                else:
+                    with self.assertRaises(HistoricalReviewFailure) as raised:
+                        client.inspect(
+                            None, context, confirmed=True, prepared_request=prepared,
+                            purpose="historical_review",
+                        )
+                    self.assertIs(
+                        raised.exception.code, HistoricalReviewFailureCode.RESPONSE_UNVERIFIED,
+                    )
+                    self.assertNotIn("different:7b", str(raised.exception))
+                transport.assert_called_once()
+
+    def test_ollama_cloud_response_identity_is_not_checked_as_local(self):
+        config = ProviderConfig(
+            "cloud", PROVIDER_DEFAULTS["ollama_cloud"][1], "chosen-cloud-model", "offline-test-key",
+            provider="ollama_cloud", modality="text",
+        )
+        response = {
+            "model": "provider-reported-cloud-model",
+            "message": {"role": "assistant", "content": json.dumps({"suggestion": {
+                "action": "stay", "reason": "Synthetic cloud response.", "confidence": .9,
+            }})},
+        }
+        transport = Mock(return_value=FakeResponse(json.dumps(response).encode("utf-8")))
+        client = MultimodalClient(config, transport)
+        result = client.inspect(None, {"dx": 0, "dy": 1}, confirmed=True)
+        self.assertEqual(result.suggestion.action, "stay")
+        transport.assert_called_once()
 
     def test_local_metadata_failure_or_stale_scope_never_consumes_send_gate(self):
         config = ProviderConfig("local", PROVIDER_DEFAULTS["ollama_local"][1],
@@ -1862,3 +1991,4 @@ class ScopeSceneKindParsingTests(unittest.TestCase):
 if __name__ == "__main__":
     unittest.main()
 # Layout: OpenAI-Codex_layout_architect
+# Signature: OpenAI-Codex_Source_Code_04

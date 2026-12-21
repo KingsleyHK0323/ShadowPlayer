@@ -7,6 +7,8 @@ Its preference fixture is synthetic; the notice flow is cancelled and never acce
 OpenAI-Codex_qa_language_windows
 """
 
+# OpenAI-Codex_SourceCode01
+
 from __future__ import annotations
 
 from contextlib import ExitStack
@@ -119,6 +121,37 @@ RECORD_EXAMPLE_LABELS = {
     "zh-TW": "紀錄目前畫面示範",
     "zh-CN": "记录当前画面示范",
 }
+DIGIT_STRIP_LABELS = {
+    "en-GB": (
+        "Read digit strip locally", "Hide digit strip", "Select digit region…",
+        "Region: not selected", "Apply region", "Confirm sample", "Read digits",
+        "Compare values",
+    ),
+    "en-US": (
+        "Read digit strip locally", "Hide digit strip", "Select digit region…",
+        "Region: not selected", "Apply region", "Confirm sample", "Read digits",
+        "Compare values",
+    ),
+    "zh-HK": (
+        "在本機讀取數字列", "隱藏數字列", "選取數字區域…", "區域：尚未選取",
+        "套用區域", "確認樣本", "讀取數字", "比較數值",
+    ),
+    "zh-TW": (
+        "在本機讀取數字列", "隱藏數字列", "選取數字區域…", "區域：尚未選取",
+        "套用區域", "確認樣本", "讀取數字", "比較數值",
+    ),
+    "zh-CN": (
+        "在本地读取数字带", "隐藏数字带", "选择数字区域…", "区域：尚未选择",
+        "应用区域", "确认样本", "读取数字", "比较数值",
+    ),
+}
+DIRECTION_LABELS = {
+    "en-GB": ("Left to right", "Right to left"),
+    "en-US": ("Left to right", "Right to left"),
+    "zh-HK": ("由左至右", "由右至左"),
+    "zh-TW": ("由左至右", "由右至左"),
+    "zh-CN": ("从左到右", "从右到左"),
+}
 UI_TIMEOUT_MS = 90_000
 SCREEN_DATA_SENTINEL = "ScreenData:ModelLabel_42"
 SYNTHETIC_SAVED_LANGUAGE = "zh-HK"
@@ -213,6 +246,86 @@ def _one_button(parent, label: str, stage: str, code: str, *, mapped: bool = Tru
     matches = _buttons(parent, label, mapped=mapped)
     _check(len(matches) == 1, stage, code)
     return matches[0]
+
+
+def _displayed_widget_text(root, widget) -> str:
+    variable_name = str(widget.cget("textvariable"))
+    if variable_name:
+        return str(root.getvar(variable_name))
+    return str(widget.cget("text"))
+
+
+def _one_digit_strip_button(parent, root, label: str, code: str):
+    matches = [
+        widget for widget in _widgets(parent)
+        if widget.winfo_class() == "TButton"
+        and widget.winfo_ismapped() == 1
+        and _displayed_widget_text(root, widget) == label
+    ]
+    _check(len(matches) == 1, "DIGIT_STRIP", code)
+    return matches[0]
+
+
+def _verify_digit_strip_panel(root, code: str, data_entry) -> None:
+    (expand_label, collapse_label, select_label, region_label, apply_label,
+     confirm_label, read_label, compare_label) = DIGIT_STRIP_LABELS[code]
+    stage = "DIGIT_STRIP"
+    expand = _one_digit_strip_button(root, root, expand_label, "EXPAND_BUTTON_NOT_UNIQUE")
+    _check(str(expand.cget("state")) == "normal", stage, "PANEL_NOT_AVAILABLE")
+    expand.invoke()
+    root.update_idletasks()
+    panel = expand.master
+
+    _one_digit_strip_button(panel, root, collapse_label, "COLLAPSE_BUTTON_NOT_UNIQUE")
+    region_matches = [
+        widget for widget in _widgets(root)
+        if widget.winfo_class() == "TLabel"
+        and widget.winfo_ismapped() == 1
+        and _displayed_widget_text(root, widget) == region_label
+    ]
+    _check(len(region_matches) == 1, stage, "REGION_LABEL_NOT_UNIQUE")
+    select = _one_digit_strip_button(panel, root, select_label, "SELECT_REGION_BUTTON_NOT_UNIQUE")
+    apply = _one_digit_strip_button(panel, root, apply_label, "APPLY_REGION_BUTTON_NOT_UNIQUE")
+    confirm = _one_digit_strip_button(panel, root, confirm_label, "CONFIRM_BUTTON_NOT_UNIQUE")
+    read = _one_digit_strip_button(panel, root, read_label, "READ_BUTTON_NOT_UNIQUE")
+    compare = _one_digit_strip_button(panel, root, compare_label, "COMPARE_BUTTON_NOT_UNIQUE")
+    direction_values = DIRECTION_LABELS[code]
+    direction_choices = [
+        widget for widget in _widgets(panel)
+        if widget.winfo_class() == "TCombobox"
+        and widget.winfo_ismapped() == 1
+        and tuple(str(value) for value in widget.cget("values")) == direction_values
+    ]
+    _check(len(direction_choices) == 1,
+           stage, "DIRECTION_CHOICES_NOT_UNIQUE_OR_ORDERED")
+    direction_choice = direction_choices[0]
+    _check(str(direction_choice.cget("state")) == "readonly",
+           stage, "DIRECTION_CHOICE_NOT_READONLY")
+    _check(direction_choice.current() == -1,
+           stage, "DIRECTION_CHOICE_SELECTED_WITHOUT_USER_INPUT")
+    _check(str(select.cget("state")) == "normal", stage, "SELECT_CONTROL_UNAVAILABLE")
+    _check(str(apply.cget("state")) == "normal", stage, "APPLY_CONTROL_UNAVAILABLE")
+    _check(str(confirm.cget("state")) == "disabled", stage, "CONFIRM_ENABLED_WITHOUT_FRAME")
+    _check(str(read.cget("state")) == "disabled", stage, "READ_ENABLED_WITHOUT_SAMPLES")
+    _check(str(compare.cget("state")) == "disabled", stage, "COMPARE_ENABLED_WITHOUT_READINGS")
+    _check(str(data_entry.get()) == SCREEN_DATA_SENTINEL,
+           stage, "DATA_ENTRY_CHANGED_WHILE_EXPANDING")
+
+    _one_digit_strip_button(panel, root, collapse_label, "COLLAPSE_BUTTON_NOT_UNIQUE").invoke()
+    root.update_idletasks()
+    _one_digit_strip_button(root, root, expand_label, "REOPEN_BUTTON_NOT_UNIQUE")
+    _check(not [widget for widget in _widgets(panel)
+                if widget.winfo_class() == "TButton"
+                and widget.winfo_ismapped() == 1
+                and _displayed_widget_text(root, widget) == collapse_label],
+           stage, "PANEL_DID_NOT_COLLAPSE")
+    _check(not [widget for widget in _widgets(panel)
+                if widget.winfo_class() == "TButton"
+                and widget.winfo_ismapped() == 1
+                and _displayed_widget_text(root, widget) == select_label],
+           stage, "PANEL_CONTENT_REMAINS_MAPPED")
+    _check(str(data_entry.get()) == SCREEN_DATA_SENTINEL,
+           stage, "DATA_ENTRY_CHANGED_WHILE_COLLAPSING")
 
 
 def _top_levels(root):
@@ -585,6 +698,7 @@ def _monitor_data_entry(root, language, code: str, state) -> None:
         state["data_sentinel_set"] = True
     _check(str(entry.get()) == SCREEN_DATA_SENTINEL,
            "DATA", "USER_DATA_CHANGED_BY_LANGUAGE")
+    _verify_digit_strip_panel(root, code, entry)
 
 
 def _drive_notice(root, language, state) -> None:

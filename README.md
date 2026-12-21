@@ -41,6 +41,12 @@ The 1.0.1 source candidate includes these scoped updates:
 - Show fixed, non-sensitive Ollama model-check diagnostics on the AI settings page in the five existing display languages. Historical review maps model-check outcomes to broader pre-send failure categories and does not expose those detailed diagnostics. The earlier local request failure has not been re-tested, so its cause remains unverified.
 - Regression tests cover saving and loading the existing `.spcompare.json` comparison file, preserving its human holdout and local AI provenance, and refusing to overwrite an existing file.
 
+On **Game Monitor**, open **Read digit strip locally** while one selected window's authorized, masked frame is paused. Choose **Select digit region…** or enter `x0`, `y0`, `x1`, and `y1` and choose **Apply region**. Set **Cells** (1–8) and **Direction**, enter the visible string under **Digits (ASCII)**, and choose **Confirm sample**. Resume and pause on a newer frame with the same scope and masks, then confirm again. Choose **Read digits** on two still newer frames, then choose **Compare values** while the second reading is current. <!-- OpenAI-Codex_SourceCode05 -->
+
+The reader supports equal-width cells 8–128 px wide and a strip height of 8–128 px. A reported digit needs confirmation from two distinct sample frames. Unknown or conflicting cells are not filled as zero, and leading zeros are preserved. Scope or mask changes clear the local samples and readings. Images are not saved or sent, and the panel does not control input. This is a bounded fixed-strip reader, not general OCR. Real-screen and game acceptance have not been established. <!-- OpenAI-Codex_SourceCode05 -->
+
+For Ollama local, general signal review and scope reading reject replies with `remote_model` or `remote_host` markers or an explicit response model that differs from the selected model. Legacy general replies without a `model` field remain compatible. Historical review requires an exact response-model match. These checks do not indicate that an Ollama service was contacted. <!-- OpenAI-Codex_SourceCode05 -->
+
 These source-candidate changes do not establish live Ollama behavior, physical controller compatibility or full real-user acceptance. <!-- OpenAI-Codex_Source_Code_05 -->
 
 ### 1.0.0 Public Beta — published Windows acceptance package
