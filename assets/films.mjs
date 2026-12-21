@@ -181,7 +181,7 @@ if (page && hero) {
     return { id: record.id, duration, src, poster, vtt, chapters, webm };
   }
 
-  async function readJson(url, timeoutMs, parentSignal = null) {
+  async function readJson(url, timeoutMs, parentSignal = null, cacheMode = "force-cache") {
     const controller = new AbortController();
     const timeoutId = window.setTimeout(() => controller.abort(), timeoutMs);
     const abortParent = () => controller.abort();
@@ -194,7 +194,7 @@ if (page && hero) {
         credentials: "omit",
         mode: "same-origin",
         redirect: "error",
-        cache: "force-cache",
+        cache: cacheMode,
         signal: controller.signal
       });
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
@@ -440,7 +440,7 @@ if (page && hero) {
     const controller = new AbortController();
     state.chapterController = controller;
     try {
-      const raw = await readJson(record.chapters, 7000, controller.signal);
+      const raw = await readJson(record.chapters, 7000, controller.signal, "no-cache");
       if (token !== state.selectionToken || state.selectedId !== record.id || controller.signal.aborted) return;
       if (!Array.isArray(raw)) return;
       state.chapterFile = record.chapters;
@@ -635,7 +635,7 @@ if (page && hero) {
     const token = ++state.manifestToken;
     const request = (async () => {
       try {
-        const raw = await readJson(manifestUrl, 8000, controller.signal);
+        const raw = await readJson(manifestUrl, 8000, controller.signal, "no-cache");
         if (token !== state.manifestToken || controller.signal.aborted) return null;
         if (!raw || raw.version !== 1 || !Array.isArray(raw.videos)) throw new Error("Invalid manifest");
         const records = new Map();

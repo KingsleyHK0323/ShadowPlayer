@@ -79,7 +79,7 @@ function mediaId(value) {
 }
 
 function safeArtifactUrl(base, relative) {
-  if (typeof relative !== "string" || !relative || relative.startsWith("/") || relative.includes("\\") || relative.includes(":") || relative.split("/").includes("..")) {
+  if (typeof relative !== "string" || !relative || relative.startsWith("/") || relative.includes("\\") || relative.includes(":") || relative.includes("?") || relative.includes("#") || relative.split("/").includes("..")) {
     throw new Error("Manifest contains an unsafe artifact path.");
   }
   const url = new URL(relative, base);
@@ -345,9 +345,9 @@ async function checkedAsset(base, manifest, relative) {
 }
 
 async function loadManifest(base, suppliedManifest = null) {
+  const manifestUrl = new URL("videos/manifest.json", base);
   let manifest = suppliedManifest;
   if (!manifest) {
-    const manifestUrl = new URL("videos/manifest.json", base);
     const response = await fetchWithRetry(manifestUrl, "Video manifest");
     manifest = await response.json();
   }
@@ -367,7 +367,10 @@ async function loadManifest(base, suppliedManifest = null) {
       if (typeof item.vtt !== "string") throw new Error(`English captions are missing for ${id}.`);
       safeArtifactUrl(videoBase, item.vtt);
     }
-    if (id === "05-hero" && typeof item.webm !== "string") throw new Error("Hero WebM is missing from the manifest.");
+    if (id === "05-hero") {
+      if (typeof item.webm !== "string") throw new Error("Hero WebM is missing from the manifest.");
+      safeArtifactUrl(videoBase, item.webm);
+    }
     if (id === "03-trailer" && item.chapters !== null) throw new Error("The trailer must not declare stale chapter data.");
   }
   if (byId.size !== 5) throw new Error("Manifest contains duplicate or unexpected video ids.");
@@ -634,7 +637,8 @@ async function checkLayoutAndLocales(page, engine) {
       }
       for (const width of LAYOUT_WIDTHS) {
         await page.setViewportSize({ width, height: 800 });
-        await page.waitForTimeout(60);
+        await page.waitForFunction((expectedWidth) => window.innerWidth === expectedWidth && window.innerHeight === 800, width, { timeout: 3_000 });
+        await page.locator("[data-film-select]").first().waitFor({ state: "visible", timeout: 3_000 });
         const geometry = await page.evaluate(() => {
           const describe = (element) => {
             const rect = element.getBoundingClientRect();
