@@ -13,6 +13,9 @@ from shadowplayer_worker.app.locale_monitor import MESSAGES as monitor_messages
 
 _CODES = ("en-GB", "en-US", "zh-HK", "zh-TW", "zh-CN")
 _LANGUAGE_INDEX = {"en-GB": 0, "zh-HK": 1, "zh-TW": 2, "zh-CN": 3}
+_EN_US_EXPECTED_OVERRIDES = {
+    "Region selection was cancelled.": "Region selection was canceled.",
+}
 
 _EXPECTED_MESSAGES = {
     "Read digit strip locally": (
@@ -313,7 +316,10 @@ class DigitStripLanguageTests(unittest.TestCase):
                 self.assertEqual(monitor_messages[english], translations)
                 self.assertEqual(len(translations), 4)
                 for code in _CODES:
-                    expected = english if code == "en-US" else translations[_LANGUAGE_INDEX[code]]
+                    expected = (
+                        _EN_US_EXPECTED_OVERRIDES.get(english, english)
+                        if code == "en-US" else translations[_LANGUAGE_INDEX[code]]
+                    )
                     with self.subTest(language=code):
                         self.assertEqual(language.text(english, code), expected)
         for english, translations in _REUSED_MESSAGES.items():
@@ -330,7 +336,9 @@ class DigitStripLanguageTests(unittest.TestCase):
             ("Read {0}. Resume then pause on another frame to compare.", ("0007",)),
             ("Read {0}. Choose Compare values to see the change.", ("0007",)),
             ("Region: {0}", ("(12, 20, 84, 40) px",)),
-            ("Value change: {0} − {1} = {2}", ("0007", "0012", "+0005")),
+            ("Value change: {0} − {1} = {2}", ("0012", "0007", "+0005")),
+            ("Value change: {0} − {1} = {2}", ("0001", "0011", "-0010")),
+            ("Value change: {0} − {1} = {2}", ("0000", "0000", "+0000")),
         )
         for code in _CODES:
             for template, values in cases:
@@ -345,6 +353,52 @@ class DigitStripLanguageTests(unittest.TestCase):
                 self.assertEqual(language.text("0007", code), "0007")
                 for coordinate_label in ("x0", "y0", "x1", "y1"):
                     self.assertEqual(language.text(coordinate_label, code), coordinate_label)
+
+    def test_digit_templates_follow_sequential_language_changes(self):
+        previous = language.current()
+        cases = (
+            ("Enter exactly {0} ASCII digits, one for each cell.", ("4",)),
+            ("Read {0}. Resume then pause on another frame to compare.", ("0007",)),
+            ("Read {0}. Choose Compare values to see the change.", ("0007",)),
+            ("Region: {0}", ("(12, 20, 84, 40) px",)),
+            ("Value change: {0} − {1} = {2}", ("0012", "0007", "+0005")),
+            ("Value change: {0} − {1} = {2}", ("0001", "0011", "-0010")),
+            ("Value change: {0} − {1} = {2}", ("0000", "0000", "+0000")),
+        )
+        try:
+            for code in _CODES:
+                language.select(code)
+                for template, values in cases:
+                    with self.subTest(language=code, template=template):
+                        expected = language.text(template).format(*values)
+                        self.assertEqual(language.text(template.format(*values)), expected)
+        finally:
+            language.select(previous)
+
+    def test_short_templates_reject_non_numeric_or_unbounded_values(self):
+        invalid = (
+            "Enter exactly 9 ASCII digits, one for each cell.",
+            "Enter exactly ９ ASCII digits, one for each cell.",
+            "Read confidential. Resume then pause on another frame to compare.",
+            "Region: personal notes",
+            "Region: (12, 20, 10000, 40) px",
+            "Value change: 0012 − 0007 = +0004",
+        )
+        for code in _CODES:
+            for value in invalid:
+                with self.subTest(language=code, value=value):
+                    self.assertEqual(language.text(value, code), value)
+
+    def test_region_cancel_key_matches_panel_source_and_us_display(self):
+        source = (
+            SOURCE_ROOT / "src" / "python" / "shadowplayer_worker" / "app"
+            / "digit_strip_ui.py"
+        )
+        panel_text = source.read_text(encoding="utf-8")
+        message = "Region selection was cancelled."
+        self.assertIn('self._set_status("Region selection was cancelled.")', panel_text)
+        self.assertIn(message, language.MESSAGES)
+        self.assertEqual(language.text(message, "en-US"), "Region selection was canceled.")
 
     def test_new_templates_use_matching_contiguous_plain_placeholders(self):
         for english, translations in _EXPECTED_MESSAGES.items():

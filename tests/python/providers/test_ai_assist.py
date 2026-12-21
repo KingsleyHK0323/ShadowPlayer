@@ -462,6 +462,7 @@ class ModelSelectionTests(unittest.TestCase):
                     self.assertNotIn("synthetic-private-host", str(raised.exception))
                     transport.assert_called_once()
 
+    # OpenAI-Codex_SourceCode05
     def test_historical_local_review_still_requires_exact_response_model(self):
         config = ProviderConfig(
             "local", PROVIDER_DEFAULTS["ollama_local"][1], "llava:7b",
@@ -491,7 +492,12 @@ class ModelSelectionTests(unittest.TestCase):
                         None, context, confirmed=True, prepared_request=prepared,
                         purpose="historical_review",
                     )
-                    self.assertEqual(result.suggestion.action, "unknown")
+                    self.assertIsNotNone(result.suggestion)
+                    self.assertIsNone(result.suggestion.action)
+                    self.assertEqual(
+                        result.suggestion.reason, content["suggestion"]["reason"],
+                    )
+                    self.assertEqual(result.suggestion.confidence, .8)
                 else:
                     with self.assertRaises(HistoricalReviewFailure) as raised:
                         client.inspect(

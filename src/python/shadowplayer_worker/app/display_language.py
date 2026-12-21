@@ -45,6 +45,19 @@ _MAX_DYNAMIC_TEXT_LENGTH = 4096
 _MAX_DYNAMIC_TEMPLATE_LENGTH = 1024
 _MAX_DYNAMIC_BUCKET_SIZE = 32
 _MAX_DYNAMIC_MATCH_STEPS = 512
+# Keep low-prefix matches limited to audited digit-strip formats and numeric captures.
+_SHORT_DYNAMIC_CAPTURE_PATTERNS = {
+    "Enter exactly {0} ASCII digits, one for each cell.": (r"[1-8]",),
+    "Read {0}. Resume then pause on another frame to compare.": (r"[0-9]{1,8}",),
+    "Read {0}. Choose Compare values to see the change.": (r"[0-9]{1,8}",),
+    "Region: {0}": (
+        r"\((?:0|[1-9][0-9]{0,3}), (?:0|[1-9][0-9]{0,3}), "
+        r"(?:0|[1-9][0-9]{0,3}), (?:0|[1-9][0-9]{0,3})\) px",
+    ),
+    "Value change: {0} − {1} = {2}": (
+        r"[0-9]{1,8}", r"[0-9]{1,8}", r"[+-][0-9]{1,8}",
+    ),
+}
 
 
 def _placeholder_signature(value: str) -> Counter:
@@ -127,7 +140,7 @@ def _template_parts(value: str):
         return None
     fixed_prefix = parts[0][1]
     fixed_words = tuple(word for word in fixed_prefix.split() if any(character.isalpha() for character in word))
-    if (
+    if value not in _SHORT_DYNAMIC_CAPTURE_PATTERNS and (
         len(fixed_prefix) < _DYNAMIC_PREFIX_LENGTH
         or sum(character.isalpha() for character in fixed_prefix) < 8
         or len(fixed_words) < 3
@@ -143,12 +156,46 @@ def _build_dynamic_index(messages):
         parts = _template_parts(english)
         if parts is None:
             continue
-        prefix = english[:_DYNAMIC_BUCKET_LENGTH]
+        prefix = parts[0][1][:_DYNAMIC_BUCKET_LENGTH]
         buckets.setdefault(prefix, []).append((parts, translated))
     return {prefix: tuple(entries) for prefix, entries in buckets.items()}
 
 
 _DYNAMIC_TEMPLATES = _build_dynamic_index(MESSAGES)
+
+
+def _dynamic_candidates(value: str):
+    candidates = []
+    for length in range(min(len(value), _DYNAMIC_BUCKET_LENGTH), 0, -1):
+        candidates.extend(_DYNAMIC_TEMPLATES.get(value[:length], ()))
+        if len(candidates) > _MAX_DYNAMIC_BUCKET_SIZE:
+            return ()
+    return tuple(candidates)
+
+
+def _template_key(parts) -> str:
+    return "".join(
+        item if kind == "literal" else "{" + str(item) + "}"
+        for kind, item in parts
+    )
+
+
+def _short_dynamic_captures_are_valid(parts, captured) -> bool:
+    template = _template_key(parts)
+    patterns = _SHORT_DYNAMIC_CAPTURE_PATTERNS.get(template)
+    if patterns is None:
+        return True
+    if (len(captured) != len(patterns)
+            or any(re.fullmatch(pattern, value) is None
+                   for pattern, value in zip(patterns, captured))):
+        return False
+    if template == "Value change: {0} − {1} = {2}":
+        first, second, signed_difference = captured
+        if len(first) != len(second) or len(signed_difference) != len(first) + 1:
+            return False
+        difference = int(first) - int(second)
+        return signed_difference == f"{difference:+0{len(first) + 1}d}"
+    return True
 
 
 class _DynamicMatchLimit(Exception):
@@ -216,16 +263,16 @@ def _match_template(parts, value: str, steps=None):
 
 
 def _translate_dynamic(value: str, code: str) -> str:
-    if len(value) > _MAX_DYNAMIC_TEXT_LENGTH or len(value) < _DYNAMIC_BUCKET_LENGTH:
+    if len(value) > _MAX_DYNAMIC_TEXT_LENGTH:
         return value
-    candidates = _DYNAMIC_TEMPLATES.get(value[:_DYNAMIC_BUCKET_LENGTH], ())
-    if not candidates or len(candidates) > _MAX_DYNAMIC_BUCKET_SIZE:
+    candidates = _dynamic_candidates(value)
+    if not candidates:
         return value
     selected = None
     steps = [0]
     for parts, translated in candidates:
         captured = _match_template(parts, value, steps)
-        if captured is None:
+        if captured is None or not _short_dynamic_captures_are_valid(parts, captured):
             continue
         if selected is not None:
             return value
@@ -262,16 +309,16 @@ def _americanize_registered_text(value: str) -> str:
 
 
 def _translate_us_dynamic(value: str) -> str:
-    if len(value) > _MAX_DYNAMIC_TEXT_LENGTH or len(value) < _DYNAMIC_BUCKET_LENGTH:
+    if len(value) > _MAX_DYNAMIC_TEXT_LENGTH:
         return value
-    candidates = _DYNAMIC_TEMPLATES.get(value[:_DYNAMIC_BUCKET_LENGTH], ())
-    if not candidates or len(candidates) > _MAX_DYNAMIC_BUCKET_SIZE:
+    candidates = _dynamic_candidates(value)
+    if not candidates:
         return value
     selected = None
     steps = [0]
     for parts, _translated in candidates:
         captured = _match_template(parts, value, steps)
-        if captured is None:
+        if captured is None or not _short_dynamic_captures_are_valid(parts, captured):
             continue
         if selected is not None:
             return value
@@ -279,10 +326,7 @@ def _translate_us_dynamic(value: str) -> str:
     if selected is None:
         return value
     parts, captured = selected
-    template = "".join(
-        item if kind == "literal" else "{" + str(item) + "}"
-        for kind, item in parts
-    )
+    template = _template_key(parts)
     try:
         return _americanize_registered_text(template).format(*captured)
     except (IndexError, KeyError, ValueError):
@@ -363,3 +407,4 @@ def lines(english: str, code: str | None = None) -> str:
 
 
 __all__ = ("LANGUAGE_NAMES", "MESSAGES", "current", "select", "selection_serial", "text", "lines")
+# Signature: OpenAI-Codex_SourceCode04

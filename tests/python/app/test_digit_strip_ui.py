@@ -252,6 +252,7 @@ class DigitStripPanelTests(unittest.TestCase):
         self.assertEqual(self.begin_calls, [])
 
     def test_dynamic_labels_use_source_variables_and_direction_refresh_keeps_index(self):
+        # OpenAI-Codex_SourceCode03: refresh labels through the widget that owns the hook.
         panel = self.make_panel()
         self.assertIs(panel.toggle_button.cget("textvariable"), panel._toggle_text)
         self.assertIs(panel.region_label.cget("textvariable"), panel._region_text)
@@ -287,13 +288,13 @@ class DigitStripPanelTests(unittest.TestCase):
         with patch.object(
                 display_language, "text",
                 side_effect=lambda value, _code=None: translations.get(value, value)):
-            panel._shadowplayer_refresh_choice_labels("zh-HK")
+            panel.direction_choice._shadowplayer_refresh_choice_labels("zh-HK")
             self.assertEqual(panel.direction_choice.values, ("由左至右", "由右至左"))
             panel.count_choice.current(3)
             panel.count_choice.event("<<ComboboxSelected>>")
             panel.direction_choice.current(1)
             panel.direction_choice.event("<<ComboboxSelected>>")
-            panel._shadowplayer_refresh_choice_labels("zh-TW")
+            panel.direction_choice._shadowplayer_refresh_choice_labels("zh-TW")
             self.assertEqual(panel.direction_choice.current(), 1)
             self.assertEqual(panel._selected_settings(), (4, "right_to_left"))
             self.assertEqual(panel.direction_choice.get(), "由右至左")
@@ -563,6 +564,7 @@ class DigitStripPanelTests(unittest.TestCase):
         self.assertEqual(panel.digits_entry.get(), "")
 
     def test_explicit_geometry_encoding_covers_all_fields_and_rejects_unknown_objects(self):
+        # OpenAI-Codex_SourceCode03: use a valid topology for the secondary-monitor fixture.
         base_monitor = MonitorGeometry(11, (0, 0, 1920, 1080), True)
         second_monitor = MonitorGeometry(12, (1920, 0, 3840, 1080), False)
         base_window = _window_geometry()
@@ -584,7 +586,7 @@ class DigitStripPanelTests(unittest.TestCase):
             _window_geometry(dpi=120),
             _window_geometry(
                 origin=(1950, 60), handle=12, bounds=(1920, 0, 3840, 1080),
-                topology=(second_monitor,),
+                topology=(base_monitor, second_monitor),
             ),
             _window_geometry(bounds=(0, 0, 1921, 1080)),
             _window_geometry(topology=(base_monitor, second_monitor)),

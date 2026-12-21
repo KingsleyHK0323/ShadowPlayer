@@ -19,6 +19,7 @@ $previousProductCode = '{C6E1EF7A-153E-5C57-8A1D-EBB732EAC5A0}'
 $expectedUpgradeCode = '{4A5315AC-1648-50E0-A775-EA9B27AE5C70}'
 $registrationInteropSource = @'
 using System;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Text;
 
@@ -812,6 +813,279 @@ namespace ShadowPlayerFirstRunUi {
 }
 '@
 Add-Type -TypeDefinition $firstRunWindowInteropSource -Language CSharp -ErrorAction Stop
+
+# OpenAI-Codex_SourceCode01
+$practiceChildInteropSource = @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public static class ShadowPlayerInstalledPracticeProbe {
+    public sealed class WindowSnapshot {
+        public IntPtr Handle { get; set; }
+        public uint ProcessId { get; set; }
+        public bool Visible { get; set; }
+        public bool Minimized { get; set; }
+        public string ClassName { get; set; }
+        public string Title { get; set; }
+        public int ClientWidth { get; set; }
+        public int ClientHeight { get; set; }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct RECT {
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
+    }
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool IsWindow(IntPtr hWnd);
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool IsWindowVisible(IntPtr hWnd);
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool IsIconic(IntPtr hWnd);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int maxCount);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern int GetClassName(IntPtr hWnd, StringBuilder className, int maxCount);
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool GetClientRect(IntPtr hWnd, out RECT rect);
+
+    public static WindowSnapshot InspectWindow(IntPtr hWnd, uint expectedProcessId) {
+        if (hWnd == IntPtr.Zero || !IsWindow(hWnd)) return null;
+        uint processId;
+        if (GetWindowThreadProcessId(hWnd, out processId) == 0
+                || processId != expectedProcessId) return null;
+
+        var title = new StringBuilder(512);
+        var className = new StringBuilder(256);
+        RECT client;
+        bool hasClient = GetClientRect(hWnd, out client);
+        GetWindowText(hWnd, title, title.Capacity);
+        GetClassName(hWnd, className, className.Capacity);
+        return new WindowSnapshot {
+            Handle = hWnd,
+            ProcessId = processId,
+            Visible = IsWindowVisible(hWnd),
+            Minimized = IsIconic(hWnd),
+            ClassName = className.ToString(),
+            Title = title.ToString(),
+            ClientWidth = hasClient ? client.Right - client.Left : 0,
+            ClientHeight = hasClient ? client.Bottom - client.Top : 0
+        };
+    }
+
+    public static bool IsWindowValid(IntPtr hWnd) {
+        return IsWindow(hWnd);
+    }
+}
+'@
+Add-Type -TypeDefinition $practiceChildInteropSource -Language CSharp -ErrorAction Stop
+
+function Write-PracticeProtocolMessage {
+    param(
+        [Parameter(Mandatory = $true)][Diagnostics.Process]$Process,
+        [Parameter(Mandatory = $true)][System.Collections.IDictionary]$Message
+    )
+
+    $json = ConvertTo-Json -InputObject $Message -Depth 3 -Compress
+    if ($json -match '[^\x00-\x7F]') { throw 'Practice child protocol request was not ASCII.' }
+    $bytes = [Text.Encoding]::ASCII.GetBytes($json + [string][char]10)
+    if ($bytes.Length -gt 512) { throw 'Practice child protocol request exceeded its fixed line limit.' }
+    $stream = $Process.StandardInput.BaseStream
+    $stream.Write($bytes, 0, $bytes.Length)
+    $stream.Flush()
+}
+
+function Read-PracticeProtocolLine {
+    param(
+        [Parameter(Mandatory = $true)][Diagnostics.Process]$Process,
+        [Parameter(Mandatory = $true)][ValidateRange(1,5000)][int]$TimeoutMilliseconds
+    )
+
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    $lineBytes = [Collections.Generic.List[byte]]::new()
+    $singleByte = [byte[]]::new(1)
+    while ($lineBytes.Count -lt 512) {
+        $remaining = $TimeoutMilliseconds - [int]$timer.ElapsedMilliseconds
+        if ($remaining -le 0) { throw 'Practice child protocol response exceeded its fixed deadline.' }
+        $readTask = $Process.StandardOutput.BaseStream.ReadAsync($singleByte, 0, 1)
+        if (-not $readTask.Wait($remaining)) {
+            throw 'Practice child protocol response exceeded its fixed deadline.'
+        }
+        $readCount = $readTask.GetAwaiter().GetResult()
+        if ($readCount -ne 1) { throw 'Practice child closed its protocol output unexpectedly.' }
+        if ($singleByte[0] -eq 10) {
+            if ($timer.Elapsed.TotalMilliseconds -ge $TimeoutMilliseconds) {
+                throw 'Practice child protocol response exceeded its fixed deadline.'
+            }
+            return [Text.Encoding]::ASCII.GetString($lineBytes.ToArray())
+        }
+        if ($singleByte[0] -gt 127 -or $singleByte[0] -eq 13) {
+            throw 'Practice child protocol response was not a plain ASCII LF line.'
+        }
+        $lineBytes.Add($singleByte[0])
+    }
+    throw 'Practice child protocol response exceeded its fixed line limit.'
+}
+
+function Assert-PracticeProtocolAcknowledgement {
+    param(
+        [Parameter(Mandatory = $true)][string]$Line,
+        [Parameter(Mandatory = $true)][string]$Session,
+        [Parameter(Mandatory = $true)][ValidateRange(0,1)][int]$Sequence,
+        [Parameter(Mandatory = $true)][ValidateSet('idle','running')][string]$Status,
+        [switch]$Opening
+    )
+
+    $expectedNames = if ($Opening) { @('v','session','seq','status','hwnd') } else { @('v','session','seq','status') }
+    $document = $null
+    try {
+        $document = [System.Text.Json.JsonDocument]::Parse(
+            $Line, [System.Text.Json.JsonDocumentOptions]::new()
+        )
+        $root = $document.RootElement
+        if ($root.ValueKind -ne [System.Text.Json.JsonValueKind]::Object) {
+            throw 'Practice child protocol acknowledgement had an invalid shape.'
+        }
+        $actualNames = @($root.EnumerateObject() | ForEach-Object { $_.Name })
+        if ($actualNames.Count -ne $expectedNames.Count) {
+            throw 'Practice child protocol acknowledgement had an invalid shape.'
+        }
+        foreach ($expectedName in $expectedNames) {
+            if (@($actualNames | Where-Object { $_ -ceq $expectedName }).Count -ne 1) {
+                throw 'Practice child protocol acknowledgement had an invalid shape.'
+            }
+        }
+        if ($root.GetProperty('v').ValueKind -ne [System.Text.Json.JsonValueKind]::Number -or
+            $root.GetProperty('v').GetInt32() -ne 1 -or
+            $root.GetProperty('session').ValueKind -ne [System.Text.Json.JsonValueKind]::String -or
+            $root.GetProperty('session').GetString() -cne $Session -or
+            $root.GetProperty('seq').ValueKind -ne [System.Text.Json.JsonValueKind]::Number -or
+            $root.GetProperty('seq').GetInt32() -ne $Sequence -or
+            $root.GetProperty('status').ValueKind -ne [System.Text.Json.JsonValueKind]::String -or
+            $root.GetProperty('status').GetString() -cne $Status) {
+            throw 'Practice child protocol acknowledgement did not match the expected step.'
+        }
+        if ($Opening) {
+            $windowHandle = $root.GetProperty('hwnd').GetInt64()
+            if ($windowHandle -le 0) { throw 'Practice child window identity was invalid.' }
+            return $windowHandle
+        }
+        return $true
+    }
+    finally {
+        if ($null -ne $document) { $document.Dispose() }
+    }
+}
+
+function Assert-InstalledPracticeChildWindow {
+    param(
+        [Parameter(Mandatory = $true)][long]$WindowHandle,
+        [Parameter(Mandatory = $true)][int]$ProcessId
+    )
+
+    $window = [ShadowPlayerInstalledPracticeProbe]::InspectWindow([IntPtr]$WindowHandle, [uint32]$ProcessId)
+    if ($null -eq $window -or $window.Handle.ToInt64() -ne $WindowHandle -or
+        [int64]$window.ProcessId -ne [int64]$ProcessId -or
+        -not $window.Visible -or
+        $window.Minimized -or
+        $window.ClassName -cne 'ShadowPlayerPracticeV1' -or
+        $window.Title -cne 'ShadowPlayer Practice' -or
+        $window.ClientWidth -ne 480 -or $window.ClientHeight -ne 300) {
+        throw 'Practice child window identity did not match the installed target.'
+    }
+}
+
+function Test-InstalledPracticeChild {
+    param(
+        [Parameter(Mandatory = $true)][string]$ExecutablePath,
+        [Parameter(Mandatory = $true)][string]$WorkingDirectory,
+        [Parameter(Mandatory = $true)][string]$TemporaryDirectory
+    )
+
+    $startInfo = [Diagnostics.ProcessStartInfo]::new()
+    $startInfo.FileName = $ExecutablePath
+    $startInfo.ArgumentList.Add('--practice-child')
+    $startInfo.WorkingDirectory = $WorkingDirectory
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $startInfo.RedirectStandardInput = $true
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+    Set-MinimalWindowsChildEnvironment -StartInfo $startInfo -TemporaryDirectory $TemporaryDirectory
+
+    $process = [Diagnostics.Process]::new()
+    $process.StartInfo = $startInfo
+    $started = $false
+    $stdinClosed = $false
+    $windowHandle = 0L
+    $cleanupSucceeded = $true
+    $launchTimer = [Diagnostics.Stopwatch]::StartNew()
+    try {
+        if (-not $process.Start()) { throw 'Installed Practice child did not start.' }
+        $started = $true
+        [void]$process.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
+        $session = [Guid]::NewGuid().ToString('N')
+        Write-PracticeProtocolMessage -Process $process -Message ([ordered]@{
+            v = 1; session = $session; seq = 0; op = 'open'; group = 'dry'; index = 0
+        })
+        $launchRemaining = 5000 - [int]$launchTimer.ElapsedMilliseconds
+        if ($launchRemaining -le 0) { throw 'Installed Practice child startup exceeded its fixed deadline.' }
+        $openLine = Read-PracticeProtocolLine -Process $process -TimeoutMilliseconds $launchRemaining
+        $windowHandle = Assert-PracticeProtocolAcknowledgement -Line $openLine -Session $session -Sequence 0 -Status 'idle' -Opening
+        if ($process.HasExited) { throw 'Installed Practice child exited after opening.' }
+        Assert-InstalledPracticeChildWindow -WindowHandle $windowHandle -ProcessId $process.Id
+
+        Start-Sleep -Milliseconds 300
+        if ($process.HasExited) { throw 'Installed Practice child exited before its synthetic step.' }
+        $stepTimer = [Diagnostics.Stopwatch]::StartNew()
+        Write-PracticeProtocolMessage -Process $process -Message ([ordered]@{
+            v = 1; session = $session; seq = 1; op = 'step'; frame = 0; action = [double]0.25
+        })
+        $stepRemaining = 450 - [int]$stepTimer.ElapsedMilliseconds
+        if ($stepRemaining -le 0) { throw 'Installed Practice synthetic step exceeded its fixed deadline.' }
+        $stepLine = Read-PracticeProtocolLine -Process $process -TimeoutMilliseconds $stepRemaining
+        [void](Assert-PracticeProtocolAcknowledgement -Line $stepLine -Session $session -Sequence 1 -Status 'running')
+        if ($process.HasExited) { throw 'Installed Practice child exited after its synthetic step.' }
+        Assert-InstalledPracticeChildWindow -WindowHandle $windowHandle -ProcessId $process.Id
+
+        $process.StandardInput.Close()
+        $stdinClosed = $true
+        if (-not $process.WaitForExit(5000)) {
+            throw 'Installed Practice child did not stop after its owned input pipe closed.'
+        }
+        if ($process.ExitCode -ne 0 -or
+            [ShadowPlayerInstalledPracticeProbe]::IsWindowValid([IntPtr]$windowHandle)) {
+            throw 'Installed Practice child did not close its own window normally.'
+        }
+        return $true
+    }
+    finally {
+        if ($started) {
+            if (-not $process.HasExited) {
+                if (-not $stdinClosed) {
+                    try { $process.StandardInput.Close(); $stdinClosed = $true } catch { }
+                }
+                if (-not $process.WaitForExit(1000)) {
+                    try { $process.Kill($true) } catch { }
+                    if (-not $process.WaitForExit(5000)) { $cleanupSucceeded = $false }
+                }
+            }
+            if ($windowHandle -gt 0 -and
+                [ShadowPlayerInstalledPracticeProbe]::IsWindowValid([IntPtr]$windowHandle)) {
+                $cleanupSucceeded = $false
+            }
+        }
+        $process.Dispose()
+        if (-not $cleanupSucceeded) { throw 'Installed Practice child cleanup exceeded its bounded process scope.' }
+    }
+}
+
 if ($MsiSha256 -cnotmatch '^[0-9A-Fa-f]{64}$' -or $SetupSha256 -cnotmatch '^[0-9A-Fa-f]{64}$') { throw 'Artifact SHA-256 parameters must be 64 hexadecimal characters.' }
 $artifactRoot = Get-CanonicalPath $ArtifactDirectory
 if (-not (Test-Path -LiteralPath $artifactRoot -PathType Container)) { throw 'ArtifactDirectory does not exist.' }
@@ -1049,6 +1323,9 @@ try {
         finally { $appProcess.Dispose() }
     }
 
+    $currentStep = 'installed Practice child bounded dry single-step check'
+    [void](Test-InstalledPracticeChild -ExecutablePath $practicePath -WorkingDirectory $installRoot -TemporaryDirectory $runnerTemp)
+
     $currentStep = 'GUI first-run terms and privacy notice check'
     $uiExitCode = Test-InstalledFirstRunNotice -ExecutablePath $guiPath -WorkingDirectory $runnerTemp
 }
@@ -1128,5 +1405,6 @@ if ($null -ne $cleanupFailure) {
     exit 1
 }
 Write-Output 'SHADOWPLAYER_HOSTED_FIRST_RUN_UI_CANCEL_PASS'
+Write-Output 'SHADOWPLAYER_PRACTICE_STEP_OK'
 Write-Host ("SHADOWPLAYER_HOSTED_IDENTITY_OK kind={0} scenario={1}" -f $Kind.ToLowerInvariant(),$Scenario.ToLowerInvariant())
 Write-Output ("Hosted {0} {1} install, self-check, first-run UI Cancel-close, and identity-scoped uninstall passed (installer return code {2})." -f $Kind,$Scenario,$installReturnCode)

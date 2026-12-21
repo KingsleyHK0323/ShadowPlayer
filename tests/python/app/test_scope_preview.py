@@ -7461,8 +7461,13 @@ class BarMeasurementCallbackSafetyTests(unittest.TestCase):
                      and node.func.attr in {"capture", "PrintWindow"}))
             for node in ast.walk(callback)
         ))
+        callbacks = (
+            nodes["cancel_digit_strip_selection"],
+            nodes["invalidate_digit_strip"],
+            callback,
+        )
         nonlocals = sorted({
-            name for child in ast.walk(callback)
+            name for function in callbacks for child in ast.walk(function)
             if isinstance(child, ast.Nonlocal) for name in child.names
         })
         declarations = "\n".join(f"    {name} = None" for name in nonlocals)
@@ -7478,18 +7483,26 @@ class BarMeasurementCallbackSafetyTests(unittest.TestCase):
     bar_direction_tokens = {"Left to right": "left_to_right"}
     visual_scope_mode = "one_shot_region"
     bar_measurement_state = FakeState()
+    digit_strip_selection_mode = True
+    digit_strip_selection_snapshot = object()
+    start = "digit-strip-selection-start"
+    digit_strip_panel = panel
+    canvas = selection_canvas
     context_calls = []
     def current_bar_measurement_context():
         context_calls.append(True)
+        events.append("bar-context")
         return (object() if bar_measurement_context_is_current(**context_values) else None)
     def inspect_state():
         return (bar_measurement_mode, bar_measurement_generation,
                 bar_selection_start, bar_selection_snapshot,
-                bar_selection_generation, bar_selection_masks)
+                bar_selection_generation, bar_selection_masks,
+                digit_strip_selection_mode, digit_strip_selection_snapshot, start)
 """
         source = (
-            "def _factory(context_values):\n" + declarations + "\n" + setup
-            + textwrap.indent(ast.unparse(callback), "    ")
+            "def _factory(context_values, panel, selection_canvas, events):\n"
+            + declarations + "\n" + setup
+            + textwrap.indent("\n\n".join(ast.unparse(node) for node in callbacks), "    ")
             + "\n    return (begin_bar_measurement_selection, bar_measurement_status, "
               "bar_measurement_state, context_calls, inspect_state)\n"
         )
@@ -7497,15 +7510,31 @@ class BarMeasurementCallbackSafetyTests(unittest.TestCase):
             "FakeVar": FakeVar,
             "FakeState": FakeState,
             "bar_measurement_context_is_current": bar_measurement_context_is_current,
+            "tk": SimpleNamespace(TclError=RuntimeError),
         }
         exec(source, namespace)
+        events = []
+
+        class FakePanel:
+            def clear(self):
+                events.append("panel-clear")
+
+        class FakeCanvas:
+            def delete(self, tag):
+                events.append(f"canvas-delete:{tag}")
+
         begin, status, state, context_calls, inspect_state = namespace["_factory"](
             {**baseline, "scope_mode": "one_shot_region"},
+            FakePanel(), FakeCanvas(), events,
         )
         begin()
         (mode, generation, selection_start, selection_snapshot,
-         selection_generation, selection_masks) = inspect_state()
+         selection_generation, selection_masks, digit_mode, digit_snapshot,
+         digit_start) = inspect_state()
         self.assertEqual(context_calls, [True])
+        self.assertEqual(events, [
+            "canvas-delete:digit-strip-selection-outline", "panel-clear", "bar-context",
+        ])
         self.assertIn("selected-window", status.values[-1])
         self.assertFalse(mode)
         self.assertEqual(generation, 10)
@@ -7514,6 +7543,9 @@ class BarMeasurementCallbackSafetyTests(unittest.TestCase):
         self.assertIsNone(selection_generation)
         self.assertEqual(selection_masks, ())
         self.assertEqual(state.prepare_calls, 0)
+        self.assertFalse(digit_mode)
+        self.assertIsNone(digit_snapshot)
+        self.assertIsNone(digit_start)
 
     def test_drag_callback_keeps_only_numeric_token_and_late_release_is_inert(self):
         import textwrap
@@ -7695,6 +7727,7 @@ class BarMeasurementCallbackSafetyTests(unittest.TestCase):
     def test_starting_preview_replaces_old_reading_before_worker_start(self):
         import textwrap
 
+        events = []
         nodes = self.source_nodes()
         start_text = ast.unparse(nodes["start_monitoring"])
         clearing = start_text.index("No current measurement. Preview is starting")
@@ -7710,6 +7743,7 @@ class BarMeasurementCallbackSafetyTests(unittest.TestCase):
         declarations = "\n".join(f"    {name} = None" for name in nonlocals)
         setup = """\
     numeric_selection_epoch = [0]
+    events = event_log
     target = object()
     frame = object()
     api = object()
@@ -7726,6 +7760,7 @@ class BarMeasurementCallbackSafetyTests(unittest.TestCase):
     screen_review_result_tree = SimpleNamespace(get_children=lambda *args: ())
     screen_review_snapshots = ()
     one_direction_action_panel = None
+    digit_strip_panel = FakeDigitPanel(events)
     preview_lock = Lock()
     bar_measurement_generation = 0
     bar_measurement_state = SimpleNamespace(clear_current_values=lambda: None)
@@ -7740,7 +7775,7 @@ class BarMeasurementCallbackSafetyTests(unittest.TestCase):
     update_monitor_buttons = lambda: None
 
     def inspect_values():
-        return bar_sample_text, bar_measurement_status, status, preview_running
+        return bar_sample_text, bar_measurement_status, status, preview_running, events
 
 """
         source = (
@@ -7760,30 +7795,46 @@ class BarMeasurementCallbackSafetyTests(unittest.TestCase):
 
         class FailingThread:
             def __init__(self, **_kwargs):
-                pass
+                events.append("thread-created")
 
             def start(self):
+                events.append("thread-start")
                 raise RuntimeError("injected thread-start failure")
+
+        class FakeDigitPanel:
+            def __init__(self, event_log):
+                self.event_log = event_log
+
+            def frame_changed(self):
+                self.event_log.append("digit-frame-changed")
+
+        def clear_frame_search(_message):
+            events.append("frame-search-cleared")
 
         namespace = {
             "FakeVar": FakeVar,
+            "FakeDigitPanel": FakeDigitPanel,
+            "event_log": events,
             "Lock": Lock,
             "SimpleNamespace": SimpleNamespace,
             "Event": Event,
             "Thread": FailingThread,
             "isfinite": scope_module.isfinite,
-            "clear_frame_search": Mock(),
+            "clear_frame_search": clear_frame_search,
         }
         exec(source, namespace)
         run, inspect_values = namespace["_factory"]()
         run()
-        sample_text, measurement_status, status, preview_running = inspect_values()
+        sample_text, measurement_status, status, preview_running, events = inspect_values()
         self.assertFalse(preview_running)
         self.assertIn("Starting preview", sample_text.values[0])
         self.assertIn("No current measurement", measurement_status.values[0])
         self.assertIn("previous measurement was cleared", measurement_status.values[-1])
         self.assertNotIn("Old reading", " ".join(measurement_status.values))
         self.assertIn("could not start", status.values[-1])
+        self.assertEqual(events, [
+            "digit-frame-changed", "frame-search-cleared", "thread-created", "thread-start",
+        ])
 
         clear_text = ast.unparse(nodes["clear_bar_measurement"])
         self.assertIn("_bar_measurement_clear_frame_barrier", clear_text)
