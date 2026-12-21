@@ -3,7 +3,7 @@
   "fps": 60,
   "modifiedBy": "OpenAI-Codex",
   "verifiedBy": "OpenAI-Codex_candidate_quality_review",
-  "sourceCommit": "58e0c3c517e5d77bbb28a04c32baa482d8afdb0f",
+  "sourceCommit": "0fa6bbebcd2e335357ff1396c605b10a3aa1f7dd",
   "videos": [
     {
       "id": "01-tour",
@@ -18,8 +18,8 @@
       "fps": 60,
       "duration": 86.2,
       "frames": 5172,
-      "bytes": 9989046,
-      "sha256": "f99a0d9de681b876e82f0f764c79b90100947feb6436bacbb52565398b91e5f3",
+      "bytes": 9988779,
+      "sha256": "35e07704a8586bd0fb5bfc39f653fb8266b0e1b4d22239007f8a8afda545b1b6",
       "webmBytes": null,
       "webmSha256": null
     },
@@ -36,8 +36,8 @@
       "fps": 60,
       "duration": 105.216667,
       "frames": 6313,
-      "bytes": 37287519,
-      "sha256": "8e10d6f2ab381eb687b2b9acfc84d225fe340f92a04714624abe6edeade93c7e",
+      "bytes": 37284804,
+      "sha256": "09b44fc0a3658cffec3f1cfc798ea6e71d77c2b27fac067f33709c354c7e8318",
       "webmBytes": null,
       "webmSha256": null
     },
@@ -54,8 +54,8 @@
       "fps": 60,
       "duration": 36.0,
       "frames": 2160,
-      "bytes": 3210493,
-      "sha256": "f0d77de996e1b6557075893314fdb0a07843c25683453252180e5550c73d3013",
+      "bytes": 3210066,
+      "sha256": "8ecf5ce20986d605bba15b7e8f60163cc322e7aa3424d7419e641b05ed143d13",
       "webmBytes": null,
       "webmSha256": null
     },
@@ -70,10 +70,10 @@
       "width": 1920,
       "height": 1080,
       "fps": 60,
-      "duration": 212.966667,
-      "frames": 12778,
-      "bytes": 20572885,
-      "sha256": "bbde5e5fdb6e4f3fa0638480c5e349355bb890fa93639ff0ddaa983123bf6d7b",
+      "duration": 212.316667,
+      "frames": 12739,
+      "bytes": 20587218,
+      "sha256": "57cb0d5ee83440e3c6b267c20a5b11327ee423624a9d4d3269924c0b378f422e",
       "webmBytes": null,
       "webmSha256": null
     },
@@ -93,17 +93,17 @@
       "bytes": 4585782,
       "sha256": "5334d1783d53305ee801529540e344c5f7732d4b7ce1dd7682ea1df9ce70a689",
       "webmBytes": 3446859,
-      "webmSha256": "534b2e880cec370d45cf29824b35c8bd7bf8463d97bfde9f4b6aa6e9606f19c6"
+      "webmSha256": "dbd23c412014c70a47221ff05e039075f853b04a4124cad526dae8ecfa23d9a5"
     }
   ],
   "files": {
     "01-tour/shadowplayer_01_project-tour_v1.mp4": {
-      "bytes": 9989046,
-      "sha256": "f99a0d9de681b876e82f0f764c79b90100947feb6436bacbb52565398b91e5f3"
+      "bytes": 9988779,
+      "sha256": "35e07704a8586bd0fb5bfc39f653fb8266b0e1b4d22239007f8a8afda545b1b6"
     },
     "01-tour/shadowplayer_01_project-tour_v1.vtt": {
       "bytes": 1162,
-      "sha256": "8fff9b6dcec7ab4ec6381ca79111e9cc2fb5b3953c193c1467e43ff0b5b8e76a"
+      "sha256": "822e98a819c76fbece7bdb561f6237783e7480d66d036f17af1734233aa0ad6b"
     },
     "01-tour/poster.webp": {
       "bytes": 31018,
@@ -130,12 +130,12 @@
       "sha256": "9ee49995a8b3b52018c578b32e996f78be7700011a0e33dbcb721f257ea29bf7"
     },
     "02-website/shadowplayer_02_website-walkthrough_v1.mp4": {
-      "bytes": 37287519,
-      "sha256": "8e10d6f2ab381eb687b2b9acfc84d225fe340f92a04714624abe6edeade93c7e"
+      "bytes": 37284804,
+      "sha256": "09b44fc0a3658cffec3f1cfc798ea6e71d77c2b27fac067f33709c354c7e8318"
     },
     "02-website/shadowplayer_02_website-walkthrough_v1.vtt": {
       "bytes": 1776,
-      "sha256": "c42a703007e4ec89ffcf2b769f01c07d47601479e7e83b1baca3dd191587cead"
+      "sha256": "5ce504e7288039817ffb6a365c3418b66ff95b2a330619bf09bad443ce489cff"
     },
     "02-website/poster.webp": {
       "bytes": 56492,
@@ -166,8 +166,8 @@
       "sha256": "6cd6b25e6ac23272d25f51c59af3b3a691a669efd4e36a2d91b48028b4a09556"
     },
     "03-trailer/shadowplayer_03_app-trailer_v1.mp4": {
-      "bytes": 3210493,
-      "sha256": "f0d77de996e1b6557075893314fdb0a07843c25683453252180e5550c73d3013"
+      "bytes": 3210066,
+      "sha256": "8ecf5ce20986d605bba15b7e8f60163cc322e7aa3424d7419e641b05ed143d13"
     },
     "03-trailer/shadowplayer_03_app-trailer_v1.vtt": {
       "bytes": 909,
@@ -178,48 +178,48 @@
       "sha256": "7c183905d7068ce84acc73c037a65bb71c2682621f3e63814f763eb5574c1b55"
     },
     "04-tutorial/shadowplayer_04_app-tutorial_v1.mp4": {
-      "bytes": 20572885,
-      "sha256": "bbde5e5fdb6e4f3fa0638480c5e349355bb890fa93639ff0ddaa983123bf6d7b"
+      "bytes": 20587218,
+      "sha256": "57cb0d5ee83440e3c6b267c20a5b11327ee423624a9d4d3269924c0b378f422e"
     },
     "04-tutorial/shadowplayer_04_app-tutorial_v1.vtt": {
-      "bytes": 3438,
-      "sha256": "e8d5c8e8921cd0e5f047729def3404cd72c66f7d39fbc5474fed97f7b82dd368"
+      "bytes": 3448,
+      "sha256": "21caad931875acc05d27c21bef70b6654b0e0a0ac3c51ce3e32142efdf4dd998"
     },
     "04-tutorial/poster.webp": {
-      "bytes": 60402,
-      "sha256": "77e564a7a67ed5de411fcff2655b1010bc73069dd712feb0c804247c1ba766cf"
+      "bytes": 50890,
+      "sha256": "ddc3abd00878e88f9e835dea295d105dd53170442264fee22e123284f1f6152d"
     },
     "04-tutorial/chapters.json": {
-      "bytes": 843,
-      "sha256": "013c9c78d7864c6f9d5d226479403f5ab07e8fc26e48d8d065d7f3ee67c4925c"
+      "bytes": 844,
+      "sha256": "c3fdaab4d43811cb3aa1b60fdb7537496c9e5188241fe7cc681fbd1aac6522cd"
     },
     "04-tutorial/thumbnails/01-release-title.webp": {
-      "bytes": 29534,
-      "sha256": "14820dea8a181b9a07c0e0dd8b5737097bee9beda3403342ebf18f175b93bdab"
+      "bytes": 24648,
+      "sha256": "96e1679e58796d258ffe575587637668337bc3b98d28f373c50f3bcf0cd0d089"
     },
     "04-tutorial/thumbnails/02-install-launch.webp": {
-      "bytes": 24912,
-      "sha256": "284626f0559cd2fb4c0fb66f7395a4b8bb7df28bc81474f8da08d1a727a9efde"
+      "bytes": 24784,
+      "sha256": "6b9dd0fc249e9347f97c90963a8f98f733d396ba5d860bf558c4512e2e798239"
     },
     "04-tutorial/thumbnails/03-close-private-windows.webp": {
-      "bytes": 36704,
-      "sha256": "afc2ea6ef1ea0e6f388bc181f0cf3f687ea7cbf8920583b63c4d7050eb18175a"
+      "bytes": 36150,
+      "sha256": "d576d3c38945ece96e0ccccf8c9d017507e11d8e0d69a6b5469e17aee414c08e"
     },
     "04-tutorial/thumbnails/04-open-signal-catch.webp": {
-      "bytes": 32124,
-      "sha256": "a870e23f53aef95c18278059bbdfe9d71868fa834fffaf0488ae9a7fbb208f7c"
+      "bytes": 32104,
+      "sha256": "90804b53ee695c531cc5262a67c5719d130cbd6e121407c3d3c2edc6e0785d58"
     },
     "04-tutorial/thumbnails/05-imitate-start.webp": {
-      "bytes": 29026,
-      "sha256": "f090b1ea0ec953dea69856598631105bac600b8b323bed8490bc4a308dc1e5f7"
+      "bytes": 28950,
+      "sha256": "54e196707da48a706652bad134c60cf94d6c64dc8be02c346523fa11e071376a"
     },
     "04-tutorial/thumbnails/06-workspace-select.webp": {
-      "bytes": 38914,
-      "sha256": "fd3579d591afa978ee491e11eccbc27a9948c4d1fb4ce3a3a436f762a1d87cf8"
+      "bytes": 38640,
+      "sha256": "3b98850077afa8113ed222a646eea62542abb8175238ec213cbd3fd415834c57"
     },
     "04-tutorial/thumbnails/07-ai-optional.webp": {
-      "bytes": 29032,
-      "sha256": "60a155cfe773bb133825544966175a2f165b5fba4d0657fd17a7e33f41977d80"
+      "bytes": 29146,
+      "sha256": "9d3d38abc13a9f6fb180dbe57793ee85fab674efc7a870f6d084c495265c5eaf"
     },
     "05-hero/shadowplayer_05_hero-loop_v1.mp4": {
       "bytes": 4585782,
@@ -227,7 +227,7 @@
     },
     "05-hero/shadowplayer_05_hero-loop_v1.webm": {
       "bytes": 3446859,
-      "sha256": "534b2e880cec370d45cf29824b35c8bd7bf8463d97bfde9f4b6aa6e9606f19c6"
+      "sha256": "dbd23c412014c70a47221ff05e039075f853b04a4124cad526dae8ecfa23d9a5"
     },
     "05-hero/shadowplayer_05_hero-poster.webp": {
       "bytes": 22144,
@@ -292,12 +292,12 @@
       "sha256": "383bd8eebef7bed142f36239776b88a7bfc5613409a959d5a20b3aca50af1f68"
     },
     "04-tutorial/script.md": {
-      "bytes": 5052,
-      "sha256": "7871c8ebe71d810b66d01c5a84541d1984b9cff9f4cd03a50e08a30a6e93249c"
+      "bytes": 5102,
+      "sha256": "a833ffc8523040efe8ef9f7795c991e684a4958afd62c8a585a181524dd5291b"
     },
     "04-tutorial/storyboard.json": {
-      "bytes": 23413,
-      "sha256": "2c71cba2a29657e54b2d01bd13291c25e9d22b768e34b883a6f137a4d0772198"
+      "bytes": 23304,
+      "sha256": "dc2dc471945fccdc7b5d2871145cfcc3aa111234df4ede469482106c232c5c67"
     },
     "05-hero/index.jsx": {
       "bytes": 5444,

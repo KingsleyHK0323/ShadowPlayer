@@ -9,14 +9,16 @@ The four-film player is integrated into the Website source at [#films](https://k
 | 01-tour | Original frame-driven project animation. | English narration and WebVTT captions. Chapters include thumbnails. |
 | 02-website | Real Playwright captures of Website pages, with separately animated camera framing and transitions. | English narration and WebVTT captions. Chapters include thumbnails. |
 | 03-trailer | Independent kinetic typography and an original instrumental score. No voice-over. | English WebVTT captions. No chapter list. |
-| 04-tutorial | Illustrated walkthrough of the released v1.0.0 Public Beta. Game compatibility needs separate testing. | English narration and WebVTT captions. Chapters include thumbnails. |
+| 04-tutorial | Illustrated guide to the already released [v1.0.0 Public Beta](https://github.com/KingsleyHK0323/ShadowPlayer/releases/tag/v1.0.0). Game compatibility needs separate testing. | English narration and WebVTT captions. Chapters include thumbnails. |
 | 05-hero | Separate silent, text-free homepage loop. | MP4 and WebM, a poster, and a reduced-motion fallback. No narration or captions. |
+
+The 04-tutorial film illustrates the released v1.0.0 app. Before installing, confirm the [KingsleyHK0323/ShadowPlayer repository](https://github.com/KingsleyHK0323/ShadowPlayer) and the fixed [v1.0.0 release tag](https://github.com/KingsleyHK0323/ShadowPlayer/releases/tag/v1.0.0), then compare the installer SHA-256 with the digest shown for its release asset. The editable GitHub release title may differ from the installed Start menu name.
 
 The four-title player contains films 01 through 04. The existing 18-language interactive Website tour remains separate.
 
 ## Production verification
 
-The [GitHub Actions production run](https://github.com/KingsleyHK0323/ShadowPlayer/actions/runs/50858879363) used source revision `58e0c3c517e5d77bbb28a04c32baa482d8afdb0f`. All seven jobs passed, including 67 of 67 prepare tests. This production artifact covered 27,143 frames across 74 scenes and 13 QA sheets. All 90 embedded-ID samples (15 per video file) read correctly. The Design 4 mark appeared in 60 of 60 samples from films 01–04, and no visible K mark appeared in 30 of 30 Hero samples. The four WebVTT files contain 77 cues, and films 01, 02 and 04 have 16 chapters in total.
+The [GitHub Actions production run](https://github.com/KingsleyHK0323/ShadowPlayer/actions/runs/50921251441) used source revision `0fa6bbebcd2e335357ff1396c605b10a3aa1f7dd`. All seven of seven jobs passed, including 67 of 67 prepare tests. The run generated 13 QA sheets and checked 27,104 frames across 74 scenes, 77 caption cues and 16 chapters. QA recovered the expected film ID in all 90 samples (15 per file), verified visible Design 4 marks in 60 samples from films 01–04, and found no visible K mark in 30 Hero samples.
 
 Playwright captured the actual Website stills used by 02-website. Camera moves and transitions were added separately. This capture is production evidence for the film source and is not a browser acceptance result for the deployed film player.
 
@@ -53,3 +55,4 @@ It requires `ffprobe` and `ffmpeg` to be available. The command accepts a single
 Video production source code is covered by the [PolyForm Noncommercial License](../LICENSE). Original Website copy and artwork are covered by the [CC BY-NC-SA 4.0 content license](../LICENSE-CONTENT.txt).
 
 <!-- Authored by: OpenAI-Codex_film44_docs -->
+<!-- Modified by: OpenAI-Codex_website01 -->

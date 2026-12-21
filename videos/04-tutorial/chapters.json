@@ -6,7 +6,7 @@
   },
   {
     "title": "Install and first notice",
-    "time": 25.483,
+    "time": 26.133,
     "thumbnail": "thumbnails/02-install-launch.webp"
   },
   {
@@ -21,17 +21,17 @@
   },
   {
     "title": "Imitate and stop",
-    "time": 117.6,
+    "time": 116.95,
     "thumbnail": "thumbnails/05-imitate-start.webp"
   },
   {
     "title": "Export and reload locally",
-    "time": 152.217,
+    "time": 151.567,
     "thumbnail": "thumbnails/06-workspace-select.webp"
   },
   {
     "title": "Optional AI and exit",
-    "time": 192.717,
+    "time": 192.067,
     "thumbnail": "thumbnails/07-ai-optional.webp"
   }
 ]

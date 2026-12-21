@@ -1,67 +1,67 @@
 WEBVTT
 
 1
-00:00:00.120 --> 00:00:04.438
+00:00:00.120 --> 00:00:04.647
 Start with a clear overview of what
 ShadowPlayer is and where it stands.
 
 2
-00:00:06.653 --> 00:00:11.645
+00:00:06.653 --> 00:00:11.692
 The status section separates working
 prototypes from unverified capabilities.
 
 3
-00:00:13.186 --> 00:00:17.319
+00:00:13.186 --> 00:00:17.250
 Try a small browser-local route to
 see the learning idea in action.
 
 4
-00:00:19.720 --> 00:00:24.572
+00:00:19.720 --> 00:00:24.677
 The main navigation leads to guides,
 architecture, and technical references.
 
 5
-00:00:26.253 --> 00:00:30.525
+00:00:26.253 --> 00:00:30.421
 The six App UI pages preview
 workspaces without connecting a game.
 
 6
-00:00:32.786 --> 00:00:36.432
+00:00:32.786 --> 00:00:36.536
 Monitor frames the selected view
 and its clear stop boundary.
 
 7
-00:00:38.670 --> 00:00:43.174
+00:00:38.670 --> 00:00:43.244
 Teach organizes example actions
 into a sequence you can inspect.
 
 8
-00:00:44.553 --> 00:00:48.849
+00:00:44.553 --> 00:00:48.907
 Imitate compares the player's route
 with a separate illustrative prediction.
 
 9
-00:00:50.436 --> 00:00:55.092
+00:00:50.436 --> 00:00:55.057
 The optional AI page shows a
 review flow built from sample data.
 
 10
-00:00:56.970 --> 00:01:01.799
+00:00:56.970 --> 00:01:01.927
 Learning Data explains how example
 files and a KNN model fit together.
 
 11
-00:01:03.503 --> 00:01:08.216
+00:01:03.503 --> 00:01:08.193
 Feature pages connect individual
 controls to detailed operating guidance.
 
 12
-00:01:09.386 --> 00:01:13.775
+00:01:09.386 --> 00:01:13.763
 The project guide explains current
 status, direction, and evidence.
 
 13
-00:01:15.270 --> 00:01:19.751
+00:01:15.270 --> 00:01:19.797
 The user guide separates documented
 prototypes from browser demonstrations.
 
@@ -71,16 +71,16 @@ Architecture maps the current
 host worker health-check boundary.
 
 15
-00:01:26.386 --> 00:01:31.355
+00:01:26.386 --> 00:01:31.413
 The API reference lists prototype
 commands and their documented limits.
 
 16
-00:01:32.920 --> 00:01:37.180
+00:01:32.920 --> 00:01:37.169
 Windows app terms live alongside
 the website's own terms and privacy.
 
 17
-00:01:39.453 --> 00:01:43.899
+00:01:39.453 --> 00:01:43.772
 The homepage footer points to GitHub
 Releases for package availability.
