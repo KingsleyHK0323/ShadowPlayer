@@ -701,6 +701,48 @@ def _deny_external(state, category: str, result=None):
     return denied
 
 
+def _blocked_call_failure_code(categories) -> str:
+    sources = set()
+    for category in categories:
+        if not isinstance(category, str):
+            sources.add("OTHER_EXTERNAL_ACTION")
+        elif category.startswith("input_device:"):
+            sources.add("INPUT_DEVICE_ACCESS")
+        elif category.startswith("window_api:"):
+            sources.add("WINDOW_API_ACCESS")
+        elif category == "window_action":
+            sources.add("WINDOW_ACTION")
+        elif category == "provider_transport":
+            sources.add("PROVIDER_TRANSPORT")
+        elif category == "dialog":
+            sources.add("MESSAGE_DIALOG")
+        elif category == "file_dialog":
+            sources.add("FILE_DIALOG")
+        elif category == "text_dialog":
+            sources.add("TEXT_DIALOG")
+        elif category == "browser":
+            sources.add("BROWSER_ACCESS")
+        elif category in ("network_connect", "network_connect_ex", "network_urlopen"):
+            sources.add("NETWORK_ACCESS")
+        elif category == "subprocess":
+            sources.add("SUBPROCESS")
+        elif category == "startfile":
+            sources.add("EXTERNAL_OPEN")
+        else:
+            sources.add("OTHER_EXTERNAL_ACTION")
+    order = (
+        "BROWSER_ACCESS", "FILE_DIALOG", "INPUT_DEVICE_ACCESS", "MESSAGE_DIALOG",
+        "NETWORK_ACCESS", "OTHER_EXTERNAL_ACTION", "PROVIDER_TRANSPORT", "SUBPROCESS",
+        "TEXT_DIALOG", "WINDOW_ACTION", "WINDOW_API_ACCESS", "EXTERNAL_OPEN",
+    )
+    ordered = tuple(source for source in order if source in sources)
+    if not ordered:
+        return "BLOCKED_EXTERNAL_ACTION_ATTEMPT"
+    if len(ordered) == 1:
+        return "BLOCKED_" + ordered[0]
+    return "BLOCKED_MULTIPLE_" + "_AND_".join(ordered)
+
+
 def _run() -> int:
     try:
         profile = _validate_host()
@@ -859,9 +901,62 @@ def _run() -> int:
     class _BlockedInputDeviceSession:
         def __init__(self, *args, **kwargs):
             self.enabled_sources = frozenset()
-            self.unavailable_sources = frozenset()
+            self.bindings = {
+                source: input_devices.JoystickBinding(source)
+                for source in input_devices.JOYSTICK_SOURCES
+            }
+            self.pointer_bridge = None
+            self.pointers = input_devices.PointerAccumulator()
             self.active = False
+            self.status = {}
+            self.unavailable_sources = frozenset()
+            self.last_control_sources = frozenset()
+            self.last_control_values = ()
+            self.last_pointer_conflict = False
+            self.last_control_value = None
+            self.last_control_at = 0.0
+            self.pointer_revision = 0
             state["input_session_constructed"] = True
+
+        @property
+        def keyboard_enabled(self):
+            return input_devices.SOURCE_KEYBOARD in self.enabled_sources
+
+        @property
+        def selected_sources_are_unavailable(self):
+            return False
+
+        @property
+        def only_selected_joystick_sources_unavailable(self):
+            return False
+
+        def _deny_device_access(self, operation):
+            return _deny_external(state, "input_device:" + operation)()
+
+        def configure(self, *args, **kwargs):
+            return self._deny_device_access("configure")
+
+        def poll(self, *args, **kwargs):
+            return self._deny_device_access("poll")
+
+        def receive_pointer(self, *args, **kwargs):
+            return self._deny_device_access("receive_pointer")
+
+        def record_shared_pointer(self, *args, **kwargs):
+            return self._deny_device_access("record_shared_pointer")
+
+        def stop(self):
+            self.active = False
+            self.last_control_sources = frozenset()
+            self.last_control_values = ()
+            self.last_pointer_conflict = False
+            self.last_control_value = None
+            self.unavailable_sources = frozenset()
+            self.status = {}
+
+        def clear_pointer(self):
+            self.pointers.clear()
+            self.last_pointer_conflict = False
 
         def __getattr__(self, name):
             return _deny_external(state, "input_device:" + name)()
@@ -1024,7 +1119,8 @@ def _run() -> int:
             _check(state.get("action_adapter_constructed") is True,
                    "SAFETY", "WINDOW_ACTION_TEST_DOUBLE_NOT_USED")
             _assert_language_not_persisted(profile)
-            _check(not state["blocked_calls"], "SAFETY", "BLOCKED_EXTERNAL_ACTION_ATTEMPT")
+            blocked_code = _blocked_call_failure_code(state["blocked_calls"])
+            _check(not state["blocked_calls"], "SAFETY", blocked_code)
     except _CheckFailure as error:
         return _emit_failure(error.stage, error.code, error.line)
     except BaseException as error:

@@ -3,7 +3,9 @@
 This check is inert when imported. It uses the real app shell, embedded Teach
 and Imitate controls, bound Tk key handlers, PlayStyle training, and learning
 ZIP export/load code. Only window enumeration, physical device input, canvas
-capture, user confirmation, file dialogs, and provider transports are replaced.
+capture, synthetic Tk decision events, file dialogs, and provider transports are
+replaced. Synthetic notice events are test inputs and do not represent human
+consent; the optional remember setting stays off.
 Reachability checks cover mapped widgets inside the Tk ancestor client-area
 hierarchy. Calling invoke() does not establish monitor visibility or physical
 clickability.
@@ -263,10 +265,15 @@ def _find_notice_checkbox(root, label: str):
     return matches[0]
 
 
-def _widget_variable_value(root, widget) -> str:
-    name = widget.cget("variable")
-    _check(isinstance(name, str) and bool(name), "NOTICE", "NOTICE_VARIABLE_MISSING")
-    return str(root.getvar(name))
+def _widget_variable_value(root, widget) -> bool:
+    name = str(widget.cget("variable"))
+    _check(bool(name), "NOTICE", "NOTICE_VARIABLE_MISSING")
+    value = root.getvar(name)
+    if type(value) is bool:
+        return value
+    serialized = str(value)
+    _check(serialized in ("0", "1"), "NOTICE", "NOTICE_VARIABLE_INVALID")
+    return serialized == "1"
 
 
 def _page_has_canvas(root, title: str):
@@ -556,20 +563,41 @@ def _run_ui(runner_temp: Path, source_root: Path) -> None:
                 return
             if time.monotonic() >= state["overall_deadline"]:
                 raise _CheckFailure("MAINLOOP", "HOSTED_UI_TIMEOUT", sys._getframe().f_lineno)
+            if root.winfo_exists() != 1:
+                raise _CheckFailure("NOTICE", "NOTICE_ROOT_DISAPPEARED", sys._getframe().f_lineno)
+            root.update_idletasks()
             agree = _find_notice_checkbox(
                 root, "I have read and agree to the linked terms and privacy notice",
             )
             remember = _find_notice_checkbox(root, "Remember this decision on this device")
-            _check(_widget_variable_value(root, agree) == "0",
+            continue_matches = _buttons(root, "Continue")
+            _check(len(continue_matches) <= 1, "NOTICE", "CONTINUE_NOT_UNIQUE")
+            controls_reachable = (
+                root.winfo_ismapped() == 1
+                and _reachable_in_root(root, agree)
+                and _reachable_in_root(root, remember)
+                and len(continue_matches) == 1
+                and _reachable_in_root(root, continue_matches[0])
+            )
+            if not controls_reachable:
+                attempts = state.get("notice_map_attempts", 0) + 1
+                _check(attempts <= 100, "NOTICE", "NOTICE_CONTROLS_NOT_REACHABLE")
+                state["notice_map_attempts"] = attempts
+                root.after(POLL_INTERVAL_MS, lambda: _notice_driver(root))
+                return
+            _check(_widget_variable_value(root, agree) is False,
                    "NOTICE", "AGREEMENT_NOT_EXPLICIT")
-            _check(_widget_variable_value(root, remember) == "0",
+            _check(_widget_variable_value(root, remember) is False,
                    "NOTICE", "REMEMBER_DEFAULT_NOT_CLEAR")
             agree.invoke()
-            _check(_widget_variable_value(root, agree) == "1",
+            root.update_idletasks()
+            _check(_widget_variable_value(root, agree) is True,
                    "NOTICE", "AGREEMENT_NOT_SELECTED")
-            _check(_widget_variable_value(root, remember) == "0",
+            _check(_widget_variable_value(root, remember) is False,
                    "NOTICE", "REMEMBER_OPTION_CHANGED")
             continue_button = _button(root, "Continue", "NOTICE", "CONTINUE")
+            _check(_reachable_in_root(root, continue_button),
+                   "NOTICE", "CONTINUE_NOT_REACHABLE")
             _check(str(continue_button.cget("state")) == "normal",
                    "NOTICE", "CONTINUE_DID_NOT_ENABLE")
             state["notice_acceptances"].append((True, False))
@@ -607,6 +635,10 @@ def _run_ui(runner_temp: Path, source_root: Path) -> None:
         return controller.policy
 
     def _start_teach(root, *, stage: str) -> None:
+        _check(root.winfo_ismapped() == 1, stage, "APP_ROOT_NOT_MAPPED")
+        focused = root.focus_get()
+        _check(focused is not None and focused.winfo_toplevel() is root,
+               stage, "APP_ROOT_NOT_FOCUSED")
         _require_active_navigation(root, "Home", stage, "HOME_PAGE")
         try_button = _page_button(
             root, "Home", "Try Signal Catch", stage, "TRY_SIGNAL_CATCH",
@@ -616,6 +648,9 @@ def _run_ui(runner_temp: Path, source_root: Path) -> None:
         _require_active_navigation(root, "Teach", stage, "TEACH_PAGE")
         teach_page = _page_from_title(root, "Teach · Signal Catch")
         _check(_reachable_in_root(root, teach_page), stage, "TEACH_PAGE_NOT_REACHABLE")
+        focused = root.focus_get()
+        _check(focused is not None and focused.winfo_toplevel() is root,
+               stage, "APP_ROOT_LOST_FOCUS_BEFORE_START_TEACH")
         canvas = _canvas_for_page(teach_page)
         start_button = _page_button(
             root, "Teach · Signal Catch", "Start Teach", stage, "START_TEACH",
@@ -743,11 +778,25 @@ def _run_ui(runner_temp: Path, source_root: Path) -> None:
             if state["phase_steps"] > 18_000 or time.monotonic() > state["deadline"]:
                 raise _CheckFailure("MAINLOOP", "UI_DRIVER_TIMEOUT", sys._getframe().f_lineno)
 
+            root.update_idletasks()
+            if root.winfo_ismapped() != 1:
+                attempts = state.get("app_map_wait_attempts", 0) + 1
+                _check(attempts <= 100, "STARTUP", "APP_ROOT_NOT_MAPPED")
+                state["app_map_wait_attempts"] = attempts
+                root.after(POLL_INTERVAL_MS, lambda: _drive_app(root, launch_number))
+                return
+
             if launch_number == 1:
                 phase = state["phase"]
                 if phase == "first_start":
-                    _start_teach(root, stage="TEACH")
-                    state["phase"] = "train_right"
+                    focused = root.focus_get()
+                    if focused is None or focused.winfo_toplevel() is not root:
+                        attempts = state.get("teach_focus_wait_attempts", 0) + 1
+                        _check(attempts <= 100, "TEACH", "APP_ROOT_NOT_FOCUSED")
+                        state["teach_focus_wait_attempts"] = attempts
+                    else:
+                        _start_teach(root, stage="TEACH")
+                        state["phase"] = "train_right"
                 elif phase in ("train_right", "train_left", "train_tail"):
                     policy = _teaching_policy()
                     count = policy.sample_count
@@ -980,6 +1029,7 @@ def _run_ui(runner_temp: Path, source_root: Path) -> None:
             )
         )
         if _is_notice_root(root):
+            state["notice_map_attempts"] = 0
             root.after(0, lambda: _notice_driver(root))
             root.after(
                 UI_TIMEOUT_MS,
@@ -993,6 +1043,8 @@ def _run_ui(runner_temp: Path, source_root: Path) -> None:
             state["deadline"] = time.monotonic() + UI_TIMEOUT_MS / 1000
             state["phase_steps"] = 0
             state["phase"] = "first_start" if launch_number == 1 else "second_load"
+            state["app_map_wait_attempts"] = 0
+            state["teach_focus_wait_attempts"] = 0
             root.after(0, lambda: _drive_app(root, launch_number))
             root.after(
                 UI_TIMEOUT_MS,
@@ -1118,10 +1170,9 @@ def _run_ui(runner_temp: Path, source_root: Path) -> None:
                         "STARTUP", "APP_SYSTEM_EXIT",
                         _last_traceback_line(error.__traceback__),
                     ) from None
+                if state["failure"] is not None:
+                    raise state["failure"]
                 _check(app_result is None, "STARTUP", "FIRST_APP_RETURNED_EARLY")
-                _check(state["failure"] is None,
-                       state["failure"].stage if state["failure"] else "STARTUP",
-                       state["failure"].code if state["failure"] else "FIRST_APP_FAILED")
                 _check(state["phase"] == "first_close",
                        "SHUTDOWN", "FIRST_APP_FLOW_INCOMPLETE")
                 _check(not notice_path.exists() and not preferences_path.exists(),
@@ -1138,10 +1189,9 @@ def _run_ui(runner_temp: Path, source_root: Path) -> None:
                         "STARTUP", "APP_SYSTEM_EXIT",
                         _last_traceback_line(error.__traceback__),
                     ) from None
+                if state["failure"] is not None:
+                    raise state["failure"]
                 _check(app_result is None, "STARTUP", "SECOND_APP_RETURNED_EARLY")
-                _check(state["failure"] is None,
-                       state["failure"].stage if state["failure"] else "STARTUP",
-                       state["failure"].code if state["failure"] else "SECOND_APP_FAILED")
                 _check(state["phase"] == "second_close",
                        "SHUTDOWN", "SECOND_APP_FLOW_INCOMPLETE")
                 _check(state["notice_acceptances"] == [(True, False)] * 2

@@ -652,6 +652,8 @@ def run_hosted_ui_acceptance(runner_temp: str) -> None:
 
         click(find_button(database_panel.frame, "Close tab"), root)
         require(database_key not in panel.database_panels, "sqlite_tab_did_not_close")
+        select_root(panel, root_a, root)
+        require(panel.active_root == root_a, "sqlite_reopen_game_root_not_active")
         select_file(panel, root_a, database_path, root)
         click(
             panel.action_buttons["Open selected database"], root,
