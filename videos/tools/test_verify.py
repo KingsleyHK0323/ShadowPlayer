@@ -107,7 +107,7 @@ class WebVttChecks(unittest.TestCase):
         self.assertLessEqual(len(failure), 260)
         self.assertNotIn("secret-value", _safe_failure(VerificationError("Invalid codec: secret-value")))
         self.assertNotIn("credential-value", _safe_failure(VerificationError("Authorization: Bearer credential-value")))
-        for unsafe in ("Bearer confidential-value", "file /private/user/caption.vtt", ":: raw instruction", "##[run arbitrary command"]):
+        for unsafe in ("Bearer confidential-value", "file /private/user/caption.vtt", ":: raw instruction", "##[run arbitrary command]"):
             safe = _safe_failure(VerificationError(unsafe))
             self.assertNotIn("confidential-value", safe)
             self.assertNotIn("/private/user", safe)
