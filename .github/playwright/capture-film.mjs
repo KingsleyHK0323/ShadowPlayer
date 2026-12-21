@@ -118,6 +118,26 @@ async function waitForAssets(page) {
   });
 }
 
+async function clearFocusedSkipLink(page, captureId) {
+  const outcome = await page.evaluate(async () => {
+    const focused = document.activeElement;
+    if (!(focused instanceof HTMLElement) || !focused.matches(".skip-link")) {
+      return { cleared: false, safe: true };
+    }
+    focused.blur();
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const style = getComputedStyle(focused);
+    const rect = focused.getBoundingClientRect();
+    const stillFocused = document.activeElement === focused || focused.matches(":focus");
+    const focusVisible = focused.matches(":focus-visible");
+    const visuallyNonObstructive = style.display === "none" || style.visibility === "hidden" ||
+      Number(style.opacity) === 0 || (rect.width <= 1 && rect.height <= 1 && style.clipPath !== "none");
+    return { cleared: true, safe: !stillFocused && !focusVisible && visuallyNonObstructive };
+  });
+  if (!outcome.safe) fail(`capture ${captureId} retained a focused or obstructive skip link`);
+  if (outcome.cleared) console.log(`FILM_CAPTURE_FOCUS_CLEAR id=${captureId} target=skip-link status=clear`);
+}
+
 async function positionCapture(page, capture) {
   let locator;
   try {
@@ -301,6 +321,7 @@ async function main() {
           }
         }
         await waitForAssets(page);
+        if (privacyScriptPresent) await clearFocusedSkipLink(page, capture.id);
         const { target, scrollTop } = await positionCapture(page, capture);
         if (pageError || localResponseFailure || externalResponseObserved) fail(`capture ${capture.id} has a page or resource error`);
         const imagePath = path.join(snapshotRoot, `${capture.id}.png`);

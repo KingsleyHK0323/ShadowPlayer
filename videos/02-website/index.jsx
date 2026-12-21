@@ -8,6 +8,7 @@ const HEIGHT = 1080;
 const SOURCE_WIDTH = 1440;
 const SOURCE_HEIGHT = 810;
 const SCREEN_BORDER = 1;
+const SHORT_TOP_CAPTURE_HEIGHT = 632;
 const SCREEN = { left: 240, top: 142, width: 1440, height: 758 };
 const softEase = gsap.parseEase("power2.inOut");
 const mix = (from, to, progress) => gsap.utils.interpolate(from, to, progress);
@@ -54,15 +55,19 @@ export default function Shot({ scene, index, frame, globalFrame, durationInFrame
   const targetYValue = Number(target.y);
   const targetX = Number.isFinite(targetXValue) ? clamp(targetXValue) : 0.5;
   const targetY = Number.isFinite(targetYValue) ? clamp(targetYValue) : 0.5;
+  const topAlignedShortCapture = activeScene.id === "home-overview" || activeScene.id === "site-navigation";
   const zoomRange = Array.isArray(camera.zoom) ? camera.zoom : [1.06, 1.14];
-  const zoom = Math.max(1, Math.min(3.1, mix(zoomRange[0], zoomRange[1], progress)));
-  const keepCaptureTop = activeScene.id === "home-overview" || activeScene.id === "site-navigation" || activeScene.id === "app-home";
+  const zoom = topAlignedShortCapture ? 1 : Math.max(1, Math.min(3.1, mix(zoomRange[0], zoomRange[1], progress)));
+  const keepCaptureTop = topAlignedShortCapture || activeScene.id === "app-home";
+  const screenHeight = topAlignedShortCapture
+    ? mix(SHORT_TOP_CAPTURE_HEIGHT - 12, SHORT_TOP_CAPTURE_HEIGHT, progress)
+    : SCREEN.height;
   const cameraWidth = keepCaptureTop ? SCREEN.width - 2 * SCREEN_BORDER : SCREEN.width;
-  const cameraHeight = keepCaptureTop ? SCREEN.height - 2 * SCREEN_BORDER : SCREEN.height;
+  const cameraHeight = keepCaptureTop ? screenHeight - 2 * SCREEN_BORDER : screenHeight;
   const fittedImageHeight = cameraWidth * SOURCE_HEIGHT / SOURCE_WIDTH;
   const visibleTargetY = keepCaptureTop
     ? clamp((targetY * fittedImageHeight) / cameraHeight)
-    : clamp((targetY * SOURCE_HEIGHT - (SOURCE_HEIGHT - SCREEN.height) / 2) / SCREEN.height);
+    : clamp((targetY * SOURCE_HEIGHT - (SOURCE_HEIGHT - screenHeight) / 2) / screenHeight);
   const focusX = mix(0.5, targetX, progress);
   const focusY = mix(0.5, visibleTargetY, progress);
   const entryName = camera.entry || "left";
@@ -153,7 +158,7 @@ export default function Shot({ scene, index, frame, globalFrame, durationInFrame
           left: SCREEN.left,
           top: SCREEN.top,
           width: SCREEN.width,
-          height: SCREEN.height,
+          height: screenHeight,
           boxSizing: "border-box",
           overflow: "hidden",
           border: "1px solid rgba(141,243,244,0.44)",
