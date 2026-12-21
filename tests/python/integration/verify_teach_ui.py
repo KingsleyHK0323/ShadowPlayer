@@ -4,6 +4,9 @@ This check is inert when imported. It uses the real app shell, embedded Teach
 and Imitate controls, bound Tk key handlers, PlayStyle training, and learning
 ZIP export/load code. Only window enumeration, physical device input, canvas
 capture, user confirmation, file dialogs, and provider transports are replaced.
+Reachability checks cover mapped widgets inside the Tk ancestor client-area
+hierarchy. Calling invoke() does not establish monitor visibility or physical
+clickability.
 
 Signature: OpenAI-Codex_qa_teach_flow
 """
@@ -90,8 +93,28 @@ def _validate_host() -> tuple[Path, Path]:
            "HOST", "RUNNER_TEMP_REQUIRED")
     runner_temp = Path(runner_temp_value).resolve()
     _check(runner_temp.is_dir(), "HOST", "RUNNER_TEMP_UNAVAILABLE")
-    source_root = Path(__file__).resolve().parents[3]
-    _check(source_root.name == "Source_Code" and source_root.is_dir(),
+    workspace_value = os.environ.get("GITHUB_WORKSPACE")
+    _check(isinstance(workspace_value, str) and bool(workspace_value),
+           "HOST", "GITHUB_WORKSPACE_REQUIRED")
+    try:
+        source_root = Path(workspace_value).resolve(strict=True)
+        script_path = Path(__file__).resolve(strict=True)
+        expected_script = (
+            source_root / "tests" / "python" / "integration" / "verify_teach_ui.py"
+        ).resolve(strict=True)
+        source_python = (source_root / "src" / "python").resolve(strict=True)
+        app_entry = (
+            source_python / "shadowplayer_worker" / "app" / "scope_preview.py"
+        ).resolve(strict=True)
+    except (OSError, RuntimeError, ValueError):
+        raise _CheckFailure(
+            "HOST", "SOURCE_CHECKOUT_UNAVAILABLE", sys._getframe().f_lineno,
+        ) from None
+    _check(source_root.is_dir()
+           and script_path.parents[3] == source_root
+           and script_path == expected_script
+           and source_python.is_dir()
+           and app_entry.is_file(),
            "HOST", "SOURCE_CHECKOUT_UNAVAILABLE")
     return runner_temp, source_root
 
@@ -113,7 +136,8 @@ def _buttons(root, label: str):
     for widget in _widgets(root):
         try:
             if (widget.winfo_class() in ("Button", "TButton")
-                    and str(widget.cget("text")) == label):
+                    and str(widget.cget("text")) == label
+                    and widget.winfo_ismapped() == 1):
                 result.append(widget)
         except Exception:
             continue
@@ -131,6 +155,7 @@ def _button(root, label: str, stage: str, code: str):
 
 
 def _reachable_in_root(root, widget) -> bool:
+    """Check mapped bounds within each Tk ancestor client area only."""
     try:
         if root.winfo_ismapped() != 1 or widget.winfo_ismapped() != 1:
             return False
@@ -165,7 +190,8 @@ def _page_from_title(root, title: str):
         try:
             if (widget.winfo_class() == "TLabel"
                     and str(widget.cget("text")) == title
-                    and str(widget.cget("style")) == "Title.TLabel"):
+                    and str(widget.cget("style")) == "Title.TLabel"
+                    and widget.winfo_ismapped() == 1):
                 matches.append(widget)
         except Exception:
             continue
@@ -173,6 +199,20 @@ def _page_from_title(root, title: str):
     page = matches[0].master.master.master
     _check(page.winfo_ismapped() == 1, "PAGE", "PAGE_NOT_MAPPED")
     return page
+
+
+def _require_active_navigation(root, label: str, stage: str, code: str):
+    button = _button(root, label, stage, code)
+    _check(str(button.cget("style")) == "Accent.TButton",
+           stage, code + "_NOT_ACTIVE")
+    return button
+
+
+def _page_button(root, page_title: str, label: str, stage: str, code: str):
+    page = _page_from_title(root, page_title)
+    button = _button(page, label, stage, code)
+    _check(_reachable_in_root(root, button), stage, code + "_NOT_REACHABLE")
+    return button
 
 
 def _embedded_status_text(root, controller, stage: str) -> str:
@@ -277,7 +317,7 @@ def _run_ui(runner_temp: Path, source_root: Path) -> None:
 
     from PIL import Image, ImageDraw
     from shadowplayer_worker.app import privacy_notice_ui, scope_preview
-    from shadowplayer_worker.devices import window_action_win32
+    from shadowplayer_worker.devices import input_devices, window_action_win32
     from shadowplayer_worker.learning import learning_package
     from shadowplayer_worker.practice import visual_play
     from shadowplayer_worker.privacy import privacy_notice
@@ -296,6 +336,7 @@ def _run_ui(runner_temp: Path, source_root: Path) -> None:
         "zip_path": None,
         "controllers": {},
         "input_sessions": [],
+        "pointer_bridge_native_attempts": 0,
         "capture_requests": 0,
         "save_dialog_calls": 0,
         "load_dialog_calls": 0,
@@ -357,6 +398,44 @@ def _run_ui(runner_temp: Path, source_root: Path) -> None:
             self.enabled_sources = set(selected)
             self.bindings = dict(bindings)
             self.selected_sources_are_unavailable = False
+
+    class _SyntheticPointerBridge:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        @property
+        def attached(self):
+            return False
+
+        def install(self, *_args, **_kwargs):
+            state["pointer_bridge_native_attempts"] += 1
+            _remember_failure(
+                state, _CheckFailure(
+                    "ISOLATION", "NATIVE_POINTER_BRIDGE_ATTEMPTED",
+                    sys._getframe(1).f_lineno,
+                ),
+            )
+            raise RuntimeError("Native pointer bridge is disabled in this check")
+
+        def uninstall(self):
+            state["pointer_bridge_native_attempts"] += 1
+            _remember_failure(
+                state, _CheckFailure(
+                    "ISOLATION", "NATIVE_POINTER_BRIDGE_ATTEMPTED",
+                    sys._getframe(1).f_lineno,
+                ),
+            )
+            raise RuntimeError("Native pointer bridge is disabled in this check")
+
+    class _BlockedNativeDevice:
+        def __init__(self, *_args, **_kwargs):
+            _remember_failure(
+                state, _CheckFailure(
+                    "ISOLATION", "PHYSICAL_DEVICE_API_ATTEMPTED",
+                    sys._getframe(1).f_lineno,
+                ),
+            )
+            raise RuntimeError("Physical device APIs are disabled in this check")
 
     def _synthetic_frame():
         frame = Image.new("RGB", (480, 300), "#000000")
@@ -528,17 +607,24 @@ def _run_ui(runner_temp: Path, source_root: Path) -> None:
         return controller.policy
 
     def _start_teach(root, *, stage: str) -> None:
-        try_button = _button(root, "Try Signal Catch", stage, "TRY_SIGNAL_CATCH")
-        _check(_reachable_in_root(root, try_button), stage, "TRY_SIGNAL_CATCH_CLIPPED")
+        _require_active_navigation(root, "Home", stage, "HOME_PAGE")
+        try_button = _page_button(
+            root, "Home", "Try Signal Catch", stage, "TRY_SIGNAL_CATCH",
+        )
         try_button.invoke()
         root.update_idletasks()
-        _check(_reachable_in_root(root, _page_from_title(root, "Teach · Signal Catch")),
-               stage, "TEACH_PAGE_CLIPPED")
-        canvas = _canvas_for_page(_page_from_title(root, "Teach · Signal Catch"))
-        start_button = _button(root, "Start Teach", stage, "START_TEACH")
-        _check(_reachable_in_root(root, start_button), stage, "START_TEACH_CLIPPED")
+        _require_active_navigation(root, "Teach", stage, "TEACH_PAGE")
+        teach_page = _page_from_title(root, "Teach · Signal Catch")
+        _check(_reachable_in_root(root, teach_page), stage, "TEACH_PAGE_NOT_REACHABLE")
+        canvas = _canvas_for_page(teach_page)
+        start_button = _page_button(
+            root, "Teach · Signal Catch", "Start Teach", stage, "START_TEACH",
+        )
         start_button.invoke()
         root.update_idletasks()
+        _check(state["input_sessions"]
+               and all(session.keyboard_enabled for session in state["input_sessions"]),
+               "INPUT", "KEYBOARD_SOURCE_NOT_AVAILABLE_AT_TEACH_START")
         _check(root.focus_get() is canvas, stage, "TEACH_CANVAS_NOT_FOCUSED")
         canvas.event_generate("<KeyPress>", keysym="Right")
         _check(state["failure"] is None, stage, "RIGHT_KEY_CALLBACK_FAILED")
@@ -571,10 +657,13 @@ def _run_ui(runner_temp: Path, source_root: Path) -> None:
 
     def _begin_imitation(root, stage: str, *, navigate_from_teach: bool = True):
         if navigate_from_teach:
-            open_button = _button(root, "Open Imitate", stage, "OPEN_IMITATE")
-            _check(_reachable_in_root(root, open_button), stage, "OPEN_IMITATE_CLIPPED")
+            _require_active_navigation(root, "Teach", stage, "TEACH_PAGE")
+            open_button = _page_button(
+                root, "Teach · Signal Catch", "Open Imitate", stage, "OPEN_IMITATE",
+            )
             open_button.invoke()
             root.update_idletasks()
+        _require_active_navigation(root, "Imitate", stage, "IMITATE_PAGE")
         page = _page_from_title(root, "Imitate · Signal Catch")
         canvas = _canvas_for_page(page)
         imitate_controller = state["controllers"].get("Imitation")
@@ -585,8 +674,9 @@ def _run_ui(runner_temp: Path, source_root: Path) -> None:
         )
         _check(prediction == 1 and reason == "supported",
                stage, "IMITATE_CONTROLLER_PREDICTION_MISMATCH")
-        start_button = _button(root, "Start Imitate", stage, "START_IMITATE")
-        _check(_reachable_in_root(root, start_button), stage, "START_IMITATE_CLIPPED")
+        start_button = _page_button(
+            root, "Imitate · Signal Catch", "Start Imitate", stage, "START_IMITATE",
+        )
         _check(root.focus_get() is not canvas,
                stage, "IMITATE_CANVAS_UNEXPECTEDLY_FOCUSED")
         start_button.invoke()
@@ -597,20 +687,29 @@ def _run_ui(runner_temp: Path, source_root: Path) -> None:
         state["imitation_steps"] = 0
 
     def _stop_imitation(root, stage: str):
+        _require_active_navigation(root, "Imitate", stage, "IMITATE_PAGE")
         canvas = state["imitation_canvas"]
         final_left = _pad_left(canvas, visual_play)
         _check(final_left > state["imitation_initial_pad_left"] + 0.01,
                stage, "SUPPORTED_ACTION_DID_NOT_MOVE_PAD_RIGHT")
-        _button(root, "Stop and clear session", stage, "STOP_IMITATE").invoke()
+        stop_button = _page_button(
+            root, "Imitate · Signal Catch", "Stop and clear session", stage, "STOP_IMITATE",
+        )
+        stop_button.invoke()
         state["imitation_actions"].append(final_left)
 
     def _export_learning_zip(root):
-        open_button = _button(root, "Open Learning data", "EXPORT", "OPEN_LEARNING_DATA")
-        _check(_reachable_in_root(root, open_button), "EXPORT", "OPEN_LEARNING_DATA_CLIPPED")
+        _require_active_navigation(root, "Teach", "EXPORT", "TEACH_PAGE")
+        open_button = _page_button(
+            root, "Teach · Signal Catch", "Open Learning data",
+            "EXPORT", "OPEN_LEARNING_DATA",
+        )
         open_button.invoke()
         root.update_idletasks()
-        export_button = _button(root, "Export selected…", "EXPORT", "EXPORT_SELECTED")
-        _check(_reachable_in_root(root, export_button), "EXPORT", "EXPORT_BUTTON_CLIPPED")
+        _require_active_navigation(root, "Learning data", "EXPORT", "LEARNING_DATA_PAGE")
+        export_button = _page_button(
+            root, "Learning data", "Export selected…", "EXPORT", "EXPORT_SELECTED",
+        )
         export_button.invoke()
         _check(state["failure"] is None, "EXPORT", "EXPORT_CALLBACK_FAILED")
         _check(state["save_dialog_calls"] == 1,
@@ -673,11 +772,11 @@ def _run_ui(runner_temp: Path, source_root: Path) -> None:
                         teach_controller = state["controllers"].get("Teach")
                         _check(teach_controller is not None and teach_controller.policy is policy,
                                "TEACH", "TRAINED_CONTROLLER_CHANGED")
-                        stop_button = _button(
-                            root, "Stop and clear session", "TEACH", "STOP_TRAINED_ROUND",
+                        _require_active_navigation(root, "Teach", "TEACH", "TEACH_PAGE")
+                        stop_button = _page_button(
+                            root, "Teach · Signal Catch", "Stop and clear session",
+                            "TEACH", "STOP_TRAINED_ROUND",
                         )
-                        _check(_reachable_in_root(root, stop_button),
-                               "TEACH", "TRAINED_ROUND_STOP_NOT_REACHABLE")
                         stop_button.invoke()
                         _check(_embedded_status_text(
                             root, teach_controller, "TEACH",
@@ -698,10 +797,13 @@ def _run_ui(runner_temp: Path, source_root: Path) -> None:
                     current_left = _pad_left(state["imitation_canvas"], visual_play)
                     if current_left > state["imitation_initial_pad_left"] + 0.01:
                         _stop_imitation(root, "IMITATE")
-                        open_teach = _button(root, "Open Teach", "CLEAR", "OPEN_TEACH")
-                        _check(_reachable_in_root(root, open_teach), "CLEAR", "OPEN_TEACH_CLIPPED")
+                        _require_active_navigation(root, "Imitate", "CLEAR", "IMITATE_PAGE")
+                        open_teach = _page_button(
+                            root, "Imitate · Signal Catch", "Open Teach", "CLEAR", "OPEN_TEACH",
+                        )
                         open_teach.invoke()
                         root.update_idletasks()
+                        _require_active_navigation(root, "Teach", "CLEAR", "TEACH_PAGE")
                         teach_page = _page_from_title(root, "Teach · Signal Catch")
                         _check(_reachable_in_root(root, teach_page),
                                "CLEAR", "TEACH_PAGE_NOT_REACHABLE_AFTER_IMITATE")
@@ -728,6 +830,7 @@ def _run_ui(runner_temp: Path, source_root: Path) -> None:
                            "CLEAR", "GLOBAL_TEACH_NAV_NOT_REACHABLE")
                     nav_button.invoke()
                     root.update_idletasks()
+                    _require_active_navigation(root, "Teach", "CLEAR", "TEACH_PAGE")
                     teach_page = _page_from_title(root, "Teach · Signal Catch")
                     _check(_reachable_in_root(root, teach_page),
                            "CLEAR", "TEACH_PAGE_NOT_REACHABLE_BEFORE_CLEAR")
@@ -735,9 +838,9 @@ def _run_ui(runner_temp: Path, source_root: Path) -> None:
                     _check(controller is not None and controller.policy.ready is True
                            and tuple(controller.policy.trained_samples()) == state["export_rows"],
                            "CLEAR", "EXPORTED_MODEL_NOT_PRESENT_BEFORE_CLEAR")
-                    clear_button = _button(root, "Start Teach", "CLEAR", "START_TEACH")
-                    _check(_reachable_in_root(root, clear_button),
-                           "CLEAR", "START_TEACH_NOT_REACHABLE_BEFORE_CLEAR")
+                    clear_button = _page_button(
+                        root, "Teach · Signal Catch", "Start Teach", "CLEAR", "START_TEACH",
+                    )
                     prior_replace_prompts = state["confirmation_titles"].count(
                         "Replace Signal Catch demonstration",
                     )
@@ -755,9 +858,10 @@ def _run_ui(runner_temp: Path, source_root: Path) -> None:
                            and controller.policy.sample_count == 0
                            and controller.policy.ready is False,
                            "CLEAR", "TEACH_DATA_NOT_CLEARED")
-                    stop_button = _button(root, "Stop and clear session", "CLEAR", "STOP_TEACH")
-                    _check(_reachable_in_root(root, stop_button),
-                           "CLEAR", "STOP_TEACH_NOT_REACHABLE")
+                    stop_button = _page_button(
+                        root, "Teach · Signal Catch", "Stop and clear session",
+                        "CLEAR", "STOP_TEACH",
+                    )
                     stop_button.invoke()
                     _check(controller.policy.sample_count == 0
                            and _embedded_status_text(root, controller, "CLEAR") == "Stopped",
@@ -800,8 +904,10 @@ def _run_ui(runner_temp: Path, source_root: Path) -> None:
                            "RELOAD", "GLOBAL_LEARNING_DATA_NAV_NOT_REACHABLE")
                     learning_nav.invoke()
                     root.update_idletasks()
-                    load_button = _button(root, "Load local learning ZIP…", "RELOAD", "LOAD_ZIP")
-                    _check(_reachable_in_root(root, load_button), "RELOAD", "LOAD_ZIP_CLIPPED")
+                    _require_active_navigation(root, "Learning data", "RELOAD", "LEARNING_DATA_PAGE")
+                    load_button = _page_button(
+                        root, "Learning data", "Load local learning ZIP…", "RELOAD", "LOAD_ZIP",
+                    )
                     load_button.invoke()
                     _check(state["failure"] is None,
                            "RELOAD", "LEARNING_ZIP_CONFIRMATION_FAILED")
@@ -826,6 +932,7 @@ def _run_ui(runner_temp: Path, source_root: Path) -> None:
                            "RELOAD", "IMITATE_PAGE_BUTTON_CLIPPED")
                     imitate_page_button.invoke()
                     root.update_idletasks()
+                    _require_active_navigation(root, "Imitate", "RELOAD", "IMITATE_PAGE")
                     _begin_imitation(root, "RELOAD_IMITATE", navigate_from_teach=False)
                     state["phase"] = "second_imitate_wait"
                 elif phase == "second_imitate_wait":
@@ -974,7 +1081,10 @@ def _run_ui(runner_temp: Path, source_root: Path) -> None:
             patch.object(privacy_notice, "notice_acceptance_path", return_value=notice_path),
             patch.object(privacy_notice, "complete_notice_decision", side_effect=_record_notice_decision),
             patch.object(window_action_win32, "Win32WindowActionAdapter", _BlockedActionAdapter),
-            patch.object(visual_play, "InputDeviceSession", _KeyboardOnlySession),
+            patch.object(input_devices, "InputDeviceSession", _KeyboardOnlySession),
+            patch.object(input_devices, "Win32CanvasPointerBridge", _SyntheticPointerBridge),
+            patch.object(input_devices, "WinMMJoystickApi", _BlockedNativeDevice),
+            patch.object(input_devices, "WinMMJoystickBackend", _BlockedNativeDevice),
             patch.object(visual_play, "CanvasCaptureWorker", _SyntheticCanvasCaptureWorker),
             patch.object(visual_play, "time", clock),
             patch.object(visual_play, "main", new=_record_embedded_controller),
@@ -985,6 +1095,7 @@ def _run_ui(runner_temp: Path, source_root: Path) -> None:
             patch.object(scope_preview.webbrowser, "open", side_effect=_deny_browser_open),
             patch.object(ai_assist, "MultimodalClient", _BlockedTransport),
             patch.object(ollama_local, "OllamaLocalClient", _BlockedTransport),
+            patch.object(scope_preview, "OllamaLocalClient", _BlockedTransport),
         )
 
         try:
@@ -1043,6 +1154,8 @@ def _run_ui(runner_temp: Path, source_root: Path) -> None:
                 _check(len(state["input_sessions"]) >= 4
                        and all(session.keyboard_enabled for session in state["input_sessions"]),
                        "INPUT", "KEYBOARD_SOURCE_NOT_AVAILABLE")
+                _check(state["pointer_bridge_native_attempts"] == 0,
+                       "ISOLATION", "NATIVE_POINTER_BRIDGE_ATTEMPTED")
                 _check(state["imitation_actions"] and len(state["imitation_actions"]) == 2,
                        "IMITATE", "BOTH_IMITATION_ROUNDS_NOT_OBSERVED")
                 _check(not preferences_path.exists() and not notice_path.exists(),

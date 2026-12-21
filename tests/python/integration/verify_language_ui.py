@@ -105,6 +105,20 @@ WORKSPACE_SCOPE_CHOICES = {
     "zh-TW": ("目前根目錄", "所有已開啟的根目錄"),
     "zh-CN": ("当前根目录", "所有已打开的根目录"),
 }
+AI_CONFIGURATION_LABELS = {
+    "en-GB": "Configure AI…",
+    "en-US": "Configure AI…",
+    "zh-HK": "設定 AI…",
+    "zh-TW": "設定 AI…",
+    "zh-CN": "配置 AI…",
+}
+RECORD_EXAMPLE_LABELS = {
+    "en-GB": "Record shown example",
+    "en-US": "Record shown example",
+    "zh-HK": "記錄目前畫面示範",
+    "zh-TW": "紀錄目前畫面示範",
+    "zh-CN": "记录当前画面示范",
+}
 UI_TIMEOUT_MS = 90_000
 SCREEN_DATA_SENTINEL = "ScreenData:ModelLabel_42"
 SYNTHETIC_SAVED_LANGUAGE = "zh-HK"
@@ -478,9 +492,22 @@ def _close_settings(dialog, root, code: str) -> None:
 
 def _open_ai_configuration(root, language, code: str):
     before = _top_levels(root)
-    configure_label = language.text("Configure AI…", code)
-    matches = _buttons(root, configure_label, mapped=True)
-    _check(bool(matches), "MODEL", "AI_CONFIGURATION_BUTTON_MISSING")
+    ai_label = EXPECTED_NAVIGATION[code][4]
+    navigation = _buttons(root, ai_label, mapped=True)
+    _check(len(navigation) == 1, "MODEL", "AI_PAGE_BUTTON_NOT_UNIQUE")
+    _check(str(navigation[0].cget("style")) == "Accent.TButton",
+           "MODEL", "AI_PAGE_NOT_SELECTED")
+    title_labels = [
+        widget for widget in _widgets(root)
+        if widget.winfo_class() == "TLabel"
+        and str(widget.cget("text")) == ai_label
+        and str(widget.cget("style")) == "Title.TLabel"
+    ]
+    _check(len(title_labels) == 1, "MODEL", "AI_PAGE_TITLE_NOT_UNIQUE")
+    ai_page = title_labels[0].master.master.master
+    configure_label = AI_CONFIGURATION_LABELS[code]
+    matches = _buttons(ai_page, configure_label, mapped=True)
+    _check(len(matches) == 1, "MODEL", "AI_CONFIGURATION_BUTTON_NOT_UNIQUE")
     matches[0].invoke()
     root.update()
     return _new_top_level(root, before, "MODEL", "AI_CONFIGURATION_DIALOG_NOT_OPENED")
@@ -538,7 +565,7 @@ def _monitor_data_entry(root, language, code: str, state) -> None:
     monitor_label = EXPECTED_NAVIGATION[code][1]
     _one_button(root, monitor_label, "DATA", "MONITOR_BUTTON_NOT_UNIQUE").invoke()
     root.update()
-    record_label = language.text("Record shown example", code)
+    record_label = RECORD_EXAMPLE_LABELS[code]
     record_button = _one_button(root, record_label, "DATA", "RECORD_BUTTON_NOT_UNIQUE")
     _check(str(record_button.cget("state")) == "disabled",
            "CONSENT", "VISUAL_RECORD_ENABLED_WITHOUT_CONSENT")

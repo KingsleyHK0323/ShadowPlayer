@@ -11,6 +11,7 @@
 - Document the one-step mouse teaching example, shared mouse and touchpad choice, scrollable input settings, and fixed Apply and Cancel footer.
 - Require the strict Signal Catch numeric-text `signal_review` JSON Schema and OpenRouter `require_parameters` routing only when the default official OpenRouter endpoint and `openrouter/free` are both selected. Unavailable free providers and invalid replies are not valid suggestions. The desktop app does not retry or switch its configured model, provider, or endpoint; service-side retry or rerouting is not ruled out.
 - Fix the workspace recovery status indentation that prevented workspace loading, and add regression coverage for the mouse callback fixture and display-language adapter. GitHub-hosted acceptance is not claimed.
+- Keep **Record shown example** unavailable until an authorized region, active teaching, and an available frame are present, and recheck scope and consent on each press. Correct GitHub-hosted Windows test fixtures for checkout paths and SQLite page labels. No test result is claimed.
 - Distinguish draft edits from saved workspace steps and describe the hosted synthetic Tk check and first-notice Cancel scope without claiming results.
 - Direct version-specific downloads to the `v1.0.0` release page and keep the `latest` page as a pointer that requires tag and title verification. <!-- OpenAI-Codex -->
 

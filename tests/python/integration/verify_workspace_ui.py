@@ -614,17 +614,39 @@ def run_hosted_ui_acceptance(runner_temp: str) -> None:
         )
 
         click(database_panel.next_button, root)
+        page_two_children = database_panel.tree.get_children("")
+        last_imported_row = database_panel.document.rows[-1]
         require(
             database_panel.page == 1
-            and len(database_panel.tree.get_children("")) == 1
-            and "Page 2 of 2" in database_panel.page_var.get(),
+            and len(database_panel.document.rows) == 101
+            and len(page_two_children) == 1
+            and last_imported_row.label == "Imported record 101"
+            and last_imported_row.kind == "jsonl"
+            and last_imported_row.payload == '{"value":100}'
+            and tuple(database_panel.tree.item(page_two_children[0], "values")) == (
+                str(last_imported_row.id), "Imported record 101", "jsonl", '{"value":100}',
+            )
+            and database_panel.page_var.get() == "Page 2/2 · 101 row(s)",
             "sqlite_next_page_not_visible",
         )
         click(database_panel.previous_button, root)
         require(database_panel.page == 0, "sqlite_previous_page_failed")
         click(find_button(database_panel.frame, "Reload"), root)
+        first_imported_row = database_panel.document.rows[0]
+        first_page_children = database_panel.tree.get_children("")
         require(
-            len(database_panel.document.rows) == 101 and database_panel.page == 0,
+            len(database_panel.document.rows) == 101
+            and database_panel.page == 0
+            and len(first_page_children) == 100
+            and first_imported_row.label == "Imported record 1"
+            and first_imported_row.kind == "jsonl"
+            and first_imported_row.payload == '{"value":0}'
+            and tuple(database_panel.tree.item(first_page_children[0], "values")) == (
+                str(first_imported_row.id), "Imported record 1", "jsonl", '{"value":0}',
+            )
+            and database_panel.document.rows[-1].label == "Imported record 101"
+            and database_panel.document.rows[-1].payload == '{"value":100}'
+            and database_panel.page_var.get() == "Page 1/2 · 101 row(s)",
             "sqlite_reload_failed",
         )
 
@@ -637,7 +659,16 @@ def run_hosted_ui_acceptance(runner_temp: str) -> None:
         )
         reopened = panel.database_panels.get(database_key)
         require(
-            reopened is not None and len(reopened.document.rows) == 101,
+            reopened is not None
+            and len(reopened.document.rows) == 101
+            and reopened.page == 0
+            and len(reopened.tree.get_children("")) == 100
+            and reopened.document.rows[0].label == "Imported record 1"
+            and reopened.document.rows[0].kind == "jsonl"
+            and reopened.document.rows[0].payload == '{"value":0}'
+            and reopened.document.rows[-1].label == "Imported record 101"
+            and reopened.document.rows[-1].payload == '{"value":100}'
+            and reopened.page_var.get() == "Page 1/2 · 101 row(s)",
             "sqlite_reopen_did_not_restore_rows",
         )
         require(

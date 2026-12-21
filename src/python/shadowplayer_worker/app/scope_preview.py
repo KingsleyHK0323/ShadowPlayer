@@ -5712,6 +5712,7 @@ def main(argv=None, *, _dpi_context_active=False):
     visual_label_entry.pack(side="left", padx=(0, 5))
     visual_record_button = ttk.Button(
         visual_toolbar_record_row, text="Record shown example",
+        state="disabled",
         command=lambda: capture_visual_example(),
     )
     visual_record_button.pack(side="left", padx=2)
@@ -12841,6 +12842,27 @@ def main(argv=None, *, _dpi_context_active=False):
 
     def update_mouse_record_controls():
         context = visual_alignment_context
+        record_ready = False
+        try:
+            record_ready = (
+                visual_teach_consent.get() is True
+                and visual_project.recorder.state == "recording"
+                and context is not None
+                and context["frame_id"] == visual_frame_id
+                and frame is not None
+                and visual_frame_captured_at_ms is not None
+                and (visual_scope_mode != "one_shot_region"
+                     or visual_region_frame_id == visual_frame_id)
+                and visual_alignment_scope() is not None
+            )
+        except Exception:
+            record_ready = False
+        try:
+            visual_record_button.configure(
+                state="normal" if record_ready else "disabled",
+            )
+        except Exception:
+            pass
         ready = False
         try:
             enabled_sources = _visual_enabled_sources()

@@ -273,6 +273,7 @@ def _run_ui(runner_temp: Path, source_root: Path) -> int:
         "page_trace": [],
         "window_calls": [],
         "blocked_calls": [],
+        "device_session_constructions": 0,
         "preference_paths": [],
         "notice_paths": [],
     }
@@ -290,6 +291,61 @@ def _run_ui(runner_temp: Path, source_root: Path) -> int:
         def __init__(self, *args, **kwargs):
             state["blocked_calls"].append("provider_transport")
             raise RuntimeError("The hosted shell check denies provider transport")
+
+    class _BlockedInputDeviceSession:
+        def __init__(self):
+            state["device_session_constructions"] += 1
+            self.enabled_sources = frozenset((input_devices.SOURCE_KEYBOARD,))
+            self.bindings = {
+                source: input_devices.JoystickBinding(source)
+                for source in input_devices.JOYSTICK_SOURCES
+            }
+            self.pointer_bridge = None
+            self.active = False
+            self.status = {}
+            self.unavailable_sources = frozenset()
+            self.last_control_sources = frozenset()
+            self.last_control_values = ()
+            self.last_pointer_conflict = False
+            self.last_control_value = None
+            self.last_control_at = 0.0
+            self.pointer_revision = 0
+
+        @property
+        def keyboard_enabled(self):
+            return input_devices.SOURCE_KEYBOARD in self.enabled_sources
+
+        @property
+        def selected_sources_are_unavailable(self):
+            return False
+
+        def _deny_device_access(self, operation):
+            state["blocked_calls"].append(f"device:{operation}")
+            raise RuntimeError("The hosted shell check denies device input")
+
+        def configure(self, *args, **kwargs):
+            self._deny_device_access("configure")
+
+        def poll(self, *args, **kwargs):
+            self._deny_device_access("poll")
+
+        def receive_pointer(self, *args, **kwargs):
+            self._deny_device_access("receive_pointer")
+
+        def record_shared_pointer(self, *args, **kwargs):
+            self._deny_device_access("record_shared_pointer")
+
+        def stop(self):
+            self.active = False
+            self.last_control_sources = frozenset()
+            self.last_control_values = ()
+            self.last_pointer_conflict = False
+            self.last_control_value = None
+            self.unavailable_sources = frozenset()
+            self.status = {}
+
+        def __getattr__(self, name):
+            self._deny_device_access(name)
 
     class _BlockedActionAdapter:
         def __init__(self, selected_window_api):
@@ -425,6 +481,9 @@ def _run_ui(runner_temp: Path, source_root: Path) -> int:
                    "NAVIGATION", "PAGE_SEQUENCE_INCOMPLETE")
             _check(len(state["window_calls"]) >= 2,
                    "REFRESH", "MONITOR_REFRESH_NOT_OBSERVED")
+            _check(state["device_session_constructions"] >= 1,
+                   "ISOLATION", "INERT_DEVICE_SESSION_NOT_CONSTRUCTED")
+
             _check(not state["blocked_calls"], "ISOLATION", "BLOCKED_SIDE_EFFECT_ATTEMPTED")
 
             close_command = root.protocol("WM_DELETE_WINDOW")
@@ -478,7 +537,7 @@ def _run_ui(runner_temp: Path, source_root: Path) -> int:
         patchers = (
             patch.object(scope_preview, "Windows", _EmptyWindowApi),
             patch.object(window_action_win32, "Win32WindowActionAdapter", _BlockedActionAdapter),
-            patch.object(input_devices, "InputDeviceSession", _BlockedTransport),
+            patch.object(input_devices, "InputDeviceSession", _BlockedInputDeviceSession),
             patch.object(scope_preview, "app_preferences_path", side_effect=preference_path),
             patch.object(scope_preview.webbrowser, "open", side_effect=forbidden_browser_open),
             patch.object(privacy_notice, "notice_acceptance_path", side_effect=acceptance_path),
