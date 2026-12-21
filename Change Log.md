@@ -1,5 +1,10 @@
 # Change Log
 
+## 2026-12-21 — Windows 1.0.1 candidate identity
+
+- Set the Windows product and Start Menu shortcut names to ShadowPlayer and the publisher to KingsleyHK0323. Both installer formats replace the v1.0.0 registration and shortcut during an upgrade.
+- Preserve the published v1.0.0 release as historical and distinguish the unpublished, unsigned 1.0.1 candidate. <!-- OpenAI-Codex -->
+
 ## 2026-12-21 — Display language guidance (#43)
 
 - Document the five display-language names and codes, the `en-US` default, session selection and consented preference storage.

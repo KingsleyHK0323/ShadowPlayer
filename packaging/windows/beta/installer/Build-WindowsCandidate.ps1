@@ -14,14 +14,14 @@ $ProgressPreference = 'SilentlyContinue'
 Import-Module ([IO.Path]::Combine($PSScriptRoot, 'WindowsCandidate.MsiTools.psm1')) -Force -ErrorAction Stop
 Assert-GitHubHostedWindows
 
-$productName = 'ShadowPlayer 1.0.0 Public Beta'
+$productName = 'ShadowPlayer'
 $manufacturer = 'KingsleyHK0323'
-$productVersion = '1.0.0'
+$productVersion = '1.0.1'
 $architecture = 'x64'
 $upgradeCode = '{4A5315AC-1648-50E0-A775-EA9B27AE5C70}'
-$productCode = '{C6E1EF7A-153E-5C57-8A1D-EBB732EAC5A0}'
-$msiFileName = 'ShadowPlayer_1.0.0_x64_en-US.msi'
-$setupFileName = 'ShadowPlayer_1.0.0_x64-setup.exe'
+$productCode = '{88286D65-1B19-4DE5-9623-CD172180311A}'
+$msiFileName = 'ShadowPlayer_1.0.1_x64_en-US.msi'
+$setupFileName = 'ShadowPlayer_1.0.1_x64-setup.exe'
 $cabinetName = 'ShadowPlayerPayload.cab'
 $summaryTemplate = 'x64;1033'
 $footerMagic = 'SPSETUPMSI000001'
@@ -124,6 +124,7 @@ try {
 
     $definitions = @(
         'CREATE TABLE `Property` (`Property` CHAR(72) NOT NULL, `Value` CHAR(0) NOT NULL PRIMARY KEY `Property`)',
+        'CREATE TABLE `Upgrade` (`UpgradeCode` CHAR(38) NOT NULL, `VersionMin` CHAR(20), `VersionMax` CHAR(20), `Language` CHAR(255), `Attributes` SHORT NOT NULL, `Remove` CHAR(255), `ActionProperty` CHAR(72) NOT NULL PRIMARY KEY `UpgradeCode`, `VersionMin`, `VersionMax`, `Language`, `Attributes`)',
         'CREATE TABLE `Directory` (`Directory` CHAR(72) NOT NULL, `Directory_Parent` CHAR(72), `DefaultDir` CHAR(255) NOT NULL PRIMARY KEY `Directory`)',
         'CREATE TABLE `Feature` (`Feature` CHAR(38) NOT NULL, `Feature_Parent` CHAR(38), `Title` CHAR(64), `Description` CHAR(255), `Display` SHORT, `Level` SHORT NOT NULL, `Directory_` CHAR(72), `Attributes` SHORT NOT NULL PRIMARY KEY `Feature`)',
         'CREATE TABLE `FeatureComponents` (`Feature_` CHAR(38) NOT NULL, `Component_` CHAR(72) NOT NULL PRIMARY KEY `Feature_`, `Component_`)',
@@ -155,14 +156,17 @@ try {
         @('ProductVersion',$productVersion),
         @('Manufacturer',$manufacturer),
         @('UpgradeCode',$upgradeCode),
+        @('SecureCustomProperties','SPPREVIOUS;SPNEWER'),
         @('ARPCOMMENTS','Per-user Windows 10/11 x64 public beta candidate.')
     )
     foreach ($row in $properties) { Add-MsiRow -Installer $installer -Database $database -Table 'Property' -Columns @('Property','Value') -Values $row }
+    Add-MsiRow -Installer $installer -Database $database -Table 'Upgrade' -Columns @('UpgradeCode','VersionMin','VersionMax','Language','Attributes','Remove','ActionProperty') -Values @($upgradeCode,'1.0.0','1.0.0','1033',768,'ALL','SPPREVIOUS')
+    Add-MsiRow -Installer $installer -Database $database -Table 'Upgrade' -Columns @('UpgradeCode','VersionMin','VersionMax','Language','Attributes','Remove','ActionProperty') -Values @($upgradeCode,'1.0.1',$null,'1033',258,$null,'SPNEWER')
 
     foreach ($row in $plan.Directories) {
         Add-MsiRow -Installer $installer -Database $database -Table 'Directory' -Columns @('Directory','Directory_Parent','DefaultDir') -Values @($row.Id,$row.ParentId,$row.DefaultDir)
     }
-    Add-MsiRow -Installer $installer -Database $database -Table 'Feature' -Columns @('Feature','Feature_Parent','Title','Description','Display','Level','Directory_','Attributes') -Values @('MainFeature',$null,'ShadowPlayer','ShadowPlayer 1.0.0 Public Beta',1,1,'APPROOT',0)
+    Add-MsiRow -Installer $installer -Database $database -Table 'Feature' -Columns @('Feature','Feature_Parent','Title','Description','Display','Level','Directory_','Attributes') -Values @('MainFeature',$null,'ShadowPlayer','ShadowPlayer 1.0.1 Public Beta',1,1,'APPROOT',0)
     Add-MsiRow -Installer $installer -Database $database -Table 'AppSearch' -Columns @('Property','Signature_') -Values @('SPWINDOWSBUILD','WindowsBuildSignature')
     Add-MsiRow -Installer $installer -Database $database -Table 'RegLocator' -Columns @('Signature_','Root','Key','Name','Type') -Values @('WindowsBuildSignature',2,'SOFTWARE\Microsoft\Windows NT\CurrentVersion','CurrentBuildNumber',18)
 
@@ -176,21 +180,23 @@ try {
     }
 
     $shortcutComponent = 'C_' + (Get-Sha256TextHex -Text 'component-key|start-menu-beta').Substring(0, 32).ToUpperInvariant()
-    $shortcutComponentGuid = '{E6A2C33C-4F2C-51D0-90A9-9B2D3C927C66}'
-    $shortcutRegistryId = 'StartMenuShortcut'
-    $shortcutName = 'SHAD1~1.LNK|ShadowPlayer 1.0.0 Public Beta.lnk'
+    $shortcutComponentGuid = '{35F5F153-91D8-4053-9C0E-F2C7840B60D5}'
+    $shortcutRegistryId = 'StartMenuShortcut101'
+    $shortcutName = 'SHAD1~1.LNK|ShadowPlayer.lnk'
     Add-MsiRow -Installer $installer -Database $database -Table 'Component' -Columns @('Component','ComponentId','Directory_','Attributes','Condition','KeyPath') -Values @($shortcutComponent,$shortcutComponentGuid,'STARTMENUDIR',260,$null,$shortcutRegistryId)
-    Add-MsiRow -Installer $installer -Database $database -Table 'Registry' -Columns @('Registry','Root','Key','Name','Value','Component_') -Values @($shortcutRegistryId,1,'Software\KingsleyHK0323\ShadowPlayer\1.0.0\Components',$shortcutRegistryId,'1',$shortcutComponent)
+    Add-MsiRow -Installer $installer -Database $database -Table 'Registry' -Columns @('Registry','Root','Key','Name','Value','Component_') -Values @($shortcutRegistryId,1,'Software\KingsleyHK0323\ShadowPlayer\1.0.1\Components',$shortcutRegistryId,'1',$shortcutComponent)
     Add-MsiRow -Installer $installer -Database $database -Table 'FeatureComponents' -Columns @('Feature_','Component_') -Values @('MainFeature',$shortcutComponent)
     Add-MsiRow -Installer $installer -Database $database -Table 'CreateFolder' -Columns @('Directory_','Component_') -Values @('STARTMENUDIR',$shortcutComponent)
-    Add-MsiRow -Installer $installer -Database $database -Table 'Shortcut' -Columns @('Shortcut','Directory_','Name','Component_','Target','Arguments','Description','Hotkey','Icon_','IconIndex','ShowCmd','WkDir','DisplayResourceDLL','DisplayResourceId','DescriptionResourceDLL','DescriptionResourceId') -Values @('ShadowPlayerStartMenu','STARTMENUDIR',$shortcutName,$shortcutComponent,'[APPROOT]ShadowPlayer.exe',$null,'ShadowPlayer 1.0.0 Public Beta',$null,$null,$null,1,'APPROOT',$null,$null,$null,$null)
+    Add-MsiRow -Installer $installer -Database $database -Table 'Shortcut' -Columns @('Shortcut','Directory_','Name','Component_','Target','Arguments','Description','Hotkey','Icon_','IconIndex','ShowCmd','WkDir','DisplayResourceDLL','DisplayResourceId','DescriptionResourceDLL','DescriptionResourceId') -Values @('ShadowPlayerStartMenu','STARTMENUDIR',$shortcutName,$shortcutComponent,'[APPROOT]ShadowPlayer.exe',$null,'ShadowPlayer',$null,$null,$null,1,'APPROOT',$null,$null,$null,$null)
 
     Add-MsiRow -Installer $installer -Database $database -Table 'Media' -Columns @('DiskId','LastSequence','DiskPrompt','Cabinet','VolumeLabel','Source') -Values @(1,$plan.Files.Count,$null,('#' + $cabinetName),$null,$null)
-    Add-MsiRow -Installer $installer -Database $database -Table 'LaunchCondition' -Columns @('Condition','Description') -Values @('VersionNT64 AND (Installed OR SPWINDOWSBUILD >= 10240)','ShadowPlayer 1.0.0 requires 64-bit Windows 10 or later. Removal of an existing installation remains available.')
+    Add-MsiRow -Installer $installer -Database $database -Table 'LaunchCondition' -Columns @('Condition','Description') -Values @('VersionNT64 AND (Installed OR SPWINDOWSBUILD >= 10240)','ShadowPlayer 1.0.1 requires 64-bit Windows 10 or later. Removal of an existing installation remains available.')
+    Add-MsiRow -Installer $installer -Database $database -Table 'LaunchCondition' -Columns @('Condition','Description') -Values @('NOT SPPREVIOUS OR SPPREVIOUS="{C6E1EF7A-153E-5C57-8A1D-EBB732EAC5A0}"','Only one supported ShadowPlayer 1.0.0 installation can be upgraded by this package.')
+    Add-MsiRow -Installer $installer -Database $database -Table 'LaunchCondition' -Columns @('Condition','Description') -Values @('Installed OR NOT SPNEWER','A newer ShadowPlayer installation is already present.')
 
     $executeRows = @(
-        @('AppSearch',$null,50),@('LaunchConditions',$null,100),@('CostInitialize',$null,800),@('FileCost',$null,900),@('CostFinalize',$null,1000),
-        @('InstallValidate',$null,1400),@('InstallInitialize',$null,1500),@('ProcessComponents',$null,1600),
+        @('AppSearch',$null,50),@('FindRelatedProducts',$null,60),@('LaunchConditions',$null,100),@('CostInitialize',$null,800),@('FileCost',$null,900),@('CostFinalize',$null,1000),
+        @('InstallValidate',$null,1400),@('InstallInitialize',$null,1500),@('RemoveExistingProducts','NOT Installed AND SPPREVIOUS="{C6E1EF7A-153E-5C57-8A1D-EBB732EAC5A0}"',1550),@('ProcessComponents',$null,1600),
         @('UnpublishComponents',$null,1700),@('UnpublishFeatures',$null,1800),@('RemoveRegistryValues',$null,2600),@('RemoveShortcuts',$null,3200),
         @('RemoveFiles',$null,3500),@('RemoveFolders',$null,3600),@('CreateFolders',$null,3700),@('InstallFiles',$null,4000),
         @('CreateShortcuts',$null,4500),@('WriteRegistryValues',$null,5000),@('RegisterUser',$null,6000),
@@ -198,7 +204,7 @@ try {
     )
     foreach ($row in $executeRows) { Add-MsiRow -Installer $installer -Database $database -Table 'InstallExecuteSequence' -Columns @('Action','Condition','Sequence') -Values $row }
     $uiRows = @(
-        @('AppSearch',$null,50),@('LaunchConditions',$null,100),@('CostInitialize',$null,800),@('FileCost',$null,900),@('CostFinalize',$null,1000),
+        @('AppSearch',$null,50),@('FindRelatedProducts',$null,60),@('LaunchConditions',$null,100),@('CostInitialize',$null,800),@('FileCost',$null,900),@('CostFinalize',$null,1000),
         @('WelcomeDlg','NOT Installed',1230),@('MaintenanceDlg','Installed',1231),
         @('ProgressDlg','NOT Installed OR REINSTALL OR REMOVE~="ALL"',1280),
         @('ExecuteAction','NOT Installed OR REINSTALL OR REMOVE~="ALL"',1300),
@@ -216,7 +222,7 @@ try {
     )
     foreach ($row in $dialogs) { Add-MsiRow -Installer $installer -Database $database -Table 'Dialog' -Columns @('Dialog','HCentering','VCentering','Width','Height','Attributes','Title','Control_First','Control_Default','Control_Cancel') -Values $row }
     $controls = @(
-        @('WelcomeDlg','WelcomeText','Text',20,20,330,65,3,$null,'This setup installs ShadowPlayer 1.0.0 Public Beta for the current Windows user.',$null,$null),
+        @('WelcomeDlg','WelcomeText','Text',20,20,330,65,3,$null,'This setup installs ShadowPlayer 1.0.1 Public Beta for the current Windows user.',$null,$null),
         @('WelcomeDlg','InstallButton','PushButton',220,150,70,20,3,$null,'&Install','CancelButton',$null),
         @('WelcomeDlg','CancelButton','PushButton',300,150,55,20,3,$null,'Cancel','InstallButton',$null),
         @('MaintenanceDlg','MaintenanceText','Text',20,20,330,55,3,$null,'Choose repair or removal for this user installation.',$null,$null),

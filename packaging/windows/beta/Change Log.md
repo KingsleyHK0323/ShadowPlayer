@@ -1,5 +1,10 @@
 # Change Log
 
+## Windows 1.0.1 candidate identity and install scope
+
+- Document the 1.0.1 candidate product and launcher identity, PE publisher metadata, and MSI and Setup EXE filenames.
+- Record the four-case fresh-install and v1.0.0 upgrade scope while keeping the published v1.0.0 paths historical. <!-- OpenAI-Codex -->
+
 ## Hosted GUI display API self-check
 
 - Corrected the frozen GUI self-check to match the application's display-choice module contract.

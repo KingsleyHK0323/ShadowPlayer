@@ -13,13 +13,15 @@ $ProgressPreference = 'SilentlyContinue'
 Import-Module ([IO.Path]::Combine($PSScriptRoot, 'WindowsCandidate.MsiTools.psm1')) -Force -ErrorAction Stop
 Assert-GitHubHostedWindows
 
-$msiFileName = 'ShadowPlayer_1.0.0_x64_en-US.msi'
-$setupFileName = 'ShadowPlayer_1.0.0_x64-setup.exe'
-$productName = 'ShadowPlayer 1.0.0 Public Beta'
-$productVersion = '1.0.0'
+$msiFileName = 'ShadowPlayer_1.0.1_x64_en-US.msi'
+$setupFileName = 'ShadowPlayer_1.0.1_x64-setup.exe'
+$productName = 'ShadowPlayer'
+$productVersion = '1.0.1'
 $manufacturer = 'KingsleyHK0323'
-$productCode = '{C6E1EF7A-153E-5C57-8A1D-EBB732EAC5A0}'
+$productCode = '{88286D65-1B19-4DE5-9623-CD172180311A}'
 $upgradeCode = '{4A5315AC-1648-50E0-A775-EA9B27AE5C70}'
+$previousProductCode = '{C6E1EF7A-153E-5C57-8A1D-EBB732EAC5A0}'
+$shortcutComponentGuid = '{35F5F153-91D8-4053-9C0E-F2C7840B60D5}'
 $footerMagic = 'SPSETUPMSI000001'
 $footerSize = 56
 
@@ -138,6 +140,13 @@ try {
     )) {
         if (-not $properties.ContainsKey($pair[0]) -or $properties[$pair[0]] -cne $pair[1]) { throw "MSI property mismatch: $($pair[0])" }
     }
+    $secureCustomProperties = if ($properties.ContainsKey('SecureCustomProperties')) {
+        @([string]$properties['SecureCustomProperties'] -split ';')
+    } else { @() }
+    if (-not ($secureCustomProperties -ccontains 'SPPREVIOUS') -or
+        -not ($secureCustomProperties -ccontains 'SPNEWER')) {
+        throw 'MSI must secure both related-product action properties.'
+    }
     if ($properties.ContainsKey('ALLUSERS') -or $properties.ContainsKey('MSIINSTALLPERUSER')) { throw 'MSI must be fixed per-user without machine-context switching properties.' }
     if ($properties.ContainsKey('ARPINSTALLLOCATION')) { throw 'MSI must not advertise an unresolved ARPINSTALLLOCATION property.' }
     $summary = $database.SummaryInformation(0)
@@ -154,6 +163,30 @@ try {
 
     $tables = @(Read-MsiRows -Database $database -Table '_Tables' -Columns @('Name') | ForEach-Object { [string]$_.Name })
     if (@($tables | Where-Object { $_ -ceq 'CustomAction' }).Count -gt 0) { throw 'MSI custom actions are not allowed.' }
+    if (-not ($tables -ccontains 'Upgrade')) { throw 'MSI Upgrade table is missing.' }
+    $upgradeRows = @(Read-MsiRows -Database $database -Table 'Upgrade' -Columns @(
+        'UpgradeCode','VersionMin','VersionMax','Language','Attributes','Remove','ActionProperty'
+    ))
+    $previousUpgradeRows = @($upgradeRows | Where-Object { [string]$_.ActionProperty -ceq 'SPPREVIOUS' })
+    $newerUpgradeRows = @($upgradeRows | Where-Object { [string]$_.ActionProperty -ceq 'SPNEWER' })
+    if ($upgradeRows.Count -ne 2 -or $previousUpgradeRows.Count -ne 1 -or $newerUpgradeRows.Count -ne 1) {
+        throw 'MSI Upgrade table must contain exactly the previous-product and newer-product rows.'
+    }
+    $previousUpgrade = $previousUpgradeRows[0]
+    if ([string]$previousUpgrade.UpgradeCode -cne $upgradeCode -or
+        [string]$previousUpgrade.VersionMin -cne '1.0.0' -or
+        [string]$previousUpgrade.VersionMax -cne '1.0.0' -or
+        [int]$previousUpgrade.Language -ne 1033 -or [int]$previousUpgrade.Attributes -ne 768 -or
+        [string]$previousUpgrade.Remove -cne 'ALL') {
+        throw 'MSI previous-product row must match the inclusive 1.0.0 upgrade contract.'
+    }
+    $newerUpgrade = $newerUpgradeRows[0]
+    if ([string]$newerUpgrade.UpgradeCode -cne $upgradeCode -or
+        [string]$newerUpgrade.VersionMin -cne '1.0.1' -or $null -ne $newerUpgrade.VersionMax -or
+        [int]$newerUpgrade.Language -ne 1033 -or [int]$newerUpgrade.Attributes -ne 258 -or
+        $null -ne $newerUpgrade.Remove) {
+        throw 'MSI newer-product detection row must match the inclusive 1.0.1 and later contract.'
+    }
     if (-not ($tables -ccontains 'Signature')) { throw 'MSI Signature table is missing.' }
     $signatureRows = @(Read-MsiRows -Database $database -Table 'Signature' -Columns @('Signature','FileName','MinVersion','MaxVersion','MinSize','MaxSize','MinDate','MaxDate','Languages'))
     if ($signatureRows.Count -ne 0) { throw 'MSI Signature table must be empty for the raw Windows build registry search.' }
@@ -165,7 +198,7 @@ try {
     }
     if ($directoryMap['APPROOT'].Directory_Parent -cne 'USERPROGRAMS' -or $directoryMap['USERPROGRAMS'].Directory_Parent -cne 'LocalAppDataFolder' -or $directoryMap['STARTMENUDIR'].Directory_Parent -cne 'ProgramMenuFolder' -or
         $directoryMap['APPROOT'].DefaultDir -cne 'SHADOW~1|ShadowPlayer' -or $directoryMap['USERPROGRAMS'].DefaultDir -cne 'PROGRA~1|Programs' -or
-        $directoryMap['STARTMENUDIR'].DefaultDir -cne 'SHAD1~1|ShadowPlayer 1.0.0 Public Beta') {
+        $directoryMap['STARTMENUDIR'].DefaultDir -cne 'SHAD1~1|ShadowPlayer') {
         throw 'MSI per-user install and Start Menu directory chains are invalid.'
     }
 
@@ -227,7 +260,8 @@ try {
     }
     $shortcuts = @(Read-MsiRows -Database $database -Table 'Shortcut' -Columns @('Shortcut','Directory_','Name','Component_','Target','Arguments','Description','WkDir'))
     if ($shortcuts.Count -ne 1 -or [string]$shortcuts[0].Target -cne '[APPROOT]ShadowPlayer.exe' -or [string]$shortcuts[0].Directory_ -cne 'STARTMENUDIR' -or
-        (Get-LongName -MsiName ([string]$shortcuts[0].Name)) -cne 'ShadowPlayer 1.0.0 Public Beta.lnk' -or
+        [string]$shortcuts[0].Name -cne 'SHAD1~1.LNK|ShadowPlayer.lnk' -or
+        (Get-LongName -MsiName ([string]$shortcuts[0].Name)) -cne 'ShadowPlayer.lnk' -or
         [string]$shortcuts[0].Arguments -cne '' -or [string]$shortcuts[0].Description -cne $productName -or [string]$shortcuts[0].WkDir -cne 'APPROOT') {
         throw 'MSI beta Start Menu shortcut does not target the GUI executable with the expected name and working directory.'
     }
@@ -243,15 +277,25 @@ try {
         $registryId = [string]$component.KeyPath
         if (-not $registryMap.ContainsKey($registryId)) { throw 'An MSI profile component key path does not reference the Registry table.' }
         $registry = $registryMap[$registryId]
+        $isShortcutComponent = [string]$component.Component -ceq [string]$shortcuts[0].Component_
+        $expectedRegistryKey = if ($isShortcutComponent) {
+            'Software\KingsleyHK0323\ShadowPlayer\1.0.1\Components'
+        } else {
+            'Software\KingsleyHK0323\ShadowPlayer\1.0.0\Components'
+        }
+        $expectedRegistryName = if ($isShortcutComponent) { 'StartMenuShortcut101' } else { $registryId }
         if ([int]$registry.Root -ne 1 -or [string]$registry.Component_ -cne [string]$component.Component -or
-            [string]$registry.Key -cne 'Software\KingsleyHK0323\ShadowPlayer\1.0.0\Components' -or [string]$registry.Name -cne $registryId -or
+            [string]$registry.Key -cne $expectedRegistryKey -or [string]$registry.Name -cne $expectedRegistryName -or
             [string]$registry.Value -cne '1') {
             throw 'MSI profile components must use owned HKCU registry key paths.'
         }
     }
     $shortcutComponent = [string]$shortcuts[0].Component_
     if (-not $componentMap.ContainsKey($shortcutComponent) -or [string]$componentMap[$shortcutComponent].Directory_ -cne 'STARTMENUDIR' -or
-        [string]$registryMap[[string]$componentMap[$shortcutComponent].KeyPath].Name -cne 'StartMenuShortcut') {
+        [string]$componentMap[$shortcutComponent].ComponentId -cne $shortcutComponentGuid -or
+        [string]$componentMap[$shortcutComponent].KeyPath -cne 'StartMenuShortcut101' -or
+        -not $registryMap.ContainsKey('StartMenuShortcut101') -or
+        [string]$registryMap['StartMenuShortcut101'].Name -cne 'StartMenuShortcut101') {
         throw 'MSI Start Menu shortcut component or registry key path is invalid.'
     }
     $createFolders = @(Read-MsiRows -Database $database -Table 'CreateFolder' -Columns @('Directory_','Component_'))
@@ -266,20 +310,38 @@ try {
         throw 'MSI must read the Windows build from the 64-bit CurrentVersion registry view.'
     }
     $launchConditions = @(Read-MsiRows -Database $database -Table 'LaunchCondition' -Columns @('Condition','Description'))
-    if ($launchConditions.Count -ne 1 -or [string]$launchConditions[0].Condition -cne 'VersionNT64 AND (Installed OR SPWINDOWSBUILD >= 10240)') {
-        throw 'MSI must require 64-bit Windows and a Windows 10 build for fresh installs while allowing maintenance.'
+    $expectedLaunchConditions = @(
+        'VersionNT64 AND (Installed OR SPWINDOWSBUILD >= 10240)',
+        ('NOT SPPREVIOUS OR SPPREVIOUS="' + $previousProductCode + '"'),
+        'Installed OR NOT SPNEWER'
+    )
+    $launchConditionSet = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($row in $launchConditions) {
+        if (-not $launchConditionSet.Add([string]$row.Condition)) { throw 'MSI launch conditions contain a duplicate row.' }
     }
-    $executeRows = @(Read-MsiRows -Database $database -Table 'InstallExecuteSequence' -Columns @('Action','Sequence'))
+    if ($launchConditions.Count -ne 3 -or -not $launchConditionSet.SetEquals([string[]]$expectedLaunchConditions)) {
+        throw 'MSI must preserve the platform condition, reject unknown or multiple previous products, and allow newer-product detection only for an installed product.'
+    }
+    $executeRows = @(Read-MsiRows -Database $database -Table 'InstallExecuteSequence' -Columns @('Action','Condition','Sequence'))
     $executeMap = [Collections.Generic.Dictionary[string,int]]::new([StringComparer]::Ordinal)
     $executeSequences = [Collections.Generic.HashSet[int]]::new()
     foreach ($row in $executeRows) {
         $executeMap.Add([string]$row.Action,[int]$row.Sequence)
         if (-not $executeSequences.Add([int]$row.Sequence)) { throw 'MSI execute sequence contains duplicate sequence numbers.' }
     }
-    $orderedActions = @('AppSearch','LaunchConditions','InstallValidate','InstallInitialize','ProcessComponents','RemoveRegistryValues','RemoveShortcuts','RemoveFiles','RemoveFolders','CreateFolders','InstallFiles','CreateShortcuts','WriteRegistryValues','RegisterProduct','InstallFinalize')
+    $orderedActions = @('AppSearch','FindRelatedProducts','LaunchConditions','InstallValidate','InstallInitialize','RemoveExistingProducts','ProcessComponents','RemoveRegistryValues','RemoveShortcuts','RemoveFiles','RemoveFolders','CreateFolders','InstallFiles','CreateShortcuts','WriteRegistryValues','RegisterProduct','InstallFinalize')
     foreach ($required in $orderedActions) { if (-not $executeMap.ContainsKey($required)) { throw "MSI execute sequence is missing $required." } }
     for ($index = 1; $index -lt $orderedActions.Count; $index++) {
         if ($executeMap[$orderedActions[$index]] -le $executeMap[$orderedActions[$index - 1]]) { throw 'MSI execute sequence action order is invalid.' }
+    }
+    $removePreviousRows = @($executeRows | Where-Object { [string]$_.Action -ceq 'RemoveExistingProducts' })
+    $expectedRemoveCondition = 'NOT Installed AND SPPREVIOUS="' + $previousProductCode + '"'
+    if ($executeMap['AppSearch'] -ne 50 -or $executeMap['LaunchConditions'] -ne 100 -or
+        $executeMap['FindRelatedProducts'] -ne 60 -or
+        $executeMap['InstallInitialize'] -ne 1500 -or $executeMap['ProcessComponents'] -ne 1600 -or
+        $executeMap['RemoveExistingProducts'] -ne 1550 -or
+        $removePreviousRows.Count -ne 1 -or [string]$removePreviousRows[0].Condition -cne $expectedRemoveCondition) {
+        throw 'MSI execute sequence must find related products before launch conditions and remove only the one known previous product during a fresh install.'
     }
     $uiRows = @(Read-MsiRows -Database $database -Table 'InstallUISequence' -Columns @('Action','Condition','Sequence'))
     $uiMap = [Collections.Generic.Dictionary[string,int]]::new([StringComparer]::Ordinal)
@@ -293,6 +355,10 @@ try {
         -not $uiMap.ContainsKey('AppSearch') -or -not $uiMap.ContainsKey('LaunchConditions') -or $uiMap['AppSearch'] -ge $uiMap['LaunchConditions'] -or
         -not $uiMap.ContainsKey('ProgressDlg') -or -not $uiMap.ContainsKey('ExecuteAction') -or $uiMap['ProgressDlg'] -ge $uiMap['ExecuteAction']) {
         throw 'MSI interactive, maintenance, and progress UI sequences are incomplete or out of order.'
+    }
+    if (-not $uiMap.ContainsKey('FindRelatedProducts') -or $uiMap['AppSearch'] -ne 50 -or
+        $uiMap['LaunchConditions'] -ne 100 -or $uiMap['FindRelatedProducts'] -ne 60) {
+        throw 'MSI UI sequence must find related products after AppSearch 50 and before LaunchConditions 100.'
     }
     $controlEvents = @(Read-MsiRows -Database $database -Table 'ControlEvent' -Columns @('Dialog_','Control_','Event','Argument','Condition','Ordering'))
     foreach ($requiredEvent in @(

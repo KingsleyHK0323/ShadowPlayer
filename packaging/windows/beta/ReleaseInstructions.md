@@ -2,6 +2,8 @@
 
 Use the [v1.0.0 release page](https://github.com/KingsleyHK0323/ShadowPlayer/releases/tag/v1.0.0) for this version. Confirm its title is **ShadowPlayer 1.0.0 Public Beta** before downloading. The [latest GitHub Release page](https://github.com/KingsleyHK0323/ShadowPlayer/releases/latest) is only a pointer. If you use it, first verify that the selected release has tag `v1.0.0` and the exact title above. The 0.0.1 UI-only preview is separate. This acceptance build does not establish Windows 10/11, human, live-game, or real-AI acceptance. <!-- OpenAI-Codex -->
 
+This guide applies only to the published v1.0.0 release. It is not a download or validation guide for the unpublished 1.0.1 candidate. Do not use the v1.0.0 release or tag to identify 1.0.1. The candidate's Start Menu launcher label is `ShadowPlayer`, while its first-use notice retains the versioned title `ShadowPlayer 1.0.1 Public Beta — Terms, privacy and data use`. <!-- OpenAI-Codex -->
+
 ## 1. Choose and verify one installer
 
 Use Windows 10 or 11 x64 with a standard account. No Python, SDK, Git, or developer tools are needed. Choose exactly one:

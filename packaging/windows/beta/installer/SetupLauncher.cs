@@ -8,6 +8,14 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Windows.Forms;
 
+[assembly: AssemblyTitle("ShadowPlayer Setup")]
+[assembly: AssemblyDescription("ShadowPlayer Setup")]
+[assembly: AssemblyCompany("KingsleyHK0323")]
+[assembly: AssemblyProduct("ShadowPlayer")]
+[assembly: AssemblyVersion("1.0.1.0")]
+[assembly: AssemblyFileVersion("1.0.1.0")]
+[assembly: AssemblyInformationalVersion("1.0.1.0")]
+
 internal static class SetupLauncher
 {
     private const string ExpectedMsiSha256 = "@@EMBEDDED_MSI_SHA256@@";
@@ -53,13 +61,13 @@ internal static class SetupLauncher
         {
             if (!Environment.Is64BitOperatingSystem || !IsWindows10OrLater())
             {
-                ShowMessage("ShadowPlayer 1.0.0 Public Beta requires 64-bit Windows 10 or later.", "Unsupported Windows version", MessageBoxIcon.Error, silent);
+                ShowMessage("ShadowPlayer 1.0.1 Public Beta requires 64-bit Windows 10 or later.", "Unsupported Windows version", MessageBoxIcon.Error, silent);
                 return UnsupportedOperatingSystem;
             }
 
             string setupPath = Assembly.GetExecutingAssembly().Location;
             temporaryDirectory = CreateUniqueDirectory(Path.GetTempPath(), "ShadowPlayerSetup-");
-            string msiPath = Path.Combine(temporaryDirectory, "ShadowPlayer_1.0.0_x64_en-US.msi");
+            string msiPath = Path.Combine(temporaryDirectory, "ShadowPlayer_1.0.1_x64_en-US.msi");
             embeddedMsiPath = msiPath;
             ExtractAndVerifyEmbeddedMsi(setupPath, msiPath);
             embeddedMsiVerified = true;

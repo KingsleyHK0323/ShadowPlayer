@@ -1,8 +1,8 @@
-# ShadowPlayer 1.0.0 Public Beta Windows Packaging
+# ShadowPlayer 1.0.1 Windows Packaging
 
 Maintained by OpenAI-Codex.
 
-This isolated packaging candidate builds a per-user Windows x64 MSI and a Setup EXE that embeds the exact same MSI bytes. It is intended to run only on the repository's public GitHub-hosted `windows-2025` Source_Code job with PowerShell 7.2 or later; the accepted `ImageOS` values are `win25` and `win25-vs2026`. It does not sign packages, elevate, install development tools, or modify the existing 0.0.1 package.
+This isolated packaging candidate builds the unsigned per-user Windows x64 MSI and Setup EXE for version 1.0.1. The Setup EXE embeds the exact same MSI bytes. It is intended to run only on the repository's public GitHub-hosted `windows-2025` Source_Code job with PowerShell 7.2 or later. The accepted `ImageOS` values are `win25` and `win25-vs2026`. It does not elevate, install development tools, or modify the existing 0.0.1 package. The published v1.0.0 package remains unchanged. <!-- OpenAI-Codex -->
 
 ## Inputs
 
@@ -11,7 +11,7 @@ The build requires a clean onedir payload directory and an external UTF-8 manife
 ```json
 {
   "schema": "shadowplayer-windows-payload/1",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "architecture": "x64",
   "files": [
     { "path": "LICENSE", "size": 123, "sha256": "lowercase-sha256" }
@@ -41,26 +41,27 @@ pwsh -NoProfile -NonInteractive -File packaging/windows/beta/installer/Build-Win
 
 The output directory must not already exist; its parent must exist. The build uses Windows Installer COM, inbox `makecab.exe` and `expand.exe`, and the Windows .NET Framework compiler. Before publishing output, the builder runs `Test-WindowsCandidatePackage.ps1` against the generated MSI and Setup EXE. Any validation failure exits nonzero.
 
-The two package names are fixed:
+The two 1.0.1 candidate package names are fixed:
 
-- `ShadowPlayer_1.0.0_x64_en-US.msi`
-- `ShadowPlayer_1.0.0_x64-setup.exe`
+- `ShadowPlayer_1.0.1_x64_en-US.msi`
+- `ShadowPlayer_1.0.1_x64-setup.exe`
 
 The Setup EXE embeds the exact MSI file and verifies its footer and SHA-256 before invoking Windows Installer. Keep the MSI and EXE bytes unchanged after validation. A later checksum step may create `SHA256SUMS.txt`; the uploaded artifact directory must contain exactly those three files.
 
 ## Hosted install and removal checks
 
-Use two fresh GitHub-hosted `windows-2025` Source_Code jobs, one for each installer format. Each job receives only the three package artifacts and runs:
+Use four fresh GitHub-hosted `windows-2025` Source_Code jobs: MSI/fresh, Setup EXE/fresh, MSI/upgrade from the published v1.0.0 MSI, and Setup EXE/upgrade from that same MSI. Each job receives the three candidate package artifacts. Upgrade jobs also receive the separately verified previous MSI from `RUNNER_TEMP`, outside the artifact directory. Each case runs:
 
 ```powershell
 pwsh -NoProfile -NonInteractive -File .\packaging\windows\beta\installer\Test-InstalledCandidate.ps1 `
   -ArtifactDirectory "<absolute directory containing only the MSI, Setup EXE, and SHA256SUMS.txt>" `
   -Kind msi `
+  -Scenario fresh `
   -MsiSha256 "<MSI SHA-256>" `
   -SetupSha256 "<Setup EXE SHA-256>"
 ```
 
-Use `-Kind exe` in the second job. The tester refuses to run outside the specified GitHub-hosted repository branch and Windows image. It verifies package hashes, installs silently without elevation, checks per-user registration and installed files, then runs both installed executables with the fixed hidden `--self-check` argument from a separate directory; each self-check must exit `0`. It then starts the installed `ShadowPlayer.exe` once without arguments using a new temporary profile rooted under `RUNNER_TEMP`, so an existing notice decision cannot suppress first-run UI. The check requires the exact Terms, privacy and data use window to be visible, unminimized, owned by that process ID, and responsive to a bounded `WM_NULL` message. It rechecks the same process ID and window handle, sends only that window `WM_CLOSE` (the app's Cancel path), and requires the process to exit with code `0`; it never accepts the notice or sends desktop-wide input. A timeout fails the check and terminates only the process it started. Successful jobs print the fixed `SHADOWPLAYER_HOSTED_FIRST_RUN_UI_CANCEL_PASS` marker. Install and uninstall accept Windows Installer codes `0` and `3010`. Code `3010` means the operation succeeded but Windows requires a restart; the test suppresses rather than initiates a restart. Cancellation (`1602`) and other unexpected codes fail the hosted test. Direct MSI testing receives an explicit private verbose log path under `RUNNER_TEMP`; the Setup EXE creates its own private log under `%LOCALAPPDATA%\KingsleyHK0323\ShadowPlayer\InstallerLogs`. After removing only the candidate ProductCode, the tester verifies that product registration, the installation directory, and its Start Menu shortcut are gone. It does not manually delete application files or user data. A timeout or any remaining candidate installation entry fails the job.
+Use `-Kind exe` for both Setup EXE cases. The two fresh cases use `-Scenario fresh` and omit `-PreviousMsiPath`. For each upgrade case, use `-Scenario upgrade` and pass `-PreviousMsiPath` as the absolute path to `ShadowPlayer_1.0.0_x64_en-US.msi` under `RUNNER_TEMP`, outside the candidate artifact directory. The previous MSI must have SHA-256 `BEF6DFDE795932B2C0BE699CFA3CD49C07D99117C0499ECD227A491635F40B35` and the published v1.0.0 identity, ProductCode `{C6E1EF7A-153E-5C57-8A1D-EBB732EAC5A0}`. The candidate uses ProductCode `{88286D65-1B19-4DE5-9623-CD172180311A}` with the unchanged UpgradeCode `{4A5315AC-1648-50E0-A775-EA9B27AE5C70}`. The published v1.0.0 MSI remains unchanged. The tester refuses to run outside the specified GitHub-hosted repository branch and Windows image. It verifies package hashes, installs silently without elevation, checks per-user registration and installed files, then runs both installed executables with the fixed hidden `--self-check` argument from a separate directory. Each self-check must exit `0`. It then starts the installed `ShadowPlayer.exe` once without arguments using a new temporary profile rooted under `RUNNER_TEMP`, so an existing notice decision cannot suppress first-run UI. The check requires the exact Terms, privacy and data use window to be visible, unminimized, owned by that process ID, and responsive to a bounded `WM_NULL` message. It rechecks the same process ID and window handle, sends only that window `WM_CLOSE` (the app's Cancel path), and requires the process to exit with code `0`. It never accepts the notice or sends desktop-wide input. A timeout fails the check and terminates only the process it started. Successful jobs print the fixed `SHADOWPLAYER_HOSTED_FIRST_RUN_UI_CANCEL_PASS` marker. Install and uninstall accept Windows Installer codes `0` and `3010`. Code `3010` means the operation succeeded but Windows requires a restart. The test suppresses rather than initiates a restart. Cancellation (`1602`) and other unexpected codes fail the hosted test. Direct MSI testing receives an explicit private verbose log path under `RUNNER_TEMP`. The Setup EXE creates its own private log under `%LOCALAPPDATA%\KingsleyHK0323\ShadowPlayer\InstallerLogs`. After removing only the candidate ProductCode, the tester verifies that product registration, the installation directory, and its Start Menu shortcut are gone. It does not manually delete application files or user data. A timeout or any remaining candidate installation entry fails the job.
 
 For failures caught during candidate installation, validation, and cleanup, the hosted test reports only its fixed stage, a positive InvocationInfo.ScriptLineNumber when supplied by PowerShell, and integer installer, self-check, GUI process, or uninstall exit codes that were actually obtained. GUI diagnostics do not print the window title, profile path, process output, environment values, or exception messages. When a direct MSI install fails, the tester streams only that attempt's existing verbose log and reports a bounded, fixed-field summary: the first allowlisted action ending with return value 3, preceding successful action, capped failure-action chain, and last allowlisted action and operation before the first rollback marker. If no rollback marker is observed, the action and operation are taken at the first failing action and are explicitly labelled as that fallback. The summary also reports the LaunchConditions outcome, value-free status for `SPWINDOWSBUILD` and `VersionNT64`, and a fatal-marker status. Four-digit Windows Installer `Error` codes and `Note` codes are classified separately near the first failure and first rollback marker; Notes are informational and are not treated as causes. Error 2265 reports `isStorageAccessDenied=true` only when that same source line contains the specified storage-access-denied marker. The summary never prints log text, paths, property values, registry data, process output, environment values, or exception messages. If log access or parsing fails, the original installer failure and exit code remain authoritative and the summary is `diagnostics-unavailable`. GitHub-hosted revalidation of this diagnostic change is pending.
 
@@ -70,6 +71,6 @@ The MSI Start Menu component uses the fixed StartMenuShortcut identifier for its
 
 ## Candidate boundaries
 
-The candidate installs beneath `%LOCALAPPDATA%\Programs\ShadowPlayer` and uses a separate `ShadowPlayer 1.0.0 Public Beta` Start Menu folder. Its Start Menu shortcut targets only `ShadowPlayer.exe`; `ShadowPlayerPractice.exe` is a console child target and receives no shortcut. The Setup EXE log directory is separate from the existing 0.0.1 data directory. The MSI is per-user, x64, and uses the fixed 1.0.0 Public Beta ProductCode and UpgradeCode with a fresh PackageCode per build.
+The 1.0.1 candidate installs beneath `%LOCALAPPDATA%\Programs\ShadowPlayer` and uses the Start Menu entry `ShadowPlayer\ShadowPlayer.lnk`. The shortcut display name and Description are `ShadowPlayer`. The shortcut targets only `ShadowPlayer.exe`. `ShadowPlayerPractice.exe` is a console child target and receives no shortcut. The first-use notice title remains `ShadowPlayer 1.0.1 Public Beta — Terms, privacy and data use`. The Setup EXE log directory is separate from the existing 0.0.1 data directory. The MSI is per-user and x64, with a fresh PackageCode per build. The App, Practice, and Setup PE `ProductName` values are `ShadowPlayer`. Their `FileDescription` values are `ShadowPlayer`, `ShadowPlayer Practice`, and `ShadowPlayer Setup`. `CompanyName` is `KingsleyHK0323`. The MSI ProductCode is `{88286D65-1B19-4DE5-9623-CD172180311A}` and the UpgradeCode remains `{4A5315AC-1648-50E0-A775-EA9B27AE5C70}`. The installer is unsigned. <!-- OpenAI-Codex -->
 
-This package tooling does not create a GitHub Release, update `latest`, sign binaries, or establish stable-release readiness. No local build, installer, GUI, or runner was executed while preparing this isolated candidate.
+The existing publisher workflow applies only to the published v1.0.0 release and must not be used for 1.0.1. The 1.0.1 candidate has not been published. <!-- OpenAI-Codex -->

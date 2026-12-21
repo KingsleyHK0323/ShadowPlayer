@@ -13,7 +13,7 @@ import zipfile
 
 
 SCHEMA = "shadowplayer-windows-payload/1"
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 MAX_FILES = 100_000
 MAX_TOTAL_BYTES = 2 * 1024 * 1024 * 1024
 MAX_MANIFEST_BYTES = 16 * 1024 * 1024

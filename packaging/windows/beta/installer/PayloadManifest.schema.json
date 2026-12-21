@@ -7,7 +7,7 @@
   "required": ["schema", "version", "architecture", "files"],
   "properties": {
     "schema": { "const": "shadowplayer-windows-payload/1" },
-    "version": { "const": "1.0.0" },
+    "version": { "const": "1.0.1" },
     "architecture": { "const": "x64" },
     "files": {
       "type": "array",

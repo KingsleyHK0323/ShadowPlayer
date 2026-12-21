@@ -226,7 +226,7 @@ def make_upstream_license_inputs(runner_temp: Path):
 
 
 def make_validator_payload(root: Path, *, commit=PUBLIC_COMMIT):
-    payload = root / "ShadowPlayerDist" / "ShadowPlayer_1.0.0_x64"
+    payload = root / "ShadowPlayerDist" / "ShadowPlayer_1.0.1_x64"
     internal = payload / "_internal"
     assets = internal / "shadowplayer_worker" / "assets"
     notices = payload / "ThirdPartyNotices"
@@ -730,7 +730,7 @@ class NoticeStagingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             runner_temp = root / "runner"
-            payload = runner_temp / "ShadowPlayerDist" / "ShadowPlayer_1.0.0_x64"
+            payload = runner_temp / "ShadowPlayerDist" / "ShadowPlayer_1.0.1_x64"
             notice_source = runner_temp / stage_bundle.NOTICE_STAGE_NAME / "ThirdPartyNotices"
             payload.mkdir(parents=True)
             notice_source.mkdir(parents=True)
@@ -878,7 +878,7 @@ class ManifestTests(unittest.TestCase):
             manifest = json.loads(raw.decode("utf-8"))
             self.assertEqual(set(manifest), {"schema", "version", "architecture", "files"})
             self.assertEqual(manifest["schema"], "shadowplayer-windows-payload/1")
-            self.assertEqual(manifest["version"], "1.0.0")
+            self.assertEqual(manifest["version"], "1.0.1")
             self.assertEqual(manifest["architecture"], "x64")
             paths = [item["path"] for item in manifest["files"]]
             self.assertEqual(paths, sorted(paths))
@@ -907,7 +907,7 @@ class ManifestTests(unittest.TestCase):
                 validate_bundle._parse_manifest(b'{"schema":"x","schema":"y"}')
             bad = {
                 "schema": "shadowplayer-windows-payload/1",
-                "version": "1.0.0",
+                "version": "1.0.1",
                 "architecture": "x64",
                 "files": [{"path": "../escape", "size": 1, "sha256": "0" * 64}],
             }
@@ -918,6 +918,8 @@ class ManifestTests(unittest.TestCase):
         spec = (BETA_DIR / "ShadowPlayer.spec").read_text(encoding="utf-8")
         self.assertIn('name="ShadowPlayer"', spec)
         self.assertIn('name="ShadowPlayerPractice"', spec)
+        self.assertIn('name="ShadowPlayer_1.0.1_x64"', spec)
+        self.assertIn('"ShadowPlayer_1.0.1_x64_notices"', spec)
         self.assertIn("console=False", spec)
         self.assertIn("console=True", spec)
         self.assertIn('contents_directory="_internal"', spec)
@@ -927,6 +929,37 @@ class ManifestTests(unittest.TestCase):
         self.assertIn("merge_toc(gui_analysis.binaries, practice_analysis.binaries)", spec)
         self.assertIn("merge_data_toc(gui_analysis.datas, practice_analysis.datas)", spec)
         self.assertIn("commit_file", spec)
+
+    def test_app_and_practice_version_resources_use_the_101_identity(self):
+        expected = (
+            ("version_info.txt", "ShadowPlayer"),
+            ("version_info_practice.txt", "ShadowPlayer Practice"),
+        )
+        for filename, description in expected:
+            with self.subTest(filename=filename):
+                resource = (BETA_DIR / filename).read_text(encoding="utf-8")
+                self.assertIn("filevers=(1, 0, 1, 0)", resource)
+                self.assertIn("prodvers=(1, 0, 1, 0)", resource)
+                self.assertIn('StringStruct("CompanyName", "KingsleyHK0323")', resource)
+                self.assertIn(
+                    f'StringStruct("FileDescription", "{description}")', resource
+                )
+                self.assertIn('StringStruct("FileVersion", "1.0.1.0")', resource)
+                self.assertIn('StringStruct("ProductName", "ShadowPlayer")', resource)
+                self.assertIn('StringStruct("ProductVersion", "1.0.1.0")', resource)
+        self.assertEqual(prepare_bundle.VERSION, "1.0.1")
+        self.assertEqual(validate_bundle.VERSION, "1.0.1")
+        self.assertEqual(stage_bundle.DIST_NAME, "ShadowPlayer_1.0.1_x64")
+        self.assertEqual(
+            prepare_bundle.NOTICE_STAGE_NAME, "ShadowPlayer_1.0.1_x64_notices"
+        )
+        self.assertEqual(
+            stage_bundle.NOTICE_STAGE_NAME, "ShadowPlayer_1.0.1_x64_notices"
+        )
+        self.assertEqual(
+            prepare_bundle.UPSTREAM_LICENSE_STAGE_NAME,
+            "ShadowPlayer_1.0.1_x64_licenses",
+        )
 
 
 if __name__ == "__main__":

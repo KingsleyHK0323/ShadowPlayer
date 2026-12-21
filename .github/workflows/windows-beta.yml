@@ -349,7 +349,7 @@ jobs:
       - name: Download and verify the official Tcl and Tk license texts
         shell: pwsh
         env:
-          TCLTK_LICENSE_DIRECTORY: ${{ runner.temp }}/ShadowPlayer_1.0.0_x64_licenses
+          TCLTK_LICENSE_DIRECTORY: ${{ runner.temp }}/ShadowPlayer_1.0.1_x64_licenses
         run: |
           $ErrorActionPreference = 'Stop'
           if (Test-Path -LiteralPath $env:TCLTK_LICENSE_DIRECTORY) { throw 'The Tcl/Tk license directory must be new.' }
@@ -376,7 +376,7 @@ jobs:
       - name: Prepare bundle notices from verified Tcl and Tk licenses
         shell: pwsh
         env:
-          TCLTK_LICENSE_DIRECTORY: ${{ runner.temp }}/ShadowPlayer_1.0.0_x64_licenses
+          TCLTK_LICENSE_DIRECTORY: ${{ runner.temp }}/ShadowPlayer_1.0.1_x64_licenses
         run: |
           $ErrorActionPreference = 'Stop'
           $python = $env:SHADOWPLAYER_PYTHON
@@ -390,7 +390,7 @@ jobs:
           $python = $env:SHADOWPLAYER_PYTHON
           $distRoot = Join-Path $env:RUNNER_TEMP 'ShadowPlayerDist'
           $workRoot = Join-Path $env:RUNNER_TEMP 'ShadowPlayerBuild'
-          $payload = Join-Path $distRoot 'ShadowPlayer_1.0.0_x64'
+          $payload = Join-Path $distRoot 'ShadowPlayer_1.0.1_x64'
           if (Test-Path -LiteralPath $distRoot) { throw 'The isolated PyInstaller dist path must be new.' }
           if (Test-Path -LiteralPath $workRoot) { throw 'The isolated PyInstaller work path must be new.' }
           & $python -B -m PyInstaller --distpath "$env:RUNNER_TEMP/ShadowPlayerDist" --workpath "$env:RUNNER_TEMP/ShadowPlayerBuild" packaging/windows/beta/ShadowPlayer.spec
@@ -404,7 +404,7 @@ jobs:
           $python = $env:SHADOWPLAYER_PYTHON
           & $python -B packaging/windows/beta/stage_bundle.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $payload = Join-Path $env:RUNNER_TEMP 'ShadowPlayerDist/ShadowPlayer_1.0.0_x64'
+          $payload = Join-Path $env:RUNNER_TEMP 'ShadowPlayerDist/ShadowPlayer_1.0.1_x64'
           if (-not (Test-Path -LiteralPath $payload -PathType Container)) { throw 'The staged onedir payload is missing.' }
 
       - name: Build the onedir payload and validate its manifest
@@ -417,7 +417,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $python = $env:SHADOWPLAYER_PYTHON
-          $payload = Join-Path $env:RUNNER_TEMP 'ShadowPlayerDist/ShadowPlayer_1.0.0_x64'
+          $payload = Join-Path $env:RUNNER_TEMP 'ShadowPlayerDist/ShadowPlayer_1.0.1_x64'
           if (-not (Test-Path -LiteralPath $payload -PathType Container)) { throw 'The expected PyInstaller onedir payload is missing.' }
           if (Test-Path -LiteralPath $env:MANIFEST_PATH) { throw 'The external manifest path must be new.' }
           if (Test-Path -LiteralPath $env:OUTPUT_DIRECTORY) { throw 'The installer output directory must be new.' }
@@ -431,7 +431,7 @@ jobs:
           $rootKeys = [string[]]@($manifest.Keys)
           [Array]::Sort($rootKeys, [StringComparer]::Ordinal)
           if (($rootKeys -join '|') -cne 'architecture|files|schema|version') { throw 'The manifest has an unexpected top-level schema.' }
-          if ($manifest.schema -cne 'shadowplayer-windows-payload/1' -or $manifest.version -cne '1.0.0' -or $manifest.architecture -cne 'x64') { throw 'The manifest identity is invalid.' }
+          if ($manifest.schema -cne 'shadowplayer-windows-payload/1' -or $manifest.version -cne '1.0.1' -or $manifest.architecture -cne 'x64') { throw 'The manifest identity is invalid.' }
           $files = @($manifest.files)
           if ($files.Count -eq 0) { throw 'The manifest file list must be non-empty.' }
           $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
@@ -457,7 +457,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $children = @(Get-ChildItem -LiteralPath $env:OUTPUT_DIRECTORY -Force)
           if (@($children | Where-Object { $_.PSIsContainer }).Count -ne 0) { throw 'The installer output must not contain subdirectories.' }
-          $expectedNames = [string[]]@('ShadowPlayer_1.0.0_x64_en-US.msi', 'ShadowPlayer_1.0.0_x64-setup.exe')
+          $expectedNames = [string[]]@('ShadowPlayer_1.0.1_x64_en-US.msi', 'ShadowPlayer_1.0.1_x64-setup.exe')
           $actualNames = [string[]]@($children | ForEach-Object { $_.Name })
           [Array]::Sort($expectedNames, [StringComparer]::Ordinal)
           [Array]::Sort($actualNames, [StringComparer]::Ordinal)
@@ -465,12 +465,12 @@ jobs:
           foreach ($child in $children) {
             if ($child.Length -le 0 -or ($child.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'Installer artifacts must be non-empty regular files.' }
           }
-          $msi = Join-Path $env:OUTPUT_DIRECTORY 'ShadowPlayer_1.0.0_x64_en-US.msi'
-          $setup = Join-Path $env:OUTPUT_DIRECTORY 'ShadowPlayer_1.0.0_x64-setup.exe'
+          $msi = Join-Path $env:OUTPUT_DIRECTORY 'ShadowPlayer_1.0.1_x64_en-US.msi'
+          $setup = Join-Path $env:OUTPUT_DIRECTORY 'ShadowPlayer_1.0.1_x64-setup.exe'
           $msiHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $msi).Hash.ToLowerInvariant()
           $setupHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $setup).Hash.ToLowerInvariant()
           $sums = Join-Path $env:OUTPUT_DIRECTORY 'SHA256SUMS.txt'
-          $sumLines = @("$msiHash  ShadowPlayer_1.0.0_x64_en-US.msi", "$setupHash  ShadowPlayer_1.0.0_x64-setup.exe")
+          $sumLines = @("$msiHash  ShadowPlayer_1.0.1_x64_en-US.msi", "$setupHash  ShadowPlayer_1.0.1_x64-setup.exe")
           $lf = [string][char]10
           $sumContent = ($sumLines -join $lf) + $lf
           [IO.File]::WriteAllText($sums, $sumContent, [Text.UTF8Encoding]::new($false))
@@ -489,8 +489,8 @@ jobs:
         with:
           name: ${{ steps.package.outputs.artifact_name }}
           path: |
-            ${{ steps.package.outputs.output_directory }}/ShadowPlayer_1.0.0_x64_en-US.msi
-            ${{ steps.package.outputs.output_directory }}/ShadowPlayer_1.0.0_x64-setup.exe
+            ${{ steps.package.outputs.output_directory }}/ShadowPlayer_1.0.1_x64_en-US.msi
+            ${{ steps.package.outputs.output_directory }}/ShadowPlayer_1.0.1_x64-setup.exe
             ${{ steps.package.outputs.output_directory }}/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 3
@@ -547,7 +547,7 @@ jobs:
           $lines | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8
 
   installed-candidate:
-    name: Installed candidate (${{ matrix.kind }})
+    name: Installed candidate (${{ matrix.kind }}, ${{ matrix.scenario }})
     needs: build
     if: ${{ github.repository == 'KingsleyHK0323/ShadowPlayer' && github.ref == 'refs/heads/Source_Code' }}
     runs-on: windows-2025
@@ -558,6 +558,9 @@ jobs:
         kind:
           - msi
           - exe
+        scenario:
+          - fresh
+          - upgrade
     permissions:
       contents: read
     steps:
@@ -571,16 +574,18 @@ jobs:
         shell: pwsh
         env:
           CANDIDATE_KIND: ${{ matrix.kind }}
+          CANDIDATE_SCENARIO: ${{ matrix.scenario }}
         run: |
           $ErrorActionPreference = 'Stop'
           if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted') { throw 'Tests require a GitHub-hosted Actions environment.' }
           if ($env:GITHUB_REPOSITORY -cne 'KingsleyHK0323/ShadowPlayer' -or $env:GITHUB_REF -cne 'refs/heads/Source_Code' -or $env:RUNNER_OS -cne 'Windows') { throw 'Tests are restricted to the official Source_Code Windows run.' }
           if ($env:CANDIDATE_KIND -notin @('msi', 'exe')) { throw 'Unknown installation test kind.' }
+          if ($env:CANDIDATE_SCENARIO -notin @('fresh', 'upgrade')) { throw 'Unknown installation test scenario.' }
 
       - name: Require a fresh artifact directory
         shell: pwsh
         env:
-          ARTIFACT_DIRECTORY: ${{ runner.temp }}/candidate-${{ matrix.kind }}
+          ARTIFACT_DIRECTORY: ${{ runner.temp }}/candidate-${{ matrix.kind }}-${{ matrix.scenario }}
         run: |
           $ErrorActionPreference = 'Stop'
           if (Test-Path -LiteralPath $env:ARTIFACT_DIRECTORY) { throw 'The artifact extraction path must be new.' }
@@ -589,17 +594,17 @@ jobs:
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: ${{ needs.build.outputs.artifact_name }}
-          path: ${{ runner.temp }}/candidate-${{ matrix.kind }}
+          path: ${{ runner.temp }}/candidate-${{ matrix.kind }}-${{ matrix.scenario }}
 
       - name: Verify artifact contents and hashes
         shell: pwsh
         env:
-          ARTIFACT_DIRECTORY: ${{ runner.temp }}/candidate-${{ matrix.kind }}
+          ARTIFACT_DIRECTORY: ${{ runner.temp }}/candidate-${{ matrix.kind }}-${{ matrix.scenario }}
           MSI_SHA256: ${{ needs.build.outputs.msi_sha256 }}
           SETUP_SHA256: ${{ needs.build.outputs.setup_sha256 }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $expectedNames = [string[]]@('ShadowPlayer_1.0.0_x64_en-US.msi', 'ShadowPlayer_1.0.0_x64-setup.exe', 'SHA256SUMS.txt')
+          $expectedNames = [string[]]@('ShadowPlayer_1.0.1_x64_en-US.msi', 'ShadowPlayer_1.0.1_x64-setup.exe', 'SHA256SUMS.txt')
           $files = @(Get-ChildItem -LiteralPath $env:ARTIFACT_DIRECTORY -Force)
           if ($files.Count -ne 3 -or @($files | Where-Object { $_.PSIsContainer }).Count -ne 0) { throw 'The downloaded artifact must contain exactly three files.' }
           $names = [string[]]@($files | ForEach-Object { $_.Name })
@@ -609,14 +614,33 @@ jobs:
           foreach ($file in $files) {
             if ($file.Length -le 0 -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'Downloaded artifacts must be non-empty regular files.' }
           }
-          $msiHash = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $env:ARTIFACT_DIRECTORY 'ShadowPlayer_1.0.0_x64_en-US.msi')).Hash.ToLowerInvariant()
-          $setupHash = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $env:ARTIFACT_DIRECTORY 'ShadowPlayer_1.0.0_x64-setup.exe')).Hash.ToLowerInvariant()
+          $msiHash = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $env:ARTIFACT_DIRECTORY 'ShadowPlayer_1.0.1_x64_en-US.msi')).Hash.ToLowerInvariant()
+          $setupHash = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $env:ARTIFACT_DIRECTORY 'ShadowPlayer_1.0.1_x64-setup.exe')).Hash.ToLowerInvariant()
           if ($msiHash -cne $env:MSI_SHA256.ToLowerInvariant() -or $setupHash -cne $env:SETUP_SHA256.ToLowerInvariant()) { throw 'Downloaded artifact hashes do not match the successful build outputs.' }
           $sumPath = Join-Path $env:ARTIFACT_DIRECTORY 'SHA256SUMS.txt'
           $lf = [string][char]10
           $sumText = [IO.File]::ReadAllText($sumPath, [Text.UTF8Encoding]::new($false, $true)).Replace([string]([char]13 + [char]10), $lf)
-          $expectedSums = "$msiHash  ShadowPlayer_1.0.0_x64_en-US.msi$lf$setupHash  ShadowPlayer_1.0.0_x64-setup.exe$lf"
+          $expectedSums = "$msiHash  ShadowPlayer_1.0.1_x64_en-US.msi$lf$setupHash  ShadowPlayer_1.0.1_x64-setup.exe$lf"
           if ($sumText -cne $expectedSums) { throw 'SHA256SUMS.txt does not match the two installer files.' }
+
+      - name: Download and verify the published v1.0.0 MSI for upgrade
+        id: previous_msi
+        if: ${{ matrix.scenario == 'upgrade' }}
+        shell: pwsh
+        env:
+          EXPECTED_MSI_SHA256: bef6dfde795932b2c0be699cfa3cd49c07d99117c0499ecd227a491635f40b35
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $previousRoot = Join-Path $env:RUNNER_TEMP 'shadowplayer-previous-v1.0.0'
+          if (Test-Path -LiteralPath $previousRoot) { throw 'The previous MSI download path must be new.' }
+          [IO.Directory]::CreateDirectory($previousRoot) | Out-Null
+          $previousPath = Join-Path $previousRoot 'ShadowPlayer_1.0.0_x64_en-US.msi'
+          Invoke-WebRequest -Uri 'https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/v1.0.0/ShadowPlayer_1.0.0_x64_en-US.msi' -Method Get -MaximumRedirection 5 -TimeoutSec 45 -OutFile $previousPath -ErrorAction Stop
+          $previousItem = Get-Item -LiteralPath $previousPath -Force
+          if ($previousItem.Length -le 0 -or ($previousItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'The previous MSI download is not a regular file.' }
+          $actualPreviousHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $previousPath).Hash.ToLowerInvariant()
+          if ($actualPreviousHash -cne $env:EXPECTED_MSI_SHA256) { throw 'The published v1.0.0 MSI SHA-256 is unexpected.' }
+          "previous_msi_path=$previousPath" >> $env:GITHUB_OUTPUT
 
       - name: Require the installed-candidate verifier
         shell: pwsh
@@ -627,11 +651,25 @@ jobs:
       - name: Test the selected installer in this disposable hosted runner
         shell: pwsh
         env:
-          ARTIFACT_DIRECTORY: ${{ runner.temp }}/candidate-${{ matrix.kind }}
+          ARTIFACT_DIRECTORY: ${{ runner.temp }}/candidate-${{ matrix.kind }}-${{ matrix.scenario }}
           CANDIDATE_KIND: ${{ matrix.kind }}
+          CANDIDATE_SCENARIO: ${{ matrix.scenario }}
+          PREVIOUS_MSI_PATH: ${{ steps.previous_msi.outputs.previous_msi_path }}
           MSI_SHA256: ${{ needs.build.outputs.msi_sha256 }}
           SETUP_SHA256: ${{ needs.build.outputs.setup_sha256 }}
         run: |
           $ErrorActionPreference = 'Stop'
-          & pwsh -NoLogo -NoProfile -NonInteractive -File ./packaging/windows/beta/installer/Test-InstalledCandidate.ps1 -ArtifactDirectory $env:ARTIFACT_DIRECTORY -Kind $env:CANDIDATE_KIND -MsiSha256 $env:MSI_SHA256 -SetupSha256 $env:SETUP_SHA256
+          $arguments = @(
+            '-ArtifactDirectory', $env:ARTIFACT_DIRECTORY,
+            '-Kind', $env:CANDIDATE_KIND,
+            '-Scenario', $env:CANDIDATE_SCENARIO,
+            '-MsiSha256', $env:MSI_SHA256,
+            '-SetupSha256', $env:SETUP_SHA256
+          )
+          if ($env:CANDIDATE_SCENARIO -ceq 'upgrade') {
+            if ([string]::IsNullOrWhiteSpace($env:PREVIOUS_MSI_PATH)) { throw 'The upgrade scenario requires the verified v1.0.0 MSI.' }
+            $arguments += @('-PreviousMsiPath', $env:PREVIOUS_MSI_PATH)
+          }
+          elseif (-not [string]::IsNullOrWhiteSpace($env:PREVIOUS_MSI_PATH)) { throw 'The fresh scenario must not receive a previous MSI.' }
+          & pwsh -NoLogo -NoProfile -NonInteractive -File ./packaging/windows/beta/installer/Test-InstalledCandidate.ps1 @arguments
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

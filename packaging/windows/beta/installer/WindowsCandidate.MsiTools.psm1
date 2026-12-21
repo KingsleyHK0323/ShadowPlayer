@@ -116,8 +116,8 @@ function Read-ShadowPlayerManifest {
     foreach ($requiredKey in @('schema','version','architecture','files')) {
         if (@($topKeys | Where-Object { $_ -ceq $requiredKey }).Count -ne 1) { throw 'The payload manifest uses incorrect field casing or omits a required field.' }
     }
-    if ([string]$manifest.schema -cne 'shadowplayer-windows-payload/1' -or [string]$manifest.version -cne '1.0.0' -or [string]$manifest.architecture -cne 'x64') {
-        throw 'The payload manifest must identify schema shadowplayer-windows-payload/1, version 1.0.0, and x64.'
+    if ([string]$manifest.schema -cne 'shadowplayer-windows-payload/1' -or [string]$manifest.version -cne '1.0.1' -or [string]$manifest.architecture -cne 'x64') {
+        throw 'The payload manifest must identify schema shadowplayer-windows-payload/1, version 1.0.1, and x64.'
     }
     if ($manifest.files -isnot [System.Collections.IList] -or $manifest.files -is [string] -or $manifest.files -is [System.Collections.IDictionary]) {
         throw 'The payload manifest files field must be a JSON array.'
@@ -260,7 +260,7 @@ function New-MsiPayloadPlan {
     $directoryRows.Add([pscustomobject]@{ Id = 'ProgramMenuFolder'; ParentId = 'TARGETDIR'; DefaultDir = '.'; RelativePath = '' })
     $directoryRows.Add([pscustomobject]@{ Id = 'USERPROGRAMS'; ParentId = 'LocalAppDataFolder'; DefaultDir = 'PROGRA~1|Programs'; RelativePath = '' })
     $directoryRows.Add([pscustomobject]@{ Id = 'APPROOT'; ParentId = 'USERPROGRAMS'; DefaultDir = 'SHADOW~1|ShadowPlayer'; RelativePath = '' })
-    $directoryRows.Add([pscustomobject]@{ Id = 'STARTMENUDIR'; ParentId = 'ProgramMenuFolder'; DefaultDir = 'SHAD1~1|ShadowPlayer 1.0.0 Public Beta'; RelativePath = '' })
+    $directoryRows.Add([pscustomobject]@{ Id = 'STARTMENUDIR'; ParentId = 'ProgramMenuFolder'; DefaultDir = 'SHAD1~1|ShadowPlayer'; RelativePath = '' })
     $directoryIds.Add('', 'APPROOT')
     $allDirectories = [Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal)
     foreach ($file in $PayloadFiles) {

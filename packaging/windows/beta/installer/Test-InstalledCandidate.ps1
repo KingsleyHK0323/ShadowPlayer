@@ -5,14 +5,17 @@ param(
     [Parameter(Mandatory = $true)][string]$ArtifactDirectory,
     [Parameter(Mandatory = $true)][ValidateSet('msi','exe')][string]$Kind,
     [Parameter(Mandatory = $true)][ValidatePattern('^[0-9A-Fa-f]{64}$')][string]$MsiSha256,
-    [Parameter(Mandatory = $true)][ValidatePattern('^[0-9A-Fa-f]{64}$')][string]$SetupSha256
+    [Parameter(Mandatory = $true)][ValidatePattern('^[0-9A-Fa-f]{64}$')][string]$SetupSha256,
+    [ValidateSet('fresh','upgrade')][string]$Scenario = 'fresh',
+    [string]$PreviousMsiPath
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 Import-Module ([IO.Path]::Combine($PSScriptRoot, 'WindowsCandidate.MsiTools.psm1')) -Force -ErrorAction Stop
-$expectedProductCode = '{C6E1EF7A-153E-5C57-8A1D-EBB732EAC5A0}'
+$expectedProductCode = '{88286D65-1B19-4DE5-9623-CD172180311A}'
+$previousProductCode = '{C6E1EF7A-153E-5C57-8A1D-EBB732EAC5A0}'
 $expectedUpgradeCode = '{4A5315AC-1648-50E0-A775-EA9B27AE5C70}'
 $registrationInteropSource = @'
 using System;
@@ -31,7 +34,8 @@ namespace ShadowPlayerBeta {
     }
 
     public static class CurrentUserMsiRegistration {
-        private const string ProductCode = "{C6E1EF7A-153E-5C57-8A1D-EBB732EAC5A0}";
+        private const string CandidateProductCode = "{88286D65-1B19-4DE5-9623-CD172180311A}";
+        private const string PreviousProductCode = "{C6E1EF7A-153E-5C57-8A1D-EBB732EAC5A0}";
         private const uint UserUnmanagedContext = 2;
         private const uint ErrorSuccess = 0;
         private const uint ErrorUnknownProduct = 1605;
@@ -47,17 +51,19 @@ namespace ShadowPlayerBeta {
             StringBuilder valueBuffer,
             ref uint valueLength);
 
-        public static MsiProductQueryResult Query(string property) {
-            if (!String.Equals(property, "State", StringComparison.Ordinal) &&
+        public static MsiProductQueryResult Query(string productCode, string property) {
+            if ((!String.Equals(productCode, CandidateProductCode, StringComparison.Ordinal) &&
+                 !String.Equals(productCode, PreviousProductCode, StringComparison.Ordinal)) ||
+                (!String.Equals(property, "State", StringComparison.Ordinal) &&
                 !String.Equals(property, "InstalledProductName", StringComparison.Ordinal) &&
                 !String.Equals(property, "VersionString", StringComparison.Ordinal) &&
-                !String.Equals(property, "Publisher", StringComparison.Ordinal)) {
+                !String.Equals(property, "Publisher", StringComparison.Ordinal))) {
                 throw new InvalidOperationException("The requested Windows Installer property is not allowlisted.");
             }
 
             StringBuilder valueBuffer = new StringBuilder(BufferCapacity);
             uint valueLength = (uint)BufferCapacity;
-            uint errorCode = MsiGetProductInfoExW(ProductCode, null, UserUnmanagedContext, property, valueBuffer, ref valueLength);
+            uint errorCode = MsiGetProductInfoExW(productCode, null, UserUnmanagedContext, property, valueBuffer, ref valueLength);
             if (errorCode == ErrorUnknownProduct) {
                 return new MsiProductQueryResult(errorCode, null);
             }
@@ -319,21 +325,28 @@ function Get-ProductState {
 }
 
 function Get-CurrentUserMsiProductQuery {
-    param([Parameter(Mandatory = $true)][ValidateSet('State','InstalledProductName','VersionString','Publisher')][string]$Property)
-    try { return [ShadowPlayerBeta.CurrentUserMsiRegistration]::Query($Property) }
+    param(
+        [Parameter(Mandatory = $true)][ValidateSet('State','InstalledProductName','VersionString','Publisher')][string]$Property,
+        [ValidateSet('{88286D65-1B19-4DE5-9623-CD172180311A}','{C6E1EF7A-153E-5C57-8A1D-EBB732EAC5A0}')][string]$ProductCode = $script:expectedProductCode
+    )
+    try { return [ShadowPlayerBeta.CurrentUserMsiRegistration]::Query($ProductCode,$Property) }
     catch { throw 'Windows Installer current-user registration query failed.' }
 }
 
 function Assert-CurrentUserMsiProductAbsent {
-    $query = Get-CurrentUserMsiProductQuery -Property 'State'
+    param([ValidateSet('{88286D65-1B19-4DE5-9623-CD172180311A}','{C6E1EF7A-153E-5C57-8A1D-EBB732EAC5A0}')][string]$ProductCode = $script:expectedProductCode)
+    $query = Get-CurrentUserMsiProductQuery -Property 'State' -ProductCode $ProductCode
     if ([uint32]$query.ErrorCode -ne [uint32]1605) {
-        throw 'The candidate ProductCode is present for this user or its absence could not be verified; refusing to change an existing product.'
+        throw 'A guarded product code is present for this user or its absence could not be verified; refusing to change an existing product.'
     }
 }
 
 function Get-CurrentUserMsiProductValue {
-    param([Parameter(Mandatory = $true)][ValidateSet('State','InstalledProductName','VersionString','Publisher')][string]$Property)
-    $query = Get-CurrentUserMsiProductQuery -Property $Property
+    param(
+        [Parameter(Mandatory = $true)][ValidateSet('State','InstalledProductName','VersionString','Publisher')][string]$Property,
+        [ValidateSet('{88286D65-1B19-4DE5-9623-CD172180311A}','{C6E1EF7A-153E-5C57-8A1D-EBB732EAC5A0}')][string]$ProductCode = $script:expectedProductCode
+    )
+    $query = Get-CurrentUserMsiProductQuery -Property $Property -ProductCode $ProductCode
     if ([uint32]$query.ErrorCode -ne [uint32]0) { throw 'Windows Installer did not return the required current-user product identity.' }
     return [string]$query.Value
 }
@@ -399,7 +412,7 @@ function Test-InstalledFirstRunNotice {
     $process = [Diagnostics.Process]::new()
     $process.StartInfo = $startInfo
     $started = $false
-    $expectedTitle = 'ShadowPlayer 1.0.0 Public Beta — Terms, privacy and data use'
+    $expectedTitle = 'ShadowPlayer 1.0.1 Public Beta — Terms, privacy and data use'
     $noticeWindow = $null
     try {
         if (-not $process.Start()) { throw 'The installed GUI process did not start.' }
@@ -491,26 +504,38 @@ function Get-UserUninstallKey {
     return [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($keyPath, $false)
 }
 
-function Assert-Registration {
+function Assert-UserUninstallEntryAbsent {
     param([Parameter(Mandatory = $true)][string]$ProductCode)
+    $key = Get-UserUninstallKey -ProductCode $ProductCode
+    if ($null -eq $key) { return }
+    $key.Dispose()
+    throw 'A guarded product already has a current-user uninstall entry; refusing to modify it.'
+}
+
+function Assert-Registration {
+    param(
+        [Parameter(Mandatory = $true)][ValidateSet('{88286D65-1B19-4DE5-9623-CD172180311A}','{C6E1EF7A-153E-5C57-8A1D-EBB732EAC5A0}')][string]$ProductCode,
+        [Parameter(Mandatory = $true)][string]$ExpectedName,
+        [Parameter(Mandatory = $true)][string]$ExpectedVersion
+    )
     if ((Get-ProductState -ProductCode $ProductCode) -ne 5) { throw 'Windows Installer did not register the product for the current user' }
-    $state = Get-CurrentUserMsiProductValue -Property 'State'
-    $name = Get-CurrentUserMsiProductValue -Property 'InstalledProductName'
-    $version = Get-CurrentUserMsiProductValue -Property 'VersionString'
-    $publisher = Get-CurrentUserMsiProductValue -Property 'Publisher'
+    $state = Get-CurrentUserMsiProductValue -ProductCode $ProductCode -Property 'State'
+    $name = Get-CurrentUserMsiProductValue -ProductCode $ProductCode -Property 'InstalledProductName'
+    $version = Get-CurrentUserMsiProductValue -ProductCode $ProductCode -Property 'VersionString'
+    $publisher = Get-CurrentUserMsiProductValue -ProductCode $ProductCode -Property 'Publisher'
     if (-not [StringComparer]::Ordinal.Equals($state,'5') -or
-        -not [StringComparer]::Ordinal.Equals($name,'ShadowPlayer 1.0.0 Public Beta') -or
-        -not [StringComparer]::Ordinal.Equals($version,'1.0.0') -or
+        -not [StringComparer]::Ordinal.Equals($name,$ExpectedName) -or
+        -not [StringComparer]::Ordinal.Equals($version,$ExpectedVersion) -or
         -not [StringComparer]::Ordinal.Equals($publisher,'KingsleyHK0323')) {
-        throw 'Windows Installer current-user product identity does not match the candidate.'
+        throw 'Windows Installer current-user product identity does not match the expected product.'
     }
     $key = Get-UserUninstallKey -ProductCode $ProductCode
     if ($null -ne $key) {
         try {
-            if ([string]$key.GetValue('DisplayName') -cne 'ShadowPlayer 1.0.0 Public Beta' -or
-                [string]$key.GetValue('DisplayVersion') -cne '1.0.0' -or
+            if ([string]$key.GetValue('DisplayName') -cne $ExpectedName -or
+                [string]$key.GetValue('DisplayVersion') -cne $ExpectedVersion -or
                 [string]$key.GetValue('Publisher') -cne 'KingsleyHK0323') {
-                throw 'the optional current-user uninstall display identity does not match the candidate'
+                throw 'The current-user uninstall display identity does not match the expected product.'
             }
         }
         finally { $key.Dispose() }
@@ -518,7 +543,11 @@ function Assert-Registration {
 }
 
 function Assert-Shortcut {
-    param([Parameter(Mandatory = $true)][string]$ShortcutPath, [Parameter(Mandatory = $true)][string]$ExpectedTarget)
+    param(
+        [Parameter(Mandatory = $true)][string]$ShortcutPath,
+        [Parameter(Mandatory = $true)][string]$ExpectedTarget,
+        [Parameter(Mandatory = $true)][string]$ExpectedDescription
+    )
     if (-not (Test-Path -LiteralPath $ShortcutPath -PathType Leaf)) { throw 'the per-user Start Menu shortcut is missing' }
     Assert-NoReparseAncestors -Path $ShortcutPath
     $shellType = [Type]::GetTypeFromProgID('WScript.Shell')
@@ -530,10 +559,65 @@ function Assert-Shortcut {
             if (-not [IO.Path]::GetFullPath([string]$shortcut.TargetPath).Equals([IO.Path]::GetFullPath($ExpectedTarget),[StringComparison]::OrdinalIgnoreCase)) {
                 throw 'the Start Menu shortcut does not target the GUI application'
             }
+            if ([string]$shortcut.Description -cne $ExpectedDescription) {
+                throw 'the Start Menu shortcut description does not match the expected product identity'
+            }
         }
         finally { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($shortcut) }
     }
     finally { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($shell) }
+}
+
+function Assert-PeIdentity {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$ExpectedProductName,
+        [Parameter(Mandatory = $true)][string]$ExpectedFileDescription,
+        [Parameter(Mandatory = $true)][string]$ExpectedFileVersion,
+        [Parameter(Mandatory = $true)][string]$ExpectedProductVersion
+    )
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw 'A required executable is missing for PE identity validation.' }
+    Assert-NoReparseAncestors -Path $Path
+    $versionInfo = [Diagnostics.FileVersionInfo]::GetVersionInfo($Path)
+    if ([string]$versionInfo.ProductName -cne $ExpectedProductName -or
+        [string]$versionInfo.CompanyName -cne 'KingsleyHK0323' -or
+        [string]$versionInfo.FileDescription -cne $ExpectedFileDescription) {
+        throw 'Executable PE product, company, or description identity does not match.'
+    }
+    if ([string]$versionInfo.FileVersion -cne $ExpectedFileVersion) {
+        throw 'Executable PE file version does not match.'
+    }
+    if ([string]$versionInfo.ProductVersion -cne $ExpectedProductVersion) {
+        throw 'Executable PE product version does not match.'
+    }
+}
+
+function Assert-MsiIdentity {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$ExpectedName,
+        [Parameter(Mandatory = $true)][string]$ExpectedVersion,
+        [Parameter(Mandatory = $true)][string]$ExpectedProductCode,
+        [Parameter(Mandatory = $true)][string]$ExpectedUpgradeCode
+    )
+    $com = New-WindowsInstallerCom
+    $database = $null
+    try {
+        $database = $com.OpenDatabase($Path,0)
+        $properties = Get-MsiPropertyMap -Database $database
+        foreach ($pair in @(
+            @('ProductName',$ExpectedName),@('ProductVersion',$ExpectedVersion),@('Manufacturer','KingsleyHK0323'),
+            @('ProductCode',$ExpectedProductCode),@('UpgradeCode',$ExpectedUpgradeCode)
+        )) {
+            if (-not $properties.ContainsKey($pair[0]) -or $properties[$pair[0]] -cne $pair[1]) {
+                throw 'MSI identity does not match the expected product.'
+            }
+        }
+    }
+    finally {
+        if ($null -ne $database) { Release-ComReference $database }
+        [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($com)
+    }
 }
 
 function Resolve-InstalledDirectory {
@@ -732,10 +816,12 @@ if ($MsiSha256 -cnotmatch '^[0-9A-Fa-f]{64}$' -or $SetupSha256 -cnotmatch '^[0-9
 $artifactRoot = Get-CanonicalPath $ArtifactDirectory
 if (-not (Test-Path -LiteralPath $artifactRoot -PathType Container)) { throw 'ArtifactDirectory does not exist.' }
 Assert-NoReparseAncestors -Path $artifactRoot
+$runnerTemp = Get-CanonicalPath $env:RUNNER_TEMP
+Assert-NoReparseAncestors -Path $runnerTemp
 $artifactItems = @(Get-ChildItem -LiteralPath $artifactRoot -Force)
 if ($artifactItems.Count -ne 3) { throw 'ArtifactDirectory must contain exactly the MSI, Setup EXE, and SHA256SUMS.txt.' }
-$msiName = 'ShadowPlayer_1.0.0_x64_en-US.msi'
-$setupName = 'ShadowPlayer_1.0.0_x64-setup.exe'
+$msiName = 'ShadowPlayer_1.0.1_x64_en-US.msi'
+$setupName = 'ShadowPlayer_1.0.1_x64-setup.exe'
 $checksumsName = 'SHA256SUMS.txt'
 foreach ($name in @($msiName,$setupName,$checksumsName)) {
     $matches = @($artifactItems | Where-Object { $_.Name -ceq $name })
@@ -761,6 +847,39 @@ if ($checksumLines.Count -ne 2 -or $checksumLines[0] -cne $expectedChecksumLines
     throw 'SHA256SUMS.txt does not match the two supplied artifact hashes and names.'
 }
 
+$previousMsiCanonicalPath = $null
+if ($Scenario -ieq 'upgrade') {
+    if ([string]::IsNullOrWhiteSpace($PreviousMsiPath) -or -not [IO.Path]::IsPathRooted($PreviousMsiPath)) {
+        throw 'Upgrade scenario requires an absolute v1.0.0 MSI path.'
+    }
+    if (-not (Test-Path -LiteralPath $PreviousMsiPath -PathType Leaf)) { throw 'The previous MSI file is unavailable.' }
+    Assert-NoReparseAncestors -Path $PreviousMsiPath
+    $previousMsiCanonicalPath = Get-CanonicalPath $PreviousMsiPath
+    $runnerTempPrefix = $runnerTemp.TrimEnd([char[]]@([IO.Path]::DirectorySeparatorChar,[IO.Path]::AltDirectorySeparatorChar)) + [IO.Path]::DirectorySeparatorChar
+    $artifactPrefix = $artifactRoot.TrimEnd([char[]]@([IO.Path]::DirectorySeparatorChar,[IO.Path]::AltDirectorySeparatorChar)) + [IO.Path]::DirectorySeparatorChar
+    if (-not $previousMsiCanonicalPath.StartsWith($runnerTempPrefix,[StringComparison]::OrdinalIgnoreCase)) {
+        throw 'The previous MSI must be stored below RUNNER_TEMP.'
+    }
+    if ($previousMsiCanonicalPath.Equals($artifactRoot,[StringComparison]::OrdinalIgnoreCase) -or
+        $previousMsiCanonicalPath.StartsWith($artifactPrefix,[StringComparison]::OrdinalIgnoreCase)) {
+        throw 'The previous MSI must be outside the candidate artifact directory.'
+    }
+    if ([IO.Path]::GetFileName($previousMsiCanonicalPath) -cne 'ShadowPlayer_1.0.0_x64_en-US.msi') {
+        throw 'The previous MSI filename does not match the published v1.0.0 package.'
+    }
+    if ((Get-Sha256Hex -Path $previousMsiCanonicalPath) -cne 'bef6dfde795932b2c0be699cfa3cd49c07d99117c0499ecd227a491635f40b35') {
+        throw 'The previous MSI SHA-256 does not match the published v1.0.0 package.'
+    }
+    Assert-MsiIdentity -Path $previousMsiCanonicalPath -ExpectedName 'ShadowPlayer 1.0.0 Public Beta' -ExpectedVersion '1.0.0' `
+        -ExpectedProductCode $previousProductCode -ExpectedUpgradeCode $expectedUpgradeCode
+}
+elseif (-not [string]::IsNullOrWhiteSpace($PreviousMsiPath)) {
+    throw 'Fresh scenario must not receive a previous MSI path.'
+}
+
+Assert-PeIdentity -Path $setupPath -ExpectedProductName 'ShadowPlayer' -ExpectedFileDescription 'ShadowPlayer Setup' `
+    -ExpectedFileVersion '1.0.1.0' -ExpectedProductVersion '1.0.1.0'
+
 $com = New-WindowsInstallerCom
 $database = $null
 $summary = $null
@@ -775,7 +894,7 @@ finally {
     if ($null -ne $database) { Release-ComReference $database }
     [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($com)
 }
-foreach ($pair in @(@('ProductName','ShadowPlayer 1.0.0 Public Beta'),@('ProductVersion','1.0.0'),@('Manufacturer','KingsleyHK0323'),
+foreach ($pair in @(@('ProductName','ShadowPlayer'),@('ProductVersion','1.0.1'),@('Manufacturer','KingsleyHK0323'),
     @('ProductCode',$expectedProductCode),@('UpgradeCode',$expectedUpgradeCode))) {
     if (-not $properties.ContainsKey($pair[0]) -or $properties[$pair[0]] -cne $pair[1]) { throw "MSI identity check failed for $($pair[0])." }
 }
@@ -785,20 +904,28 @@ if ($packageCode -cnotmatch '^\{[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-
     throw 'MSI PackageCode must be an uppercase braced GUID distinct from ProductCode and UpgradeCode.'
 }
 if ((Get-ProductState -ProductCode $productCode) -ne -1) { throw 'The candidate ProductCode is already registered; refusing to modify or remove an existing installation.' }
-Assert-CurrentUserMsiProductAbsent
+Assert-CurrentUserMsiProductAbsent -ProductCode $productCode
+Assert-UserUninstallEntryAbsent -ProductCode $productCode
+if ((Get-ProductState -ProductCode $previousProductCode) -ne -1) { throw 'The published v1.0.0 ProductCode is already registered; refusing to modify or remove an existing installation.' }
+Assert-CurrentUserMsiProductAbsent -ProductCode $previousProductCode
+Assert-UserUninstallEntryAbsent -ProductCode $previousProductCode
 
 $installRoot = Join-Path (Join-Path $env:LOCALAPPDATA 'Programs') 'ShadowPlayer'
 $guiPath = Join-Path $installRoot 'ShadowPlayer.exe'
 $practicePath = Join-Path $installRoot 'ShadowPlayerPractice.exe'
 $startMenuRoot = [Environment]::GetFolderPath([Environment+SpecialFolder]::Programs)
-$shortcutFolder = Join-Path $startMenuRoot 'ShadowPlayer 1.0.0 Public Beta'
-$shortcutPath = Join-Path $shortcutFolder 'ShadowPlayer 1.0.0 Public Beta.lnk'
-$runnerTemp = Get-CanonicalPath $env:RUNNER_TEMP
-Assert-NoReparseAncestors -Path $runnerTemp
+$shortcutFolder = Join-Path $startMenuRoot 'ShadowPlayer'
+$shortcutPath = Join-Path $shortcutFolder 'ShadowPlayer.lnk'
+$previousShortcutFolder = Join-Path $startMenuRoot 'ShadowPlayer 1.0.0 Public Beta'
+$previousShortcutPath = Join-Path $previousShortcutFolder 'ShadowPlayer 1.0.0 Public Beta.lnk'
+if (Test-Path -LiteralPath $installRoot) { throw 'The application directory already exists; refusing to modify an existing installation.' }
+if (Test-Path -LiteralPath $shortcutPath -PathType Leaf) { throw 'The candidate Start Menu shortcut already exists; refusing to modify it.' }
+if (Test-Path -LiteralPath $previousShortcutPath -PathType Leaf) { throw 'The published v1.0.0 Start Menu shortcut already exists without its guarded product; refusing to modify it.' }
 $systemPath = [Environment]::GetFolderPath([Environment+SpecialFolder]::System)
 $msiexecPath = Join-Path $systemPath 'msiexec.exe'
 if (-not (Test-Path -LiteralPath $msiexecPath -PathType Leaf)) { throw 'Windows Installer executable is unavailable.' }
 $logPath = Join-Path $runnerTemp ('ShadowPlayer-' + $Kind + '-' + [Guid]::NewGuid().ToString('N') + '.msi.log')
+$previousLogPath = Join-Path $runnerTemp ('ShadowPlayer-previous-' + [Guid]::NewGuid().ToString('N') + '.msi.log')
 $failure = $null
 $cleanupFailure = $null
 $failureStage = $null
@@ -812,8 +939,24 @@ $selfCheckExitCode = $null
 $uiExitCode = $null
 $uninstallCode = $null
 $installedByThisTest = $false
+$previousInstalledByThisTest = $false
 
 try {
+    if ($Scenario -ieq 'upgrade') {
+        $currentStep = 'published v1.0.0 baseline install'
+        $previousInstallReturnCode = Get-InstallerReturnCode -Executable $msiexecPath `
+            -Arguments @('/i',$previousMsiCanonicalPath,'/qn','/norestart','REBOOT=ReallySuppress','/L*v',$previousLogPath) `
+            -WorkingDirectory $runnerTemp
+        $previousStateAfterInstall = Get-ProductState -ProductCode $previousProductCode
+        if ($previousStateAfterInstall -ne -1) { $previousInstalledByThisTest = $true }
+        if ($previousInstallReturnCode -notin @(0,3010)) { throw "published v1.0.0 baseline installer returned code $previousInstallReturnCode" }
+        $currentStep = 'published v1.0.0 baseline registration check'
+        Assert-Registration -ProductCode $previousProductCode -ExpectedName 'ShadowPlayer 1.0.0 Public Beta' -ExpectedVersion '1.0.0'
+        if (-not (Test-Path -LiteralPath $previousShortcutPath -PathType Leaf)) {
+            throw 'The published v1.0.0 baseline Start Menu shortcut is missing.'
+        }
+    }
+
     $currentStep = 'artifact install'
     if ($Kind -eq 'exe') {
         $startInfo = [Diagnostics.ProcessStartInfo]::new()
@@ -849,7 +992,15 @@ try {
     if ($installReturnCode -notin @(0,3010)) { throw "installer returned code $installReturnCode" }
 
     $currentStep = 'per-user registration check'
-    Assert-Registration -ProductCode $productCode
+    Assert-Registration -ProductCode $productCode -ExpectedName 'ShadowPlayer' -ExpectedVersion '1.0.1'
+    if ((Get-ProductState -ProductCode $previousProductCode) -ne -1) {
+        throw 'The published v1.0.0 product registration remains after the candidate install.'
+    }
+    Assert-CurrentUserMsiProductAbsent -ProductCode $previousProductCode
+    Assert-UserUninstallEntryAbsent -ProductCode $previousProductCode
+    if (Test-Path -LiteralPath $previousShortcutPath -PathType Leaf) {
+        throw 'The published v1.0.0 Start Menu shortcut remains after the candidate install.'
+    }
     $currentStep = 'installed directory and dependency check'
     if (-not (Test-Path -LiteralPath $guiPath -PathType Leaf) -or -not (Test-Path -LiteralPath $practicePath -PathType Leaf) -or
         -not (Test-Path -LiteralPath (Join-Path $installRoot '_internal') -PathType Container) -or
@@ -858,11 +1009,15 @@ try {
         throw 'one or more required per-user installation entries are missing'
     }
     Assert-NoReparseAncestors -Path $installRoot
+    Assert-PeIdentity -Path $guiPath -ExpectedProductName 'ShadowPlayer' -ExpectedFileDescription 'ShadowPlayer' `
+        -ExpectedFileVersion '1.0.1.0' -ExpectedProductVersion '1.0.1.0'
+    Assert-PeIdentity -Path $practicePath -ExpectedProductName 'ShadowPlayer' -ExpectedFileDescription 'ShadowPlayer Practice' `
+        -ExpectedFileVersion '1.0.1.0' -ExpectedProductVersion '1.0.1.0'
     $currentStep = 'MSI payload extraction'
     $payloadMap = @(Get-InstalledPayloadMapFromMsi -MsiPath $msiPath -TemporaryRoot $runnerTemp)
     Assert-InstalledPayloadMatchesMsi -InstallRoot $installRoot -PayloadMap $payloadMap
     $currentStep = 'Start Menu shortcut check'
-    Assert-Shortcut -ShortcutPath $shortcutPath -ExpectedTarget $guiPath
+    Assert-Shortcut -ShortcutPath $shortcutPath -ExpectedTarget $guiPath -ExpectedDescription 'ShadowPlayer'
 
     foreach ($application in @(@('GUI',$guiPath),@('Practice',$practicePath))) {
         $currentStep = "$($application[0]) executable self-check"
@@ -916,17 +1071,32 @@ catch {
     }
 }
 finally {
-    if ($installedByThisTest) {
+    if ($installedByThisTest -or $previousInstalledByThisTest) {
         try {
-            $currentStep = 'candidate uninstall'
-            $uninstallCode = Get-InstallerReturnCode -Executable $msiexecPath -Arguments @('/x',$productCode,'/qn','/norestart','REBOOT=ReallySuppress','/L*v',$logPath) -WorkingDirectory $runnerTemp
-            if ($uninstallCode -notin @(0,3010)) { throw "uninstaller returned code $uninstallCode" }
-            if ((Get-ProductState -ProductCode $productCode) -ne -1) { throw 'product registration remains after uninstall' }
-            Assert-CurrentUserMsiProductAbsent
-            $arp = Get-UserUninstallKey -ProductCode $productCode
-            if ($null -ne $arp) { $arp.Dispose(); throw 'current-user product registration remains after uninstall' }
+            if ((Get-ProductState -ProductCode $productCode) -ne -1) {
+                if (-not $installedByThisTest) { throw 'The candidate product appeared without this test installing it; refusing to remove it.' }
+                $currentStep = 'candidate uninstall'
+                $uninstallCode = Get-InstallerReturnCode -Executable $msiexecPath -Arguments @('/x',$productCode,'/qn','/norestart','REBOOT=ReallySuppress','/L*v',$logPath) -WorkingDirectory $runnerTemp
+                if ($uninstallCode -notin @(0,3010)) { throw "candidate uninstaller returned code $uninstallCode" }
+            }
+            if ((Get-ProductState -ProductCode $previousProductCode) -ne -1) {
+                if (-not $previousInstalledByThisTest) { throw 'The published v1.0.0 product appeared without this test installing it; refusing to remove it.' }
+                $currentStep = 'published v1.0.0 baseline uninstall'
+                $uninstallCode = Get-InstallerReturnCode -Executable $msiexecPath `
+                    -Arguments @('/x',$previousProductCode,'/qn','/norestart','REBOOT=ReallySuppress','/L*v',$previousLogPath) `
+                    -WorkingDirectory $runnerTemp
+                if ($uninstallCode -notin @(0,3010)) { throw "published v1.0.0 uninstaller returned code $uninstallCode" }
+            }
+            if ((Get-ProductState -ProductCode $productCode) -ne -1) { throw 'candidate product registration remains after uninstall' }
+            if ((Get-ProductState -ProductCode $previousProductCode) -ne -1) { throw 'published v1.0.0 product registration remains after uninstall' }
+            Assert-CurrentUserMsiProductAbsent -ProductCode $productCode
+            Assert-CurrentUserMsiProductAbsent -ProductCode $previousProductCode
+            Assert-UserUninstallEntryAbsent -ProductCode $productCode
+            Assert-UserUninstallEntryAbsent -ProductCode $previousProductCode
             if (Test-Path -LiteralPath $guiPath -PathType Leaf) { throw 'GUI executable remains after uninstall' }
+            if (Test-Path -LiteralPath $practicePath -PathType Leaf) { throw 'Practice executable remains after uninstall' }
             if (Test-Path -LiteralPath $shortcutPath -PathType Leaf) { throw 'Start Menu shortcut remains after uninstall' }
+            if (Test-Path -LiteralPath $previousShortcutPath -PathType Leaf) { throw 'published v1.0.0 Start Menu shortcut remains after uninstall' }
             if (Test-Path -LiteralPath $installRoot -PathType Container) { throw 'application directory remains after uninstall' }
         }
         catch {
@@ -958,4 +1128,5 @@ if ($null -ne $cleanupFailure) {
     exit 1
 }
 Write-Output 'SHADOWPLAYER_HOSTED_FIRST_RUN_UI_CANCEL_PASS'
-Write-Output ("Hosted {0} install, self-check, first-run UI Cancel-close, and identity-scoped uninstall passed (MSI return code {1})." -f $Kind,$installReturnCode)
+Write-Host ("SHADOWPLAYER_HOSTED_IDENTITY_OK kind={0} scenario={1}" -f $Kind.ToLowerInvariant(),$Scenario.ToLowerInvariant())
+Write-Output ("Hosted {0} {1} install, self-check, first-run UI Cancel-close, and identity-scoped uninstall passed (installer return code {2})." -f $Kind,$Scenario,$installReturnCode)
