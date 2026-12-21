@@ -46,15 +46,15 @@ from shadowplayer_worker.providers.ollama_local import (
 )
 
 
-PROVIDERS = (
+CLOUD_PROVIDERS = (
     "deepseek",
     "anthropic",
     "openai",
     "openrouter",
     "moonshot",
     "ollama_cloud",
-    "ollama_local",
 )
+PROVIDERS = (*CLOUD_PROVIDERS, "ollama_local")
 LOCAL_MODEL = "offline-local:1b"
 LOCAL_DIGEST = "a" * 64
 SYNTHETIC_REVIEW_REASON = "Synthetic reviewer approved this training suggestion."
@@ -169,6 +169,18 @@ def _tree_keys(value):
 
 class ProviderLearningRoundtripTests(unittest.TestCase):
     def test_fake_provider_review_comparison_and_v8_roundtrip(self):
+        self.assertEqual(len(CLOUD_PROVIDERS), 6)
+        self.assertEqual(
+            tuple(provider_defaults(provider)[0] for provider in CLOUD_PROVIDERS),
+            ("cloud",) * 6,
+        )
+        self.assertEqual(provider_defaults("ollama_local")[0], "local")
+        self.assertEqual(PROVIDERS, (*CLOUD_PROVIDERS, "ollama_local"))
+        for cloud_provider in CLOUD_PROVIDERS:
+            with self.subTest(adopted_cloud_provider=cloud_provider):
+                self._assert_provider_review_comparison_and_v8_roundtrip(cloud_provider)
+
+    def _assert_provider_review_comparison_and_v8_roundtrip(self, adopted_cloud_provider):
         base_model, base_rows, manual_examples, holdout_ids = _manual_fixture()
         active_model = base_model
         active_examples = manual_examples
@@ -179,7 +191,7 @@ class ProviderLearningRoundtripTests(unittest.TestCase):
         captured_endpoint_values = []
         observed_positions = set()
         actions = ("left", "stay", "right", "stay", "left", "right", "stay")
-        accepted_providers = {"openai", "ollama_local"}
+        accepted_providers = {adopted_cloud_provider, "ollama_local"}
 
         # The injected transports are the only available I/O paths in this test.
         with (
@@ -494,3 +506,4 @@ if __name__ == "__main__":
     unittest.main()
 
 # Signature: OpenAI-Codex
+# Signature: OpenAI-Codex_SourceCode05

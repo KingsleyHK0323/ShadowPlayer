@@ -12766,6 +12766,19 @@ def main(argv=None, *, _dpi_context_active=False):
         else:
             status.set("The displayed frame is no longer current. Mark a new frame.")
 
+    def _visual_controller_poll_is_current(context, session):
+        if (context is None or context is not visual_alignment_context
+                or session is None or session is not visual_controller_session):
+            return False
+        conflict = getattr(session, "last_joystick_conflict", None)
+        if type(conflict) is bool and conflict is False:
+            return True
+        message = "Controller input stopped safely. No fallback or neutral action was recorded."
+        visual_project.action_alignment.clear_input_evidence(context["ticket"])
+        stop_visual_teaching(message)
+        status.set(message)
+        return False
+
     def mark_visual_controller_frame():
         context = visual_alignment_context
         scope = visual_alignment_scope()
@@ -12777,7 +12790,7 @@ def main(argv=None, *, _dpi_context_active=False):
         session = visual_controller_session
         try:
             value = session.poll(focused=True)
-            if context is not visual_alignment_context or session is not visual_controller_session:
+            if not _visual_controller_poll_is_current(context, session):
                 return
             if session.selected_sources_are_unavailable:
                 raise PermissionError("The selected controller became unavailable")
@@ -12800,10 +12813,10 @@ def main(argv=None, *, _dpi_context_active=False):
             return False
         try:
             value = session.poll(focused=True)
+            if not _visual_controller_poll_is_current(context, session):
+                return False
             if session.selected_sources_are_unavailable:
                 raise PermissionError("The selected controller became unavailable")
-            if context is not visual_alignment_context or session is not visual_controller_session:
-                return False
             scope = visual_alignment_scope()
             if scope is None:
                 stop_visual_teaching("The visual scope changed. Select and authorize the region again.")
@@ -12834,13 +12847,30 @@ def main(argv=None, *, _dpi_context_active=False):
             status.set("Select Controller in Input sources before choosing Controller as the action source.")
             return False
         session = InputDeviceSession()
+        context = visual_alignment_context
+        session_before_configure = visual_controller_session
+        published = False
         try:
             session.configure((JOYSTICK_SOURCES[0],))
+            if (context is not visual_alignment_context
+                    or visual_controller_session is not session_before_configure):
+                session.stop()
+                return False
+            if context is None:
+                raise PermissionError("The visual action scope changed")
+            visual_controller_session = session
+            published = True
             value = session.poll(focused=True)
+            if (context is not visual_alignment_context
+                    or session is not visual_controller_session):
+                session.stop()
+                if visual_controller_session is session:
+                    visual_controller_session = None
+                return False
+            if not _visual_controller_poll_is_current(context, session):
+                return False
             if session.selected_sources_are_unavailable:
                 raise PermissionError("The selected controller became unavailable")
-            visual_controller_session = session
-            context = visual_alignment_context
             scope = visual_alignment_scope()
             if context is None or scope is None:
                 raise PermissionError("The visual action scope changed")
@@ -12848,8 +12878,14 @@ def main(argv=None, *, _dpi_context_active=False):
                 visual_project.action_alignment.controller_sample(context["ticket"], value, **scope)
             return True
         except (OSError, ValueError, RuntimeError, PermissionError):
+            session_was_current = visual_controller_session is session
             session.stop()
-            visual_controller_session = None
+            if visual_controller_session is session:
+                visual_controller_session = None
+            if (context is not visual_alignment_context
+                    or (published and not session_was_current)
+                    or visual_controller_session is not None):
+                return False
             stop_visual_teaching("The selected controller is unavailable. Select and authorize the region again.")
             status.set("Controller input could not be read. Teaching stopped.")
             return False
@@ -20538,3 +20574,4 @@ if __name__ == "__main__":
 
 # Signature: OpenAI-Codex
 # Signature: OpenAI-Codex_SourceCode02
+# Signature: OpenAI-Codex_SourceCode03

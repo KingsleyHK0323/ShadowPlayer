@@ -1,4 +1,4 @@
-"""Scope isolation and monitor-selection tests. OpenAI-Codex."""
+"""Scope isolation and monitor-selection tests. OpenAI-Codex_SourceCode03."""
 
 import base64
 from contextlib import redirect_stderr
@@ -8197,7 +8197,7 @@ class VisualTeachingAlignmentCallbackTests(unittest.TestCase):
 
     def test_controller_changes_and_old_callbacks_cannot_supply_an_action(self):
         names = ("visual_alignment_scope", "bind_visual_alignment_frame",
-                 "refresh_visual_controller_sample")
+                 "_visual_controller_poll_is_current", "refresh_visual_controller_sample")
         tree = ast.parse(Path(scope_module.__file__).read_text(encoding="utf-8"))
         main = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "main")
         callbacks = {node.name: node for node in ast.walk(main)
@@ -8221,6 +8221,7 @@ class VisualTeachingAlignmentCallbackTests(unittest.TestCase):
         clock = [1000]
         controller = Mock()
         controller.selected_sources_are_unavailable = False
+        controller.last_joystick_conflict = False
         controller.poll.side_effect = [-0.5, 0.75]
         stopped = Mock()
         state = dict(
@@ -8257,6 +8258,352 @@ class VisualTeachingAlignmentCallbackTests(unittest.TestCase):
         self.assertFalse(state["refresh_visual_controller_sample"](context, controller))
         stopped.assert_called_once()
         self.assertEqual(controller.poll.call_count, 2)
+
+    def test_initial_and_periodic_controller_conflicts_clear_previous_action(self):
+        names = (
+            "visual_alignment_scope", "bind_visual_alignment_frame",
+            "_visual_controller_poll_is_current", "_start_visual_controller",
+            "refresh_visual_controller_sample",
+        )
+        tree = ast.parse(Path(scope_module.__file__).read_text(encoding="utf-8"))
+        main = next(node for node in tree.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        callbacks = {node.name: node for node in ast.walk(main)
+                     if isinstance(node, ast.FunctionDef) and node.name in names}
+        self.assertEqual(set(callbacks), set(names))
+        def standalone(name):
+            node = callbacks[name]
+            node.body = [
+                ast.copy_location(ast.Global(names=child.names), child)
+                if isinstance(child, ast.Nonlocal) else child
+                for child in node.body
+            ]
+            return node
+
+        module = ast.fix_missing_locations(ast.Module(
+            body=[standalone(name) for name in names], type_ignores=[]))
+        project = VisualTeachingProject()
+        project.select_region((80, 60), (4, 4, 76, 56))
+        project.start(scope_mode="selected_window", source_generation=1,
+                      selected_inputs=("controller",), scope_authorized=True,
+                      explicit_teach_consent=True, focused=True)
+        token = object()
+        ticket = project.begin_action_alignment(
+            "controller", scope_token=token, source_generation=1, now_ms=1000,
+            scope_current=True, focused=True,
+        )
+        clock = [1010]
+
+        class Controller:
+            selected_sources_are_unavailable = False
+
+            def __init__(self, readings):
+                self.readings = iter(readings)
+                self.last_joystick_conflict = False
+                self.stopped = False
+
+            def configure(self, _sources):
+                pass
+
+            def poll(self, *, focused):
+                self.assert_focused = focused
+                conflict, value = next(self.readings)
+                self.last_joystick_conflict = conflict
+                return value
+
+            def stop(self):
+                self.stopped = True
+
+        controller = Controller(((True, 1.0),))
+        stop = Mock(side_effect=lambda *_args: controller.stop())
+        status = Mock()
+        context = dict(
+            project=project, ticket=ticket, token=token, source="controller",
+            generation=1, mode="selected_window", selection=project.region_selection,
+            inputs=frozenset(("controller",)), target_identity=id(None),
+            source_rect=(0, 0, 80, 60), source_size=(80, 60), masks=(),
+            origin=1.0, origin_ms=1000, frame_id=None, captured=None,
+        )
+        state = dict(
+            visual_project=project, visual_alignment_context=context,
+            visual_controller_session=None, visual_scope_generation=1,
+            visual_scope_mode="selected_window", visual_scope_time_origin=1.0,
+            visual_frame_id=1, visual_frame_captured_at_ms=10,
+            visual_teach_consent=SimpleNamespace(get=lambda: True), vision_masks=(),
+            target=None, source_rect=(0, 0, 80, 60), source_size=(80, 60), frame=object(),
+            _visual_enabled_sources=lambda: frozenset(("controller",)),
+            _visual_action_source_token=lambda: "controller",
+            _visual_scope_is_current=lambda: True,
+            stop_visual_teaching=stop, status=status,
+            monotonic=lambda: clock[0] / 1000,
+            relative_capture_milliseconds=scope_module.relative_capture_milliseconds,
+            InputDeviceSession=lambda: controller, JOYSTICK_SOURCES=("Game controller",),
+        )
+        exec(compile(module, "<synthetic controller conflict callbacks>", "exec"), state)
+        self.assertFalse(state["_start_visual_controller"](continuous=True))
+        self.assertEqual(controller.assert_focused, True)
+        self.assertTrue(controller.stopped)
+        self.assertEqual(stop.call_count, 1)
+        self.assertIn("No fallback or neutral action was recorded", status.set.call_args.args[0])
+        self.assertTrue(state["bind_visual_alignment_frame"]())
+        self.assertEqual(
+            project.action_alignment.consume(
+                ticket, frame_id=1, captured_at_ms=1010, frame_elapsed_ms=10,
+                source_generation=1, scope_token=token, now_ms=1010,
+                scope_current=True, focused=True,
+            ),
+            (None, "no_action"),
+        )
+
+        project = VisualTeachingProject()
+        project.select_region((80, 60), (4, 4, 76, 56))
+        project.start(scope_mode="selected_window", source_generation=1,
+                      selected_inputs=("controller",), scope_authorized=True,
+                      explicit_teach_consent=True, focused=True)
+        token = object()
+        ticket = project.begin_action_alignment(
+            "controller", scope_token=token, source_generation=1, now_ms=1000,
+            scope_current=True, focused=True,
+        )
+        context.update(project=project, ticket=ticket, token=token,
+                       selection=project.region_selection, frame_id=None, captured=None)
+        controller = Controller(((False, -0.5), (True, 0.0)))
+        stop.reset_mock()
+        status.reset_mock()
+        state.update(
+            visual_project=project, visual_alignment_context=context,
+            visual_controller_session=controller, visual_frame_id=1,
+        )
+        self.assertTrue(state["refresh_visual_controller_sample"](context, controller))
+        clock[0] = 1010
+        self.assertTrue(state["bind_visual_alignment_frame"]())
+        state["visual_frame_id"] = 2
+        state["visual_frame_captured_at_ms"] = 20
+        clock[0] = 1020
+        self.assertFalse(state["refresh_visual_controller_sample"](context, controller))
+        self.assertEqual(stop.call_count, 1)
+        self.assertIn("No fallback or neutral action was recorded", status.set.call_args.args[0])
+        self.assertTrue(state["bind_visual_alignment_frame"]())
+        self.assertEqual(
+            project.action_alignment.consume(
+                ticket, frame_id=2, captured_at_ms=1020, frame_elapsed_ms=20,
+                source_generation=1, scope_token=token, now_ms=1020,
+                scope_current=True, focused=True,
+            ),
+            (None, "no_action"),
+        )
+
+    def test_stale_controller_poll_cannot_stop_or_write_through_new_session(self):
+        names = ("_visual_controller_poll_is_current", "_start_visual_controller")
+        tree = ast.parse(Path(scope_module.__file__).read_text(encoding="utf-8"))
+        main = next(node for node in tree.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        callbacks = {node.name: node for node in ast.walk(main)
+                     if isinstance(node, ast.FunctionDef) and node.name in names}
+        self.assertEqual(set(callbacks), set(names))
+
+        def standalone(name):
+            node = callbacks[name]
+            node.body = [
+                ast.copy_location(ast.Global(names=child.names), child)
+                if isinstance(child, ast.Nonlocal) else child
+                for child in node.body
+            ]
+            return node
+
+        module = ast.fix_missing_locations(ast.Module(
+            body=[standalone(name) for name in names], type_ignores=[]))
+
+        for scenario in ("poll-return", "poll-raise", "poll-clears-session", "configure-replaces-scope"):
+            with self.subTest(scenario=scenario):
+                new_context = object()
+                new_session = Mock(last_joystick_conflict=False,
+                                   selected_sources_are_unavailable=False)
+                old_session = Mock(last_joystick_conflict=False,
+                                   selected_sources_are_unavailable=False)
+                old_context = object()
+                sample = Mock()
+                stopped = Mock()
+                status = Mock()
+                state = dict(
+                    visual_alignment_context=old_context,
+                    visual_controller_session=None,
+                    visual_scope_mode="selected_window",
+                    _visual_action_source_token=lambda: "controller",
+                    _visual_enabled_sources=lambda: frozenset(("controller",)),
+                    InputDeviceSession=lambda: old_session,
+                    JOYSTICK_SOURCES=("Game controller",),
+                    visual_alignment_scope=lambda: {},
+                    visual_project=SimpleNamespace(
+                        action_alignment=SimpleNamespace(controller_sample=sample)),
+                    stop_visual_teaching=stopped,
+                    status=status,
+                )
+
+                def configure(_sources):
+                    if scenario == "configure-replaces-scope":
+                        state["visual_alignment_context"] = new_context
+                        state["visual_controller_session"] = new_session
+
+                def poll(*, focused):
+                    self.assertTrue(focused)
+                    if scenario == "poll-clears-session":
+                        state["visual_controller_session"] = None
+                        raise RuntimeError("stale controller poll")
+                    state["visual_alignment_context"] = new_context
+                    state["visual_controller_session"] = new_session
+                    if scenario == "poll-raise":
+                        raise RuntimeError("stale controller poll")
+                    return 0.75
+
+                old_session.configure.side_effect = configure
+                old_session.poll.side_effect = poll
+                exec(compile(module, "<synthetic stale controller start>", "exec"), state)
+                self.assertFalse(state["_start_visual_controller"](continuous=True))
+                old_session.stop.assert_called_once_with()
+                new_session.stop.assert_not_called()
+                expected_context = old_context if scenario == "poll-clears-session" else new_context
+                expected_session = None if scenario == "poll-clears-session" else new_session
+                self.assertIs(state["visual_controller_session"], expected_session)
+                self.assertIs(state["visual_alignment_context"], expected_context)
+                if scenario == "configure-replaces-scope":
+                    old_session.poll.assert_not_called()
+                else:
+                    old_session.poll.assert_called_once_with(focused=True)
+                sample.assert_not_called()
+                stopped.assert_not_called()
+                status.set.assert_not_called()
+
+    def test_unconflicted_controller_neutral_remains_a_valid_visual_action(self):
+        names = ("visual_alignment_scope", "bind_visual_alignment_frame",
+                 "_visual_controller_poll_is_current", "refresh_visual_controller_sample")
+        tree = ast.parse(Path(scope_module.__file__).read_text(encoding="utf-8"))
+        main = next(node for node in tree.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        callbacks = {node.name: node for node in ast.walk(main)
+                     if isinstance(node, ast.FunctionDef) and node.name in names}
+        self.assertEqual(set(callbacks), set(names))
+        module = ast.Module(body=[callbacks[name] for name in names], type_ignores=[])
+        project = VisualTeachingProject()
+        project.select_region((80, 60), (4, 4, 76, 56))
+        project.start(scope_mode="selected_window", source_generation=1,
+                      selected_inputs=("controller",), scope_authorized=True,
+                      explicit_teach_consent=True, focused=True)
+        token = object()
+        ticket = project.begin_action_alignment(
+            "controller", scope_token=token, source_generation=1, now_ms=1000,
+            scope_current=True, focused=True,
+        )
+        clock = [1010]
+        controller = Mock(last_joystick_conflict=False, selected_sources_are_unavailable=False)
+        controller.poll.return_value = 0.0
+        stop = Mock()
+        context = dict(
+            project=project, ticket=ticket, token=token, source="controller",
+            generation=1, mode="selected_window", selection=project.region_selection,
+            inputs=frozenset(("controller",)), target_identity=id(None),
+            source_rect=(0, 0, 80, 60), source_size=(80, 60), masks=(),
+            origin=1.0, origin_ms=1000, frame_id=None, captured=None,
+        )
+        state = dict(
+            visual_project=project, visual_alignment_context=context,
+            visual_controller_session=controller, visual_scope_generation=1,
+            visual_scope_mode="selected_window", visual_scope_time_origin=1.0,
+            visual_frame_id=1, visual_frame_captured_at_ms=10,
+            visual_teach_consent=SimpleNamespace(get=lambda: True), vision_masks=(),
+            target=None, source_rect=(0, 0, 80, 60), source_size=(80, 60), frame=object(),
+            _visual_enabled_sources=lambda: frozenset(("controller",)),
+            _visual_action_source_token=lambda: "controller",
+            _visual_scope_is_current=lambda: True, stop_visual_teaching=stop,
+            status=Mock(),
+            monotonic=lambda: clock[0] / 1000,
+            relative_capture_milliseconds=scope_module.relative_capture_milliseconds,
+        )
+        exec(compile(module, "<synthetic controller neutral callback>", "exec"), state)
+        self.assertTrue(state["refresh_visual_controller_sample"](context, controller))
+        self.assertTrue(state["bind_visual_alignment_frame"]())
+        self.assertEqual(
+            project.action_alignment.consume(
+                ticket, frame_id=1, captured_at_ms=1010, frame_elapsed_ms=10,
+                source_generation=1, scope_token=token, now_ms=1010,
+                scope_current=True, focused=True,
+            ),
+            (0.0, "controller"),
+        )
+        controller.last_joystick_conflict = None
+        self.assertFalse(state["_visual_controller_poll_is_current"](context, controller))
+        stop.assert_called_once()
+        self.assertIn(
+            "No fallback or neutral action was recorded",
+            state["status"].set.call_args.args[0],
+        )
+
+    def test_conflicting_one_shot_controller_poll_never_marks_a_frame(self):
+        names = (
+            "visual_alignment_scope",
+            "_visual_controller_poll_is_current", "mark_visual_controller_frame",
+        )
+        tree = ast.parse(Path(scope_module.__file__).read_text(encoding="utf-8"))
+        main = next(node for node in tree.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        callbacks = {node.name: node for node in ast.walk(main)
+                     if isinstance(node, ast.FunctionDef) and node.name in names}
+        self.assertEqual(set(callbacks), set(names))
+        module = ast.Module(body=[callbacks[name] for name in names], type_ignores=[])
+        project = VisualTeachingProject()
+        project.select_region((80, 60), (4, 4, 76, 56))
+        project.start(scope_mode="one_shot_region", source_generation=1,
+                      selected_inputs=("controller",), scope_authorized=True,
+                      explicit_teach_consent=True, focused=True)
+        token = object()
+        ticket = project.begin_action_alignment(
+            "controller", scope_token=token, source_generation=1, now_ms=1000,
+            scope_current=True, focused=True,
+        )
+        project.action_alignment.bind_frame(
+            ticket, frame_id=1, captured_at_ms=1010, frame_elapsed_ms=10,
+            source_generation=1, scope_token=token, now_ms=1010,
+            scope_current=True, focused=True,
+        )
+        controller = Mock(last_joystick_conflict=True, selected_sources_are_unavailable=False)
+        controller.poll.return_value = 0.0
+        context = dict(
+            project=project, ticket=ticket, token=token, source="controller",
+            generation=1, mode="one_shot_region", selection=project.region_selection,
+            inputs=frozenset(("controller",)), target_identity=id(None),
+            source_rect=(0, 0, 80, 60), source_size=(80, 60), masks=(),
+            origin=1.0, origin_ms=1000, frame_id=1, captured=1010,
+        )
+        stop = Mock()
+        status = Mock()
+        state = dict(
+            visual_project=project, visual_alignment_context=context,
+            visual_controller_session=controller, visual_scope_generation=1,
+            visual_scope_mode="one_shot_region", visual_scope_time_origin=1.0,
+            visual_frame_id=1, visual_frame_captured_at_ms=10,
+            visual_teach_consent=SimpleNamespace(get=lambda: True), vision_masks=(),
+            target=None, source_rect=(0, 0, 80, 60), source_size=(80, 60), frame=object(),
+            _visual_enabled_sources=lambda: frozenset(("controller",)),
+            _visual_action_source_token=lambda: "controller",
+            _visual_scope_is_current=lambda: True, stop_visual_teaching=stop,
+            set_visual_action=Mock(), status=status,
+            monotonic=lambda: 1.010,
+            relative_capture_milliseconds=scope_module.relative_capture_milliseconds,
+        )
+        exec(compile(module, "<synthetic one-shot controller callback>", "exec"), state)
+        state["mark_visual_controller_frame"]()
+        self.assertEqual(controller.poll.call_count, 1)
+        state["set_visual_action"].assert_not_called()
+        stop.assert_called_once()
+        self.assertIn("No fallback or neutral action was recorded", status.set.call_args.args[0])
+        self.assertEqual(
+            project.action_alignment.consume(
+                ticket, frame_id=1, captured_at_ms=1010, frame_elapsed_ms=10,
+                source_generation=1, scope_token=token, now_ms=1010,
+                scope_current=True, focused=True,
+            ),
+            (None, "no_action"),
+        )
 
 
 class TeachReviewTableTests(unittest.TestCase):
@@ -8880,3 +9227,4 @@ if __name__ == "__main__":
 # Signature: OpenAI-Codex
 # Signature: OpenAI-Codex_SourceCode02
 # Layout: OpenAI-Codex_layout_architect
+# Signature: OpenAI-Codex_SourceCode03

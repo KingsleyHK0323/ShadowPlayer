@@ -361,18 +361,39 @@ class EntryPointTests(unittest.TestCase):
                 )
                 self.assertIs(entry_gui._display_api_ready(choices, language), False)
 
+    def test_gui_learning_project_roundtrip_checks_v8_provenance_and_predictions(self):
+        self.assertIs(entry_gui._learning_project_roundtrip_self_check(), True)
+
+    def test_gui_learning_project_roundtrip_fails_closed_when_loader_is_missing(self):
+        from shadowplayer_worker.learning import learning_package
+
+        with patch.object(learning_package, "load_learning_project_bytes", None):
+            self.assertIs(entry_gui._learning_project_roundtrip_self_check(), False)
+
+    def test_gui_learning_project_roundtrip_rejects_unvalidated_loaded_project(self):
+        from shadowplayer_worker.learning import learning_package
+
+        with patch.object(learning_package, "load_learning_project_bytes", return_value=object()):
+            self.assertIs(entry_gui._learning_project_roundtrip_self_check(), False)
+
     def test_gui_runtime_check_covers_frozen_modules_assets_sqlite_and_tcl_without_tk(self):
         with tempfile.TemporaryDirectory() as temporary:
             bundle, internal, modules, opened, interpreter = fake_gui_bundle(Path(temporary))
-            actual = entry_gui._runtime_self_check(
-                import_module=modules.__getitem__,
-                platform_name="win32",
-                pointer_bytes=8,
-                frozen=True,
-                executable=str(bundle / "ShadowPlayer.exe"),
-                internal_root=str(internal),
-                version_info=(3, 14, 11),
-            )
+            with patch.object(
+                    entry_gui,
+                    "_learning_project_roundtrip_self_check",
+                    wraps=entry_gui._learning_project_roundtrip_self_check,
+            ) as learning_roundtrip:
+                actual = entry_gui._runtime_self_check(
+                    import_module=modules.__getitem__,
+                    platform_name="win32",
+                    pointer_bytes=8,
+                    frozen=True,
+                    executable=str(bundle / "ShadowPlayer.exe"),
+                    internal_root=str(internal),
+                    version_info=(3, 14, 11),
+                )
+                learning_roundtrip.assert_called_once_with()
             self.assertTrue(actual)
             self.assertEqual(opened, ["shadowplayer-app-icon.png", "shadowplayer-app-icon.ico"])
             self.assertEqual(interpreter.calls, [
@@ -967,3 +988,6 @@ if __name__ == "__main__":
 
 
 # OpenAI-Codex
+
+
+# OpenAI-Codex_SourceCode01

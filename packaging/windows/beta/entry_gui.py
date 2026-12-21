@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib
 from pathlib import Path
 import re
@@ -67,6 +68,110 @@ def _display_api_ready(choices_module, language_module) -> bool:
             for name in ("current", "selection_serial", "text")
         )
     )
+
+
+def _learning_project_roundtrip_self_check() -> bool:
+    """Validate synthetic numeric learning and package APIs entirely in memory."""
+    try:
+        from shadowplayer_worker.learning import learning_package
+        from shadowplayer_worker.learning.learning_review import (
+            append_reviewed_ai_example,
+            examples_from_rows,
+        )
+        from shadowplayer_worker.learning.play_style import PlayStyle
+
+        if not all(callable(getattr(learning_package, name, None)) for name in (
+                "prepare_package_preview", "prepare_review_provenance_preview",
+                "load_learning_project_bytes")):
+            return False
+
+        policy = PlayStyle()
+        timestamp = 0.0
+        for dx, action in ((-60.0, -1), (0.0, 0), (60.0, 1)):
+            for _ in range(4):
+                row = (timestamp, dx, 60.0, action)
+                policy.record(*row)
+                timestamp += 0.25
+        reviewed_ai_row = (timestamp, 60.0, 60.0, 1)
+        policy.record(*reviewed_ai_row)
+        if policy.sample_count != 13 or not policy.train():
+            return False
+
+        recorded = policy.recorded_samples()
+        trained = policy.trained_samples()
+        if len(recorded) != 13 or recorded != trained:
+            return False
+        examples = examples_from_rows(
+            trained[:12], "manual_keyboard", round_completed=True,
+        )
+        examples = append_reviewed_ai_example(
+            examples, trained[12], ai_mode="local",
+        )
+        sample_sources = tuple(example.source_category for example in examples)
+        expected_sources = ("manual_keyboard",) * 12 + ("reviewed_ai_annotation",)
+        if len(examples) != 13 or sample_sources != expected_sources:
+            return False
+
+        base_preview = learning_package.prepare_package_preview(
+            policy,
+            source_category="mixed",
+            consent_scope="this_local_export_only",
+            sample_sources=sample_sources,
+            temporal_indices=(),
+        )
+        base_data = base_preview.data
+        if (type(base_preview) is not learning_package.PackagePreview
+                or type(base_data) is not bytes
+                or base_preview.size_bytes != len(base_data)
+                or base_preview.sha256 != hashlib.sha256(base_data).hexdigest()
+                or base_preview.manifest.get("version") != 5):
+            return False
+        base_loaded = learning_package.load_learning_project_bytes(base_data)
+        if (type(base_loaded) is not learning_package.LearningPackage
+                or base_loaded.package_version != 5
+                or base_loaded.review_provenance is not None
+                or base_loaded.review_base_version is not None
+                or base_loaded.sample_count != 13
+                or base_loaded.sample_sources != expected_sources
+                or base_loaded.model.recorded_samples() != recorded
+                or base_loaded.model.trained_samples() != trained):
+            return False
+
+        preview = learning_package.prepare_review_provenance_preview(
+            base_preview, examples,
+        )
+        data = preview.data
+        if (type(preview) is not learning_package.PackagePreview
+                or type(data) is not bytes
+                or not 0 < len(data) <= learning_package.LEARNING_BUNDLE_LIMIT
+                or preview.size_bytes != len(data)
+                or preview.sha256 != hashlib.sha256(data).hexdigest()
+                or preview.manifest.get("version") != 8):
+            return False
+        loaded = learning_package.load_learning_project_bytes(data)
+        if type(loaded) is not learning_package.LearningPackage:
+            return False
+        expected_provenance = ((True, None),) * 12 + ((None, "local"),)
+        if (loaded.package_version != 8 or loaded.review_base_version != 5
+                or loaded.source_category != "mixed"
+                or loaded.consent_scope != "this_local_export_only"
+                or loaded.sample_count != 13 or loaded.sample_sources != expected_sources
+                or loaded.review_provenance != expected_provenance
+                or loaded.model.recorded_samples() != recorded
+                or loaded.model.trained_samples() != trained):
+            return False
+
+        for dx, expected_action in ((-60.0, -1), (0.0, 0), (60.0, 1)):
+            before = policy.predict_supported_with_reason(dx, 60.0)
+            base_after = base_loaded.model.predict_supported_with_reason(dx, 60.0)
+            after = loaded.model.predict_supported_with_reason(dx, 60.0)
+            if (type(before[0]) is not int or before != (expected_action, "supported")
+                    or type(base_after[0]) is not int or base_after != before
+                    or type(after[0]) is not int or after != before):
+                return False
+        return True
+    except Exception:
+        return False
 
 
 def _runtime_self_check(
@@ -267,7 +372,7 @@ def _runtime_self_check(
                 image.load()
     except Exception:
         return False
-    return True
+    return _learning_project_roundtrip_self_check()
 
 
 def main(argv=None) -> int:
@@ -288,3 +393,6 @@ if __name__ == "__main__":
 
 
 # OpenAI-Codex
+
+
+# OpenAI-Codex_SourceCode01

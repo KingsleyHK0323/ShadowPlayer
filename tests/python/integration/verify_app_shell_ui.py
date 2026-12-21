@@ -5,6 +5,7 @@ replacing window enumeration, device input, target actions, consent storage,
 settings paths, and provider transports with fail-closed test doubles.
 
 OpenAI-Codex
+OpenAI-Codex_SourceCode02
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import time
 import traceback
 
 
@@ -345,7 +347,9 @@ def _widget_values(widget):
         return ()
 
 
-def _check_provider_dialog(root, state, ai_assist):
+def _check_provider_dialog(
+    root, state, ai_assist, scope_preview, ollama_local, tk, patch,
+):
     dialogs = [
         widget for widget in _widgets(root)
         if widget.winfo_class() == "Toplevel"
@@ -380,6 +384,12 @@ def _check_provider_dialog(root, state, ai_assist):
            "PROVIDER_DIALOG", "MODEL_FIELDS_NOT_UNIQUE")
     model_box = model_boxes[0]
     local_model_box = local_model_boxes[0]
+    local_status_labels = _grid_child(model_panel, "TLabel", 2, 0)
+    _check(len(local_status_labels) == 1,
+           "PROVIDER_DIALOG", "LOCAL_MODEL_STATUS_NOT_UNIQUE")
+    local_status_variable = str(local_status_labels[0].cget("textvariable"))
+    _check(bool(local_status_variable),
+           "PROVIDER_DIALOG", "LOCAL_MODEL_STATUS_VARIABLE_MISSING")
 
     provider_values = _widget_values(provider_box)
     _check(all(label in provider_values for label in EXPECTED_PROVIDER_LABELS),
@@ -410,6 +420,87 @@ def _check_provider_dialog(root, state, ai_assist):
             _check(str(local_model_box.cget("state")) == "disabled"
                    and not _widget_values(local_model_box),
                    "PROVIDER_DEFAULTS", "OLLAMA_LOCAL_MODEL_LIST_NOT_EMPTY_DISABLED")
+
+    provider_box.set("Ollama local")
+    dialog.update_idletasks()
+    provider_before = str(provider_box.get())
+    mode_before = str(mode_box.get())
+    model_before = str(model_box.get())
+    local_choice_before = str(local_model_box.get())
+    list_buttons = _buttons(dialog, "List installed local models", mapped=True)
+    _check(len(list_buttons) == 1 and str(list_buttons[0].cget("state")) == "normal",
+           "PROVIDER_DIALOG", "LOCAL_MODEL_LIST_BUTTON_NOT_AVAILABLE")
+    expected_diagnostic = (
+        "The local connection failed during model verification. No chat request was sent."
+    )
+    raw_error_sentinel = "SYNTHETIC_RAW_LOCAL_FAILURE_DETAIL"
+    local_calls = []
+
+    class _SyntheticLocalVerificationFailure:
+        def __init__(self):
+            local_calls.append(("constructed",))
+
+        def list_models(self, endpoint, *, is_current):
+            local_calls.append(("list_models", endpoint, callable(is_current), is_current()))
+            raise ollama_local.OllamaLocalError(
+                raw_error_sentinel,
+                code=ollama_local.OllamaLocalErrorCode.METADATA_UNAVAILABLE,
+                diagnostic_reason=ollama_local.OllamaLocalDiagnosticReason.CONNECTION_FAILED,
+            )
+
+        def __getattr__(self, name):
+            local_calls.append(("unexpected", name))
+            raise AssertionError("Unexpected local model client operation")
+
+    local_patch = patch.object(
+        scope_preview, "OllamaLocalClient", _SyntheticLocalVerificationFailure,
+    )
+    completed = tk.BooleanVar(master=root, value=False)
+    deadline = time.monotonic() + 5.0
+
+    def wait_for_local_diagnostic():
+        if (str(root.getvar(local_status_variable)) == expected_diagnostic
+                or time.monotonic() >= deadline):
+            completed.set(True)
+            return
+        root.after(10, wait_for_local_diagnostic)
+
+    try:
+        local_patch.start()
+        list_buttons[0].invoke()
+        root.after(0, wait_for_local_diagnostic)
+        root.wait_variable(completed)
+    finally:
+        local_patch.stop()
+    root.update_idletasks()
+    _check(state["failure"] is None,
+           "PROVIDER_DIALOG", "LOCAL_MODEL_FAILURE_CALLBACK_ERROR")
+    local_diagnostic = str(root.getvar(local_status_variable))
+    _check(local_diagnostic == expected_diagnostic and raw_error_sentinel not in local_diagnostic,
+           "PROVIDER_DIALOG", "LOCAL_MODEL_FAILURE_DIAGNOSTIC_UNSAFE")
+    expected_endpoint = ai_assist.provider_defaults("ollama_local")[1]
+    _check(
+        len(local_calls) == 2
+        and local_calls[0] == ("constructed",)
+        and local_calls[1][0] == "list_models"
+        and local_calls[1][1] == expected_endpoint
+        and local_calls[1][2] is True
+        and local_calls[1][3] is True,
+        "PROVIDER_DIALOG", "LOCAL_MODEL_FAILURE_FAKE_CALL_MISMATCH",
+    )
+    use_buttons = _buttons(dialog, "Use selected local model", mapped=True)
+    _check(
+        str(provider_box.get()) == provider_before == "Ollama local"
+        and str(mode_box.get()) == mode_before == "local"
+        and str(model_box.get()) == model_before
+        and str(local_model_box.get()) == local_choice_before
+        and str(local_model_box.cget("state")) == "disabled"
+        and not _widget_values(local_model_box)
+        and len(use_buttons) == 1
+        and str(use_buttons[0].cget("state")) == "disabled"
+        and dialog.winfo_exists() == 1,
+        "PROVIDER_DIALOG", "LOCAL_MODEL_FAILURE_CHANGED_CONFIGURATION",
+    )
 
     close_command = dialog.protocol("WM_DELETE_WINDOW")
     _check(isinstance(close_command, str) and bool(close_command),
@@ -658,7 +749,9 @@ def _run_ui(runner_temp: Path, source_root: Path) -> int:
                     root.update_idletasks()
                     _check(state["failure"] is None,
                            "PROVIDER_DIALOG", "CONFIGURE_CALLBACK_ERROR")
-                    _check_provider_dialog(root, state, ai_assist)
+                    _check_provider_dialog(
+                        root, state, ai_assist, scope_preview, ollama_local, tk, patch,
+                    )
 
             navigation["Home"].invoke()
             root.update_idletasks()
