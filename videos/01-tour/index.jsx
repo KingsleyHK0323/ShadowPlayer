@@ -231,26 +231,33 @@ function SceneOne({ p, frame }) {
 
 function SceneTwo({ p, frame }) {
   const points = [340, 620, 900, 1180, 1460];
+  const runnerY = p < 0.32
+    ? lerp(660, 535, ease(p / 0.32))
+    : p < 0.66
+      ? lerp(535, 650, ease((p - 0.32) / 0.34))
+      : lerp(650, 590, ease((p - 0.66) / 0.34));
   return (
     <>
       <Backdrop frame={frame} glow={colors.gold} offset={18} />
       <Platform x={210} y={590} width={1450} height={275} accent={colors.gold} />
-      <Track d="M330 660 C525 620 600 530 770 535 C945 540 1015 660 1190 650 C1320 643 1390 585 1530 590" progress={p} width={6} />
+      <Track d="M330 660 C525 620 600 530 770 535 C945 540 1015 660 1190 650 C1320 643 1390 585 1530 590" progress={p} width={20} opacity={0.12} />
+      <Track d="M330 660 C525 620 600 530 770 535 C945 540 1015 660 1190 650 C1320 643 1390 585 1530 590" progress={p} width={8} />
       {points.map((x, index) => {
         const lit = clamp((p * 1.42 - index * 0.17) / 0.58);
         return (
           <React.Fragment key={x}>
-            <Marker x={x} y={index % 2 === 0 ? 640 : 550} color={colors.gold} opacity={0.25 + lit * 0.75} size={20 + lit * 9} />
+            <Marker x={x} y={index % 2 === 0 ? 640 : 550} color={colors.gold} opacity={0.25 + lit * 0.75} size={30 + lit * 13} />
             <Capsule
               x={x}
               y={(index % 2 === 0 ? 640 : 550) - lit * 10}
-              scale={0.48}
-              opacity={0.12 + lit * 0.3}
+              scale={0.58}
+              opacity={0.12 + lit * 0.38}
               tint={colors.ink}
             />
           </React.Fragment>
         );
       })}
+      <Capsule x={lerp(330, 1530, p)} y={runnerY} scale={1.04} angle={lerp(-12, 10, p)} tint={colors.ink} />
       <Signal x={1550} y={560} size={76} progress={p} />
       <Wordmark x={1280} y={246} size={46}>ONE EXAMPLE</Wordmark>
     </>
@@ -264,10 +271,10 @@ function SceneThree({ p, frame }) {
       <Backdrop frame={frame} glow={colors.aqua} offset={38} />
       <Platform x={395} y={408} width={1130} height={420} accent={colors.aqua} />
       <div aria-hidden="true" style={{ position: "absolute", inset: 0, background: "rgba(2, 8, 13, 0.5)" }} />
-      <div aria-hidden="true" style={{ position: "absolute", left: 330, top: 230, width: 1260, height: 525, borderRadius: 34, background: "radial-gradient(ellipse, rgba(22,59,66,0.52), rgba(6,16,23,0.18))", opacity: reveal }} />
-      <div aria-hidden="true" style={{ position: "absolute", left: 330, top: 230, width: 1260, height: 525, border: "4px solid " + colors.aqua, borderRadius: 34, boxShadow: "0 0 0 2px rgba(3,12,17,0.55)", opacity: 0.35 + reveal * 0.65 }} />
-      <Track d="M430 625 C620 560 750 480 900 500 S1190 670 1490 570" progress={p} color={colors.gold} />
-      <Capsule x={lerp(485, 1010, p)} y={555 - Math.sin(p * Math.PI) * 78} scale={0.88} tint={colors.ink} />
+      <div aria-hidden="true" style={{ position: "absolute", left: 330, top: 230, width: 1260, height: 525, borderRadius: 34, background: "radial-gradient(ellipse, rgba(22,59,66,0.52), rgba(6,16,23,0.18))", opacity: reveal, transform: "scale(" + (0.96 + reveal * 0.04) + ")", transformOrigin: "center" }} />
+      <div aria-hidden="true" style={{ position: "absolute", left: 330, top: 230, width: 1260, height: 525, border: "4px solid " + colors.aqua, borderRadius: 34, boxShadow: "0 0 0 2px rgba(3,12,17,0.55)", opacity: 0.35 + reveal * 0.65, transform: "scale(" + (0.96 + reveal * 0.04) + ")", transformOrigin: "center" }} />
+      <Track d="M430 625 C620 560 750 480 900 500 S1190 670 1490 570" progress={p} color={colors.gold} width={9} />
+      <Capsule x={lerp(445, 1470, p)} y={605 - Math.sin(p * Math.PI) * 150} scale={1.12} tint={colors.ink} />
       <Signal x={1430} y={548} size={74} progress={p} />
       <Wordmark x={380} y={250} size={48}>CHOOSE THE VIEW</Wordmark>
     </>
@@ -298,7 +305,7 @@ function SceneFive({ p, frame }) {
     <>
       <Backdrop frame={frame} glow={colors.aqua} offset={91} />
       <Platform x={210} y={585} width={1420} height={270} accent={colors.aqua} />
-      <Track d="M350 645 C520 600 625 515 780 540 S1015 690 1175 645 S1390 545 1570 585" progress={p} color={colors.gold} width={6} />
+      <Track d="M350 645 C520 600 625 515 780 540 S1015 690 1175 645 S1390 545 1570 585" progress={p} color={colors.gold} width={9} opacity={0.82} />
       {[0, 1, 2].map((index) => {
         const x = 515 + index * 440;
         const active = clamp((p - 0.12 - index * 0.22) / 0.25);
@@ -309,21 +316,21 @@ function SceneFive({ p, frame }) {
               style={{
                 position: "absolute",
                 left: x - 47,
-                top: 684 - active * 17,
+                top: 670 + active * 31,
                 width: 94,
                 height: 66,
                 borderRadius: 20,
                 border: "3px solid " + (active > 0.2 ? colors.gold : "#52727b"),
                 background: "linear-gradient(145deg, #27414a, #0b1b23)",
-                boxShadow: "0 13px 0 #061017, inset 0 2px 0 rgba(240,251,255,0.25)",
-                transform: "rotate(-9deg)",
+                boxShadow: "0 " + (15 - active * 7) + "px 0 #061017, inset 0 2px 0 rgba(240,251,255,0.25)",
+                transform: "rotate(-9deg) scale(" + (1 - active * 0.05) + ")",
               }}
             />
-            <Marker x={x + 98} y={560 - index * 40} size={18 + active * 8} color={colors.aqua} opacity={0.3 + active * 0.7} />
+            <Marker x={x + 98} y={560 - index * 40} size={27 + active * 12} color={colors.aqua} opacity={0.3 + active * 0.7} />
           </React.Fragment>
         );
       })}
-      <Capsule x={lerp(440, 1300, p)} y={560 - Math.sin(p * Math.PI) * 125} scale={0.68} tint={colors.ink} />
+      <Capsule x={lerp(440, 1300, p)} y={560 - Math.sin(p * Math.PI) * 145} scale={1.02} tint={colors.ink} />
       <Cursor x={460} y={610 - sample * 15} press={sample} />
       <Wordmark x={1480} y={255} size={54}>TEACH</Wordmark>
     </>
@@ -344,8 +351,8 @@ function SceneSix({ p, frame }) {
         style={{ position: "absolute", left: 760, top: 250, width: 620, height: 520, overflow: "visible" }}
       >
         <path d="M80 260 L310 80 L540 260 L310 440 Z" fill="#102832" stroke={colors.aqua} strokeWidth="3" opacity="0.76" />
-        <path d="M130 260 L310 120 L490 260 L310 400 Z" fill="#153943" stroke={colors.mint} strokeWidth="2.5" opacity={0.52 + fold * 0.32} />
-        <path d="M185 260 L310 165 L435 260 L310 355 Z" fill="#1b4a51" stroke={colors.ink} strokeWidth="2" opacity={0.42 + fold * 0.4} />
+        <path d="M130 260 L310 120 L490 260 L310 400 Z" transform={"translate(0 " + lerp(34, 0, fold) + ")"} fill="#153943" stroke={colors.mint} strokeWidth="2.5" opacity={0.52 + fold * 0.32} />
+        <path d="M185 260 L310 165 L435 260 L310 355 Z" transform={"translate(0 " + lerp(56, 0, fold) + ")"} fill="#1b4a51" stroke={colors.ink} strokeWidth="2" opacity={0.42 + fold * 0.4} />
         <path d="M80 260 L310 260 L540 260 M310 80 L310 440" fill="none" stroke={colors.gold} strokeWidth="3" opacity={0.35 + fold * 0.55} />
         <circle cx="310" cy="260" r={lerp(10, 24, fold)} fill={colors.mint} />
       </svg>
@@ -418,10 +425,10 @@ function SceneNine({ p, frame }) {
     <>
       <Backdrop frame={frame} glow={colors.mint} offset={205} />
       <Platform x={220} y={620} width={1390} height={255} accent={colors.mint} />
-      <Track d="M365 650 C560 590 680 530 845 565 C1010 600 1160 625 1510 548" progress={p} color={colors.mint} width={6} />
-      <Track d="M365 650 C565 700 700 730 845 665 C1025 585 1170 705 1510 690" progress={p} color={colors.muted} width={4} opacity={0.55} />
-      <Capsule x={lerp(430, 1410, p)} y={580 - Math.sin(p * Math.PI) * 120} scale={0.86} tint={colors.ink} />
-      <Marker x={1010} y={590} size={34} color={colors.mint} opacity={0.3 + choice * 0.7} />
+      <Track d="M365 650 C560 590 680 530 845 565 C1010 600 1160 625 1510 548" progress={p} color={colors.mint} width={11} opacity={0.9} />
+      <Track d="M365 650 C565 700 700 730 845 665 C1025 585 1170 705 1510 690" progress={p} color={colors.muted} width={7} opacity={0.62} />
+      <Capsule x={lerp(430, 1410, p)} y={580 - Math.sin(p * Math.PI) * 145} scale={1.15} tint={colors.ink} />
+      <Marker x={1010} y={590} size={44} color={colors.mint} opacity={0.3 + choice * 0.7} />
       <div aria-hidden="true" style={{ position: "absolute", left: 1422, top: 500, width: 68, height: 68, borderRadius: 18, border: "4px solid " + colors.mint, transform: "rotate(45deg)", opacity: 0.3 + choice * 0.7 }} />
       <div aria-hidden="true" style={{ position: "absolute", left: 1428, top: 660, width: 56, height: 56, borderRadius: "50%", border: "2px dashed " + colors.muted, opacity: 0.42 }} />
       <Cursor x={1080} y={510} press={clamp((p - 0.82) / 0.13)} />
@@ -443,10 +450,12 @@ function SceneTen({ p, frame }) {
         <path d="M80 190 L520 310 L960 190 L960 445 L520 565 L80 445 Z" fill="#0c1c24" stroke="#51717a" strokeWidth="3" />
         <path d="M80 190 L520 310 L520 565 L80 445 Z" fill="#15313a" stroke={colors.aqua} strokeWidth="3" />
         <path d="M520 310 L960 190 L960 445 L520 565 Z" fill="#0b2028" stroke="#6a8990" strokeWidth="3" />
-        <path d="M80 190 L520 310 L960 190 L520 70 Z" fill="#1b3b42" stroke={colors.gold} strokeWidth="3" opacity={0.58 + open * 0.4} />
+        <path d="M80 190 L520 310 L960 190 L520 70 Z" transform={"translate(0 " + -open * 62 + ")"} fill="#1b3b42" stroke={colors.gold} strokeWidth="3" opacity={0.58 + open * 0.4} />
         <path d="M168 255 L520 352 L870 255" fill="none" stroke={colors.ink} strokeWidth="4" opacity="0.55" />
         <path d="M170 325 L460 405 M170 370 L460 450 M575 380 L875 300 M575 425 L875 345" fill="none" stroke={colors.muted} strokeWidth="3" opacity="0.42" />
         <path d="M260 138 L520 210 L780 138" fill="none" stroke={colors.mint} strokeWidth="4" opacity="0.75" />
+        <path d="M110 435 C260 390 390 420 520 460 S770 495 930 420" fill="none" stroke={colors.aqua} strokeWidth="9" strokeLinecap="round" strokeDasharray="1" strokeDashoffset={1 - open} pathLength="1" />
+        <circle cx={lerp(112, 928, open)} cy={455 - Math.sin(open * Math.PI) * 46} r={lerp(12, 23, open)} fill={colors.aqua} />
         <circle cx="520" cy="312" r={lerp(12, 27, open)} fill={colors.gold} />
       </svg>
       <Track d="M285 585 C420 510 510 515 635 560" progress={p} color={colors.aqua} width={5} />
@@ -476,6 +485,22 @@ function SceneEleven({ p, frame }) {
           transform: "rotate(-5deg)",
         }}
       >
+        <div
+          aria-hidden="true"
+          style={{
+            position: "absolute",
+            left: 278,
+            top: 28,
+            width: 238,
+            height: 262,
+            borderRadius: "5px 24px 18px 5px",
+            background: "linear-gradient(135deg, #f1fbff, #a9c1c9)",
+            boxShadow: "inset 3px 0 0 rgba(34,61,70,0.26), 0 14px 22px rgba(0,0,0,0.13)",
+            transform: "perspective(720px) rotateY(" + lerp(-34, 0, bridge) + "deg)",
+            transformOrigin: "left center",
+            opacity: 0.38 + bridge * 0.62,
+          }}
+        />
         <div aria-hidden="true" style={{ position: "absolute", left: 48, top: 62, width: 445, height: 3, background: "#35535d", opacity: 0.55 }} />
         <div aria-hidden="true" style={{ position: "absolute", left: 48, top: 104, width: 390, height: 3, background: "#35535d", opacity: 0.4 }} />
         <div aria-hidden="true" style={{ position: "absolute", left: 48, top: 146, width: 420, height: 3, background: "#35535d", opacity: 0.42 }} />
@@ -500,12 +525,19 @@ function SceneEleven({ p, frame }) {
       >
         <div aria-hidden="true" style={{ position: "absolute", left: 35, top: 32, right: 35, bottom: 34, borderRadius: 10, overflow: "hidden", background: "radial-gradient(ellipse at 58% 44%, #24545a, #0b1b23 72%)" }}>
           <div aria-hidden="true" style={{ position: "absolute", left: 36, right: 36, bottom: 58, height: 44, background: "#17363c", transform: "skewX(-22deg)", borderTop: "3px solid " + colors.aqua }} />
-          <div aria-hidden="true" style={{ position: "absolute", left: 155, bottom: 102, width: 64, height: 124, borderRadius: 32, background: colors.ink, transform: "rotate(12deg)" }} />
-          <div aria-hidden="true" style={{ position: "absolute", right: 102, bottom: 115, width: 54, height: 54, borderRadius: "50%", border: "3px solid " + colors.gold, background: "rgba(255,206,141,0.12)" }} />
+          <svg aria-hidden="true" viewBox="0 0 500 310" style={{ position: "absolute", inset: 0, width: "100%", height: "100%" }}>
+            <path d="M55 220 C120 190 160 150 220 165 S315 225 430 140" fill="none" stroke={colors.aqua} strokeWidth="8" strokeLinecap="round" strokeDasharray="1" strokeDashoffset={1 - bridge} pathLength="1" />
+            <path d="M58 245 C140 220 170 182 235 194 S330 245 438 170" fill="none" stroke={colors.gold} strokeWidth="2.5" opacity="0.58" />
+            <path d="M22 250 C115 230 168 252 245 226 S365 210 478 232" fill="none" stroke="#b8d5dc" strokeWidth="2" opacity="0.22" />
+          </svg>
+          <Capsule x={lerp(90, 355, bridge)} y={184 - Math.sin(bridge * Math.PI) * 58} scale={0.42} angle={lerp(-14, 10, bridge)} tint={colors.ink} />
+          <Signal x={425} y={139} size={60} progress={bridge} />
           <div aria-hidden="true" style={{ position: "absolute", left: 88, top: 58, width: 92, height: 5, background: colors.aqua, opacity: 0.45 }} />
         </div>
       </div>
-      <Track d="M680 520 C805 455 970 460 1100 500" progress={p} color={colors.aqua} width={5} opacity={0.42 + bridge * 0.5} />
+      <Track d="M680 520 C805 455 970 460 1100 500" progress={p} color={colors.aqua} width={22} opacity={0.12 + bridge * 0.09} />
+      <Track d="M680 520 C805 455 970 460 1100 500" progress={p} color={colors.aqua} width={8} opacity={0.62 + bridge * 0.34} />
+      <Signal x={lerp(700, 1080, bridge)} y={500 - Math.sin(bridge * Math.PI) * 52} size={72} progress={bridge} />
       <div aria-hidden="true" style={{ position: "absolute", left: 752, top: 470, width: 310, height: 72, border: "2px solid " + colors.gold, borderRadius: "50%", transform: "rotate(-8deg) scaleX(" + (0.4 + bridge * 0.6) + ")", opacity: 0.18 + bridge * 0.6 }} />
       <Wordmark x={245} y={305} size={46}>WEBSITE</Wordmark>
       <Wordmark x={1125} y={222} size={46}>WINDOWS APP</Wordmark>
@@ -526,8 +558,8 @@ function SceneTwelve({ p, frame }) {
       <Capsule x={x} y={575 - Math.sin(p * Math.PI) * 80} scale={1} tint={colors.ink} />
       <Signal x={1470} y={540} size={96} progress={p} />
       <Brand x={112} y={84} size={70} />
-      <div aria-hidden="true" style={{ position: "absolute", left: 140, top: 288, width: 150, height: 2, background: colors.mint, opacity: 0.6 * settle }} />
-      <div aria-hidden="true" style={{ position: "absolute", left: 140, top: 288, width: 8, height: 8, borderRadius: "50%", background: colors.mint, opacity: 0.75 * settle }} />
+      <div aria-hidden="true" style={{ position: "absolute", left: 140, top: 334, width: 180, height: 3, background: colors.mint, opacity: 0.7 * settle }} />
+      <div aria-hidden="true" style={{ position: "absolute", left: 140 + 180 * settle, top: 330, width: 11, height: 11, borderRadius: "50%", background: colors.mint, opacity: 0.9 * settle }} />
       <Wordmark x={145} y={246} size={50}>OPEN THE GUIDE</Wordmark>
     </>
   );

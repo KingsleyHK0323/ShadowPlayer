@@ -5,7 +5,7 @@
     { "id": "project-status", "path": "index.html", "selector": "#status", "offset": 0 },
     { "id": "route-demo", "path": "index.html", "selector": "#route-demo", "offset": -24 },
     { "id": "site-navigation", "path": "index.html", "selector": "#site-nav", "offset": 0 },
-    { "id": "app-home", "path": "app-ui/index.html", "selector": "#home-tab-overview", "offset": -72 },
+    { "id": "app-home", "path": "app-ui/index.html", "selector": "#home-tab-overview", "offset": -260 },
     { "id": "app-monitor", "path": "app-ui/monitor.html", "selector": "#session-controls", "offset": -72 },
     { "id": "app-teach", "path": "app-ui/teach.html", "selector": "#teach-title", "offset": -72 },
     { "id": "app-imitate", "path": "app-ui/imitate.html", "selector": "#imitate-title", "offset": -72 },

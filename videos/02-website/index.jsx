@@ -56,7 +56,7 @@ export default function Shot({ scene, index, frame, globalFrame, durationInFrame
   const targetY = Number.isFinite(targetYValue) ? clamp(targetYValue) : 0.5;
   const zoomRange = Array.isArray(camera.zoom) ? camera.zoom : [1.06, 1.14];
   const zoom = Math.max(1, Math.min(3.1, mix(zoomRange[0], zoomRange[1], progress)));
-  const keepCaptureTop = activeScene.id === "home-overview" || activeScene.id === "site-navigation";
+  const keepCaptureTop = activeScene.id === "home-overview" || activeScene.id === "site-navigation" || activeScene.id === "app-home";
   const cameraWidth = keepCaptureTop ? SCREEN.width - 2 * SCREEN_BORDER : SCREEN.width;
   const cameraHeight = keepCaptureTop ? SCREEN.height - 2 * SCREEN_BORDER : SCREEN.height;
   const fittedImageHeight = cameraWidth * SOURCE_HEIGHT / SOURCE_WIDTH;

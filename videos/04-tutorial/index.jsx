@@ -272,11 +272,11 @@ function AppContent({ ui, children, page = ui.page || "Home" }) {
   );
 }
 
-function Buttons({ actions = [] }) {
+function Buttons({ actions = [], actionStyle = {} }) {
   return (
     <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 16 }}>
       {actions.map((label, actionIndex) => (
-        <Action key={`${label}-${actionIndex}`} label={label} primary={actionIndex === 0} />
+        <Action key={`${label}-${actionIndex}`} label={label} primary={actionIndex === 0} style={actionStyle} />
       ))}
     </div>
   );
@@ -291,7 +291,7 @@ function MainContent({ scene, frame, durationInFrames, fps }) {
       : item)
     : items;
   const actions = ui.actions || [];
-  const itemList = <ItemList items={displayItems} checks={ui.layout === "workspace" || ui.layout === "preferences"} stacked={ui.layout === "teach-start"} />;
+  const itemList = <ItemList items={displayItems} checks={ui.layout === "workspace" || ui.layout === "preferences"} stacked={ui.layout === "teach-start" || ui.layout === "monitor-stop"} />;
   const actionRow = <Buttons actions={actions} />;
 
   if (["release", "release-tag"].includes(ui.layout)) {
@@ -399,9 +399,9 @@ function MainContent({ scene, frame, durationInFrames, fps }) {
       <AppContent ui={ui} page="Settings">
         <div style={{ height: "100%", display: "grid", gridTemplateColumns: "1fr 0.9fr", gap: 20, alignItems: "center" }}>
           <ItemList items={items} />
-          <div style={{ minWidth: 0, display: "flex", flexDirection: "column", gap: 16 }}>
+          <div style={{ minWidth: 0, display: "flex", flexDirection: "column", gap: 20 }}>
             <Tile label="If missing or mismatched" detail="Stop and report before relying on this copy" tone="gold" />
-            {actionRow}
+            <Buttons actions={actions} actionStyle={{ lineHeight: 1.24, minHeight: 108 }} />
           </div>
         </div>
       </AppContent>

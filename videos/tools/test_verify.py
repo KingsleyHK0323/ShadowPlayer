@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from verify import VerificationError, _check_vtt, _safe_failure
+from verify import VerificationError, _check_vtt, _event_failure_details, _event_summary, _safe_failure
 
 
 class WebVttChecks(unittest.TestCase):
@@ -113,6 +113,73 @@ class WebVttChecks(unittest.TestCase):
             self.assertNotIn("/private/user", safe)
             self.assertNotIn("raw instruction", safe)
             self.assertNotIn("run arbitrary command", safe)
+
+
+class EventDiagnosticChecks(unittest.TestCase):
+    def test_summary_is_bounded_to_three_events_and_maps_zero_based_scenes(self) -> None:
+        scenes = [
+            {"from": 0, "durationInFrames": 60},
+            {"from": 60, "durationInFrames": 120},
+            {"from": 180, "durationInFrames": 120},
+            {"from": 300, "durationInFrames": 60},
+        ]
+        events = [
+            {"start": 0.5, "end": 1.5, "duration": 1.0},
+            {"start": 2.0, "end": 3.0, "duration": 1.0},
+            {"start": 3.5, "end": 4.0, "duration": 0.5},
+            {"start": 5.25, "end": 5.75, "duration": 0.5},
+        ]
+        summary = _event_summary(events, scenes, 6.0)
+        self.assertEqual(
+            summary,
+            "events=4; first=start,end,duration s [0.500,1.500,1.000;2.000,3.000,1.000;3.500,4.000,0.500]; scenes0=[0,1,2,3]",
+        )
+
+    def test_numeric_details_survive_safe_failure_without_untrusted_fields(self) -> None:
+        scenes = [{"from": 0, "durationInFrames": 300}]
+        event = {
+            "start": 0.5,
+            "end": 6.0,
+            "duration": 5.5,
+            "filename": "private-user-film.mp4",
+            "log": "2026-12-21 Bearer confidential-value",
+        }
+        summary = _event_summary([event], scenes, 10.0)
+        failure = _safe_failure(VerificationError(f"Freeze of at least 5s detected; {summary}"))
+        self.assertIn("events=1", failure)
+        self.assertIn("0.500,6.000,5.500", failure)
+        self.assertIn("scenes0=[0]", failure)
+        self.assertNotIn("private-user-film", failure)
+        self.assertNotIn("2026-12-21", failure)
+        self.assertNotIn("confidential-value", failure)
+
+    def test_nonfinite_and_malformed_event_measurements_are_rejected(self) -> None:
+        scenes = [{"from": 0, "durationInFrames": 300}]
+        for field in ("start", "end", "duration"):
+            for invalid in (float("nan"), float("inf"), float("-inf"), True, "0.5"):
+                with self.subTest(field=field, invalid=repr(invalid)):
+                    event = {"start": 0.0, "end": 1.0, "duration": 1.0}
+                    event[field] = invalid
+                    with self.assertRaises(VerificationError):
+                        _event_summary([event], scenes, 10.0)
+        self.assertEqual(
+            _event_failure_details([{"start": float("nan"), "end": 1.0, "duration": 1.0}], scenes, 10.0),
+            "events=1; numeric details unavailable",
+        )
+        with self.assertRaises(VerificationError):
+            _event_summary([], scenes, float("nan"))
+        with self.assertRaises(VerificationError):
+            _event_summary([], scenes, 10.0, 0)
+        for event in (
+            {"start": -0.1, "end": 1.0, "duration": 1.1},
+            {"start": 2.0, "end": 1.0, "duration": 1.0},
+            {"start": 0.0, "end": 1.0, "duration": 0.0},
+            {"start": 0.0, "end": 11.0, "duration": 11.0},
+            {"start": 0.0, "end": 5.0, "duration": 0.5},
+        ):
+            with self.subTest(event=event):
+                with self.assertRaises(VerificationError):
+                    _event_summary([event], scenes, 10.0)
 
 
 if __name__ == "__main__":

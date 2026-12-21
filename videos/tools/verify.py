@@ -588,6 +588,92 @@ def _detect_events(path: Path, stream_kind: str, filter_name: str, expression: s
     return events
 
 
+def _event_summary(events: object, scenes: object, media_duration: object, fps: object = FPS) -> str:
+    """Return a bounded numeric summary without copying tool logs or identifiers."""
+    if not isinstance(events, list):
+        raise VerificationError("Event diagnostic data is invalid")
+    if isinstance(fps, bool) or not isinstance(fps, int) or fps <= 0:
+        raise VerificationError("Event diagnostic frame rate is invalid")
+    if isinstance(media_duration, bool) or not isinstance(media_duration, (int, float)):
+        raise VerificationError("Event diagnostic duration is invalid")
+    try:
+        duration_limit = float(media_duration)
+    except (OverflowError, ValueError):
+        raise VerificationError("Event diagnostic duration is invalid") from None
+    if not math.isfinite(duration_limit) or not 0 < duration_limit <= 86400:
+        raise VerificationError("Event diagnostic duration is invalid")
+    if not isinstance(scenes, list) or len(scenes) > MAX_SCENES:
+        raise VerificationError("Event diagnostic scene data is invalid")
+
+    scene_ranges: list[tuple[int, int]] = []
+    for scene in scenes:
+        if not isinstance(scene, dict):
+            raise VerificationError("Event diagnostic scene data is invalid")
+        start_frame = scene.get("from")
+        frame_count = scene.get("durationInFrames")
+        if (
+            isinstance(start_frame, bool)
+            or not isinstance(start_frame, int)
+            or start_frame < 0
+            or isinstance(frame_count, bool)
+            or not isinstance(frame_count, int)
+            or frame_count <= 0
+        ):
+            raise VerificationError("Event diagnostic scene data is invalid")
+        scene_ranges.append((start_frame, start_frame + frame_count))
+
+    first_events: list[tuple[float, float, float]] = []
+    scene_indices: set[int] = set()
+    for index, event in enumerate(events):
+        if not isinstance(event, dict):
+            raise VerificationError("Event diagnostic measurement is invalid")
+        values: list[float] = []
+        for key in ("start", "end", "duration"):
+            value = event.get(key)
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise VerificationError("Event diagnostic measurement is invalid")
+            try:
+                number = float(value)
+            except (OverflowError, ValueError):
+                raise VerificationError("Event diagnostic measurement is invalid") from None
+            if not math.isfinite(number):
+                raise VerificationError("Event diagnostic measurement is invalid")
+            values.append(number)
+        start, end, length = values
+        if (
+            start < 0
+            or end <= start
+            or length <= 0
+            or end > duration_limit + (1.0 / fps)
+            or not math.isclose(end - start, length, rel_tol=0.0, abs_tol=0.01)
+        ):
+            raise VerificationError("Event diagnostic measurement is invalid")
+        if index < 3:
+            first_events.append((start, end, length))
+        start_frame = max(0, math.floor(start * fps))
+        end_frame = max(start_frame + 1, math.ceil(end * fps))
+        for scene_index, (scene_start, scene_end) in enumerate(scene_ranges):
+            if start_frame < scene_end and end_frame > scene_start:
+                scene_indices.add(scene_index)
+
+    samples = ";".join(f"{start:.3f},{end:.3f},{length:.3f}" for start, end, length in first_events)
+    scene_values = sorted(scene_indices)
+    shown_scenes = ",".join(str(index) for index in scene_values[:12])
+    if len(scene_values) > 12:
+        shown_scenes += f",+{len(scene_values) - 12}"
+    if not samples:
+        samples = "none"
+    return f"events={len(events)}; first=start,end,duration s [{samples}]; scenes0=[{shown_scenes}]"
+
+
+def _event_failure_details(events: object, scenes: object, media_duration: object) -> str:
+    count = len(events) if isinstance(events, list) else 0
+    try:
+        return _event_summary(events, scenes, media_duration)
+    except VerificationError:
+        return f"events={count}; numeric details unavailable"
+
+
 def _integrated_lufs(path: Path, timeout: float) -> float:
     result = _run(
         ["ffmpeg", "-hide_banner", "-nostats", "-v", "info", "-i", str(path), "-map", "0:a:0", "-af", "ebur128=framelog=verbose", "-vn", "-f", "null", "-"],
@@ -972,10 +1058,12 @@ def _verify_slug(slug: str, out_root: Path) -> dict[str, object]:
         media_duration = float(media_metrics["duration"])
         black = _detect_events(media_path, "video", "blackdetect", f"blackdetect=d={BLACK_MIN_SECONDS}:pix_th={BLACK_PIX_THRESHOLD}:pic_th={BLACK_PICTURE_THRESHOLD}", timeout, media_duration)
         if black:
-            raise VerificationError(f"Sustained near-black frames detected in {media_path.name}")
+            details = _event_failure_details(black, timeline["scenes"], media_duration)
+            raise VerificationError(f"Sustained near-black frames detected; {details}")
         freeze = _detect_events(media_path, "video", "freezedetect", f"freezedetect=n=-60dB:d={FREEZE_MIN_SECONDS}", timeout, media_duration)
         if freeze:
-            raise VerificationError(f"Freeze of at least {FREEZE_MIN_SECONDS:g}s detected in {media_path.name}")
+            details = _event_failure_details(freeze, timeline["scenes"], media_duration)
+            raise VerificationError(f"Freeze of at least {FREEZE_MIN_SECONDS:g}s detected; {details}")
         event_checks[media_label] = {
             "black": {"thresholdSeconds": BLACK_MIN_SECONDS, "events": black},
             "freeze": {"thresholdSeconds": FREEZE_MIN_SECONDS, "events": freeze},
@@ -984,7 +1072,8 @@ def _verify_slug(slug: str, out_root: Path) -> dict[str, object]:
     if slug != "05-hero":
         silence = _detect_events(mp4, "audio", "silencedetect", f"silencedetect=noise={SILENCE_DB}dB:d={SILENCE_MIN_SECONDS}", timeout, expected_duration)
         if silence:
-            raise VerificationError(f"Sustained silence of at least {SILENCE_MIN_SECONDS:g}s detected in {basename}.mp4")
+            details = _event_failure_details(silence, timeline["scenes"], expected_duration)
+            raise VerificationError(f"Sustained silence of at least {SILENCE_MIN_SECONDS:g}s detected; {details}")
         outputs["silenceEvents"] = {"noiseDb": SILENCE_DB, "thresholdSeconds": SILENCE_MIN_SECONDS, "events": silence}
         lufs = _integrated_lufs(mp4, timeout)
         if not -16.0 <= lufs <= -14.0:
