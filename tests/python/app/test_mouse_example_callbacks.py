@@ -625,7 +625,12 @@ class MouseExampleCallbackTests(unittest.TestCase):
     def test_unconfirmed_strength_survives_continuous_frame_change_and_binds_new_frame(self):
         fixture = self._fixture(scope_mode="selected_window")
         fixture.strength_var.set(45)
+        first_frame = fixture.state["frame"]
         next_frame = Image.new("RGB", (80, 60), "green")
+        next_frame.putdata([
+            (20, 35, 60) if (x // 8 + y // 8) % 2 else (240, 210, 150)
+            for y in range(60) for x in range(80)
+        ])
         self.addCleanup(next_frame.close)
         fixture.state["frame"] = next_frame
         fixture.state["visual_frame_id"] = 2
@@ -637,15 +642,20 @@ class MouseExampleCallbackTests(unittest.TestCase):
         self.assertEqual(len(fixture.project.examples), 0)
 
         calls = []
+        captured_frames = []
         original_capture = fixture.project.capture_aligned
 
         def capture_spy(frame, **values):
             calls.append(dict(values))
+            captured_frames.append(frame)
             return original_capture(frame, **values)
 
         fixture.project.capture_aligned = capture_spy
         fixture.commands["Record strength"]()
         self.assertEqual(len(fixture.project.examples), 1)
+        self.assertEqual(len(captured_frames), 1)
+        self.assertIs(captured_frames[0], next_frame)
+        self.assertIsNot(captured_frames[0], first_frame)
         self.assertEqual((fixture.project.examples[0].action,
                           fixture.project.examples[0].input_source), (0.45, "mouse"))
         self.assertEqual(calls[0]["frame_id"], 2)
@@ -653,6 +663,31 @@ class MouseExampleCallbackTests(unittest.TestCase):
         self.assertEqual(calls[0]["mouse_strength_percent"], 45)
         self.assertNotIn("mouse_action", calls[0])
         self.assertEqual(fixture.strength_var.get(), 0)
+
+    def test_low_contrast_frame_rejects_strength_and_resets_unconfirmed_value(self):
+        fixture = self._fixture(scope_mode="selected_window")
+        fixture.strength_var.set(45)
+        low_contrast_frame = Image.new("RGB", (80, 60), "green")
+        self.addCleanup(low_contrast_frame.close)
+        fixture.state["frame"] = low_contrast_frame
+        fixture.state["visual_frame_id"] = 2
+        fixture.state["visual_frame_captured_at_ms"] = 20
+        fixture.clock[0] = 1.020
+        self.assertTrue(fixture.state["bind_visual_alignment_frame"]())
+        fixture.state["update_mouse_record_controls"]()
+
+        fixture.commands["Record strength"]()
+
+        self.assertEqual(fixture.project.examples, ())
+        messages = [call.args[0] for call in fixture.state["status"].set.call_args_list
+                    if call.args]
+        self.assertIn(
+            "No visual example was recorded; the existing rows were kept. "
+            "The selected region contains too little visual information",
+            messages,
+        )
+        self.assertEqual(fixture.strength_var.get(), 0)
+        self.assertEqual(fixture.strength_scale.get(), 0)
 
     def test_strength_requires_mouse_consent_current_scope_and_non_one_shot_retry(self):
         for invalid in ("keyboard", "revoked", "stale", "stale-one-shot"):
