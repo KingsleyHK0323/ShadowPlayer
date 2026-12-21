@@ -625,19 +625,55 @@ function MainContent({ scene, frame, durationInFrames, fps }) {
   }
 
   if (ui.layout === "finish") {
+    const finishDuration = Math.max(1, Number.isFinite(durationInFrames) ? durationInFrames : 1);
+    const finishFrame = Number.isFinite(frame) ? frame : 0;
+    const finishProgress = clamp(finishFrame / finishDuration);
+    const closeProgress = ease(clamp((finishProgress - 0.4) / 0.28));
+    const zipProgress = ease(clamp((finishProgress - 0.68) / 0.24));
+    const closePress = clamp(1 - Math.abs(finishFrame - finishDuration * 0.38) / Math.max(5, (Number.isFinite(fps) ? fps : 60) * 0.16));
+    const zipItem = items.find((item) => item && typeof item === "object" && item.label === "Exported learning ZIP");
+    const appItems = items.filter((item) => item !== zipItem);
+
     return (
-      <WindowFrame ui={ui}>
-        <div style={{ height: "100%", display: "grid", gridTemplateColumns: "1fr 0.85fr", gap: 24, alignItems: "center" }}>
-          <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
-            <Title>{ui.heading}</Title>
-            {items.map((item) => <Tile key={item.label} label={item.label} detail={item.detail} />)}
+      <div style={{ position: "relative", width: "100%", height: "100%", overflow: "visible" }}>
+        {finishProgress < 0.68 ? (
+          <div style={{ position: "absolute", inset: 0, zIndex: 0, transform: `translateY(${-22 * closeProgress}px)`, opacity: 1 - closeProgress }}>
+            <WindowFrame ui={ui}>
+              <div style={{ height: "100%", display: "grid", gridTemplateColumns: "1fr 0.85fr", gap: 24, alignItems: "center" }}>
+                <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
+                  <Title>{ui.heading}</Title>
+                  {appItems.map((item) => <Tile key={item.label} label={item.label} detail={item.detail} />)}
+                </div>
+                <div style={{ display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 22 }}>
+                  <Action
+                    label="Close app"
+                    primary
+                    style={{
+                      borderColor: closePress > 0.1 ? colors.mint : colors.aqua,
+                      background: closePress > 0.1 ? colors.mint : colors.aqua,
+                      boxShadow: closePress > 0.1 ? `0 0 0 8px ${colors.gold}` : "none",
+                    }}
+                  />
+                </div>
+              </div>
+              <Brand x={1450} y={8} size={60} />
+            </WindowFrame>
           </div>
-          <div style={{ display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 22 }}>
-            <Action label="Close app" primary />
+        ) : null}
+        {zipItem ? (
+          <div
+            style={{
+              position: "absolute",
+              zIndex: 1,
+              left: 1010 - 500 * zipProgress,
+              top: 390 - 140 * zipProgress,
+              width: 520,
+            }}
+          >
+            <Tile label={zipItem.label} detail={zipItem.detail} selected tone="mint" style={{ minHeight: 160 }} />
           </div>
-        </div>
-        <Brand x={1450} y={8} size={60} />
-      </WindowFrame>
+        ) : null}
+      </div>
     );
   }
 
@@ -766,20 +802,29 @@ export default function Shot({ scene, index, frame, globalFrame, durationInFrame
   const pointerProgress = ease(clamp((localFrame - 5) / Math.max(1, Math.min(safeDuration * 0.58, safeFps * 2.1))));
   const globalProgress = clamp((Number.isFinite(globalFrame) ? globalFrame : 0) / Math.max(1, (Number.isFinite(totalFrames) ? totalFrames : 1) - 1));
   const ui = scene?.ui || {};
-  const target = Array.isArray(ui.focus) ? ui.focus : [0.7, 0.6];
-  const targetX = PANEL.left + 140 + clamp(target[0]) * (PANEL.width - 280);
-  const targetY = PANEL.top + 130 + clamp(target[1]) * (PANEL.height - 205);
+  const finishProgress = ui.layout === "finish" ? clamp(localFrame / safeDuration) : 0;
+  const finishZipProgress = ui.layout === "finish" ? ease(clamp((finishProgress - 0.68) / 0.24)) : 0;
+  const finishFollow = ui.layout === "finish" ? ease(clamp((finishProgress - 0.54) / 0.14)) : 0;
+  const target = ui.layout === "finish" ? [0.826, 0.5266] : (Array.isArray(ui.focus) ? ui.focus : [0.7, 0.6]);
+  const finishButtonX = PANEL.left + 140 + clamp(target[0]) * (PANEL.width - 280);
+  const targetX = ui.layout === "finish"
+    ? finishButtonX + (PANEL.left + 1010 + 32 - finishButtonX) * finishFollow - 500 * finishZipProgress
+    : finishButtonX;
+  const finishButtonY = PANEL.top + 130 + clamp(target[1]) * (PANEL.height - 205);
+  const targetY = ui.layout === "finish"
+    ? finishButtonY + (PANEL.top + 390 - 26 - finishButtonY) * finishFollow - 140 * finishZipProgress
+    : finishButtonY;
   const startX = PANEL.left + 180;
   const startY = PANEL.top + PANEL.height - 90;
   const cursorX = startX + (targetX - startX) * pointerProgress + Math.sin(localFrame / safeFps * 1.35) * 2.2;
   const cursorY = startY + (targetY - startY) * pointerProgress + Math.cos(localFrame / safeFps * 1.1) * 1.8;
-  const pressAt = safeDuration * 0.58;
+  const pressAt = safeDuration * (ui.layout === "finish" ? 0.38 : 0.58);
   const press = ui.gesture === "click" ? clamp(1 - Math.abs(localFrame - pressAt) / Math.max(5, safeFps * 0.16)) : 0;
   const activeChapter = chapterFor(scenes || [], index);
   const sceneNumber = String(index + 1).padStart(2, "0");
   const sceneCount = String((scenes || []).length || 32).padStart(2, "0");
   const panelDrift = Math.sin((Number.isFinite(globalFrame) ? globalFrame : 0) / safeFps / 8) * 2;
-  const hidePointer = ui.gesture === "keys";
+  const hidePointer = ui.gesture === "keys" || (ui.layout === "finish" && finishProgress >= 0.98);
 
   return (
     <div
