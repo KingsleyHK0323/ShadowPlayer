@@ -87,6 +87,11 @@ For Ollama local, general signal review and scope reading reject replies with `r
 
 These Snapshot v1.0.1 changes do not establish live Ollama behavior, physical controller compatibility or full real-user acceptance. <!-- OpenAI-Codex_Source_Code_05 -->
 
+#### Unreleased follow-up candidate checks
+
+Follow-up candidates after the published Snapshot v1.0.1 include synthetic teaching checks that distinguish an unobserved source from a normal input release and an observed neutral 0.0. The mapping fixture uses 15 physical input-method labels for 14 explicit settings, with mouse and touchpad sharing the pointer setting. Other candidate tests cover a bounded first-party Practice dry start separate from training and evaluation starts, selected-frame scene checks for numeric conflicts, masks and source invalidation, and fixed v5/v8 learning-package plus v6/v7/v8 visual-package compatibility fixtures. These are unreleased candidate checks only. No test result or real-device, real-game, live-AI or full human acceptance is claimed.
+<!-- OpenAI-Codex_EvidenceDocs -->
+
 #### Game Monitor — keyboard teaching
 
 1. In Game Monitor, select an authorized region and confirm its teaching label. Choose and enable **Keyboard**, grant consent for this teaching session, and choose **Start teaching**. Then choose **Focus preview**. Focusing a clipped preview scrolls it into view. If the image is larger than the viewport, its top-left corner takes priority. Focusing alone does not record or send input.

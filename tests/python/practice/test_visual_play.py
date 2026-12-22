@@ -1373,11 +1373,145 @@ class TeachLabelEvidenceTests(unittest.TestCase):
                     (devices.SOURCE_TOUCHSCREEN,), directions, present, 0, True))
         source = devices.SOURCE_TOUCHSCREEN
         idle = play._selected_continuous_values((), (source,), (), active=True, has_control=True)
-        self.assertEqual(idle, ((source, 0.0),))
+        self.assertEqual(idle, ())
         self.assertEqual(play._teach_sample_label(
             aligned, 0.0, (source,), (), 0, True, 0), (0.0, "manual_pointer"))
         self.assertEqual(play._selected_continuous_values(
             (), (source,), (source,), active=True, has_control=True), ())
+
+    def test_unobserved_pointer_does_not_become_controller_neutral(self):
+        source = "Game controller"
+
+        class FakeWinMM:
+            def joy_get_num_devs(self):
+                return 1
+
+            def joy_get_pos_ex(self, slot):
+                return (devices.JoystickReading((32767,) * 6, 0)
+                        if slot == 0 else None)
+
+        session = devices.InputDeviceSession(
+            joystick_backend=devices.WinMMJoystickBackend(FakeWinMM()),
+        )
+        session.configure(
+            {source, devices.SOURCE_TOUCHSCREEN},
+            {source: devices.JoystickBinding(
+                source, axis="X", left_button=None, right_button=None, use_pov=False,
+            )},
+        )
+        control = session.poll(focused=True)
+        values = play._selected_continuous_values(
+            session.last_control_values, session.enabled_sources,
+            session.unavailable_sources, active=session.active,
+            has_control=control is not None,
+        )
+        self.assertEqual(values, ((source, 0.0),))
+        sources, active = play._control_contributor_sources(values)
+        directions, present = play._continuous_input_evidence(values)
+        aligned = SimpleNamespace(action=0, ambiguous_short_press_interval_skipped=False)
+        self.assertEqual(
+            play._teach_sample_label(
+                aligned, control, sources, active, directions, present, 0,
+            ),
+            (0.0, "manual_game_controller"),
+        )
+        session.stop()
+
+    def test_pointer_zero_label_requires_observation_or_normal_release(self):
+        source = devices.SOURCE_TOUCHSCREEN
+
+        class InertWinMM:
+            def joy_get_num_devs(self):
+                return 0
+
+        session = devices.InputDeviceSession(
+            joystick_backend=devices.WinMMJoystickBackend(InertWinMM()),
+        )
+        session.configure({source})
+        self.assertEqual(
+            session.poll(focused=True, paddle_x=240, canvas_width=480), 0.0,
+        )
+        aligned = SimpleNamespace(action=0, ambiguous_short_press_interval_skipped=False)
+
+        values = play._selected_continuous_values(
+            session.last_control_values, session.enabled_sources,
+            session.unavailable_sources, active=session.active, has_control=True,
+        )
+        directions, present = play._continuous_input_evidence(values)
+        sources, active = play._control_contributor_sources(values)
+        self.assertEqual(values, ())
+        self.assertFalse(present)
+        self.assertIsNone(play._teach_sample_label(
+            aligned, session.last_control_value, sources, active,
+            directions, present, 0,
+        ))
+
+        session.receive_pointer(
+            devices.PointerInput("touch", 7, 240, 80, True, phase="down")
+        )
+        session.receive_pointer(
+            devices.PointerInput("touch", 7, 240, 80, False, phase="up")
+        )
+        self.assertEqual(session.last_control_values, ())
+        self.assertEqual(session.last_control_sources, frozenset())
+        release_values = session.consume_teach_pointer_release_values()
+        values = play._selected_continuous_values(
+            session.last_control_values + release_values, session.enabled_sources,
+            session.unavailable_sources, active=session.active,
+            has_control=session.last_control_value is not None,
+        )
+        directions, present = play._continuous_input_evidence(values)
+        sources, active = play._control_contributor_sources(values)
+        self.assertEqual(values, ((source, 0.0),))
+        self.assertTrue(present)
+        self.assertEqual(play._teach_sample_label(
+            aligned, session.last_control_value, sources, active,
+            directions, present, 0,
+        ), (0.0, "manual_pointer"))
+        self.assertEqual(session.consume_teach_pointer_release_values(), ())
+        session.stop()
+
+    def test_teach_records_one_shot_pointer_release_separately(self):
+        from unittest.mock import patch
+
+        source = devices.SOURCE_TOUCHSCREEN
+        session = devices.InputDeviceSession()
+        session.configure({source})
+        session.poll(focused=True, paddle_x=240, canvas_width=480)
+        with patch.object(devices.time, "monotonic", return_value=5.0):
+            session.receive_pointer(
+                devices.PointerInput("touch", 7, 240, 80, True, phase="down")
+            )
+            session.receive_pointer(
+                devices.PointerInput("touch", 7, 240, 80, False, phase="up")
+            )
+        self.assertEqual(session.last_control_values, ())
+        history = devices.TimedControlHistory()
+        with patch.object(devices.time, "monotonic", return_value=5.01):
+            directions, present = play._record_teach_input_evidence(
+                history, session, 5.01, 0.0, (), (), has_control=True,
+            )
+        self.assertEqual((directions, present), (0, True))
+        sample = history.at_snapshot(5.01)
+        self.assertEqual(sample, (0.0, frozenset((source,)), frozenset()))
+        aligned = SimpleNamespace(action=0, ambiguous_short_press_interval_skipped=False)
+        self.assertEqual(
+            play._teach_sample_label(
+                aligned, sample[0], sample[1], sample[2], directions, present, 0,
+            ),
+            (0.0, "manual_pointer"),
+        )
+
+        with patch.object(devices.time, "monotonic", return_value=5.02):
+            directions, present = play._record_teach_input_evidence(
+                history, session, 5.02, 0.0, (), (), has_control=True,
+            )
+        self.assertEqual((directions, present), (0, False))
+        self.assertEqual(history.at_snapshot(5.02), (0.0, frozenset(), frozenset()))
+        self.assertIsNone(play._teach_sample_label(
+            aligned, 0.0, (), (), directions, present, 0,
+        ))
+        session.stop()
 
     def test_joystick_conflict_survives_interval_return_to_neutral(self):
         source = "Game controller"
@@ -1559,3 +1693,4 @@ class TeachLabelEvidenceTests(unittest.TestCase):
 if __name__ == "__main__":
     unittest.main()
 # Layout: OpenAI-Codex_layout_architect
+# Signature: OpenAI-Codex_Observed41

@@ -39,6 +39,7 @@ SUPPORTED_SOURCES = (
 JOYSTICK_AXES = ("X", "Y", "Z", "R", "U", "V")
 MAX_WINMM_SLOTS = 16
 POV_CENTERED = 0xFFFF
+_TEACH_POINTER_RELEASE_MAX_AGE = 0.1
 
 WM_POINTERUPDATE = 0x0245
 WM_POINTERDOWN = 0x0246
@@ -976,6 +977,7 @@ class InputDeviceSession:
         self.joystick_backend = joystick_backend or WinMMJoystickBackend()
         self.pointer_bridge = pointer_bridge
         self.pointers = PointerAccumulator()
+        self._teach_pointer_release: tuple[str, float] | None = None
         self.active = False
         self.status: dict[str, str] = {}
         self.unavailable_sources: frozenset[str] = frozenset()
@@ -1029,11 +1031,25 @@ class InputDeviceSession:
     def receive_pointer(self, event: PointerInput):
         if _POINTER_SOURCE_NAMES[event.source] not in self.enabled_sources or not self.active:
             return
+        source_name = _POINTER_SOURCE_NAMES[event.source]
+        previous_pointer = self.pointers._pointers.get((event.source, event.pointer_id))
+        had_matching_contact = bool(
+            previous_pointer is not None and previous_pointer.contact
+        )
+        self._teach_pointer_release = None
         if event.source != "mouse":
             # Do not count a legacy mouse event promoted from the same native pointer twice.
             self.pointers.clear_source("mouse")
         self.pointers.update(event)
-        self._last_native_pointer_at = time.monotonic()
+        still_active = any(
+            _POINTER_SOURCE_NAMES[pointer.source] == source_name
+            for pointer in self.pointers._pointers.values()
+        )
+        event_at = time.monotonic()
+        if (event.phase == "up" and not event.contact and had_matching_contact
+                and not still_active):
+            self._teach_pointer_release = (source_name, event_at)
+        self._last_native_pointer_at = event_at
         self._refresh_pointer_snapshot(self._last_native_pointer_at)
 
     def record_shared_pointer(self, x: float, y: float):
@@ -1042,12 +1058,31 @@ class InputDeviceSession:
         # WM_POINTER may be promoted to legacy mouse motion; prefer its typed event.
         if time.monotonic() - self._last_native_pointer_at < 0.35:
             return
+        self._teach_pointer_release = None
         self.pointers.update(PointerInput("mouse", 0, float(x), float(y), True))
         self._refresh_pointer_snapshot(time.monotonic())
 
     def clear_pointer(self):
         self.pointers.clear()
+        self._teach_pointer_release = None
         self.last_pointer_conflict = False
+
+    def consume_teach_pointer_release_values(self, at=None):
+        """Consume one fresh normal pointer release for Teach evidence only."""
+        release = self._teach_pointer_release
+        self._teach_pointer_release = None
+        if release is None or not self.active:
+            return ()
+        source, released_at = release
+        now = time.monotonic()
+        evidence_at = now if at is None else _finite_number(at, "Teach pointer release time")
+        if (now < released_at or evidence_at < released_at or evidence_at > now
+                or now - released_at > _TEACH_POINTER_RELEASE_MAX_AGE
+                or evidence_at - released_at > _TEACH_POINTER_RELEASE_MAX_AGE
+                or source not in self.enabled_sources
+                or source in self._pointer_unavailable_sources):
+            return ()
+        return ((source, 0.0),)
 
     def poll(self, *, focused: bool, canvas_handle: int | None = None,
              paddle_x: float = 0.0, canvas_width: float = 1.0):
@@ -1056,6 +1091,7 @@ class InputDeviceSession:
             return None
         contributors = []
         controller_values = []
+        previous_controller_values = self._last_controller_values
         joystick_components = []
         self.last_control_sources = frozenset()
         self.last_control_values = ()
@@ -1096,7 +1132,13 @@ class InputDeviceSession:
                 self.status[source] = f"{slot_state} · WinMM slot {binding.slot}"
                 slot_labels[binding.slot] = slot_state
                 reading = readings.get(binding.slot)
-                if reading is not None:
+                has_mapping = (
+                    binding.axis is not None
+                    or binding.left_button is not None
+                    or binding.right_button is not None
+                    or binding.use_pov
+                )
+                if reading is not None and has_mapping:
                     components = _joystick_reading_components(binding, reading)
                     joystick_components.extend(components)
                     value = combine_controls(components)
@@ -1105,6 +1147,10 @@ class InputDeviceSession:
                     controller_values.append((source, value))
                 else:
                     unavailable_sources.add(source)
+                    if reading is not None:
+                        self.status[source] = (
+                            f"unavailable (no controls mapped) · WinMM slot {binding.slot}"
+                        )
             self.unavailable_sources = self.unavailable_sources.union(unavailable_sources)
             for slot, state in slot_labels.items():
                 if state != "connected":
@@ -1128,7 +1174,10 @@ class InputDeviceSession:
             )
         self.last_control_values = tuple(contributors)
         self.last_control_sources = frozenset(source for source, _value in contributors)
-        self._last_controller_values = tuple(controller_values)
+        current_controller_values = tuple(controller_values)
+        if current_controller_values != previous_controller_values:
+            self._teach_pointer_release = None
+        self._last_controller_values = current_controller_values
         if not joystick_sources and not self.enabled_sources.intersection(
                 (SOURCE_SHARED_POINTER, SOURCE_TOUCHSCREEN, SOURCE_STYLUS)):
             self.last_control_at = time.monotonic()
@@ -1151,7 +1200,9 @@ class InputDeviceSession:
             (_POINTER_SOURCE_NAMES[source], value)
             for source, value in pointer_controls.items()
         )
-        self.last_control_values = self._last_controller_values + pointer_values
+        self.last_control_values = (
+            self._last_controller_values + pointer_values
+        )
         self.last_control_sources = frozenset(
             source for source, _value in self.last_control_values
         )
@@ -1177,6 +1228,7 @@ class InputDeviceSession:
             except (OSError, RuntimeError, AttributeError):
                 cleanup_pending = True
         self.pointers.clear()
+        self._teach_pointer_release = None
         self.active = False
         self.last_control_sources = frozenset()
         self.last_control_values = ()
@@ -1198,3 +1250,4 @@ class InputDeviceSession:
 
 
 # Signature: OpenAI-Codex
+# Signature: OpenAI-Codex_Observed41

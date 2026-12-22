@@ -7,6 +7,7 @@ settings paths, and provider transports with fail-closed test doubles.
 OpenAI-Codex
 OpenAI-Codex_SourceCode02
 OpenAI-Codex_SourceCode04
+OpenAI-Codex_SourceCode01
 """
 
 from __future__ import annotations
@@ -964,11 +965,50 @@ def _verify_native_practice_capture(tk, scope_preview, practice_host, practice_t
     images = []
     stop_requested = False
     process_exited = False
+    capture_attempts = []
 
     def own(image):
         if callable(getattr(image, "close", None)):
             images.append(image)
         return image
+
+    def emit_capture_diagnostics() -> None:
+        if not capture_attempts:
+            return
+        try:
+            attempt_summary = ",".join(
+                f"{attempt['label']}={attempt['status']}"
+                for attempt in capture_attempts
+            )
+            if len(capture_attempts) < 2:
+                attempt_summary += ",masked=not-reached"
+            frame_summary = []
+            for attempt in capture_attempts:
+                frame = attempt["image"]
+                if not isinstance(frame, type(expected_frame)):
+                    continue
+                width, height = frame.size
+                mode = "RGB" if frame.mode == "RGB" else "other"
+                all_black = (
+                    frame.getextrema() == ((0, 0), (0, 0), (0, 0))
+                    if mode == "RGB" else None
+                )
+                black_text = (
+                    "true" if all_black is True
+                    else "false" if all_black is False
+                    else "not-applicable"
+                )
+                frame_summary.append(
+                    f"{attempt['label']}={width}x{height}:{mode}:all-black={black_text}"
+                )
+            print(
+                "APP_SHELL_UI_CAPTURE_DIAGNOSTIC "
+                f"attempts={attempt_summary} "
+                f"frames={','.join(frame_summary) if frame_summary else 'none'}",
+                file=sys.stderr,
+            )
+        except Exception:
+            return
 
     try:
         _check(__name__ == "__main__", stage, "DIRECT_HOSTED_INVOCATION_REQUIRED")
@@ -1057,15 +1097,26 @@ def _verify_native_practice_capture(tk, scope_preview, practice_host, practice_t
                stage, "PRACTICE_REFERENCE_PADDLE_PIXEL_MISMATCH")
 
         def capture(source, masks, rejected_code, failed_code):
+            attempt = {
+                "label": "baseline" if not capture_attempts else "masked",
+                "status": "started",
+                "image": None,
+            }
+            capture_attempts.append(attempt)
             try:
-                return own(scope_preview.capture_masked_monitor_snapshot(
+                frame = own(scope_preview.capture_masked_monitor_snapshot(
                     api, target, source, masks,
                 ))
+                attempt["status"] = "returned"
+                attempt["image"] = frame
+                return frame
             except ValueError as error:
+                attempt["status"] = "rejected"
                 raise _CheckFailure(
                     stage, rejected_code, _last_traceback_line(error.__traceback__),
                 ) from None
             except Exception as error:
+                attempt["status"] = "failed"
                 raise _CheckFailure(
                     stage, failed_code, _last_traceback_line(error.__traceback__),
                 ) from None
@@ -1196,8 +1247,10 @@ def _verify_native_practice_capture(tk, scope_preview, practice_host, practice_t
                 own(stale_capture)
         _check(stale_rejected is True, stage, "STOPPED_PRACTICE_CAPTURE_ACCEPTED")
     except _CheckFailure:
+        emit_capture_diagnostics()
         raise
     except Exception as error:
+        emit_capture_diagnostics()
         raise _CheckFailure(
             stage, "NATIVE_PRACTICE_CAPTURE_FAILED",
             _last_traceback_line(error.__traceback__),

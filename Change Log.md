@@ -13,6 +13,13 @@ No synchronized release notes are available here yet. See the [GitHub Releases p
 <!-- RELEASE-END -->
 
 - Document the proposed GitHub release metadata and Pages synchronization contract, generated release-summary regions, and manual recovery. Workflow integration remains pending review. <!-- OpenAI-Codex_SourceCode01 -->
+
+## Unreleased follow-up candidates after Snapshot v1.0.1
+
+- Add synthetic teaching coverage that separates an unobserved input source from a normal release and an observed neutral 0.0. The mapping fixture uses 15 physical input-method labels for 14 settings. Mouse and touchpad share the pointer setting.
+- Add a bounded first-party Practice dry-run case separate from training and evaluation starts, selected-frame scene checks for numeric conflicts, masks and source invalidation, and fixed v5/v8 learning-package plus v6/v7/v8 visual-package compatibility cases.
+- This describes unreleased candidate coverage. It does not report test results or claim real-device, real-game, live-AI or full human acceptance.
+<!-- Signature: OpenAI-Codex_EvidenceDocs -->
 ## 2026-12-22 — Snapshot v1.0.1 public testing package (#35)
 
 - Document per-sample undo and distinct-frame support, v8 round-status requirements for source policies after reload, and local-only historical comparison export scope.

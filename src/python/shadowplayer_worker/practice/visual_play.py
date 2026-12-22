@@ -627,15 +627,9 @@ def _supplement_source_category(sources):
 
 
 def _selected_continuous_values(values, enabled, unavailable, *, active, has_control):
-    """Include explicit idle values for available selected pointer sources."""
-    values = list(values)
-    if active and has_control:
-        present = {source for source, _value in values}
-        idle = set(enabled).intersection(
-            (SOURCE_SHARED_POINTER, SOURCE_TOUCHSCREEN, SOURCE_STYLUS)
-        ) - set(unavailable) - present
-        values.extend((source, 0.0) for source in sorted(idle))
-    return tuple(values)
+    """Keep only observed values from selected, available continuous sources."""
+    selected = set(enabled) - set(unavailable)
+    return tuple((source, value) for source, value in values if source in selected)
 
 
 def _continuous_input_evidence(source_values, *, pointer_conflict=False):
@@ -657,8 +651,11 @@ def _continuous_input_evidence(source_values, *, pointer_conflict=False):
 def _record_teach_input_evidence(timed_controls, input_session, timestamp, control,
                                  sources, active_sources, *, has_control):
     """Record bounded input evidence from one device-session snapshot."""
+    release_reader = getattr(input_session, "consume_teach_pointer_release_values", None)
+    pointer_release_values = release_reader(timestamp) if callable(release_reader) else ()
+    evidence_values = tuple(input_session.last_control_values) + tuple(pointer_release_values)
     continuous_values = _selected_continuous_values(
-        input_session.last_control_values, input_session.enabled_sources,
+        evidence_values, input_session.enabled_sources,
         input_session.unavailable_sources, active=input_session.active,
         has_control=has_control,
     )
@@ -667,8 +664,14 @@ def _record_teach_input_evidence(timed_controls, input_session, timestamp, contr
         pointer_conflict=(input_session.last_pointer_conflict
                           or getattr(input_session, "last_joystick_conflict", False)),
     )
+    teach_sources = set(sources)
+    teach_sources.update(
+        source for source, _value in pointer_release_values
+        if source in input_session.enabled_sources
+        and source not in input_session.unavailable_sources
+    )
     timed_controls.record(
-        timestamp, control, sources, active_sources=active_sources,
+        timestamp, control, teach_sources, active_sources=active_sources,
         continuous_directions=directions, continuous_present=present,
     )
     return directions, present
@@ -2263,3 +2266,5 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
 
 if __name__ == "__main__":
     main()
+
+# Signature: OpenAI-Codex_Observed41

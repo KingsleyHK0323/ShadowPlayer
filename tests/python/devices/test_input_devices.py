@@ -747,6 +747,7 @@ class InputDeviceTests(unittest.TestCase):
         self.assertEqual(session.poll(
             focused=True, canvas_handle=123, paddle_x=240, canvas_width=480,
         ), 0.0)
+        self.assertEqual(session.last_control_values, ())
         initial_revision = session.pointer_revision
         session.record_shared_pointer(360.0, 80.0)
         self.assertEqual(session.pointer_revision, initial_revision + 1)
@@ -774,7 +775,38 @@ class InputDeviceTests(unittest.TestCase):
         self.assertEqual(session.last_control_values, ())
         self.assertTrue(session.selected_sources_are_unavailable)
 
+    def test_connected_joystick_without_mapping_is_unavailable_not_neutral(self):
+        source = "Game controller"
+        api = FakeWinMM({0: devices.JoystickReading((32767,) * 6, devices.POV_CENTERED)})
+        session = devices.InputDeviceSession(
+            joystick_backend=devices.WinMMJoystickBackend(api),
+            pointer_bridge=FakeBridge(),
+        )
+        binding = devices.JoystickBinding(
+            source, axis=None, left_button=None, right_button=None, use_pov=False,
+        )
+        session.configure(
+            {source, devices.SOURCE_TOUCHSCREEN},
+            {source: binding},
+        )
+        self.assertEqual(session.poll(focused=True, paddle_x=240, canvas_width=480), 0.0)
+        self.assertEqual(session.last_control_values, ())
+        self.assertIn(source, session.unavailable_sources)
+        self.assertIn("unavailable (no controls mapped)", session.status[source])
+        self.assertFalse(session.selected_sources_are_unavailable)
+
+        session.receive_pointer(
+            devices.PointerInput("touch", 21, 240, 80, True, phase="down")
+        )
+        self.assertEqual(
+            session.last_control_values, ((devices.SOURCE_TOUCHSCREEN, 0.0),),
+        )
+        self.assertNotIn(source, session.last_control_sources)
+        session.stop()
+
     def test_pointer_contact_release_refreshes_sources_at_the_event_time(self):
+        from unittest.mock import patch
+
         api = FakeWinMM({0: devices.JoystickReading((32767,) * 6, devices.POV_CENTERED)})
         session = devices.InputDeviceSession(joystick_backend=devices.WinMMJoystickBackend(api))
         controller = devices.JoystickBinding(
@@ -785,20 +817,192 @@ class InputDeviceTests(unittest.TestCase):
             {devices.SOURCE_TOUCHSCREEN, "Game controller"},
             {"Game controller": controller},
         )
-        session.poll(focused=True, paddle_x=240, canvas_width=480)
-        down = devices.PointerInput("touch", 7, 360, 80, True, phase="down")
-        session.receive_pointer(down)
-        self.assertIn(devices.SOURCE_TOUCHSCREEN, session.last_control_sources)
-        self.assertEqual(session.last_control_value, 0.5)
-        release_revision = session.pointer_revision
-        session.receive_pointer(
-            devices.PointerInput("touch", 7, 360, 80, False, phase="up")
-        )
+        with patch.object(devices.time, "monotonic", return_value=1.0):
+            session.poll(focused=True, paddle_x=240, canvas_width=480)
+            down = devices.PointerInput("touch", 7, 360, 80, True, phase="down")
+            session.receive_pointer(down)
+            self.assertIn(devices.SOURCE_TOUCHSCREEN, session.last_control_sources)
+            self.assertEqual(session.last_control_value, 0.5)
+            release_revision = session.pointer_revision
+            session.receive_pointer(
+                devices.PointerInput("touch", 7, 360, 80, False, phase="up")
+            )
         self.assertEqual(session.pointer_revision, release_revision + 1)
-        self.assertNotIn(devices.SOURCE_TOUCHSCREEN, session.last_control_sources)
+        self.assertEqual(session.last_control_sources, frozenset(("Game controller",)))
         self.assertEqual(session.last_control_values, (("Game controller", 0.0),))
         self.assertEqual(session.last_control_value, 0.0)
         self.assertGreater(session.last_control_at, 0.0)
+        with patch.object(devices.time, "monotonic", return_value=1.01):
+            self.assertEqual(
+                session.consume_teach_pointer_release_values(1.01),
+                ((devices.SOURCE_TOUCHSCREEN, 0.0),),
+            )
+        self.assertEqual(session.consume_teach_pointer_release_values(), ())
+
+    def test_pointer_zero_requires_observation_and_normal_release_only(self):
+        from unittest.mock import patch
+
+        session = devices.InputDeviceSession(pointer_bridge=FakeBridge())
+        session.configure({
+            devices.SOURCE_SHARED_POINTER,
+            devices.SOURCE_TOUCHSCREEN,
+            devices.SOURCE_STYLUS,
+        })
+        with patch.object(devices.time, "monotonic", return_value=1.0):
+            self.assertEqual(session.poll(focused=True, paddle_x=240, canvas_width=480), 0.0)
+            self.assertEqual(session.last_control_values, ())
+            session.receive_pointer(
+                devices.PointerInput("touch", 7, 240, 80, True, phase="down")
+            )
+            self.assertEqual(session.last_control_values, ((devices.SOURCE_TOUCHSCREEN, 0.0),))
+            session.receive_pointer(
+                devices.PointerInput("touch", 7, 240, 80, False, phase="up")
+            )
+        self.assertEqual(session.last_control_values, ())
+        self.assertEqual(session.last_control_sources, frozenset())
+        with patch.object(devices.time, "monotonic", return_value=1.01):
+            session.poll(focused=True, paddle_x=240, canvas_width=480)
+            release = session.consume_teach_pointer_release_values(1.01)
+        self.assertEqual(session.last_control_values, ())
+        self.assertEqual(
+            release, ((devices.SOURCE_TOUCHSCREEN, 0.0),),
+        )
+        self.assertEqual(session.consume_teach_pointer_release_values(), ())
+
+        session.receive_pointer(
+            devices.PointerInput("touch", 8, 360, 80, True, phase="down")
+        )
+        self.assertEqual(session.last_control_values, ((devices.SOURCE_TOUCHSCREEN, 0.5),))
+        session.receive_pointer(
+            devices.PointerInput("touch", 8, 360, 80, False, phase="cancel")
+        )
+        self.assertEqual(session.last_control_values, ())
+        self.assertEqual(session.consume_teach_pointer_release_values(), ())
+
+        session.receive_pointer(
+            devices.PointerInput("pen", 9, 120, 80, True, phase="down")
+        )
+        self.assertEqual(session.last_control_values, ((devices.SOURCE_STYLUS, -0.5),))
+        session.receive_pointer(
+            devices.PointerInput("pen", 9, 120, 80, False, phase="leave")
+        )
+        self.assertEqual(session.last_control_values, ())
+        self.assertEqual(session.consume_teach_pointer_release_values(), ())
+
+        session.receive_pointer(
+            devices.PointerInput("touch", 10, 240, 80, True, phase="down")
+        )
+        session.receive_pointer(
+            devices.PointerInput("touch", 10, 240, 80, False, phase="up")
+        )
+        self.assertEqual(session.last_control_values, ((devices.SOURCE_TOUCHSCREEN, 0.0),))
+        self.assertIsNone(session.poll(focused=False))
+        self.assertEqual(session.last_control_values, ())
+        self.assertEqual(session.consume_teach_pointer_release_values(), ())
+
+        session.configure({devices.SOURCE_STYLUS})
+        session.poll(focused=True, paddle_x=240, canvas_width=480)
+        session.receive_pointer(
+            devices.PointerInput("pen", 11, 240, 80, True, phase="down")
+        )
+        session.receive_pointer(
+            devices.PointerInput("pen", 11, 240, 80, False, phase="up")
+        )
+        self.assertEqual(session.last_control_values, ((devices.SOURCE_STYLUS, 0.0),))
+        session.configure({devices.SOURCE_STYLUS})
+        self.assertEqual(session.last_control_values, ())
+        self.assertEqual(session.consume_teach_pointer_release_values(), ())
+
+    def test_teach_pointer_release_requires_matching_contact_and_expires(self):
+        from unittest.mock import patch
+
+        source = devices.SOURCE_TOUCHSCREEN
+        session = devices.InputDeviceSession(pointer_bridge=FakeBridge())
+        session.configure({source})
+        session.poll(focused=True, paddle_x=240, canvas_width=480)
+
+        with patch.object(devices.time, "monotonic", return_value=1.0):
+            session.receive_pointer(
+                devices.PointerInput("touch", 7, 240, 80, True, phase="down")
+            )
+            session.receive_pointer(
+                devices.PointerInput("touch", 8, 240, 80, False, phase="up")
+            )
+        self.assertEqual(session.consume_teach_pointer_release_values(), ())
+
+        with patch.object(devices.time, "monotonic", return_value=2.0):
+            session.receive_pointer(
+                devices.PointerInput("touch", 7, 240, 80, False, phase="up")
+            )
+        with patch.object(devices.time, "monotonic", return_value=2.01):
+            self.assertEqual(session.consume_teach_pointer_release_values(1.99), ())
+            session.receive_pointer(
+                devices.PointerInput("touch", 9, 360, 80, True, phase="down")
+            )
+            self.assertEqual(session.consume_teach_pointer_release_values(), ())
+
+        with patch.object(devices.time, "monotonic", return_value=3.0):
+            session.receive_pointer(
+                devices.PointerInput("touch", 9, 360, 80, False, phase="up")
+            )
+        with patch.object(devices.time, "monotonic", return_value=3.101):
+            self.assertEqual(session.consume_teach_pointer_release_values(), ())
+        session.stop()
+
+    def test_pointer_release_is_cleared_by_cancel_and_leave(self):
+        from unittest.mock import patch
+
+        source = devices.SOURCE_TOUCHSCREEN
+        for phase in ("cancel", "leave"):
+            with self.subTest(phase=phase):
+                session = devices.InputDeviceSession(pointer_bridge=FakeBridge())
+                session.configure({source})
+                with patch.object(devices.time, "monotonic", return_value=6.0):
+                    session.poll(focused=True, paddle_x=240, canvas_width=480)
+                    session.receive_pointer(
+                        devices.PointerInput("touch", 7, 240, 80, True, phase="down")
+                    )
+                    session.receive_pointer(
+                        devices.PointerInput("touch", 7, 240, 80, False, phase="up")
+                    )
+                    session.receive_pointer(
+                        devices.PointerInput("touch", 8, 240, 80, False, phase=phase)
+                    )
+                self.assertEqual(session.consume_teach_pointer_release_values(), ())
+                session.stop()
+
+    def test_controller_change_invalidates_pending_pointer_release(self):
+        from unittest.mock import patch
+
+        source = devices.SOURCE_TOUCHSCREEN
+        api = FakeWinMM({0: devices.JoystickReading((32767,) * 6, 0)})
+        session = devices.InputDeviceSession(
+            joystick_backend=devices.WinMMJoystickBackend(api), pointer_bridge=FakeBridge(),
+        )
+        binding = devices.JoystickBinding(
+            "Game controller", axis="X", left_button=None, right_button=None,
+            use_pov=False,
+        )
+        session.configure({source, "Game controller"}, {"Game controller": binding})
+        with patch.object(devices.time, "monotonic", return_value=4.0):
+            session.poll(focused=True, paddle_x=240, canvas_width=480)
+            session.receive_pointer(
+                devices.PointerInput("touch", 7, 240, 80, True, phase="down")
+            )
+            session.receive_pointer(
+                devices.PointerInput("touch", 7, 240, 80, False, phase="up")
+            )
+        self.assertEqual(session.last_control_sources, frozenset(("Game controller",)))
+        api.readings[0] = devices.JoystickReading((50000, 32767, 32767, 32767, 32767, 32767), 0)
+        with patch.object(devices.time, "monotonic", return_value=4.01):
+            session.poll(focused=True, paddle_x=240, canvas_width=480)
+            changed_controller_values = session.last_control_values
+        self.assertEqual(len(changed_controller_values), 1)
+        self.assertEqual(changed_controller_values[0][0], "Game controller")
+        self.assertGreater(changed_controller_values[0][1], 0.0)
+        with patch.object(devices.time, "monotonic", return_value=4.02):
+            self.assertEqual(session.consume_teach_pointer_release_values(4.02), ())
+        session.stop()
 
     def test_continuous_control_is_recorded_trained_and_round_trips_as_package_v3(self):
         timeline = HumanInputTimeline()
@@ -974,3 +1178,4 @@ class TeachControlEvidenceTests(unittest.TestCase):
 if __name__ == "__main__":
     unittest.main()
 # Layout: OpenAI-Codex_layout_architect
+# Signature: OpenAI-Codex_Observed41
