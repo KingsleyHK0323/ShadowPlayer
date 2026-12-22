@@ -1,4 +1,5 @@
 // OpenAI-Codex_NavD17
+// OpenAI-Codex_NavD18
 import { createHash } from "node:crypto";
 import { appendFile, readFile } from "node:fs/promises";
 import { chromium, firefox, webkit } from "playwright";
@@ -8,7 +9,8 @@ const BASE_URL = new URL(FIXED_BASE_URL);
 const FILM_STRINGS_URL = new URL("assets/film-strings.json?v=film44-gain12", BASE_URL);
 const HERO_WEBM_PATH = "05-hero/shadowplayer_05_hero-loop_v1.webm";
 const HERO_WEBM_URL = new URL(`videos/${HERO_WEBM_PATH}`, BASE_URL).href;
-const TOUR_MP4_URL = new URL("videos/01-tour/shadowplayer_01_project-tour_v1.mp4?v=film44-gain12", BASE_URL).href;
+const TOUR_MP4_PATH = "01-tour/shadowplayer_01_project-tour_v1.mp4";
+const TOUR_MP4_URL = new URL(`videos/${TOUR_MP4_PATH}?v=film44-gain12`, BASE_URL).href;
 // The source MP4 declares AVC High@4.2 and AAC LC.
 const TOUR_MP4_MIME = 'video/mp4; codecs="avc1.64002A, mp4a.40.2"';
 const NAVIGATION_TIMEOUT_MS = 12_000;
@@ -17,6 +19,7 @@ const NAVIGATION_PAINT_TIMEOUT_MS = 1_500;
 const SUITE_TIME_LIMIT_MS = 22 * 60 * 1_000;
 const startedAt = Date.now();
 let heroWebmVerificationPromise;
+let tourMp4VerificationPromise;
 let filmStringsDocumentPromise;
 
 if (BASE_URL.protocol !== "https:" || !BASE_URL.pathname.endsWith("/")) {
@@ -157,6 +160,48 @@ async function verifyPublishedHeroWebm() {
   return heroWebmVerificationPromise;
 }
 
+async function verifyPublishedTourMp4() {
+  if (!tourMp4VerificationPromise) {
+    tourMp4VerificationPromise = (async () => {
+      const manifest = JSON.parse(await readFile(new URL("../../videos/manifest.json", import.meta.url), "utf8"));
+      const film = Array.isArray(manifest?.videos) ? manifest.videos.find((video) => video?.id === "01-tour") : null;
+      const record = manifest?.files?.[TOUR_MP4_PATH];
+      if (manifest?.version !== 1 || film?.src !== TOUR_MP4_PATH ||
+          !Number.isSafeInteger(record?.bytes) || record.bytes < 1 || record.bytes > 89_000_000 ||
+          typeof record.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(record.sha256) ||
+          film.bytes !== record.bytes || film.sha256 !== record.sha256 ||
+          !Number.isFinite(film.duration) || film.duration < 1 || film.duration > 600) {
+        throw new Error("The checked-out Tour MP4 manifest record is invalid.");
+      }
+
+      const response = await fetch(TOUR_MP4_URL, {
+        redirect: "error",
+        signal: AbortSignal.timeout(NAVIGATION_TIMEOUT_MS),
+      });
+      const contentType = (response.headers.get("content-type") || "").split(";", 1)[0].trim().toLowerCase();
+      if (response.status !== 200 || response.url !== TOUR_MP4_URL || contentType !== "video/mp4" || !response.body) {
+        throw new Error("The fixed Tour MP4 did not return the expected complete HTTP response.");
+      }
+      const chunks = [];
+      let bytes = 0;
+      for await (const chunk of response.body) {
+        bytes += chunk.byteLength;
+        if (bytes > record.bytes || bytes > 89_000_000) {
+          throw new Error("The fixed Tour MP4 response exceeded its manifest size.");
+        }
+        chunks.push(Buffer.from(chunk));
+      }
+      const body = Buffer.concat(chunks, bytes);
+      const digest = createHash("sha256").update(body).digest("hex");
+      if (bytes !== record.bytes || digest !== record.sha256) {
+        throw new Error("The fixed Tour MP4 differs from the checked-out manifest.");
+      }
+      return { bytes, sha256: digest, duration: film.duration };
+    })();
+  }
+  return tourMp4VerificationPromise;
+}
+
 async function expectedFilmSectionTitle(locale) {
   try {
     filmStringsDocumentPromise ??= readFile(new URL("../../assets/film-strings.json", import.meta.url), "utf8")
@@ -235,16 +280,25 @@ async function verifyDeferredHeroAborts(diagnostics, engine, route, viewport, fr
   console.log(`Hero WebM abort proof ${passed ? "passed" : "failed"} (${viewport}; matching aborts=${count}; decoded frame=${decoded ? "yes" : "no"}; manifest hash=${hostedAssetMatchesManifest ? "matched" : "unverified"}).`);
 }
 
-function knownTourMp4AbortCode(engine) {
-  if (engine === "Chromium") return "net::ERR_ABORTED";
-  if (engine === "Firefox") return "NS_BINDING_ABORTED";
-  return null;
+function knownTourMp4AbortCodes(engine) {
+  if (engine === "Chromium") return new Set(["net::ERR_ABORTED"]);
+  if (engine === "Firefox") return new Set(["NS_BINDING_ABORTED", "NS_ERROR_PARSED_DATA_CACHED"]);
+  return new Set();
 }
 
-function hasValidTourMp4Response(diagnostics) {
-  return diagnostics.tourMp4Responses.some((response) =>
-    response.url === TOUR_MP4_URL && response.method === "GET" &&
-    (response.status === 200 || response.status === 206) &&
+function hasValidTourMp4Response(requestRecord) {
+  const response = requestRecord?.response;
+  const range = /^bytes (\d+)-(\d+)\/(\d+|\*)$/i.exec(response?.contentRange || "");
+  const rangeStart = Number(range?.[1]);
+  const rangeEnd = Number(range?.[2]);
+  const rangeTotal = range?.[3] === "*" ? null : Number(range?.[3]);
+  const validPartialResponse = response?.status === 206 && Boolean(range) &&
+    Number.isSafeInteger(rangeStart) && Number.isSafeInteger(rangeEnd) && rangeStart >= 0 && rangeEnd >= rangeStart &&
+    (rangeTotal === null || (Number.isSafeInteger(rangeTotal) && rangeTotal > rangeEnd));
+  return Boolean(response && response.request === requestRecord.request &&
+    requestRecord.url === TOUR_MP4_URL && requestRecord.method === "GET" && requestRecord.resourceType === "media" &&
+    response.url === TOUR_MP4_URL && response.method === "GET" && response.resourceType === "media" &&
+    (response.status === 200 || validPartialResponse) &&
     response.contentType.split(";", 1)[0].trim().toLowerCase() === "video/mp4");
 }
 
@@ -253,17 +307,65 @@ async function verifyDeferredTourMp4Aborts(diagnostics, engine, route, viewport)
   const unscoped = diagnostics.tourMp4UnscopedFailures;
   const closeWindow = diagnostics.tourMp4CloseWindow;
   const proof = closeWindow.proof;
-  const code = knownTourMp4AbortCode(engine);
-  const codesValid = aborts.every((abort) => abort.errorText === code &&
-    closeWindow.openedAt !== null && closeWindow.closedAt !== null &&
-    abort.at >= closeWindow.openedAt && abort.at <= closeWindow.closedAt && abort.url === TOUR_MP4_URL);
-  const responseValid = hasValidTourMp4Response(diagnostics);
-  const passed = unscoped.length === 0 && (aborts.length === 0 || Boolean(proof?.closeConfirmed &&
-    proof?.sourceMatches && proof?.loadedMetadata && proof?.paused && proof?.selectedId === "01-tour" &&
-    proof?.selectedTitleMatches && responseValid && codesValid));
+  const allowedCodes = knownTourMp4AbortCodes(engine);
+  const terminalAt = diagnostics.pageTerminal.closedAt;
+  const routeAndViewportValid = route === "./" && (viewport === "desktop" || viewport === "mobile");
+  const lifecycleValid = aborts.every((abort) => {
+    const request = abort.requestRecord;
+    return request?.request === abort.request && request.url === TOUR_MP4_URL &&
+      request.method === "GET" && request.resourceType === "media" &&
+      closeWindow.selectionStartedAt !== null && request.startedAt >= closeWindow.selectionStartedAt &&
+      closeWindow.closeActionStartedAt !== null && request.startedAt <= closeWindow.closeActionStartedAt &&
+      abort.failedAt >= request.startedAt && abort.beforePageTerminal && terminalAt !== null && abort.failedAt <= terminalAt &&
+      abort.failureEvidence && allowedCodes.has(abort.errorText) &&
+      (abort.phase === "preload" ? abort.failedAt < closeWindow.closeActionStartedAt : abort.failedAt >= closeWindow.closeActionStartedAt);
+  });
+  const responseValid = aborts.every((abort) => {
+    if (hasValidTourMp4Response(abort.requestRecord)) return true;
+    const unboundKnownFailure = allowedCodes.has(abort.errorText) && abort.failureEvidence && !abort.requestRecord?.response;
+    return unboundKnownFailure && diagnostics.tourMp4RequestRecords.some((request) =>
+      request !== abort.requestRecord && request.startedAt >= closeWindow.selectionStartedAt &&
+      request.startedAt <= closeWindow.closeActionStartedAt && hasValidTourMp4Response(request));
+  });
+  const responseEvidence = aborts.map((abort) => {
+    const bound = abort.requestRecord?.response;
+    if (bound) return `same-request status=${bound.status} type=${bound.contentType} range=${bound.contentRange || "none"}`;
+    const sameSelection = diagnostics.tourMp4RequestRecords.find((request) =>
+      request !== abort.requestRecord && closeWindow.selectionStartedAt !== null &&
+      request.startedAt >= closeWindow.selectionStartedAt && request.startedAt <= closeWindow.closeActionStartedAt &&
+      hasValidTourMp4Response(request));
+    return sameSelection
+      ? `same-selection response started=${sameSelection.startedAt} status=${sameSelection.response.status} type=${sameSelection.response.contentType} range=${sameSelection.response.contentRange || "none"}`
+      : "unbound response missing";
+  });
+  let manifestProof = null;
+  if (aborts.length > 0 && routeAndViewportValid && lifecycleValid && responseValid && unscoped.length === 0) {
+    try {
+      manifestProof = await verifyPublishedTourMp4();
+    } catch {
+      // Keep the report limited to fixed proof outcomes; never hide unrelated request failures.
+    }
+  }
+  const metadataValid = Boolean(proof?.sourceMatches && proof?.loadedMetadata && !proof?.hasMediaError && proof?.paused &&
+    Number.isFinite(proof?.videoWidth) && proof.videoWidth > 0 &&
+    Number.isFinite(proof?.videoHeight) && proof.videoHeight > 0 &&
+    Number.isFinite(proof?.durationSeconds) && proof.durationSeconds >= 1 && proof.durationSeconds <= 600 &&
+    manifestProof && Math.abs(proof.durationSeconds - manifestProof.duration) <= 1);
+  const closeValid = Boolean(proof?.closeConfirmed && closeWindow.metadataAt !== null &&
+    closeWindow.selectionStartedAt !== null && closeWindow.metadataAt >= closeWindow.selectionStartedAt &&
+    closeWindow.closeActionStartedAt !== null && closeWindow.metadataAt <= closeWindow.closeActionStartedAt &&
+    closeWindow.playerClosedAt !== null && closeWindow.playerClosedAt >= closeWindow.closeActionStartedAt &&
+    terminalAt !== null && terminalAt >= closeWindow.playerClosedAt);
+  const passed = unscoped.length === 0 && (aborts.length === 0 || Boolean(routeAndViewportValid &&
+    proof?.selectedId === "01-tour" && proof?.selectedTitleMatches && metadataValid && closeValid &&
+    responseValid && lifecycleValid && manifestProof));
   if (aborts.length > 0 && !passed) results.get(engine).assetFailures += aborts.length;
   probe(engine, route, viewport, "film-jump-mp4-close-abort-proof", passed,
-    `Aborted requests=${aborts.length}, unscoped failures=${unscoped.length}, code=${code || "none"}, exact source=${aborts.every((abort) => abort.url === TOUR_MP4_URL)}, HTTP media response=${responseValid}, selected=01-tour, selected title=${Boolean(proof?.selectedTitleMatches)}, loadedmetadata=${Boolean(proof?.loadedMetadata)}, paused=${Boolean(proof?.paused)}, explicit close=${Boolean(proof?.closeConfirmed)}.`);
+    `Aborted requests=${aborts.length}, unscoped failures=${unscoped.length}, allowed codes=${[...allowedCodes].join(",") || "none"}, same-request start/failure evidence=${lifecycleValid}, phases=${aborts.map((abort) => abort.phase).join(",") || "none"}, exact URL/GET/media=${aborts.every((abort) => abort.requestRecord?.url === TOUR_MP4_URL && abort.requestRecord?.method === "GET" && abort.requestRecord?.resourceType === "media")}, valid HTTP 200/206 video/mp4 response=${responseValid} (${responseEvidence.join("; ") || "none"}), selected=01-tour, title=${Boolean(proof?.selectedTitleMatches)}, metadata=${Boolean(proof?.loadedMetadata)} at=${closeWindow.metadataAt ?? "missing"}, native size=${proof?.videoWidth || 0}x${proof?.videoHeight || 0}, duration=${proof?.durationSeconds ?? "unknown"}, paused=${Boolean(proof?.paused)}, player close=${closeValid}, page terminal=${terminalAt ?? "missing"}, full HTTP 200 bytes/SHA manifest proof=${manifestProof ? `${manifestProof.bytes}/${manifestProof.sha256}` : "not verified"}.`);
+  if (aborts.length > 0) {
+    const evidence = aborts.map((abort) => `phase=${abort.phase} GET ${abort.requestRecord.url} ${abort.requestRecord.resourceType} started=${abort.requestRecord.startedAt} failed=${abort.failedAt} response=${abort.requestRecord.response?.status ?? "none"} error=${abort.errorText} failure-evidence=${abort.failureEvidence}`).join("; ");
+    console.log(`Tour MP4 scoped close-abort evidence ${engine}/${viewport}: selection=${closeWindow.selectionStartedAt}; close-action=${closeWindow.closeActionStartedAt}; player-hidden=${closeWindow.playerClosedAt}; page-terminal=${terminalAt}; ${evidence}`);
+  }
 }
 
 async function closePageWithHeroAbortProof(page, diagnostics, engine, route, viewport, frameState = null) {
@@ -271,7 +373,11 @@ async function closePageWithHeroAbortProof(page, diagnostics, engine, route, vie
     frameState = await readHeroFrameState(page);
   }
   try {
-    if (page && !page.isClosed()) await page.close();
+    if (page && !page.isClosed()) {
+      diagnostics.pageTerminal.closeStartedAt ??= Date.now();
+      await page.close();
+    }
+    diagnostics.pageTerminal.closedAt ??= Date.now();
   } finally {
     await verifyDeferredHeroAborts(diagnostics, engine, route, viewport, frameState);
     await verifyDeferredTourMp4Aborts(diagnostics, engine, route, viewport);
@@ -715,6 +821,9 @@ async function inspectFilmNavigation(page, engine, route, viewport, legacyTourAs
     try {
       const jump = page.locator("[data-film-jump]");
       await jump.focus();
+      if (viewport === "desktop" || viewport === "mobile") {
+        diagnostics.tourMp4CloseWindow.selectionStartedAt = Date.now();
+      }
       await page.keyboard.press("Enter");
       await page.waitForFunction(({ expectedUrl, expectedTitle, expectedMime }) => {
         const player = document.querySelector("[data-film-player]");
@@ -759,16 +868,21 @@ async function inspectFilmNavigation(page, engine, route, viewport, legacyTourAs
           downloadName: download?.download || "",
           sourceMatches: video?.currentSrc === expectedUrl,
           loadedMetadata: Boolean(video && video.readyState >= 1 && video.error === null),
-          hasMediaError: video?.error !== null,
+          hasMediaError: !video || video.error !== null,
           paused: video?.paused === true,
+          videoWidth: video?.videoWidth ?? 0,
+          videoHeight: video?.videoHeight ?? 0,
+          durationSeconds: video?.duration ?? NaN,
         };
       }, { expectedUrl: TOUR_MP4_URL, expectedTitle: expectedTourTitle, expectedMime: TOUR_MP4_MIME });
-      const mediaResponseValid = hasValidTourMp4Response(diagnostics);
+      const mediaResponseValid = diagnostics.tourMp4RequestRecords.some(hasValidTourMp4Response);
       const commonStateValid = playbackState.selectedId === "01-tour" && playbackState.selected && playbackState.visible &&
         playbackState.selectedTitleMatches && playbackState.mp4SourceMatches && playbackState.paused;
       const nativeAvailable = playbackState.nativeSupport.length > 0;
       const nativePlaybackValid = nativeAvailable && commonStateValid && playbackState.sourceMatches &&
-        playbackState.loadedMetadata && !playbackState.hasMediaError && mediaResponseValid;
+        playbackState.loadedMetadata && !playbackState.hasMediaError && playbackState.videoWidth > 0 &&
+        playbackState.videoHeight > 0 && Number.isFinite(playbackState.durationSeconds) &&
+        playbackState.durationSeconds >= 1 && playbackState.durationSeconds <= 600 && mediaResponseValid;
       let downloadPointerActionable = false;
       if (!nativeAvailable) {
         try {
@@ -786,7 +900,28 @@ async function inspectFilmNavigation(page, engine, route, viewport, legacyTourAs
       const close = page.locator("[data-film-close]");
       let closeConfirmed = false;
       if (await close.count() === 1 && await close.isVisible()) {
-        if (nativePlaybackValid) diagnostics.tourMp4CloseWindow.openedAt = Date.now();
+        let closePlaybackState = playbackState;
+        if (nativePlaybackValid) {
+          closePlaybackState = await page.evaluate(({ expectedUrl, expectedTitle }) => {
+            const player = document.querySelector("[data-film-player]");
+            const video = player?.querySelector(":scope > video[data-film-video]");
+            const selected = document.querySelector('[data-film-select="01-tour"]');
+            const title = player?.querySelector("[data-film-player-title]");
+            return {
+              selectedId: selected?.dataset.filmSelect || "",
+              selectedTitleMatches: title?.tagName === "H3" && title.textContent.trim() === expectedTitle,
+              sourceMatches: video?.currentSrc === expectedUrl,
+              loadedMetadata: Boolean(video && video.readyState >= 1 && video.error === null),
+              hasMediaError: !video || video.error !== null,
+              paused: video?.paused === true,
+              videoWidth: video?.videoWidth ?? 0,
+              videoHeight: video?.videoHeight ?? 0,
+              durationSeconds: video?.duration ?? NaN,
+            };
+          }, { expectedUrl: TOUR_MP4_URL, expectedTitle: expectedTourTitle });
+          diagnostics.tourMp4CloseWindow.metadataAt = Date.now();
+          diagnostics.tourMp4CloseWindow.closeActionStartedAt = Date.now();
+        }
         try {
           await close.click({ timeout: 3_000 });
           await page.waitForFunction(() => {
@@ -794,13 +929,13 @@ async function inspectFilmNavigation(page, engine, route, viewport, legacyTourAs
             return Boolean(player && (player.hidden || getComputedStyle(player).display === "none"));
           }, null, { timeout: 3_000 });
           closeConfirmed = true;
+          if (nativePlaybackValid) diagnostics.tourMp4CloseWindow.playerClosedAt = Date.now();
         } catch {
           closeConfirmed = false;
         }
         if (nativePlaybackValid) {
           await page.waitForTimeout(500);
-          diagnostics.tourMp4CloseWindow.closedAt = Date.now();
-          diagnostics.tourMp4CloseWindow.proof = { ...playbackState, responseValid: mediaResponseValid, closeConfirmed };
+          diagnostics.tourMp4CloseWindow.proof = { ...closePlaybackState, closeConfirmed };
         }
       }
       probe(engine, route, viewport, "film-jump-mp4-close", selectionStateValid && closeConfirmed,
@@ -834,7 +969,8 @@ function attachPageDiagnostics(page, engine, route, viewport) {
   const deferredHeroAborts = [];
   const deferredTourMp4Aborts = [];
   const tourMp4UnscopedFailures = [];
-  const tourMp4Responses = [];
+  const tourMp4RequestRecords = [];
+  const tourMp4RequestsByObject = new WeakMap();
   const filmStringsRequests = [];
   const filmStringsState = {
     requested: false,
@@ -844,7 +980,19 @@ function attachPageDiagnostics(page, engine, route, viewport) {
     completedAt: null,
     errorText: null,
   };
-  const tourMp4CloseWindow = { openedAt: null, closedAt: null, proof: null };
+  const tourMp4CloseWindow = {
+    selectionStartedAt: null,
+    metadataAt: null,
+    closeActionStartedAt: null,
+    playerClosedAt: null,
+    proof: null,
+  };
+  const pageTerminal = { closeStartedAt: null, closed: false, closedAt: null };
+
+  page.on("close", () => {
+    pageTerminal.closed = true;
+    pageTerminal.closedAt ??= Date.now();
+  });
 
   const isFilmStringsUrl = (value) => {
     try {
@@ -857,6 +1005,18 @@ function attachPageDiagnostics(page, engine, route, viewport) {
   const isExpectedFilmStringsRequest = (request) => request.method() === "GET" && request.url() === FILM_STRINGS_URL.href;
 
   page.on("request", (request) => {
+    if (request.url() === TOUR_MP4_URL) {
+      const requestRecord = {
+        request,
+        url: request.url(),
+        method: request.method(),
+        resourceType: request.resourceType(),
+        startedAt: Date.now(),
+        response: null,
+      };
+      tourMp4RequestRecords.push(requestRecord);
+      tourMp4RequestsByObject.set(request, requestRecord);
+    }
     if (!isFilmStringsUrl(request.url())) return;
     filmStringsRequests.push({ url: request.url(), method: request.method() });
     if (isExpectedFilmStringsRequest(request)) {
@@ -883,15 +1043,19 @@ function attachPageDiagnostics(page, engine, route, viewport) {
     const request = response.request();
     const requestUrl = new URL(response.url());
     const resourceType = request.resourceType();
-    if (isExpectedFilmStringsRequest(request)) filmStringsState.status = response.status();
-    if (request.method() === "GET" && response.url() === TOUR_MP4_URL) {
-      tourMp4Responses.push({
+    const tourMp4RequestRecord = tourMp4RequestsByObject.get(request);
+    if (tourMp4RequestRecord) {
+      tourMp4RequestRecord.response = {
+        request,
         url: response.url(),
         method: request.method(),
+        resourceType,
         status: response.status(),
         contentType: response.headers()["content-type"] || "",
-      });
+        contentRange: response.headers()["content-range"] || "",
+      };
     }
+    if (isExpectedFilmStringsRequest(request)) filmStringsState.status = response.status();
     const firstParty = requestUrl.origin === BASE_URL.origin && requestUrl.pathname.startsWith(BASE_URL.pathname);
     const externalHttpsImageOrFont = ["image", "font"].includes(resourceType) && requestUrl.protocol === "https:";
     if (resourceType === "document" || (!firstParty && !externalHttpsImageOrFont)) return;
@@ -932,20 +1096,33 @@ function attachPageDiagnostics(page, engine, route, viewport) {
     }
 
     if (requestUrl.href === TOUR_MP4_URL && request.method() === "GET" && resourceType === "media") {
-      const at = Date.now();
-      const errorText = request.failure()?.errorText || "request failed";
-      const expectedCode = knownTourMp4AbortCode(engine);
-      const openedAt = tourMp4CloseWindow.openedAt;
-      const withinCloseWindow = openedAt !== null &&
-        (tourMp4CloseWindow.closedAt === null
-          ? at >= openedAt && at - openedAt <= 5_000
-          : at >= openedAt && at <= tourMp4CloseWindow.closedAt);
-      if (route === "./" && (viewport === "desktop" || viewport === "mobile") &&
-          expectedCode && errorText === expectedCode && withinCloseWindow) {
-        deferredTourMp4Aborts.push({ url: requestUrl.href, errorText, at });
+      const failedAt = Date.now();
+      const requestFailure = request.failure();
+      const errorText = typeof requestFailure?.errorText === "string" && requestFailure.errorText
+        ? requestFailure.errorText
+        : "request failed";
+      const requestRecord = tourMp4RequestsByObject.get(request);
+      const selectionStartedAt = tourMp4CloseWindow.selectionStartedAt;
+      const closeActionStartedAt = tourMp4CloseWindow.closeActionStartedAt;
+      const allowedCodes = knownTourMp4AbortCodes(engine);
+      const requestStartedDuringSelection = Boolean(requestRecord?.request === request &&
+        requestRecord.url === TOUR_MP4_URL && requestRecord.method === "GET" && requestRecord.resourceType === "media" &&
+        selectionStartedAt !== null && requestRecord.startedAt >= selectionStartedAt &&
+        failedAt >= requestRecord.startedAt &&
+        (closeActionStartedAt === null || requestRecord.startedAt <= closeActionStartedAt));
+      const beforePageTerminal = !pageTerminal.closed &&
+        (pageTerminal.closedAt === null || failedAt <= pageTerminal.closedAt);
+      const phase = closeActionStartedAt !== null && failedAt >= closeActionStartedAt ? "close" : "preload";
+      const failureInSelectionWindow = beforePageTerminal &&
+        (closeActionStartedAt === null || failedAt <= closeActionStartedAt || phase === "close");
+      const scopedCloseAbort = route === "./" && (viewport === "desktop" || viewport === "mobile") &&
+        allowedCodes.has(errorText) && Boolean(requestFailure) && requestStartedDuringSelection && failureInSelectionWindow;
+      if (scopedCloseAbort) {
+        deferredTourMp4Aborts.push({ request, requestRecord, url: requestUrl.href, errorText, failedAt, phase,
+          beforePageTerminal, failureEvidence: typeof requestFailure.errorText === "string" && requestFailure.errorText === errorText });
         return;
       }
-      tourMp4UnscopedFailures.push({ url: requestUrl.href, errorText, at });
+      tourMp4UnscopedFailures.push({ requestRecord, url: requestUrl.href, errorText, failedAt });
     }
 
     stats.assetFailures += 1;
@@ -956,8 +1133,9 @@ function attachPageDiagnostics(page, engine, route, viewport) {
     deferredHeroAborts,
     deferredTourMp4Aborts,
     tourMp4UnscopedFailures,
-    tourMp4Responses,
+    tourMp4RequestRecords,
     tourMp4CloseWindow,
+    pageTerminal,
     filmStringsRequests,
     filmStringsState,
   };
