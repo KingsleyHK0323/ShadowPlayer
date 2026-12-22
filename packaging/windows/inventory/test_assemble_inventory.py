@@ -442,12 +442,15 @@ class AssembleInventoryTests(unittest.TestCase):
         self.assertEqual(stderr, "INSTALLED_INVENTORY_REJECTED code=output_path\n")
         self.assertFalse(inside.exists())
         linked_parent = self.root / "linked-output-parent"
-        os.symlink(self.output_root, linked_parent, target_is_directory=True)
+        fresh_root = self.root / "fresh-output-parent"
+        fresh_root.mkdir()
+        os.symlink(fresh_root, linked_parent, target_is_directory=True)
         linked_output = linked_parent / "installed-files.json"
         code, _, stderr = self._run(output=linked_output)
         self.assertEqual(code, 2)
         self.assertEqual(stderr, "INSTALLED_INVENTORY_REJECTED code=reparse_path\n")
         self.assertFalse(linked_output.exists())
+        self.assertEqual(list(fresh_root.iterdir()), [])
         self.assertEqual(self.output.read_text(encoding="utf-8"), "sentinel")
 
     def test_case_size_and_entry_count_are_bounded_without_truncation(self):
