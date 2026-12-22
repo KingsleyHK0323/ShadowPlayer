@@ -282,6 +282,7 @@ def run_hosted_ui_acceptance(runner_temp: str) -> None:
         base = Path(temporary.name)
         parent_a = base / "parents" / "alpha"
         parent_b = base / "parents" / "beta"
+        game_folder_name = "遊戲資料 - Δ"
         parent_a.mkdir(parents=True)
         parent_b.mkdir(parents=True)
         dialogs = ControlledDialogs()
@@ -320,16 +321,16 @@ def run_hosted_ui_acceptance(runner_temp: str) -> None:
 
         parent_dialog = "Choose a parent folder for the new game-data folder"
         dialogs.expect_directory(parent_dialog, str(parent_a))
-        dialogs.expect_string("Create game folder", "Game")
+        dialogs.expect_string("Create game folder", game_folder_name)
         click(find_button(panel.shell, "Create game folder…"), root)
         root_a = panel.active_root
-        require(root_a == parent_a / "Game", "first_game_root_not_created")
+        require(root_a == parent_a / game_folder_name, "first_game_root_not_created")
 
         dialogs.expect_directory(parent_dialog, str(parent_b))
-        dialogs.expect_string("Create game folder", "Game")
+        dialogs.expect_string("Create game folder", game_folder_name)
         click(find_button(panel.shell, "Create game folder…"), root)
         root_b = panel.active_root
-        require(root_b == parent_b / "Game", "second_game_root_not_created")
+        require(root_b == parent_b / game_folder_name, "second_game_root_not_created")
         require(root_a != root_b and len(panel.roots) == 2, "game_roots_not_independent")
         label_a = panel.tree.item(panel.root_iid_by_path[panel._key(root_a)], "text")
         label_b = panel.tree.item(panel.root_iid_by_path[panel._key(root_b)], "text")
@@ -708,6 +709,136 @@ def run_hosted_ui_acceptance(runner_temp: str) -> None:
             ),
             "dialog_answers_not_consumed",
         )
+
+        # OpenAI-Codex_SourceCode03: verify an explicitly reconnected Unicode workspace session.
+        panel.file_drop_target.detach()
+        panel.shell.destroy()
+        root.update_idletasks()
+        original_drop_target = learning_workspace_ui.NativeFileDropTarget
+        learning_workspace_ui.NativeFileDropTarget = NoNativeDropTarget
+        try:
+            panel = learning_workspace_ui.LearningWorkspacePanel(
+                host, tk, ttk, dialogs, dialogs, dialogs,
+                lambda _path: (_ for _ in ()).throw(
+                    VerificationFailure("unexpected_learning_zip_callback")
+                ),
+            )
+        finally:
+            learning_workspace_ui.NativeFileDropTarget = original_drop_target
+        pump(root, 50)
+        require(panel.shell.winfo_viewable(), "fresh_workspace_panel_not_visible")
+
+        add_root_title = "Select a local game or learning-data folder"
+        dialogs.expect_directory(add_root_title, str(root_a))
+        click(find_button(panel.shell, "Add game folder…"), root)
+        require(panel.active_root == root_a, "unicode_game_root_not_reconnected")
+        dialogs.expect_directory(add_root_title, str(root_b))
+        click(find_button(panel.shell, "Add game folder…"), root)
+        require(
+            panel.active_root == root_b and len(panel.roots) == 2
+            and learning_workspace_store.game_identity(root_a) == game_a
+            and learning_workspace_store.game_identity(root_b) == game_b,
+            "reconnected_game_roots_not_independent",
+        )
+
+        select_root(panel, root_a, root)
+        select_file(panel, root_a, file_a, root)
+        click(panel.action_buttons["Open selected"], root, "open_jsonl_button_unreachable")
+        reopened_jsonl = panel.documents[panel._key(file_a)]
+        require(
+            reopened_jsonl["editor"].get("1.0", "end-1c") == first_text,
+            "reconnected_jsonl_contents_not_restored",
+        )
+        select_file(panel, root_a, file_json, root)
+        click(panel.action_buttons["Open selected"], root, "open_json_button_unreachable")
+        reopened_json = panel.documents[panel._key(file_json)]
+        require(
+            reopened_json["editor"].get("1.0", "end-1c") == profile_text,
+            "reconnected_json_contents_not_restored",
+        )
+
+        select_root(panel, root_b, root)
+        select_file(panel, root_b, file_b, root)
+        click(panel.action_buttons["Open selected"], root, "open_other_game_jsonl_unreachable")
+        reopened_other_game = panel.documents[panel._key(file_b)]
+        require(
+            reopened_other_game["editor"].get("1.0", "end-1c") == second_game_text,
+            "other_game_jsonl_contents_changed_after_reconnect",
+        )
+
+        select_root(panel, root_a, root)
+        select_file(panel, root_a, database_path, root)
+        click(
+            panel.action_buttons["Open selected database"], root,
+            "reconnected_sqlite_open_button_unreachable",
+        )
+        reopened_database = panel.database_panels[database_key]
+        require(
+            len(reopened_database.document.rows) == 101
+            and reopened_database.document.rows[0].label == "Imported record 1"
+            and reopened_database.document.rows[0].payload == '{"value":0}'
+            and reopened_database.document.rows[-1].label == "Imported record 101"
+            and reopened_database.document.rows[-1].payload == '{"value":100}',
+            "reconnected_sqlite_contents_not_restored",
+        )
+        click(find_button(reopened_database.frame, "Close tab"), root)
+        require(
+            panel.step_history is None,
+            "opening_reconnected_workspace_created_a_step",
+        )
+
+        select_root(panel, root_a, root)
+        select_file(panel, root_a, file_json, root)
+        click(panel.action_buttons["Open selected"], root, "reconnected_json_reopen_button_unreachable")
+        reopened_json = panel.documents[panel._key(file_json)]
+        edited_profile_text = '{"profile":{"score":4,"note":"reopened"}}\n'
+        reopened_json["editor"].delete("1.0", "end")
+        reopened_json["editor"].insert("1.0", edited_profile_text)
+        wait_until(
+            root,
+            lambda: panel.step_history is not None
+            and bool(panel.step_history.for_game(game_a, scope="draft")),
+            "reconnected_json_draft_step_missing",
+        )
+        click(panel.action_buttons["Save"], root, "reconnected_json_save_button_unreachable")
+        require(
+            file_json.read_bytes() == edited_profile_text.encode("utf-8"),
+            "reconnected_json_edit_not_saved",
+        )
+        fresh_history = panel.step_history
+        require(fresh_history is not None, "reconnected_workspace_history_missing_after_save")
+        saved_reconnect_step_count = len(fresh_history.for_game(game_a))
+        require(
+            sum(
+                step.action == "save_text" and step.scope == "saved"
+                for step in fresh_history.for_game(game_a)
+            ) == 1,
+            "reconnected_json_save_step_missing",
+        )
+        click(panel.action_buttons["Close tab"], root, "reconnected_json_close_button_unreachable")
+        select_file(panel, root_a, file_json, root)
+        click(panel.action_buttons["Open selected"], root, "saved_json_reopen_button_unreachable")
+        reopened_json = panel.documents[panel._key(file_json)]
+        require(
+            reopened_json["editor"].get("1.0", "end-1c") == edited_profile_text
+            and len(fresh_history.for_game(game_a)) == saved_reconnect_step_count,
+            "saved_json_reopen_changed_contents_or_added_step",
+        )
+        require(
+            file_a.read_bytes() == first_text.encode("utf-8")
+            and file_b.read_bytes() == second_game_text.encode("utf-8")
+            and not (root_b / "training.sqlite3").exists()
+            and not (root_b / "bulk.jsonl").exists()
+            and not (root_b / "profile.json").exists(),
+            "reconnected_game_data_crossed_roots",
+        )
+        require(
+            not (
+                dialogs.directories or dialogs.strings or dialogs.open_files
+                or dialogs.confirmations or dialogs.unsaved_answers
+            ),
+            "reconnect_dialog_answers_not_consumed",
+        )
         if callback_errors:
             raise VerificationFailure("tk_callback_exception", callback_errors[0][1])
         dialogs.check_consumed()
@@ -737,6 +868,7 @@ def main() -> int:
     print("WORKSPACE_UI_CHECK:roots_isolated")
     print("WORKSPACE_UI_CHECK:json_and_jsonl_draft_and_saved_steps")
     print("WORKSPACE_UI_CHECK:sqlite_crud_cancel_failure_paging_reload")
+    print("WORKSPACE_UI_CHECK:unicode_workspace_session_reopen_persistence")
     print("WORKSPACE_UI_OK")
     return 0
 

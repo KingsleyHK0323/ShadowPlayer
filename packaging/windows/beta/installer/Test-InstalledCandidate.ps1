@@ -309,6 +309,117 @@ function Assert-HostedCandidateTestEnvironment {
     }
 }
 
+# OpenAI-Codex_SourceCode05: preserve synthetic learning documents across installed-candidate phases.
+function New-SyntheticLearningSnapshot {
+    param([Parameter(Mandatory = $true)][string]$TemporaryRoot)
+    $root = Get-CanonicalPath $TemporaryRoot
+    Assert-NoReparseAncestors -Path $root
+    $snapshotRoot = Join-Path $root ('ShadowPlayer-SyntheticGameData-' + [Guid]::NewGuid().ToString('N'))
+    if (-not (Test-PathWithin -Parent $root -Child $snapshotRoot) -or
+        (Test-Path -LiteralPath $snapshotRoot)) {
+        throw 'Synthetic learning data could not be isolated below the hosted runner temporary directory.'
+    }
+    try {
+        New-Item -ItemType Directory -Path $snapshotRoot -ErrorAction Stop | Out-Null
+        Assert-NoReparseAncestors -Path $snapshotRoot
+    }
+    catch {
+        throw 'Synthetic learning data could not be isolated below the hosted runner temporary directory.'
+    }
+
+    $definitions = @(
+        [pscustomobject]@{
+            Name = 'learning-snapshot.json'
+            Format = 'json'
+            Text = '{"label":"合成學習資料","value":0}'
+        },
+        [pscustomobject]@{
+            Name = 'learning-events.jsonl'
+            Format = 'jsonl'
+            Text = '{"event":"saved","label":"學習","value":0}' + [Environment]::NewLine +
+                '{"event":"reviewed","label":"資料","value":1}' + [Environment]::NewLine
+        }
+    )
+    $records = [Collections.Generic.List[object]]::new()
+    $encoding = [Text.UTF8Encoding]::new($false, $true)
+    foreach ($definition in $definitions) {
+        $filePath = Join-Path $snapshotRoot $definition.Name
+        if (Test-Path -LiteralPath $filePath) {
+            throw 'Synthetic learning data could not be created exclusively.'
+        }
+        $fileBytes = $encoding.GetBytes($definition.Text)
+        $stream = $null
+        try {
+            $stream = [IO.File]::Open(
+                $filePath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None
+            )
+            $stream.Write($fileBytes, 0, $fileBytes.Length)
+            $stream.Flush()
+        }
+        catch {
+            throw 'Synthetic learning data could not be created exclusively.'
+        }
+        finally {
+            if ($null -ne $stream) { $stream.Dispose() }
+        }
+        Assert-NoReparseAncestors -Path $filePath
+        $records.Add([pscustomobject]@{
+            Path = $filePath
+            Length = [long]$fileBytes.Length
+            Sha256 = (Get-Sha256Hex -Path $filePath)
+            Format = [string]$definition.Format
+        })
+    }
+    $snapshotFiles = $records.ToArray()
+    Assert-SyntheticLearningSnapshotPreserved -Records $snapshotFiles
+    return $snapshotFiles
+}
+
+function Assert-SyntheticLearningSnapshotPreserved {
+    param([Parameter(Mandatory = $true)][object[]]$Records)
+    if ($Records.Count -ne 2) {
+        throw 'Synthetic learning files were missing, invalid, or changed during installed-candidate validation.'
+    }
+    foreach ($record in $Records) {
+        try {
+            $filePath = [string]$record.Path
+            if (-not (Test-Path -LiteralPath $filePath -PathType Leaf)) {
+                throw 'Missing synthetic learning file.'
+            }
+            Assert-NoReparseAncestors -Path $filePath
+            $item = Get-Item -LiteralPath $filePath -Force -ErrorAction Stop
+            if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or
+                [long]$item.Length -ne [long]$record.Length -or
+                (Get-Sha256Hex -Path $filePath) -cne [string]$record.Sha256) {
+                throw 'Changed synthetic learning file.'
+            }
+            $content = [IO.File]::ReadAllText($filePath, [Text.UTF8Encoding]::new($false, $true))
+            if ([string]$record.Format -ceq 'json') {
+                $value = ConvertFrom-Json -InputObject $content -ErrorAction Stop
+                if ([string]$value.label -cne '合成學習資料' -or [string]$value.value -cne '0') {
+                    throw 'Invalid synthetic JSON.'
+                }
+            }
+            elseif ([string]$record.Format -ceq 'jsonl') {
+                $lines = @($content -split '\r\n|\r|\n' | Where-Object { $_.Length -gt 0 })
+                if ($lines.Count -ne 2) { throw 'Invalid synthetic JSONL line count.' }
+                $first = ConvertFrom-Json -InputObject $lines[0] -ErrorAction Stop
+                $second = ConvertFrom-Json -InputObject $lines[1] -ErrorAction Stop
+                if ([string]$first.event -cne 'saved' -or [string]$first.label -cne '學習' -or
+                    [string]$first.value -cne '0' -or [string]$second.event -cne 'reviewed' -or
+                    [string]$second.label -cne '資料' -or [string]$second.value -cne '1') {
+                    throw 'Invalid synthetic JSONL records.'
+                }
+            }
+            else {
+                throw 'Unknown synthetic learning document format.'
+            }
+        }
+        catch {
+            throw 'Synthetic learning files were missing, invalid, or changed during installed-candidate validation.'
+        }
+    }
+}
 function Get-MsiPropertyMap {
     param([Parameter(Mandatory = $true)]$Database)
     $map = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
@@ -1198,6 +1309,7 @@ if (Test-Path -LiteralPath $previousShortcutPath -PathType Leaf) { throw 'The pu
 $systemPath = [Environment]::GetFolderPath([Environment+SpecialFolder]::System)
 $msiexecPath = Join-Path $systemPath 'msiexec.exe'
 if (-not (Test-Path -LiteralPath $msiexecPath -PathType Leaf)) { throw 'Windows Installer executable is unavailable.' }
+$snapshotFiles = New-SyntheticLearningSnapshot -TemporaryRoot $runnerTemp
 $logPath = Join-Path $runnerTemp ('ShadowPlayer-' + $Kind + '-' + [Guid]::NewGuid().ToString('N') + '.msi.log')
 $previousLogPath = Join-Path $runnerTemp ('ShadowPlayer-previous-' + [Guid]::NewGuid().ToString('N') + '.msi.log')
 $failure = $null
@@ -1229,6 +1341,8 @@ try {
         if (-not (Test-Path -LiteralPath $previousShortcutPath -PathType Leaf)) {
             throw 'The published v1.0.0 baseline Start Menu shortcut is missing.'
         }
+        $currentStep = 'synthetic learning snapshot after v1.0.0 baseline install'
+        Assert-SyntheticLearningSnapshotPreserved -Records $snapshotFiles
     }
 
     $currentStep = 'artifact install'
@@ -1264,6 +1378,8 @@ try {
     $stateAfterInstall = Get-ProductState -ProductCode $productCode
     if ($stateAfterInstall -ne -1) { $installedByThisTest = $true }
     if ($installReturnCode -notin @(0,3010)) { throw "installer returned code $installReturnCode" }
+    $currentStep = 'synthetic learning snapshot after candidate install'
+    Assert-SyntheticLearningSnapshotPreserved -Records $snapshotFiles
 
     $currentStep = 'per-user registration check'
     Assert-Registration -ProductCode $productCode -ExpectedName 'ShadowPlayer' -ExpectedVersion '1.0.1'
@@ -1323,11 +1439,16 @@ try {
         finally { $appProcess.Dispose() }
     }
 
+    $currentStep = 'synthetic learning snapshot after executable self-checks'
+    Assert-SyntheticLearningSnapshotPreserved -Records $snapshotFiles
+
     $currentStep = 'installed Practice child bounded dry single-step check'
     [void](Test-InstalledPracticeChild -ExecutablePath $practicePath -WorkingDirectory $installRoot -TemporaryDirectory $runnerTemp)
 
     $currentStep = 'GUI first-run terms and privacy notice check'
     $uiExitCode = Test-InstalledFirstRunNotice -ExecutablePath $guiPath -WorkingDirectory $runnerTemp
+    $currentStep = 'synthetic learning snapshot after first-run UI check'
+    Assert-SyntheticLearningSnapshotPreserved -Records $snapshotFiles
 }
 catch {
     $failureStage = $currentStep
@@ -1375,11 +1496,13 @@ finally {
             if (Test-Path -LiteralPath $shortcutPath -PathType Leaf) { throw 'Start Menu shortcut remains after uninstall' }
             if (Test-Path -LiteralPath $previousShortcutPath -PathType Leaf) { throw 'published v1.0.0 Start Menu shortcut remains after uninstall' }
             if (Test-Path -LiteralPath $installRoot -PathType Container) { throw 'application directory remains after uninstall' }
+            $currentStep = 'synthetic learning snapshot after uninstall'
+            Assert-SyntheticLearningSnapshotPreserved -Records $snapshotFiles
         }
         catch {
             $cleanupFailureStage = $currentStep
             $cleanupFailureScriptLine = Get-PositiveInvocationScriptLine -ErrorRecord $_
-            $cleanupFailure = 'Candidate cleanup failed; no manual file deletion was attempted.'
+            $cleanupFailure = 'Candidate cleanup or synthetic learning snapshot preservation failed; no manual file deletion was attempted.'
         }
     }
 }
@@ -1404,6 +1527,7 @@ if ($null -ne $cleanupFailure) {
     Write-Output ($cleanupSummary + ' No manual file deletion was attempted.')
     exit 1
 }
+Write-Output 'SHADOWPLAYER_SNAPSHOT_FILES_PRESERVED'
 Write-Output 'SHADOWPLAYER_HOSTED_FIRST_RUN_UI_CANCEL_PASS'
 Write-Output 'SHADOWPLAYER_PRACTICE_STEP_OK'
 Write-Host ("SHADOWPLAYER_HOSTED_IDENTITY_OK kind={0} scenario={1}" -f $Kind.ToLowerInvariant(),$Scenario.ToLowerInvariant())

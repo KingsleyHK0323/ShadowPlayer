@@ -1,6 +1,7 @@
 """Offline tests for the bounded first-party practice host.
 
 OpenAI-Codex_beta_practice_host
+OpenAI-Codex_SourceCode02
 """
 
 from __future__ import annotations
@@ -252,8 +253,21 @@ class PracticeHostTests(unittest.TestCase):
     def messages(process):
         return [json.loads(line.decode("ascii").rstrip("\n")) for line in process.writes]
 
+    def test_practice_host_error_code_is_a_fixed_allowlist(self):
+        expected = {
+            "spawn", "pipe_io", "pipe_eof", "protocol", "identity", "launch_timeout",
+            "child_protocol_error", "child_window_error", "child_launch_timeout",
+            "child_step_timeout", "child_idle_timeout", "child_target_closed", "unknown",
+        }
+        self.assertEqual(practice_host._PRACTICE_HOST_ERROR_CODES, frozenset(expected))
+        self.assertEqual(PracticeHostError("safe failure").code, "unknown")
+        self.assertEqual(PracticeHostError("safe failure", code="unlisted").code, "unknown")
+
     def test_launch_uses_fixed_target_and_private_minimal_process_configuration(self):
-        host, process, _api, captured = self.make_host()
+        with patch.object(practice_host.sys, "platform", "win32"), \
+                patch.object(practice_host.sys, "prefix", str(WORKER_DIR)), \
+                patch.object(practice_host.sys, "base_prefix", str(WORKER_DIR)):
+            host, process, _api, captured = self.make_host()
         self.assertEqual(host.session_id, SESSION_ID)
         self.assertEqual(host.pid, PID)
         self.assertEqual(host.hwnd, HWND)
@@ -283,6 +297,124 @@ class PracticeHostTests(unittest.TestCase):
         )
         self.assertRegex(open_message["session"], r"^[0-9a-f]{32}$")
         self.assertEqual(open_message["session"], host.session_id)
+
+    def test_windows_venv_launch_uses_base_python_and_only_venv_launcher_override(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            base_prefix = root / "base"
+            venv_prefix = root / "venv"
+            launcher = venv_prefix / "Scripts" / "python.exe"
+            base_python = base_prefix / "python.exe"
+            launcher.parent.mkdir(parents=True)
+            base_prefix.mkdir()
+            launcher.write_bytes(b"synthetic venv launcher")
+            base_python.write_bytes(b"synthetic base interpreter")
+            with patch.object(practice_host.sys, "platform", "win32"), \
+                    patch.object(practice_host.sys, "prefix", str(venv_prefix)), \
+                    patch.object(practice_host.sys, "base_prefix", str(base_prefix)), \
+                    patch.object(practice_host.sys, "executable", str(launcher)), \
+                    patch.object(practice_host.sys, "_base_executable", str(base_python), create=True):
+                host, process, _api, captured = self.make_host()
+            self.assertEqual(host.pid, PID)
+            self.assertTrue(host.is_alive())
+            command = captured["command"]
+            kwargs = captured["kwargs"]
+            self.assertEqual(
+                command[:3], [str(base_python.resolve()), "-B", "-I"],
+            )
+            self.assertEqual(Path(command[3]), WORKER_DIR / "practice_target.py")
+            self.assertEqual(command[4:], ["--practice-child"])
+            self.assertEqual(
+                set(kwargs["env"]), {"SystemRoot", "WINDIR", "__PYVENV_LAUNCHER__"},
+            )
+            self.assertEqual(kwargs["env"]["__PYVENV_LAUNCHER__"], str(launcher))
+            self.assertEqual(kwargs["env"]["SystemRoot"], kwargs["env"]["WINDIR"])
+            self.assertNotIn("PYTHONPATH", kwargs["env"])
+            self.assertIs(kwargs["shell"], False)
+            self.assertIs(kwargs["close_fds"], True)
+            self.assertEqual(kwargs["stdin"], subprocess.PIPE)
+            self.assertEqual(kwargs["stdout"], subprocess.PIPE)
+            self.assertEqual(kwargs["stderr"], subprocess.DEVNULL)
+            self.assertIsNone(process.stderr)
+
+    def test_windows_venv_refuses_unverifiable_runtime_paths_before_spawn(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            base_prefix = root / "base"
+            venv_prefix = root / "venv"
+            launcher = venv_prefix / "Scripts" / "python.exe"
+            base_python = base_prefix / "python.exe"
+            outside_python = root / "outside" / "python.exe"
+            wrong_name = base_prefix / "worker.exe"
+            launcher.parent.mkdir(parents=True)
+            base_prefix.mkdir()
+            outside_python.parent.mkdir()
+            launcher.write_bytes(b"synthetic venv launcher")
+            base_python.write_bytes(b"synthetic base interpreter")
+            outside_python.write_bytes(b"synthetic outside interpreter")
+            wrong_name.write_bytes(b"synthetic non-python executable")
+            cases = (
+                (
+                    "relative base executable", str(launcher), "python.exe",
+                    str(venv_prefix), str(base_prefix),
+                ),
+                (
+                    "missing base executable", str(launcher),
+                    str(base_prefix / "missing.exe"), str(venv_prefix), str(base_prefix),
+                ),
+                (
+                    "base outside base prefix", str(launcher), str(outside_python),
+                    str(venv_prefix), str(base_prefix),
+                ),
+                (
+                    "unexpected base executable name", str(launcher), str(wrong_name),
+                    str(venv_prefix), str(base_prefix),
+                ),
+                (
+                    "relative venv prefix", str(launcher), str(base_python),
+                    "relative-venv", str(base_prefix),
+                ),
+                (
+                    "same launcher and base", str(base_python), str(base_python),
+                    str(venv_prefix), str(base_prefix),
+                ),
+            )
+            for label, executable, base_executable, prefix, base in cases:
+                with self.subTest(case=label):
+                    calls = []
+                    with patch.object(practice_host.sys, "platform", "win32"), \
+                            patch.object(practice_host.sys, "prefix", prefix), \
+                            patch.object(practice_host.sys, "base_prefix", base), \
+                            patch.object(practice_host.sys, "executable", executable), \
+                            patch.object(practice_host.sys, "_base_executable", base_executable, create=True):
+                        with self.assertRaises(PracticeHostError) as raised:
+                            PracticeHost.launch(
+                                SESSION_ID, "dry", 0,
+                                popen_factory=lambda *args, **kwargs: calls.append((args, kwargs)),
+                                api=FakeWindowApi(),
+                            )
+                    self.assertEqual(raised.exception.code, "spawn")
+                    self.assertEqual(str(raised.exception), "Practice target could not be started.")
+                    self.assertEqual(calls, [])
+
+    def test_non_windows_venv_keeps_sys_executable_and_minimal_environment(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            prefix = root / "venv"
+            base_prefix = root / "base"
+            prefix.mkdir()
+            base_prefix.mkdir()
+            expected_python = str(root / "python-launcher")
+            with patch.object(practice_host.sys, "platform", "linux"), \
+                    patch.object(practice_host.sys, "prefix", str(prefix)), \
+                    patch.object(practice_host.sys, "base_prefix", str(base_prefix)), \
+                    patch.object(practice_host.sys, "executable", expected_python), \
+                    patch.object(practice_host.sys, "_base_executable", "not-used.exe", create=True):
+                host, _process, _api, captured = self.make_host()
+            self.assertEqual(captured["command"][0], expected_python)
+            self.assertEqual(set(captured["kwargs"]["env"]), {"SystemRoot", "WINDIR"})
+            self.assertNotIn("__PYVENV_LAUNCHER__", captured["kwargs"]["env"])
+            self.assertTrue(host.is_alive())
 
     def test_frozen_launch_uses_only_fixed_sibling_child_executable(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -341,6 +473,80 @@ class PracticeHostTests(unittest.TestCase):
                     patch.object(practice_host.sys, "executable", str(wrong_host)):
                 with self.assertRaises(PracticeHostError):
                     PracticeHost._child_launch_target()
+
+    def test_child_open_failures_are_classified_only_for_exact_known_stopped_replies(self):
+        child_codes = {
+            "protocol_error": "child_protocol_error",
+            "window_error": "child_window_error",
+            "launch_timeout": "child_launch_timeout",
+            "step_timeout": "child_step_timeout",
+            "idle_timeout": "child_idle_timeout",
+            "target_closed": "child_target_closed",
+        }
+        for child_code, host_code in child_codes.items():
+            with self.subTest(child_code=child_code):
+                process = MemoryPopen(response_factory=lambda _message, child_code=child_code: {
+                    "v": 1,
+                    "session": SESSION_ID,
+                    "seq": 0,
+                    "status": "stopped",
+                    "error": child_code,
+                })
+                with self.assertRaises(PracticeHostError) as raised:
+                    PracticeHost.launch(
+                        SESSION_ID, "dry", 0,
+                        popen_factory=lambda *_args, **_kwargs: process,
+                        api=FakeWindowApi(pid=process.pid),
+                    )
+                self.assertEqual(raised.exception.code, host_code)
+                self.assertEqual(str(raised.exception), "Practice target protocol error.")
+                self.assertNotIn(child_code, str(raised.exception))
+
+        malformed_replies = (
+            {"v": 1, "session": SESSION_ID, "seq": 0, "status": "stopped", "error": "unlisted"},
+            {"v": 1, "session": SESSION_ID, "seq": 0, "status": "stopped", "error": True},
+            {"v": 1, "session": SESSION_ID, "seq": True, "status": "stopped", "error": "window_error"},
+            {"v": 1, "session": SESSION_ID, "seq": 1, "status": "stopped", "error": "window_error"},
+            {"v": 1, "session": SESSION_ID, "seq": 0, "status": "stopped", "error": "window_error", "extra": 1},
+            {"v": 1, "session": "f" * 32, "seq": 0, "status": "stopped", "error": "window_error"},
+            {"v": 1, "session": SESSION_ID, "seq": 0, "status": "idle", "error": "window_error"},
+        )
+        for reply in malformed_replies:
+            with self.subTest(reply=reply):
+                process = MemoryPopen(response_factory=lambda _message, reply=reply: reply)
+                with self.assertRaises(PracticeHostError) as raised:
+                    PracticeHost.launch(
+                        SESSION_ID, "dry", 0,
+                        popen_factory=lambda *_args, **_kwargs: process,
+                        api=FakeWindowApi(pid=process.pid),
+                    )
+                self.assertEqual(raised.exception.code, "protocol")
+                self.assertEqual(str(raised.exception), "Practice target protocol error.")
+
+    def test_pipe_eof_and_pipe_io_failures_have_fixed_codes_and_no_details(self):
+        eof_process = MemoryPopen(response_factory=lambda _message: b"")
+        with self.assertRaises(PracticeHostError) as eof:
+            PracticeHost.launch(
+                SESSION_ID, "dry", 0,
+                popen_factory=lambda *_args, **_kwargs: eof_process,
+                api=FakeWindowApi(pid=eof_process.pid),
+            )
+        self.assertEqual(eof.exception.code, "pipe_eof")
+        self.assertEqual(str(eof.exception), "Practice target protocol error.")
+
+        def fail_pipe(_message):
+            raise OSError("sensitive pipe detail")
+
+        pipe_process = MemoryPopen(response_factory=fail_pipe)
+        with self.assertRaises(PracticeHostError) as pipe:
+            PracticeHost.launch(
+                SESSION_ID, "dry", 0,
+                popen_factory=lambda *_args, **_kwargs: pipe_process,
+                api=FakeWindowApi(pid=pipe_process.pid),
+            )
+        self.assertEqual(pipe.exception.code, "pipe_io")
+        self.assertEqual(str(pipe.exception), "Practice target command failed.")
+        self.assertNotIn("sensitive pipe detail", str(pipe.exception))
 
     def test_steps_are_ordered_bounded_and_finish_exactly_after_eighteen(self):
         host, process, _api, _captured = self.make_host()
@@ -565,21 +771,23 @@ class PracticeHostTests(unittest.TestCase):
     def test_wrong_process_pid_or_wrong_window_shape_rejects_open_ack(self):
         process = MemoryPopen()
         api = FakeWindowApi(pid=PID + 1)
-        with self.assertRaises(PracticeHostError):
+        with self.assertRaises(PracticeHostError) as wrong_pid:
             PracticeHost.launch(
                 SESSION_ID, "dry", 0,
                 popen_factory=lambda *_a, **_k: process, api=api,
             )
+        self.assertEqual(wrong_pid.exception.code, "identity")
         self.assertEqual(len(self.messages(process)), 1)
 
         api = FakeWindowApi()
         api.size = (479, 300)
         process = MemoryPopen()
-        with self.assertRaises(PracticeHostError):
+        with self.assertRaises(PracticeHostError) as wrong_size:
             PracticeHost.launch(
                 SESSION_ID, "dry", 0,
                 popen_factory=lambda *_a, **_k: process, api=api,
             )
+        self.assertEqual(wrong_size.exception.code, "identity")
         self.assertEqual(len(self.messages(process)), 1)
 
     def test_open_ack_rejects_bad_session_sequence_extra_fields_and_handle_type(self):
@@ -599,12 +807,13 @@ class PracticeHostTests(unittest.TestCase):
                     return value
 
                 process = MemoryPopen(response_factory=response)
-                with self.assertRaises(PracticeHostError):
+                with self.assertRaises(PracticeHostError) as raised:
                     PracticeHost.launch(
                         SESSION_ID, "dry", 0,
                         popen_factory=lambda *_a, **_k: process,
                         api=FakeWindowApi(pid=process.pid),
                     )
+                self.assertEqual(raised.exception.code, "protocol")
                 self.assertEqual(len(self.messages(process)), 1)
 
     def test_popen_failure_is_suppressed_and_does_not_leak_exception_text(self):
@@ -616,6 +825,7 @@ class PracticeHostTests(unittest.TestCase):
                 SESSION_ID, "dry", 0,
                 popen_factory=fail_to_start, api=FakeWindowApi(),
             )
+        self.assertEqual(raised.exception.code, "spawn")
         self.assertNotIn("sensitive startup detail", str(raised.exception))
 
     def test_protocol_rejects_duplicate_extra_wrong_and_non_ascii_acknowledgments(self):
@@ -667,8 +877,9 @@ class PracticeHostTests(unittest.TestCase):
                     api=FakeWindowApi(pid=process.pid),
                 )
                 with patch.object(PracticeHost, "_MIN_STEP_INTERVAL_SECONDS", 0.0):
-                    with self.assertRaises(PracticeHostError):
+                    with self.assertRaises(PracticeHostError) as raised:
                         host.send_step(0, 1, 0, authorize=lambda: True)
+                self.assertEqual(raised.exception.code, "protocol")
                 self.assertEqual(len(self.messages(process)), 2)
                 self.assertFalse(host.is_alive())
 
@@ -676,13 +887,14 @@ class PracticeHostTests(unittest.TestCase):
         process = MemoryPopen(response_factory=lambda _message: None)
         with patch.object(PracticeHost, "_LAUNCH_TIMEOUT_SECONDS", 0.025):
             start = time.monotonic()
-            with self.assertRaises(PracticeHostError):
+            with self.assertRaises(PracticeHostError) as raised:
                 PracticeHost.launch(
                     SESSION_ID, "training", 0,
                     popen_factory=lambda *_a, **_k: process,
                     clock=lambda: 17.0,
                     api=FakeWindowApi(pid=process.pid),
                 )
+            self.assertEqual(raised.exception.code, "launch_timeout")
             self.assertLess(time.monotonic() - start, 0.3)
         self.assertTrue(self.wait_for(lambda: process.stdin.closed))
 

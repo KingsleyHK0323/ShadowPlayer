@@ -5,6 +5,9 @@ import sys
 import tempfile
 import unittest
 import hashlib
+import io
+import json
+from zipfile import ZIP_STORED, ZipFile, ZipInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
 from shadowplayer_worker.devices.human_input import HumanInputTimeline
@@ -239,6 +242,108 @@ class TeachRouteBoundaryTests(unittest.TestCase):
         self.assertEqual(calls, [])
         handoff.clear_observations()
         self.assertEqual(handoff.counts, (0, 0, 0))
+
+
+class LegacyV4TeachingCompatibilityTests(unittest.TestCase):
+    # OpenAI-Codex_SourceCode03: keep this old ZIP fixture independent of product writers.
+    def test_hand_built_v4_keyboard_teach_zip_loads_and_reexports(self):
+        from shadowplayer_worker.learning.learning_package import (
+            prepare_package_preview, save_package_preview,
+        )
+
+        rows = [
+            [0.0, -90, 100, 1], [0.1, -88, 100, 1],
+            [0.2, -86, 100, 1], [0.3, -84, 100, 1],
+            [0.4, -82, 100, 1], [0.5, -80, 100, 1],
+            [0.6, -78, 100, 1], [0.7, 78, 100, -1],
+            [0.8, 80, 100, -1], [0.9, 82, 100, -1],
+            [1.0, 84, 100, -1], [1.1, 86, 100, -1],
+            [1.2, 88, 100, -1], [1.3, 90, 100, -1],
+        ]
+        sample_bytes = json.dumps(
+            rows, allow_nan=False, separators=(",", ":"),
+        ).encode("ascii")
+        quality = {
+            "schema": "shadowplayer-teach-quality/1",
+            "observations": 14,
+            "direction_labels": 14,
+            "merged_short_press_intervals": 1,
+            "merged_short_press_extra_taps": 1,
+            "ambiguous_skipped_intervals": 0,
+        }
+        manifest = {
+            "version": 4,
+            "package_schema": "shadowplayer-learning-package/4",
+            "algorithm": "signal-catch-knn-v1",
+            "dependencies": {"python": "3.10.0", "third_party": []},
+            "columns": ["elapsed_seconds", "dx", "dy", "action"],
+            "count": 14,
+            "file_sha256": {
+                "samples.json": hashlib.sha256(sample_bytes).hexdigest(),
+            },
+            "provenance": {
+                "source_category": "manual_keyboard",
+                "consent_scope": "this_local_export_only",
+            },
+            "evaluation": {
+                "schema": "shadowplayer-chronological-evaluation/1",
+                "scope": "internal",
+                "status": "unavailable",
+                "reason": "too_few_samples",
+            },
+            "teach_quality": quality,
+        }
+        manifest_bytes = json.dumps(
+            manifest, allow_nan=False, separators=(",", ":"),
+        ).encode("ascii")
+        archive_buffer = io.BytesIO()
+        with ZipFile(archive_buffer, "w", compression=ZIP_STORED) as archive:
+            for name, content in (
+                ("manifest.json", manifest_bytes),
+                ("samples.json", sample_bytes),
+            ):
+                info = ZipInfo(name)
+                info.create_system = 0
+                archive.writestr(info, content)
+        legacy_bytes = archive_buffer.getvalue()
+
+        with tempfile.TemporaryDirectory() as directory:
+            legacy_path = Path(directory) / "legacy-v4-keyboard.zip"
+            reexport_path = Path(directory) / "reexport-v4-keyboard.zip"
+            legacy_path.write_bytes(legacy_bytes)
+            original_digest = hashlib.sha256(legacy_bytes).hexdigest()
+
+            restored = load_package(legacy_path)
+            expected_samples = tuple(tuple(row) for row in rows)
+            self.assertIsInstance(restored, PlayStyle)
+            self.assertTrue(restored.ready)
+            self.assertEqual(restored.package_version, 4)
+            self.assertEqual(restored.source_category, "manual_keyboard")
+            self.assertEqual(restored.consent_scope, "this_local_export_only")
+            self.assertEqual(restored.teach_quality, quality)
+            self.assertEqual(restored.trained_samples(), expected_samples)
+            self.assertEqual(restored.predict(-84, 100), 1)
+            self.assertEqual(restored.predict(84, 100), -1)
+            self.assertEqual(hashlib.sha256(legacy_path.read_bytes()).hexdigest(), original_digest)
+
+            preview = prepare_package_preview(
+                restored,
+                source_category="manual_keyboard",
+                consent_scope="this_local_export_only",
+            )
+            self.assertEqual(preview.manifest["version"], 4)
+            save_package_preview(preview, reexport_path)
+            reloaded = load_package(reexport_path)
+            self.assertEqual(reloaded.package_version, 4)
+            self.assertEqual(reloaded.source_category, restored.source_category)
+            self.assertEqual(reloaded.consent_scope, restored.consent_scope)
+            self.assertEqual(reloaded.teach_quality, restored.teach_quality)
+            self.assertEqual(reloaded.trained_samples(), restored.trained_samples())
+            self.assertEqual(reloaded.predict(-84, 100), restored.predict(-84, 100))
+            self.assertEqual(reloaded.predict(84, 100), restored.predict(84, 100))
+            self.assertEqual(
+                hashlib.sha256(legacy_path.read_bytes()).hexdigest(), original_digest,
+            )
 
 if __name__ == "__main__":
     unittest.main()

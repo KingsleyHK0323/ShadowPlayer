@@ -1,8 +1,13 @@
 # Change Log
 
-## Unreleased 1.0.1 candidate — digit-strip and paired historical review (#35)
+## Unreleased Snapshot v1.0.1 — learning ZIP compatibility (#35)
 
 - Document per-sample undo and distinct-frame support, v8 round-status requirements for source policies after reload, and local-only historical comparison export scope.
+- Document the proposed Snapshot v1.0.1 learning-file preparation flow: export a learning ZIP, restart ShadowPlayer, and review it with **Load local learning ZIP…**. Check the release title, tag and installer SHA-256 before installation. After installation, compare the 40-character source commit shown under **Settings > About, license and privacy** with the Release metadata.
+- Keep published v1.0.0 historical, identify Snapshot v1.0.1 by its own release title and tag, and require separate verification for any later formal version.
+- Clarify per-game workspace reconnection, JSONL row export, and that ZIP loading does not restore capture, teaching, AI or input permissions.
+- Cover a separate synthetic v4 learning-ZIP round trip and fixed synthetic v5 and v8 learning-ZIP fixtures in the compatibility tests.
+- Plan GitHub-hosted Windows checks that launch the virtual environment through its base interpreter, retain the venv context and verify the actual child PID. Also check fixed refusal classifications, workspace reopen and install-data retention. No test or release result is claimed.
 - Validate the fixed selected-window rectangle and exclusion boxes before capture. Reject invalid coordinates or masks, allow a valid empty mask list, and crop and black-mask retained frames before preview or downstream use. Native `PrintWindow` still renders the selected window client. Planned GitHub-hosted Windows checks use the app-owned synthetic Practice child and do not cover a real desktop or third-party games. Acceptance remains pending.
 - Invalidate an in-progress undo when a frame-change notification arrives, even if no earlier reading is displayed. Report each conflicting cell by its physical left-to-right position, including multiple cells that contain the same conflicting shape.
 - Show two comparisons in all five display languages. The first compares the accepted local AI annotation with all human training examples. The second excludes the selected human answer from the reference group. Both count every holdout row, including unknown results. Direction accuracy counts only answered rows. The existing `.spcompare.json` export lets you recompute the reference and assisted results without the selected human answer. It omits that answer and the three-group report. Export sends no further request.
@@ -44,12 +49,12 @@
 - Extend the installed GUI self-check with an in-memory synthetic version 5-to-8 learning-package round trip that checks manual samples, a locally reviewed AI annotation, reloaded model samples and review provenance.
 - Add offline fake-transport coverage for six cloud-provider and Ollama-local pairings, plus hosted Tk coverage for a synthetic Ollama metadata failure. The UI check verifies the fixed diagnostic and unchanged provider and model selection without exposing raw error details. No passing hosted result or live AI behavior is claimed. <!-- OpenAI-Codex_SourceCode04 -->
 
-- These source-candidate changes have not been verified with live Ollama or physical controller hardware and do not establish full real-user acceptance. <!-- OpenAI-Codex_Source_Code_05 -->
+- These Snapshot v1.0.1 candidate changes have not been verified with live Ollama or physical controller hardware and do not establish full real-user acceptance. <!-- OpenAI-Codex_Source_Code_05 -->
 
-## 2026-12-21 — Windows 1.0.1 candidate identity
+## 2026-12-21 — Windows 1.0.1 package identity
 
 - Set the Windows product and Start Menu shortcut names to ShadowPlayer and the publisher to KingsleyHK0323. Both installer formats replace the v1.0.0 registration and shortcut during an upgrade.
-- Preserve the published v1.0.0 release as historical and distinguish the unpublished, unsigned 1.0.1 candidate. <!-- OpenAI-Codex -->
+- Preserve the published v1.0.0 release as historical and record the unsigned 1.0.1 package identity that is now documented as Snapshot v1.0.1. <!-- OpenAI-Codex -->
 
 ## 2026-12-21 — Display language guidance (#43)
 

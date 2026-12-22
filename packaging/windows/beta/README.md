@@ -1,6 +1,6 @@
-# Windows 1.0.1 Public Beta Bundle
+# Snapshot v1.0.1 — Windows Bundle
 
-This folder defines the Windows x64 PyInstaller one-folder payload for the ShadowPlayer 1.0.1 candidate. It keeps the GUI entry and first-party practice child as separate executables in one payload.
+This folder defines the Windows x64 PyInstaller one-folder payload for the ShadowPlayer Snapshot v1.0.1. It keeps the GUI entry and first-party practice child as separate executables in one payload. The intended GitHub Release title is `Snapshot v1.0.1`, with tag `Snapshot-v1.0.1`. This source document does not establish that the Release has been published or that validation has passed.
 
 ## Payload layout
 
@@ -8,7 +8,7 @@ The payload directory is `ShadowPlayer_1.0.1_x64`. It contains `ShadowPlayer.exe
 
 The build is pinned to Python 3.14.11 x64 and PyInstaller 6.22.3. It includes the package icon assets, Tcl/Tk 9.0.5, Tkinter, and Pillow. The spec collects package submodules and Pillow data. Conflicting files shared by the two analyses stop the build instead of silently replacing one copy.
 
-The candidate product name is `ShadowPlayer`, version `1.0.1` (PE file version `1.0.1.0`), with publisher `KingsleyHK0323`. The App, Practice, and Setup executables use `ShadowPlayer` as their PE `ProductName`. Their `FileDescription` values are `ShadowPlayer`, `ShadowPlayer Practice`, and `ShadowPlayer Setup`. The Start Menu entry is `ShadowPlayer\ShadowPlayer.lnk`. Its shortcut display name and Description are `ShadowPlayer`. The first-use notice retains the versioned title `ShadowPlayer 1.0.1 Public Beta — Terms, privacy and data use`. The candidate MSI ProductCode is `{88286D65-1B19-4DE5-9623-CD172180311A}` and its UpgradeCode remains `{4A5315AC-1648-50E0-A775-EA9B27AE5C70}`. The candidate installers are unsigned. <!-- OpenAI-Codex -->
+The Snapshot product name is `ShadowPlayer`, version `1.0.1` (PE file version `1.0.1.0`), with publisher `KingsleyHK0323`. The App, Practice, and Setup executables use `ShadowPlayer` as their PE `ProductName`. Their `FileDescription` values are `ShadowPlayer`, `ShadowPlayer Practice`, and `ShadowPlayer Setup`. The Start Menu entry is `ShadowPlayer\ShadowPlayer.lnk`. Its shortcut display name and Description are `ShadowPlayer`. The in-app first-use notice retains the versioned title `ShadowPlayer 1.0.1 Public Beta — Terms, privacy and data use`, which is separate from the GitHub Release title. The Snapshot MSI ProductCode is `{88286D65-1B19-4DE5-9623-CD172180311A}` and its UpgradeCode remains `{4A5315AC-1648-50E0-A775-EA9B27AE5C70}`. The Snapshot installers are unsigned. <!-- OpenAI-Codex -->
 
 ## Hosted Windows build
 
@@ -28,13 +28,27 @@ The build also statically parses each inline PowerShell block in the publisher w
 
 ## Historical v1.0.0 release path
 
-The existing publisher configuration and v1.0.0 tag apply only to the published v1.0.0 release. The historical latest tag is `e462416473fe76907f9c0396cea4919f0b682869`. The legacy release ID is `480019534`, titled `Error Version 0.0.1 Public Beta`. The `0.0.1` tag and release names remain unused. Do not use this historical publisher path to publish the 1.0.1 candidate.
+The existing publisher configuration and v1.0.0 tag apply only to the published v1.0.0 release. The historical latest tag is `e462416473fe76907f9c0396cea4919f0b682869`. The legacy release ID is `480019534`, titled `Error Version 0.0.1 Public Beta`. The `0.0.1` tag and release names remain unused. Do not use this historical publisher path to publish Snapshot v1.0.1.
 
 The already-published v1.0.0 installer and checksum paths are:
 
 - ShadowPlayer_1.0.0_x64_en-US.msi: https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/v1.0.0/ShadowPlayer_1.0.0_x64_en-US.msi
 - ShadowPlayer_1.0.0_x64-setup.exe: https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/v1.0.0/ShadowPlayer_1.0.0_x64-setup.exe
 - SHA256SUMS.txt: https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/v1.0.0/SHA256SUMS.txt
+
+## Snapshot v1.0.1 installation and user-file preservation
+
+Use this section only after a GitHub Release titled `Snapshot v1.0.1` with tag `Snapshot-v1.0.1` exists. The published v1.0.0 release and its `v1.0.0` tag remain historical and unchanged. This source document does not confirm publication or successful validation.
+
+Choose one unsigned x64 installer from that Release: `ShadowPlayer_1.0.1_x64-setup.exe` or `ShadowPlayer_1.0.1_x64_en-US.msi`. Do not run both installers for the same installation or upgrade. Before running the selected file, compare its local SHA-256 with the matching entry in the `SHA256SUMS.txt` asset from the same Release. In the app, open Settings and choose `About / license and privacy…`. Compare the displayed `source commit` build identity with the source commit attached to the Release. `Acceptance build · Build source not verified` does not verify the Release source.
+
+Before upgrading from v1.0.0 or uninstalling, first save a separate learning ZIP while ShadowPlayer is open. On the Learning data page, use `Export selected…`. The ZIP contains only the items selected for that export; it is not a full backup of the selected workspace folder or its database. In the Learning data workspace, `Export file…` copies the selected file and `Export folder…` copies the selected folder to an external location. Neither action creates a ZIP or copies the whole workspace.
+
+Then close ShadowPlayer. Copy the complete user-selected workspace folder, including any database and JSON or JSONL files it contains, to a separate backup folder outside both the workspace and application installation directory. Also copy any relevant database or JSON/JSONL files stored outside that folder. Keep the learning ZIP in that external backup folder too. Do not rely on the installer or the individual file/folder export actions as a complete workspace backup. For each external backup file, record its path, byte length, and SHA-256. In PowerShell, `Get-Item -LiteralPath '<file>'` reports the length and `Get-FileHash -LiteralPath '<file>' -Algorithm SHA256` reports the digest.
+
+After installation or upgrade, compare the external backup files with the recorded lengths and digests. Before uninstalling, close ShadowPlayer and make a fresh external copy of the complete workspace. After removal, verify the external backup's file lengths and digests again. Keep it until any needed learning data has been restored and checked. Hosted installer checks do not establish preservation of a user's real files.
+
+A future formal release or different installer package must not be assumed to upgrade this MSI solely because it reports MSI ProductVersion `1.0.1`. Use a new version identity and complete explicit fresh-install and upgrade validation before claiming compatibility.
 
 ## Entry behavior
 
@@ -61,8 +75,10 @@ python -B -I tests/python/packaging/test_windows_bundle.py -q
 python -B -I -m unittest discover -s tests/python/packaging -t tests/python/packaging -p test_windows_bundle.py -q
 ```
 
-The PyInstaller stage in this directory creates only the one-folder payload. The 1.0.1 candidate installer names are `ShadowPlayer_1.0.1_x64_en-US.msi` and `ShadowPlayer_1.0.1_x64-setup.exe`. The planned hosted installation scope has four cases: fresh MSI, fresh Setup EXE, upgrade from the published v1.0.0 MSI to the candidate MSI, and upgrade from that same v1.0.0 MSI using the candidate Setup EXE. Upgrade validation is bound to the published v1.0.0 MSI SHA-256 `BEF6DFDE795932B2C0BE699CFA3CD49C07D99117C0499ECD227A491635F40B35` and fixed identity. Each case checks Windows registration, both installed executables, the first-use notice Cancel path, and removal of the candidate product. Upgrade cases also check that the v1.0.0 registration and shortcut are removed. These checks do not cover real-game operation, live AI learning, or hardware compatibility. <!-- OpenAI-Codex -->
+The PyInstaller stage in this directory creates only the one-folder payload. The Snapshot v1.0.1 installer names are `ShadowPlayer_1.0.1_x64_en-US.msi` and `ShadowPlayer_1.0.1_x64-setup.exe`. The planned hosted installation scope (not a test result) has four cases: fresh MSI, fresh Setup EXE, upgrade from the published v1.0.0 MSI to the Snapshot MSI, and upgrade from that same v1.0.0 MSI using the Snapshot Setup EXE. Upgrade validation is bound to the published v1.0.0 MSI SHA-256 `BEF6DFDE795932B2C0BE699CFA3CD49C07D99117C0499ECD227A491635F40B35` and fixed identity. Each case checks Windows registration, both installed executables, the first-use notice Cancel path, and removal of the Snapshot product. Upgrade cases also check that the v1.0.0 registration and shortcut are removed. These checks do not cover preservation of real user files, real-game operation, live AI learning, or hardware compatibility. <!-- OpenAI-Codex -->
 
 <!-- OpenAI-Codex -->
 
 <!-- OpenAI-Codex_SourceCode01 -->
+
+<!-- OpenAI-Codex_SourceCode05 -->

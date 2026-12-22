@@ -45,6 +45,24 @@ EXPECTED_PROVIDER_LABELS = (
 )
 UI_TIMEOUT_MS = 20_000
 
+# Map only fixed host codes to non-sensitive hosted-test markers.
+PRACTICE_HOST_ERROR_MARKERS = {
+    "spawn": "PRACTICE_CHILD_SPAWN_FAILED",
+    "pipe_io": "PRACTICE_CHILD_PIPE_IO_FAILED",
+    "pipe_eof": "PRACTICE_CHILD_PIPE_EOF",
+    "protocol": "PRACTICE_CHILD_PROTOCOL_FAILED",
+    "identity": "PRACTICE_CHILD_IDENTITY_FAILED",
+    "launch_timeout": "PRACTICE_CHILD_LAUNCH_TIMEOUT",
+    "child_protocol_error": "PRACTICE_TARGET_PROTOCOL_ERROR",
+    "child_window_error": "PRACTICE_TARGET_WINDOW_ERROR",
+    "child_launch_timeout": "PRACTICE_TARGET_LAUNCH_TIMEOUT",
+    "child_step_timeout": "PRACTICE_TARGET_STEP_TIMEOUT",
+    "child_idle_timeout": "PRACTICE_TARGET_IDLE_TIMEOUT",
+    "child_target_closed": "PRACTICE_TARGET_CLOSED",
+    "unknown": "PRACTICE_CHILD_UNKNOWN_FAILURE",
+}
+PRACTICE_HOST_UNKNOWN_MARKER = "PRACTICE_CHILD_UNKNOWN_FAILURE"
+
 
 class _CheckFailure(RuntimeError):
     def __init__(self, stage: str, code: str, line: int) -> None:
@@ -959,8 +977,19 @@ def _verify_native_practice_capture(tk, scope_preview, practice_host, practice_t
                 secrets.token_hex(16), "dry", 0, api=api,
             )
         except Exception as error:
+            try:
+                host_error_code = getattr(error, "code", "unknown")
+            except Exception:
+                host_error_code = "unknown"
+            failure_code = (
+                PRACTICE_HOST_ERROR_MARKERS.get(
+                    host_error_code, PRACTICE_HOST_UNKNOWN_MARKER,
+                )
+                if type(host_error_code) is str
+                else PRACTICE_HOST_UNKNOWN_MARKER
+            )
             raise _CheckFailure(
-                stage, "PRACTICE_CHILD_LAUNCH_FAILED",
+                stage, failure_code,
                 _last_traceback_line(error.__traceback__),
             ) from None
 
