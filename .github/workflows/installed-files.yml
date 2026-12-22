@@ -1,0 +1,805 @@
+name: Installed files inventory acceptance
+
+on:
+  push:
+    branches:
+      - Source_Code
+    paths:
+      - .github/workflows/installed-files.yml
+      - packaging/windows/inventory/**
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  v100-setup:
+    name: v1.0.0 setup installed files
+    if: ${{ github.repository == 'KingsleyHK0323/ShadowPlayer' && github.ref == 'refs/heads/Source_Code' }}
+    runs-on: windows-2025
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      CASE_ID: v100-setup
+      EXPECTED_REPOSITORY: KingsleyHK0323/ShadowPlayer
+      EXPECTED_TAG: v1.0.0
+      EXPECTED_RELEASE_ID: '490819095'
+      EXPECTED_RELEASE_TITLE: 'ShadowPlayer 1.0.0 testing Version'
+      PIN_TAG_COMMIT: 2bb66caabbc54034872e876dc94f62937ac6e1fe
+      EXPECTED_KIND: setup
+      SETUP_NAME: ShadowPlayer_1.0.0_x64-setup.exe
+      MSI_NAME: ShadowPlayer_1.0.0_x64_en-US.msi
+      SUMS_NAME: SHA256SUMS.txt
+      PIN_SETUP_SHA256: 85894309e4244f8976af1a026dfc6efa164a10418754e9962e114c7aa349d245
+      PIN_MSI_SHA256: bef6dfde795932b2c0be699cfa3cd49c07d99117c0499ecd227a491635f40b35
+      PIN_SUMS_SHA256: 367fb7f1fd2cbbb59348e3b51bf43b3e480a8e7f48ce0949458683bf2fd40b11
+      PIN_SETUP_ASSET_ID: '914490139'
+      PIN_MSI_ASSET_ID: '914490137'
+      PIN_SUMS_ASSET_ID: '914490140'
+      PIN_SETUP_SIZE: '27617336'
+      PIN_MSI_SIZE: '27602944'
+      PIN_SUMS_SIZE: '198'
+    steps:
+      - name: Checkout the triggering Source_Code commit without persisted credentials
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Verify the published release metadata and pinned asset bytes
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-StrictMode -Version Latest
+
+          if ($env:PIN_TAG_COMMIT -cnotmatch '\A[0-9a-f]{40}\z') { throw 'The release tag commit pin is unset or malformed.' }
+          foreach ($pin in @(
+            @{ Name = 'setup'; Hash = $env:PIN_SETUP_SHA256; Size = $env:PIN_SETUP_SIZE; AssetId = $env:PIN_SETUP_ASSET_ID },
+            @{ Name = 'msi'; Hash = $env:PIN_MSI_SHA256; Size = $env:PIN_MSI_SIZE; AssetId = $env:PIN_MSI_ASSET_ID },
+            @{ Name = 'sums'; Hash = $env:PIN_SUMS_SHA256; Size = $env:PIN_SUMS_SIZE; AssetId = $env:PIN_SUMS_ASSET_ID }
+          )) {
+            if ($pin.Hash -cnotmatch '\A[0-9a-f]{64}\z') { throw "The $($pin.Name) SHA-256 pin is unset or malformed." }
+            $parsedSize = 0L
+            if (-not [Int64]::TryParse([string]$pin.Size, [ref]$parsedSize) -or $parsedSize -le 0) { throw "The $($pin.Name) size pin is unset or malformed." }
+            $parsedAssetId = 0L
+            if (-not [Int64]::TryParse([string]$pin.AssetId, [ref]$parsedAssetId) -or $parsedAssetId -le 0) { throw "The $($pin.Name) asset ID pin is unset or malformed." }
+          }
+          $expectedReleaseId = 0L
+          if (-not [Int64]::TryParse($env:EXPECTED_RELEASE_ID, [ref]$expectedReleaseId) -or $expectedReleaseId -le 0) { throw 'The release ID pin is unset or malformed.' }
+
+          $releaseOutput = & gh api "repos/$($env:EXPECTED_REPOSITORY)/releases/tags/$($env:EXPECTED_TAG)"
+          if ($LASTEXITCODE -ne 0) { throw 'GitHub API release lookup failed.' }
+          $release = ($releaseOutput -join [Environment]::NewLine) | ConvertFrom-Json
+          if ($null -eq $release -or $release.tag_name -cne $env:EXPECTED_TAG -or $release.name -cne $env:EXPECTED_RELEASE_TITLE) { throw 'Published release tag or title does not match its fixed identity.' }
+          if ([string]$release.id -cnotmatch '\A[1-9][0-9]*\z') { throw 'Published release ID is invalid.' }
+          if ([Int64]$release.id -ne $expectedReleaseId) { throw 'Published release ID differs from its fixed pin.' }
+          if ($release.draft -ne $false -or $release.prerelease -ne $false -or [string]::IsNullOrWhiteSpace([string]$release.published_at)) { throw 'Release is not a published stable release.' }
+
+          $commitOutput = & gh api "repos/$($env:EXPECTED_REPOSITORY)/commits/$($env:EXPECTED_TAG)" --jq .sha
+          if ($LASTEXITCODE -ne 0) { throw 'GitHub API tag commit lookup failed.' }
+          $actualTagCommit = [string]($commitOutput -join '')
+          if ($actualTagCommit -cne $env:PIN_TAG_COMMIT) { throw 'Release tag does not resolve to its pinned commit.' }
+
+          $expectedAssets = @(
+            @{ Name = $env:SETUP_NAME; Hash = $env:PIN_SETUP_SHA256; Size = [Int64]::Parse($env:PIN_SETUP_SIZE, [Globalization.CultureInfo]::InvariantCulture); AssetId = [Int64]::Parse($env:PIN_SETUP_ASSET_ID, [Globalization.CultureInfo]::InvariantCulture) },
+            @{ Name = $env:MSI_NAME; Hash = $env:PIN_MSI_SHA256; Size = [Int64]::Parse($env:PIN_MSI_SIZE, [Globalization.CultureInfo]::InvariantCulture); AssetId = [Int64]::Parse($env:PIN_MSI_ASSET_ID, [Globalization.CultureInfo]::InvariantCulture) },
+            @{ Name = $env:SUMS_NAME; Hash = $env:PIN_SUMS_SHA256; Size = [Int64]::Parse($env:PIN_SUMS_SIZE, [Globalization.CultureInfo]::InvariantCulture); AssetId = [Int64]::Parse($env:PIN_SUMS_ASSET_ID, [Globalization.CultureInfo]::InvariantCulture) }
+          )
+          $releaseAssets = @($release.assets)
+          if ($releaseAssets.Count -ne 3) { throw 'Published release must contain exactly three assets.' }
+          $actualNames = [string[]]@($releaseAssets | ForEach-Object { [string]$_.name })
+          $expectedNames = [string[]]@($expectedAssets | ForEach-Object { [string]$_.Name })
+          [Array]::Sort($actualNames, [StringComparer]::Ordinal)
+          [Array]::Sort($expectedNames, [StringComparer]::Ordinal)
+          if (($actualNames -join '|') -cne ($expectedNames -join '|')) { throw 'Published asset filenames are not the fixed installer and checksum set.' }
+          foreach ($expected in $expectedAssets) {
+            $matches = @($releaseAssets | Where-Object { [string]$_.name -ceq $expected.Name })
+            if ($matches.Count -ne 1) { throw "Published asset metadata is missing or duplicated: $($expected.Name)." }
+            $asset = $matches[0]
+            if ($asset.state -cne 'uploaded' -or [Int64]$asset.size -ne $expected.Size) { throw "Published asset state or size differs from its pin: $($expected.Name)." }
+            if ([Int64]$asset.id -ne $expected.AssetId) { throw "Published asset ID differs from its pin: $($expected.Name)." }
+            if ([string]$asset.digest -cne "sha256:$($expected.Hash)") { throw "GitHub API asset digest differs from its pin: $($expected.Name)." }
+            $expectedUrl = "https://github.com/$($env:EXPECTED_REPOSITORY)/releases/download/$($env:EXPECTED_TAG)/$($expected.Name)"
+            if ([string]$asset.browser_download_url -cne $expectedUrl) { throw "Published asset URL is not the fixed official URL: $($expected.Name)." }
+          }
+
+          $installerDirectory = Join-Path $env:RUNNER_TEMP "installed46-$($env:CASE_ID)-installers"
+          if (Test-Path -LiteralPath $installerDirectory) { throw 'Installer input directory must be new.' }
+          [void][IO.Directory]::CreateDirectory($installerDirectory)
+          & gh release download $env:EXPECTED_TAG --repo $env:EXPECTED_REPOSITORY --dir $installerDirectory
+          if ($LASTEXITCODE -ne 0) { throw 'GitHub CLI release asset download failed.' }
+
+          $downloaded = @(Get-ChildItem -LiteralPath $installerDirectory -Force)
+          if ($downloaded.Count -ne 3 -or @($downloaded | Where-Object { $_.PSIsContainer }).Count -ne 0) { throw 'Downloaded input must be exactly three regular files.' }
+          $downloadedNames = [string[]]@($downloaded | ForEach-Object { $_.Name })
+          [Array]::Sort($downloadedNames, [StringComparer]::Ordinal)
+          if (($downloadedNames -join '|') -cne ($expectedNames -join '|')) { throw 'Downloaded filename set differs from the API asset set.' }
+          foreach ($expected in $expectedAssets) {
+            $assetPath = Join-Path $installerDirectory $expected.Name
+            $file = Get-Item -LiteralPath $assetPath -Force
+            if ($file.Length -ne $expected.Size -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw "Downloaded asset size or file type differs from its pin: $($expected.Name)." }
+            $actualHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $assetPath).Hash.ToLowerInvariant()
+            if ($actualHash -cne $expected.Hash) { throw "Downloaded asset bytes differ from the pinned SHA-256: $($expected.Name)." }
+          }
+
+          $sumsPath = Join-Path $installerDirectory $env:SUMS_NAME
+          $sumBytes = [IO.File]::ReadAllBytes($sumsPath)
+          if ($sumBytes.Length -ge 3 -and $sumBytes[0] -eq 0xEF -and $sumBytes[1] -eq 0xBB -and $sumBytes[2] -eq 0xBF) { throw 'SHA256SUMS.txt must be UTF-8 without a byte-order mark.' }
+          $sumText = [IO.File]::ReadAllText($sumsPath, [Text.UTF8Encoding]::new($false, $true))
+          $lf = [string][char]10
+          $expectedSums = "$($env:PIN_MSI_SHA256)  $($env:MSI_NAME)$lf$($env:PIN_SETUP_SHA256)  $($env:SETUP_NAME)$lf"
+          if ($sumText -cne $expectedSums) { throw 'SHA256SUMS.txt does not contain the two exact pinned installer lines.' }
+          'Release metadata, API digests, file bytes and checksum contents match fixed pins.'
+
+      - name: Measure installed-file inventory and verify nonzero process status
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-StrictMode -Version Latest
+          $installerDirectory = Join-Path $env:RUNNER_TEMP "installed46-$($env:CASE_ID)-installers"
+          $caseDirectory = Join-Path $env:RUNNER_TEMP "installed46-$($env:CASE_ID)-case"
+          if (-not (Test-Path -LiteralPath $installerDirectory -PathType Container)) { throw 'Verified installer directory is missing.' }
+          if (Test-Path -LiteralPath $caseDirectory) { throw 'Case output directory must be new.' }
+          [void][IO.Directory]::CreateDirectory($caseDirectory)
+          $outFile = Join-Path $caseDirectory 'case.json'
+
+          $measureScript = Join-Path $env:GITHUB_WORKSPACE 'packaging/windows/inventory/Measure-InstalledFiles.ps1'
+          $measureArguments = @(
+            '-NoProfile',
+            '-File',
+            $measureScript,
+            '-Tag',
+            $env:EXPECTED_TAG,
+            '-Kind',
+            $env:EXPECTED_KIND,
+            '-InstallerDirectory',
+            $installerDirectory,
+            '-MsiSha256',
+            $env:PIN_MSI_SHA256,
+            '-SetupSha256',
+            $env:PIN_SETUP_SHA256,
+            '-OutFile',
+            $outFile
+          )
+          & pwsh @measureArguments
+          $measurementExitCode = $LASTEXITCODE
+          if ($measurementExitCode -ne 0) { exit $measurementExitCode }
+
+          $caseEntries = @(Get-ChildItem -LiteralPath $caseDirectory -Force)
+          if ($caseEntries.Count -ne 1 -or $caseEntries[0].Name -cne 'case.json' -or $caseEntries[0].PSIsContainer) { throw 'Measurement must create only case.json.' }
+          if ($caseEntries[0].Length -lt 1 -or $caseEntries[0].Length -gt 1048576 -or ($caseEntries[0].Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'Measurement output is empty, oversized or not a regular file.' }
+
+      - name: Upload only the validated case JSON
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: v100-setup
+          path: ${{ runner.temp }}/installed46-v100-setup-case/case.json
+          if-no-files-found: error
+          retention-days: 7
+
+  v100-msi:
+    name: v1.0.0 MSI installed files
+    if: ${{ github.repository == 'KingsleyHK0323/ShadowPlayer' && github.ref == 'refs/heads/Source_Code' }}
+    runs-on: windows-2025
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      CASE_ID: v100-msi
+      EXPECTED_REPOSITORY: KingsleyHK0323/ShadowPlayer
+      EXPECTED_TAG: v1.0.0
+      EXPECTED_RELEASE_ID: '490819095'
+      EXPECTED_RELEASE_TITLE: 'ShadowPlayer 1.0.0 testing Version'
+      PIN_TAG_COMMIT: 2bb66caabbc54034872e876dc94f62937ac6e1fe
+      EXPECTED_KIND: msi
+      SETUP_NAME: ShadowPlayer_1.0.0_x64-setup.exe
+      MSI_NAME: ShadowPlayer_1.0.0_x64_en-US.msi
+      SUMS_NAME: SHA256SUMS.txt
+      PIN_SETUP_SHA256: 85894309e4244f8976af1a026dfc6efa164a10418754e9962e114c7aa349d245
+      PIN_MSI_SHA256: bef6dfde795932b2c0be699cfa3cd49c07d99117c0499ecd227a491635f40b35
+      PIN_SUMS_SHA256: 367fb7f1fd2cbbb59348e3b51bf43b3e480a8e7f48ce0949458683bf2fd40b11
+      PIN_SETUP_ASSET_ID: '914490139'
+      PIN_MSI_ASSET_ID: '914490137'
+      PIN_SUMS_ASSET_ID: '914490140'
+      PIN_SETUP_SIZE: '27617336'
+      PIN_MSI_SIZE: '27602944'
+      PIN_SUMS_SIZE: '198'
+    steps:
+      - name: Checkout the triggering Source_Code commit without persisted credentials
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Verify the published release metadata and pinned asset bytes
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-StrictMode -Version Latest
+
+          if ($env:PIN_TAG_COMMIT -cnotmatch '\A[0-9a-f]{40}\z') { throw 'The release tag commit pin is unset or malformed.' }
+          foreach ($pin in @(
+            @{ Name = 'setup'; Hash = $env:PIN_SETUP_SHA256; Size = $env:PIN_SETUP_SIZE; AssetId = $env:PIN_SETUP_ASSET_ID },
+            @{ Name = 'msi'; Hash = $env:PIN_MSI_SHA256; Size = $env:PIN_MSI_SIZE; AssetId = $env:PIN_MSI_ASSET_ID },
+            @{ Name = 'sums'; Hash = $env:PIN_SUMS_SHA256; Size = $env:PIN_SUMS_SIZE; AssetId = $env:PIN_SUMS_ASSET_ID }
+          )) {
+            if ($pin.Hash -cnotmatch '\A[0-9a-f]{64}\z') { throw "The $($pin.Name) SHA-256 pin is unset or malformed." }
+            $parsedSize = 0L
+            if (-not [Int64]::TryParse([string]$pin.Size, [ref]$parsedSize) -or $parsedSize -le 0) { throw "The $($pin.Name) size pin is unset or malformed." }
+            $parsedAssetId = 0L
+            if (-not [Int64]::TryParse([string]$pin.AssetId, [ref]$parsedAssetId) -or $parsedAssetId -le 0) { throw "The $($pin.Name) asset ID pin is unset or malformed." }
+          }
+          $expectedReleaseId = 0L
+          if (-not [Int64]::TryParse($env:EXPECTED_RELEASE_ID, [ref]$expectedReleaseId) -or $expectedReleaseId -le 0) { throw 'The release ID pin is unset or malformed.' }
+
+          $releaseOutput = & gh api "repos/$($env:EXPECTED_REPOSITORY)/releases/tags/$($env:EXPECTED_TAG)"
+          if ($LASTEXITCODE -ne 0) { throw 'GitHub API release lookup failed.' }
+          $release = ($releaseOutput -join [Environment]::NewLine) | ConvertFrom-Json
+          if ($null -eq $release -or $release.tag_name -cne $env:EXPECTED_TAG -or $release.name -cne $env:EXPECTED_RELEASE_TITLE) { throw 'Published release tag or title does not match its fixed identity.' }
+          if ([string]$release.id -cnotmatch '\A[1-9][0-9]*\z') { throw 'Published release ID is invalid.' }
+          if ([Int64]$release.id -ne $expectedReleaseId) { throw 'Published release ID differs from its fixed pin.' }
+          if ($release.draft -ne $false -or $release.prerelease -ne $false -or [string]::IsNullOrWhiteSpace([string]$release.published_at)) { throw 'Release is not a published stable release.' }
+
+          $commitOutput = & gh api "repos/$($env:EXPECTED_REPOSITORY)/commits/$($env:EXPECTED_TAG)" --jq .sha
+          if ($LASTEXITCODE -ne 0) { throw 'GitHub API tag commit lookup failed.' }
+          $actualTagCommit = [string]($commitOutput -join '')
+          if ($actualTagCommit -cne $env:PIN_TAG_COMMIT) { throw 'Release tag does not resolve to its pinned commit.' }
+
+          $expectedAssets = @(
+            @{ Name = $env:SETUP_NAME; Hash = $env:PIN_SETUP_SHA256; Size = [Int64]::Parse($env:PIN_SETUP_SIZE, [Globalization.CultureInfo]::InvariantCulture); AssetId = [Int64]::Parse($env:PIN_SETUP_ASSET_ID, [Globalization.CultureInfo]::InvariantCulture) },
+            @{ Name = $env:MSI_NAME; Hash = $env:PIN_MSI_SHA256; Size = [Int64]::Parse($env:PIN_MSI_SIZE, [Globalization.CultureInfo]::InvariantCulture); AssetId = [Int64]::Parse($env:PIN_MSI_ASSET_ID, [Globalization.CultureInfo]::InvariantCulture) },
+            @{ Name = $env:SUMS_NAME; Hash = $env:PIN_SUMS_SHA256; Size = [Int64]::Parse($env:PIN_SUMS_SIZE, [Globalization.CultureInfo]::InvariantCulture); AssetId = [Int64]::Parse($env:PIN_SUMS_ASSET_ID, [Globalization.CultureInfo]::InvariantCulture) }
+          )
+          $releaseAssets = @($release.assets)
+          if ($releaseAssets.Count -ne 3) { throw 'Published release must contain exactly three assets.' }
+          $actualNames = [string[]]@($releaseAssets | ForEach-Object { [string]$_.name })
+          $expectedNames = [string[]]@($expectedAssets | ForEach-Object { [string]$_.Name })
+          [Array]::Sort($actualNames, [StringComparer]::Ordinal)
+          [Array]::Sort($expectedNames, [StringComparer]::Ordinal)
+          if (($actualNames -join '|') -cne ($expectedNames -join '|')) { throw 'Published asset filenames are not the fixed installer and checksum set.' }
+          foreach ($expected in $expectedAssets) {
+            $matches = @($releaseAssets | Where-Object { [string]$_.name -ceq $expected.Name })
+            if ($matches.Count -ne 1) { throw "Published asset metadata is missing or duplicated: $($expected.Name)." }
+            $asset = $matches[0]
+            if ($asset.state -cne 'uploaded' -or [Int64]$asset.size -ne $expected.Size) { throw "Published asset state or size differs from its pin: $($expected.Name)." }
+            if ([Int64]$asset.id -ne $expected.AssetId) { throw "Published asset ID differs from its pin: $($expected.Name)." }
+            if ([string]$asset.digest -cne "sha256:$($expected.Hash)") { throw "GitHub API asset digest differs from its pin: $($expected.Name)." }
+            $expectedUrl = "https://github.com/$($env:EXPECTED_REPOSITORY)/releases/download/$($env:EXPECTED_TAG)/$($expected.Name)"
+            if ([string]$asset.browser_download_url -cne $expectedUrl) { throw "Published asset URL is not the fixed official URL: $($expected.Name)." }
+          }
+
+          $installerDirectory = Join-Path $env:RUNNER_TEMP "installed46-$($env:CASE_ID)-installers"
+          if (Test-Path -LiteralPath $installerDirectory) { throw 'Installer input directory must be new.' }
+          [void][IO.Directory]::CreateDirectory($installerDirectory)
+          & gh release download $env:EXPECTED_TAG --repo $env:EXPECTED_REPOSITORY --dir $installerDirectory
+          if ($LASTEXITCODE -ne 0) { throw 'GitHub CLI release asset download failed.' }
+
+          $downloaded = @(Get-ChildItem -LiteralPath $installerDirectory -Force)
+          if ($downloaded.Count -ne 3 -or @($downloaded | Where-Object { $_.PSIsContainer }).Count -ne 0) { throw 'Downloaded input must be exactly three regular files.' }
+          $downloadedNames = [string[]]@($downloaded | ForEach-Object { $_.Name })
+          [Array]::Sort($downloadedNames, [StringComparer]::Ordinal)
+          if (($downloadedNames -join '|') -cne ($expectedNames -join '|')) { throw 'Downloaded filename set differs from the API asset set.' }
+          foreach ($expected in $expectedAssets) {
+            $assetPath = Join-Path $installerDirectory $expected.Name
+            $file = Get-Item -LiteralPath $assetPath -Force
+            if ($file.Length -ne $expected.Size -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw "Downloaded asset size or file type differs from its pin: $($expected.Name)." }
+            $actualHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $assetPath).Hash.ToLowerInvariant()
+            if ($actualHash -cne $expected.Hash) { throw "Downloaded asset bytes differ from the pinned SHA-256: $($expected.Name)." }
+          }
+
+          $sumsPath = Join-Path $installerDirectory $env:SUMS_NAME
+          $sumBytes = [IO.File]::ReadAllBytes($sumsPath)
+          if ($sumBytes.Length -ge 3 -and $sumBytes[0] -eq 0xEF -and $sumBytes[1] -eq 0xBB -and $sumBytes[2] -eq 0xBF) { throw 'SHA256SUMS.txt must be UTF-8 without a byte-order mark.' }
+          $sumText = [IO.File]::ReadAllText($sumsPath, [Text.UTF8Encoding]::new($false, $true))
+          $lf = [string][char]10
+          $expectedSums = "$($env:PIN_MSI_SHA256)  $($env:MSI_NAME)$lf$($env:PIN_SETUP_SHA256)  $($env:SETUP_NAME)$lf"
+          if ($sumText -cne $expectedSums) { throw 'SHA256SUMS.txt does not contain the two exact pinned installer lines.' }
+          'Release metadata, API digests, file bytes and checksum contents match fixed pins.'
+
+      - name: Measure installed-file inventory and verify nonzero process status
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-StrictMode -Version Latest
+          $installerDirectory = Join-Path $env:RUNNER_TEMP "installed46-$($env:CASE_ID)-installers"
+          $caseDirectory = Join-Path $env:RUNNER_TEMP "installed46-$($env:CASE_ID)-case"
+          if (-not (Test-Path -LiteralPath $installerDirectory -PathType Container)) { throw 'Verified installer directory is missing.' }
+          if (Test-Path -LiteralPath $caseDirectory) { throw 'Case output directory must be new.' }
+          [void][IO.Directory]::CreateDirectory($caseDirectory)
+          $outFile = Join-Path $caseDirectory 'case.json'
+
+          $measureScript = Join-Path $env:GITHUB_WORKSPACE 'packaging/windows/inventory/Measure-InstalledFiles.ps1'
+          $measureArguments = @(
+            '-NoProfile',
+            '-File',
+            $measureScript,
+            '-Tag',
+            $env:EXPECTED_TAG,
+            '-Kind',
+            $env:EXPECTED_KIND,
+            '-InstallerDirectory',
+            $installerDirectory,
+            '-MsiSha256',
+            $env:PIN_MSI_SHA256,
+            '-SetupSha256',
+            $env:PIN_SETUP_SHA256,
+            '-OutFile',
+            $outFile
+          )
+          & pwsh @measureArguments
+          $measurementExitCode = $LASTEXITCODE
+          if ($measurementExitCode -ne 0) { exit $measurementExitCode }
+
+          $caseEntries = @(Get-ChildItem -LiteralPath $caseDirectory -Force)
+          if ($caseEntries.Count -ne 1 -or $caseEntries[0].Name -cne 'case.json' -or $caseEntries[0].PSIsContainer) { throw 'Measurement must create only case.json.' }
+          if ($caseEntries[0].Length -lt 1 -or $caseEntries[0].Length -gt 1048576 -or ($caseEntries[0].Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'Measurement output is empty, oversized or not a regular file.' }
+
+      - name: Upload only the validated case JSON
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: v100-msi
+          path: ${{ runner.temp }}/installed46-v100-msi-case/case.json
+          if-no-files-found: error
+          retention-days: 7
+
+  snapshot-setup:
+    name: Snapshot-v1.0.1 setup installed files
+    if: ${{ github.repository == 'KingsleyHK0323/ShadowPlayer' && github.ref == 'refs/heads/Source_Code' }}
+    runs-on: windows-2025
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      CASE_ID: snapshot-setup
+      EXPECTED_REPOSITORY: KingsleyHK0323/ShadowPlayer
+      EXPECTED_TAG: Snapshot-v1.0.1
+      EXPECTED_RELEASE_ID: '492247994'
+      EXPECTED_RELEASE_TITLE: 'Snapshot v1.0.1'
+      PIN_TAG_COMMIT: 4033c7154dd16fd87466d5c55c47f6f58aa04b8a
+      EXPECTED_KIND: setup
+      SETUP_NAME: ShadowPlayer_1.0.1_x64-setup.exe
+      MSI_NAME: ShadowPlayer_1.0.1_x64_en-US.msi
+      SUMS_NAME: SHA256SUMS.txt
+      PIN_SETUP_SHA256: d0e5cdebc3a0130d2b78f1d5b6f29137c78591b635af154f9950ea52849a1355
+      PIN_MSI_SHA256: 9c03aa6ac100a850a6c3666206223f2fe2fa7f18bbc8eedf5a6d1206e66d3ab8
+      PIN_SUMS_SHA256: 84adbe5066e851f26b3d7573492223c8329348cb6f8287d32b0cbcdf4f7dfef1
+      PIN_SETUP_ASSET_ID: '919512813'
+      PIN_MSI_ASSET_ID: '919512809'
+      PIN_SUMS_ASSET_ID: '919512833'
+      PIN_SETUP_SIZE: '27695672'
+      PIN_MSI_SIZE: '27680768'
+      PIN_SUMS_SIZE: '198'
+    steps:
+      - name: Checkout the triggering Source_Code commit without persisted credentials
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Verify the published release metadata and pinned asset bytes
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-StrictMode -Version Latest
+
+          if ($env:PIN_TAG_COMMIT -cnotmatch '\A[0-9a-f]{40}\z') { throw 'The release tag commit pin is unset or malformed.' }
+          foreach ($pin in @(
+            @{ Name = 'setup'; Hash = $env:PIN_SETUP_SHA256; Size = $env:PIN_SETUP_SIZE; AssetId = $env:PIN_SETUP_ASSET_ID },
+            @{ Name = 'msi'; Hash = $env:PIN_MSI_SHA256; Size = $env:PIN_MSI_SIZE; AssetId = $env:PIN_MSI_ASSET_ID },
+            @{ Name = 'sums'; Hash = $env:PIN_SUMS_SHA256; Size = $env:PIN_SUMS_SIZE; AssetId = $env:PIN_SUMS_ASSET_ID }
+          )) {
+            if ($pin.Hash -cnotmatch '\A[0-9a-f]{64}\z') { throw "The $($pin.Name) SHA-256 pin is unset or malformed." }
+            $parsedSize = 0L
+            if (-not [Int64]::TryParse([string]$pin.Size, [ref]$parsedSize) -or $parsedSize -le 0) { throw "The $($pin.Name) size pin is unset or malformed." }
+            $parsedAssetId = 0L
+            if (-not [Int64]::TryParse([string]$pin.AssetId, [ref]$parsedAssetId) -or $parsedAssetId -le 0) { throw "The $($pin.Name) asset ID pin is unset or malformed." }
+          }
+          $expectedReleaseId = 0L
+          if (-not [Int64]::TryParse($env:EXPECTED_RELEASE_ID, [ref]$expectedReleaseId) -or $expectedReleaseId -le 0) { throw 'The release ID pin is unset or malformed.' }
+
+          $releaseOutput = & gh api "repos/$($env:EXPECTED_REPOSITORY)/releases/tags/$($env:EXPECTED_TAG)"
+          if ($LASTEXITCODE -ne 0) { throw 'GitHub API release lookup failed.' }
+          $release = ($releaseOutput -join [Environment]::NewLine) | ConvertFrom-Json
+          if ($null -eq $release -or $release.tag_name -cne $env:EXPECTED_TAG -or $release.name -cne $env:EXPECTED_RELEASE_TITLE) { throw 'Published release tag or title does not match its fixed identity.' }
+          if ([string]$release.id -cnotmatch '\A[1-9][0-9]*\z') { throw 'Published release ID is invalid.' }
+          if ([Int64]$release.id -ne $expectedReleaseId) { throw 'Published release ID differs from its fixed pin.' }
+          if ($release.draft -ne $false -or $release.prerelease -ne $false -or [string]::IsNullOrWhiteSpace([string]$release.published_at)) { throw 'Release is not a published stable release.' }
+
+          $commitOutput = & gh api "repos/$($env:EXPECTED_REPOSITORY)/commits/$($env:EXPECTED_TAG)" --jq .sha
+          if ($LASTEXITCODE -ne 0) { throw 'GitHub API tag commit lookup failed.' }
+          $actualTagCommit = [string]($commitOutput -join '')
+          if ($actualTagCommit -cne $env:PIN_TAG_COMMIT) { throw 'Release tag does not resolve to its pinned commit.' }
+
+          $expectedAssets = @(
+            @{ Name = $env:SETUP_NAME; Hash = $env:PIN_SETUP_SHA256; Size = [Int64]::Parse($env:PIN_SETUP_SIZE, [Globalization.CultureInfo]::InvariantCulture); AssetId = [Int64]::Parse($env:PIN_SETUP_ASSET_ID, [Globalization.CultureInfo]::InvariantCulture) },
+            @{ Name = $env:MSI_NAME; Hash = $env:PIN_MSI_SHA256; Size = [Int64]::Parse($env:PIN_MSI_SIZE, [Globalization.CultureInfo]::InvariantCulture); AssetId = [Int64]::Parse($env:PIN_MSI_ASSET_ID, [Globalization.CultureInfo]::InvariantCulture) },
+            @{ Name = $env:SUMS_NAME; Hash = $env:PIN_SUMS_SHA256; Size = [Int64]::Parse($env:PIN_SUMS_SIZE, [Globalization.CultureInfo]::InvariantCulture); AssetId = [Int64]::Parse($env:PIN_SUMS_ASSET_ID, [Globalization.CultureInfo]::InvariantCulture) }
+          )
+          $releaseAssets = @($release.assets)
+          if ($releaseAssets.Count -ne 3) { throw 'Published release must contain exactly three assets.' }
+          $actualNames = [string[]]@($releaseAssets | ForEach-Object { [string]$_.name })
+          $expectedNames = [string[]]@($expectedAssets | ForEach-Object { [string]$_.Name })
+          [Array]::Sort($actualNames, [StringComparer]::Ordinal)
+          [Array]::Sort($expectedNames, [StringComparer]::Ordinal)
+          if (($actualNames -join '|') -cne ($expectedNames -join '|')) { throw 'Published asset filenames are not the fixed installer and checksum set.' }
+          foreach ($expected in $expectedAssets) {
+            $matches = @($releaseAssets | Where-Object { [string]$_.name -ceq $expected.Name })
+            if ($matches.Count -ne 1) { throw "Published asset metadata is missing or duplicated: $($expected.Name)." }
+            $asset = $matches[0]
+            if ($asset.state -cne 'uploaded' -or [Int64]$asset.size -ne $expected.Size) { throw "Published asset state or size differs from its pin: $($expected.Name)." }
+            if ([Int64]$asset.id -ne $expected.AssetId) { throw "Published asset ID differs from its pin: $($expected.Name)." }
+            if ([string]$asset.digest -cne "sha256:$($expected.Hash)") { throw "GitHub API asset digest differs from its pin: $($expected.Name)." }
+            $expectedUrl = "https://github.com/$($env:EXPECTED_REPOSITORY)/releases/download/$($env:EXPECTED_TAG)/$($expected.Name)"
+            if ([string]$asset.browser_download_url -cne $expectedUrl) { throw "Published asset URL is not the fixed official URL: $($expected.Name)." }
+          }
+
+          $installerDirectory = Join-Path $env:RUNNER_TEMP "installed46-$($env:CASE_ID)-installers"
+          if (Test-Path -LiteralPath $installerDirectory) { throw 'Installer input directory must be new.' }
+          [void][IO.Directory]::CreateDirectory($installerDirectory)
+          & gh release download $env:EXPECTED_TAG --repo $env:EXPECTED_REPOSITORY --dir $installerDirectory
+          if ($LASTEXITCODE -ne 0) { throw 'GitHub CLI release asset download failed.' }
+
+          $downloaded = @(Get-ChildItem -LiteralPath $installerDirectory -Force)
+          if ($downloaded.Count -ne 3 -or @($downloaded | Where-Object { $_.PSIsContainer }).Count -ne 0) { throw 'Downloaded input must be exactly three regular files.' }
+          $downloadedNames = [string[]]@($downloaded | ForEach-Object { $_.Name })
+          [Array]::Sort($downloadedNames, [StringComparer]::Ordinal)
+          if (($downloadedNames -join '|') -cne ($expectedNames -join '|')) { throw 'Downloaded filename set differs from the API asset set.' }
+          foreach ($expected in $expectedAssets) {
+            $assetPath = Join-Path $installerDirectory $expected.Name
+            $file = Get-Item -LiteralPath $assetPath -Force
+            if ($file.Length -ne $expected.Size -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw "Downloaded asset size or file type differs from its pin: $($expected.Name)." }
+            $actualHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $assetPath).Hash.ToLowerInvariant()
+            if ($actualHash -cne $expected.Hash) { throw "Downloaded asset bytes differ from the pinned SHA-256: $($expected.Name)." }
+          }
+
+          $sumsPath = Join-Path $installerDirectory $env:SUMS_NAME
+          $sumBytes = [IO.File]::ReadAllBytes($sumsPath)
+          if ($sumBytes.Length -ge 3 -and $sumBytes[0] -eq 0xEF -and $sumBytes[1] -eq 0xBB -and $sumBytes[2] -eq 0xBF) { throw 'SHA256SUMS.txt must be UTF-8 without a byte-order mark.' }
+          $sumText = [IO.File]::ReadAllText($sumsPath, [Text.UTF8Encoding]::new($false, $true))
+          $lf = [string][char]10
+          $expectedSums = "$($env:PIN_MSI_SHA256)  $($env:MSI_NAME)$lf$($env:PIN_SETUP_SHA256)  $($env:SETUP_NAME)$lf"
+          if ($sumText -cne $expectedSums) { throw 'SHA256SUMS.txt does not contain the two exact pinned installer lines.' }
+          'Release metadata, API digests, file bytes and checksum contents match fixed pins.'
+
+      - name: Measure installed-file inventory and verify nonzero process status
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-StrictMode -Version Latest
+          $installerDirectory = Join-Path $env:RUNNER_TEMP "installed46-$($env:CASE_ID)-installers"
+          $caseDirectory = Join-Path $env:RUNNER_TEMP "installed46-$($env:CASE_ID)-case"
+          if (-not (Test-Path -LiteralPath $installerDirectory -PathType Container)) { throw 'Verified installer directory is missing.' }
+          if (Test-Path -LiteralPath $caseDirectory) { throw 'Case output directory must be new.' }
+          [void][IO.Directory]::CreateDirectory($caseDirectory)
+          $outFile = Join-Path $caseDirectory 'case.json'
+
+          $measureScript = Join-Path $env:GITHUB_WORKSPACE 'packaging/windows/inventory/Measure-InstalledFiles.ps1'
+          $measureArguments = @(
+            '-NoProfile',
+            '-File',
+            $measureScript,
+            '-Tag',
+            $env:EXPECTED_TAG,
+            '-Kind',
+            $env:EXPECTED_KIND,
+            '-InstallerDirectory',
+            $installerDirectory,
+            '-MsiSha256',
+            $env:PIN_MSI_SHA256,
+            '-SetupSha256',
+            $env:PIN_SETUP_SHA256,
+            '-OutFile',
+            $outFile
+          )
+          & pwsh @measureArguments
+          $measurementExitCode = $LASTEXITCODE
+          if ($measurementExitCode -ne 0) { exit $measurementExitCode }
+
+          $caseEntries = @(Get-ChildItem -LiteralPath $caseDirectory -Force)
+          if ($caseEntries.Count -ne 1 -or $caseEntries[0].Name -cne 'case.json' -or $caseEntries[0].PSIsContainer) { throw 'Measurement must create only case.json.' }
+          if ($caseEntries[0].Length -lt 1 -or $caseEntries[0].Length -gt 1048576 -or ($caseEntries[0].Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'Measurement output is empty, oversized or not a regular file.' }
+
+      - name: Upload only the validated case JSON
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: snapshot-setup
+          path: ${{ runner.temp }}/installed46-snapshot-setup-case/case.json
+          if-no-files-found: error
+          retention-days: 7
+
+  snapshot-msi:
+    name: Snapshot-v1.0.1 MSI installed files
+    if: ${{ github.repository == 'KingsleyHK0323/ShadowPlayer' && github.ref == 'refs/heads/Source_Code' }}
+    runs-on: windows-2025
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      CASE_ID: snapshot-msi
+      EXPECTED_REPOSITORY: KingsleyHK0323/ShadowPlayer
+      EXPECTED_TAG: Snapshot-v1.0.1
+      EXPECTED_RELEASE_ID: '492247994'
+      EXPECTED_RELEASE_TITLE: 'Snapshot v1.0.1'
+      PIN_TAG_COMMIT: 4033c7154dd16fd87466d5c55c47f6f58aa04b8a
+      EXPECTED_KIND: msi
+      SETUP_NAME: ShadowPlayer_1.0.1_x64-setup.exe
+      MSI_NAME: ShadowPlayer_1.0.1_x64_en-US.msi
+      SUMS_NAME: SHA256SUMS.txt
+      PIN_SETUP_SHA256: d0e5cdebc3a0130d2b78f1d5b6f29137c78591b635af154f9950ea52849a1355
+      PIN_MSI_SHA256: 9c03aa6ac100a850a6c3666206223f2fe2fa7f18bbc8eedf5a6d1206e66d3ab8
+      PIN_SUMS_SHA256: 84adbe5066e851f26b3d7573492223c8329348cb6f8287d32b0cbcdf4f7dfef1
+      PIN_SETUP_ASSET_ID: '919512813'
+      PIN_MSI_ASSET_ID: '919512809'
+      PIN_SUMS_ASSET_ID: '919512833'
+      PIN_SETUP_SIZE: '27695672'
+      PIN_MSI_SIZE: '27680768'
+      PIN_SUMS_SIZE: '198'
+    steps:
+      - name: Checkout the triggering Source_Code commit without persisted credentials
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Verify the published release metadata and pinned asset bytes
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-StrictMode -Version Latest
+
+          if ($env:PIN_TAG_COMMIT -cnotmatch '\A[0-9a-f]{40}\z') { throw 'The release tag commit pin is unset or malformed.' }
+          foreach ($pin in @(
+            @{ Name = 'setup'; Hash = $env:PIN_SETUP_SHA256; Size = $env:PIN_SETUP_SIZE; AssetId = $env:PIN_SETUP_ASSET_ID },
+            @{ Name = 'msi'; Hash = $env:PIN_MSI_SHA256; Size = $env:PIN_MSI_SIZE; AssetId = $env:PIN_MSI_ASSET_ID },
+            @{ Name = 'sums'; Hash = $env:PIN_SUMS_SHA256; Size = $env:PIN_SUMS_SIZE; AssetId = $env:PIN_SUMS_ASSET_ID }
+          )) {
+            if ($pin.Hash -cnotmatch '\A[0-9a-f]{64}\z') { throw "The $($pin.Name) SHA-256 pin is unset or malformed." }
+            $parsedSize = 0L
+            if (-not [Int64]::TryParse([string]$pin.Size, [ref]$parsedSize) -or $parsedSize -le 0) { throw "The $($pin.Name) size pin is unset or malformed." }
+            $parsedAssetId = 0L
+            if (-not [Int64]::TryParse([string]$pin.AssetId, [ref]$parsedAssetId) -or $parsedAssetId -le 0) { throw "The $($pin.Name) asset ID pin is unset or malformed." }
+          }
+          $expectedReleaseId = 0L
+          if (-not [Int64]::TryParse($env:EXPECTED_RELEASE_ID, [ref]$expectedReleaseId) -or $expectedReleaseId -le 0) { throw 'The release ID pin is unset or malformed.' }
+
+          $releaseOutput = & gh api "repos/$($env:EXPECTED_REPOSITORY)/releases/tags/$($env:EXPECTED_TAG)"
+          if ($LASTEXITCODE -ne 0) { throw 'GitHub API release lookup failed.' }
+          $release = ($releaseOutput -join [Environment]::NewLine) | ConvertFrom-Json
+          if ($null -eq $release -or $release.tag_name -cne $env:EXPECTED_TAG -or $release.name -cne $env:EXPECTED_RELEASE_TITLE) { throw 'Published release tag or title does not match its fixed identity.' }
+          if ([string]$release.id -cnotmatch '\A[1-9][0-9]*\z') { throw 'Published release ID is invalid.' }
+          if ([Int64]$release.id -ne $expectedReleaseId) { throw 'Published release ID differs from its fixed pin.' }
+          if ($release.draft -ne $false -or $release.prerelease -ne $false -or [string]::IsNullOrWhiteSpace([string]$release.published_at)) { throw 'Release is not a published stable release.' }
+
+          $commitOutput = & gh api "repos/$($env:EXPECTED_REPOSITORY)/commits/$($env:EXPECTED_TAG)" --jq .sha
+          if ($LASTEXITCODE -ne 0) { throw 'GitHub API tag commit lookup failed.' }
+          $actualTagCommit = [string]($commitOutput -join '')
+          if ($actualTagCommit -cne $env:PIN_TAG_COMMIT) { throw 'Release tag does not resolve to its pinned commit.' }
+
+          $expectedAssets = @(
+            @{ Name = $env:SETUP_NAME; Hash = $env:PIN_SETUP_SHA256; Size = [Int64]::Parse($env:PIN_SETUP_SIZE, [Globalization.CultureInfo]::InvariantCulture); AssetId = [Int64]::Parse($env:PIN_SETUP_ASSET_ID, [Globalization.CultureInfo]::InvariantCulture) },
+            @{ Name = $env:MSI_NAME; Hash = $env:PIN_MSI_SHA256; Size = [Int64]::Parse($env:PIN_MSI_SIZE, [Globalization.CultureInfo]::InvariantCulture); AssetId = [Int64]::Parse($env:PIN_MSI_ASSET_ID, [Globalization.CultureInfo]::InvariantCulture) },
+            @{ Name = $env:SUMS_NAME; Hash = $env:PIN_SUMS_SHA256; Size = [Int64]::Parse($env:PIN_SUMS_SIZE, [Globalization.CultureInfo]::InvariantCulture); AssetId = [Int64]::Parse($env:PIN_SUMS_ASSET_ID, [Globalization.CultureInfo]::InvariantCulture) }
+          )
+          $releaseAssets = @($release.assets)
+          if ($releaseAssets.Count -ne 3) { throw 'Published release must contain exactly three assets.' }
+          $actualNames = [string[]]@($releaseAssets | ForEach-Object { [string]$_.name })
+          $expectedNames = [string[]]@($expectedAssets | ForEach-Object { [string]$_.Name })
+          [Array]::Sort($actualNames, [StringComparer]::Ordinal)
+          [Array]::Sort($expectedNames, [StringComparer]::Ordinal)
+          if (($actualNames -join '|') -cne ($expectedNames -join '|')) { throw 'Published asset filenames are not the fixed installer and checksum set.' }
+          foreach ($expected in $expectedAssets) {
+            $matches = @($releaseAssets | Where-Object { [string]$_.name -ceq $expected.Name })
+            if ($matches.Count -ne 1) { throw "Published asset metadata is missing or duplicated: $($expected.Name)." }
+            $asset = $matches[0]
+            if ($asset.state -cne 'uploaded' -or [Int64]$asset.size -ne $expected.Size) { throw "Published asset state or size differs from its pin: $($expected.Name)." }
+            if ([Int64]$asset.id -ne $expected.AssetId) { throw "Published asset ID differs from its pin: $($expected.Name)." }
+            if ([string]$asset.digest -cne "sha256:$($expected.Hash)") { throw "GitHub API asset digest differs from its pin: $($expected.Name)." }
+            $expectedUrl = "https://github.com/$($env:EXPECTED_REPOSITORY)/releases/download/$($env:EXPECTED_TAG)/$($expected.Name)"
+            if ([string]$asset.browser_download_url -cne $expectedUrl) { throw "Published asset URL is not the fixed official URL: $($expected.Name)." }
+          }
+
+          $installerDirectory = Join-Path $env:RUNNER_TEMP "installed46-$($env:CASE_ID)-installers"
+          if (Test-Path -LiteralPath $installerDirectory) { throw 'Installer input directory must be new.' }
+          [void][IO.Directory]::CreateDirectory($installerDirectory)
+          & gh release download $env:EXPECTED_TAG --repo $env:EXPECTED_REPOSITORY --dir $installerDirectory
+          if ($LASTEXITCODE -ne 0) { throw 'GitHub CLI release asset download failed.' }
+
+          $downloaded = @(Get-ChildItem -LiteralPath $installerDirectory -Force)
+          if ($downloaded.Count -ne 3 -or @($downloaded | Where-Object { $_.PSIsContainer }).Count -ne 0) { throw 'Downloaded input must be exactly three regular files.' }
+          $downloadedNames = [string[]]@($downloaded | ForEach-Object { $_.Name })
+          [Array]::Sort($downloadedNames, [StringComparer]::Ordinal)
+          if (($downloadedNames -join '|') -cne ($expectedNames -join '|')) { throw 'Downloaded filename set differs from the API asset set.' }
+          foreach ($expected in $expectedAssets) {
+            $assetPath = Join-Path $installerDirectory $expected.Name
+            $file = Get-Item -LiteralPath $assetPath -Force
+            if ($file.Length -ne $expected.Size -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw "Downloaded asset size or file type differs from its pin: $($expected.Name)." }
+            $actualHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $assetPath).Hash.ToLowerInvariant()
+            if ($actualHash -cne $expected.Hash) { throw "Downloaded asset bytes differ from the pinned SHA-256: $($expected.Name)." }
+          }
+
+          $sumsPath = Join-Path $installerDirectory $env:SUMS_NAME
+          $sumBytes = [IO.File]::ReadAllBytes($sumsPath)
+          if ($sumBytes.Length -ge 3 -and $sumBytes[0] -eq 0xEF -and $sumBytes[1] -eq 0xBB -and $sumBytes[2] -eq 0xBF) { throw 'SHA256SUMS.txt must be UTF-8 without a byte-order mark.' }
+          $sumText = [IO.File]::ReadAllText($sumsPath, [Text.UTF8Encoding]::new($false, $true))
+          $lf = [string][char]10
+          $expectedSums = "$($env:PIN_MSI_SHA256)  $($env:MSI_NAME)$lf$($env:PIN_SETUP_SHA256)  $($env:SETUP_NAME)$lf"
+          if ($sumText -cne $expectedSums) { throw 'SHA256SUMS.txt does not contain the two exact pinned installer lines.' }
+          'Release metadata, API digests, file bytes and checksum contents match fixed pins.'
+
+      - name: Measure installed-file inventory and verify nonzero process status
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-StrictMode -Version Latest
+          $installerDirectory = Join-Path $env:RUNNER_TEMP "installed46-$($env:CASE_ID)-installers"
+          $caseDirectory = Join-Path $env:RUNNER_TEMP "installed46-$($env:CASE_ID)-case"
+          if (-not (Test-Path -LiteralPath $installerDirectory -PathType Container)) { throw 'Verified installer directory is missing.' }
+          if (Test-Path -LiteralPath $caseDirectory) { throw 'Case output directory must be new.' }
+          [void][IO.Directory]::CreateDirectory($caseDirectory)
+          $outFile = Join-Path $caseDirectory 'case.json'
+
+          $measureScript = Join-Path $env:GITHUB_WORKSPACE 'packaging/windows/inventory/Measure-InstalledFiles.ps1'
+          $measureArguments = @(
+            '-NoProfile',
+            '-File',
+            $measureScript,
+            '-Tag',
+            $env:EXPECTED_TAG,
+            '-Kind',
+            $env:EXPECTED_KIND,
+            '-InstallerDirectory',
+            $installerDirectory,
+            '-MsiSha256',
+            $env:PIN_MSI_SHA256,
+            '-SetupSha256',
+            $env:PIN_SETUP_SHA256,
+            '-OutFile',
+            $outFile
+          )
+          & pwsh @measureArguments
+          $measurementExitCode = $LASTEXITCODE
+          if ($measurementExitCode -ne 0) { exit $measurementExitCode }
+
+          $caseEntries = @(Get-ChildItem -LiteralPath $caseDirectory -Force)
+          if ($caseEntries.Count -ne 1 -or $caseEntries[0].Name -cne 'case.json' -or $caseEntries[0].PSIsContainer) { throw 'Measurement must create only case.json.' }
+          if ($caseEntries[0].Length -lt 1 -or $caseEntries[0].Length -gt 1048576 -or ($caseEntries[0].Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'Measurement output is empty, oversized or not a regular file.' }
+
+      - name: Upload only the validated case JSON
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: snapshot-msi
+          path: ${{ runner.temp }}/installed46-snapshot-msi-case/case.json
+          if-no-files-found: error
+          retention-days: 7
+
+  assemble:
+    name: Validate all four install inventories
+    if: ${{ github.repository == 'KingsleyHK0323/ShadowPlayer' && github.ref == 'refs/heads/Source_Code' }}
+    needs:
+      - v100-setup
+      - v100-msi
+      - snapshot-setup
+      - snapshot-msi
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: read
+    env:
+      PIN_V100_SETUP_SHA256: 85894309e4244f8976af1a026dfc6efa164a10418754e9962e114c7aa349d245
+      PIN_V100_MSI_SHA256: bef6dfde795932b2c0be699cfa3cd49c07d99117c0499ecd227a491635f40b35
+      PIN_SNAPSHOT_SETUP_SHA256: d0e5cdebc3a0130d2b78f1d5b6f29137c78591b635af154f9950ea52849a1355
+      PIN_SNAPSHOT_MSI_SHA256: 9c03aa6ac100a850a6c3666206223f2fe2fa7f18bbc8eedf5a6d1206e66d3ab8
+    steps:
+      - name: Checkout the triggering Source_Code commit without persisted credentials
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Prepare a fresh case input root
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -e "$RUNNER_TEMP/cases" ]]; then
+            echo 'Case input root must be new.' >&2
+            exit 1
+          fi
+          mkdir -- "$RUNNER_TEMP/cases"
+
+      - name: Download v1.0.0 setup evidence
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: v100-setup
+          path: ${{ runner.temp }}/cases/v100-setup
+
+      - name: Download v1.0.0 MSI evidence
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: v100-msi
+          path: ${{ runner.temp }}/cases/v100-msi
+
+      - name: Download Snapshot-v1.0.1 setup evidence
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: snapshot-setup
+          path: ${{ runner.temp }}/cases/snapshot-setup
+
+      - name: Download Snapshot-v1.0.1 MSI evidence
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: snapshot-msi
+          path: ${{ runner.temp }}/cases/snapshot-msi
+
+      - name: Verify exactly four single-file case inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B - <<'PY'
+          import os
+          import stat
+          from pathlib import Path
+
+          root = Path(os.environ["RUNNER_TEMP"]) / "cases"
+          expected = {"v100-setup", "v100-msi", "snapshot-setup", "snapshot-msi"}
+          if root.is_symlink() or not root.is_dir() or {entry.name for entry in root.iterdir()} != expected:
+              raise SystemExit("case input root layout rejected")
+          for case_name in sorted(expected):
+              case_dir = root / case_name
+              if case_dir.is_symlink() or not case_dir.is_dir():
+                  raise SystemExit("case input directory rejected")
+              entries = list(case_dir.iterdir())
+              if len(entries) != 1 or entries[0].name != "case.json":
+                  raise SystemExit("case input file set rejected")
+              item = entries[0]
+              if item.is_symlink() or not item.is_file():
+                  raise SystemExit("case input file type rejected")
+              info = item.stat(follow_symlinks=False)
+              if not stat.S_ISREG(info.st_mode) or not 1 <= info.st_size <= 1_048_576:
+                  raise SystemExit("case input file size or type rejected")
+          PY
+
+      - name: Run hosted inventory unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B -m unittest discover -s packaging/windows/inventory -p 'test_*.py' -v
+
+      - name: Assemble the pinned four-case inventory
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! "$PIN_SNAPSHOT_SETUP_SHA256" =~ ^[0-9a-f]{64}$ || ! "$PIN_SNAPSHOT_MSI_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo 'Snapshot installer SHA-256 pin is malformed.' >&2
+            exit 1
+          fi
+          if [[ ! "$PIN_V100_SETUP_SHA256" =~ ^[0-9a-f]{64}$ || ! "$PIN_V100_MSI_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo 'v1.0.0 installer SHA-256 pin is malformed.' >&2
+            exit 1
+          fi
+          if [[ -e "$RUNNER_TEMP/checked" ]]; then
+            echo 'Aggregate output directory must be new.' >&2
+            exit 1
+          fi
+          mkdir -- "$RUNNER_TEMP/checked"
+          python3 -B packaging/windows/inventory/assemble_inventory.py             --input "$RUNNER_TEMP/cases"             --output "$RUNNER_TEMP/checked/installed-files.json"             --run-id "$GITHUB_RUN_ID"             --commit "$GITHUB_SHA"             --v100-setup "$PIN_V100_SETUP_SHA256"             --v100-msi "$PIN_V100_MSI_SHA256"             --snapshot-setup "$PIN_SNAPSHOT_SETUP_SHA256"             --snapshot-msi "$PIN_SNAPSHOT_MSI_SHA256"
+
+      - name: Upload only the run-scoped aggregate JSON
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: installed-files-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/checked/installed-files.json
+          if-no-files-found: error
+          retention-days: 7
+
+# OpenAI-Codex_windows_inventory46
+# Modified by: OpenAI-Codex_GitHubREPOManager02
+
