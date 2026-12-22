@@ -17,7 +17,9 @@ from tkinter import ttk
 
 from shadowplayer_worker.app import display_language
 from shadowplayer_worker.devices.window_geometry import MonitorGeometry, WindowGeometry
-from shadowplayer_worker.perception.digit_strip import DigitStripError, DigitStripReader
+from shadowplayer_worker.perception.digit_strip import (
+    DigitStripError, DigitStripReader, unresolved_cell_positions,
+)
 
 
 _DIRECTION_VALUES = ("left_to_right", "right_to_left")
@@ -30,7 +32,7 @@ _MAX_CELL_EDGE = 128
 _MAX_REGION_PIXELS = 131_072
 _MAX_COORDINATE_DIGITS = 4
 _COORDINATES_CHANGED = (
-    "Coordinates changed. Apply the region before confirming, reading or comparing digits."
+    "Coordinates changed. Restore them to keep the samples. Applying a region clears the samples."
 )
 
 
@@ -163,6 +165,9 @@ class DigitStripPanel:
         )
         self._region_text = tk.StringVar(master=parent, value="Region: not selected")
         self._result_text_var = tk.StringVar(master=parent, value="")
+        self._confirmed_counts_text = tk.StringVar(master=parent, value="")
+        self._unknown_positions_text = tk.StringVar(master=parent, value="")
+        self._conflicting_positions_text = tk.StringVar(master=parent, value="")
         self._status_text_var = tk.StringVar(
             master=parent,
             value="Select a region in the paused preview before teaching or reading.",
@@ -259,6 +264,53 @@ class DigitStripPanel:
         )
         self.clear_button.pack(side="left", padx=2)
 
+        self.summary_row = ttk.Frame(self.body)
+        self.summary_row.pack(fill="x", anchor="w", pady=(2, 1))
+        self.undo_button = ttk.Button(
+            self.summary_row, text="Undo last sample", command=self.undo_last_sample,
+        )
+        self.undo_button.pack(side="left", padx=(2, 7))
+        self.confirmed_counts_label = ttk.Label(
+            self.summary_row, text="Confirmed frames per digit",
+        )
+        self.confirmed_counts_label.pack(side="left", anchor="w")
+        self.confirmed_counts_value = ttk.Label(
+            self.body, textvariable=self._confirmed_counts_text,
+            wraplength=580, justify="left",
+        )
+        self.confirmed_counts_value.pack(anchor="w", fill="x", padx=(2, 0))
+        self.counts_note_label = ttk.Label(
+            self.body,
+            text=("Counts do not guarantee a match. Each digit needs matching samples "
+                  "from two different frames."),
+            wraplength=580, justify="left",
+        )
+        self.counts_note_label.pack(anchor="w", fill="x", padx=(2, 0), pady=(0, 2))
+
+        self.unknown_positions_row = ttk.Frame(self.body)
+        self.unknown_positions_label = ttk.Label(
+            self.unknown_positions_row, text="Unknown cells from left",
+        )
+        self.unknown_positions_label.pack(side="left", padx=(2, 4))
+        self.unknown_positions_value = ttk.Label(
+            self.unknown_positions_row, textvariable=self._unknown_positions_text,
+        )
+        self.unknown_positions_value.pack(side="left", anchor="w")
+        self.unknown_positions_row.pack_forget()
+        self._unknown_positions_visible = False
+
+        self.conflicting_positions_row = ttk.Frame(self.body)
+        self.conflicting_positions_label = ttk.Label(
+            self.conflicting_positions_row, text="Conflicting cells from left",
+        )
+        self.conflicting_positions_label.pack(side="left", padx=(2, 4))
+        self.conflicting_positions_value = ttk.Label(
+            self.conflicting_positions_row, textvariable=self._conflicting_positions_text,
+        )
+        self.conflicting_positions_value.pack(side="left", anchor="w")
+        self.conflicting_positions_row.pack_forget()
+        self._conflicting_positions_visible = False
+
         self.result_label = ttk.Label(
             self.body, textvariable=self._result_text_var,
             wraplength=580, justify="left",
@@ -270,6 +322,7 @@ class DigitStripPanel:
             wraplength=580, justify="left",
         )
         self.status_label.pack(anchor="w", fill="x", pady=(2, 4))
+        self._refresh_confirmation_summary()
         self._update_controls()
 
     def toggle(self):
@@ -396,6 +449,7 @@ class DigitStripPanel:
                 or not digits.isascii() or not digits.isdigit()):
             self._set_status("Enter exactly {0} ASCII digits, one for each cell.".format(count))
             return False
+        self._clear_unresolved_cells()
         ticket = self._generation
         self._busy = True
         self._update_controls()
@@ -429,11 +483,24 @@ class DigitStripPanel:
             self._update_controls()
             return False
         if unexpected_failure:
+            activity_frame_id = self._last_activity_frame_id
+            self._reset_learning()
+            self._last_activity_frame_id = context.frame_id
+            if type(activity_frame_id) is int:
+                self._last_activity_frame_id = max(activity_frame_id, context.frame_id)
             self._set_status("The sample could not be confirmed. No result was kept.")
             self._update_controls()
             return False
-        self._sample_frame_id = context.frame_id
-        self._sample_frame_ids = (self._sample_frame_ids + (context.frame_id,))[-2:]
+        if (not self._sync_confirmation_state()
+                or self._sample_frame_id != context.frame_id):
+            activity_frame_id = self._last_activity_frame_id
+            self._reset_learning()
+            self._last_activity_frame_id = context.frame_id
+            if type(activity_frame_id) is int:
+                self._last_activity_frame_id = max(activity_frame_id, context.frame_id)
+            self._set_status("The sample could not be confirmed. No result was kept.")
+            self._update_controls()
+            return False
         self._last_activity_frame_id = context.frame_id
         self._clear_readings()
         self.digits_entry.delete(0, "end")
@@ -446,6 +513,117 @@ class DigitStripPanel:
         self._update_controls()
         if not self._context_is_same(context, stamp, ticket):
             self._abort_coordinate_operation(coordinate_revision)
+            return False
+        return True
+
+    def undo_last_sample(self):
+        """Remove only the currently verified newest in-memory confirmation."""
+        if self._busy or not self._require_applied_coordinates():
+            return False
+        settings = self._selected_settings()
+        if settings is None:
+            self._set_status("Choose the cell count and direction explicitly.")
+            self._update_controls()
+            return False
+        if settings != self._settings:
+            self._adopt_settings(settings)
+            self._set_status("Cell count or direction changed. Confirm samples again.")
+            self._update_controls()
+            return False
+        coordinate_revision = self._coordinate_revision
+        context, stamp = self._ready_context()
+        if context is None or coordinate_revision != self._coordinate_revision:
+            return False
+        snapshot = self._confirmation_snapshot()
+        if snapshot is None:
+            self._set_status("Resume then pause on a newer frame before this operation.")
+            self._update_controls()
+            return False
+        confirmed_ids, _counts = snapshot
+        if (not confirmed_ids or self._sample_frame_id != confirmed_ids[-1]
+                or (self._last_activity_frame_id is not None
+                    and context.frame_id < self._last_activity_frame_id)):
+            self._set_status("Resume then pause on a newer frame before this operation.")
+            self._update_controls()
+            return False
+
+        reader = self._reader
+        expected_frame_id = confirmed_ids[-1]
+        activity_high_water = self._last_activity_frame_id
+        if type(activity_high_water) is not int or context.frame_id > activity_high_water:
+            activity_high_water = context.frame_id
+        ticket = self._generation
+        self._busy = True
+        self._update_controls()
+        error = None
+        unexpected_failure = False
+        try:
+            reader.undo_last_confirmation(expected_frame_id)
+        except DigitStripError as exc:
+            error = exc
+        except Exception:
+            unexpected_failure = True
+
+        if coordinate_revision != self._coordinate_revision:
+            self._busy = False
+            if self._reader is reader:
+                self._reset_learning()
+                self._last_activity_frame_id = activity_high_water
+            self._show_coordinate_status()
+            self._update_controls()
+            return False
+        if self._generation != ticket or self._reader is not reader:
+            self._busy = False
+            if self._reader is reader:
+                self._reset_learning()
+                self._last_activity_frame_id = activity_high_water
+            self._update_controls()
+            return False
+
+        current = self._context_is_same(context, stamp, ticket)
+        self._busy = False
+        if (coordinate_revision != self._coordinate_revision
+                or self._generation != ticket or self._reader is not reader):
+            if self._reader is reader and coordinate_revision != self._coordinate_revision:
+                self._reset_learning()
+                self._last_activity_frame_id = activity_high_water
+                self._show_coordinate_status()
+            elif self._reader is reader and self._generation != ticket:
+                self._reset_learning()
+                self._last_activity_frame_id = activity_high_water
+            self._update_controls()
+            return False
+        if not current:
+            self._update_controls()
+            return False
+        if error is not None:
+            self._set_error(error)
+            self._update_controls()
+            return False
+        if unexpected_failure:
+            self._reset_learning()
+            self._last_activity_frame_id = activity_high_water
+            self._set_status("The sample could not be confirmed. No result was kept.")
+            self._update_controls()
+            return False
+
+        after = self._confirmation_snapshot()
+        if after is None or after[0] != confirmed_ids[:-1]:
+            self._reset_learning()
+            self._last_activity_frame_id = activity_high_water
+            self._set_status("The sample could not be confirmed. No result was kept.")
+            self._update_controls()
+            return False
+        remaining_ids, counts = after
+        self._sample_frame_ids = remaining_ids[-2:]
+        self._sample_frame_id = remaining_ids[-1] if remaining_ids else None
+        self._set_confirmation_counts(counts)
+        self._clear_readings()
+        self.digits_entry.delete(0, "end")
+        self._last_activity_frame_id = activity_high_water
+        self._set_status("Last sample removed. Resume and pause on a newer frame.")
+        self._update_controls()
+        if not self._context_is_same(context, stamp, ticket):
             return False
         return True
 
@@ -464,7 +642,9 @@ class DigitStripPanel:
         context, stamp = self._ready_context()
         if context is None or coordinate_revision != self._coordinate_revision:
             return False
-        if len(self._sample_frame_ids) < 2:
+        snapshot = self._confirmation_snapshot()
+        confirmed_ids = snapshot[0] if snapshot is not None else ()
+        if (len(confirmed_ids) < 2 or self._sample_frame_id != confirmed_ids[-1]):
             self._set_status("Confirm samples from two newer frames before reading.")
             return False
         if not self._region_fits(self._region, context, count):
@@ -483,6 +663,7 @@ class DigitStripPanel:
                 or context.captured_at_ms <= previous.captured_at_ms):
             self._set_status("Resume then pause on a later frame before comparing values.")
             return False
+        self._clear_unresolved_cells()
         ticket = self._generation
         self._busy = True
         self._update_controls()
@@ -526,9 +707,12 @@ class DigitStripPanel:
             status = getattr(reading, "status", None)
             self._clear_readings()
             if status == "conflict":
-                self._set_status("Digit samples conflict. Confirm samples again for this region.")
+                self._set_status(
+                    "Digit samples conflict. Undo a mistaken sample or clear and teach this region again."
+                )
             else:
                 self._set_status("One or more digits are unknown. Confirm more samples before comparing.")
+            self._show_unresolved_cells(reading, direction)
             self._update_controls()
             self._context_is_same(context, stamp, ticket)
             self._abort_coordinate_operation(coordinate_revision)
@@ -617,6 +801,8 @@ class DigitStripPanel:
         if self._result_text():
             self._set_result("")
             changed = True
+        if self._clear_unresolved_cells():
+            changed = True
         if changed:
             self._generation += 1
             self._set_status("Resume then pause on another frame to compare.")
@@ -636,9 +822,7 @@ class DigitStripPanel:
         self._sample_frame_id = None
         self._sample_frame_ids = ()
         self._last_activity_frame_id = None
-        self._baseline_reading = None
-        self._latest_reading = None
-        self._comparison = None
+        self._clear_readings()
         self._selection_stamp = None
         self._coordinate_syncing = True
         try:
@@ -658,7 +842,7 @@ class DigitStripPanel:
             self.direction_choice.set("")
         if hasattr(self, "region_label"):
             self._region_text.set("Region: not selected")
-            self._set_result("")
+        self._set_confirmation_counts(())
         self._update_controls()
 
     def _cancel_pending_selection(self):
@@ -727,6 +911,7 @@ class DigitStripPanel:
         self._sample_frame_ids = ()
         self._last_activity_frame_id = None
         self._clear_readings()
+        self._set_confirmation_counts(())
         self.digits_entry.delete(0, "end")
 
     def _clear_readings(self):
@@ -734,6 +919,97 @@ class DigitStripPanel:
         self._latest_reading = None
         self._comparison = None
         self._set_result("")
+        self._clear_unresolved_cells()
+
+    def _confirmation_snapshot(self):
+        """Read and validate the core's in-memory confirmation summary."""
+        try:
+            frame_ids = self._reader.confirmed_frame_ids()
+            counts = self._reader.confirmed_frame_counts()
+        except Exception:
+            return None
+        if (type(frame_ids) is not tuple
+                or any(type(value) is not int or value <= 0 for value in frame_ids)
+                or any(left >= right for left, right in zip(frame_ids, frame_ids[1:]))
+                or type(counts) is not tuple or len(counts) != 10
+                or any(type(value) is not int or value < 0 or value > len(frame_ids)
+                       for value in counts)):
+            return None
+        return frame_ids, counts
+
+    def _set_confirmation_counts(self, counts):
+        text = " · ".join(
+            "{0}×{1}".format(digit, value)
+            for digit, value in enumerate(counts) if value
+        )
+        if hasattr(self, "_confirmed_counts_text"):
+            self._confirmed_counts_text.set(text)
+
+    def _sync_confirmation_state(self):
+        snapshot = self._confirmation_snapshot()
+        if snapshot is None:
+            return False
+        frame_ids, counts = snapshot
+        self._sample_frame_ids = frame_ids[-2:]
+        self._sample_frame_id = frame_ids[-1] if frame_ids else None
+        self._set_confirmation_counts(counts)
+        return True
+
+    def _refresh_confirmation_summary(self):
+        snapshot = self._confirmation_snapshot()
+        self._set_confirmation_counts(snapshot[1] if snapshot is not None else ())
+
+    def _clear_unresolved_cells(self):
+        unknown = getattr(self, "_unknown_positions_text", None)
+        conflicting = getattr(self, "_conflicting_positions_text", None)
+        had_values = False
+        for variable in (unknown, conflicting):
+            if variable is None:
+                continue
+            try:
+                had_values = had_values or bool(variable.get())
+                variable.set("")
+            except Exception:
+                pass
+        for row_name, visible_name in (
+                ("unknown_positions_row", "_unknown_positions_visible"),
+                ("conflicting_positions_row", "_conflicting_positions_visible")):
+            row = getattr(self, row_name, None)
+            if getattr(self, visible_name, False):
+                try:
+                    row.pack_forget()
+                except Exception:
+                    pass
+                setattr(self, visible_name, False)
+                had_values = True
+        return had_values
+
+    def _show_unresolved_cells(self, reading, direction):
+        self._clear_unresolved_cells()
+        try:
+            unknown, conflicting = unresolved_cell_positions(reading, direction=direction)
+            cells = reading.cells
+        except Exception:
+            return False
+        if (type(cells) is not tuple
+                or type(unknown) is not tuple or type(conflicting) is not tuple):
+            return False
+        for positions in (unknown, conflicting):
+            if (any(type(position) is not int or not 1 <= position <= len(cells)
+                    for position in positions)
+                    or any(left >= right for left, right in zip(positions, positions[1:]))):
+                return False
+        if set(unknown).intersection(conflicting):
+            return False
+        self._unknown_positions_text.set(", ".join(str(value) for value in unknown))
+        self._conflicting_positions_text.set(", ".join(str(value) for value in conflicting))
+        if unknown:
+            self.unknown_positions_row.pack(fill="x", anchor="w", pady=(1, 0))
+            self._unknown_positions_visible = True
+        if conflicting:
+            self.conflicting_positions_row.pack(fill="x", anchor="w", pady=(1, 0))
+            self._conflicting_positions_visible = True
+        return bool(unknown or conflicting)
 
     def _coordinate_values(self):
         coordinate_vars = getattr(self, "_coordinate_vars", ())
@@ -986,24 +1262,37 @@ class DigitStripPanel:
     def _update_controls(self):
         if not hasattr(self, "sample_button"):
             return
-        settings_ready = self._selected_settings() is not None
+        selected_settings = self._selected_settings()
+        settings_ready = selected_settings is not None
+        settings_match = settings_ready and selected_settings == self._settings
         region_ready = self._region is not None and self._scope_fingerprint is not None
         coordinates_ready = region_ready and self._coordinates_match_region()
         state = "disabled" if self._busy else "normal"
         self.select_button.configure(state=state)
         self.apply_region_button.configure(state=state)
         enabled = (
-            "normal" if not self._busy and coordinates_ready and settings_ready
+            "normal" if not self._busy and coordinates_ready and settings_match
             else "disabled"
         )
         self.sample_button.configure(state=enabled)
-        can_read = (not self._busy and coordinates_ready and settings_ready
-                    and len(self._sample_frame_ids) >= 2)
+        snapshot = self._confirmation_snapshot()
+        confirmed_ids = snapshot[0] if snapshot is not None else ()
+        has_two_confirmed_frames = (
+            len(confirmed_ids) >= 2 and self._sample_frame_id == confirmed_ids[-1]
+        )
+        can_read = (not self._busy and coordinates_ready and settings_match
+                    and has_two_confirmed_frames)
         self.read_button.configure(state="normal" if can_read else "disabled")
         self.compare_button.configure(
             state=("normal" if not self._busy and coordinates_ready
                    and self._comparison is not None else "disabled"),
         )
+        can_undo = (
+            not self._busy and coordinates_ready and settings_match
+            and bool(confirmed_ids) and self._sample_frame_id == confirmed_ids[-1]
+        )
+        if hasattr(self, "undo_button"):
+            self.undo_button.configure(state="normal" if can_undo else "disabled")
         self.clear_button.configure(state=state)
 
 

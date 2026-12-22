@@ -145,6 +145,13 @@ DIGIT_STRIP_LABELS = {
         "应用区域", "确认样本", "读取数字", "比较数值",
     ),
 }
+UNDO_LAST_SAMPLE_LABELS = {
+    "en-GB": "Undo last sample",
+    "en-US": "Undo last sample",
+    "zh-HK": "撤回最後一筆樣本",
+    "zh-TW": "撤回最後一筆樣本",
+    "zh-CN": "撤销最后一条样本",
+}
 DIRECTION_LABELS = {
     "en-GB": ("Left to right", "Right to left"),
     "en-US": ("Left to right", "Right to left"),
@@ -277,6 +284,11 @@ def _verify_digit_strip_panel(root, code: str, data_entry) -> None:
     panel = expand.master
 
     _one_digit_strip_button(panel, root, collapse_label, "COLLAPSE_BUTTON_NOT_UNIQUE")
+    undo = _one_digit_strip_button(
+        panel, root, UNDO_LAST_SAMPLE_LABELS[code], "UNDO_BUTTON_NOT_UNIQUE",
+    )
+    _check(str(undo.cget("state")) == "disabled",
+           stage, "UNDO_ENABLED_WITHOUT_SAMPLE")
     region_matches = [
         widget for widget in _widgets(root)
         if widget.winfo_class() == "TLabel"
@@ -734,6 +746,147 @@ def _monitor_data_entry(root, language, code: str, state) -> None:
     _verify_digit_strip_panel(root, code, entry)
 
 
+# OpenAI-Codex_SourceCode04
+def _verify_isolated_synthetic_digit_strip_controls(root) -> None:
+    """Exercise real Tk digit controls with borrowed in-memory frames only."""
+    from PIL import Image, ImageDraw
+    from tkinter import ttk
+    from shadowplayer_worker.app.digit_strip_ui import DigitFrame, DigitStripPanel
+
+    stage = "DIGIT_STRIP"
+    glyph = (
+        "01110",
+        "11011",
+        "11011",
+        "11011",
+        "11011",
+        "11011",
+        "01110",
+    )
+    images = []
+    current = {"frame": None}
+    selection_requests = []
+    parent = None
+    panel = None
+
+    def make_frame(frame_id: int, captured_at_ms: int):
+        image = Image.new("RGB", (24, 32), (238, 238, 238))
+        draw = ImageDraw.Draw(image)
+        scale = 4
+        for row_index, row in enumerate(glyph):
+            for column_index, pixel in enumerate(row):
+                if pixel == "1":
+                    left = 2 + column_index * scale
+                    top = 2 + row_index * scale
+                    draw.rectangle(
+                        (left, top, left + scale - 1, top + scale - 1),
+                        fill=(20, 20, 20),
+                    )
+        images.append(image)
+        return DigitFrame(
+            ("hosted-synthetic-digit-strip",), frame_id, captured_at_ms, image, (),
+        )
+
+    def request_region_selection() -> bool:
+        selection_requests.append(True)
+        return False
+
+    def set_entry(entry, value: str) -> None:
+        entry.delete(0, "end")
+        entry.insert(0, value)
+
+    try:
+        parent = ttk.Frame(root)
+        parent.place(relx=0.0, rely=0.0, relwidth=1.0, relheight=1.0)
+        current["frame"] = make_frame(1, 100)
+        panel = DigitStripPanel(
+            parent,
+            context_provider=lambda: current["frame"],
+            begin_selection=request_region_selection,
+        )
+        root.update_idletasks()
+        _check(panel.toggle_button.winfo_exists() == 1,
+               stage, "SYNTHETIC_PANEL_NOT_CREATED")
+        panel.toggle_button.invoke()
+        root.update_idletasks()
+        _check(panel.body.winfo_ismapped() == 1,
+               stage, "SYNTHETIC_PANEL_DID_NOT_EXPAND")
+
+        panel.count_choice.current(0)
+        panel.count_choice.event_generate("<<ComboboxSelected>>", when="now")
+        panel.direction_choice.current(0)
+        panel.direction_choice.event_generate("<<ComboboxSelected>>", when="now")
+        root.update_idletasks()
+        for entry, value in zip(panel.coordinate_entries, ("0", "0", "24", "32")):
+            set_entry(entry, value)
+        panel.apply_region_button.invoke()
+        _check(panel._coordinates_match_region() is True,
+               stage, "SYNTHETIC_REGION_NOT_APPLIED")
+        _check(str(panel.sample_button.cget("state")) == "normal",
+               stage, "SYNTHETIC_SAMPLE_BUTTON_NOT_ENABLED")
+        _check(str(panel.read_button.cget("state")) == "disabled",
+               stage, "SYNTHETIC_READ_ENABLED_WITHOUT_SAMPLES")
+        _check(str(panel.undo_button.cget("state")) == "disabled",
+               stage, "SYNTHETIC_UNDO_ENABLED_WITHOUT_SAMPLES")
+
+        panel.digits_entry.insert(0, "0")
+        panel.sample_button.invoke()
+        _check(panel._sample_frame_ids == (1,),
+               stage, "FIRST_SYNTHETIC_SAMPLE_NOT_RECORDED")
+        _check(str(panel.read_button.cget("state")) == "disabled",
+               stage, "SYNTHETIC_READ_ENABLED_AFTER_ONE_FRAME")
+
+        current["frame"] = make_frame(2, 200)
+        panel.frame_changed()
+        panel.digits_entry.insert(0, "0")
+        panel.sample_button.invoke()
+        _check(panel._sample_frame_ids == (1, 2),
+               stage, "SECOND_SYNTHETIC_FRAME_NOT_RECORDED")
+        _check(str(panel.read_button.cget("state")) == "normal",
+               stage, "SYNTHETIC_READ_NOT_ENABLED_AFTER_TWO_FRAMES")
+
+        current["frame"] = make_frame(3, 300)
+        panel.frame_changed()
+        panel.read_button.invoke()
+        result = panel._result_text_var.get()
+        latest_reading = panel._latest_reading
+        _check(type(result) is str and bool(result),
+               stage, "THIRD_SYNTHETIC_RESULT_NOT_VISIBLE")
+        _check(type(getattr(latest_reading, "value", None)) is str
+               and latest_reading.value == "0",
+               stage, "THIRD_SYNTHETIC_FRAME_NOT_READ")
+
+        set_entry(panel.coordinate_entries[0], "1")
+        _check(panel._result_text_var.get() == "",
+               stage, "DIRTY_COORDINATE_DID_NOT_CLEAR_READING")
+        _check(str(panel.undo_button.cget("state")) == "disabled",
+               stage, "UNDO_ENABLED_FOR_DIRTY_COORDINATES")
+
+        set_entry(panel.coordinate_entries[0], "0")
+        _check(panel._coordinates_match_region() is True,
+               stage, "ORIGINAL_COORDINATES_NOT_RESTORED")
+        _check(str(panel.undo_button.cget("state")) == "normal",
+               stage, "UNDO_NOT_REENABLED_FOR_APPLIED_REGION")
+        panel.undo_button.invoke()
+        _check(panel._sample_frame_ids == (1,),
+               stage, "UNDO_DID_NOT_REMOVE_ONLY_NEWEST_SAMPLE")
+        _check(str(panel.read_button.cget("state")) == "disabled",
+               stage, "READ_ENABLED_WITH_ONE_SAMPLE_REMAINING")
+        _check(panel._result_text_var.get() == "",
+               stage, "READING_REAPPEARED_AFTER_UNDO")
+        _check(not selection_requests,
+               stage, "SYNTHETIC_TEST_REQUESTED_SCREEN_SELECTION")
+    finally:
+        current["frame"] = None
+        try:
+            if panel is not None:
+                panel.clear()
+        finally:
+            if parent is not None and parent.winfo_exists() == 1:
+                parent.destroy()
+            for image in images:
+                image.close()
+
 def _drive_notice(root, language, state) -> None:
     root.update_idletasks()
     _check(language.current() == "en-US", "NOTICE", "UNEXPECTED_INITIAL_LANGUAGE")
@@ -757,6 +910,7 @@ def _drive_notice(root, language, state) -> None:
 
 def _drive_main_shell(root, tk, ttk, language, display_choices, ai_assist,
                       profile: Path, state) -> None:
+    _verify_isolated_synthetic_digit_strip_controls(root)
     root.update_idletasks()
     _check(language.current() == SYNTHETIC_SAVED_LANGUAGE,
            "STARTUP", "CONSENTED_SAVED_LANGUAGE_NOT_LOADED")

@@ -1,6 +1,7 @@
 """Offline synthetic checks for the bounded digit-strip reader.
 
 OpenAI-Codex_Source_Code_01
+OpenAI-Codex_SourceCode05
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ from shadowplayer_worker.perception.digit_strip import (  # noqa: E402
     DigitReading,
     DigitStripError,
     DigitStripReader,
+    unresolved_cell_positions,
 )
 
 
@@ -131,6 +133,155 @@ class DigitStripReaderTests(unittest.TestCase):
         finally:
             first.close()
             second.close()
+
+    def test_confirmed_frame_counts_deduplicate_cells_and_exclude_reads(self):
+        reader = DigitStripReader()
+        first = _strip("0001")
+        second = _strip("2122", background=220, foreground=35)
+        try:
+            reader.confirm(first, (0, 0, 96, 32), "0001", count=4,
+                           direction="left_to_right", frame_id=1)
+            self.assertEqual(reader.confirmed_frame_counts(),
+                             (1, 1, 0, 0, 0, 0, 0, 0, 0, 0))
+            self.assertEqual(reader.confirmed_frame_ids(), (1,))
+            reader.read(second, (0, 0, 96, 32), count=4,
+                        direction="left_to_right", frame_id=2)
+            self.assertEqual(reader.confirmed_frame_ids(), (1,))
+            self.assertEqual(reader.confirmed_frame_counts(),
+                             (1, 1, 0, 0, 0, 0, 0, 0, 0, 0))
+            reader.confirm(second, (0, 0, 96, 32), "2122", count=4,
+                           direction="left_to_right", frame_id=3)
+            self.assertEqual(reader.confirmed_frame_counts(),
+                             (1, 2, 1, 0, 0, 0, 0, 0, 0, 0))
+            self.assertEqual(reader.confirmed_frame_ids(), (1, 3))
+        finally:
+            first.close()
+            second.close()
+
+    def test_undo_removes_only_latest_confirmation_and_preserves_high_water(self):
+        reader = DigitStripReader()
+        first = _strip("0010")
+        second = _strip("2232", background=220, foreground=35)
+        later = _strip("0101", background=210, foreground=50)
+        try:
+            reader.confirm(first, (0, 0, 96, 32), "0010", count=4,
+                           direction="left_to_right", frame_id=1)
+            reader.confirm(second, (0, 0, 96, 32), "2232", count=4,
+                           direction="left_to_right", frame_id=3)
+            reader.read(second, (0, 0, 96, 32), count=4,
+                        direction="left_to_right", frame_id=5)
+            self.assertEqual(reader.confirmed_frame_ids(), (1, 3))
+            self.assertEqual(reader.confirmed_frame_counts(),
+                             (1, 1, 1, 1, 0, 0, 0, 0, 0, 0))
+
+            def snapshot():
+                return (
+                    reader._settings_key, reader._last_frame_id,
+                    reader._confirmed_frame_count, reader._stored_feature_count,
+                    tuple((digit, tuple(reader._samples[digit]))
+                          for digit in "0123456789"),
+                )
+
+            unchanged = snapshot()
+            for invalid_id in (None, True, 1.0, "1", 0, 1, 2, 5):
+                with self.subTest(invalid_id=invalid_id):
+                    with self.assertRaises(DigitStripError) as failure:
+                        reader.undo_last_confirmation(invalid_id)
+                    self.assertEqual(failure.exception.code, "frame")
+                    self.assertEqual(snapshot(), unchanged)
+
+            self.assertIsNone(reader.undo_last_confirmation(3))
+            self.assertEqual(reader.confirmed_frame_ids(), (1,))
+            self.assertEqual(reader.confirmed_frame_counts(),
+                             (1, 1, 0, 0, 0, 0, 0, 0, 0, 0))
+            self.assertEqual(reader._last_frame_id, 5)
+            unchanged = snapshot()
+            with self.assertRaises(DigitStripError) as stale:
+                reader.confirm(later, (0, 0, 96, 32), "0101", count=4,
+                               direction="left_to_right", frame_id=4)
+            self.assertEqual(stale.exception.code, "frame")
+            self.assertEqual(snapshot(), unchanged)
+
+            reader.confirm(later, (0, 0, 96, 32), "0101", count=4,
+                           direction="left_to_right", frame_id=6)
+            reader.undo_last_confirmation(6)
+            reader.undo_last_confirmation(1)
+            self.assertEqual(reader.confirmed_frame_ids(), ())
+            self.assertEqual(reader.confirmed_frame_counts(), (0,) * 10)
+            self.assertIsNotNone(reader._settings_key)
+            self.assertEqual(reader._last_frame_id, 6)
+            unchanged = snapshot()
+            with self.assertRaises(DigitStripError) as no_confirmation:
+                reader.undo_last_confirmation(1)
+            self.assertEqual(no_confirmation.exception.code, "frame")
+            self.assertEqual(snapshot(), unchanged)
+            with self.assertRaises(DigitStripError) as replay:
+                reader.confirm(first, (0, 0, 96, 32), "0010", count=4,
+                               direction="left_to_right", frame_id=6)
+            self.assertEqual(replay.exception.code, "frame")
+            reader.clear()
+            self.assertEqual(reader.confirmed_frame_ids(), ())
+            self.assertEqual(reader.confirmed_frame_counts(), (0,) * 10)
+            self.assertIsNone(reader._settings_key)
+            self.assertEqual(reader._last_frame_id, 0)
+        finally:
+            first.close()
+            second.close()
+            later.close()
+
+    def test_undo_latest_wrong_label_recovers_same_shape_conflict(self):
+        reader = DigitStripReader()
+        frames = [_strip("8", background=background, foreground=foreground)
+                  for background, foreground in ((238, 20), (225, 34), (210, 48), (196, 61))]
+        try:
+            reader.confirm(frames[0], (0, 0, 24, 32), "3", count=1,
+                           direction="left_to_right", frame_id=1)
+            reader.confirm(frames[1], (0, 0, 24, 32), "3", count=1,
+                           direction="left_to_right", frame_id=2)
+            reader.confirm(frames[2], (0, 0, 24, 32), "8", count=1,
+                           direction="left_to_right", frame_id=3)
+            conflict = reader.read(
+                frames[3], (0, 0, 24, 32), count=1,
+                direction="left_to_right", frame_id=4,
+            )
+            self.assertEqual(conflict, DigitReading("conflict", None, ("!",)))
+            self.assertEqual(reader.confirmed_frame_counts()[3], 2)
+            self.assertEqual(reader.confirmed_frame_counts()[8], 1)
+            reader.undo_last_confirmation(3)
+            self.assertEqual(reader.confirmed_frame_counts()[3], 2)
+            self.assertEqual(reader.confirmed_frame_counts()[8], 0)
+            self.assertEqual(reader.confirmed_frame_ids(), (1, 2))
+            recovered = reader.read(
+                frames[0], (0, 0, 24, 32), count=1,
+                direction="left_to_right", frame_id=5,
+            )
+            self.assertEqual(recovered, DigitReading("known", "3", ("3",)))
+        finally:
+            for frame in frames:
+                frame.close()
+
+    def test_unresolved_cell_positions_report_physical_order_for_both_directions(self):
+        reading = DigitReading("conflict", None, ("?", "1", "!", "2"))
+        self.assertEqual(
+            unresolved_cell_positions(reading, direction="left_to_right"),
+            ((1,), (3,)),
+        )
+        self.assertEqual(
+            unresolved_cell_positions(reading, direction="right_to_left"),
+            ((4,), (2,)),
+        )
+        known = DigitReading("known", "012", tuple("012"))
+        self.assertEqual(
+            unresolved_cell_positions(known, direction="left_to_right"),
+            ((), ()),
+        )
+        for invalid_reading, direction in ((object(), "left_to_right"),
+                                           (reading, "unknown"),
+                                           (reading, True)):
+            with self.subTest(direction=direction):
+                with self.assertRaises(DigitStripError) as failure:
+                    unresolved_cell_positions(invalid_reading, direction=direction)
+                self.assertEqual(failure.exception.code, "digits")
 
     def test_unseen_high_contrast_shape_is_unknown(self):
         reader = DigitStripReader()

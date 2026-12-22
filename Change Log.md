@@ -1,5 +1,11 @@
 # Change Log
 
+## Unreleased 1.0.1 candidate — digit-strip and comparison guidance (#35 DigitRepair_13)
+
+- Document per-sample undo and distinct-frame support, v8 round-status requirements for source policies after reload, and local-only historical comparison export scope.
+- Hosted acceptance remains pending.
+<!-- Signature: OpenAI-Codex_SourceCode01 -->
+
 ## Unreleased — Mouse strength preview click and v1.0.0 release identification
 
 - Add a one-shot preview click for Mouse teaching. A single in-box click maps its horizontal position to integer strength from -100% to +100%. A drag or frame change records nothing.

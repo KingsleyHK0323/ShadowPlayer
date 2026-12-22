@@ -1028,7 +1028,7 @@ class MouseExampleCallbackTests(unittest.TestCase):
     def test_cancelled_preview_click_leaves_unarmed_selection_gesture_unchanged(self):
         fixture = self._fixture(scope_mode="selected_window")
         self._arm_preview_click(fixture)
-        self.assertTrue(fixture.commands["Cancel preview click"]())
+        self.assertIs(fixture.commands["Cancel preview click"](), False)
         self.assertIsNone(fixture.state["visual_mouse_click_binding"])
         self.assertIsNone(fixture.state["visual_mouse_click_press"])
         self.assertEqual(
@@ -1043,3 +1043,4 @@ class MouseExampleCallbackTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+# Signature: OpenAI-Codex_SourceCode01

@@ -65,6 +65,17 @@ class _Button:
         self.options.update(options)
 
 
+class _Row:
+    def __init__(self):
+        self.visible = False
+
+    def pack(self, **_options):
+        self.visible = True
+
+    def pack_forget(self):
+        self.visible = False
+
+
 _DIGIT_GLYPHS = {
     "0": (
         "01110",
@@ -162,6 +173,11 @@ def _panel_for(frame):
     panel._baseline_reading = None
     panel._latest_reading = None
     panel._comparison = None
+    panel._confirmed_counts_text = _Text()
+    panel._unknown_positions_text = _Text()
+    panel._conflicting_positions_text = _Text()
+    panel._unknown_positions_visible = False
+    panel._conflicting_positions_visible = False
     panel._selection_stamp = None
     panel._coordinate_syncing = False
     panel._coordinate_revision = 0
@@ -182,7 +198,10 @@ def _panel_for(frame):
     panel.sample_button = _Button()
     panel.read_button = _Button()
     panel.compare_button = _Button()
+    panel.undo_button = _Button()
     panel.clear_button = _Button()
+    panel.unknown_positions_row = _Row()
+    panel.conflicting_positions_row = _Row()
     panel._test_provider_calls = provider_calls
     return panel, current
 
@@ -213,7 +232,7 @@ class DigitStripIntegrationTests(unittest.TestCase):
             panel.coordinate_entries[0].set("1")
             panel._coordinate_fields_changed()
             self.assertEqual(panel._status_text_var.get(), (
-                "Coordinates changed. Apply the region before confirming, reading or comparing digits."
+                "Coordinates changed. Restore them to keep the samples. Applying a region clears the samples."
             ))
             self.assertEqual(panel._result_text_var.get(), "")
             self.assertEqual(panel._sample_frame_ids, samples)
@@ -260,6 +279,7 @@ class DigitStripIntegrationTests(unittest.TestCase):
             _set_digits(panel, "1100")
             self.assertTrue(panel.confirm_sample())
             self.assertEqual(panel._sample_frame_ids, (1, 2))
+            self.assertEqual(panel._confirmed_counts_text.get(), "0×2 · 1×2")
 
             current["frame"] = third
             self.assertTrue(panel.read_digits())
@@ -311,6 +331,89 @@ class DigitStripIntegrationTests(unittest.TestCase):
                 finally:
                     for image in images:
                         image.close()
+
+    def test_conflicting_last_sample_can_be_undone_and_reread_on_a_newer_frame(self):
+        images = []
+        try:
+            first = _frame(images, "0000", 1, 100)
+            second = _frame(images, "0000", 2, 200)
+            mistaken = _frame(images, "0000", 3, 300)
+            conflict_read = _frame(images, "0000", 4, 400)
+            corrected_read = _frame(images, "0000", 5, 500)
+            panel, current = _panel_for(first)
+
+            self.assertTrue(panel.apply_region())
+            _set_digits(panel, "0000")
+            self.assertTrue(panel.confirm_sample())
+            current["frame"] = second
+            _set_digits(panel, "0000")
+            self.assertTrue(panel.confirm_sample())
+            current["frame"] = mistaken
+            _set_digits(panel, "1000")
+            self.assertTrue(panel.confirm_sample())
+            self.assertEqual(panel._sample_frame_ids, (2, 3))
+            self.assertEqual(panel._confirmed_counts_text.get(), "0×3 · 1×1")
+
+            current["frame"] = conflict_read
+            self.assertFalse(panel.read_digits())
+            self.assertEqual(panel._status_text_var.get(), (
+                "Digit samples conflict. Undo a mistaken sample or clear and teach this region again."
+            ))
+            self.assertEqual(panel._conflicting_positions_text.get(), "1")
+            self.assertTrue(panel.conflicting_positions_row.visible)
+            self.assertEqual(panel._result_text_var.get(), "")
+
+            self.assertTrue(panel.undo_last_sample())
+            self.assertEqual(panel._reader.confirmed_frame_ids(), (1, 2))
+            self.assertEqual(panel._sample_frame_ids, (1, 2))
+            self.assertEqual(panel._confirmed_counts_text.get(), "0×2")
+            self.assertEqual(panel._conflicting_positions_text.get(), "")
+            self.assertFalse(panel.conflicting_positions_row.visible)
+            self.assertEqual(panel._result_text_var.get(), "")
+            self.assertEqual(panel._last_activity_frame_id, 4)
+
+            self.assertFalse(panel.read_digits())
+            self.assertEqual(panel._reader.confirmed_frame_ids(), (1, 2))
+            current["frame"] = corrected_read
+            self.assertTrue(panel.read_digits())
+            self.assertEqual(panel._latest_reading.value, "0000")
+            self.assertEqual(panel._result_text_var.get(), (
+                "Read 0000. Resume then pause on another frame to compare."
+            ))
+        finally:
+            for image in images:
+                image.close()
+
+    def test_right_to_left_unknown_positions_are_reported_from_screen_left(self):
+        images = []
+        try:
+            first = _frame(images, "0000", 1, 100)
+            second = _frame(images, "0000", 2, 200)
+            unknown = _frame(images, "0 00", 3, 300)
+            panel, current = _panel_for(first)
+
+            panel.direction_choice.index = 1
+            panel._settings_changed()
+            self.assertTrue(panel.apply_region())
+            _set_digits(panel, "0000")
+            self.assertTrue(panel.confirm_sample())
+            current["frame"] = second
+            _set_digits(panel, "0000")
+            self.assertTrue(panel.confirm_sample())
+            current["frame"] = unknown
+
+            self.assertFalse(panel.read_digits())
+            self.assertEqual(panel._status_text_var.get(), (
+                "One or more digits are unknown. Confirm more samples before comparing."
+            ))
+            self.assertEqual(panel._unknown_positions_text.get(), "2")
+            self.assertTrue(panel.unknown_positions_row.visible)
+            self.assertEqual(panel._conflicting_positions_text.get(), "")
+            self.assertFalse(panel.conflicting_positions_row.visible)
+            self.assertEqual(panel._result_text_var.get(), "")
+        finally:
+            for image in images:
+                image.close()
 
 
 if __name__ == "__main__":

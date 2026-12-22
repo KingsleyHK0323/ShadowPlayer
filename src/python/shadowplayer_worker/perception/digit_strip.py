@@ -1,6 +1,7 @@
 """Bounded offline reading of explicitly taught, equal-width digit strips.
 
 OpenAI-Codex_Source_Code_01
+OpenAI-Codex_SourceCode05
 """
 
 from __future__ import annotations
@@ -90,6 +91,31 @@ class _Feature:
 
 def _refuse(code: str) -> None:
     raise DigitStripError(code)
+
+
+def unresolved_cell_positions(
+    reading: DigitReading, *, direction: str,
+) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    """Return one-based unknown and conflicting physical cell numbers, left to right."""
+    if (
+        type(reading) is not DigitReading
+        or type(direction) is not str
+        or direction not in DIRECTIONS
+    ):
+        _refuse("digits")
+    unknown: list[int] = []
+    conflicts: list[int] = []
+    cell_count = len(reading.cells)
+    for logical_index, cell in enumerate(reading.cells):
+        physical_position = (
+            logical_index + 1 if direction == "left_to_right"
+            else cell_count - logical_index
+        )
+        if cell == "?":
+            unknown.append(physical_position)
+        elif cell == "!":
+            conflicts.append(physical_position)
+    return tuple(sorted(unknown)), tuple(sorted(conflicts))
 
 
 def _box(value: object, width: int, height: int, code: str) -> Box:
@@ -253,6 +279,49 @@ class DigitStripReader:
         self._confirmed_frame_count = 0
         self._stored_feature_count = 0
         self._samples = {digit: [] for digit in "0123456789"}
+
+    def confirmed_frame_counts(self) -> tuple[int, ...]:
+        """Return per-digit distinct confirmed-frame counts, not confidence."""
+        return tuple(
+            len({frame_id for _feature, frame_id in self._samples[digit]})
+            for digit in "0123456789"
+        )
+
+    def confirmed_frame_ids(self) -> tuple[int, ...]:
+        """Return sorted IDs that still contribute confirmed digit features."""
+        return tuple(sorted({
+            frame_id
+            for samples in self._samples.values()
+            for _feature, frame_id in samples
+        }))
+
+    def undo_last_confirmation(self, expected_frame_id: int) -> None:
+        """Remove the latest confirmation without lowering the frame high-water mark."""
+        if type(expected_frame_id) is not int:
+            _refuse("frame")
+        frame_ids = self.confirmed_frame_ids()
+        if not frame_ids or expected_frame_id != frame_ids[-1]:
+            _refuse("frame")
+        try:
+            updated_samples = {
+                digit: [
+                    (feature, frame_id)
+                    for feature, frame_id in samples
+                    if frame_id != expected_frame_id
+                ]
+                for digit, samples in self._samples.items()
+            }
+        except MemoryError:
+            _refuse("limit")
+        removed_features = sum(
+            len(self._samples[digit]) - len(updated_samples[digit])
+            for digit in "0123456789"
+        )
+        if removed_features <= 0:
+            _refuse("frame")
+        self._samples = updated_samples
+        self._stored_feature_count -= removed_features
+        self._confirmed_frame_count -= 1
 
     def _validate_current(self, key: tuple[object, ...], frame_id: int) -> None:
         if self._settings_key is not None and self._settings_key != key:

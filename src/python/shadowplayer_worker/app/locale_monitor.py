@@ -1341,6 +1341,27 @@ MESSAGES: dict[str, tuple[str, str, str, str]] = {
     "Confirm sample": (
         "Confirm sample", "確認樣本", "確認樣本", "确认样本",
     ),
+    "Undo last sample": (
+        "Undo last sample", "撤回最後一筆樣本", "撤回最後一筆樣本", "撤销最后一条样本",
+    ),
+    "Confirmed frames per digit": (
+        "Confirmed frames per digit",
+        "每個數字的已確認影格數",
+        "每個數字的已確認影格數",
+        "每个数字的已确认帧数",
+    ),
+    "Counts do not guarantee a match. Each digit needs matching samples from two different frames.": (
+        "Counts do not guarantee a match. Each digit needs matching samples from two different frames.",
+        "樣本數不保證匹配。每個數字都需要來自兩個不同影格的相符樣本。",
+        "樣本數不保證匹配。每個數字都需要來自兩個不同影格的相符樣本。",
+        "样本数量不保证匹配。每个数字都需要来自两个不同帧的匹配样本。",
+    ),
+    "Unknown cells from left": (
+        "Unknown cells from left", "從左起算的未知格數", "從左起算的未知格數", "从左起算的未知格数",
+    ),
+    "Conflicting cells from left": (
+        "Conflicting cells from left", "從左起算的衝突格數", "從左起算的衝突格數", "从左起算的冲突格数",
+    ),
     "Read digits": ("Read digits", "讀取數字", "讀取數字", "读取数字"),
     "Compare values": ("Compare values", "比較數值", "比較數值", "比较数值"),
     "Select a region in the paused preview before teaching or reading.": (
@@ -1462,6 +1483,18 @@ MESSAGES: dict[str, tuple[str, str, str, str]] = {
         "數字樣本互相矛盾。請重新確認此區域的樣本。",
         "數字樣本互相矛盾。請重新確認此區域的樣本。",
         "数字样本互相矛盾。请重新确认此区域的样本。",
+    ),
+    "Last sample removed. Resume and pause on a newer frame.": (
+        "Last sample removed. Resume and pause on a newer frame.",
+        "最後一筆樣本已撤回。請恢復預覽，並在較新的影格暫停。",
+        "最後一筆樣本已撤回。請恢復預覽，並在較新的影格暫停。",
+        "最后一条样本已撤销。请恢复预览，并在较新的帧暂停。",
+    ),
+    "Digit samples conflict. Undo a mistaken sample or clear and teach this region again.": (
+        "Digit samples conflict. Undo a mistaken sample or clear and teach this region again.",
+        "數字樣本互相矛盾。請撤回錯誤樣本，或清除後重新教學此區域。",
+        "數字樣本互相矛盾。請撤回錯誤樣本，或清除後重新教學此區域。",
+        "数字样本互相矛盾。请撤销错误样本，或清除后重新教学此区域。",
     ),
     "One or more digits are unknown. Confirm more samples before comparing.": (
         "One or more digits are unknown. Confirm more samples before comparing.",
@@ -1592,5 +1625,12 @@ MESSAGES: dict[str, tuple[str, str, str, str]] = {
         "座標已變更。確認樣本、讀取數字或比較數值前，請先套用區域。",
         "坐标已更改。确认样本、读取数字或比较数值前，请先应用区域。",
     ),
+    "Coordinates changed. Restore them to keep the samples. Applying a region clears the samples.": (
+        "Coordinates changed. Restore them to keep the samples. Applying a region clears the samples.",
+        "座標已變更。請還原座標以保留樣本。套用區域會清除樣本。",
+        "座標已變更。請還原座標以保留樣本。套用區域會清除樣本。",
+        "坐标已更改。请还原坐标以保留样本。应用区域会清除样本。",
+    ),
 }
 # OpenAI-Codex_Source_Code_04
+# OpenAI-Codex_SourceCode04

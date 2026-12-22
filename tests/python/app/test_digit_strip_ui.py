@@ -159,19 +159,43 @@ class DigitStripPanelTests(unittest.TestCase):
                 reader.clear_count = 0
                 reader.confirm_calls = []
                 reader.read_calls = []
+                reader.undo_calls = []
+                reader.confirmed_samples = []
                 reader.on_confirm = None
                 reader.on_read = None
+                reader.on_undo = None
                 self.reader_instances.append(reader)
 
             def clear(reader):
                 reader.clear_count += 1
+                reader.confirmed_samples.clear()
 
             def confirm(reader, image, region, digits, **options):
                 reader.confirm_calls.append((
                     id(image), region, digits, dict(options),
                 ))
+                reader.confirmed_samples.append((options["frame_id"], digits))
                 if reader.on_confirm is not None:
                     reader.on_confirm()
+
+            def confirmed_frame_ids(reader):
+                return tuple(frame_id for frame_id, _digits in reader.confirmed_samples)
+
+            def confirmed_frame_counts(reader):
+                counts = [0] * 10
+                for _frame_id, digits in reader.confirmed_samples:
+                    for digit in set(digits):
+                        counts[int(digit)] += 1
+                return tuple(counts)
+
+            def undo_last_confirmation(reader, expected_frame_id):
+                reader.undo_calls.append(expected_frame_id)
+                if reader.on_undo is not None:
+                    reader.on_undo()
+                if (type(expected_frame_id) is not int or not reader.confirmed_samples
+                        or reader.confirmed_samples[-1][0] != expected_frame_id):
+                    raise digit_strip_ui.DigitStripError("frame")
+                reader.confirmed_samples.pop()
 
             def read(reader, image, region, **options):
                 reader.read_calls.append((id(image), region, dict(options)))
@@ -180,6 +204,24 @@ class DigitStripPanelTests(unittest.TestCase):
                 return self.readings.popleft()
 
         self.reader_patch = patch.object(digit_strip_ui, "DigitStripReader", FakeReader)
+        self.unresolved_calls = []
+
+        def unresolved_cells(reading, *, direction):
+            self.unresolved_calls.append((reading, direction))
+            count = len(reading.cells)
+            unknown = []
+            conflicting = []
+            for index, cell in enumerate(reading.cells):
+                position = count - index if direction == "right_to_left" else index + 1
+                if cell == "?":
+                    unknown.append(position)
+                elif cell == "!":
+                    conflicting.append(position)
+            return tuple(sorted(unknown)), tuple(sorted(conflicting))
+
+        self.unresolved_patch = patch.object(
+            digit_strip_ui, "unresolved_cell_positions", side_effect=unresolved_cells,
+        )
         self.ttk_patch = patch.object(
             digit_strip_ui, "ttk",
             SimpleNamespace(
@@ -191,6 +233,7 @@ class DigitStripPanelTests(unittest.TestCase):
             digit_strip_ui, "tk", SimpleNamespace(StringVar=FakeStringVar),
         )
         self.reader_patch.start()
+        self.unresolved_patch.start()
         self.ttk_patch.start()
         self.tk_patch.start()
         self.language_current_patch = patch.object(
@@ -206,6 +249,7 @@ class DigitStripPanelTests(unittest.TestCase):
         self.addCleanup(self.tk_patch.stop)
         self.addCleanup(self.ttk_patch.stop)
         self.addCleanup(self.reader_patch.stop)
+        self.addCleanup(self.unresolved_patch.stop)
 
     def make_panel(self, frame=None, begin_result=True, *, with_cancel=True,
                    cancel_raises=False):
@@ -297,6 +341,24 @@ class DigitStripPanelTests(unittest.TestCase):
         self.assertIs(panel.region_label.cget("textvariable"), panel._region_text)
         self.assertIs(panel.status_label.cget("textvariable"), panel._status_text_var)
         self.assertIs(panel.result_label.cget("textvariable"), panel._result_text_var)
+        self.assertIs(
+            panel.confirmed_counts_value.cget("textvariable"),
+            panel._confirmed_counts_text,
+        )
+        self.assertEqual(panel.undo_button.cget("text"), "Undo last sample")
+        self.assertEqual(
+            panel.confirmed_counts_label.cget("text"), "Confirmed frames per digit",
+        )
+        self.assertEqual(
+            panel.counts_note_label.cget("text"),
+            "Counts do not guarantee a match. Each digit needs matching samples from two different frames.",
+        )
+        self.assertEqual(
+            panel.unknown_positions_label.cget("text"), "Unknown cells from left",
+        )
+        self.assertEqual(
+            panel.conflicting_positions_label.cget("text"), "Conflicting cells from left",
+        )
         self.assertEqual(panel.explanation_label.cget("wraplength"), 580)
         self.assertEqual(panel.status_label.cget("wraplength"), 580)
         self.assertEqual(panel.result_label.cget("wraplength"), 580)
@@ -430,6 +492,177 @@ class DigitStripPanelTests(unittest.TestCase):
         self.assertEqual(panel.result_label.cget("text"), "")
         self.assertEqual(panel.compare_button.cget("state"), "disabled")
 
+    def test_unresolved_cells_are_shown_as_left_positions_and_cleared_on_frame_change(self):
+        panel = self.make_panel()
+        self.open_panel(panel)
+        self.select_region(panel)
+        self.choose_settings(panel, direction_index=1)
+        self.add_sample(panel, self.frame(1, 1000), "0005")
+        self.add_sample(panel, self.frame(2, 1100), "0005")
+        reading = FakeReading("conflict", None, ("?", "!", "0", "?"))
+        self.readings.append(reading)
+        self.current = self.frame(3, 1200)
+
+        self.assertFalse(panel.read_button.invoke())
+        self.assertEqual(self.unresolved_calls, [(reading, "right_to_left")])
+        self.assertEqual(panel._unknown_positions_text.get(), "1, 4")
+        self.assertEqual(panel._conflicting_positions_text.get(), "3")
+        self.assertTrue(panel.unknown_positions_row.packed)
+        self.assertTrue(panel.conflicting_positions_row.packed)
+        self.assertEqual(
+            panel.status_label.cget("text"),
+            "Digit samples conflict. Undo a mistaken sample or clear and teach this region again.",
+        )
+
+        panel.frame_changed()
+        self.assertEqual(panel._unknown_positions_text.get(), "")
+        self.assertEqual(panel._conflicting_positions_text.get(), "")
+        self.assertFalse(panel.unknown_positions_row.packed)
+        self.assertFalse(panel.conflicting_positions_row.packed)
+
+    def test_undo_last_sample_clears_readings_and_keeps_read_frame_high_water(self):
+        panel = self.make_panel()
+        self.open_panel(panel)
+        self.select_region(panel)
+        self.choose_settings(panel)
+        self.add_sample(panel, self.frame(1, 1000), "0005")
+        self.add_sample(panel, self.frame(2, 1100), "0005")
+        self.assertEqual(panel._confirmed_counts_text.get(), "0×2 · 5×2")
+
+        self.readings.extend((
+            FakeReading("known", "0005", tuple("0005")),
+            FakeReading("known", "0012", tuple("0012")),
+        ))
+        self.current = self.frame(3, 1200)
+        self.assertTrue(panel.read_digits())
+        panel.frame_changed()
+        self.current = self.frame(4, 1300)
+        self.assertTrue(panel.read_digits())
+        self.assertIsNotNone(panel._comparison)
+        self.assertTrue(panel.result_label.cget("text"))
+        self.enter_digits(panel, "0012")
+
+        reader = self.reader_instances[-1]
+        self.assertEqual(panel.undo_button.cget("state"), "normal")
+        self.assertTrue(panel.undo_button.invoke())
+        self.assertEqual(reader.confirmed_frame_ids(), (1,))
+        self.assertEqual(panel._sample_frame_ids, (1,))
+        self.assertEqual(panel._sample_frame_id, 1)
+        self.assertEqual(panel._confirmed_counts_text.get(), "0×1 · 5×1")
+        self.assertEqual(panel.digits_entry.get(), "")
+        self.assertEqual(panel.result_label.cget("text"), "")
+        self.assertIsNone(panel._comparison)
+        self.assertIsNone(panel._latest_reading)
+        self.assertEqual(panel._last_activity_frame_id, 4)
+        self.assertEqual(
+            panel.status_label.cget("text"),
+            "Last sample removed. Resume and pause on a newer frame.",
+        )
+
+        confirm_calls = len(reader.confirm_calls)
+        self.current = self.frame(2, 1100)
+        self.enter_digits(panel, "0005")
+        self.assertFalse(panel.confirm_sample())
+        self.assertEqual(len(reader.confirm_calls), confirm_calls)
+        self.current = self.frame(4, 1300)
+        self.assertFalse(panel.confirm_sample())
+        self.assertEqual(len(reader.confirm_calls), confirm_calls)
+        self.current = self.frame(5, 1400)
+        self.assertTrue(panel.confirm_sample())
+        self.assertEqual(reader.confirmed_frame_ids(), (1, 5))
+
+    def test_undo_rejects_dirty_coordinates_and_lost_scope_without_core_undo(self):
+        panel = self.make_panel()
+        self.open_panel(panel)
+        self.select_region(panel)
+        self.choose_settings(panel)
+        self.add_sample(panel, self.frame(1, 1000), "0005")
+        self.add_sample(panel, self.frame(2, 1100), "0005")
+        reader = self.reader_instances[-1]
+
+        panel._coordinate_vars[0].set("1")
+        self.assertEqual(panel.undo_button.cget("state"), "disabled")
+        self.assertFalse(panel.undo_last_sample())
+        self.assertEqual(reader.undo_calls, [])
+        self.assertEqual(reader.confirmed_frame_ids(), (1, 2))
+        self.assertEqual(reader.confirmed_samples, [(1, "0005"), (2, "0005")])
+        panel._coordinate_vars[0].set("0")
+
+        self.current = self.frame(3, 1200, scope_key=("different", 1, "monitor", 17))
+        self.assertFalse(panel.undo_last_sample())
+        self.assertEqual(reader.undo_calls, [])
+        self.assertEqual(reader.confirmed_samples, [])
+        self.assertEqual(panel._sample_frame_ids, ())
+
+        panel = self.make_panel()
+        self.open_panel(panel)
+        self.select_region(panel)
+        self.choose_settings(panel)
+        self.add_sample(panel, self.frame(1, 1000), "0005")
+        self.add_sample(panel, self.frame(2, 1100), "0005")
+        reader = self.reader_instances[-1]
+        self.current = None
+        self.assertFalse(panel.undo_last_sample())
+        self.assertEqual(reader.undo_calls, [])
+        self.assertEqual(reader.confirmed_samples, [])
+
+    def test_reentrant_invalidation_during_undo_cannot_republish_old_state(self):
+        panel = self.make_panel()
+        self.open_panel(panel)
+        self.select_region(panel)
+        self.choose_settings(panel)
+        self.add_sample(panel, self.frame(1, 1000), "0005")
+        self.add_sample(panel, self.frame(2, 1100), "0005")
+        reader = self.reader_instances[-1]
+        reader.on_undo = panel.invalidate
+
+        self.assertFalse(panel.undo_last_sample())
+        self.assertEqual(reader.undo_calls, [2])
+        self.assertEqual(panel._sample_frame_ids, ())
+        self.assertEqual(panel._confirmed_counts_text.get(), "")
+        self.assertEqual(panel.result_label.cget("text"), "")
+
+    def test_coordinate_change_from_final_undo_context_cannot_keep_old_state(self):
+        panel = self.make_panel()
+        self.open_panel(panel)
+        self.select_region(panel)
+        self.choose_settings(panel)
+        self.add_sample(panel, self.frame(1, 1000), "0005")
+        self.add_sample(panel, self.frame(2, 1100), "0005")
+        reader = self.reader_instances[-1]
+        reader.on_undo = lambda: setattr(
+            self, "provider_hook",
+            lambda: panel._coordinate_vars[0].set("1"),
+        )
+
+        self.assertFalse(panel.undo_last_sample())
+        self.assertEqual(reader.undo_calls, [2])
+        self.assertEqual(panel._sample_frame_ids, ())
+        self.assertEqual(panel._confirmed_counts_text.get(), "")
+        self.assertIsNone(panel._comparison)
+        self.assertEqual(panel.result_label.cget("text"), "")
+        self.assertEqual(
+            panel.status_label.cget("text"),
+            "Coordinates changed. Restore them to keep the samples. Applying a region clears the samples.",
+        )
+
+    def test_frame_change_during_undo_cannot_leave_core_and_ui_counts_out_of_sync(self):
+        panel = self.make_panel()
+        self.open_panel(panel)
+        self.select_region(panel)
+        self.choose_settings(panel)
+        self.add_sample(panel, self.frame(1, 1000), "0005")
+        self.add_sample(panel, self.frame(2, 1100), "0005")
+        reader = self.reader_instances[-1]
+        reader.on_undo = panel.frame_changed
+
+        self.assertFalse(panel.undo_last_sample())
+        self.assertEqual(reader.confirmed_samples, [])
+        self.assertEqual(panel._sample_frame_ids, ())
+        self.assertEqual(panel._sample_frame_id, None)
+        self.assertEqual(panel._confirmed_counts_text.get(), "")
+        self.assertEqual(panel.undo_button.cget("state"), "disabled")
+
     def test_region_change_and_settings_change_discard_reader_state(self):
         panel = self.make_panel()
         self.open_panel(panel)
@@ -504,7 +737,7 @@ class DigitStripPanelTests(unittest.TestCase):
         panel._coordinate_vars[0].set("1")
         self.assertEqual(
             panel.status_label.cget("text"),
-            "Coordinates changed. Apply the region before confirming, reading or comparing digits.",
+            "Coordinates changed. Restore them to keep the samples. Applying a region clears the samples.",
         )
         self.assertEqual(panel.result_label.cget("text"), "")
         self.assertIsNone(panel._comparison)
@@ -558,7 +791,7 @@ class DigitStripPanelTests(unittest.TestCase):
                 self.assertEqual(panel.digits_entry.get(), "")
                 self.assertEqual(
                     panel.status_label.cget("text"),
-                    "Coordinates changed. Apply the region before confirming, reading or comparing digits.",
+                    "Coordinates changed. Restore them to keep the samples. Applying a region clears the samples.",
                 )
                 self.assertFalse(panel.confirm_sample())
                 self.assertFalse(panel.read_digits())
@@ -582,7 +815,7 @@ class DigitStripPanelTests(unittest.TestCase):
         self.assertEqual(panel.read_button.cget("state"), "disabled")
         self.assertEqual(
             panel.status_label.cget("text"),
-            "Coordinates changed. Apply the region before confirming, reading or comparing digits.",
+            "Coordinates changed. Restore them to keep the samples. Applying a region clears the samples.",
         )
 
     def test_coordinate_change_during_read_cannot_keep_a_result(self):
@@ -605,7 +838,7 @@ class DigitStripPanelTests(unittest.TestCase):
         self.assertEqual(panel.result_label.cget("text"), "")
         self.assertEqual(
             panel.status_label.cget("text"),
-            "Coordinates changed. Apply the region before confirming, reading or comparing digits.",
+            "Coordinates changed. Restore them to keep the samples. Applying a region clears the samples.",
         )
 
     def test_final_context_callback_coordinate_change_discards_confirm_and_read(self):
@@ -677,7 +910,7 @@ class DigitStripPanelTests(unittest.TestCase):
         self.assertEqual(panel.compare_button.cget("state"), "disabled")
         self.assertEqual(
             panel.status_label.cget("text"),
-            "Coordinates changed. Apply the region before confirming, reading or comparing digits.",
+            "Coordinates changed. Restore them to keep the samples. Applying a region clears the samples.",
         )
 
     def test_compare_clears_old_result_when_current_frame_id_or_time_changes(self):

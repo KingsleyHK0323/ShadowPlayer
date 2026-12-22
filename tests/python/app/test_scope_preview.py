@@ -8158,6 +8158,7 @@ class VisualTeachingAlignmentCallbackTests(unittest.TestCase):
                 visual_keyboard_focus=True, visual_pressed_keys=set(), active_page="monitor",
                 visual_teach_consent=SimpleNamespace(get=lambda: True),
                 visual_mouse_strength_var=SimpleNamespace(set=Mock()), vision_masks=(),
+                cancel_visual_mouse_click=Mock(),
                 visual_label_text=SimpleNamespace(get=lambda: "menu"), frame=image,
                 target=None, source_rect=(0, 0, 80, 60), source_size=(80, 60),
                 _visual_enabled_sources=lambda: frozenset(("keyboard",)),
@@ -8198,6 +8199,7 @@ class VisualTeachingAlignmentCallbackTests(unittest.TestCase):
             state["capture_visual_example"]()
             self.assertEqual(len(project.examples), 2)
             self.assertIn("no longer current", status.set.call_args.args[0])
+            self.assertEqual(state["cancel_visual_mouse_click"].call_count, 3)
 
 
     def test_controller_changes_and_old_callbacks_cannot_supply_an_action(self):
@@ -8893,6 +8895,7 @@ class VisualEvaluationCallbackTests(unittest.TestCase):
             status=status, _visual_scope_or_clear=lambda **_: True, _visual_scope_is_current=lambda: True,
             visual_mouse_strength_var=SimpleNamespace(set=lambda value: strength_value.__setitem__(0, value)),
             update_mouse_record_controls=Mock(),
+            cancel_visual_mouse_click=Mock(),
             _visual_action_source_token=lambda: chosen[0], _visual_enabled_sources=lambda: enabled[0],
             format_visual_prediction=lambda result: result,
             VisualPrediction=VisualPrediction, update_one_direction_controls=Mock(),
@@ -8904,6 +8907,7 @@ class VisualEvaluationCallbackTests(unittest.TestCase):
         prediction_text.set.assert_called_with("result")
         chosen[0] = "controller"
         callbacks["visual_action_source_changed"]()
+        state["cancel_visual_mouse_click"].assert_called_once_with()
         self.assertEqual(strength_value[0], 0)
         state["update_mouse_record_controls"].assert_called_once()
         self.assertIn("source changed", prediction_text.set.call_args.args[0])
@@ -9533,6 +9537,7 @@ class VisualKeyboardInputCallbackTests(unittest.TestCase):
         value = [65]
         namespace = {
             "root": root,
+            "cancel_visual_mouse_click": Mock(),
             "visual_mouse_strength_var": SimpleNamespace(
                 set=lambda new_value: value.__setitem__(0, new_value),
             ),
@@ -9549,6 +9554,7 @@ class VisualKeyboardInputCallbackTests(unittest.TestCase):
         namespace["handle_focus_loss"](SimpleNamespace(widget=object()))
         self.assertEqual(value[0], 65)
         namespace["handle_focus_loss"](SimpleNamespace(widget=root))
+        namespace["cancel_visual_mouse_click"].assert_called_once_with()
         self.assertEqual(value[0], 0)
 
 class HistoricalPreSendFailureClassificationTests(unittest.TestCase):
@@ -9600,3 +9606,4 @@ if __name__ == "__main__":
 # Signature: OpenAI-Codex_SourceCode02
 # Layout: OpenAI-Codex_layout_architect
 # Signature: OpenAI-Codex_SourceCode03
+# Signature: OpenAI-Codex_SourceCode01
