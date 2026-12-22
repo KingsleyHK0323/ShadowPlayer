@@ -204,12 +204,12 @@ def select_root(panel, root_path: Path, root) -> None:
     require(panel.active_root == root_path, "workspace_root_selection_failed")
 
 
-def select_file(panel, root_path: Path, file_path: Path, root) -> None:
+def select_file(panel, root_path: Path, file_path: Path, root, stage_code: str) -> None:
     matches = [
         iid for iid, view in panel.path_by_iid.items()
         if view[0] == root_path and view[1] == file_path and not view[2]
     ]
-    require(len(matches) == 1, "workspace_file_row_missing_or_ambiguous")
+    require(len(matches) == 1, stage_code)
     panel.tree.selection_set(matches[0])
     panel.tree.event_generate("<<TreeviewSelect>>")
     pump(root)
@@ -655,7 +655,7 @@ def run_hosted_ui_acceptance(runner_temp: str) -> None:
         require(database_key not in panel.database_panels, "sqlite_tab_did_not_close")
         select_root(panel, root_a, root)
         require(panel.active_root == root_a, "sqlite_reopen_game_root_not_active")
-        select_file(panel, root_a, database_path, root)
+        select_file(panel, root_a, database_path, root, "workspace_sqlite_reopen_row_missing_or_ambiguous")
         click(
             panel.action_buttons["Open selected database"], root,
             "sqlite_open_button_unreachable",
@@ -742,14 +742,14 @@ def run_hosted_ui_acceptance(runner_temp: str) -> None:
         )
 
         select_root(panel, root_a, root)
-        select_file(panel, root_a, file_a, root)
+        select_file(panel, root_a, file_a, root, "workspace_reconnect_root_a_jsonl_row_missing_or_ambiguous")
         click(panel.action_buttons["Open selected"], root, "open_jsonl_button_unreachable")
         reopened_jsonl = panel.documents[panel._key(file_a)]
         require(
             reopened_jsonl["editor"].get("1.0", "end-1c") == first_text,
             "reconnected_jsonl_contents_not_restored",
         )
-        select_file(panel, root_a, file_json, root)
+        select_file(panel, root_a, file_json, root, "workspace_reconnect_root_a_json_row_missing_or_ambiguous")
         click(panel.action_buttons["Open selected"], root, "open_json_button_unreachable")
         reopened_json = panel.documents[panel._key(file_json)]
         require(
@@ -758,7 +758,7 @@ def run_hosted_ui_acceptance(runner_temp: str) -> None:
         )
 
         select_root(panel, root_b, root)
-        select_file(panel, root_b, file_b, root)
+        select_file(panel, root_b, file_b, root, "workspace_reconnect_root_b_jsonl_row_missing_or_ambiguous")
         click(panel.action_buttons["Open selected"], root, "open_other_game_jsonl_unreachable")
         reopened_other_game = panel.documents[panel._key(file_b)]
         require(
@@ -767,7 +767,7 @@ def run_hosted_ui_acceptance(runner_temp: str) -> None:
         )
 
         select_root(panel, root_a, root)
-        select_file(panel, root_a, database_path, root)
+        select_file(panel, root_a, database_path, root, "workspace_reconnect_root_a_sqlite_row_missing_or_ambiguous")
         click(
             panel.action_buttons["Open selected database"], root,
             "reconnected_sqlite_open_button_unreachable",
@@ -788,7 +788,7 @@ def run_hosted_ui_acceptance(runner_temp: str) -> None:
         )
 
         select_root(panel, root_a, root)
-        select_file(panel, root_a, file_json, root)
+        select_file(panel, root_a, file_json, root, "workspace_reconnect_root_a_json_after_sqlite_close_row_missing_or_ambiguous")
         click(panel.action_buttons["Open selected"], root, "reconnected_json_reopen_button_unreachable")
         reopened_json = panel.documents[panel._key(file_json)]
         edited_profile_text = '{"profile":{"score":4,"note":"reopened"}}\n'
@@ -816,7 +816,8 @@ def run_hosted_ui_acceptance(runner_temp: str) -> None:
             "reconnected_json_save_step_missing",
         )
         click(panel.action_buttons["Close tab"], root, "reconnected_json_close_button_unreachable")
-        select_file(panel, root_a, file_json, root)
+        select_root(panel, root_a, root)
+        select_file(panel, root_a, file_json, root, "workspace_reconnect_root_a_saved_json_after_close_row_missing_or_ambiguous")
         click(panel.action_buttons["Open selected"], root, "saved_json_reopen_button_unreachable")
         reopened_json = panel.documents[panel._key(file_json)]
         require(

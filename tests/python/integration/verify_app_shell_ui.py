@@ -966,7 +966,8 @@ def _verify_native_practice_capture(tk, scope_preview, practice_host, practice_t
     process_exited = False
 
     def own(image):
-        images.append(image)
+        if callable(getattr(image, "close", None)):
+            images.append(image)
         return image
 
     try:
@@ -1040,27 +1041,66 @@ def _verify_native_practice_capture(tk, scope_preview, practice_host, practice_t
         initial_state = practice_target._initial_state("dry", 0)
         expected_frame = own(practice_target.render_practice_frame(initial_state))
         expected = own(expected_frame.crop(source_rect))
-        _check(
-            expected_frame.size == target.size
-            and expected_frame.mode == "RGB"
-            and expected.size == (crop_width, crop_height)
-            and expected.getpixel((initial_state.signal_x - source_rect[0], 18 - source_rect[1]))
-            == practice_target.BALL_COLOR
-            and expected.getpixel((initial_state.paddle_center_x - source_rect[0], 273 - source_rect[1]))
-            == practice_target.PADDLE_COLOR,
-            stage, "PRACTICE_REFERENCE_INVALID",
+        _check(expected_frame.size == target.size,
+               stage, "PRACTICE_REFERENCE_FRAME_SIZE_MISMATCH")
+        _check(expected_frame.mode == "RGB",
+               stage, "PRACTICE_REFERENCE_FRAME_MODE_MISMATCH")
+        _check(expected.size == (crop_width, crop_height),
+               stage, "PRACTICE_REFERENCE_CROP_SIZE_MISMATCH")
+        signal_index = (initial_state.signal_x - source_rect[0], 18 - source_rect[1])
+        paddle_index = (
+            initial_state.paddle_center_x - source_rect[0], 273 - source_rect[1],
         )
-        reference = own(scope_preview.capture_masked_monitor_snapshot(
-            api, target, source_rect, (),
-        ))
-        _check(
-            reference.size == (crop_width, crop_height)
-            and reference.mode == "RGB"
-            and reference.tobytes() == expected.tobytes()
-            and reference.getpixel((25, 1)) == practice_target.BACKGROUND_COLOR
-            and reference.getextrema() != ((0, 0), (0, 0), (0, 0)),
-            stage, "PRACTICE_BASELINE_CAPTURE_MISMATCH",
+        _check(expected.getpixel(signal_index) == practice_target.BALL_COLOR,
+               stage, "PRACTICE_REFERENCE_SIGNAL_PIXEL_MISMATCH")
+        _check(expected.getpixel(paddle_index) == practice_target.PADDLE_COLOR,
+               stage, "PRACTICE_REFERENCE_PADDLE_PIXEL_MISMATCH")
+
+        def capture(source, masks, rejected_code, failed_code):
+            try:
+                return own(scope_preview.capture_masked_monitor_snapshot(
+                    api, target, source, masks,
+                ))
+            except ValueError as error:
+                raise _CheckFailure(
+                    stage, rejected_code, _last_traceback_line(error.__traceback__),
+                ) from None
+            except Exception as error:
+                raise _CheckFailure(
+                    stage, failed_code, _last_traceback_line(error.__traceback__),
+                ) from None
+
+        reference = capture(
+            source_rect, (),
+            "PRACTICE_BASELINE_CAPTURE_REJECTED",
+            "PRACTICE_BASELINE_CAPTURE_FAILED",
         )
+        _check(isinstance(reference, type(expected_frame)),
+               stage, "PRACTICE_CAPTURE_IMAGE_INVALID")
+        _check(reference.size == (crop_width, crop_height),
+               stage, "PRACTICE_CAPTURE_CROP_SIZE_MISMATCH")
+        _check(reference.mode == "RGB",
+               stage, "PRACTICE_CAPTURE_RGB_MODE_MISMATCH")
+        _check(reference.getextrema() != ((0, 0), (0, 0), (0, 0)),
+               stage, "PRACTICE_CAPTURE_EMPTY")
+        _check(
+            reference.getpixel((0, 0))
+            == expected_frame.getpixel((source_rect[0], source_rect[1])),
+            stage, "PRACTICE_CAPTURE_CROP_ORIGIN_PIXEL_MISMATCH",
+        )
+        _check(
+            reference.getpixel((crop_width - 1, crop_height - 1))
+            == expected_frame.getpixel((source_rect[2] - 1, source_rect[3] - 1)),
+            stage, "PRACTICE_CAPTURE_CROP_END_PIXEL_MISMATCH",
+        )
+        _check(reference.getpixel(signal_index) == practice_target.BALL_COLOR,
+               stage, "PRACTICE_CAPTURE_SIGNAL_PIXEL_MISMATCH")
+        _check(reference.getpixel(paddle_index) == practice_target.PADDLE_COLOR,
+               stage, "PRACTICE_CAPTURE_PADDLE_PIXEL_MISMATCH")
+        _check(reference.getpixel((25, 1)) == practice_target.BACKGROUND_COLOR,
+               stage, "PRACTICE_CAPTURE_BACKGROUND_PIXEL_MISMATCH")
+        _check(reference.tobytes() == expected.tobytes(),
+               stage, "PRACTICE_CAPTURE_PIXEL_BYTES_MISMATCH")
 
         mask = (0, 0, 24, 24)
         overlay_color = "#f00dc9"
@@ -1098,10 +1138,18 @@ def _verify_native_practice_capture(tk, scope_preview, practice_host, practice_t
                 overlay_rgb == (0xF0, 0x0D, 0xC9),
                 stage, "OVERLAY_COLOR_NOT_VERIFIED",
             )
-            covered = own(scope_preview.capture_masked_monitor_snapshot(
-                api, target, source_rect, (mask,),
-            ))
+            covered = capture(
+                source_rect, (mask,),
+                "PRACTICE_MASKED_CAPTURE_REJECTED",
+                "PRACTICE_MASKED_CAPTURE_FAILED",
+            )
 
+        _check(isinstance(covered, type(expected_frame)),
+               stage, "MASKED_CAPTURE_IMAGE_INVALID")
+        _check(covered.size == (crop_width, crop_height),
+               stage, "MASKED_CAPTURE_CROP_SIZE_MISMATCH")
+        _check(covered.mode == "RGB",
+               stage, "MASKED_CAPTURE_RGB_MODE_MISMATCH")
         mask_probe = own(covered.crop(mask))
         reference_top = own(reference.crop((24, 0, crop_width, 24)))
         covered_top = own(covered.crop((24, 0, crop_width, 24)))
@@ -1111,12 +1159,12 @@ def _verify_native_practice_capture(tk, scope_preview, practice_host, practice_t
             mask_probe.getextrema() == ((0, 0), (0, 0), (0, 0)),
             stage, "EXCLUSION_MASK_NOT_BLACK",
         )
-        _check(
-            covered_top.tobytes() == reference_top.tobytes()
-            and covered_lower.tobytes() == reference_lower.tobytes()
-            and covered.getpixel((25, 1)) == practice_target.BACKGROUND_COLOR,
-            stage, "COVERED_CAPTURE_OR_VISIBLE_PIXELS_CHANGED",
-        )
+        _check(covered_top.tobytes() == reference_top.tobytes(),
+               stage, "MASKED_CAPTURE_CHANGED_VISIBLE_TOP_PIXELS")
+        _check(covered_lower.tobytes() == reference_lower.tobytes(),
+               stage, "MASKED_CAPTURE_CHANGED_VISIBLE_LOWER_PIXELS")
+        _check(covered.getpixel((25, 1)) == practice_target.BACKGROUND_COLOR,
+               stage, "MASKED_CAPTURE_OVERLAY_PIXEL_LEAK")
 
         overlay.destroy()
         overlay = None
@@ -1138,6 +1186,11 @@ def _verify_native_practice_capture(tk, scope_preview, practice_host, practice_t
             )
         except ValueError:
             stale_rejected = True
+        except Exception as error:
+            raise _CheckFailure(
+                stage, "STOPPED_PRACTICE_CAPTURE_FAILED",
+                _last_traceback_line(error.__traceback__),
+            ) from None
         else:
             if stale_capture is not None:
                 own(stale_capture)

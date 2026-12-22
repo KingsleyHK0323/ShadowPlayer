@@ -3,6 +3,7 @@
 ## Unreleased Snapshot v1.0.1 — learning ZIP compatibility (#35)
 
 - Document per-sample undo and distinct-frame support, v8 round-status requirements for source policies after reload, and local-only historical comparison export scope.
+- Align the first-use notice, Setup compatibility message, and MSI feature and welcome text with **ShadowPlayer Snapshot v1.0.1**. Keep product/file version `1.0.1`, PE version `1.0.1.0`, the product name, publisher, shortcut, and notice-policy version unchanged. Hosted verification remains pending. <!-- OpenAI-Codex_SourceCode01 -->
 - Document the proposed Snapshot v1.0.1 learning-file preparation flow: export a learning ZIP, restart ShadowPlayer, and review it with **Load local learning ZIP…**. Check the release title, tag and installer SHA-256 before installation. After installation, compare the 40-character source commit shown under **Settings > About, license and privacy** with the Release metadata.
 - Keep published v1.0.0 historical, identify Snapshot v1.0.1 by its own release title and tag, and require separate verification for any later formal version.
 - Clarify per-game workspace reconnection, JSONL row export, and that ZIP loading does not restore capture, teaching, AI or input permissions.

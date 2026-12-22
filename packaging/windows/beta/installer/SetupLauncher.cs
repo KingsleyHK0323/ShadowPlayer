@@ -61,7 +61,7 @@ internal static class SetupLauncher
         {
             if (!Environment.Is64BitOperatingSystem || !IsWindows10OrLater())
             {
-                ShowMessage("ShadowPlayer 1.0.1 Public Beta requires 64-bit Windows 10 or later.", "Unsupported Windows version", MessageBoxIcon.Error, silent);
+                ShowMessage("ShadowPlayer Snapshot v1.0.1 requires 64-bit Windows 10 or later.", "Unsupported Windows version", MessageBoxIcon.Error, silent); // OpenAI-Codex_SourceCode01
                 return UnsupportedOperatingSystem;
             }
 

@@ -639,7 +639,7 @@ class NoticeStorageTests(unittest.TestCase):
         self.assertIn("revokes existing capture and AI access", body)
         self.assertIn("tries one fixed key-down/key-up pair", body)
         self.assertIn("does not retry, and does not restart capture or AI access", body)
-        self.assertIn("ShadowPlayer 1.0.1 Public Beta", body)
+        self.assertIn("ShadowPlayer Snapshot v1.0.1", body)  # OpenAI-Codex_SourceCode01
         self.assertIn("Development build from source checkout · Build source not verified", body)
         self.assertIn("A missing action remains unknown and distinct from an observed 0.0 action.", body)
         self.assertIn("The fixed on-screen Imitate pane presents each bounded direction as one attempt.", body)

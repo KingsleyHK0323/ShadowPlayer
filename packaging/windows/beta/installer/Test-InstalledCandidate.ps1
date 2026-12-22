@@ -524,7 +524,7 @@ function Test-InstalledFirstRunNotice {
     $process = [Diagnostics.Process]::new()
     $process.StartInfo = $startInfo
     $started = $false
-    $expectedTitle = 'ShadowPlayer 1.0.1 Public Beta — Terms, privacy and data use'
+    $expectedTitle = 'ShadowPlayer Snapshot v1.0.1 — Terms, privacy and data use'
     $noticeWindow = $null
     try {
         if (-not $process.Start()) { throw 'The installed GUI process did not start.' }

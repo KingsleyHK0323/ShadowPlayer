@@ -513,6 +513,14 @@ class FakeNativeBindings:
         self.destroyed = False
         self.pipe_payload = bytearray()
         self.show_args = None
+        self.invalidate_result = 1
+        self.update_result = 1
+        self.paint_on_update = True
+        self.begin_paint_result = 55
+        self.end_paint_result = 1
+        self.dibits_result = None
+        self.gdi_flush_result = 1
+        self.gdi_flush_calls = 0
         self.user32 = FakeCtypesLibrary({
             "DefWindowProcW": lambda *args: 0,
             "RegisterClassExW": self.register_class,
@@ -521,11 +529,11 @@ class FakeNativeBindings:
             "CreateWindowExW": self.create_window,
             "ShowWindow": self.show_window,
             "GetClientRect": self.get_client_rect,
-            "InvalidateRect": lambda *args: 1,
+            "InvalidateRect": self.invalidate_rect,
             "UpdateWindow": self.update_window,
             "DestroyWindow": self.destroy_window,
-            "BeginPaint": lambda *args: 55,
-            "EndPaint": lambda *args: 1,
+            "BeginPaint": self.begin_paint,
+            "EndPaint": self.end_paint,
             "PeekMessageW": lambda *args: 0,
             "TranslateMessage": lambda *args: 1,
             "DispatchMessageW": lambda *args: 0,
@@ -534,6 +542,7 @@ class FakeNativeBindings:
         })
         self.gdi32 = FakeCtypesLibrary({
             "SetDIBitsToDevice": self.paint,
+            "GdiFlush": self.flush_gdi,
         })
         self.kernel32 = FakeCtypesLibrary({
             "GetModuleHandleW": lambda unused: 1,
@@ -568,14 +577,28 @@ class FakeNativeBindings:
         rect.left, rect.top, rect.right, rect.bottom = 0, 0, 480, 300
         return 1
 
+    def invalidate_rect(self, *args):
+        return self.invalidate_result
+
+    def begin_paint(self, *args):
+        return self.begin_paint_result
+
+    def end_paint(self, *args):
+        return self.end_paint_result
+
     def update_window(self, hwnd):
-        self.window_proc(hwnd, 0x000F, 0, 0)
-        return 1
+        if self.paint_on_update:
+            self.window_proc(hwnd, 0x000F, 0, 0)
+        return self.update_result
 
     def paint(self, hdc, x, y, width, height, src_x, src_y,
               start_scan, scan_lines, pixels, info, color_use):
         self.pixel_buffers.append(ct.string_at(pixels, width * height * 4))
-        return scan_lines
+        return scan_lines if self.dibits_result is None else self.dibits_result
+
+    def flush_gdi(self):
+        self.gdi_flush_calls += 1
+        return self.gdi_flush_result
 
     def destroy_window(self, hwnd):
         self.destroyed = True
@@ -610,6 +633,8 @@ class NativeWindowLifecycleTests(unittest.TestCase):
             finally:
                 initial.close()
             self.assertEqual(hwnd, 0x1234)
+            self.assertTrue(window._initial_paint_complete)
+            self.assertEqual(fake.gdi_flush_calls, 1)
             self.assertEqual(fake.dpi_used, 144)
             self.assertEqual(fake.create_args[1:3],
                              (target.WINDOW_CLASS_NAME, target.WINDOW_TITLE))
@@ -631,15 +656,71 @@ class NativeWindowLifecycleTests(unittest.TestCase):
             finally:
                 next_frame.close()
             hwnd_value = hwnd
-            self.assertEqual(window._window_proc(hwnd_value, 0x0317, 91, 0), 1)
-            self.assertEqual(window._window_proc(hwnd_value, 0x0318, 91, 0), 1)
+            self.assertEqual(window._window_proc(hwnd_value, 0x0317, 91, 0), 0)
+            self.assertEqual(window._window_proc(hwnd_value, 0x0318, 91, 0), 0)
+            self.assertFalse(window._closed)
             self.assertEqual(len(fake.pixel_buffers), 4)
             self.assertEqual(fake.pixel_buffers[1], fake.pixel_buffers[2])
             self.assertEqual(fake.pixel_buffers[2], fake.pixel_buffers[3])
+            self.assertEqual(fake.gdi_flush_calls, 4)
 
             window.close()
             self.assertTrue(fake.destroyed)
             self.assertFalse(window.pump_messages())
+
+    def test_initial_frame_ready_requires_successful_invalidation_and_paint(self):
+        for failure in ("invalidate", "update", "no_wm_paint", "begin_paint", "dibits", "flush", "end_paint"):
+            with self.subTest(failure=failure):
+                fake = FakeNativeBindings()
+                if failure == "invalidate":
+                    fake.invalidate_result = 0
+                elif failure == "update":
+                    fake.update_result = 0
+                    fake.paint_on_update = False
+                elif failure == "no_wm_paint":
+                    fake.paint_on_update = False
+                elif failure == "begin_paint":
+                    fake.begin_paint_result = 0
+                elif failure == "dibits":
+                    fake.dibits_result = 0
+                elif failure == "flush":
+                    fake.gdi_flush_result = 0
+                else:
+                    fake.end_paint_result = 0
+                with patch.object(target.ct, "WinDLL", side_effect=fake.load_library, create=True), \
+                        patch.object(target.sys, "platform", "win32"):
+                    window = target.ShadowPlayerPracticeV1()
+                    initial = target.render_practice_frame(target.PracticeFrameState(signal_x=40))
+                    try:
+                        with self.assertRaises(OSError):
+                            window.open(initial)
+                    finally:
+                        initial.close()
+                    self.assertTrue(window._closed)
+                    self.assertFalse(window._initial_paint_complete)
+                    self.assertIsNone(window._frame_pixels)
+                    self.assertTrue(fake.destroyed)
+
+    def test_print_messages_fail_closed_when_drawing_or_flush_fails(self):
+        for message in (0x0317, 0x0318):
+            for failure in ("dibits", "flush"):
+                with self.subTest(message=message, failure=failure):
+                    fake = FakeNativeBindings()
+                    with patch.object(target.ct, "WinDLL", side_effect=fake.load_library, create=True), \
+                            patch.object(target.sys, "platform", "win32"):
+                        window = target.ShadowPlayerPracticeV1()
+                        initial = target.render_practice_frame(target.PracticeFrameState(signal_x=40))
+                        try:
+                            hwnd = window.open(initial)
+                        finally:
+                            initial.close()
+                        if failure == "dibits":
+                            fake.dibits_result = 0
+                        else:
+                            fake.gdi_flush_result = 0
+                        self.assertEqual(window._window_proc(hwnd, message, 91, 0), 0)
+                        self.assertTrue(window._closed)
+                        window.close()
 
     def test_actual_class_reads_only_peeked_bounded_pipe_bytes_with_fake_bindings(self):
         fake = FakeNativeBindings()
@@ -670,3 +751,4 @@ if __name__ == "__main__":
 # OpenAI-Codex_beta_practice_target
 # Bundle entry integration by OpenAI-Codex
 # Layout: OpenAI-Codex_layout_architect
+# OpenAI-Codex_SourceCode02

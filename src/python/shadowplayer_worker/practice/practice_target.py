@@ -631,6 +631,7 @@ class ShadowPlayerPracticeV1:
         )
         self._hwnd = None
         self._closed = False
+        self._initial_paint_complete = False
         self._frame_pixels = None
         self._wndproc_type = ct.WINFUNCTYPE(ct.c_ssize_t, ct.c_void_p, ct.c_uint,
                                             ct.c_size_t, ct.c_ssize_t)
@@ -703,6 +704,7 @@ class ShadowPlayerPracticeV1:
              ct.c_int, ct.c_int, ct.c_uint, ct.c_uint, ct.c_void_p,
              ct.c_void_p, ct.c_uint],
         )
+        self._gdi_flush = self._bind(gdi32, "GdiFlush", ct.c_int, [])
         self._peek_named_pipe = self._bind(
             kernel32, "PeekNamedPipe", ct.c_int,
             [ct.c_void_p, ct.c_void_p, ct.c_uint, ct.c_void_p,
@@ -741,9 +743,9 @@ class ShadowPlayerPracticeV1:
             raise ValueError("practice window accepts only a 480x300 RGB frame")
         return image.tobytes("raw", "BGRX")
 
-    def _paint_client(self, hdc) -> None:
+    def _paint_client(self, hdc) -> bool:
         if not hdc or self._frame_pixels is None:
-            return
+            return False
         header_type, info_type = self._bitmap_types()
         header = header_type(
             ct.sizeof(header_type), FRAME_WIDTH, -FRAME_HEIGHT, 1, 32,
@@ -756,8 +758,7 @@ class ShadowPlayerPracticeV1:
             0, 0, 0, FRAME_HEIGHT,
             ct.cast(pixels, ct.c_void_p), ct.byref(info), 0,
         )
-        if painted != FRAME_HEIGHT:
-            self._closed = True
+        return painted == FRAME_HEIGHT and bool(self._gdi_flush())
 
     def _window_proc(self, hwnd, message, wparam, lparam):
         WM_PAINT = 0x000F
@@ -783,14 +784,21 @@ class ShadowPlayerPracticeV1:
 
                 paint = PaintStruct()
                 hdc = self._begin_paint(hwnd, ct.byref(paint))
+                painted = False
+                ended = False
                 try:
-                    self._paint_client(hdc)
+                    painted = self._paint_client(hdc)
                 finally:
-                    self._end_paint(hwnd, ct.byref(paint))
+                    ended = bool(self._end_paint(hwnd, ct.byref(paint)))
+                if not painted or not ended:
+                    self._closed = True
+                else:
+                    self._initial_paint_complete = True
                 return 0
             if message in (WM_PRINT, WM_PRINTCLIENT):
-                self._paint_client(wparam)
-                return 1
+                if not self._paint_client(wparam):
+                    self._closed = True
+                return 0
             if message == WM_ERASEBKGND:
                 return 1
             if message == WM_MOUSEACTIVATE:
@@ -873,9 +881,13 @@ class ShadowPlayerPracticeV1:
             self.close()
             raise OSError("practice window client geometry is not 480x300")
         self._show_window(self._hwnd, 4)  # SW_SHOWNOACTIVATE
-        self._invalidate_rect(self._hwnd, None, 0)
-        self._update_window(self._hwnd)
-        if self._closed:
+        if not self._invalidate_rect(self._hwnd, None, 0):
+            self.close()
+            raise OSError("practice frame could not be invalidated")
+        if not self._update_window(self._hwnd):
+            self.close()
+            raise OSError("practice frame could not be painted")
+        if self._closed or not self._initial_paint_complete:
             self.close()
             raise OSError("practice frame could not be painted")
         return int(self._hwnd)
@@ -952,3 +964,4 @@ if __name__ == "__main__":
 
 
 # OpenAI-Codex_beta_practice_target
+# OpenAI-Codex_SourceCode02
