@@ -1,4 +1,4 @@
-// OpenAI-Codex_candidate_quality_review
+// OpenAI-Codex_GitHubREPOManager01
 import { createReadStream } from "node:fs";
 import { appendFile, lstat, readFile, realpath, stat } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -11,8 +11,8 @@ const APP_PATH = "/ShadowPlayer/";
 const VIDEO_IDS = ["01-tour", "02-website", "03-trailer", "04-tutorial"];
 const LAYOUT_WIDTHS = [320, 390, 768, 1280, 1440];
 const LOCALES = ["en", "zh-Hant", "ar", "de"];
-const ALL_LOCALES = ["zh-Hans", "ja", "ko", "fr", "de", "es", "pt-BR", "it", "ru", "pl", "tr", "ar", "hi", "id", "th", "vi", "en", "zh-Hant"];
-const FILM_COPY_KEYS = ["sectionTitle", "sectionIntro", "watchFilm", "title01", "title02", "title03", "title04", "duration", "playerLabel", "chaptersLabel", "chapterJump", "downloadMp4", "downloadCaptions", "englishAudioCaptions", "retry", "loadError", "captionsError", "manifestError", "heroPlay", "heroPause", "speedLabel", "closePlayer"];
+const ALL_LOCALES = ["en", "zh-Hant", "zh-Hans", "ja", "ko", "fr", "de", "es", "pt-BR", "it", "ru", "pl", "tr", "ar", "hi", "id", "th", "vi"];
+const FILM_COPY_KEYS = ["sectionTitle", "sectionIntro", "watchFilm", "title01", "title02", "title03", "title04", "duration", "playerLabel", "chaptersLabel", "chapterJump", "downloadMp4", "downloadCaptions", "captionLanguage", "englishAudioCaptions", "retry", "loadError", "captionsError", "manifestError", "heroPlay", "heroPause", "speedLabel", "closePlayer"];
 const DELIVERY_MEDIA = [
   { id: "01-tour", field: "src", bytesField: "bytes", shaField: "sha256", relative: "01-tour/shadowplayer_01_project-tour_v1.mp4", minBytes: 1, maxBytes: 88_999_999 },
   { id: "02-website", field: "src", bytesField: "bytes", shaField: "sha256", relative: "02-website/shadowplayer_02_website-walkthrough_v1.mp4", minBytes: 1, maxBytes: 88_999_999 },
@@ -312,25 +312,74 @@ function formatTime(seconds) {
 }
 
 function parseVtt(text, duration) {
-  if (!/^WEBVTT(?:\s|$)/.test(text)) throw new Error("English caption file has no WEBVTT header.");
+  if (!/^WEBVTT(?:\s|$)/.test(text)) throw new Error("Caption file has no WEBVTT header.");
   const cues = [];
-  for (const line of text.split(/\r?\n/)) {
-    const match = line.trim().match(/^((?:\d{2,}:)?\d{2}:\d{2}\.\d{3})\s+-->\s+((?:\d{2,}:)?\d{2}:\d{2}\.\d{3})(?:\s+.*)?$/);
-    if (!match) continue;
+  const blocks = String(text).replace(/\r\n?/g, "\n").split(/\n{2,}/);
+  for (const block of blocks) {
+    const lines = block.split("\n").map((line) => line.trim());
+    if (!lines.length || !lines[0] || /^WEBVTT(?:\s|$)/.test(lines[0]) || /^(?:NOTE|STYLE|REGION)(?:\s|$)/.test(lines[0])) continue;
+    const timingIndex = lines.findIndex((line) => line.includes("-->"));
+    if (timingIndex < 0) continue;
+    const match = lines[timingIndex].match(/^((?:\d{2,}:)?\d{2}:\d{2}\.\d{3})\s+-->\s+((?:\d{2,}:)?\d{2}:\d{2}\.\d{3})(?:\s+.*)?$/);
+    if (!match) throw new Error("Caption cue has an invalid timecode.");
     const start = parseVttTime(match[1]);
     const end = parseVttTime(match[2]);
     if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start || end > duration + 0.15) {
-      throw new Error("English caption has an invalid or out-of-range cue.");
+      throw new Error("Caption cue has an invalid or out-of-range timecode.");
     }
-    cues.push({ start, end });
+    const cueText = lines.slice(timingIndex + 1).filter(Boolean).join(" ").trim();
+    if (!cueText) throw new Error("Caption cue has no visible text.");
+    const identifier = timingIndex > 0 ? lines[timingIndex - 1] : "";
+    cues.push({ identifier, start, end });
   }
-  if (!cues.length) throw new Error("English caption file has no cues.");
+  if (!cues.length) throw new Error("Caption file has no cues.");
   for (let index = 1; index < cues.length; index++) {
-    if (cues[index].start < cues[index - 1].end - 0.001) throw new Error("English caption cues overlap.");
+    if (cues[index].start < cues[index - 1].end - 0.001) throw new Error("Caption cues overlap.");
   }
   return cues;
 }
 
+function captionHref(base, data, id, item, locale) {
+  if (!ALL_LOCALES.includes(locale)) throw new Error("Caption language is outside the fixed locale list.");
+  if (locale === "en") {
+    const url = new URL(artifactHref(base, data.videoBase, item.vtt));
+    if (["01-tour", "02-website", "04-tutorial"].includes(id)) url.searchParams.set("v", "film44-gain12");
+    return url.href;
+  }
+  const url = new URL("assets/film-captions/" + id + "/" + locale + ".vtt", base);
+  if (url.origin !== new URL(base).origin || !url.pathname.startsWith(new URL(base).pathname) || url.search || url.hash) {
+    throw new Error("Localized caption URL escaped the fixed site root.");
+  }
+  return url.href;
+}
+
+async function checkLocalizedCaptionAssets(base, id, item, englishCues) {
+  for (const locale of ALL_LOCALES) {
+    if (locale === "en") continue;
+    const category = "localized-vtt-" + id + "-" + locale;
+    try {
+      const url = new URL("assets/film-captions/" + id + "/" + locale + ".vtt", base);
+      const root = new URL(base);
+      if (url.origin !== root.origin || !url.pathname.startsWith(root.pathname) || url.search || url.hash) {
+        throw new Error("Localized caption URL escaped the fixed site root.");
+      }
+      const response = await fetchWithRetry(url, "Localized captions " + id + " " + locale);
+      const measured = await readBoundedResponse(response, 512 * 1024, true);
+      if (!measured.body || measured.bytes < 1) throw new Error("Localized caption file is empty.");
+      const text = new TextDecoder("utf-8", { fatal: true }).decode(measured.body);
+      if (!/^NOTE(?:\s|$)/m.test(text)) throw new Error("Localized caption file lacks its required NOTE attribution.");
+      const translatedCues = parseVtt(text, item.duration);
+      const matches = translatedCues.length === englishCues.length && translatedCues.every((cue, index) => {
+        const reference = englishCues[index];
+        return cue.identifier === reference.identifier && Math.abs(cue.start - reference.start) <= 0.001 && Math.abs(cue.end - reference.end) <= 0.001;
+      });
+      if (!matches) throw new Error("Localized caption cue numbering or timecodes disagree with the English track.");
+      check("Caption delivery", category, true, "HTTP " + response.status + ", bytes=" + measured.bytes + ", cues=" + translatedCues.length + ".");
+    } catch (error) {
+      check("Caption delivery", category, false, safeDiagnosticTail(error));
+    }
+  }
+}
 async function checkedAsset(base, manifest, relative) {
   const record = manifest.files?.[relative];
   if (!record || !Number.isSafeInteger(record.bytes) || record.bytes < 1 || record.bytes > 16 * 1024 * 1024 || !/^[0-9a-f]{64}$/.test(record.sha256 || "")) {
@@ -383,7 +432,9 @@ async function loadManifest(base, suppliedManifest = null) {
     if (poster.byteLength < 64) throw new Error(`Poster is empty or too small for ${id}.`);
     if (item.vtt) {
       const vtt = (await checkedAsset(videoBase, manifest, item.vtt)).toString("utf8");
-      cuesById.set(id, parseVtt(vtt, item.duration));
+      const englishCues = parseVtt(vtt, item.duration);
+      cuesById.set(id, englishCues);
+      await checkLocalizedCaptionAssets(base, id, item, englishCues);
     }
     const expectedChapters = ["01-tour", "02-website", "04-tutorial"].includes(id);
     if (expectedChapters !== (typeof item.chapters === "string")) throw new Error(`Chapter manifest entry is missing or unexpected for ${id}.`);
@@ -578,7 +629,7 @@ async function checkLayoutAndLocales(page, engine) {
   let messages = null;
   try {
     messages = await page.evaluate(async () => {
-      const response = await fetch(new URL("assets/film-strings.json", location.href), { cache: "no-store" });
+      const response = await fetch(new URL("assets/film-strings.json?v=film44-gain12", location.href), { cache: "no-store" });
       if (!response.ok) return null;
       return (await response.json())?.messages ?? null;
     });
@@ -592,7 +643,7 @@ async function checkLayoutAndLocales(page, engine) {
     const keys = Object.keys(copy);
     return keys.length === FILM_COPY_KEYS.length && FILM_COPY_KEYS.every((key) => typeof copy[key] === "string" && Boolean(copy[key].trim()));
   });
-  check(engine, "film-copy-18-locales-22-keys-before-open", completeCopy,
+  check(engine, "film-copy-18-locales-23-keys-before-open", completeCopy,
     `localeCount=${availableLocales.length}, expectedLocales=${ALL_LOCALES.length}, keyCount=${Object.keys(messages?.en || {}).length}, expectedKeys=${FILM_COPY_KEYS.length}, captionsError=${Boolean(messages?.en?.captionsError)}.`);
   const selectedBeforeOpen = await page.locator('[data-film-select][aria-pressed="true"]').count();
   check(engine, "film-copy-checked-before-open", selectedBeforeOpen === 0, `Selected film cards before translation coverage check=${selectedBeforeOpen}.`);
@@ -672,6 +723,7 @@ async function checkLayoutAndLocales(page, engine) {
     }
   }
   await page.setViewportSize({ width: 1280, height: 800 });
+  return messages;
 }
 
 async function checkExpandedPlayerLayout(page, engine) {
@@ -785,35 +837,50 @@ async function checkExpandedPlayerLayout(page, engine) {
   }
 }
 
-async function checkTourEntry(page, engine, expectAvailable = true) {
-  const entry = page.locator("button[data-tour-start]");
-  const dialog = page.locator("dialog.tour-dialog");
-  if (!expectAvailable) {
-    try {
-      const entryCount = await entry.count();
-      const hidden = entryCount === 1 && await entry.isHidden();
-      const dialogCount = await dialog.count();
-      check(engine, "tour-entry-loopback-hidden", entryCount === 1 && hidden && dialogCount === 0,
-        `Loopback tour entry count=${entryCount}, hidden=${hidden}, dialog count=${dialogCount}.`);
-    } catch (error) {
-      check(engine, "tour-entry-loopback-hidden", false, safeDiagnosticTail(error));
-    }
-    return;
-  }
+async function checkFilmJumpEntry(page, engine) {
+  const jump = page.locator("[data-film-jump]");
   try {
-    await entry.waitFor({ state: "visible", timeout: 5_000 });
-    await entry.click();
-    await dialog.waitFor({ state: "visible", timeout: 5_000 });
-    const exit = dialog.locator("[data-tour-exit]");
-    if (await exit.count()) await exit.click();
-    else await page.keyboard.press("Escape");
-    await dialog.waitFor({ state: "hidden", timeout: 5_000 });
-    check(engine, "tour-entry", true, "Tour opened and closed.");
+    const snapshot = await jump.evaluateAll((nodes) => nodes.map((node) => {
+      const rect = node.getBoundingClientRect();
+      return { tag: node.tagName.toLowerCase(), width: rect.width, height: rect.height,
+        titleCount: node.querySelectorAll('[data-film-copy="sectionTitle"]').length,
+        label: node.getAttribute("aria-label") || node.innerText?.trim() || "" };
+    }));
+    const valid = snapshot.length === 1 && ["a", "button"].includes(snapshot[0].tag) && snapshot[0].width >= 44 &&
+      snapshot[0].height >= 44 && snapshot[0].titleCount === 1 && Boolean(snapshot[0].label) && await jump.isVisible();
+    check(engine, "film-jump-entry", valid, "Expected one visible, keyboard-capable, localized film jump target at least 44×44 CSS pixels.");
+    if (!valid) return;
+    await jump.focus();
+    await page.keyboard.press("Enter");
+    await page.waitForFunction(() => {
+      const player = document.querySelector("[data-film-player]");
+      const video = player?.querySelector(":scope > video[data-film-video]");
+      const selected = document.querySelector('[data-film-select="01-tour"]');
+      return Boolean(player && !player.hidden && getComputedStyle(player).display !== "none" &&
+        document.querySelectorAll("[data-film-select]").length === 4 &&
+        selected?.getAttribute("aria-pressed") === "true" && video?.paused === true);
+    }, null, { timeout: 5_000 });
+    check(engine, "keyboard-film-jump-opens-paused-01-tour", true, "Keyboard activation displayed the paused 01-tour player and four-film menu.");
+    const close = page.locator("[data-film-close]");
+    if (await close.count() === 1 && await close.isVisible()) await close.click({ timeout: 3_000 });
   } catch (error) {
-    check(engine, "tour-entry", false, safeDiagnosticTail(error));
+    check(engine, "keyboard-film-jump-opens-paused-01-tour", false, safeDiagnosticTail(error));
   }
 }
-
+function voicePlaybackHref(base, data, id, item) {
+  const siteBase = new URL(base);
+  const manifestUrl = new URL("videos/manifest.json", siteBase);
+  const videoBase = new URL("videos/", manifestUrl);
+  if (manifestUrl.search || manifestUrl.hash || data.manifestUrl?.href !== manifestUrl.href ||
+      data.manifestUrl.origin !== siteBase.origin || data.videoBase.href !== videoBase.href) {
+    throw new Error("The fixed manifest URL did not pass the same-origin site check.");
+  }
+  const url = safeArtifactUrl(videoBase, item.src);
+  if (url.origin !== manifestUrl.origin || url.search || url.hash) throw new Error("Voice film source is not a clean same-origin manifest asset URL.");
+  if (!VIDEO_IDS.includes(id)) return url.href;
+  url.searchParams.set("v", "film44-gain12");
+  return url.href;
+}
 function artifactHref(base, videoBase, relative) {
   return safeArtifactUrl(videoBase, relative).href;
 }
@@ -842,26 +909,35 @@ async function checkFilmControls(page, engine, base, data, id, allowDecode, acti
     return params.get("film") === expected && Number.isFinite(Number(params.get("t"))) && location.hash === "#films";
   }, id, { timeout: 5_000 });
   check(engine, `selected-${id}`, await player.isVisible(), `Selected player was not visible for ${id}.`);
-  const state = await video.evaluate((node) => ({
-    controls: node.controls,
-    paused: node.paused,
-    poster: node.poster,
-    sources: [...node.querySelectorAll(":scope > source")].map((source) => ({ type: source.type, src: source.src })),
-    track: [...node.querySelectorAll(":scope > track[data-film-track]")].map((track) => ({ src: track.src, kind: track.kind, language: track.srclang, isDefault: track.default })),
-  }));
-  const expectedMp4 = artifactHref(base, data.videoBase, item.src);
+  const state = await page.evaluate(() => {
+    const selector = document.querySelector("[data-film-caption-language]");
+    const selectedOption = selector?.selectedOptions?.[0];
+    const download = document.querySelector('[data-film-download="vtt"]');
+    const videoNode = document.querySelector("[data-film-player] > video[data-film-video]");
+    return {
+      controls: videoNode?.controls ?? false,
+      paused: videoNode?.paused ?? true,
+      poster: videoNode?.poster || "",
+      sources: [...(videoNode?.querySelectorAll(":scope > source") || [])].map((source) => ({ type: source.type, src: source.src })),
+      track: [...(videoNode?.querySelectorAll(":scope > track[data-film-track]") || [])].map((track) => ({ src: track.src, kind: track.kind, language: track.srclang, label: track.label, isDefault: track.default })),
+      captionLocale: selector?.value || "",
+      captionLabel: selectedOption?.textContent?.trim() || "",
+      captionDownload: download?.href || "",
+      captionFilename: download?.getAttribute("download")?.trim() || "",
+    };
+  });
+  const expectedMp4 = voicePlaybackHref(base, data, id, item);
   const expectedWebm = item.webm ? artifactHref(base, data.videoBase, item.webm) : "";
   const expectedPoster = artifactHref(base, data.videoBase, item.poster);
+  const expectedCaption = state.captionLocale ? captionHref(base, data, id, item, state.captionLocale) : "";
   const mp4Sources = state.sources.filter((source) => source.type === "video/mp4");
   const webmSources = state.sources.filter((source) => source.type === "video/webm");
   const actualMp4 = mp4Sources.length === 1 ? mp4Sources[0].src : "";
   const actualWebm = webmSources.length === 1 ? webmSources[0].src : "";
   const expectedSourceCount = item.webm ? 2 : 1;
-  const nativeSourcesMatch = state.sources.length === expectedSourceCount
-    && mp4Sources.length === 1
-    && mp4Sources[0].src === expectedMp4
-    && webmSources.length === (item.webm ? 1 : 0)
-    && (!item.webm || webmSources[0].src === expectedWebm);
+  const nativeSourcesMatch = state.sources.length === expectedSourceCount && mp4Sources.length === 1 &&
+    mp4Sources[0].src === expectedMp4 && webmSources.length === (item.webm ? 1 : 0) &&
+    (!item.webm || webmSources[0].src === expectedWebm);
   check(engine, `native-controls-${id}`, state.controls, `Native video controls are absent for ${id}.`);
   check(engine, `native-source-types-count-and-urls-${id}`, nativeSourcesMatch,
     `Native MP4/WebM source MIME types, count, or URLs disagree with manifest for ${id}.`);
@@ -871,10 +947,18 @@ async function checkFilmControls(page, engine, base, data, id, allowDecode, acti
     `Optional WebM source disagrees with manifest for ${id}.`);
   check(engine, `card-poster-${id}`, await page.locator(`[data-film-poster="${id}"]`).evaluate((node) => node.currentSrc || node.src) === expectedPoster,
     `Card poster URL disagrees with manifest for ${id}.`);
-  check(engine, `english-track-${id}`, state.track.length === 1 && state.track[0].src === artifactHref(base, data.videoBase, item.vtt) && state.track[0].kind === "subtitles" && state.track[0].language.toLowerCase() === "en" && state.track[0].isDefault,
-    `English subtitle track disagrees with manifest for ${id}.`);
-  check(engine, `download-links-${id}`, await mp4.evaluate((node) => node.href) === expectedMp4 && await vtt.evaluate((node) => node.href) === artifactHref(base, data.videoBase, item.vtt),
-    `MP4/VTT fallback links disagree with manifest for ${id}.`);
+  const trackMatches = Boolean(expectedCaption) && state.track.length === 1 && state.track[0].src === expectedCaption &&
+    state.track[0].kind === "subtitles" && state.track[0].language === state.captionLocale &&
+    state.track[0].label === state.captionLabel && state.track[0].isDefault;
+  const expectedFilename = expectedCaption ? new URL(expectedCaption).pathname.split("/").at(-1) : "";
+  const filenameMatches = state.captionLocale === "en"
+    ? state.captionFilename === expectedFilename
+    : state.captionFilename === `${id}.${state.captionLocale}.vtt`;
+  check(engine, `selected-native-caption-track-${id}`, trackMatches,
+    `Track count=${state.track.length}, selected language=${state.captionLocale || "missing"}, label synchronized=${Boolean(state.track[0] && state.track[0].label === state.captionLabel)}.`);
+  check(engine, `download-links-${id}`, await mp4.evaluate((node) => node.href) === expectedMp4 &&
+    state.captionDownload === expectedCaption && filenameMatches,
+    `MP4 or selected-language caption download URL/filename disagrees with the active ${id} track.`);
 
   const chapters = data.chaptersById.get(id) || [];
   const actualChapterItems = page.locator("[data-film-chapters] [data-film-chapter]");
@@ -912,18 +996,187 @@ async function checkFilmControls(page, engine, base, data, id, allowDecode, acti
   if (id === "03-trailer") check(engine, "trailer-language-note", await page.locator("[data-film-language-note]").isHidden(), "Trailer retained the normal English language note.");
   return { video, item, chapters };
 }
+async function checkCaptionLanguageLifecycle(page, engine, base, data, id, locales, messages, injectFailure = false) {
+  const item = data.byId.get(id);
+  const selector = page.locator("[data-film-caption-language]");
+  const video = page.locator("[data-film-player] > video[data-film-video]");
+  const key = "__shadowPlayerCaptionProbe_" + id.replace(/[^a-z0-9]/gi, "_");
+  if (!item) {
+    check(engine, "caption-fixture-" + id, false, "Caption fixture is missing from the validated video manifest.");
+    return;
+  }
+  try {
+    const optionState = await selector.evaluateAll((nodes) => nodes.length === 1 ? [...nodes[0].options].map((option) => ({ value: option.value, label: option.textContent.trim() })) : []);
+    const exactValues = optionState.map((option) => option.value).join("|") === ALL_LOCALES.join("|");
+    const nativeLabels = optionState.length === ALL_LOCALES.length && optionState.every((option) => option.label && (option.value === "en" || option.label !== option.value));
+    check(engine, "caption-language-options-18-" + id, exactValues && nativeLabels,
+      `Caption options=${optionState.length}, exact locale order=${exactValues}, native labels=${nativeLabels}.`);
+    if (!exactValues || !nativeLabels) return;
 
-async function waitForMetadata(page, minimumReadyState = 1, expectedSource = null) {
-  await page.waitForFunction(({ minimum, source }) => {
-    const node = document.querySelector("[data-film-player] > video[data-film-video]");
-    return Boolean(node && (node.error || (node.readyState >= minimum && (!source || node.currentSrc === source))));
-  }, { minimum: minimumReadyState, source: expectedSource }, { timeout: 20_000 });
-  return page.locator("[data-film-player] > video[data-film-video]").evaluate((node) => ({ readyState: node.readyState, duration: node.duration, error: node.error?.code ?? null, currentSrc: node.currentSrc }));
+    await video.evaluate((node, probeKey) => {
+      const probe = { node, loadStarts: 0, emptied: 0 };
+      probe.onLoadStart = () => { probe.loadStarts++; };
+      probe.onEmptied = () => { probe.emptied++; };
+      node.addEventListener("loadstart", probe.onLoadStart);
+      node.addEventListener("emptied", probe.onEmptied);
+      window[probeKey] = probe;
+    }, key);
+
+    for (const locale of locales) {
+      const expected = captionHref(base, data, id, item, locale);
+      const before = await video.evaluate((node) => ({ source: node.currentSrc, time: node.currentTime, paused: node.paused, muted: node.muted, volume: node.volume }));
+      await selector.selectOption(locale, { timeout: 4_000 });
+      await page.waitForFunction(({ wantedLocale, wantedUrl }) => {
+        const choice = document.querySelector("[data-film-caption-language]");
+        const track = document.querySelector("[data-film-player] > video[data-film-video] > track[data-film-track]");
+        return choice?.value === wantedLocale && track?.srclang === wantedLocale && track?.src === wantedUrl && (track?.readyState === 2 || track?.readyState === 3);
+      }, { wantedLocale: locale, wantedUrl: expected }, { timeout: 8_000 });
+      const state = await page.evaluate((probeKey) => {
+        const node = document.querySelector("[data-film-player] > video[data-film-video]");
+        const track = node?.querySelector(":scope > track[data-film-track]");
+        const choice = document.querySelector("[data-film-caption-language]");
+        const option = choice?.selectedOptions?.[0];
+        const download = document.querySelector('[data-film-download="vtt"]');
+        const probe = window[probeKey];
+        return {
+          trackCount: node?.querySelectorAll(":scope > track[data-film-track]").length || 0,
+          locale: choice?.value || "",
+          label: option?.textContent?.trim() || "",
+          trackLabel: track?.label || "",
+          source: track?.src || "",
+          readyState: track?.readyState ?? 0,
+          mode: track?.track?.mode || "",
+          downloadUrl: download?.href || "",
+          downloadName: download?.getAttribute("download") || "",
+          video: Boolean(node),
+          sameNode: Boolean(node && probe?.node === node),
+          currentSrc: node?.currentSrc || "",
+          currentTime: node?.currentTime ?? 0,
+          paused: node?.paused ?? true,
+          muted: node?.muted ?? true,
+          volume: node?.volume ?? 0,
+          loadStarts: probe?.loadStarts ?? -1,
+          emptied: probe?.emptied ?? -1,
+        };
+      }, key);
+      const expectedFilename = new URL(expected).pathname.split("/").at(-1);
+      const filenameMatches = locale === "en"
+        ? state.downloadName === expectedFilename
+        : state.downloadName === `${id}.${locale}.vtt`;
+      const samePlayback = state.video && state.sameNode && state.currentSrc === before.source && state.paused === before.paused &&
+        state.muted === before.muted && state.volume === before.volume && state.currentTime >= before.time - 0.25 &&
+        state.loadStarts === 0 && state.emptied === 0;
+      const synchronized = state.trackCount === 1 && state.locale === locale && state.trackLabel === state.label &&
+        state.source === expected && state.downloadUrl === expected && filenameMatches && state.readyState === 2 && state.mode === "showing";
+      check(engine, `caption-track-sync-${id}-${locale}`, synchronized,
+        `Track count=${state.trackCount}, locale=${state.locale}, loaded=${state.readyState === 2}, visible=${state.mode === "showing"}, download name matched=${filenameMatches}.`);
+      check(engine, `caption-switch-preserves-player-${id}-${locale}`, samePlayback,
+        `Source unchanged=${Boolean(state.currentSrc)}, playing=${!state.paused}, loadstart=${state.loadStarts}, emptied=${state.emptied}.`);
+    }
+
+    const previousLocale = await selector.inputValue();
+    const disabledLocale = locales.find((locale) => locale !== previousLocale);
+    if (disabledLocale) {
+      const beforeDisabled = await video.evaluate((node, probeKey) => {
+        const track = node.querySelector(":scope > track[data-film-track]");
+        const probe = window[probeKey];
+        if (!track?.track) throw new Error("The active native caption track is unavailable.");
+        return { source: node.currentSrc, time: node.currentTime, paused: node.paused, muted: node.muted, volume: node.volume,
+          mode: track.track.mode, loadStarts: probe?.loadStarts ?? -1, emptied: probe?.emptied ?? -1 };
+      }, key);
+      let disabledAfter;
+      try {
+        await video.evaluate((node) => { const track = node.querySelector(":scope > track[data-film-track]"); if (!track?.track) throw new Error("The active native caption track is unavailable."); track.track.mode = "disabled"; });
+        const nativeClosed = await video.evaluate((node) => node.querySelector(":scope > track[data-film-track]")?.track?.mode === "disabled");
+        await selector.selectOption(disabledLocale, { timeout: 4_000 });
+        const disabledUrl = captionHref(base, data, id, item, disabledLocale);
+        await page.waitForFunction(({ wantedLocale, wantedUrl }) => {
+          const choice = document.querySelector("[data-film-caption-language]");
+          const track = document.querySelector("[data-film-player] > video[data-film-video] > track[data-film-track]");
+          return choice?.value === wantedLocale && track?.srclang === wantedLocale && track?.src === wantedUrl;
+        }, { wantedLocale: disabledLocale, wantedUrl: disabledUrl }, { timeout: 8_000 });
+        disabledAfter = await video.evaluate((node, probeKey) => {
+          const track = node.querySelector(":scope > track[data-film-track]");
+          const probe = window[probeKey];
+          return { source: node.currentSrc, time: node.currentTime, paused: node.paused, muted: node.muted, volume: node.volume,
+            mode: track?.track?.mode || "missing", loadStarts: probe?.loadStarts ?? -1, emptied: probe?.emptied ?? -1 };
+        }, key);
+        const preserved = nativeClosed && beforeDisabled.mode === "showing" && disabledAfter.mode === "disabled" && disabledAfter.source === beforeDisabled.source &&
+          disabledAfter.paused === beforeDisabled.paused && disabledAfter.muted === beforeDisabled.muted && disabledAfter.volume === beforeDisabled.volume &&
+          disabledAfter.time >= beforeDisabled.time - 0.25 && disabledAfter.loadStarts === 0 && disabledAfter.emptied === 0;
+        check(engine, "caption-switch-preserves-native-cc-disabled-" + id, preserved,
+          `User-disabled CC remained disabled=${disabledAfter.mode === "disabled"}, source preserved=${disabledAfter.source === beforeDisabled.source}, loadstart=${disabledAfter.loadStarts}, emptied=${disabledAfter.emptied}.`);
+      } finally {
+        await video.evaluate((node) => { const track = node.querySelector(":scope > track[data-film-track]"); if (track?.track) track.track.mode = "showing"; });
+      }
+      await page.waitForFunction(() => document.querySelector("[data-film-player] > video[data-film-video] > track[data-film-track]")?.track?.mode === "showing", null, { timeout: 4_000 });
+    }
+
+    if (injectFailure) {
+      const locale = "hi";
+      let failedRequests = 0;
+      const failedUrl = captionHref(base, data, id, item, locale);
+      const original = await video.evaluate((node) => ({ source: node.currentSrc, time: node.currentTime, muted: node.muted, volume: node.volume }));
+      await page.route("**/assets/film-captions/01-tour/hi.vtt", async (route) => {
+        failedRequests++;
+        await route.fulfill({ status: 404, contentType: "text/plain; charset=utf-8", body: "Synthetic caption failure." });
+      });
+      try {
+        await selector.selectOption(locale, { timeout: 4_000 });
+        const expectedError = messages?.[await page.locator("html").getAttribute("lang") || "en"]?.captionsError || "";
+        const english = captionHref(base, data, id, item, "en");
+        await page.waitForFunction(({ message, expectedUrl }) => {
+          const select = document.querySelector("[data-film-caption-language]");
+          const track = document.querySelector("[data-film-player] > video[data-film-video] > track[data-film-track]");
+          const status = document.querySelector("[data-film-status]");
+          const mp4 = document.querySelector('[data-film-download="mp4"]');
+          return Boolean(message && select?.value === "en" && track?.srclang === "en" && track?.src === expectedUrl &&
+            status?.textContent?.includes(message) && mp4?.href && !document.querySelector("[data-film-player] > video[data-film-video]")?.error);
+        }, { message: expectedError, expectedUrl: english }, { timeout: 8_000 });
+        await page.waitForTimeout(1_200);
+        const fallback = await page.evaluate(() => {
+          const node = document.querySelector("[data-film-player] > video[data-film-video]");
+          const track = node?.querySelector(":scope > track[data-film-track]");
+          const mp4 = document.querySelector('[data-film-download="mp4"]');
+          const vtt = document.querySelector('[data-film-download="vtt"]');
+          return { paused: node?.paused ?? true, time: node?.currentTime ?? 0, source: node?.currentSrc || "", muted: node?.muted ?? true,
+            volume: node?.volume ?? 0, trackSource: track?.src || "", trackLanguage: track?.srclang || "", mp4: mp4?.href || "", vtt: vtt?.href || "" };
+        });
+        const fallbackOk = failedRequests > 0 && failedRequests <= 2 && fallback.source === original.source && fallback.trackSource === english &&
+          fallback.trackLanguage === "en" && fallback.mp4 === voicePlaybackHref(base, data, id, item) && fallback.vtt === english &&
+          fallback.muted === original.muted && fallback.volume === original.volume && fallback.time >= original.time - 0.25;
+        check(engine, "caption-load-failure-falls-back-to-english-" + id, fallbackOk,
+          `Failed requests=${failedRequests}, English fallback=${fallback.trackLanguage === "en"}, MP4 retained=${Boolean(fallback.mp4)}, source unchanged=${fallback.source === original.source}.`);
+      } catch (error) {
+        check(engine, "caption-load-failure-falls-back-to-english-" + id, false, safeDiagnosticTail(error));
+      } finally {
+        await page.unroute("**/assets/film-captions/01-tour/hi.vtt");
+      }
+      const manualLocale = "zh-Hant";
+      await selector.selectOption(manualLocale, { timeout: 4_000 });
+      await page.waitForFunction(({ wantedLocale, wantedUrl }) => {
+        const select = document.querySelector("[data-film-caption-language]");
+        const track = document.querySelector("[data-film-player] > video[data-film-video] > track[data-film-track]");
+        return select?.value === wantedLocale && track?.srclang === wantedLocale && track?.src === wantedUrl && track.readyState === 2;
+      }, { wantedLocale: manualLocale, wantedUrl: captionHref(base, data, id, item, manualLocale) }, { timeout: 8_000 });
+    }
+  } catch (error) {
+    check(engine, "caption-language-lifecycle-" + id, false, safeDiagnosticTail(error));
+  } finally {
+    try {
+      await video.evaluate((node, probeKey) => {
+        const probe = window[probeKey];
+        if (!probe) return;
+        node.removeEventListener("loadstart", probe.onLoadStart);
+        node.removeEventListener("emptied", probe.onEmptied);
+        delete window[probeKey];
+      }, key);
+    } catch { /* A failed browser navigation already discarded the page-local probe. */ }
+  }
 }
-
 async function checkDecodedFilm(page, engine, data, id, { activate = true, expectedPlaying = true, expectedTime = null } = {}) {
   const { video, item, chapters } = await checkFilmControls(page, engine, page.url(), data, id, true, activate);
-  const expectedSource = artifactHref(page.url(), data.videoBase, item.src);
+  const expectedSource = voicePlaybackHref(page.url(), data, id, item);
   let metadata;
   try { metadata = await waitForMetadata(page, expectedPlaying ? 2 : 1, expectedPlaying ? expectedSource : null); }
   catch (error) {
@@ -945,7 +1198,7 @@ async function checkDecodedFilm(page, engine, data, id, { activate = true, expec
     } catch { /* The playing-state assertion below reports a rejected or stuck start. */ }
     const playback = await video.evaluate((node) => ({ paused: node.paused, error: node.error?.code ?? null, currentSrc: node.currentSrc }));
     check(engine, `manual-selection-plays-${id}`, !playback.paused && playback.error === null, `Explicit selection did not play ${id}.`);
-    check(engine, `current-source-${id}`, playback.currentSrc === artifactHref(page.url(), data.videoBase, item.src), `The selected media source is not the requested ${id} clip.`);
+    check(engine, `current-source-${id}`, playback.currentSrc === voicePlaybackHref(page.url(), data, id, item), `The selected media source is not the requested ${id} clip.`);
   } else {
     if (expectedTime !== null) {
       await page.waitForFunction((target) => {
@@ -1061,7 +1314,7 @@ async function checkTutorialLateChapterVisibility(page, engine, data, decoded) {
     return;
   }
 
-  const expectedSource = artifactHref(page.url(), data.videoBase, item.src);
+  const expectedSource = voicePlaybackHref(page.url(), data, id, item);
   const video = page.locator("[data-film-player] > video[data-film-video]");
   const chapterButtons = page.locator("[data-film-chapters] [data-film-chapter]");
   const targetTime = chapter.time;
@@ -1157,8 +1410,8 @@ async function checkActiveFilmReselection(page, engine, base, data) {
   const id = "04-tutorial";
   const item = data.byId.get(id);
   const chapterTimes = (data.chaptersById.get(id) || []).map((chapter) => chapter.time);
-  const expectedSource = item ? artifactHref(base, data.videoBase, item.src) : "";
-  const expectedTrack = item ? artifactHref(base, data.videoBase, item.vtt) : "";
+  const expectedSource = item ? voicePlaybackHref(base, data, id, item) : "";
+  const expectedTrack = item ? captionHref(base, data, id, item, "zh-Hant") : "";
   const video = page.locator("[data-film-player] > video[data-film-video]");
   const card = page.locator(`[data-film-select="${id}"]`);
   const rate = page.locator("[data-film-rate]");
@@ -1360,34 +1613,36 @@ async function checkActiveFilmDownloadsAfterLocaleSwitch(page, engine, data) {
     check(engine, "active-film-download-links-locale-switch", false, "01-tour is missing from the validated manifest.");
     return;
   }
-  const expectedMp4 = artifactHref(page.url(), data.videoBase, item.src);
-  const expectedVtt = artifactHref(page.url(), data.videoBase, item.vtt);
+  const expectedMp4 = voicePlaybackHref(page.url(), data, id, item);
   const originalLocale = (await page.locator("html").getAttribute("lang")) || "en";
-  const sample = async () => page.evaluate(() => {
-    const videoNode = document.querySelector("[data-film-player] > video[data-film-video]");
-    const mp4Link = document.querySelector('[data-film-download="mp4"]');
+  const state = async () => page.evaluate(() => {
+    const node = document.querySelector("[data-film-player] > video[data-film-video]");
+    const track = node?.querySelector(":scope > track[data-film-track]");
+    const selector = document.querySelector("[data-film-caption-language]");
     const vttLink = document.querySelector('[data-film-download="vtt"]');
-    const track = videoNode?.querySelector(':scope > track[data-film-track]');
-    const linkState = (node) => {
-      if (!node?.href) return { href: "", query: "missing", hash: "missing" };
-      const url = new URL(node.href);
-      return { href: url.href, query: url.search, hash: url.hash };
-    };
-    const locationUrl = new URL(location.href);
     return {
       locale: document.documentElement.lang,
-      queryLocale: locationUrl.searchParams.get("lang"),
-      selectedId: [...document.querySelectorAll('[data-film-select][aria-pressed="true"]')].map((node) => node.getAttribute("data-film-select")),
-      paused: videoNode?.paused ?? true,
-      currentSrc: videoNode?.currentSrc || "",
-      error: videoNode?.error?.code ?? null,
-      trackSrc: track?.src || "",
-      mp4: linkState(mp4Link),
-      vtt: linkState(vttLink),
+      selectedCaption: selector?.value || "",
+      trackLanguage: track?.srclang || "",
+      trackSource: track?.src || "",
+      downloadUrl: vttLink?.href || "",
+      downloadName: vttLink?.getAttribute("download") || "",
+      selectedFilm: [...document.querySelectorAll('[data-film-select][aria-pressed="true"]')].map((node) => node.getAttribute("data-film-select")),
+      paused: node?.paused ?? true,
+      currentTime: node?.currentTime ?? 0,
+      currentSrc: node?.currentSrc || "",
+      muted: node?.muted ?? true,
+      volume: node?.volume ?? 0,
     };
   });
-  const linksAreExact = (state) => state.mp4.href === expectedMp4 && state.mp4.query === "" && state.mp4.hash === ""
-    && state.vtt.href === expectedVtt && state.vtt.query === "" && state.vtt.hash === "";
+  const linksMatch = (value, locale) => {
+    const expectedCaption = captionHref(page.url(), data, id, item, locale);
+    const expectedFilename = new URL(expectedCaption).pathname.split("/").at(-1);
+    const filenameMatches = locale === "en"
+      ? value.downloadName === expectedFilename
+      : value.downloadName === `${id}.${locale}.vtt`;
+    return value.trackSource === expectedCaption && value.downloadUrl === expectedCaption && value.trackLanguage === locale && filenameMatches;
+  };
   try {
     const startTime = await video.evaluate((node) => Math.min(1, Math.max(0, node.duration - 0.5)));
     await video.evaluate((node, target) => { node.pause(); node.currentTime = target; }, startTime);
@@ -1400,30 +1655,43 @@ async function checkActiveFilmDownloadsAfterLocaleSwitch(page, engine, data) {
       const node = document.querySelector("[data-film-player] > video[data-film-video]");
       return Boolean(node && !node.paused && node.currentTime > previous + 0.05 && node.error === null);
     }, startTime, { timeout: 8_000 });
+    const before = await state();
     await picker.selectOption("zh-Hant", { timeout: 4_000 });
-    await page.waitForFunction(() => document.documentElement.lang === "zh-Hant", null, { timeout: 5_000 });
-    const switched = await sample();
-    const switchedValid = switched.locale === "zh-Hant" && switched.queryLocale === "zh-Hant" && switched.selectedId.length === 1 && switched.selectedId[0] === id
-      && !switched.paused && switched.error === null && switched.currentSrc === expectedMp4 && switched.trackSrc === expectedVtt && linksAreExact(switched);
-    check(engine, "active-film-download-links-no-query-after-locale-switch", switchedValid,
-      `locale=${switched.locale}, queryLocale=${switched.queryLocale}, selected=${switched.selectedId.join(",") || "none"}, playing=${!switched.paused}, MP4/VTT links=${linksAreExact(switched)}.`);
+    const localized = captionHref(page.url(), data, id, item, "zh-Hant");
+    await page.waitForFunction(({ expectedLocale, expectedUrl }) => {
+      const selector = document.querySelector("#locale-select");
+      const track = document.querySelector("[data-film-player] > video[data-film-video] > track[data-film-track]");
+      return document.documentElement.lang === expectedLocale && selector?.value === expectedLocale && track?.srclang === expectedLocale && track?.src === expectedUrl;
+    }, { expectedLocale: "zh-Hant", expectedUrl: localized }, { timeout: 7_000 });
+    const switched = await state();
+    const noPlaybackRestart = switched.currentSrc === before.currentSrc && !switched.paused &&
+      switched.currentTime >= before.currentTime - 0.25 && switched.muted === before.muted && switched.volume === before.volume;
+    const switchedValid = switched.locale === "zh-Hant" && switched.selectedCaption === "zh-Hant" && switched.selectedFilm.length === 1 &&
+      switched.selectedFilm[0] === id && noPlaybackRestart && linksMatch(switched, "zh-Hant");
+    check(engine, "active-film-download-links-locale-switch", switchedValid,
+      `Selected=${switched.selectedCaption}, playing=${!switched.paused}, source preserved=${switched.currentSrc === before.currentSrc}, localized track/download synchronized=${linksMatch(switched, "zh-Hant")}.`);
+    check(engine, "caption-language-switch-preserves-current-playback", noPlaybackRestart,
+      `Current time ${before.currentTime.toFixed(2)}→${switched.currentTime.toFixed(2)}, source preserved=${switched.currentSrc === before.currentSrc}, playing=${!switched.paused}.`);
+    const downloadLink = page.locator('[data-film-download="vtt"]');
+    const [download] = await Promise.all([page.waitForEvent("download", { timeout: 8_000 }), downloadLink.click()]);
+    check(engine, "localized-caption-download-name", download.suggestedFilename() === switched.downloadName && switched.downloadName === `${id}.zh-Hant.vtt`,
+      "Downloaded caption filename did not match the selected-language link.");
   } catch (error) {
-    check(engine, "active-film-download-links-no-query-after-locale-switch", false, safeDiagnosticTail(error));
+    check(engine, "active-film-download-links-locale-switch", false, safeDiagnosticTail(error));
   } finally {
     try {
       await picker.selectOption(originalLocale, { timeout: 4_000 });
       await page.waitForFunction((expected) => document.documentElement.lang === expected, originalLocale, { timeout: 5_000 });
-      const restored = await sample();
-      const restoredValid = restored.locale === originalLocale && restored.queryLocale === originalLocale && restored.selectedId.length === 1 && restored.selectedId[0] === id
-        && restored.currentSrc === expectedMp4 && restored.trackSrc === expectedVtt && linksAreExact(restored);
+      const restored = await state();
+      const restoredValid = restored.locale === originalLocale && restored.selectedCaption === originalLocale && restored.selectedFilm.length === 1 &&
+        restored.selectedFilm[0] === id && restored.currentSrc === expectedMp4 && linksMatch(restored, originalLocale);
       check(engine, "active-film-download-links-locale-restored", restoredValid,
-        `locale=${restored.locale}, queryLocale=${restored.queryLocale}, selected=${restored.selectedId.join(",") || "none"}, MP4/VTT links=${linksAreExact(restored)}.`);
+        `Locale=${restored.locale}, caption=${restored.selectedCaption}, selected=${restored.selectedFilm.join(",") || "none"}, links synchronized=${linksMatch(restored, originalLocale)}.`);
     } catch (error) {
       check(engine, "active-film-download-links-locale-restored", false, safeDiagnosticTail(error));
     }
   }
 }
-
 async function checkHeroViewportLayout(page, engine) {
   const toggle = page.locator("button[data-film-hero-toggle]");
   const cases = [[320, 568], [390, 844], [1280, 600]];
@@ -1612,7 +1880,7 @@ async function checkHeroInteraction(page, engine, data) {
     check(engine, "hero-toggle-play", playing, "Hero toggle did not start the hero video.");
     const heroSources = await hero.locator(":scope > source").evaluateAll((nodes) => nodes.map((node) => node.src).filter(Boolean));
     const record = data.byId.get("05-hero");
-    const expectedSources = [record.webm, record.src].filter(Boolean).map((relative) => artifactHref(page.url(), data.videoBase, relative));
+    const expectedSources = [record.webm ? artifactHref(page.url(), data.videoBase, record.webm) : "", record.src ? voicePlaybackHref(page.url(), data, "05-hero", record) : ""].filter(Boolean);
     check(engine, "hero-source", heroSources.length === expectedSources.length && expectedSources.every((source) => heroSources.includes(source)),
       "Hero did not load manifest-approved sources.");
     if (playing) {
@@ -1623,8 +1891,8 @@ async function checkHeroInteraction(page, engine, data) {
   } catch (error) { check(engine, "hero-toggle", false, safeDiagnosticTail(error)); }
 }
 
-async function checkPreviewTourAlias(browser, localBase, engine) {
-  const aliasEngine = `${engine} isolated HTTPS preview alias`;
+async function checkPreviewLegacyFilmAliases(browser, localBase, engine) {
+  const aliasEngine = `${engine} isolated HTTPS film alias preview`;
   const publishedRoot = new URL(FIXED_PUBLISHED_BASE);
   const localRoot = new URL(localBase);
   const blocked = { external: 0, method: 0, media: 0, unsafe: 0, localFetch: 0 };
@@ -1635,7 +1903,7 @@ async function checkPreviewTourAlias(browser, localBase, engine) {
     await context.route("**/*", async (route) => {
       const request = route.request();
       const reject = async (kind) => {
-        blocked[kind] += 1;
+        blocked[kind]++;
         try { await route.abort("blockedbyclient"); } catch { /* The request is already closed. */ }
       };
       let url;
@@ -1670,35 +1938,73 @@ async function checkPreviewTourAlias(browser, localBase, engine) {
         const response = await route.fetch({ url: localTarget.href, maxRedirects: 0, timeout: BASE_TIMEOUT_MS });
         const responseUrl = new URL(response.url());
         if (responseUrl.origin !== localRoot.origin || !responseUrl.pathname.startsWith(localRoot.pathname) || response.status() < 200 || response.status() >= 300) {
-          blocked.localFetch += 1;
+          blocked.localFetch++;
           try { await route.abort("blockedbyclient"); } catch { /* The request is already closed. */ }
           return;
         }
         localFiles.add(relativePath || "index.html");
         await route.fulfill({ response });
       } catch {
-        blocked.localFetch += 1;
+        blocked.localFetch++;
         try { await route.abort("failed"); } catch { /* The request is already closed. */ }
       }
     });
-    const page = await context.newPage();
     let pageErrorCount = 0;
     const pageErrorTails = [];
-    page.on("pageerror", (error) => {
-      pageErrorCount += 1;
-      if (pageErrorTails.length < 2) pageErrorTails.push(safeDiagnosticTail(error));
-    });
-    await page.goto(FIXED_PUBLISHED_BASE, { waitUntil: "domcontentloaded", timeout: BASE_TIMEOUT_MS });
-    check(aliasEngine, "fixed-official-url", page.url() === FIXED_PUBLISHED_BASE, "Alias page did not retain the fixed official HTTPS root URL.");
-    await rejectOptionalStorage(page);
-    await checkTourEntry(page, aliasEngine, true);
-    await page.waitForTimeout(150);
-    const localSourceServed = localFiles.has("index.html") && localFiles.has("assets/tour.js");
+    const openCase = async (query, label, expectation) => {
+      const page = await context.newPage();
+      page.on("pageerror", (error) => {
+        pageErrorCount++;
+        if (pageErrorTails.length < 2) pageErrorTails.push(safeDiagnosticTail(error));
+      });
+      await gotoWithRetry(page, FIXED_PUBLISHED_BASE + query);
+      if (expectation.kind === "valid") {
+        await page.waitForFunction((expected) => {
+          const params = new URLSearchParams(location.search);
+          const selected = document.querySelector(`[data-film-select="${expected.film}"]`);
+          return params.get("film") === expected.film && params.get("t") === "0" && params.get("lang") === "zh-Hant" &&
+            !params.has("tour") && selected?.getAttribute("aria-pressed") === "true";
+        }, expectation, { timeout: 6_000 });
+        const state = await page.evaluate(() => ({
+          url: location.href,
+          paused: document.querySelector("[data-film-player] > video[data-film-video]")?.paused ?? false,
+          cards: document.querySelectorAll("[data-film-select]").length,
+        }));
+        const url = new URL(state.url);
+        const valid = url.searchParams.get("film") === expectation.film && url.searchParams.get("t") === "0" &&
+          url.searchParams.get("lang") === "zh-Hant" && !url.searchParams.has("tour") && state.paused && state.cards === 4;
+        check(aliasEngine, "legacy-tour-alias-" + label, valid, `Mapped film=${url.searchParams.get("film")}, t=${url.searchParams.get("t")}, lang=${url.searchParams.get("lang")}, paused=${state.paused}.`);
+      } else if (expectation.kind === "rejected") {
+        const state = await page.evaluate(() => ({ film: new URL(location.href).searchParams.getAll("film"), selected: [...document.querySelectorAll('[data-film-select][aria-pressed="true"]')].map((node) => node.getAttribute("data-film-select")) }));
+        check(aliasEngine, "legacy-tour-alias-rejected-" + label, state.film.length === 0 && state.selected.length === 0,
+          `Rejected alias created ${state.film.length} film parameters and ${state.selected.length} selected film(s).`);
+      } else {
+        const state = await page.evaluate(() => {
+          const params = new URLSearchParams(location.search);
+          const selected = [...document.querySelectorAll('[data-film-select][aria-pressed="true"]')].map((node) => node.getAttribute("data-film-select"));
+          return { film: params.get("film"), time: params.get("t"), lang: params.get("lang"), selected };
+        });
+        check(aliasEngine, "existing-film-query-not-overwritten", state.film === "02-website" && state.time === "7" &&
+          state.lang === "zh-Hant" && state.selected.length === 1 && state.selected[0] === "02-website",
+          `Existing film=${state.film}, time=${state.time}, language=${state.lang}, selected=${state.selected.join(",")}.`);
+      }
+      await page.close();
+    };
+    await openCase("?tour=full&t=12500&lang=zh-Hant", "full", { kind: "valid", film: "01-tour" });
+    await openCase("?tour=full&t=12.5&lang=zh-Hant", "fractional-time", { kind: "rejected" });
+    await openCase("?tour=teaser&t=73&lang=zh-Hant", "teaser", { kind: "valid", film: "03-trailer" });
+    await openCase("?tour=trailer&t=101&lang=zh-Hant", "trailer", { kind: "valid", film: "03-trailer" });
+    await openCase("?tour=unknown&t=1&lang=zh-Hant", "unknown", { kind: "rejected" });
+    await openCase("?tour=full&tour=trailer&t=1&lang=zh-Hant", "duplicate", { kind: "rejected" });
+    await openCase("?tour=full&film=02-website&t=7&lang=zh-Hant", "existing-film", { kind: "existing" });
+    const required = ["index.html", "assets/films.mjs", "assets/film-strings.json", "videos/manifest.json"];
+    const localSourceServed = required.every((relative) => localFiles.has(relative));
     const noMediaServed = [...localFiles].every((relative) => !/\.(?:mp4|webm|mp3|m4a|wav|ogg|opus|aac|flac)$/i.test(relative));
-    const requestBoundary = localSourceServed && noMediaServed && blocked.localFetch === 0;
+    const noLegacyTourAssets = !localFiles.has("assets/tour.js") && !localFiles.has("assets/tour.css");
+    const requestBoundary = localSourceServed && noMediaServed && noLegacyTourAssets && blocked.localFetch === 0 && blocked.external === 0 && blocked.method === 0 && blocked.unsafe === 0;
     check(aliasEngine, "fixed-root-loopback-only", requestBoundary,
-      `Local files=${localFiles.size}; blocked external=${blocked.external}, method=${blocked.method}, media=${blocked.media}, unsafe=${blocked.unsafe}, local failures=${blocked.localFetch}.`);
-    check(aliasEngine, "tour-page-errors", pageErrorCount === 0,
+      `Local files=${localFiles.size}; required sources=${localSourceServed}, legacy tour assets=${noLegacyTourAssets}, blocked external=${blocked.external}, method=${blocked.method}, media=${blocked.media}, unsafe=${blocked.unsafe}, local failures=${blocked.localFetch}.`);
+    check(aliasEngine, "film-alias-page-errors", pageErrorCount === 0,
       pageErrorCount ? `Page errors=${pageErrorCount}; ${pageErrorTails.join(" | ")}` : "No uncaught page errors.");
   } catch (error) {
     check(aliasEngine, "preview-alias-run", false, safeDiagnosticTail(error));
@@ -1706,7 +2012,6 @@ async function checkPreviewTourAlias(browser, localBase, engine) {
     if (context) await context.close();
   }
 }
-
 async function checkEngine(name, launcher, channel, mode, base, data) {
   let browser;
   try { browser = await launcher.launch({ headless: true, ...(channel ? { channel } : {}) }); }
@@ -1745,8 +2050,8 @@ async function checkEngine(name, launcher, channel, mode, base, data) {
       await checkInitialMediaPolicy(page, name, mediaRequests, false);
       if (channel === "chrome") await checkHeroInteraction(page, name, data);
       await checkHeroViewportLayout(page, name);
-      await checkTourEntry(page, name, mode === "published");
-      await checkLayoutAndLocales(page, name);
+      await checkFilmJumpEntry(page, name);
+      const messages = await checkLayoutAndLocales(page, name);
 
       if (channel === "chrome") {
         await checkActiveFilmReselection(page, name, base, data);
@@ -1770,6 +2075,7 @@ async function checkEngine(name, launcher, channel, mode, base, data) {
         await checkPlaybackAndCue(page, name, first, data);
         await checkExpandedPlayerLayout(page, name);
         await checkActiveFilmDownloadsAfterLocaleSwitch(page, name, data);
+        await checkCaptionLanguageLifecycle(page, name, base, data, "01-tour", ALL_LOCALES, messages, true);
         const playbackRate = page.locator("[data-film-rate]");
         await playbackRate.selectOption("1.25");
         const firstRate = await playbackRate.evaluate((node) => ({ selected: node.value, playbackRate: document.querySelector("[data-film-player] > video[data-film-video]").playbackRate }));
@@ -1777,6 +2083,7 @@ async function checkEngine(name, launcher, channel, mode, base, data) {
           "Selecting 1.25× did not update the decoded first film and playback rate.");
         for (const id of ["02-website", "03-trailer", "04-tutorial"]) {
           const selected = await checkDecodedFilm(page, name, data, id);
+          await checkCaptionLanguageLifecycle(page, name, base, data, id, ["zh-Hant", "de", "en", "zh-Hant"], messages);
           if (id === "02-website") {
             const nextRate = await playbackRate.evaluate((node) => ({ selected: node.value, playbackRate: document.querySelector("[data-film-player] > video[data-film-video]").playbackRate }));
             check(name, "playback-rate-persists-on-next-decoded-film", selected.metadata?.readyState >= 2 && selected.metadata.error === null && nextRate.selected === "1.25" && nextRate.playbackRate === 1.25,
@@ -1834,7 +2141,7 @@ async function checkEngine(name, launcher, channel, mode, base, data) {
       console.log(`${name}: ${summary.filter((entry) => entry.passed).length}/${summary.length} checks; ${mediaRequests.length} video request(s) observed.`);
     } catch (error) { check(name, "engine-run", false, safeDiagnosticTail(error)); }
     finally { await context.close(); }
-    if (mode === "preview" && channel === "chrome") await checkPreviewTourAlias(browser, base, name);
+    if (mode === "preview" && channel === "chrome") await checkPreviewLegacyFilmAliases(browser, base, name);
   } finally { await browser.close(); }
 }
 

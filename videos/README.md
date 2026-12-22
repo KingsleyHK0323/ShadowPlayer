@@ -1,20 +1,24 @@
 # ShadowPlayer film production
 
-The four-film player is integrated into the Website source at [#films](https://kingsleyhk0323.github.io/ShadowPlayer/#films). Its 22 player strings are translated across all 18 Website locales. Narration and WebVTT captions are in English. Share links carry the selected film ID, a playback time in seconds and the current language. The player also offers direct MP4 and English VTT downloads if video or caption loading fails.
+The four-film player is integrated into the Website source at [#films](https://kingsleyhk0323.github.io/ShadowPlayer/#films). Its 23 player strings are translated across all 18 Website locales, and the in-player caption dropdown offers WebVTT captions in all 18 languages. English narration is included in films 01, 02, and 04; film 03 has music and captions but no narration. The Website locale sets the initial caption language; a manual in-player selection takes priority. Download subtitles exports the selected-language VTT. Non-English caption files follow `assets/film-captions/<id>/<locale>.vtt`; English captions continue to use the original entries in `videos/manifest.json`. Share links carry the selected film ID, a playback time in seconds and the current language. The player offers direct MP4 and selected-language VTT downloads if loading fails.
 
 ## Film lineup
 
 | ID | Visual treatment | Audio, captions, and navigation |
 | --- | --- | --- |
-| 01-tour | Original frame-driven project animation. | English narration and WebVTT captions. Chapters include thumbnails. |
-| 02-website | Real Playwright captures of Website pages, with separately animated camera framing and transitions. | English narration and WebVTT captions. Chapters include thumbnails. |
-| 03-trailer | Independent kinetic typography and an original instrumental score. No voice-over. | English WebVTT captions. No chapter list. |
-| 04-tutorial | Illustrated guide to the already released [v1.0.0 Public Beta](https://github.com/KingsleyHK0323/ShadowPlayer/releases/tag/v1.0.0). Game compatibility needs separate testing. | English narration and WebVTT captions. Chapters include thumbnails. |
-| 05-hero | Separate silent, text-free homepage loop. | MP4 and WebM, a poster, and a reduced-motion fallback. No narration or captions. |
+| 01-tour | Original frame-driven project animation. | English narration and selectable WebVTT captions in all 18 Website languages. Chapters include thumbnails. |
+| 02-website | Real Playwright captures of Website pages, with separately animated camera framing and transitions. | English narration and selectable WebVTT captions in all 18 Website languages. Chapters include thumbnails. |
+| 03-trailer | Independent kinetic typography and an original instrumental score. No voice-over. | Selectable WebVTT captions in all 18 Website languages. No chapter list. |
+| 04-tutorial | Illustrated guide to the already released [v1.0.0 Public Beta](https://github.com/KingsleyHK0323/ShadowPlayer/releases/tag/v1.0.0). Game compatibility needs separate testing. | English narration and selectable WebVTT captions in all 18 Website languages. Chapters include thumbnails. |
+| 05-hero | Separate silent, text-free homepage loop. | MP4 and WebM, a poster, and a reduced-motion fallback. No audio or captions. |
 
 The 04-tutorial film illustrates the released v1.0.0 app. Before installing, confirm the [KingsleyHK0323/ShadowPlayer repository](https://github.com/KingsleyHK0323/ShadowPlayer) and the fixed [v1.0.0 release tag](https://github.com/KingsleyHK0323/ShadowPlayer/releases/tag/v1.0.0), then compare the installer SHA-256 with the digest shown for its release asset. The editable GitHub release title may differ from the installed Start menu name.
 
-The four-title player contains films 01 through 04. The existing 18-language interactive Website tour remains separate.
+The player contains films 01 through 04; 05 Hero remains a separate silent homepage loop. The former interactive tour is replaced: one homepage entry and 28 interior-page links lead to the four-film library. Supported legacy tour links open the replacement player at 0 seconds, paused. The player does not read or write `shadowplayer-tour-position`, and no new storage is added.
+
+## Audio delivery
+
+Films 01–04 use two-pass normalization at -15 LUFS, followed by a single -12 dB gain on the mix used for MP4 encoding. The attenuation is applied once after normalization. Final MP4 acceptance is -28 to -26 LUFS. Film 05 Hero remains silent and has no captions. <!-- OpenAI-Codex_Website03Docs -->
 
 ## Production verification
 
@@ -54,5 +58,5 @@ It requires `ffprobe` and `ffmpeg` to be available. The command accepts a single
 
 Video production source code is covered by the [PolyForm Noncommercial License](../LICENSE). Original Website copy and artwork are covered by the [CC BY-NC-SA 4.0 content license](../LICENSE-CONTENT.txt).
 
-<!-- Authored by: OpenAI-Codex_film44_docs -->
+<!-- Authored by: OpenAI-Codex_film44_docs --> <!-- Updated by: OpenAI-Codex_Website03Docs -->
 <!-- Modified by: OpenAI-Codex_website01 -->

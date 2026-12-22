@@ -1,0 +1,88 @@
+WEBVTT
+
+NOTE OpenAI-Codex_localization_architect
+
+1
+00:00:00.120 --> 00:00:04.880
+Kenali ShadowPlayer dan status proyek saat
+ini.
+
+2
+00:00:06.653 --> 00:00:11.657
+Bagian status memisahkan prototipe aktif
+dari kemampuan yang belum terverifikasi.
+
+3
+00:00:13.186 --> 00:00:17.389
+Coba alur sederhana di browser untuk
+melihat cara belajar.
+
+4
+00:00:19.720 --> 00:00:24.712
+Navigasi utama menuju panduan, arsitektur,
+dan referensi teknis.
+
+5
+00:00:26.253 --> 00:00:30.467
+Enam halaman App UI menampilkan ruang
+kerja tanpa menghubungkan game.
+
+6
+00:00:32.786 --> 00:00:36.513
+Monitor menampilkan tampilan pilihan dan
+batas berhenti yang jelas.
+
+7
+00:00:38.670 --> 00:00:43.197
+Teach menyusun tindakan contoh menjadi
+urutan untuk ditinjau.
+
+8
+00:00:44.553 --> 00:00:48.907
+Imitate membandingkan rute pemain dengan
+prediksi ilustratif terpisah.
+
+9
+00:00:50.436 --> 00:00:54.918
+Halaman AI menampilkan alur tinjauan dari
+data contoh.
+
+10
+00:00:56.970 --> 00:01:01.822
+Learning Data menjelaskan hubungan berkas
+contoh dan model KNN.
+
+11
+00:01:03.503 --> 00:01:08.240
+Halaman fitur menghubungkan kontrol ke
+panduan penggunaan terperinci.
+
+12
+00:01:09.386 --> 00:01:13.531
+Panduan proyek menjelaskan status, arah,
+dan bukti.
+
+13
+00:01:14.620 --> 00:01:19.229
+Panduan pengguna memisahkan prototipe
+terdokumentasi dari demo browser.
+
+14
+00:01:20.503 --> 00:01:23.800
+Architecture memetakan batas pemeriksaan
+status host worker.
+
+15
+00:01:25.736 --> 00:01:30.682
+Referensi API mencantumkan perintah
+prototipe dan batasnya.
+
+16
+00:01:32.270 --> 00:01:36.588
+Ketentuan Windows App terpisah dari
+ketentuan dan privasi situs.
+
+17
+00:01:38.803 --> 00:01:43.157
+Tautan GitHub Releases di footer
+menunjukkan ketersediaan paket.

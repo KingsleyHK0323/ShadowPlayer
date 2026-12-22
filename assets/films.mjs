@@ -1,22 +1,29 @@
 /* OpenAI-Codex_website01 */
 const allowedFilmIds = new Set(["01-tour", "02-website", "03-trailer", "04-tutorial"]);
 const supportedLocales = new Set(["en", "zh-Hant", "zh-Hans", "ja", "ko", "fr", "de", "es", "pt-BR", "it", "ru", "pl", "tr", "ar", "hi", "id", "th", "vi"]);
+const captionNames = Object.freeze({
+  en: "English", "zh-Hant": "繁體中文", "zh-Hans": "简体中文", ja: "日本語", ko: "한국어",
+  fr: "Français", de: "Deutsch", es: "Español", "pt-BR": "Português (Brasil)", it: "Italiano",
+  ru: "Русский", pl: "Polski", tr: "Türkçe", ar: "العربية", hi: "हिन्दी", id: "Bahasa Indonesia",
+  th: "ไทย", vi: "Tiếng Việt"
+});
 const manifestUrl = new URL("../videos/manifest.json", import.meta.url);
-const stringsUrl = new URL("./film-strings.json?v=20261221-2", import.meta.url);
+const stringsUrl = new URL("./film-strings.json?v=film44-gain12", import.meta.url);
 const siteRoot = new URL("../", import.meta.url);
 
 const englishFallback = Object.freeze({
   chapterJump: "Go to {title} at {time}",
   chaptersLabel: "Chapters",
   closePlayer: "Close player",
-  downloadCaptions: "Download English captions",
+  captionLanguage: "Subtitle language",
+  downloadCaptions: "Download subtitles",
   downloadMp4: "Download MP4",
   duration: "Runtime {time}",
-  englishAudioCaptions: "Audio and captions: English.",
+  englishAudioCaptions: "English audio. Subtitles in 18 languages.",
   heroPause: "Pause hero film",
   heroPlay: "Play hero film",
   loadError: "This film could not be loaded. Try again or use the downloads.",
-  captionsError: "Captions did not load in the player. Try the English caption download.",
+  captionsError: "Subtitles could not load. Try English or download a subtitle file.",
   manifestError: "Film details are unavailable. Try again later.",
   playerLabel: "Film player",
   retry: "Retry",
@@ -37,6 +44,7 @@ if (page && hero) {
     cards: [...page.querySelectorAll("[data-film-select]")],
     chapterArea: page.querySelector("[data-film-chapter-area]"),
     chapters: page.querySelector("[data-film-chapters]"),
+    captionLanguage: page.querySelector("[data-film-caption-language]"),
     close: page.querySelector("[data-film-close]"),
     downloadArea: page.querySelector("[data-film-downloads]"),
     downloads: [...page.querySelectorAll("[data-film-download]")],
@@ -72,6 +80,9 @@ if (page && hero) {
     manifestPromise: null,
     manifestToken: 0,
     messages: { en: englishFallback },
+    captionLocale: null,
+    captionManual: false,
+    captionMode: null,
     selectedId: null,
     selectedRecord: null,
     selectionToken: 0,
@@ -80,7 +91,6 @@ if (page && hero) {
     failedSources: new Set(),
     playbackRate: 1,
     lastSharedSecond: -1,
-    tourActive: false,
     statusKind: ""
   };
 
@@ -89,6 +99,35 @@ if (page && hero) {
     if (supportedLocales.has(requested)) return requested;
     const runtimeLocale = window.shadowPlayerI18n?.locale;
     return supportedLocales.has(runtimeLocale) ? runtimeLocale : document.documentElement.lang || "en";
+  }
+
+  function selectedCaptionLocale() {
+    return state.captionManual && supportedLocales.has(state.captionLocale) ? state.captionLocale : locale();
+  }
+
+  function rememberCaptionMode() {
+    const mode = ui.track?.track?.mode;
+    if (["disabled", "hidden", "showing"].includes(mode)) state.captionMode = mode;
+  }
+
+  function captionUrl(record, language = selectedCaptionLocale()) {
+    if (!record || !allowedFilmIds.has(record.id) || !supportedLocales.has(language)) return null;
+    if (language === "en") {
+      if (["01-tour", "02-website", "04-tutorial"].includes(record.id) && record.vtt) {
+        const versioned = new URL(record.vtt.href);
+        versioned.searchParams.set("v", "film44-gain12");
+        return versioned;
+      }
+      return record.vtt;
+    }
+    return new URL(`film-captions/${record.id}/${language}.vtt`, new URL("./", import.meta.url));
+  }
+
+  function syncCaptionLanguageControl() {
+    if (!ui.captionLanguage) return;
+    const language = selectedCaptionLocale();
+    ui.captionLanguage.setAttribute("aria-label", copy("captionLanguage"));
+    ui.captionLanguage.value = language;
   }
 
   function copy(key) {
@@ -135,6 +174,7 @@ if (page && hero) {
     }
     if (ui.close) ui.close.setAttribute("aria-label", copy("closePlayer"));
     if (ui.rate) ui.rate.setAttribute("aria-label", copy("speedLabel"));
+    syncCaptionLanguageControl();
     if (heroToggle) updateHeroToggle();
     renderChapters();
     if (focusedChapter !== undefined) {
@@ -179,6 +219,7 @@ if (page && hero) {
     const chapters = record.chapters == null ? null : safeAsset(record.chapters, manifestUrl);
     const webm = record.webm == null ? null : safeAsset(record.webm, manifestUrl);
     if (!poster || (record.id === "05-hero" ? (!webm && !src) : (!src || !vtt))) return null;
+    if (src && allowedFilmIds.has(record.id)) src.searchParams.set("v", "film44-gain12");
     return { id: record.id, duration, src, poster, vtt, chapters, webm };
   }
 
@@ -285,12 +326,8 @@ if (page && hero) {
     if (state.heroSourcesSet) heroVideo.load();
   }
 
-  function tourIsOpen() {
-    return Boolean(document.querySelector("dialog.tour-dialog[open]"));
-  }
-
   function heroMayPlay() {
-    if (!heroVideo || !state.heroRecord || document.hidden || !state.heroVisible || state.selectedId || tourIsOpen()) return false;
+    if (!heroVideo || !state.heroRecord || document.hidden || !state.heroVisible || state.selectedId) return false;
     if (state.heroUserChoice === false) return false;
     if (state.heroUserChoice === true) return true;
     return !motionPreference?.matches && !connection?.saveData;
@@ -356,6 +393,7 @@ if (page && hero) {
     const params = new URLSearchParams(url.search);
     if (id) {
       params.set("film", id);
+      params.delete("tour");
       params.set("lang", locale());
       const upperBound = state.selectedRecord?.duration ?? Math.max(0, Number(seconds) || 0);
       const boundedTime = Math.min(upperBound, Math.max(0, Number(seconds) || 0));
@@ -364,6 +402,7 @@ if (page && hero) {
     } else {
       params.delete("film");
       params.delete("t");
+      params.delete("tour");
       if (url.hash === "#films") url.hash = "";
     }
     url.search = params.toString();
@@ -476,14 +515,25 @@ if (page && hero) {
     }
   }
 
+  function downloadFilename(link, record, url, language = selectedCaptionLocale()) {
+    if (link.dataset.filmDownload === "vtt" && allowedFilmIds.has(record?.id) &&
+      supportedLocales.has(language) && language !== "en") {
+      return `${record.id}.${language}.vtt`;
+    }
+    return decodeURIComponent(url.pathname.split("/").pop() || "");
+  }
+
   function restoreDownloadLink(link) {
     const record = state.selectedRecord;
     if (!record || !link) return;
-    const url = link.dataset.filmDownload === "vtt" ? record.vtt : record.src;
-    if (url) link.href = url.href;
+    const url = link.dataset.filmDownload === "vtt" ? captionUrl(record) : record.src;
+    if (url) {
+      link.href = url.href;
+      link.download = downloadFilename(link, record, url);
+    }
   }
 
-  function setDownload(link, url) {
+  function setDownload(link, url, record = state.selectedRecord, language = selectedCaptionLocale()) {
     if (!link) return;
     if (!url) {
       link.hidden = true;
@@ -492,7 +542,7 @@ if (page && hero) {
       return;
     }
     link.href = url.href;
-    link.download = decodeURIComponent(url.pathname.split("/").pop() || "");
+    link.download = downloadFilename(link, record, url, language);
     link.hidden = false;
   }
 
@@ -560,23 +610,37 @@ if (page && hero) {
     }
   }
 
-  function replaceTrack(record, token) {
+  function replaceTrack(record, token, language = selectedCaptionLocale()) {
+    const selectedLanguage = supportedLocales.has(language) ? language : "en";
+    const source = captionUrl(record, selectedLanguage);
+    const currentMode = ui.track?.track?.mode;
+    const previousMode = ui.track?.hasAttribute("src") && ["disabled", "hidden", "showing"].includes(currentMode)
+      ? currentMode
+      : state.captionMode;
     const track = document.createElement("track");
     track.dataset.filmTrack = "";
     track.kind = "subtitles";
-    track.srclang = "en";
-    track.label = "English";
-    track.default = true;
-    if (record.vtt) {
-      track.src = record.vtt.href;
+    track.srclang = selectedLanguage;
+    track.label = captionNames[selectedLanguage];
+    track.default = previousMode !== "disabled";
+    if (source) {
+      track.src = source.href;
       track.addEventListener("error", () => {
         if (token !== state.selectionToken || ui.track !== track || !state.selectedId) return;
-        if (ui.languageNote) ui.languageNote.hidden = true;
-        setStatus(copy("captionsError"), true, "captions");
+        setStatus(copy("captionsError"), false, "captions");
+      });
+      track.addEventListener("load", () => {
+        if (token === state.selectionToken && ui.track === track && state.statusKind === "captions") setStatus("", false);
       });
     }
     ui.track.replaceWith(track);
     ui.track = track;
+    if (previousMode && track.track) {
+      try { track.track.mode = previousMode; } catch {}
+    }
+    if (ui.captionLanguage) ui.captionLanguage.value = selectedLanguage;
+    setDownload(page.querySelector('[data-film-download="vtt"]'), source, record, selectedLanguage);
+    if (state.statusKind === "captions") setStatus("", false);
   }
 
   function tryPlaySelected(token) {
@@ -628,7 +692,7 @@ if (page && hero) {
     ui.video.preload = "metadata";
     setPlaybackRate(state.playbackRate);
     setDownload(page.querySelector('[data-film-download="mp4"]'), record.src);
-    setDownload(page.querySelector('[data-film-download="vtt"]'), record.vtt);
+    setDownload(page.querySelector('[data-film-download="vtt"]'), captionUrl(record));
     if (ui.downloadArea) ui.downloadArea.hidden = !ui.downloads.some((link) => !link.hidden);
     setStatus("", false);
     hideChapters();
@@ -647,6 +711,7 @@ if (page && hero) {
     if (!state.selectedId) return;
     const selectedId = state.selectedId;
     const token = ++state.selectionToken;
+    rememberCaptionMode();
     state.selectedId = null;
     state.selectedRecord = null;
     state.pendingSeek = null;
@@ -730,8 +795,11 @@ if (page && hero) {
       const normalized = { en: { ...englishFallback } };
       for (const [code, dictionary] of Object.entries(raw.messages)) {
         if (!dictionary || typeof dictionary !== "object" || Array.isArray(dictionary)) continue;
-        normalized[code] = Object.fromEntries(Object.entries(dictionary)
-          .filter(([key, value]) => Object.hasOwn(englishFallback, key) && typeof value === "string"));
+        normalized[code] = {
+          ...englishFallback,
+          ...Object.fromEntries(Object.entries(dictionary)
+            .filter(([key, value]) => Object.hasOwn(englishFallback, key) && typeof value === "string"))
+        };
       }
       state.messages = normalized;
       applyCopy();
@@ -763,6 +831,31 @@ if (page && hero) {
     });
   }
 
+  function migrateLegacyTourUrl() {
+    const url = new URL(location.href);
+    const homePaths = [siteRoot.pathname, new URL("index.html", siteRoot).pathname];
+    if (window.top !== window.self || !homePaths.includes(url.pathname) || url.hash && url.hash !== "#films") return;
+    const params = new URLSearchParams(url.search);
+    if (params.has("film")) return;
+    const keys = [...params.keys()];
+    if ((keys.length !== 2 && keys.length !== 3) || keys.some((key) => !["tour", "t", "lang"].includes(key))) return;
+    const tours = params.getAll("tour"), times = params.getAll("t"), languages = params.getAll("lang");
+    if (tours.length !== 1 || times.length !== 1 || languages.length > 1) return;
+    const format = tours[0];
+    const target = format === "full" ? "01-tour" : ["teaser", "trailer"].includes(format) ? "03-trailer" : null;
+    const duration = { full: 348000, teaser: 29000, trailer: 84000 }[format];
+    if (!target || !/^\d{1,9}$/.test(times[0]) || Number(times[0]) > duration) return;
+    const language = languages[0];
+    if (language !== undefined && !supportedLocales.has(language)) return;
+    const next = new URL(url.href);
+    next.search = "";
+    next.searchParams.set("film", target);
+    next.searchParams.set("t", "0");
+    if (language !== undefined) next.searchParams.set("lang", language);
+    next.hash = "films";
+    history.replaceState(history.state, "", next.href);
+  }
+
   ui.cards.forEach((button) => button.addEventListener("click", (event) => {
     const intentToken = ++state.intentToken;
     const focusIntentToken = ++state.focusIntentToken;
@@ -784,6 +877,14 @@ if (page && hero) {
   });
   ui.rate?.addEventListener("change", () => {
     setPlaybackRate(ui.rate.value);
+  });
+  ui.captionLanguage?.addEventListener("change", () => {
+    const language = ui.captionLanguage.value;
+    if (!supportedLocales.has(language)) { syncCaptionLanguageControl(); return; }
+    state.captionManual = true;
+    state.captionLocale = language;
+    syncCaptionLanguageControl();
+    if (state.selectedRecord && state.selectedId) replaceTrack(state.selectedRecord, state.selectionToken, language);
   });
   ui.chapters?.addEventListener("click", (event) => {
     const button = event.target.closest("[data-film-chapter]");
@@ -807,6 +908,7 @@ if (page && hero) {
       setStatus(copy("loadError"), true, "media");
     }
   });
+  ui.video?.textTracks?.addEventListener("change", rememberCaptionMode);
   ui.video?.addEventListener("timeupdate", () => {
     if (!state.selectedId || !sourceMatchesActive() || !Number.isFinite(ui.video.currentTime)) return;
     const second = Math.floor(ui.video.currentTime);
@@ -820,6 +922,7 @@ if (page && hero) {
     state.focusIntentToken += 1;
     applyCopy();
     renderCatalog();
+    if (state.selectedRecord && !state.captionManual) replaceTrack(state.selectedRecord, state.selectionToken, locale());
     const statusKey = state.statusKind === "media" ? "loadError" : state.statusKind === "details" ? "manifestError" : state.statusKind === "captions" ? "captionsError" : "";
     if (statusKey) setStatus(copy(statusKey), Boolean(ui.retry && !ui.retry.hidden), state.statusKind);
     if (state.selectedRecord) ui.downloads.forEach(restoreDownloadLink);
@@ -839,9 +942,12 @@ if (page && hero) {
   heroVideo?.addEventListener("play", updateHeroToggle);
   heroVideo?.addEventListener("pause", updateHeroToggle);
   heroVideo?.addEventListener("ended", updateHeroToggle);
-  document.querySelector("[data-tour-start]")?.addEventListener("click", () => {
-    heroVideo?.pause();
-    ui.video.pause();
+  hero.querySelector("[data-film-jump]")?.addEventListener("click", (event) => {
+    if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || state.selectedId) return;
+    event.preventDefault();
+    const intentToken = ++state.intentToken;
+    const focusIntentToken = ++state.focusIntentToken;
+    void selectFilm("01-tour", { seekSeconds: 0, updateUrl: true, focus: true, autoplay: false, intentToken, focusIntentToken });
   });
   document.addEventListener("visibilitychange", updateHeroPlayback);
   motionPreference?.addEventListener?.("change", () => {
@@ -870,17 +976,7 @@ if (page && hero) {
     checkHeroVisibility();
   }
 
-  if (window.MutationObserver) {
-    const tourObserver = new MutationObserver(() => {
-      const open = tourIsOpen();
-      if (open !== state.tourActive) {
-        state.tourActive = open;
-        updateHeroPlayback();
-      }
-    });
-    tourObserver.observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ["open"] });
-  }
-
+  migrateLegacyTourUrl();
   applyCopy();
   void loadMessages();
   void loadManifest();

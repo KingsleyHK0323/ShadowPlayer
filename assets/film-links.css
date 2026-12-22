@@ -1,0 +1,17 @@
+/* OpenAI-Codex_website01 */
+.film-entry-actions {
+  min-inline-size: 0;
+  margin-block: 1rem;
+}
+
+.film-entry-link {
+  box-sizing: border-box;
+  min-inline-size: 44px;
+  min-block-size: 44px;
+  max-inline-size: 100%;
+  height: auto;
+  line-height: 1.35;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: center;
+}

@@ -2,7 +2,7 @@
   "locale": "id",
   "websiteIssuesBy": "OpenAI-Codex_website_i18n",
   "messages": {
-    "p0": "Terakhir diperbarui [1]13 Desember 2026[/1]",
+    "p0": "Terakhir diperbarui [1]22 Desember 2026[/1]",
     "p1": "Kebijakan situs web dan aplikasi Windows",
     "p2": "Baca ketentuan, privasi, dan penyimpanan peramban untuk situs web serta ketentuan, pengelolaan data, hak cipta, dan aksesibilitas yang berlaku terpisah untuk aplikasi Windows. Batasan pengembangan saat ini juga dijelaskan.",
     "p3": "Ketentuan penggunaan",
@@ -29,7 +29,7 @@
     "p24": "Catatan pilihan yang diperlukan",
     "p25": "[1]shadowplayer-consent[/1] memungkinkan ShadowPlayer mengingat fitur opsional yang Anda terima atau tolak.",
     "p26": "Preferensi opsional",
-    "p27": "[1]shadowplayer-locale[/1] mengingat bahasa pilihan Anda. [2]shadowplayer-theme[/2] mengingat tampilan yang Anda pilih pada halaman dokumentasi. ShadowPlayer hanya menggunakan entri ini jika Anda mengizinkan penyimpanan preferensi.\n[3]shadowplayer-home-panel[/3] mengingat panel beranda dengan izin preferensi Anda. [4]shadowplayer-tour-position[/4] hanya menyimpan versi tur dan waktu jika Anda memilih mengingat posisi secara terpisah.",
+    "p27": "[1]shadowplayer-locale[/1] mengingat bahasa pilihan Anda. [2]shadowplayer-theme[/2] mengingat tampilan yang Anda pilih pada halaman dokumentasi. ShadowPlayer hanya menggunakan entri ini jika Anda mengizinkan penyimpanan preferensi.\n[3]shadowplayer-home-panel[/3] mengingat panel beranda dengan izin preferensi Anda. [4]shadowplayer-tour-position[/4] mungkin tetap ada dari tur sebelumnya jika Anda memilih untuk menyimpan posisi. Pemutar video baru tidak membaca atau menulis entri ini.",
     "p28": "Fon eksternal opsional",
     "p29": "Google Fonts hanya menyediakan fon jika diaktifkan. Situs tidak menetapkan kuki khusus fon. Peramban Anda dapat menyimpan berkas unduhan dalam cache sesuai aturan normalnya.",
     "p30": "Analitik dan pemasaran",
@@ -99,5 +99,5 @@
     "p94": "Aplikasi Windows belum menyelesaikan penilaian kesesuaian aksesibilitas atau memperoleh sertifikasi. Beberapa layar pengembangan menyediakan kontrol papan ketik, tetapi dukungan untuk pembaca layar, tema kontras tinggi, pembesaran, dan alur yang hanya menggunakan papan ketik belum sepenuhnya diverifikasi. Antarmuka statis 0.0.1 belum diaudit sebagai aplikasi yang berfungsi.",
     "p95": "Untuk melaporkan hambatan aksesibilitas atau meminta format lain, kirim email ke [1]kingsleygithub@outlook.com[/1] dengan versi aplikasi, layar, dan langkah-langkahnya. Detail teknologi bantu bersifat opsional. Jangan sertakan informasi sensitif."
   },
-  "modifiedBy": "OpenAI-Codex_policy_global"
+  "modifiedBy": "OpenAI-Codex_policy_global; OpenAI-Codex_Website03"
 }

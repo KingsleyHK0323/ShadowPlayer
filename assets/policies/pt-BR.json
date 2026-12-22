@@ -2,7 +2,7 @@
   "locale": "pt-BR",
   "websiteIssuesBy": "OpenAI-Codex_website_i18n",
   "messages": {
-    "p0": "Última atualização em [1]13 de dezembro de 2026[/1]",
+    "p0": "Última atualização em [1]22 de dezembro de 2026[/1]",
     "p1": "Políticas do site e do aplicativo para Windows",
     "p2": "Consulte os termos, a privacidade e o armazenamento no navegador do site, além dos termos, do tratamento de dados, dos direitos autorais e da acessibilidade específicos do aplicativo para Windows. As limitações atuais do desenvolvimento estão indicadas.",
     "p3": "Termos de uso",
@@ -29,7 +29,7 @@
     "p24": "Registro necessário da escolha",
     "p25": "[1]shadowplayer-consent[/1] permite que o ShadowPlayer lembre quais recursos opcionais você aceitou ou recusou.",
     "p26": "Preferências opcionais",
-    "p27": "[1]shadowplayer-locale[/1] guarda o idioma selecionado. [2]shadowplayer-theme[/2] guarda a aparência escolhida nas páginas de documentação. O ShadowPlayer só usa esses registros se você permitir o armazenamento de preferências.\n[3]shadowplayer-home-panel[/3] lembra o painel inicial com seu consentimento para preferências. [4]shadowplayer-tour-position[/4] guarda apenas a versão do passeio e o tempo quando você escolhe lembrar a posição separadamente.",
+    "p27": "[1]shadowplayer-locale[/1] guarda o idioma selecionado. [2]shadowplayer-theme[/2] guarda a aparência escolhida nas páginas de documentação. O ShadowPlayer só usa esses registros se você permitir o armazenamento de preferências.\n[3]shadowplayer-home-panel[/3] lembra o painel inicial com seu consentimento para preferências. [4]shadowplayer-tour-position[/4] pode permanecer do passeio anterior se você escolheu salvar sua posição. O novo player de vídeo não lê nem grava essa entrada.",
     "p28": "Fontes externas opcionais",
     "p29": "O Google Fonts só fornece as fontes se a opção estiver ativada. O site não define um cookie específico para fontes. Seu navegador pode armazenar os arquivos baixados em cache de acordo com as regras habituais.",
     "p30": "Análise e marketing",
@@ -99,5 +99,5 @@
     "p94": "O aplicativo para Windows não tem avaliação de conformidade de acessibilidade concluída nem certificação. Algumas telas de desenvolvimento oferecem controles por teclado, mas o suporte a leitores de tela, temas de alto contraste, ampliação e fluxos apenas pelo teclado não foi totalmente verificado. A interface estática 0.0.1 não foi auditada como aplicativo funcional.",
     "p95": "Para relatar uma barreira de acessibilidade ou solicitar outro formato, escreva para [1]kingsleygithub@outlook.com[/1] informando a versão do aplicativo, a tela e as etapas. Os detalhes sobre tecnologia assistiva são opcionais. Não inclua informações sensíveis."
   },
-  "modifiedBy": "OpenAI-Codex_policy_eu"
+  "modifiedBy": "OpenAI-Codex_policy_eu; OpenAI-Codex_Website03"
 }

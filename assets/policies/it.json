@@ -2,7 +2,7 @@
   "locale": "it",
   "websiteIssuesBy": "OpenAI-Codex_website_i18n",
   "messages": {
-    "p0": "Ultimo aggiornamento il [1]13 dicembre 2026[/1]",
+    "p0": "Ultimo aggiornamento il [1]22 dicembre 2026[/1]",
     "p1": "Politiche del sito e dell’app Windows",
     "p2": "Consulta le condizioni d’uso, la privacy e l’archiviazione nel browser per il sito, insieme alle disposizioni separate su condizioni d’uso, trattamento dei dati, diritto d’autore e accessibilità dell’app Windows. Sono indicati i limiti attuali dello sviluppo.",
     "p3": "Condizioni d’uso",
@@ -29,7 +29,7 @@
     "p24": "Registrazione necessaria della scelta",
     "p25": "[1]shadowplayer-consent[/1] consente a ShadowPlayer di ricordare quali funzioni facoltative hai accettato o rifiutato.",
     "p26": "Preferenze facoltative",
-    "p27": "[1]shadowplayer-locale[/1] memorizza la lingua selezionata. [2]shadowplayer-theme[/2] memorizza l’aspetto scelto nelle pagine della documentazione. ShadowPlayer usa queste voci solo se autorizzi il salvataggio delle preferenze.\n[3]shadowplayer-home-panel[/3] ricorda il pannello iniziale con il consenso alle preferenze. [4]shadowplayer-tour-position[/4] salva solo la versione del tour e il tempo se scegli separatamente di ricordare la posizione.",
+    "p27": "[1]shadowplayer-locale[/1] memorizza la lingua selezionata. [2]shadowplayer-theme[/2] memorizza l’aspetto scelto nelle pagine della documentazione. ShadowPlayer usa queste voci solo se autorizzi il salvataggio delle preferenze.\n[3]shadowplayer-home-panel[/3] ricorda il pannello iniziale con il consenso alle preferenze. [4]shadowplayer-tour-position[/4] può rimanere dal tour precedente se hai scelto di salvare la posizione. Il nuovo lettore video non legge né scrive questa voce.",
     "p28": "Caratteri esterni facoltativi",
     "p29": "Google Fonts fornisce i caratteri solo se attivi questa opzione. Il sito non imposta un cookie specifico per i caratteri. Il browser può salvare i file scaricati nella cache secondo le sue normali regole.",
     "p30": "Analisi e marketing",
@@ -99,5 +99,5 @@
     "p94": "L’app Windows non dispone di una valutazione di conformità all’accessibilità completata né di una certificazione. Alcune schermate di sviluppo offrono comandi da tastiera, ma il supporto per lettori di schermo, temi a contrasto elevato, ingrandimento e percorsi con sola tastiera non è stato verificato integralmente. L’interfaccia statica 0.0.1 non è stata sottoposta a verifica come app funzionante.",
     "p95": "Per segnalare una barriera di accessibilità o chiedere un formato diverso, scrivi a [1]kingsleygithub@outlook.com[/1] indicando versione dell’app, schermata e passaggi. I dettagli sulle tecnologie assistive sono facoltativi. Non includere informazioni sensibili."
   },
-  "modifiedBy": "OpenAI-Codex_policy_eu"
+  "modifiedBy": "OpenAI-Codex_policy_eu; OpenAI-Codex_Website03"
 }

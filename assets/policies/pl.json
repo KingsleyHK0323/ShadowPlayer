@@ -2,7 +2,7 @@
   "locale": "pl",
   "websiteIssuesBy": "OpenAI-Codex_website_i18n",
   "messages": {
-    "p0": "Ostatnia aktualizacja [1]13 grudnia 2026 r.[/1]",
+    "p0": "Ostatnia aktualizacja [1]22 grudnia 2026 r.[/1]",
     "p1": "Zasady serwisu i aplikacji dla Windows",
     "p2": "Sprawdź warunki korzystania z serwisu, zasady prywatności i przechowywania danych w przeglądarce oraz osobne warunki, zasady przetwarzania danych, prawa autorskie i dostępność aplikacji dla Windows. Wskazano obecne ograniczenia wersji rozwojowej.",
     "p3": "Warunki korzystania",
@@ -29,7 +29,7 @@
     "p24": "Niezbędny zapis decyzji",
     "p25": "[1]shadowplayer-consent[/1] pozwala ShadowPlayer zapamiętać, na które funkcje opcjonalne wyrażasz zgodę, a które odrzucasz.",
     "p26": "Opcjonalne preferencje",
-    "p27": "[1]shadowplayer-locale[/1] zapamiętuje wybrany język. [2]shadowplayer-theme[/2] zapamiętuje wygląd wybrany na stronach dokumentacji. ShadowPlayer korzysta z tych wpisów tylko po uzyskaniu zgody na zapisywanie preferencji.\n[3]shadowplayer-home-panel[/3] zapamiętuje panel strony głównej za zgodą na preferencje. [4]shadowplayer-tour-position[/4] zapisuje tylko wersję przewodnika i czas po osobnym wybraniu zapamiętywania pozycji.",
+    "p27": "[1]shadowplayer-locale[/1] zapamiętuje wybrany język. [2]shadowplayer-theme[/2] zapamiętuje wygląd wybrany na stronach dokumentacji. ShadowPlayer korzysta z tych wpisów tylko po uzyskaniu zgody na zapisywanie preferencji.\n[3]shadowplayer-home-panel[/3] zapamiętuje panel strony głównej za zgodą na preferencje. [4]shadowplayer-tour-position[/4] może pozostać po poprzednim przewodniku, jeśli wybrano zapamiętanie pozycji. Nowy odtwarzacz wideo nie odczytuje ani nie zapisuje tego wpisu.",
     "p28": "Opcjonalne czcionki zewnętrzne",
     "p29": "Google Fonts dostarcza czcionki tylko po włączeniu tej opcji. Serwis nie ustawia osobnego pliku cookie dla czcionek. Przeglądarka może zapisać pobrane pliki w pamięci podręcznej według swoich zwykłych zasad.",
     "p30": "Analityka i marketing",
@@ -99,5 +99,5 @@
     "p94": "Aplikacja dla Windows nie ma ukończonej oceny zgodności z wymogami dostępności ani certyfikatu. Niektóre ekrany rozwojowe obsługują klawiaturę, ale nie zweryfikowano w pełni obsługi czytników ekranu, motywów o wysokim kontraście, powiększenia i przebiegu czynności wyłącznie z klawiatury. Statycznego interfejsu 0.0.1 nie audytowano jako działającej aplikacji.",
     "p95": "Aby zgłosić barierę dostępności lub poprosić o inny format, napisz na [1]kingsleygithub@outlook.com[/1], podając wersję aplikacji, ekran i kolejne kroki. Informacje o technologiach wspomagających są opcjonalne. Nie podawaj danych wrażliwych."
   },
-  "modifiedBy": "OpenAI-Codex_policy_eu"
+  "modifiedBy": "OpenAI-Codex_policy_eu; OpenAI-Codex_Website03"
 }

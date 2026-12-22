@@ -2,7 +2,7 @@
   "locale": "vi",
   "websiteIssuesBy": "OpenAI-Codex_website_i18n",
   "messages": {
-    "p0": "Cập nhật lần cuối [1]ngày 13 tháng 12 năm 2026[/1]",
+    "p0": "Cập nhật lần cuối [1]ngày 22 tháng 12 năm 2026[/1]",
     "p1": "Chính sách trang web và ứng dụng Windows",
     "p2": "Xem điều khoản, quyền riêng tư và cách lưu trữ trong trình duyệt của trang web, cùng các điều khoản, cách xử lý dữ liệu, bản quyền và khả năng tiếp cận riêng của ứng dụng Windows. Các giới hạn hiện tại trong quá trình phát triển cũng được nêu rõ.",
     "p3": "Điều khoản sử dụng",
@@ -29,7 +29,7 @@
     "p24": "Bản ghi lựa chọn bắt buộc",
     "p25": "[1]shadowplayer-consent[/1] giúp ShadowPlayer ghi nhớ những tính năng tùy chọn mà bạn đã chấp nhận hoặc từ chối.",
     "p26": "Lưu tùy chọn theo ý bạn",
-    "p27": "[1]shadowplayer-locale[/1] ghi nhớ ngôn ngữ bạn chọn. [2]shadowplayer-theme[/2] ghi nhớ giao diện bạn chọn trên các trang tài liệu. ShadowPlayer chỉ dùng những mục này khi bạn cho phép lưu tùy chọn.\n[3]shadowplayer-home-panel[/3] ghi nhớ bảng trang chủ khi bạn đồng ý lưu tùy chọn. [4]shadowplayer-tour-position[/4] chỉ lưu phiên bản chuyến tham quan và thời gian khi bạn chọn riêng việc ghi nhớ vị trí.",
+    "p27": "[1]shadowplayer-locale[/1] ghi nhớ ngôn ngữ bạn chọn. [2]shadowplayer-theme[/2] ghi nhớ giao diện bạn chọn trên các trang tài liệu. ShadowPlayer chỉ dùng những mục này khi bạn cho phép lưu tùy chọn.\n[3]shadowplayer-home-panel[/3] ghi nhớ bảng trang chủ khi bạn đồng ý lưu tùy chọn. [4]shadowplayer-tour-position[/4] có thể vẫn còn từ chuyến tham quan trước nếu bạn đã chọn lưu vị trí. Trình phát video mới không đọc hoặc ghi mục này.",
     "p28": "Phông chữ bên ngoài tùy chọn",
     "p29": "Google Fonts chỉ cung cấp phông chữ khi bạn bật tính năng này. Trang web không đặt cookie riêng cho phông chữ. Trình duyệt có thể lưu tệp đã tải về theo quy tắc bộ nhớ đệm thông thường.",
     "p30": "Phân tích và tiếp thị",
@@ -99,5 +99,5 @@
     "p94": "Ứng dụng Windows chưa hoàn tất đánh giá mức độ tuân thủ về khả năng tiếp cận hay được cấp chứng nhận. Một số màn hình đang phát triển có điều khiển bằng bàn phím nhưng chưa xác minh đầy đủ việc hỗ trợ trình đọc màn hình, chủ đề tương phản cao, phóng đại và quy trình chỉ dùng bàn phím. Giao diện tĩnh 0.0.1 chưa được kiểm tra như một ứng dụng có đầy đủ chức năng.",
     "p95": "Để báo cáo rào cản tiếp cận hoặc yêu cầu định dạng khác, hãy gửi email tới [1]kingsleygithub@outlook.com[/1] kèm phiên bản ứng dụng, màn hình và các bước thao tác. Thông tin về công nghệ hỗ trợ là tùy chọn. Không gửi thông tin nhạy cảm."
   },
-  "modifiedBy": "OpenAI-Codex_policy_asia"
+  "modifiedBy": "OpenAI-Codex_policy_asia; OpenAI-Codex_Website03"
 }

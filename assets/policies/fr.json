@@ -2,7 +2,7 @@
   "locale": "fr",
   "websiteIssuesBy": "OpenAI-Codex_website_i18n",
   "messages": {
-    "p0": "Dernière mise à jour le [1]13 décembre 2026[/1]",
+    "p0": "Dernière mise à jour le [1]22 décembre 2026[/1]",
     "p1": "Politiques du site et de l’application Windows",
     "p2": "Consultez les conditions d’utilisation du site et ses règles de confidentialité et de stockage dans le navigateur, ainsi que les dispositions distinctes sur l’utilisation de l’application Windows, ses traitements de données, les droits d’auteur et l’accessibilité. Les limites actuelles du développement sont précisées.",
     "p3": "Conditions d’utilisation",
@@ -29,7 +29,7 @@
     "p24": "Enregistrement nécessaire du choix",
     "p25": "[1]shadowplayer-consent[/1] permet à ShadowPlayer de mémoriser les fonctionnalités facultatives que vous avez acceptées ou refusées.",
     "p26": "Préférences facultatives",
-    "p27": "[1]shadowplayer-locale[/1] mémorise la langue sélectionnée. [2]shadowplayer-theme[/2] mémorise l’apparence choisie pour les pages de documentation. ShadowPlayer n’utilise ces entrées que si vous autorisez les préférences.\n[3]shadowplayer-home-panel[/3] mémorise le panneau d’accueil avec votre accord pour les préférences. [4]shadowplayer-tour-position[/4] conserve uniquement la version du tour et le temps si vous choisissez séparément de mémoriser la position.",
+    "p27": "[1]shadowplayer-locale[/1] mémorise la langue sélectionnée. [2]shadowplayer-theme[/2] mémorise l’apparence choisie pour les pages de documentation. ShadowPlayer n’utilise ces entrées que si vous autorisez les préférences.\n[3]shadowplayer-home-panel[/3] mémorise le panneau d’accueil avec votre accord pour les préférences. [4]shadowplayer-tour-position[/4] peut rester après la visite précédente si vous avez choisi de sauvegarder votre position. Le nouveau lecteur vidéo ne consulte pas cette entrée et ne la modifie pas.",
     "p28": "Polices externes facultatives",
     "p29": "Google Fonts fournit les polices uniquement si vous activez cette option. Le site ne dépose aucun cookie spécifique aux polices. Votre navigateur peut mettre les fichiers téléchargés en cache selon ses règles habituelles.",
     "p30": "Analyse et marketing",
@@ -99,5 +99,5 @@
     "p94": "L’application Windows n’a fait l’objet d’aucune évaluation de conformité achevée ni certification en matière d’accessibilité. Certains écrans de développement proposent des commandes au clavier, mais la prise en charge des lecteurs d’écran, des thèmes à contraste élevé, du grossissement et des parcours entièrement au clavier n’a pas été pleinement vérifiée. L’interface statique 0.0.1 n’a pas été auditée comme application fonctionnelle.",
     "p95": "Pour signaler un obstacle à l’accessibilité ou demander un autre format, écrivez à [1]kingsleygithub@outlook.com[/1] en indiquant la version de l’application, l’écran et les étapes. Les précisions sur les technologies d’assistance sont facultatives. N’incluez pas d’informations sensibles."
   },
-  "modifiedBy": "OpenAI-Codex_policy_eu"
+  "modifiedBy": "OpenAI-Codex_policy_eu; OpenAI-Codex_Website03"
 }

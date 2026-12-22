@@ -1,7 +1,7 @@
 {
   "locale": "en",
   "messages": {
-    "p0": "Last updated [1]December 13, 2026[/1]",
+    "p0": "Last updated [1]December 22, 2026[/1]",
     "p1": "Website and Windows app policies",
     "p2": "Review website terms, privacy and browser storage alongside separate Windows app terms, data practices, copyright and accessibility. Current development limits are stated.",
     "p3": "Terms of use",
@@ -28,7 +28,7 @@
     "p24": "Required choice record",
     "p25": "[1]shadowplayer-consent[/1] lets ShadowPlayer remember which optional features you accepted or rejected.",
     "p26": "Optional preferences",
-    "p27": "[1]shadowplayer-locale[/1] remembers your selected language. [2]shadowplayer-theme[/2] remembers the appearance you choose on documentation pages. ShadowPlayer uses these entries only when you allow preferences.\n[3]shadowplayer-home-panel[/3] remembers the Home panel with your preference consent. [4]shadowplayer-tour-position[/4] stores only the tour edit and time when you separately choose to remember your position.",
+    "p27": "[1]shadowplayer-locale[/1] remembers your selected language. [2]shadowplayer-theme[/2] remembers the appearance you choose on documentation pages. ShadowPlayer uses these entries only when you allow preferences.\n[3]shadowplayer-home-panel[/3] remembers the Home panel with your preference consent. [4]shadowplayer-tour-position[/4] may remain from the previous tour if you chose to save your position. The new player does not read or write this entry.",
     "p28": "Optional external fonts",
     "p29": "Google Fonts supplies the typefaces only if enabled. The site sets no separate font cookie. Your browser may cache downloaded files under its normal cache rules.",
     "p30": "Analytics and marketing",
@@ -98,5 +98,5 @@
     "p94": "The Windows app has no completed accessibility-conformance assessment or certification. Some development screens provide keyboard controls, but support across screen readers, high-contrast themes, magnification and keyboard-only flows has not been fully verified. The 0.0.1 visual shell has not been audited as a functional application.",
     "p95": "To report an accessibility barrier or request another format, email [1]kingsleygithub@outlook.com[/1] with the app version, screen and steps. Assistive-technology details are optional. Do not include sensitive information."
   },
-  "modifiedBy": "OpenAI-Codex"
+  "modifiedBy": "OpenAI-Codex; OpenAI-Codex_Website03"
 }

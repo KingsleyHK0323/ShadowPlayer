@@ -1,0 +1,176 @@
+WEBVTT
+
+NOTE OpenAI-Codex_film44_west
+
+1
+00:00:00.120 --> 00:00:04.137
+Öffne GitHub Releases für ShadowPlayer
+und prüfe den Repository-Inhaber.
+
+2
+00:00:06.003 --> 00:00:10.960
+Prüfe den Tag v1.0.0; die Seite Latest
+verweist nur auf eine Version.
+
+3
+00:00:12.536 --> 00:00:17.598
+Wähle einen Installer:
+das x64 Setup EXE oder die MSI.
+
+4
+00:00:19.070 --> 00:00:24.840
+Gleiche den SHA-256-Eintrag ab; brich ab,
+wenn Windows warnt oder blockiert.
+
+5
+00:00:26.253 --> 00:00:32.464
+Installiere die geprüfte Datei und öffne
+ShadowPlayer 1.0.0 Public Beta.
+
+6
+00:00:33.436 --> 00:00:36.826
+Lies den Hinweis zur ersten Nutzung,
+bevor du die Hauptoberfläche öffnest.
+
+7
+00:00:39.320 --> 00:00:43.487
+Nur nach Zustimmung zu verlinkten
+Bedingungen und Datenschutz fortfahren.
+
+8
+00:00:45.853 --> 00:00:49.064
+Lass das Kästchen frei:
+Remember this decision on this device
+
+9
+00:00:49.064 --> 00:00:51.472
+Wähle bei Bedarf die Anzeigesprache.
+
+10
+00:00:53.036 --> 00:00:58.946
+Prüfe in Settings → About alle 40
+Commit-Zeichen mit dem Release.
+
+11
+00:01:00.220 --> 00:01:03.261
+Schließe private Fenster,
+bevor du Game Monitor öffnest.
+
+12
+00:01:05.453 --> 00:01:08.251
+Game Monitor kann sichtbare
+Fenstertitel anzeigen.
+
+13
+00:01:10.686 --> 00:01:15.864
+Prüfe eine Ansicht; Fenster können
+in Bildschirmbereichen überlappen.
+
+14
+00:01:17.220 --> 00:01:19.588
+Wähle Stop and revoke,
+um die Vorschau zu beenden.
+
+15
+00:01:19.748 --> 00:01:23.068
+Die Kompatibilität mit anderen Spielen
+ist nicht bestätigt.
+
+16
+00:01:24.403 --> 00:01:27.828
+Wähle in Home Try Signal Catch,
+um das Signal Catch-Feld zu öffnen.
+
+17
+00:01:30.286 --> 00:01:35.511
+In Teach: Start Teach; Ersatz abbrechen,
+wenn die Beispiele wichtig sind.
+
+18
+00:01:36.820 --> 00:01:40.210
+Nutze Pfeil links und rechts,
+um die In-App-Runde abzuschließen.
+
+19
+00:01:43.353 --> 00:01:49.146
+Bereit: mind. 12 gültige, ausgerichtete
+Datenpunkte und 2 verschiedene Aktionen.
+
+20
+00:01:50.536 --> 00:01:54.716
+Prüfe bei Bedarf die Zusatzrunde,
+bevor du das Ergänzen bestätigst.
+
+21
+00:01:56.420 --> 00:02:00.913
+Öffne Imitate und wähle Start Imitate,
+wenn das gewählte Modell bereit ist.
+
+22
+00:02:04.253 --> 00:02:07.945
+Das ausgewählte Modell läuft auf
+der integrierten Signal Catch-Leinwand.
+
+23
+00:02:10.136 --> 00:02:13.642
+Bei nicht unterstützten Vorhersagen
+stoppt die Runde, statt zu raten.
+
+24
+00:02:16.020 --> 00:02:20.884
+Wähle Stop and clear session oder drücke
+Escape, wenn die Leinwand aktiv ist.
+
+25
+00:02:23.203 --> 00:02:26.692
+Wähle in Game Monitor Stop and revoke,
+um die Vorschau zu beenden und den Zugriff
+
+26
+00:02:26.692 --> 00:02:29.484
+auf die ausgewählte Quelle zu entziehen.
+
+27
+00:02:31.036 --> 00:02:36.446
+Öffne Learning data workspace; lass
+Learning data und das Modell ausgewählt.
+
+28
+00:02:37.570 --> 00:02:41.563
+Wähle Export selected und speichere
+das ZIP unter einem neuen Namen.
+
+29
+00:02:44.103 --> 00:02:49.861
+Prüfe den Export; wähle OK oder Cancel
+halte das unverschlüsselte ZIP privat.
+
+30
+00:02:51.936 --> 00:02:56.812
+Lies nach Neustart alle Hinweise
+und wähle Load local learning ZIP.
+
+31
+00:02:58.470 --> 00:03:03.624
+Wähle OK nur, wenn keine Beispiele bleiben
+müssen; sonst wähle Cancel.
+
+32
+00:03:05.003 --> 00:03:10.309
+Prüfe geladene Zeilen und Modellstatus;
+das ZIP stellt keine Fensterfreigabe her.
+
+33
+00:03:11.536 --> 00:03:16.679
+KI ist optional; dieses Tutorial lässt sie
+unkonfiguriert und sendet keine Anfrage.
+
+34
+00:03:18.720 --> 00:03:23.909
+Prüfe den Datenschutz vor der Anbieterwahl
+und bestätige jede Anfrage selbst.
+
+35
+00:03:25.253 --> 00:03:29.293
+Schließe die App nach dem Üben
+und bewahre exportierte ZIPs lokal auf.

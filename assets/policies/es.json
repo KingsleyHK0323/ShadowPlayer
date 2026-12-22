@@ -2,7 +2,7 @@
   "locale": "es",
   "websiteIssuesBy": "OpenAI-Codex_website_i18n",
   "messages": {
-    "p0": "Última actualización el [1]13 de diciembre de 2026[/1]",
+    "p0": "Última actualización el [1]22 de diciembre de 2026[/1]",
     "p1": "Políticas del sitio web y de la aplicación para Windows",
     "p2": "Consulta las condiciones, la privacidad y el almacenamiento del sitio en el navegador, junto con las condiciones, el tratamiento de datos, los derechos de autor y la accesibilidad propios de la aplicación para Windows. Se indican las limitaciones actuales del desarrollo.",
     "p3": "Condiciones de uso",
@@ -29,7 +29,7 @@
     "p24": "Registro necesario de tu elección",
     "p25": "[1]shadowplayer-consent[/1] permite a ShadowPlayer recordar qué funciones opcionales has aceptado o rechazado.",
     "p26": "Preferencias opcionales",
-    "p27": "[1]shadowplayer-locale[/1] recuerda el idioma seleccionado. [2]shadowplayer-theme[/2] recuerda la apariencia que eliges en las páginas de documentación. ShadowPlayer solo utiliza estas entradas si autorizas las preferencias.\n[3]shadowplayer-home-panel[/3] recuerda el panel de inicio si aceptas guardar preferencias. [4]shadowplayer-tour-position[/4] guarda solo la versión del recorrido y el tiempo si eliges recordar la posición por separado.",
+    "p27": "[1]shadowplayer-locale[/1] recuerda el idioma seleccionado. [2]shadowplayer-theme[/2] recuerda la apariencia que eliges en las páginas de documentación. ShadowPlayer solo utiliza estas entradas si autorizas las preferencias.\n[3]shadowplayer-home-panel[/3] recuerda el panel de inicio si aceptas guardar preferencias. [4]shadowplayer-tour-position[/4] puede permanecer de la visita anterior si elegiste guardar tu posición. El nuevo reproductor de vídeo no lee ni escribe esta entrada.",
     "p28": "Fuentes externas opcionales",
     "p29": "Google Fonts solo proporciona las tipografías si activas esta opción. El sitio no instala ninguna cookie específica para las fuentes. Tu navegador puede almacenar en caché los archivos descargados según sus reglas habituales.",
     "p30": "Análisis y marketing",
@@ -99,5 +99,5 @@
     "p94": "La aplicación para Windows no cuenta con una evaluación de conformidad de accesibilidad terminada ni con certificación. Algunas pantallas de desarrollo ofrecen controles de teclado, pero no se ha verificado por completo la compatibilidad con lectores de pantalla, temas de alto contraste, ampliación o recorridos solo con teclado. La interfaz estática 0.0.1 no se ha auditado como aplicación funcional.",
     "p95": "Para informar de una barrera de accesibilidad o solicitar otro formato, escribe a [1]kingsleygithub@outlook.com[/1] e indica la versión de la aplicación, la pantalla y los pasos. Los detalles sobre tecnología de asistencia son opcionales. No incluyas información sensible."
   },
-  "modifiedBy": "OpenAI-Codex_policy_eu"
+  "modifiedBy": "OpenAI-Codex_policy_eu; OpenAI-Codex_Website03"
 }

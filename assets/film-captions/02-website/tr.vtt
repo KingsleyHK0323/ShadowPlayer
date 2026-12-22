@@ -1,0 +1,88 @@
+WEBVTT
+
+NOTE OpenAI-Codex_localization_architect
+
+1
+00:00:00.120 --> 00:00:04.880
+Önce ShadowPlayer'ı ve mevcut durumunu
+tanıyın.
+
+2
+00:00:06.653 --> 00:00:11.657
+Durum bölümü çalışan prototipleri
+doğrulanmamış özelliklerden ayırır.
+
+3
+00:00:13.186 --> 00:00:17.389
+Öğrenme fikrini görmek için tarayıcıda
+basit bir akışı deneyin.
+
+4
+00:00:19.720 --> 00:00:24.712
+Ana gezinme kılavuzlara, mimariye ve
+teknik kaynaklara götürür.
+
+5
+00:00:26.253 --> 00:00:30.467
+Altı App UI sayfası oyuna bağlanmadan
+çalışma alanlarını gösterir.
+
+6
+00:00:32.786 --> 00:00:36.513
+Monitor seçilen görüntüyü ve net durdurma
+sınırını gösterir.
+
+7
+00:00:38.670 --> 00:00:43.197
+Teach örnek eylemleri incelenebilir bir
+sırada düzenler.
+
+8
+00:00:44.553 --> 00:00:48.907
+Imitate oyuncunun rotasını ayrı bir örnek
+tahminle karşılaştırır.
+
+9
+00:00:50.436 --> 00:00:54.918
+AI sayfası örnek veriye dayalı inceleme
+akışını gösterir.
+
+10
+00:00:56.970 --> 00:01:01.822
+Learning Data örnek dosyalarıyla KNN
+modelinin ilişkisini açıklar.
+
+11
+00:01:03.503 --> 00:01:08.240
+Özellik sayfaları kontrolleri ayrıntılı
+kullanım kılavuzlarına bağlar.
+
+12
+00:01:09.386 --> 00:01:13.531
+Proje kılavuzu mevcut durumu, yönü ve
+kanıtları açıklar.
+
+13
+00:01:14.620 --> 00:01:19.229
+Kullanım kılavuzu belgelenmiş prototipleri
+tarayıcı demolarından ayırır.
+
+14
+00:01:20.503 --> 00:01:23.800
+Architecture mevcut host worker sağlık
+denetimi sınırını gösterir.
+
+15
+00:01:25.736 --> 00:01:30.682
+API başvurusu prototip komutlarını ve
+belgelenen sınırları listeler.
+
+16
+00:01:32.270 --> 00:01:36.588
+Windows App koşulları site koşulları ve
+gizlilik metninden ayrıdır.
+
+17
+00:01:38.803 --> 00:01:43.157
+Altbilgideki GitHub Releases bağlantısı
+paketin durumunu gösterir.

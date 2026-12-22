@@ -1,0 +1,175 @@
+WEBVTT
+
+NOTE OpenAI-Codex_film44_east_asia
+
+1
+00:00:00.120 --> 00:00:04.137
+Mở GitHub Releases của ShadowPlayer
+và kiểm tra chủ sở hữu kho mã.
+
+2
+00:00:06.003 --> 00:00:10.960
+Xác nhận thẻ v1.0.0; trang latest
+chỉ là liên kết trỏ tới.
+
+3
+00:00:12.536 --> 00:00:17.598
+Chọn một bộ cài:
+x64 Setup EXE hoặc MSI.
+
+4
+00:00:19.070 --> 00:00:24.840
+Đối chiếu mục SHA-256; hủy nếu Windows
+cảnh báo hoặc chặn tệp.
+
+5
+00:00:26.253 --> 00:00:32.464
+Cài tệp đã xác minh, rồi mở
+ShadowPlayer 1.0.0 Public Beta.
+
+6
+00:00:33.436 --> 00:00:36.826
+Đọc thông báo lần đầu
+trước khi vào giao diện chính.
+
+7
+00:00:39.320 --> 00:00:43.487
+Chỉ tiếp tục sau khi đồng ý điều khoản
+và thông báo quyền riêng tư được liên kết.
+
+8
+00:00:45.853 --> 00:00:49.064
+Để Remember this decision
+on this device ở trạng thái chưa chọn;
+
+9
+00:00:49.064 --> 00:00:51.472
+Chọn ngôn ngữ hiển thị nếu cần.
+
+10
+00:00:53.036 --> 00:00:58.946
+Trong Settings → About, đối chiếu đủ
+40 ký tự source commit với bản phát hành.
+
+11
+00:01:00.220 --> 00:01:03.261
+Đóng cửa sổ có thông tin riêng tư
+trước khi mở Game Monitor.
+
+12
+00:01:05.453 --> 00:01:08.251
+Game Monitor có thể liệt kê tiêu đề
+các cửa sổ đang hiển thị.
+
+13
+00:01:10.686 --> 00:01:15.864
+Xem khung hình đã chọn; vùng màn hình
+có thể chứa cửa sổ chồng lấp.
+
+14
+00:01:17.220 --> 00:01:19.588
+Chọn Stop and revoke để dừng xem trước.
+
+15
+00:01:19.748 --> 00:01:23.068
+Tính tương thích với trò chơi khác
+vẫn chưa được xác minh.
+
+16
+00:01:24.403 --> 00:01:27.828
+Từ Home, chọn Try Signal Catch
+để mở bàn chơi.
+
+17
+00:01:30.286 --> 00:01:35.511
+Trong Teach, chọn Start Teach;
+hủy thay thế trừ khi có thể bỏ ví dụ cũ.
+
+18
+00:01:36.820 --> 00:01:40.210
+Dùng phím mũi tên trái và phải
+để hoàn thành vòng trong ứng dụng.
+
+19
+00:01:43.353 --> 00:01:49.146
+Cần ít nhất 12 mẫu đã căn chỉnh
+hợp lệ và 2 thao tác khác nhau.
+
+20
+00:01:50.536 --> 00:01:54.716
+Khi cần, xem vòng bổ sung
+trước khi xác nhận nối thêm.
+
+21
+00:01:56.420 --> 00:02:00.913
+Mở Imitate và chọn Start Imitate
+khi mô hình đã sẵn sàng.
+
+22
+00:02:04.253 --> 00:02:07.945
+Mô hình đã chọn chạy trên bàn
+Signal Catch trong ứng dụng.
+
+23
+00:02:10.136 --> 00:02:13.642
+Dự đoán không được hỗ trợ có thể dừng vòng
+thay vì đoán.
+
+24
+00:02:16.020 --> 00:02:20.884
+Chọn Stop and clear session,
+hoặc nhấn Escape khi bàn có tiêu điểm.
+
+25
+00:02:23.203 --> 00:02:26.692
+Trong Game Monitor, chọn Stop and revoke
+để kết thúc bản xem trước
+
+26
+00:02:26.692 --> 00:02:29.484
+và thu hồi quyền truy cập nguồn đã chọn.
+
+27
+00:02:31.036 --> 00:02:36.446
+Mở Learning data workspace;
+giữ Learning data và mô hình được chọn.
+
+28
+00:02:37.570 --> 00:02:41.563
+Chọn Export selected
+và lưu ZIP bằng tên tệp mới.
+
+29
+00:02:44.103 --> 00:02:49.861
+Xem bản xuất cục bộ, chọn OK hoặc Cancel;
+giữ riêng ZIP chưa mã hóa.
+
+30
+00:02:51.936 --> 00:02:56.812
+Khởi động lại, đọc thông báo nếu có,
+rồi chọn Load local learning ZIP.
+
+31
+00:02:58.470 --> 00:03:03.624
+Chỉ chọn OK nếu không cần giữ ví dụ nào;
+nếu không, chọn Cancel.
+
+32
+00:03:05.003 --> 00:03:10.309
+Kiểm tra hàng đã tải, trạng thái mô hình;
+ZIP không khôi phục quyền cửa sổ.
+
+33
+00:03:11.536 --> 00:03:16.679
+AI tùy chọn; hướng dẫn này không cấu hình
+và không gửi yêu cầu.
+
+34
+00:03:18.720 --> 00:03:23.909
+Đọc riêng tư trước khi dùng provider;
+tự xác nhận từng yêu cầu.
+
+35
+00:03:25.253 --> 00:03:29.293
+Khi xong, đóng ứng dụng
+và giữ ZIP xuất ra tại máy.

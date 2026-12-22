@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- 2026-12-22 - Document the film-library replacement for the interactive tour, legacy-link and no-storage behavior, 18-language caption selection and downloads, and audio mastering targets. <!-- OpenAI-Codex_Website03Docs -->
+
 - 2026-12-22 - Correct the Windows installer download instructions in the tutorial. Identify it as an illustrated guide to the released `v1.0.0` Public Beta and direct users to verify the repository, fixed release tag and installer SHA-256. Refresh the production run link and QA summary. <!-- OpenAI-Codex_website01 -->
 
 - 2026-12-21 - Add a four-film library with 22 localized player strings across 18 Website languages, English captions and chapter navigation for films 01, 02 and 04. Revalidate the film manifest and chapter metadata whenever requested. Keep chapter buttons within the available player column and wrap long labels. Keep user-selected film and chapter views beneath the fixed navigation, avoiding scroll when the video already fits. A trusted card activation resumes a paused active film at its current clock, leaves a playing film untouched and replays an ended film; history and language changes do not start playback. Illustrate the released v1.0.0 Public Beta and capture homepage navigation in the Website walkthrough. Keep narrow-screen playback at 16:9 with controls that leave links unobstructed. Add a silent reduced-motion-aware Hero loop and fixed SP44 identifiers with visible Design 4 marks on films 01–04. Avoid restarting unchanged film poster requests during localized catalog renders. <!-- OpenAI-Codex_film44_docs --> <!-- OpenAI-Codex_website01 -->

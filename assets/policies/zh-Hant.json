@@ -1,7 +1,7 @@
 {
   "locale": "zh-Hant",
   "messages": {
-    "p0": "最後更新日期為 [1]2026 年 12 月 13 日[/1]",
+    "p0": "最後更新日期為 [1]2026 年 12 月 22 日[/1]",
     "p1": "網站及 Windows 應用程式政策",
     "p2": "查閱網站條款、私隱及瀏覽器儲存安排，以及獨立的 Windows 應用程式條款、資料處理、版權與無障礙資訊。現時開發限制亦會清楚說明。",
     "p3": "使用條款",
@@ -28,7 +28,7 @@
     "p24": "必要的選擇紀錄",
     "p25": "[1]shadowplayer-consent[/1] 讓 ShadowPlayer 記住你已接受或拒絕哪些選用功能。",
     "p26": "選用偏好設定",
-    "p27": "[1]shadowplayer-locale[/1] 記住你所選的語言。[2]shadowplayer-theme[/2] 記住你在文件頁面所選的外觀。只有在你允許儲存偏好後，ShadowPlayer 才會使用這些項目。\n[3]shadowplayer-home-panel[/3] 在你同意儲存偏好時記住首頁面板。 [4]shadowplayer-tour-position[/4] 僅在你另外選擇記住位置時儲存導覽版本與時間。",
+    "p27": "[1]shadowplayer-locale[/1] 記住你所選的語言。[2]shadowplayer-theme[/2] 記住你在文件頁面所選的外觀。只有在你允許儲存偏好後，ShadowPlayer 才會使用這些項目。\n[3]shadowplayer-home-panel[/3] 在你同意儲存偏好時記住首頁面板。 [4]shadowplayer-tour-position[/4] 如果你曾選擇儲存位置，它可能會從上次導覽中保留下來。新播放器不會讀取或寫入此項目。",
     "p28": "選用外部字型",
     "p29": "啟用後才會從 Google Fonts 載入字型。網站不會為字型另設 Cookie。瀏覽器可能會按一般快取規則保存下載的檔案。",
     "p30": "分析及行銷",
@@ -98,5 +98,5 @@
     "p94": "Windows 應用程式尚未完成無障礙符合度評估，亦未獲相關認證。部分開發介面提供鍵盤操作，但未有全面驗證讀屏軟件、高對比主題、放大功能及純鍵盤流程的支援。0.0.1 的視覺介面外殼亦未曾作為功能性應用程式進行無障礙審核。",
     "p95": "如需舉報無障礙障礙或要求其他格式，請電郵至[1]kingsleygithub@outlook.com[/1]，提供應用程式版本、畫面及操作步驟；輔助科技資訊屬選填。請勿附上敏感資料。"
   },
-  "modifiedBy": "OpenAI-Codex_policy_asia"
+  "modifiedBy": "OpenAI-Codex_policy_asia; OpenAI-Codex_Website03"
 }

@@ -1,0 +1,88 @@
+WEBVTT
+
+NOTE OpenAI-Codex_film44_west
+
+1
+00:00:00.120 --> 00:00:04.880
+Ein klarer Überblick zu ShadowPlayer
+und seinem aktuellen Stand.
+
+2
+00:00:06.653 --> 00:00:11.657
+Der Status trennt nutzbare Prototypen
+von noch ungeprüften Funktionen.
+
+3
+00:00:13.186 --> 00:00:17.389
+Teste einen kleinen Browser-Ablauf,
+um die Lernidee in Aktion zu sehen.
+
+4
+00:00:19.720 --> 00:00:24.712
+Die Navigation führt zu Leitfäden,
+Architektur und technischen Referenzen.
+
+5
+00:00:26.253 --> 00:00:30.467
+Die sechs App-UI-Seiten zeigen Bereiche,
+ohne ein Spiel zu verbinden.
+
+6
+00:00:32.786 --> 00:00:36.513
+Monitor zeigt die ausgewählte Ansicht
+mit einer klaren Stoppgrenze.
+
+7
+00:00:38.670 --> 00:00:43.197
+Teach ordnet Beispielaktionen zu einer
+prüfbaren Sequenz.
+
+8
+00:00:44.553 --> 00:00:48.907
+Imitate vergleicht deinen Ablauf
+mit einer getrennten Beispielvorhersage.
+
+9
+00:00:50.436 --> 00:00:54.918
+Die KI-Seite zeigt einen Prüfablauf
+mit Beispieldaten.
+
+10
+00:00:56.970 --> 00:01:01.822
+Learning Data erklärt, wie Beispieldateien
+und ein KNN-Modell zusammenhängen.
+
+11
+00:01:03.503 --> 00:01:08.240
+Jede Funktionsseite führt einzelne
+Steuerelemente zu passenden Anleitungen.
+
+12
+00:01:09.386 --> 00:01:13.531
+Der Projektleitfaden erklärt Status,
+Ziele und Belege.
+
+13
+00:01:14.620 --> 00:01:19.229
+Der Benutzerleitfaden trennt dokumentierte
+Prototypen von Browser-Demos.
+
+14
+00:01:20.503 --> 00:01:23.800
+Architecture zeigt den Umfang
+des aktuellen Host-Worker-Health-Checks.
+
+15
+00:01:25.736 --> 00:01:30.682
+Die API-Referenz listet Prototypbefehle
+und deren dokumentierte Grenzen.
+
+16
+00:01:32.270 --> 00:01:36.588
+Windows-App-Bedingungen stehen neben
+Website-Bedingungen und Datenschutz.
+
+17
+00:01:38.803 --> 00:01:43.157
+Der Footer verweist auf GitHub Releases
+für verfügbare Pakete.

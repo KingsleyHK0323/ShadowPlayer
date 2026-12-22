@@ -1,0 +1,177 @@
+WEBVTT
+
+NOTE OpenAI-Codex_localization_architect
+
+1
+00:00:00.120 --> 00:00:04.137
+Otwórz GitHub Releases ShadowPlayer i
+sprawdź właściciela repozytorium.
+
+2
+00:00:06.003 --> 00:00:10.960
+Potwierdź tag v1.0.0; strona latest to
+tylko odnośnik.
+
+3
+00:00:12.536 --> 00:00:17.598
+Wybierz jeden instalator: x64 Setup EXE
+albo MSI.
+
+4
+00:00:19.070 --> 00:00:24.840
+Porównaj SHA-256; anuluj, jeśli Windows
+ostrzega lub blokuje plik.
+
+5
+00:00:26.253 --> 00:00:32.464
+Zainstaluj sprawdzony plik, a potem otwórz
+ShadowPlayer 1.0.0 Public Beta.
+
+6
+00:00:33.436 --> 00:00:36.826
+Przeczytaj komunikat przy pierwszym użyciu
+przed przejściem do głównego interfejsu.
+
+7
+00:00:39.320 --> 00:00:43.487
+Wybierz Continue po zaakceptowaniu
+warunków i informacji o prywatności.
+
+8
+00:00:45.853 --> 00:00:49.064
+Nie zaznaczaj: Remember this decision on
+this device.
+
+9
+00:00:49.064 --> 00:00:51.472
+W razie potrzeby wybierz język
+wyświetlania.
+
+10
+00:00:53.036 --> 00:00:58.946
+W Settings → About porównaj 40 znaków
+source commit z wydaniem.
+
+11
+00:01:00.220 --> 00:01:03.261
+Zamknij prywatne okna przed otwarciem Game
+Monitor.
+
+12
+00:01:05.453 --> 00:01:08.251
+Game Monitor może wyświetlać tytuły
+widocznych okien.
+
+13
+00:01:10.686 --> 00:01:15.864
+Sprawdź widok; obszar ekranu może
+obejmować nakładające się okna.
+
+14
+00:01:17.220 --> 00:01:19.588
+Wybierz Stop and revoke, aby zakończyć
+podgląd.
+
+15
+00:01:19.748 --> 00:01:23.068
+Zgodność z innymi grami nie została
+zweryfikowana.
+
+16
+00:01:24.403 --> 00:01:27.828
+Na Home wybierz Try Signal Catch, aby
+otworzyć planszę.
+
+17
+00:01:30.286 --> 00:01:35.511
+W Teach wybierz Start Teach; jeśli trzeba
+zachować przykłady, wybierz Cancel.
+
+18
+00:01:36.820 --> 00:01:40.210
+Użyj strzałek w lewo i w prawo, aby
+ukończyć rundę w aplikacji.
+
+19
+00:01:43.353 --> 00:01:49.146
+Gotowy model potrzebuje co najmniej 12
+poprawnych próbek i 2 różnych działań.
+
+20
+00:01:50.536 --> 00:01:54.716
+W razie potrzeby sprawdź dodatkową rundę
+przed potwierdzeniem dodania.
+
+21
+00:01:56.420 --> 00:02:00.913
+Otwórz Imitate i wybierz Start Imitate,
+gdy model będzie gotowy.
+
+22
+00:02:04.253 --> 00:02:07.945
+Wybrany model działa na planszy Signal
+Catch w aplikacji.
+
+23
+00:02:10.136 --> 00:02:13.642
+Brak obsługi może zatrzymać rundę zamiast
+zgadywać.
+
+24
+00:02:16.020 --> 00:02:20.884
+Wybierz Stop and clear session lub
+naciśnij Escape, gdy plansza ma fokus.
+
+25
+00:02:23.203 --> 00:02:26.692
+W Game Monitor wybierz Stop and revoke,
+aby zakończyć podgląd.
+
+26
+00:02:26.692 --> 00:02:29.484
+i odebrać dostęp do wybranego źródła.
+
+27
+00:02:31.036 --> 00:02:36.446
+Otwórz Learning data workspace; pozostaw
+Learning data i dołączony model wybrane.
+
+28
+00:02:37.570 --> 00:02:41.563
+Wybierz Export selected i zapisz ZIP pod
+nową nazwą.
+
+29
+00:02:44.103 --> 00:02:49.861
+Sprawdź eksport; wybierz OK lub Cancel i
+zachowaj niezaszyfrowany ZIP prywatnie.
+
+30
+00:02:51.936 --> 00:02:56.812
+Po restarcie przeczytaj komunikat, potem
+wybierz Load local learning ZIP.
+
+31
+00:02:58.470 --> 00:03:03.624
+Wybierz OK tylko, gdy przykłady można
+usunąć; w przeciwnym razie Cancel.
+
+32
+00:03:05.003 --> 00:03:10.309
+Sprawdź wczytane wiersze i stan modelu;
+ZIP nie przywraca dostępu do okien.
+
+33
+00:03:11.536 --> 00:03:16.679
+AI jest opcjonalne; ten poradnik go nie
+konfiguruje ani nie wysyła żądań.
+
+34
+00:03:18.720 --> 00:03:23.909
+Przeczytaj prywatność przed konfiguracją
+dostawcy; sam potwierdzaj każde żądanie.
+
+35
+00:03:25.253 --> 00:03:29.293
+Po zakończeniu zamknij aplikację i
+zachowaj wyeksportowany ZIP lokalnie.

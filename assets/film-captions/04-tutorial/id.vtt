@@ -1,0 +1,176 @@
+WEBVTT
+
+NOTE OpenAI-Codex_localization_architect
+
+1
+00:00:00.120 --> 00:00:04.137
+Buka GitHub Releases ShadowPlayer dan
+periksa pemilik repositorinya.
+
+2
+00:00:06.003 --> 00:00:10.960
+Pastikan tag v1.0.0; halaman latest hanya
+penunjuk.
+
+3
+00:00:12.536 --> 00:00:17.598
+Pilih satu pemasang: x64 Setup EXE atau
+MSI.
+
+4
+00:00:19.070 --> 00:00:24.840
+Cocokkan SHA-256; batalkan jika Windows
+memperingatkan atau memblokir file.
+
+5
+00:00:26.253 --> 00:00:32.464
+Pasang berkas terverifikasi, lalu buka
+ShadowPlayer 1.0.0 Public Beta.
+
+6
+00:00:33.436 --> 00:00:36.826
+Baca pemberitahuan penggunaan pertama
+sebelum masuk ke antarmuka utama.
+
+7
+00:00:39.320 --> 00:00:43.487
+Setujui syarat tertaut dan pemberitahuan
+privasi; pilih Continue.
+
+8
+00:00:45.853 --> 00:00:49.064
+Jangan centang Remember this decision on
+this device.
+
+9
+00:00:49.064 --> 00:00:51.472
+Pilih bahasa tampilan bila perlu.
+
+10
+00:00:53.036 --> 00:00:58.946
+Di Settings → About, cocokkan 40 karakter
+source commit dengan rilis.
+
+11
+00:01:00.220 --> 00:01:03.261
+Tutup jendela pribadi sebelum membuka Game
+Monitor.
+
+12
+00:01:05.453 --> 00:01:08.251
+Game Monitor dapat menampilkan judul
+jendela yang terlihat.
+
+13
+00:01:10.686 --> 00:01:15.864
+Tinjau satu tampilan terpilih; area layar
+dapat mencakup jendela bertumpang tindih.
+
+14
+00:01:17.220 --> 00:01:19.588
+Pilih Stop and revoke untuk mengakhiri
+pratinjau.
+
+15
+00:01:19.748 --> 00:01:23.068
+Kompatibilitas dengan game lain belum
+diverifikasi.
+
+16
+00:01:24.403 --> 00:01:27.828
+Di Home, pilih Try Signal Catch untuk
+membuka kanvas.
+
+17
+00:01:30.286 --> 00:01:35.511
+Di Teach, pilih Start Teach; pilih Cancel
+jika contoh harus dipertahankan.
+
+18
+00:01:36.820 --> 00:01:40.210
+Gunakan panah kiri dan kanan untuk
+menyelesaikan ronde di aplikasi.
+
+19
+00:01:43.353 --> 00:01:49.146
+Model siap memerlukan sedikitnya 12 sampel
+selaras yang valid dan 2 tindakan berbeda.
+
+20
+00:01:50.536 --> 00:01:54.716
+Jika perlu, tinjau ronde tambahan sebelum
+mengonfirmasi penambahan.
+
+21
+00:01:56.420 --> 00:02:00.913
+Buka Imitate dan pilih Start Imitate
+setelah model siap.
+
+22
+00:02:04.253 --> 00:02:07.945
+Model terpilih berjalan di kanvas Signal
+Catch dalam aplikasi.
+
+23
+00:02:10.136 --> 00:02:13.642
+Prediksi yang tak didukung dapat
+menghentikan ronde, bukan menebak.
+
+24
+00:02:16.020 --> 00:02:20.884
+Pilih Stop and clear session atau tekan
+Escape saat kanvas fokus.
+
+25
+00:02:23.203 --> 00:02:26.692
+Di Game Monitor, pilih Stop and revoke
+untuk mengakhiri pratinjau.
+
+26
+00:02:26.692 --> 00:02:29.484
+dan mencabut akses ke sumber terpilih.
+
+27
+00:02:31.036 --> 00:02:36.446
+Buka Learning data workspace; biarkan
+Learning data dan modelnya dipilih.
+
+28
+00:02:37.570 --> 00:02:41.563
+Pilih Export selected dan simpan ZIP
+dengan nama baru.
+
+29
+00:02:44.103 --> 00:02:49.861
+Periksa ekspor, pilih OK atau Cancel;
+simpan ZIP tanpa enkripsi secara privat.
+
+30
+00:02:51.936 --> 00:02:56.812
+Setelah mulai ulang, baca pemberitahuan
+lalu pilih Load local learning ZIP.
+
+31
+00:02:58.470 --> 00:03:03.624
+Pilih OK hanya jika contoh tak perlu
+disimpan; jika tidak, pilih Cancel.
+
+32
+00:03:05.003 --> 00:03:10.309
+Periksa baris dan status model; ZIP tidak
+memulihkan izin jendela.
+
+33
+00:03:11.536 --> 00:03:16.679
+AI opsional; panduan ini tidak mengaturnya
+dan tidak mengirim permintaan.
+
+34
+00:03:18.720 --> 00:03:23.909
+Baca privasi sebelum mengatur penyedia;
+konfirmasi semua permintaan sendiri.
+
+35
+00:03:25.253 --> 00:03:29.293
+Setelah selesai, tutup aplikasi dan simpan
+ZIP ekspor secara lokal.

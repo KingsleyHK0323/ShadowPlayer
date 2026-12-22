@@ -2,7 +2,7 @@
   "locale": "tr",
   "websiteIssuesBy": "OpenAI-Codex_website_i18n",
   "messages": {
-    "p0": "Son güncelleme [1]13 Aralık 2026[/1]",
+    "p0": "Son güncelleme [1]22 Aralık 2026[/1]",
     "p1": "Web sitesi ve Windows uygulaması politikaları",
     "p2": "Web sitesinin kullanım koşullarını, gizlilik ve tarayıcı depolaması bilgilerini, ayrıca Windows uygulamasına özgü koşulları, veri işleme uygulamalarını, telif hakkı ve erişilebilirlik bilgilerini inceleyin. Mevcut geliştirme kısıtları belirtilmiştir.",
     "p3": "Kullanım koşulları",
@@ -29,7 +29,7 @@
     "p24": "Zorunlu seçim kaydı",
     "p25": "[1]shadowplayer-consent[/1], ShadowPlayer’ın hangi isteğe bağlı özellikleri kabul veya reddettiğinizi hatırlamasını sağlar.",
     "p26": "İsteğe bağlı tercihler",
-    "p27": "[1]shadowplayer-locale[/1] seçtiğiniz dili, [2]shadowplayer-theme[/2] ise belge sayfalarında seçtiğiniz görünümü hatırlar. ShadowPlayer bu kayıtları yalnızca tercihlerin saklanmasına izin verdiğinizde kullanır.\n[3]shadowplayer-home-panel[/3] tercih izninizle ana sayfa panelini hatırlar. [4]shadowplayer-tour-position[/4] konumu hatırlamayı ayrıca seçerseniz yalnızca tur sürümünü ve zamanı saklar.",
+    "p27": "[1]shadowplayer-locale[/1] seçtiğiniz dili, [2]shadowplayer-theme[/2] ise belge sayfalarında seçtiğiniz görünümü hatırlar. ShadowPlayer bu kayıtları yalnızca tercihlerin saklanmasına izin verdiğinizde kullanır.\n[3]shadowplayer-home-panel[/3] tercih izninizle ana sayfa panelini hatırlar. [4]shadowplayer-tour-position[/4] konumunuzu kaydetmeyi seçtiyseniz önceki turdan kalmış olabilir. Yeni video oynatıcı bu kaydı okumaz veya yazmaz.",
     "p28": "İsteğe bağlı harici yazı tipleri",
     "p29": "Google Fonts yalnızca etkinleştirildiğinde yazı tipleri sağlar. Site yazı tipleri için ayrı bir çerez oluşturmaz. Tarayıcınız indirilen dosyaları olağan kurallarına göre önbelleğe alabilir.",
     "p30": "Analiz ve pazarlama",
@@ -99,5 +99,5 @@
     "p94": "Windows uygulamasının tamamlanmış bir erişilebilirlik uygunluk değerlendirmesi veya sertifikası yoktur. Bazı geliştirme ekranlarında klavye denetimleri bulunur ancak ekran okuyucu, yüksek karşıtlık temaları, büyütme ve yalnızca klavyeyle kullanım desteği tam olarak doğrulanmamıştır. 0.0.1 görsel arayüzü işlevsel bir uygulama olarak denetlenmemiştir.",
     "p95": "Erişilebilirlik engeli bildirmek veya başka bir biçim istemek için uygulama sürümünü, ekranı ve adımları [1]kingsleygithub@outlook.com[/1] adresine iletin. Yardımcı teknoloji ayrıntıları isteğe bağlıdır. Hassas bilgi eklemeyin."
   },
-  "modifiedBy": "OpenAI-Codex_policy_global"
+  "modifiedBy": "OpenAI-Codex_policy_global; OpenAI-Codex_Website03"
 }

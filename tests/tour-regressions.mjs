@@ -1,4 +1,5 @@
 // Offline, read-only tour regression checks. Updated by OpenAI-Codex.
+// Modified by: OpenAI-Codex_Website02
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
@@ -131,8 +132,10 @@ const svgLabels = [];
 for (const scene of scenes) {
   assert.match(scene.path, /^(?:[a-z-]+\/)?[a-z-]+\.html$/);
   const html = await read(scene.path);
-  assert.equal((html.match(/assets\/tour\.js\?v=20261215-18/g) || []).length, 1, scene.path);
-  assert.equal((html.match(/assets\/tour\.css\?v=20261215-19/g) || []).length, 1, scene.path);
+  assert.doesNotMatch(html, /<(?:script|link)\b[^>]*assets\/tour\.(?:js|css)(?:[?#"' ][^>]*|["'])/i, scene.path);
+  assert.doesNotMatch(html, /\bdata-tour-start\b|\bdata-tour-dialog\b/, scene.path);
+  const entryAttribute = scene.path === "index.html" ? "data-film-jump" : "data-film-entry";
+  assert.match(html, new RegExp("\\b" + entryAttribute + "(?:\\s|=|>)"), scene.path);
   for (const selector of cameraTargets(scene)) {
     for (const token of selector.split(/\s+/)) assert.ok(hasToken(html, token), scene.path + " missing " + token);
   }
@@ -162,7 +165,8 @@ for (const locale of locales) {
   }
 }
 const home = await read("index.html");
-assert.match(home, /<button[^>]*data-tour-start[^>]*hidden[^>]*>Watch tour<\/button>/);
+assert.doesNotMatch(home, /\bdata-tour-start\b|\bdata-tour-dialog\b/);
+assert.match(home, /<a\b(?=[^>]*\bdata-film-jump\b)(?=[^>]*\bhref=["']#films["'])[^>]*>/i);
 const source = await read("assets/tour.js");
 const illustrationSource = await read("assets/tour-illustration.mjs");
 assert.doesNotMatch(illustrationSource, /\b(?:fetch|setTimeout|setInterval|requestAnimationFrame)\s*\(|\b(?:window|document)\./);

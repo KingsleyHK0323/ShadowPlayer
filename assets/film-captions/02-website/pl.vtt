@@ -1,0 +1,88 @@
+WEBVTT
+
+NOTE OpenAI-Codex_localization_architect
+
+1
+00:00:00.120 --> 00:00:04.880
+Poznaj ShadowPlayer i aktualny status
+projektu.
+
+2
+00:00:06.653 --> 00:00:11.657
+Sekcja statusu oddziela działające
+prototypy od niezweryfikowanych funkcji.
+
+3
+00:00:13.186 --> 00:00:17.389
+Wypróbuj prostą ścieżkę w przeglądarce, by
+zobaczyć naukę w działaniu.
+
+4
+00:00:19.720 --> 00:00:24.712
+Nawigacja prowadzi do przewodników,
+architektury i dokumentacji technicznej.
+
+5
+00:00:26.253 --> 00:00:30.467
+Sześć stron App UI pokazuje obszary pracy
+bez łączenia z grą.
+
+6
+00:00:32.786 --> 00:00:36.513
+Monitor pokazuje wybrany widok i jasną
+granicę zatrzymania.
+
+7
+00:00:38.670 --> 00:00:43.197
+Teach porządkuje przykładowe działania w
+sekwencję do sprawdzenia.
+
+8
+00:00:44.553 --> 00:00:48.907
+Imitate porównuje trasę gracza z osobną,
+poglądową prognozą.
+
+9
+00:00:50.436 --> 00:00:54.918
+Strona AI pokazuje proces weryfikacji na
+przykładowych danych.
+
+10
+00:00:56.970 --> 00:01:01.822
+Learning Data wyjaśnia, jak łączą się
+pliki przykładów i model KNN.
+
+11
+00:01:03.503 --> 00:01:08.240
+Strony funkcji łączą poszczególne
+kontrolki ze szczegółowymi instrukcjami.
+
+12
+00:01:09.386 --> 00:01:13.531
+Przewodnik projektu opisuje status,
+kierunek i dowody.
+
+13
+00:01:14.620 --> 00:01:19.229
+Instrukcja oddziela opisane prototypy od
+pokazów w przeglądarce.
+
+14
+00:01:20.503 --> 00:01:23.800
+Architecture pokazuje granicę kontroli
+stanu host worker.
+
+15
+00:01:25.736 --> 00:01:30.682
+Referencja API wymienia polecenia
+prototypu i ich opisane ograniczenia.
+
+16
+00:01:32.270 --> 00:01:36.588
+Warunki Windows App są oddzielone od
+warunków i prywatności witryny.
+
+17
+00:01:38.803 --> 00:01:43.157
+Link GitHub Releases w stopce wskazuje
+dostępność pakietu.

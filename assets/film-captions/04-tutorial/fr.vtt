@@ -1,0 +1,177 @@
+WEBVTT
+
+NOTE OpenAI-Codex_film44_west
+
+1
+00:00:00.120 --> 00:00:04.137
+Ouvrez GitHub Releases pour ShadowPlayer
+et vérifiez le propriétaire du dépôt.
+
+2
+00:00:06.003 --> 00:00:10.960
+Vérifiez le tag v1.0.0 ; la page Latest
+ne fait que pointer vers une version.
+
+3
+00:00:12.536 --> 00:00:17.598
+Choisissez un installateur :
+le Setup EXE x64 ou le MSI.
+
+4
+00:00:19.070 --> 00:00:24.840
+Vérifiez l'entrée SHA-256 ; annulez
+si Windows avertit ou bloque le fichier.
+
+5
+00:00:26.253 --> 00:00:32.464
+Installez le fichier vérifié, puis ouvrez
+ShadowPlayer 1.0.0 Public Beta.
+
+6
+00:00:33.436 --> 00:00:36.826
+Lisez l'avis de première utilisation
+avant d'ouvrir l'interface principale.
+
+7
+00:00:39.320 --> 00:00:43.487
+Continuez après accord aux conditions
+et à l'avis de confidentialité.
+
+8
+00:00:45.853 --> 00:00:49.064
+Laissez décoché :
+Remember this decision on this device
+
+9
+00:00:49.064 --> 00:00:51.472
+Choisissez la langue d'affichage
+si nécessaire.
+
+10
+00:00:53.036 --> 00:00:58.946
+Dans Settings → About, comparez les
+40 caractères du commit avec la version.
+
+11
+00:01:00.220 --> 00:01:03.261
+Fermez les fenêtres privées
+avant d'ouvrir Game Monitor.
+
+12
+00:01:05.453 --> 00:01:08.251
+Game Monitor peut afficher
+les titres des fenêtres visibles.
+
+13
+00:01:10.686 --> 00:01:15.864
+Examinez une vue sélectionnée ; une zone
+peut inclure des fenêtres superposées.
+
+14
+00:01:17.220 --> 00:01:19.588
+Choisissez Stop and revoke
+pour terminer l'aperçu.
+
+15
+00:01:19.748 --> 00:01:23.068
+La compatibilité avec d'autres jeux
+n'est pas vérifiée.
+
+16
+00:01:24.403 --> 00:01:27.828
+Dans Home, choisissez Try Signal Catch
+pour ouvrir la toile Signal Catch.
+
+17
+00:01:30.286 --> 00:01:35.511
+Dans Teach, choisissez Start Teach ;
+annulez si les exemples doivent rester.
+
+18
+00:01:36.820 --> 00:01:40.210
+Utilisez les flèches gauche et droite pour
+terminer une manche dans l'application.
+
+19
+00:01:43.353 --> 00:01:49.146
+Modèle prêt : 12+ échantillons valides
+et alignés, avec 2 actions distinctes.
+
+20
+00:01:50.536 --> 00:01:54.716
+Si besoin, examinez la manche
+supplémentaire avant de confirmer l'ajout.
+
+21
+00:01:56.420 --> 00:02:00.913
+Ouvrez Imitate ; choisissez Start Imitate
+quand le modèle sélectionné est prêt.
+
+22
+00:02:04.253 --> 00:02:07.945
+Le modèle sélectionné fonctionne
+sur la toile Signal Catch intégrée.
+
+23
+00:02:10.136 --> 00:02:13.642
+Une prédiction non prise en charge peut
+arrêter la manche plutôt que deviner.
+
+24
+00:02:16.020 --> 00:02:20.884
+Choisissez Stop and clear session
+ou Escape avec la toile active.
+
+25
+00:02:23.203 --> 00:02:26.692
+Dans Game Monitor, choisissez
+Stop and revoke pour terminer l'aperçu
+
+26
+00:02:26.692 --> 00:02:29.484
+et retirer l'accès à la source choisie.
+
+27
+00:02:31.036 --> 00:02:36.446
+Ouvrez Learning data workspace ; gardez
+Learning data et son modèle sélectionnés.
+
+28
+00:02:37.570 --> 00:02:41.563
+Choisissez Export selected et enregistrez
+le ZIP sous un nouveau nom.
+
+29
+00:02:44.103 --> 00:02:49.861
+Export local : OK ou Cancel ;
+gardez privé le ZIP non chiffré.
+
+30
+00:02:51.936 --> 00:02:56.812
+Après le redémarrage, lisez les avis
+puis choisissez Load local learning ZIP.
+
+31
+00:02:58.470 --> 00:03:03.624
+Choisissez OK si aucun exemple
+n'est à garder ; sinon, Cancel.
+
+32
+00:03:05.003 --> 00:03:10.309
+Vérifiez lignes et état du modèle ;
+un ZIP ne réautorise pas les fenêtres.
+
+33
+00:03:11.536 --> 00:03:16.679
+L'IA est facultative ; pas de config,
+aucune requête envoyée dans ce tutoriel.
+
+34
+00:03:18.720 --> 00:03:23.909
+Avant l'IA, lisez la confidentialité
+et confirmez chaque requête vous-même.
+
+35
+00:03:25.253 --> 00:03:29.293
+Une fois terminé, fermez l'application
+et gardez tout ZIP exporté en local.

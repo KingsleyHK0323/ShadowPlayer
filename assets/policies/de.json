@@ -2,7 +2,7 @@
   "locale": "de",
   "websiteIssuesBy": "OpenAI-Codex_website_i18n",
   "messages": {
-    "p0": "Zuletzt aktualisiert am [1]13. Dezember 2026[/1]",
+    "p0": "Zuletzt aktualisiert am [1]22. Dezember 2026[/1]",
     "p1": "Richtlinien für Website und Windows-App",
     "p2": "Hier finden Sie die Nutzungsbedingungen, Datenschutz- und Speicherhinweise der Website sowie die gesonderten Bedingungen und Angaben zu Datenverarbeitung, Urheberrecht und Barrierefreiheit der Windows-App. Die aktuellen Entwicklungsgrenzen sind angegeben.",
     "p3": "Nutzungsbedingungen",
@@ -29,7 +29,7 @@
     "p24": "Erforderliche Speicherung der Entscheidung",
     "p25": "Mit [1]shadowplayer-consent[/1] merkt sich ShadowPlayer, welche optionalen Funktionen Sie zugelassen oder abgelehnt haben.",
     "p26": "Optionale Einstellungen",
-    "p27": "[1]shadowplayer-locale[/1] speichert Ihre Sprachauswahl. [2]shadowplayer-theme[/2] speichert das gewählte Erscheinungsbild der Dokumentationsseiten. ShadowPlayer verwendet diese Einträge nur, wenn Sie das Speichern von Einstellungen erlauben.\n[3]shadowplayer-home-panel[/3] merkt sich mit Ihrer Zustimmung das Startseitenfeld. [4]shadowplayer-tour-position[/4] speichert nur die Tourfassung und Zeit, wenn Sie das Merken der Position gesondert wählen.",
+    "p27": "[1]shadowplayer-locale[/1] speichert Ihre Sprachauswahl. [2]shadowplayer-theme[/2] speichert das gewählte Erscheinungsbild der Dokumentationsseiten. ShadowPlayer verwendet diese Einträge nur, wenn Sie das Speichern von Einstellungen erlauben.\n[3]shadowplayer-home-panel[/3] merkt sich mit Ihrer Zustimmung das Startseitenfeld. [4]shadowplayer-tour-position[/4] kann aus der vorherigen Tour erhalten bleiben, wenn Sie das Speichern Ihrer Position gewählt haben. Der neue Videoplayer liest diesen Eintrag nicht und schreibt ihn nicht.",
     "p28": "Optionale externe Schriftarten",
     "p29": "Google Fonts liefert Schriftarten nur bei aktivierter Option. Die Website setzt dafür kein eigenes Cookie. Ihr Browser kann heruntergeladene Dateien nach seinen üblichen Regeln zwischenspeichern.",
     "p30": "Analyse und Marketing",
@@ -99,5 +99,5 @@
     "p94": "Für die Windows-App liegt weder eine abgeschlossene Konformitätsprüfung zur Barrierefreiheit noch eine Zertifizierung vor. Einige Entwicklungsansichten sind per Tastatur bedienbar. Die Unterstützung für Screenreader, Kontrastdesigns, Vergrößerung und reine Tastaturabläufe ist nicht vollständig geprüft. Die statische Oberfläche 0.0.1 wurde nicht als funktionsfähige Anwendung geprüft.",
     "p95": "Melden Sie Barrieren oder Wünsche nach einem anderen Format unter [1]kingsleygithub@outlook.com[/1] mit App-Version, Ansicht und Schritten. Angaben zu Hilfstechniken sind freiwillig. Senden Sie keine sensiblen Informationen."
   },
-  "modifiedBy": "OpenAI-Codex_policy_eu"
+  "modifiedBy": "OpenAI-Codex_policy_eu; OpenAI-Codex_Website03"
 }

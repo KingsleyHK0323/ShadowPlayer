@@ -1,0 +1,62 @@
+WEBVTT
+
+NOTE OpenAI-Codex_localization_architect
+
+1
+00:00:00.120 --> 00:00:03.672
+Warto uczyć ruchu, który trudno powtórzyć
+ręcznie.
+
+2
+00:00:07.303 --> 00:00:11.030
+Pokaz zamienia ruch w przykład do oceny.
+
+3
+00:00:14.486 --> 00:00:18.027
+ShadowPlayer opiera się na Twoich
+przykładach i wyborach.
+
+4
+00:00:21.670 --> 00:00:26.186
+Signal Catch to wbudowane miejsce na
+pierwsze kroki.
+
+5
+00:00:28.853 --> 00:00:32.731
+Teach zapisuje sekwencję działań do
+sprawdzenia przed użyciem.
+
+6
+00:00:36.036 --> 00:00:39.577
+Model lokalny uczy się z zatwierdzonych
+przykładów.
+
+7
+00:00:43.220 --> 00:00:47.422
+Imitate sprawdza wzorzec w rundzie Signal
+Catch.
+
+8
+00:00:50.403 --> 00:00:53.932
+AI może opcjonalnie zaproponować etykietę
+do sprawdzenia.
+
+9
+00:00:57.586 --> 00:01:00.407
+To Ty decydujesz, co przyjąć, a co
+zostawić nieznane.
+
+10
+00:01:04.770 --> 00:01:08.311
+W Learning data sprawdzisz przykłady i
+wyeksportujesz model.
+
+11
+00:01:11.953 --> 00:01:16.585
+Strona opisuje projekt; aplikacja Windows
+prowadzi lokalne ćwiczenia.
+
+12
+00:01:19.136 --> 00:01:23.548
+Zacznij od przewodnika, potem naucz
+jednego ruchu Signal Catch.

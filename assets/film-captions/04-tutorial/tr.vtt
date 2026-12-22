@@ -1,0 +1,176 @@
+WEBVTT
+
+NOTE OpenAI-Codex_localization_architect
+
+1
+00:00:00.120 --> 00:00:04.137
+ShadowPlayer için GitHub Releases'ı açıp
+depo sahibini kontrol edin.
+
+2
+00:00:06.003 --> 00:00:10.960
+v1.0.0 etiketini doğrulayın; latest
+yalnızca yönlendirme bağlantısıdır.
+
+3
+00:00:12.536 --> 00:00:17.598
+Tek bir yükleyici seçin: x64 Setup EXE
+veya MSI.
+
+4
+00:00:19.070 --> 00:00:24.840
+SHA-256 değerini karşılaştırın; Windows
+uyarır veya engellerse iptal edin.
+
+5
+00:00:26.253 --> 00:00:32.464
+Doğrulanmış dosyayı yükleyip ShadowPlayer
+1.0.0 Public Beta'yı açın.
+
+6
+00:00:33.436 --> 00:00:36.826
+Ana arayüze geçmeden önce ilk kullanım
+bildirimini okuyun.
+
+7
+00:00:39.320 --> 00:00:43.487
+Bağlantılı şartlar ve gizlilik bildirimini
+kabul edip Continue'a basın.
+
+8
+00:00:45.853 --> 00:00:49.064
+Remember this decision on this device
+seçeneğini işaretlemeyin.
+
+9
+00:00:49.064 --> 00:00:51.472
+Gerekirse görüntüleme dilini seçin.
+
+10
+00:00:53.036 --> 00:00:58.946
+Settings → About bölümünde 40 source
+commit karakterini sürümle karşılaştırın.
+
+11
+00:01:00.220 --> 00:01:03.261
+Game Monitor'ı açmadan önce özel
+pencereleri kapatın.
+
+12
+00:01:05.453 --> 00:01:08.251
+Game Monitor görünür pencere başlıklarını
+gösterebilir.
+
+13
+00:01:10.686 --> 00:01:15.864
+Seçili görünümü inceleyin; ekran bölgesi
+örtüşen pencereleri içerebilir.
+
+14
+00:01:17.220 --> 00:01:19.588
+Önizlemeyi bitirmek için Stop and revoke'u
+seçin.
+
+15
+00:01:19.748 --> 00:01:23.068
+Diğer oyunlarla uyumluluk
+doğrulanmamıştır.
+
+16
+00:01:24.403 --> 00:01:27.828
+Oyun alanını açmak için Home'da Try Signal
+Catch'i seçin.
+
+17
+00:01:30.286 --> 00:01:35.511
+Teach'te Start Teach'i seçin; örnekleri
+korumak için Cancel'ı seçin.
+
+18
+00:01:36.820 --> 00:01:40.210
+Uygulama içi turu bitirmek için sol ve sağ
+okları kullanın.
+
+19
+00:01:43.353 --> 00:01:49.146
+Hazır model için en az 12 geçerli eşleşmiş
+örnek ve 2 farklı eylem gerekir.
+
+20
+00:01:50.536 --> 00:01:54.716
+Gerekirse eklemeyi onaylamadan önce ek
+turu gözden geçirin.
+
+21
+00:01:56.420 --> 00:02:00.913
+Model hazır olduğunda Imitate'ı açıp Start
+Imitate'ı seçin.
+
+22
+00:02:04.253 --> 00:02:07.945
+Seçilen model uygulama içindeki Signal
+Catch kanvasında çalışır.
+
+23
+00:02:10.136 --> 00:02:13.642
+Desteklenmeyen tahminler turu
+durdurabilir; model tahmin yürütmez.
+
+24
+00:02:16.020 --> 00:02:20.884
+Stop and clear session'ı seçin veya kanvas
+odaktayken Escape'e basın.
+
+25
+00:02:23.203 --> 00:02:26.692
+Önizlemeyi bitirmek için Game Monitor'da
+Stop and revoke'u seçin.
+
+26
+00:02:26.692 --> 00:02:29.484
+ve seçilen kaynağa erişimi kaldırın.
+
+27
+00:02:31.036 --> 00:02:36.446
+Learning data workspace'i açın; Learning
+data ve modelini seçili bırakın.
+
+28
+00:02:37.570 --> 00:02:41.563
+Export selected'ı seçin ve ZIP'i yeni bir
+adla kaydedin.
+
+29
+00:02:44.103 --> 00:02:49.861
+Dışa aktarımı inceleyin; OK ya da Cancel
+seçin, şifresiz ZIP'i özel tutun.
+
+30
+00:02:51.936 --> 00:02:56.812
+Yeniden başlatınca bildirimi okuyun,
+ardından Load local learning ZIP'i seçin.
+
+31
+00:02:58.470 --> 00:03:03.624
+Örnekleri tutmanız gerekmiyorsa OK'ı,
+yoksa Cancel'ı seçin.
+
+32
+00:03:05.003 --> 00:03:10.309
+Satırları ve model durumunu kontrol edin;
+ZIP pencere iznini geri yüklemez.
+
+33
+00:03:11.536 --> 00:03:16.679
+AI isteğe bağlıdır; bu anlatımda
+yapılandırılmaz ve istek gönderilmez.
+
+34
+00:03:18.720 --> 00:03:23.909
+Sağlayıcıyı ayarlamadan önce gizliliği
+inceleyin; her isteği kendiniz onaylayın.
+
+35
+00:03:25.253 --> 00:03:29.293
+Bitirince uygulamayı kapatın ve dışa
+aktarılan ZIP'i yerel tutun.

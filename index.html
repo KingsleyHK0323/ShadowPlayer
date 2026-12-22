@@ -83,9 +83,7 @@
 <meta name="twitter:image:alt" content="ShadowPlayer social preview image">
 <script type="application/ld+json" id="shadowplayer-seo">{"@context":"https://schema.org","@graph":[{"@type":"WebSite","@id":"https://kingsleyhk0323.github.io/ShadowPlayer/#website","name":"ShadowPlayer","url":"https://kingsleyhk0323.github.io/ShadowPlayer/","inLanguage":"en"},{"@type":"WebPage","@id":"https://kingsleyhk0323.github.io/ShadowPlayer/","url":"https://kingsleyhk0323.github.io/ShadowPlayer/","name":"ShadowPlayer: Player-Led Gameplay Learning & AI","description":"Explore ShadowPlayer’s goal of learning from player demonstrations with optional AI. Prototypes remain early, with no verified app, live model, or game support.","inLanguage":"en","isPartOf":{"@id":"https://kingsleyhk0323.github.io/ShadowPlayer/#website"}}]}</script>
 <!-- Modified by: OpenAI-Codex -->
-  <link rel="stylesheet" href="assets/tour.css?v=20261215-19">
-  <link rel="stylesheet" href="assets/films.css?v=20261222-1"> <!-- OpenAI-Codex_website01 -->
-  <script type="module" src="assets/tour.js?v=20261215-18"></script> <!-- OpenAI-Codex -->
+  <link rel="stylesheet" href="assets/films.css?v=film44-gain12"> <!-- OpenAI-Codex_website01 -->
 </head>
 <body data-locale-flow>
   <!-- Page plan: software; candy-on-black palette with cyan signal accents; Chivo and Chivo Mono; statement hero; model-goal hub and host-worker sync diagrams. -->
@@ -125,7 +123,6 @@
             <p data-seo-summary class="hero__lead">ShadowPlayer explores player-led gameplay learning with optional AI assistance. Prototypes are available, but no complete application, live model, or game compatibility has been verified.</p>
             <div class="btn-row">
               <a class="btn btn--primary" href="#route-demo">Train your shadow</a>
-              <button type="button" class="tour-entry" data-tour-start hidden>Watch tour</button>
               <a class="btn btn--secondary" href="#films" data-film-jump><span data-film-copy="sectionTitle">Watch films</span></a>
             </div>
           </div>
@@ -177,7 +174,7 @@
           <header class="film-player-heading">
             <div>
               <h3 id="film-player-title" data-film-player-title>Film player</h3>
-              <p data-film-language-note data-film-copy="englishAudioCaptions">Audio and captions: English.</p>
+              <p data-film-language-note data-film-copy="englishAudioCaptions">English audio. Subtitles in 18 languages.</p>
             </div>
             <button class="btn btn--secondary film-close" type="button" data-film-close aria-label="Close player"><span data-film-copy="closePlayer">Close player</span></button>
           </header>
@@ -197,13 +194,36 @@
                 <option value="2">2×</option>
               </select>
             </label>
+            <label class="film-caption-label">
+              <span data-film-copy="captionLanguage">Subtitle language</span>
+              <select data-film-caption-language aria-label="Subtitle language">
+                <option value="en" lang="en">English</option>
+                <option value="zh-Hant" lang="zh-Hant">繁體中文</option>
+                <option value="zh-Hans" lang="zh-Hans">简体中文</option>
+                <option value="ja" lang="ja">日本語</option>
+                <option value="ko" lang="ko">한국어</option>
+                <option value="fr" lang="fr">Français</option>
+                <option value="de" lang="de">Deutsch</option>
+                <option value="es" lang="es">Español</option>
+                <option value="pt-BR" lang="pt-BR">Português (Brasil)</option>
+                <option value="it" lang="it">Italiano</option>
+                <option value="ru" lang="ru">Русский</option>
+                <option value="pl" lang="pl">Polski</option>
+                <option value="tr" lang="tr">Türkçe</option>
+                <option value="ar" lang="ar">العربية</option>
+                <option value="hi" lang="hi">हिन्दी</option>
+                <option value="id" lang="id">Bahasa Indonesia</option>
+                <option value="th" lang="th">ไทย</option>
+                <option value="vi" lang="vi">Tiếng Việt</option>
+              </select>
+            </label>
             <div class="film-chapter-area" data-film-chapter-area hidden>
               <h4 id="film-chapters-title" data-film-copy="chaptersLabel">Chapters</h4>
               <div class="film-chapters" data-film-chapters aria-labelledby="film-chapters-title"></div>
             </div>
             <div class="film-downloads" data-film-downloads hidden>
               <a class="btn btn--secondary" data-film-download="mp4" download><span data-film-copy="downloadMp4">Download MP4</span></a>
-              <a class="btn btn--secondary" data-film-download="vtt" download><span data-film-copy="downloadCaptions">Download English captions</span></a>
+              <a class="btn btn--secondary" data-film-download="vtt" download><span data-film-copy="downloadCaptions">Download subtitles</span></a>
             </div>
           </div>
         </div>
@@ -397,6 +417,6 @@
   </footer>
 
   <script type="module" src="assets/i18n-boot.js?v=20261215-qa-2"></script>
-  <script type="module" src="assets/films.mjs?v=20261222-5"></script> <!-- OpenAI-Codex_website01 -->
+  <script type="module" src="assets/films.mjs?v=film44-gain12"></script> <!-- OpenAI-Codex_website01 -->
 </body>
 </html>
