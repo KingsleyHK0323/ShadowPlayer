@@ -889,27 +889,44 @@ class InputDeviceTests(unittest.TestCase):
         self.assertEqual(session.last_control_values, ())
         self.assertEqual(session.consume_teach_pointer_release_values(), ())
 
-        session.receive_pointer(
-            devices.PointerInput("touch", 10, 240, 80, True, phase="down")
-        )
-        session.receive_pointer(
-            devices.PointerInput("touch", 10, 240, 80, False, phase="up")
-        )
-        self.assertEqual(session.last_control_values, ((devices.SOURCE_TOUCHSCREEN, 0.0),))
-        self.assertIsNone(session.poll(focused=False))
+        with patch.object(devices.time, "monotonic", return_value=4.0):
+            session.receive_pointer(
+                devices.PointerInput("touch", 10, 240, 80, True, phase="down")
+            )
+            self.assertEqual(
+                session.last_control_values,
+                ((devices.SOURCE_TOUCHSCREEN, 0.0),),
+            )
+            session.receive_pointer(
+                devices.PointerInput("touch", 10, 240, 80, False, phase="up")
+            )
+            self.assertEqual(session.last_control_values, ())
+            self.assertEqual(session.last_control_sources, frozenset())
+            self.assertIsNone(session.poll(focused=False))
+            self.assertEqual(session.consume_teach_pointer_release_values(), ())
         self.assertEqual(session.last_control_values, ())
         self.assertEqual(session.consume_teach_pointer_release_values(), ())
 
         session.configure({devices.SOURCE_STYLUS})
         session.poll(focused=True, paddle_x=240, canvas_width=480)
-        session.receive_pointer(
-            devices.PointerInput("pen", 11, 240, 80, True, phase="down")
-        )
-        session.receive_pointer(
-            devices.PointerInput("pen", 11, 240, 80, False, phase="up")
-        )
-        self.assertEqual(session.last_control_values, ((devices.SOURCE_STYLUS, 0.0),))
-        session.configure({devices.SOURCE_STYLUS})
+        with patch.object(devices.time, "monotonic", return_value=5.0):
+            session.receive_pointer(
+                devices.PointerInput("pen", 11, 240, 80, True, phase="down")
+            )
+            self.assertEqual(
+                session.last_control_values,
+                ((devices.SOURCE_STYLUS, 0.0),),
+            )
+            session.receive_pointer(
+                devices.PointerInput("pen", 11, 240, 80, False, phase="up")
+            )
+            self.assertEqual(session.last_control_values, ())
+            self.assertEqual(session.last_control_sources, frozenset())
+            session.configure({devices.SOURCE_STYLUS})
+            session.poll(focused=True, paddle_x=240, canvas_width=480)
+            self.assertEqual(
+                session.consume_teach_pointer_release_values(5.0), (),
+            )
         self.assertEqual(session.last_control_values, ())
         self.assertEqual(session.consume_teach_pointer_release_values(), ())
 
