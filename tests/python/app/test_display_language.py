@@ -414,6 +414,41 @@ class DisplayLanguageCoreTests(unittest.TestCase):
                                         language.text(english.format(strength), code),
                                         expected_text.format(strength),
                                     )
+    def test_preview_click_strings_are_registered_and_switch_all_languages(self):
+        from shadowplayer_worker.app.locale_teaching import MESSAGES as teaching_messages
+
+        expected = {
+            "Record next preview click": (
+                "Record next preview click", "記錄下次預覽點擊", "紀錄下次預覽點擊", "记录下次预览点击",
+            ),
+            "Cancel preview click": (
+                "Cancel preview click", "取消預覽點擊", "取消預覽點擊", "取消预览点击",
+            ),
+            "Click once inside the teaching box. Left −100%, center 0%, right +100%. Only strength is saved.": (
+                "Click once inside the teaching box. Left −100%, center 0%, right +100%. Only strength is saved.",
+                "請在教學方框內點擊一次。左側 −100%、中央 0%、右側 +100%。只會儲存力度。",
+                "請在教學方框內點擊一次。左側 −100%、中央 0%、右側 +100%。只會儲存力度。",
+                "请在教学框内点击一次。左侧 −100%、中央 0%、右侧 +100%。只保存力度。",
+            ),
+            "Click not recorded. Use a fresh frame and click once inside the teaching box.": (
+                "Click not recorded. Use a fresh frame and click once inside the teaching box.",
+                "沒有記錄這次點擊。請使用新影格，並在教學方框內點擊一次。",
+                "沒有紀錄這次點擊。請使用新影格，並在教學方框內點擊一次。",
+                "未记录这次点击。请使用新帧，并在教学框内点击一次。",
+            ),
+        }
+        codes = (("en-GB", 0), ("en-US", None), ("zh-HK", 1), ("zh-TW", 2), ("zh-CN", 3))
+        for code, _ in codes:
+            language.select(code)
+            self.assertEqual(language.current(), code)
+            for english, translations in expected.items():
+                with self.subTest(language=code, message=english):
+                    self.assertEqual(teaching_messages[english], translations)
+                    self.assertEqual(language.MESSAGES[english], translations)
+                    expected_text = english if code == "en-US" else translations[dict(codes)[code]]
+                    self.assertEqual(language.text(english), expected_text)
+                    self.assertEqual(language.text(english, code), expected_text)
+
     def _placeholder_signature(self, value):
         fields = []
         for _, name, format_spec, conversion in Formatter().parse(value):

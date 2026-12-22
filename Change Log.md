@@ -1,5 +1,13 @@
 # Change Log
 
+## Unreleased — Mouse strength preview click and v1.0.0 release identification
+
+- Add a one-shot preview click for Mouse teaching. A single in-box click maps its horizontal position to integer strength from -100% to +100%. A drag or frame change records nothing.
+- Show the preview-click prompt in the five existing display languages. Hosted acceptance remains pending.
+- Clarify v1.0.0 identity checks for the repository, exact tag, source commit, installer filename and full SHA-256. Explain the editable Release title and require matching values across the Release body, SHA256SUMS.txt, the GitHub asset digest and downloaded file.
+- Block digit-strip confirmation, reading and comparison while any coordinate differs from the applied region. Clear the current reading and prior comparison, require a new read after restoring coordinates, and require new samples after a region or mask change.
+<!-- Signature: OpenAI-Codex_SourceCode01 -->
+
 ## 2026-12-22 — Game Monitor mouse strength examples (#35)
 
 - Add a **Mouse strength (%)** scale and **Record strength** confirmation for whole-number values from -100 to +100. Record the chosen value on the authorized frame current at the click. Zero is an explicit stop action. **No action** means no action label was recorded.

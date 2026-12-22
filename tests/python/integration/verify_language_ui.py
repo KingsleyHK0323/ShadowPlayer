@@ -682,6 +682,39 @@ def _monitor_data_entry(root, language, code: str, state) -> None:
     record_button = _one_button(root, record_label, "DATA", "RECORD_BUTTON_NOT_UNIQUE")
     _check(str(record_button.cget("state")) == "disabled",
            "CONSENT", "VISUAL_RECORD_ENABLED_WITHOUT_CONSENT")
+    preview_click_labels = {
+        "en-GB": "Record next preview click",
+        "en-US": "Record next preview click",
+        "zh-HK": "記錄下次預覽點擊",
+        "zh-TW": "紀錄下次預覽點擊",
+        "zh-CN": "记录下次预览点击",
+    }
+    expected_preview_click_hints = {
+        "en-GB": "Click once inside the teaching box. Left −100%, center 0%, right +100%. Only strength is saved.",
+        "en-US": "Click once inside the teaching box. Left −100%, center 0%, right +100%. Only strength is saved.",
+        "zh-HK": "請在教學方框內點擊一次。左側 −100%、中央 0%、右側 +100%。只會儲存力度。",
+        "zh-TW": "請在教學方框內點擊一次。左側 −100%、中央 0%、右側 +100%。只會儲存力度。",
+        "zh-CN": "请在教学框内点击一次。左侧 −100%、中央 0%、右侧 +100%。只保存力度。",
+    }
+    preview_click_buttons = [
+        widget for widget in _widgets(root)
+        if widget.winfo_class() == "TButton"
+        and widget.winfo_ismapped() == 1
+        and _displayed_widget_text(root, widget) == preview_click_labels[code]
+    ]
+    _check(len(preview_click_buttons) == 1,
+           "MONITOR", "PREVIEW_CLICK_BUTTON_NOT_UNIQUE")
+    preview_click_button = preview_click_buttons[0]
+    _check(str(preview_click_button.cget("state")) == "disabled",
+           "CONSENT", "PREVIEW_CLICK_BUTTON_ENABLED_WITHOUT_CONSENT")
+    preview_click_hint_matches = [
+        widget for widget in _widgets(root)
+        if widget.winfo_class() == "TLabel"
+        and widget.winfo_ismapped() == 1
+        and _displayed_widget_text(root, widget) == expected_preview_click_hints[code]
+    ]
+    _check(len(preview_click_hint_matches) == 1,
+           "MONITOR", "PREVIEW_CLICK_HINT_NOT_UNIQUE")
     candidates = [
         widget for widget in _widgets(root)
         if widget.winfo_class() == "TEntry"
@@ -1247,3 +1280,4 @@ def _run() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(_run())
+# OpenAI-Codex_SourceCode04

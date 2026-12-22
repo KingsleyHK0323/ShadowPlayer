@@ -8,7 +8,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
 from PIL import Image, ImageDraw
 from shadowplayer_worker.teaching.visual_teaching_runtime import (
     VisualTeachingFrameLedger, VisualTeachingProject, format_visual_prediction,
-    resolve_visual_action,
+    preview_click_strength, resolve_visual_action,
 )
 
 _MISSING_MOUSE_ACTION = object()
@@ -764,6 +764,100 @@ class VisualTeachingRuntimeTests(unittest.TestCase):
                 now_ms=1013,
             )
         self.assertEqual(len(project.examples), 1)
+
+
+class PreviewClickStrengthTests(unittest.TestCase):
+    def test_odd_width_maps_left_center_and_right_symmetrically(self):
+        frame_size = (80, 60)
+        displayed_size = (5, 3)
+        bounds = (0, 0, 80, 60)
+        self.assertEqual(preview_click_strength((0, 1), displayed_size, frame_size, bounds), -100)
+        self.assertEqual(preview_click_strength((2, 1), displayed_size, frame_size, bounds), 0)
+        self.assertEqual(preview_click_strength((4, 1), displayed_size, frame_size, bounds), 100)
+
+    def test_even_width_maps_both_middle_pixels_to_zero_and_rounds_symmetrically(self):
+        frame_size = (80, 60)
+        displayed_size = (8, 4)
+        bounds = (0, 0, 80, 60)
+        values = tuple(
+            preview_click_strength((x, 2), displayed_size, frame_size, bounds)
+            for x in range(8)
+        )
+        self.assertEqual(values, (-100, -67, -33, 0, 0, 33, 67, 100))
+
+    def test_nonintegral_projection_accepts_only_complete_display_pixels(self):
+        frame_size = (101, 65)
+        displayed_size = (10, 6)
+        bounds = (21, 11, 81, 55)
+        self.assertEqual(preview_click_strength((3, 2), displayed_size, frame_size, bounds), -100)
+        self.assertEqual(preview_click_strength((7, 4), displayed_size, frame_size, bounds), 100)
+        for point in ((2, 2), (5, 1), (8, 4), (5, 5)):
+            with self.subTest(point=point):
+                with self.assertRaises(ValueError):
+                    preview_click_strength(point, displayed_size, frame_size, bounds)
+
+    def test_adjacent_mask_is_allowed_and_positive_intersection_is_refused(self):
+        frame_size = (80, 60)
+        displayed_size = frame_size
+        bounds = (16, 16, 48, 32)
+        adjacent = ((48, 16, 64, 32),)
+        self.assertEqual(
+            preview_click_strength((16, 16), displayed_size, frame_size, bounds, masks=adjacent),
+            -100,
+        )
+        with self.assertRaises(ValueError):
+            preview_click_strength(
+                (16, 16), displayed_size, frame_size, bounds,
+                masks=((47, 16, 48, 32),),
+            )
+
+    def test_small_projected_region_or_height_is_refused(self):
+        with self.assertRaises(ValueError):
+            preview_click_strength((0, 20), (2, 60), (80, 60), (0, 0, 80, 60))
+        with self.assertRaises(ValueError):
+            preview_click_strength((4, 0), (8, 1), (80, 60), (0, 1, 80, 17))
+
+    def test_inclusive_and_exclusive_projected_edges(self):
+        frame_size = (64, 48)
+        displayed_size = frame_size
+        bounds = (8, 8, 40, 32)
+        self.assertEqual(preview_click_strength((8, 8), displayed_size, frame_size, bounds), -100)
+        self.assertEqual(preview_click_strength((39, 31), displayed_size, frame_size, bounds), 100)
+        for point in ((7, 8), (40, 8), (8, 7), (8, 32), (-1, 8), (64, 8)):
+            with self.subTest(point=point):
+                with self.assertRaises(ValueError):
+                    preview_click_strength(point, displayed_size, frame_size, bounds)
+
+    def test_noncentral_pixels_keep_minimum_signed_strength(self):
+        frame_size = (202, 16)
+        bounds = (0, 0, 202, 16)
+        self.assertEqual(preview_click_strength((99, 8), frame_size, frame_size, bounds), -1)
+        self.assertEqual(preview_click_strength((100, 8), frame_size, frame_size, bounds), 0)
+        self.assertEqual(preview_click_strength((101, 8), frame_size, frame_size, bounds), 0)
+        self.assertEqual(preview_click_strength((102, 8), frame_size, frame_size, bounds), 1)
+
+    def test_invalid_types_and_integer_limits_raise_value_error(self):
+        frame_size = (80, 60)
+        bounds = (0, 0, 80, 60)
+        invalid_calls = (
+            ((True, 0), (5, 3), frame_size, bounds, ()),
+            ((0.0, 0), (5, 3), frame_size, bounds, ()),
+            ((0, 0), (True, 3), frame_size, bounds, ()),
+            ((0, 0), (5, 3.0), frame_size, bounds, ()),
+            ((0, 0), (5, 3), (True, 60), bounds, ()),
+            ((0, 0), (5, 3), (8193, 60), bounds, ()),
+            ((0, 0), (8193, 1), frame_size, bounds, ()),
+            ((0, 0), (8192, 8192), frame_size, bounds, ()),
+            ((0, 0), (5, 3), frame_size, (0, 0, True, 60), ()),
+            ((0, 0), (5, 3), frame_size, (-1, 0, 80, 60), ()),
+            ((0, 0), (5, 3), frame_size, bounds, ((80, 0, 81, 1),)),
+            ((0, 0), (5, 3), frame_size, bounds, ((0, 0, 1, True),)),
+            ((0, 0), (5, 3), frame_size, bounds, ((0, 0, 1, 1),) * 65),
+        )
+        for point, display, frame, region, masks in invalid_calls:
+            with self.subTest(point=point, display=display, frame=frame, region=region):
+                with self.assertRaises(ValueError):
+                    preview_click_strength(point, display, frame, region, masks=masks)
 
 
 if __name__ == "__main__":

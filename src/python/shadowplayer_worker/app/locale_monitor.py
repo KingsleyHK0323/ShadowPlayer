@@ -1586,5 +1586,11 @@ MESSAGES: dict[str, tuple[str, str, str, str]] = {
         "數字列操作未獲接受。",
         "数字带操作未获接受。",
     ),
+    "Coordinates changed. Apply the region before confirming, reading or comparing digits.": (
+        "Coordinates changed. Apply the region before confirming, reading or comparing digits.",
+        "座標已變更。確認樣本、讀取數字或比較數值前，請先套用區域。",
+        "座標已變更。確認樣本、讀取數字或比較數值前，請先套用區域。",
+        "坐标已更改。确认样本、读取数字或比较数值前，请先应用区域。",
+    ),
 }
 # OpenAI-Codex_Source_Code_04

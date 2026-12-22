@@ -404,6 +404,7 @@ class ScopeTests(unittest.TestCase):
     digit_strip_selection_mode = False
     digit_strip_selection_snapshot = None
     digit_strip_panel = None
+    visual_mouse_click_binding = None
     photo = FakePhoto()
     canvas = FakeCanvas()
     status = FakeStatus()
@@ -6642,6 +6643,7 @@ class DigitStripCallbackTests(unittest.TestCase):
     digit_strip_selection_mode = False
     digit_strip_selection_snapshot = None
     region_selection_token = None
+    visual_mouse_click_binding = None
     start = None
     crop_mode = False
     mask_mode = False
@@ -7564,6 +7566,7 @@ class BarMeasurementCallbackSafetyTests(unittest.TestCase):
         declarations = "\n".join(f"    {name} = None" for name in nonlocals)
         factory_body = """\
     frame = image_holder[0]
+    visual_mouse_click_binding = None
     start = None
     crop_mode = False
     source_rect = None
@@ -8729,13 +8732,15 @@ class ReviewProvenanceCallbackTests(unittest.TestCase):
         ns = dict(numeric_selection_epoch=epoch, preview_lock=nullcontext(), target=object(),
                   preview_poll_loop=SimpleNamespace(cancel=Mock()), discard_preview_results=Mock(),
                   live_badge=SimpleNamespace(set=Mock()), update_monitor_buttons=Mock(),
-                  clear_frame_search=Mock())
+                  clear_frame_search=Mock(), cancel_visual_mouse_click=Mock())
         exec(compile(wrapper, "<synthetic pause>", "exec"), ns)
         stop = ns["factory"]()
         stop(paused=True)
+        ns["cancel_visual_mouse_click"].assert_called_once_with()
         self.assertEqual(epoch[0], 1)
         ns["clear_frame_search"].assert_not_called()
         stop()
+        self.assertEqual(ns["cancel_visual_mouse_click"].call_count, 2)
         self.assertEqual(epoch[0], 2)
         ns["clear_frame_search"].assert_called_once_with(
             "Monitoring stopped. Search results were cleared."
@@ -9301,6 +9306,9 @@ class VisualKeyboardInputCallbackTests(unittest.TestCase):
             visual_mouse_strength_var=strength_var,
             visual_mouse_strength_scale=FakeButton(),
             visual_mouse_strength_button=FakeButton(),
+            visual_mouse_click_binding=None,
+            visual_mouse_click_button=None,
+            cancel_visual_mouse_click=Mock(),
             visual_project_status=Mock(), visual_region_status=Mock(), status=Mock(),
             visual_controller_session=None,
             _visual_enabled_sources=lambda: frozenset(("keyboard",)),

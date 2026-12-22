@@ -1,5 +1,7 @@
 """Local masked-image teaching project orchestration. OpenAI-Codex."""
 
+# Signature: OpenAI-Codex_SourceCode03
+
 from __future__ import annotations
 
 from math import isfinite
@@ -132,6 +134,73 @@ def resolve_visual_action(source, selected_sources, active_actions):
             or not isfinite(float(action)) or not -1.0 <= float(action) <= 1.0):
         raise ValueError("The selected visual action is invalid")
     return float(action), source
+
+
+def preview_click_strength(point, displayed_size, frame_size, bounds, *, masks=()) -> int:
+    """Map one in-preview click to signed strength inside a fully visible, unmasked region."""
+    if (type(point) not in (tuple, list) or len(point) != 2
+            or any(type(value) is not int for value in point)):
+        raise ValueError("Preview point must contain two integer pixel coordinates")
+    if (type(displayed_size) not in (tuple, list) or len(displayed_size) != 2
+            or any(type(value) is not int for value in displayed_size)):
+        raise ValueError("Displayed dimensions must be two positive integers")
+    if (type(frame_size) not in (tuple, list) or len(frame_size) != 2
+            or any(type(value) is not int for value in frame_size)):
+        raise ValueError("Frame dimensions must be two positive integers")
+    if (type(bounds) not in (tuple, list) or len(bounds) != 4
+            or any(type(value) is not int for value in bounds)):
+        raise ValueError("Teaching bounds must contain four integer pixel coordinates")
+    if type(masks) not in (tuple, list) or len(masks) > 64:
+        raise ValueError("Exclusion masks are invalid")
+    if any(type(mask) not in (tuple, list) or len(mask) != 4
+           or any(type(value) is not int for value in mask) for mask in masks):
+        raise ValueError("Exclusion masks must contain integer pixel bounds")
+
+    x, y = point
+    display_width, display_height = displayed_size
+    if (display_width < 1 or display_height < 1
+            or display_width > 8192 or display_height > 8192
+            or display_width * display_height > 16_000_000):
+        raise ValueError("Displayed dimensions are outside the preview limit")
+    frame_width, frame_height = frame_size
+    try:
+        select_unmasked_visual_region(frame_size, bounds, masks)
+    except PermissionError:
+        raise ValueError("Teaching bounds intersect an exclusion mask") from None
+
+    left, top, right, bottom = bounds
+    visible_left = (left * display_width + frame_width - 1) // frame_width
+    visible_right = (right * display_width) // frame_width
+    visible_top = (top * display_height + frame_height - 1) // frame_height
+    visible_bottom = (bottom * display_height) // frame_height
+    width = visible_right - visible_left
+    if width < 3 or visible_bottom <= visible_top:
+        raise ValueError("The preview does not show enough complete teaching pixels")
+    if not (0 <= x < display_width and 0 <= y < display_height
+            and visible_left <= x < visible_right
+            and visible_top <= y < visible_bottom):
+        raise ValueError("The click is outside the fully visible teaching bounds")
+
+    position = x - visible_left
+    if width % 2:
+        center = width // 2
+        if position == center:
+            return 0
+        if position < center:
+            distance, span, sign = center - position, center, -1
+        else:
+            distance, span, sign = position - center, center, 1
+    else:
+        left_center = width // 2 - 1
+        right_center = width // 2
+        if position in (left_center, right_center):
+            return 0
+        if position < left_center:
+            distance, span, sign = left_center - position, left_center, -1
+        else:
+            distance, span, sign = position - right_center, width - 1 - right_center, 1
+    magnitude = max(1, (200 * distance + span) // (2 * span))
+    return sign * magnitude
 
 
 class VisualTeachingProject:

@@ -71,13 +71,24 @@ class FakeWidget:
         self.index = self.values.index(value) if value in self.values else -1
 
     def get(self):
+        textvariable = self.options.get("textvariable")
+        if textvariable is not None:
+            return textvariable.get()
         return self.value
 
     def delete(self, _first, _last=None):
-        self.value = ""
+        textvariable = self.options.get("textvariable")
+        if textvariable is not None:
+            textvariable.set("")
+        else:
+            self.value = ""
 
     def insert(self, _index, value):
-        self.value = str(value)
+        textvariable = self.options.get("textvariable")
+        if textvariable is not None:
+            textvariable.set(str(value))
+        else:
+            self.value = str(value)
 
     def invoke(self):
         if self.options.get("state", "normal") == "disabled":
@@ -96,12 +107,29 @@ class FakeStringVar:
     def __init__(self, *, master=None, value=""):
         self.master = master
         self._value = value
+        self._traces = {}
+        self._next_trace = 0
 
     def set(self, value):
         self._value = value
+        for callback in tuple(self._traces.values()):
+            callback("", "", "write")
 
     def get(self):
         return self._value
+
+    def trace_add(self, mode, callback):
+        if mode != "write":
+            raise AssertionError("FakeStringVar only supports write traces")
+        self._next_trace += 1
+        trace_id = str(self._next_trace)
+        self._traces[trace_id] = callback
+        return trace_id
+
+    def trace_remove(self, mode, trace_id):
+        if mode != "write":
+            raise AssertionError("FakeStringVar only supports write traces")
+        self._traces.pop(trace_id, None)
 
 
 @dataclass(frozen=True)
@@ -131,6 +159,8 @@ class DigitStripPanelTests(unittest.TestCase):
                 reader.clear_count = 0
                 reader.confirm_calls = []
                 reader.read_calls = []
+                reader.on_confirm = None
+                reader.on_read = None
                 self.reader_instances.append(reader)
 
             def clear(reader):
@@ -140,9 +170,13 @@ class DigitStripPanelTests(unittest.TestCase):
                 reader.confirm_calls.append((
                     id(image), region, digits, dict(options),
                 ))
+                if reader.on_confirm is not None:
+                    reader.on_confirm()
 
             def read(reader, image, region, **options):
                 reader.read_calls.append((id(image), region, dict(options)))
+                if reader.on_read is not None:
+                    reader.on_read()
                 return self.readings.popleft()
 
         self.reader_patch = patch.object(digit_strip_ui, "DigitStripReader", FakeReader)
@@ -181,9 +215,14 @@ class DigitStripPanelTests(unittest.TestCase):
         self.provider_calls = []
         self.begin_calls = []
         self.cancel_calls = []
+        self.provider_hook = None
 
         def context_provider():
             self.provider_calls.append(self.current)
+            if self.provider_hook is not None:
+                hook = self.provider_hook
+                self.provider_hook = None
+                hook()
             return self.current
 
         def begin_selection():
@@ -442,6 +481,205 @@ class DigitStripPanelTests(unittest.TestCase):
             "Enter four non-negative ASCII pixel coordinates.",
         )
 
+    def test_coordinate_edits_clear_results_disable_actions_and_restore_samples(self):
+        panel = self.make_panel()
+        self.open_panel(panel)
+        self.select_region(panel)
+        self.choose_settings(panel)
+        self.add_sample(panel, self.frame(1, 1000), "0005")
+        self.add_sample(panel, self.frame(2, 1100), "0005")
+        self.readings.extend((
+            FakeReading("known", "0005", tuple("0005")),
+            FakeReading("known", "0012", tuple("0012")),
+        ))
+        self.current = self.frame(3, 1200)
+        self.assertTrue(panel.read_button.invoke())
+        panel.frame_changed()
+        self.current = self.frame(4, 1300)
+        self.assertTrue(panel.read_button.invoke())
+        self.assertTrue(panel.compare_button.invoke())
+        self.assertTrue(panel.result_label.cget("text"))
+
+        provider_calls = len(self.provider_calls)
+        panel._coordinate_vars[0].set("1")
+        self.assertEqual(
+            panel.status_label.cget("text"),
+            "Coordinates changed. Apply the region before confirming, reading or comparing digits.",
+        )
+        self.assertEqual(panel.result_label.cget("text"), "")
+        self.assertIsNone(panel._comparison)
+        self.assertEqual(panel.digits_entry.get(), "")
+        self.assertEqual(panel._sample_frame_ids, (1, 2))
+        self.assertEqual(panel.sample_button.cget("state"), "disabled")
+        self.assertEqual(panel.read_button.cget("state"), "disabled")
+        self.assertEqual(panel.compare_button.cget("state"), "disabled")
+        self.assertEqual(panel.select_button.cget("state"), "normal")
+        self.assertEqual(panel.apply_region_button.cget("state"), "normal")
+        self.assertEqual(panel.clear_button.cget("state"), "normal")
+        self.assertFalse(panel.confirm_sample())
+        self.assertFalse(panel.read_digits())
+        self.assertFalse(panel.compare_values())
+        self.assertEqual(len(self.provider_calls), provider_calls)
+
+        panel._coordinate_vars[0].set("0")
+        self.assertEqual(panel._sample_frame_ids, (1, 2))
+        self.assertEqual(panel.result_label.cget("text"), "")
+        self.assertIsNone(panel._comparison)
+        self.assertEqual(
+            panel.status_label.cget("text"),
+            "At least two samples confirmed. Resume then pause on another frame before reading.",
+        )
+        self.assertEqual(panel.read_button.cget("state"), "normal")
+
+    def test_apply_region_requires_four_coordinate_values_before_provider_access(self):
+        panel = self.make_panel()
+        self.open_panel(panel)
+        panel.coordinate_entries = []
+        panel._coordinate_vars = ()
+        provider_calls = len(self.provider_calls)
+
+        self.assertFalse(panel.apply_region())
+        self.assertEqual(len(self.provider_calls), provider_calls)
+        self.assertIsNone(panel._region)
+
+    def test_blank_invalid_and_overlong_coordinate_edits_fail_closed(self):
+        for value in ("", "x", "9" * 5000):
+            with self.subTest(value_length=len(value), value=value[:1]):
+                panel = self.make_panel()
+                self.open_panel(panel)
+                self.select_region(panel)
+                self.choose_settings(panel)
+                self.enter_digits(panel, "0005")
+                provider_calls = len(self.provider_calls)
+                panel._coordinate_vars[0].set(value)
+                self.assertEqual(panel.sample_button.cget("state"), "disabled")
+                self.assertEqual(panel.read_button.cget("state"), "disabled")
+                self.assertEqual(panel.compare_button.cget("state"), "disabled")
+                self.assertEqual(panel.digits_entry.get(), "")
+                self.assertEqual(
+                    panel.status_label.cget("text"),
+                    "Coordinates changed. Apply the region before confirming, reading or comparing digits.",
+                )
+                self.assertFalse(panel.confirm_sample())
+                self.assertFalse(panel.read_digits())
+                self.assertFalse(panel.compare_values())
+                self.assertEqual(len(self.provider_calls), provider_calls)
+
+    def test_coordinate_change_during_confirmation_cannot_keep_a_sample(self):
+        panel = self.make_panel()
+        self.open_panel(panel)
+        self.select_region(panel)
+        self.choose_settings(panel)
+        self.enter_digits(panel, "0005")
+        reader = self.reader_instances[-1]
+        reader.on_confirm = lambda: panel._coordinate_vars[0].set("1")
+
+        self.assertFalse(panel.confirm_sample())
+        self.assertEqual(len(reader.confirm_calls), 1)
+        self.assertEqual(panel._sample_frame_ids, ())
+        self.assertEqual(panel.digits_entry.get(), "")
+        self.assertEqual(panel.result_label.cget("text"), "")
+        self.assertEqual(panel.read_button.cget("state"), "disabled")
+        self.assertEqual(
+            panel.status_label.cget("text"),
+            "Coordinates changed. Apply the region before confirming, reading or comparing digits.",
+        )
+
+    def test_coordinate_change_during_read_cannot_keep_a_result(self):
+        panel = self.make_panel()
+        self.open_panel(panel)
+        self.select_region(panel)
+        self.choose_settings(panel)
+        self.add_sample(panel, self.frame(1, 1000), "0005")
+        self.add_sample(panel, self.frame(2, 1100), "0005")
+        reader = self.reader_instances[-1]
+        reader.on_read = lambda: panel._coordinate_vars[0].set("1")
+        self.readings.append(FakeReading("known", "0005", tuple("0005")))
+        self.current = self.frame(3, 1200)
+
+        self.assertFalse(panel.read_digits())
+        self.assertEqual(len(reader.read_calls), 1)
+        self.assertEqual(panel._sample_frame_ids, ())
+        self.assertIsNone(panel._latest_reading)
+        self.assertIsNone(panel._comparison)
+        self.assertEqual(panel.result_label.cget("text"), "")
+        self.assertEqual(
+            panel.status_label.cget("text"),
+            "Coordinates changed. Apply the region before confirming, reading or comparing digits.",
+        )
+
+    def test_final_context_callback_coordinate_change_discards_confirm_and_read(self):
+        confirm_panel = self.make_panel()
+        self.open_panel(confirm_panel)
+        self.select_region(confirm_panel)
+        self.choose_settings(confirm_panel)
+        self.enter_digits(confirm_panel, "0005")
+        confirm_reader = self.reader_instances[-1]
+        confirm_reader.on_confirm = lambda: setattr(
+            self, "provider_hook",
+            lambda: confirm_panel._coordinate_vars[0].set("1"),
+        )
+        self.assertFalse(confirm_panel.confirm_sample())
+        self.assertEqual(confirm_panel._sample_frame_ids, ())
+        self.assertEqual(confirm_panel.result_label.cget("text"), "")
+
+        read_panel = self.make_panel()
+        self.open_panel(read_panel)
+        self.select_region(read_panel)
+        self.choose_settings(read_panel)
+        self.add_sample(read_panel, self.frame(1, 1000), "0005")
+        self.add_sample(read_panel, self.frame(2, 1100), "0005")
+        self.readings.append(FakeReading("known", "0005", tuple("0005")))
+        self.current = self.frame(3, 1200)
+        read_reader = self.reader_instances[-1]
+        read_reader.on_read = lambda: setattr(
+            self, "provider_hook",
+            lambda: read_panel._coordinate_vars[0].set("1"),
+        )
+        self.assertFalse(read_panel.read_digits())
+        self.assertEqual(read_panel._sample_frame_ids, ())
+        self.assertIsNone(read_panel._latest_reading)
+        self.assertIsNone(read_panel._comparison)
+        self.assertEqual(read_panel.result_label.cget("text"), "")
+
+    def test_coordinate_change_from_final_context_callback_cannot_republish_comparison(self):
+        panel = self.make_panel()
+        self.open_panel(panel)
+        self.select_region(panel)
+        self.choose_settings(panel)
+        self.add_sample(panel, self.frame(1, 1000), "0005")
+        self.add_sample(panel, self.frame(2, 1100), "0005")
+        self.readings.extend((
+            FakeReading("known", "0005", tuple("0005")),
+            FakeReading("known", "0012", tuple("0012")),
+        ))
+        self.current = self.frame(3, 1200)
+        self.assertTrue(panel.read_button.invoke())
+        panel.frame_changed()
+        self.current = self.frame(4, 1300)
+        self.assertTrue(panel.read_button.invoke())
+        self.assertIsNotNone(panel._comparison)
+
+        calls = [0]
+
+        def change_on_final_context_check():
+            calls[0] += 1
+            if calls[0] == 1:
+                self.provider_hook = change_on_final_context_check
+            elif calls[0] == 2:
+                panel._coordinate_vars[0].set("1")
+
+        self.provider_hook = change_on_final_context_check
+        self.assertFalse(panel.compare_values())
+        self.assertEqual(calls[0], 2)
+        self.assertIsNone(panel._comparison)
+        self.assertEqual(panel.result_label.cget("text"), "")
+        self.assertEqual(panel.compare_button.cget("state"), "disabled")
+        self.assertEqual(
+            panel.status_label.cget("text"),
+            "Coordinates changed. Apply the region before confirming, reading or comparing digits.",
+        )
+
     def test_compare_clears_old_result_when_current_frame_id_or_time_changes(self):
         def prepare_comparison():
             panel = self.make_panel()
@@ -629,3 +867,4 @@ class DigitStripPanelTests(unittest.TestCase):
 
 
 # OpenAI-Codex_Source_Code_03
+# OpenAI-Codex_SourceCode03

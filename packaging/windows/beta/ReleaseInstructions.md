@@ -1,6 +1,6 @@
 # ShadowPlayer 1.0.0 Public Beta — Acceptance Guide
 
-Use the [v1.0.0 release page](https://github.com/KingsleyHK0323/ShadowPlayer/releases/tag/v1.0.0) for this version. Confirm its title is **ShadowPlayer 1.0.0 Public Beta** before downloading. The [latest GitHub Release page](https://github.com/KingsleyHK0323/ShadowPlayer/releases/latest) is only a pointer. If you use it, first verify that the selected release has tag `v1.0.0` and the exact title above. The 0.0.1 UI-only preview is separate. This acceptance build does not establish Windows 10/11, human, live-game, or real-AI acceptance. <!-- OpenAI-Codex -->
+Use the [v1.0.0 release page](https://github.com/KingsleyHK0323/ShadowPlayer/releases/tag/v1.0.0) in KingsleyHK0323/ShadowPlayer. Confirm the exact tag v1.0.0 and source commit 2bb66caabbc54034872e876dc94f62937ac6e1fe. The current GitHub release display title, **ShadowPlayer 1.0.0 testing Version**, differs from the installed Start Menu title, **ShadowPlayer 1.0.0 Public Beta**. The release title is editable and the existing v1.0.0 Release body still names the earlier title **ShadowPlayer 1.0.0 Public Beta**. When these names differ, verify the repository, exact version tag, source commit, selected installer filename and full SHA-256. Stop if the source, version, filename or checksum is missing or differs. The [latest GitHub Release page](https://github.com/KingsleyHK0323/ShadowPlayer/releases/latest) is only a pointer. The 0.0.1 UI-only preview is separate. This acceptance build does not establish Windows 10/11, human, live-game, or real-AI acceptance. <!-- OpenAI-Codex --> <!-- Signature: OpenAI-Codex_SourceCode01 -->
 
 This guide applies only to the published v1.0.0 release. It is not a download or validation guide for the unpublished 1.0.1 candidate. Do not use the v1.0.0 release or tag to identify 1.0.1. The candidate's Start Menu launcher label is `ShadowPlayer`, while its first-use notice retains the versioned title `ShadowPlayer 1.0.1 Public Beta — Terms, privacy and data use`. <!-- OpenAI-Codex -->
 
@@ -13,7 +13,12 @@ Use Windows 10 or 11 x64 with a standard account. No Python, SDK, Git, or develo
 
 The `_en-US.msi` suffix identifies the Windows installer language. It does not limit the in-app display language.
 
-Download SHA256SUMS.txt from that Release. After downloading, compare the selected filename and SHA-256 in that file, the Release text, and the local file’s computed hash; letter case does not matter. Optionally use Windows PowerShell’s built-in Get-FileHash, replacing the example with your actual download path and chosen filename:
+Download SHA256SUMS.txt from that Release. For the selected installer, the filename and SHA-256 must match the corresponding Release-body entry, the SHA256SUMS.txt entry, the GitHub asset digest, and the locally computed hash of the complete downloaded file. Stop and do not install if an entry is missing or any value differs; hexadecimal letter case does not matter. The expected v1.0.0 values are:
+
+- **ShadowPlayer_1.0.0_x64-setup.exe** — 85894309e4244f8976af1a026dfc6efa164a10418754e9962e114c7aa349d245
+- **ShadowPlayer_1.0.0_x64_en-US.msi** — bef6dfde795932b2c0be699cfa3cd49c07d99117c0499ecd227a491635f40b35
+
+Optionally use Windows PowerShell’s built-in Get-FileHash, replacing the example with your actual download path and chosen filename:
 
     Get-FileHash -Algorithm SHA256 -LiteralPath "$env:USERPROFILE\Downloads\ShadowPlayer_1.0.0_x64-setup.exe"
 
@@ -29,7 +34,7 @@ When the notice is shown, it starts in **English (US)**. Its **Display language*
 
 After continuing, use **Settings → Home preferences → Display language** to review the same choices. **Close** discards unsaved Settings changes. To apply a language for the session only, leave **Save home and display language preferences and recent local ZIP metadata on this device** unchecked and choose **Save**. To remember the language, enable that option and choose **Save**. It is separate from **Remember this decision on this device**. Translated workspace and teaching or monitor dropdown labels are display text only. File and data names, model IDs, protocol values and provider values remain unchanged.
 
-In **Settings → About / license and privacy…**, check the product name and full 40-character source commit against the Release text. Stop if **Build source not verified** appears or the commit is missing or different.
+In **Settings → About / license and privacy…**, check the product name and full 40-character source commit against the v1.0.0 Release. The expected source commit is 2bb66caabbc54034872e876dc94f62937ac6e1fe. Stop if **Build source not verified** appears or the displayed commit is missing or differs from that exact value.
 
 ## 3. Check pages and practice
 

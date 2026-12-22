@@ -5062,7 +5062,7 @@ def main(argv=None, *, _dpi_context_active=False):
     from shadowplayer_worker.app.preview_polling import SingleCallbackLoop, discard_dimension_mismatch
     from shadowplayer_worker.teaching.visual_teaching_runtime import (
         VisualTeachingFrameLedger, VisualTeachingProject,
-        format_visual_prediction, resolve_visual_action,
+        format_visual_prediction, preview_click_strength, resolve_visual_action,
     )
     from shadowplayer_worker.teaching.visual_teaching import MIN_PREDICTION_SUPPORT, VisualPrediction, visual_examples_to_dict
     from shadowplayer_worker.teaching.visual_teaching_session import group_visual_examples
@@ -5429,6 +5429,11 @@ def main(argv=None, *, _dpi_context_active=False):
     )
     visual_project_status = tk.StringVar(master=root, value="No visual examples recorded.")
     visual_mouse_strength_var = tk.IntVar(master=root, value=0)
+    visual_mouse_click_binding = None
+    visual_mouse_click_press = None
+    visual_mouse_click_consumed_frame_id = None
+    visual_mouse_click_button = None
+    visual_mouse_click_text = tk.StringVar(master=root, value="Record next preview click")
     visual_region_status = tk.StringVar(master=root, value="No visual region selected.")
     screen_review_status = tk.StringVar(
         master=root, value="No screen review. Select up to eight fitted projects explicitly."
@@ -5800,6 +5805,18 @@ def main(argv=None, *, _dpi_context_active=False):
     ttk.Label(visual_mouse_strength_row, text="Left -100 · Stop 0 · Right +100").grid(
         row=1, column=0, columnspan=3, sticky="w", padx=(4, 4), pady=(0, 2),
     )
+    visual_mouse_click_row = ttk.Frame(visual_toolbar_second, style="Raised.TFrame")
+    visual_mouse_click_row.pack(fill="x", pady=(2, 0))
+    visual_mouse_click_button = ttk.Button(
+        visual_mouse_click_row, textvariable=visual_mouse_click_text,
+        width=25, state="disabled", command=lambda: toggle_visual_mouse_click(),
+    )
+    visual_mouse_click_button.pack(side="left", padx=(4, 7))
+    ttk.Label(
+        visual_mouse_click_row,
+        text="Click once inside the teaching box. Left −100%, center 0%, right +100%. Only strength is saved.",
+        wraplength=570, justify="left", style="Muted.TLabel",
+    ).pack(side="left", fill="x", expand=True, padx=(2, 4))
     visual_toolbar_action_row = ttk.Frame(visual_toolbar_second, style="Raised.TFrame")
     visual_toolbar_action_row.pack(fill="x", pady=(4, 0))
     visual_predict_button = ttk.Button(
@@ -11166,6 +11183,7 @@ def main(argv=None, *, _dpi_context_active=False):
                     image.close()
 
     def stop_monitoring(paused=False):
+        cancel_visual_mouse_click()
         numeric_selection_epoch[0] += 1
         nonlocal preview_stop_event, preview_generation, preview_running
         with preview_lock:
@@ -12562,6 +12580,7 @@ def main(argv=None, *, _dpi_context_active=False):
         update_one_direction_controls(panel.last_message)
 
     def visual_input_source_changed(_source=None):
+        cancel_visual_mouse_click()
         visual_mouse_strength_var.set(0)
         clear_visual_prediction("Input sources changed. Preview the authorized region again.")
         if visual_project.recorder.state in ("recording", "paused") or visual_teach_consent.get():
@@ -12571,6 +12590,7 @@ def main(argv=None, *, _dpi_context_active=False):
             status.set("Input-source selection changed; teaching stopped and pending inputs were released.")
 
     def visual_action_source_changed(_event=None):
+        cancel_visual_mouse_click()
         visual_mouse_strength_var.set(0)
         clear_visual_prediction("Action source changed. Preview the authorized region again.")
         if visual_project.recorder.state in ("recording", "paused"):
@@ -12581,6 +12601,7 @@ def main(argv=None, *, _dpi_context_active=False):
         update_mouse_record_controls()
 
     def visual_consent_changed():
+        cancel_visual_mouse_click()
         if not visual_teach_consent.get():
             stop_visual_teaching(
                 "Visual teaching consent was withdrawn; the region selection and pending input were cleared."
@@ -12652,8 +12673,287 @@ def main(argv=None, *, _dpi_context_active=False):
             now_ms=now_ms, scope_current=True, focused=True,
         )
 
+    # OpenAI-Codex_SourceCode05
+    def visual_mouse_click_ready():
+        context = visual_alignment_context
+        try:
+            return (
+                active_page == "monitor"
+                and visual_teach_consent.get() is True
+                and visual_project.recorder.state == "recording"
+                and _visual_action_source_token() == "mouse"
+                and "mouse" in _visual_enabled_sources()
+                and context is not None
+                and context["source"] == "mouse"
+                and context["frame_id"] == visual_frame_id
+                and context.get("mouse_action_attempted_frame_id") != visual_frame_id
+                and visual_mouse_click_consumed_frame_id != visual_frame_id
+                and frame is not None
+                and photo is not None
+                and visual_frame_captured_at_ms is not None
+                and (visual_scope_mode != "one_shot_region"
+                     or visual_region_frame_id == visual_frame_id)
+                and visual_project.region_selection is not None
+                and visual_region_generation == visual_scope_generation
+                and not visual_region_mode and not crop_mode and not mask_mode
+                and not bar_measurement_mode and not digit_strip_selection_mode
+                and start is None
+                and visual_alignment_scope() is not None
+                and bool(visual_label_text.get().strip())
+            )
+        except Exception:
+            return False
+
+    def visual_mouse_click_label_is_valid():
+        try:
+            label = visual_label_text.get()
+            if type(label) is not str:
+                return False
+            existing_ids = {
+                row.confirmed_label: row.label_id for row in visual_project.examples
+            }
+            label_id = existing_ids.get(
+                label, max((row.label_id for row in visual_project.examples), default=0) + 1,
+            )
+            validate_confirmed_label(label_id, label)
+            return True
+        except (AttributeError, TypeError, ValueError, RuntimeError):
+            return False
+
+    def visual_mouse_click_binding_is_current(binding):
+        if type(binding) is not dict:
+            return False
+        context = visual_alignment_context
+        selection = visual_project.region_selection
+        try:
+            return (
+                binding["project"] is visual_project
+                and binding["context"] is context and context is not None
+                and context["source"] == "mouse"
+                and context["ticket"] is binding["ticket"]
+                and context["token"] is binding["scope_token"]
+                and context["generation"] == visual_scope_generation == binding["generation"]
+                and context["mode"] == visual_scope_mode == binding["mode"]
+                and context["target_identity"] == id(target) == binding["target_identity"]
+                and context["source_rect"] == source_rect == binding["source_rect"]
+                and context["source_size"] == source_size == binding["source_size"]
+                and context["origin"] == visual_scope_time_origin == binding["origin"]
+                and context["inputs"] == _visual_enabled_sources() == binding["inputs"]
+                and _visual_action_source_token() == "mouse"
+                and selection is binding["selection"] and selection is not None
+                and tuple(selection.bounds) == binding["bounds"]
+                and tuple(vision_masks) == binding["masks"]
+                and visual_region_generation == visual_scope_generation
+                and (visual_scope_mode != "one_shot_region"
+                     or visual_region_frame_id == visual_frame_id)
+                and visual_label_text.get() == binding["label"]
+                and visual_teach_consent.get() is True
+                and visual_project.recorder.state == "recording"
+                and not visual_region_mode and not crop_mode and not mask_mode
+                and not bar_measurement_mode and not digit_strip_selection_mode
+                and visual_alignment_scope() is not None
+            )
+        except (AttributeError, KeyError, TypeError, ValueError, RuntimeError, tk.TclError):
+            return False
+
+    def visual_mouse_click_press_is_current(press):
+        if type(press) is not dict or press.get("valid") is not True or press.get("dragged") is not False:
+            return False
+        binding = press.get("binding")
+        try:
+            return (
+                binding is visual_mouse_click_binding
+                and visual_mouse_click_binding_is_current(binding)
+                and frame is not None and photo is not None
+                and visual_frame_id == press["frame_id"]
+                and visual_frame_captured_at_ms == press["captured_at_ms"]
+                and visual_frame_captured_at_monotonic == press["captured_monotonic"]
+                and id(frame) == press["frame_identity"]
+                and id(photo) == press["photo_identity"]
+                and tuple(frame.size) == press["frame_size"]
+                and (photo.width(), photo.height()) == press["display_size"]
+            )
+        except (AttributeError, KeyError, TypeError, ValueError, RuntimeError, tk.TclError):
+            return False
+
+    def cancel_visual_mouse_click():
+        nonlocal visual_mouse_click_binding, visual_mouse_click_press
+        press_was_started = visual_mouse_click_press is not None
+        visual_mouse_click_binding = None
+        visual_mouse_click_press = (
+            {"valid": False, "dragged": True} if press_was_started else None
+        )
+        button = visual_mouse_click_button
+        if button is not None:
+            try:
+                visual_mouse_click_text.set("Record next preview click")
+                button.configure(state="disabled")
+            except (AttributeError, tk.TclError):
+                pass
+
+    def toggle_visual_mouse_click():
+        nonlocal visual_mouse_click_binding
+        if visual_mouse_click_binding is not None:
+            cancel_visual_mouse_click()
+            update_mouse_record_controls()
+            return False
+        if not visual_mouse_click_ready() or not visual_mouse_click_label_is_valid():
+            status.set(
+                "Click not recorded. Use a fresh frame and click once inside the teaching box."
+            )
+            update_mouse_record_controls()
+            return False
+        try:
+            context = visual_alignment_context
+            selection = visual_project.region_selection
+            binding = dict(
+                project=visual_project, context=context, ticket=context["ticket"],
+                scope_token=context["token"], generation=visual_scope_generation,
+                mode=visual_scope_mode, target_identity=id(target),
+                source_rect=tuple(source_rect) if source_rect is not None else None,
+                source_size=tuple(source_size) if source_size is not None else None,
+                origin=visual_scope_time_origin, inputs=_visual_enabled_sources(),
+                selection=selection, bounds=tuple(selection.bounds), masks=tuple(vision_masks),
+                label=visual_label_text.get(),
+            )
+        except (AttributeError, KeyError, TypeError, ValueError, RuntimeError, tk.TclError):
+            status.set(
+                "Click not recorded. Use a fresh frame and click once inside the teaching box."
+            )
+            update_mouse_record_controls()
+            return False
+        if not visual_mouse_click_binding_is_current(binding):
+            status.set(
+                "Click not recorded. Use a fresh frame and click once inside the teaching box."
+            )
+            update_mouse_record_controls()
+            return False
+        visual_mouse_click_binding = binding
+        visual_mouse_click_text.set("Cancel preview click")
+        if visual_mouse_click_button is not None:
+            visual_mouse_click_button.configure(state="normal")
+        status.set(
+            "Click once inside the teaching box. Left −100%, center 0%, right +100%. Only strength is saved."
+        )
+        update_mouse_record_controls()
+        return True
+
+    def begin_visual_mouse_click(event):
+        nonlocal visual_mouse_click_press, visual_mouse_click_consumed_frame_id
+        if visual_mouse_click_press is not None:
+            visual_mouse_click_press["valid"] = False
+            visual_mouse_click_press["dragged"] = True
+            cancel_visual_mouse_click()
+            status.set(
+                "Click not recorded. Use a fresh frame and click once inside the teaching box."
+            )
+            update_mouse_record_controls()
+            return True
+        binding = visual_mouse_click_binding
+        visual_mouse_click_press = {"valid": False, "dragged": True}
+        if frame is not None and visual_frame_captured_at_ms is not None:
+            visual_mouse_click_consumed_frame_id = visual_frame_id
+        try:
+            focus_widget = root.focus_get()
+            if (getattr(event, "widget", None) is not canvas
+                    or focus_widget is None
+                    or not visual_mouse_click_binding_is_current(binding)
+                    or frame is None or photo is None):
+                raise ValueError("stale or unavailable click scope")
+            display_size = (photo.width(), photo.height())
+            frame_size = tuple(frame.size)
+            selection = visual_project.region_selection
+            bounds = tuple(selection.bounds)
+            masks = tuple(vision_masks)
+            strength = preview_click_strength(
+                (event.x, event.y), display_size, frame_size, bounds, masks=masks,
+            )
+            if (focus_widget is None or root.focus_get() is not focus_widget
+                    or not visual_mouse_click_binding_is_current(binding)):
+                raise ValueError("click focus or scope changed")
+            visual_mouse_click_press = dict(
+                valid=True, dragged=False, binding=binding,
+                strength_percent=strength, frame_id=visual_frame_id,
+                captured_at_ms=visual_frame_captured_at_ms,
+                captured_monotonic=visual_frame_captured_at_monotonic,
+                frame_identity=id(frame), photo_identity=id(photo),
+                display_size=display_size, frame_size=frame_size,
+                focus_widget=focus_widget,
+            )
+        except (AttributeError, IndexError, KeyError, TypeError, ValueError, RuntimeError, tk.TclError):
+            cancel_visual_mouse_click()
+            visual_mouse_click_press = {"valid": False, "dragged": True}
+            status.set(
+                "Click not recorded. Use a fresh frame and click once inside the teaching box."
+            )
+            update_mouse_record_controls()
+        return True
+
+    def drag_visual_mouse_click(_event):
+        if visual_mouse_click_press is not None:
+            visual_mouse_click_press["valid"] = False
+            visual_mouse_click_press["dragged"] = True
+            return True
+        return False
+
+    def finish_visual_mouse_click(event):
+        nonlocal visual_mouse_click_binding, visual_mouse_click_press
+        press = visual_mouse_click_press
+        binding = visual_mouse_click_binding
+        if press is None:
+            return False
+        valid = False
+        strength = None
+        try:
+            focus_widget = root.focus_get()
+            valid = (
+                press.get("valid") is True and press.get("dragged") is False
+                and press.get("binding") is binding
+                and getattr(event, "widget", None) is canvas
+                and press.get("focus_widget") is not None
+                and focus_widget is not None
+                and focus_widget is press.get("focus_widget")
+                and visual_mouse_click_press_is_current(press)
+            )
+            if valid:
+                selection = visual_project.region_selection
+                released_strength = preview_click_strength(
+                    (event.x, event.y), (photo.width(), photo.height()),
+                    tuple(frame.size), tuple(selection.bounds), masks=tuple(vision_masks),
+                )
+                strength = press["strength_percent"]
+                valid = type(released_strength) is int and released_strength == strength
+        except (AttributeError, IndexError, KeyError, TypeError, ValueError, RuntimeError, tk.TclError):
+            valid = False
+        visual_mouse_click_press = None
+        visual_mouse_click_binding = None
+        visual_mouse_click_text.set("Record next preview click")
+        if visual_mouse_click_button is not None:
+            try:
+                visual_mouse_click_button.configure(state="disabled")
+            except (AttributeError, tk.TclError):
+                pass
+        if not valid:
+            status.set(
+                "Click not recorded. Use a fresh frame and click once inside the teaching box."
+            )
+            update_mouse_record_controls()
+            return False
+        update_mouse_record_controls()
+        try:
+            capture_visual_example(mouse_strength_percent=strength)
+        finally:
+            update_mouse_record_controls()
+        return True
+
+    def visual_mouse_click_input_changed(*_args):
+        if visual_mouse_click_binding is not None or visual_mouse_click_press is not None:
+            cancel_visual_mouse_click()
+            update_mouse_record_controls()
+
     def clear_visual_alignment():
         nonlocal visual_alignment_context
+        cancel_visual_mouse_click()
         context, visual_alignment_context = visual_alignment_context, None
         visual_mouse_strength_var.set(0)
         if context is not None and context["project"].action_alignment.owns(context["ticket"]):
@@ -12865,7 +13165,8 @@ def main(argv=None, *, _dpi_context_active=False):
         widget = getattr(event, "widget", None)
         if widget not in (
                 visual_label_entry, visual_keyboard_focus_button,
-                visual_mouse_strength_scale, visual_mouse_strength_button, canvas,
+                visual_mouse_strength_scale, visual_mouse_strength_button,
+                visual_mouse_click_button, canvas,
         ):
             return
         try:
@@ -12973,6 +13274,7 @@ def main(argv=None, *, _dpi_context_active=False):
             monitor_focus_scroll_active = False
 
     def set_visual_action(action, source):
+        cancel_visual_mouse_click()
         context = visual_alignment_context
         scope = visual_alignment_scope()
         if (context is None or scope is None or context["source"] != source
@@ -13262,6 +13564,31 @@ def main(argv=None, *, _dpi_context_active=False):
                 button.configure(state=state)
             except Exception:
                 pass
+        click_binding = visual_mouse_click_binding
+        if click_binding is not None:
+            if (not visual_mouse_click_binding_is_current(click_binding)
+                    or (visual_mouse_click_press is not None
+                        and not visual_mouse_click_press_is_current(visual_mouse_click_press))):
+                cancel_visual_mouse_click()
+                click_binding = None
+                status.set(
+                    "Click not recorded. Use a fresh frame and click once inside the teaching box."
+                )
+        if visual_mouse_click_button is not None:
+            click_state = (
+                "normal" if click_binding is not None else
+                "normal" if visual_mouse_click_ready() else "disabled"
+            )
+            try:
+                click_text = (
+                    "Cancel preview click" if click_binding is not None
+                    else "Record next preview click"
+                )
+                if visual_mouse_click_text.get() != click_text:
+                    visual_mouse_click_text.set(click_text)
+                visual_mouse_click_button.configure(state=click_state)
+            except (AttributeError, tk.TclError):
+                pass
 
     def clear_mouse_record_evidence(context, expected_frame_id):
         if (context is None or context is not visual_alignment_context
@@ -13299,6 +13626,7 @@ def main(argv=None, *, _dpi_context_active=False):
             update_mouse_record_controls()
 
     def capture_visual_example(*, mouse_action=None, mouse_strength_percent=None):
+        cancel_visual_mouse_click()
         mouse_context = visual_alignment_context
         mouse_frame_id = visual_frame_id
         mouse_strength_requested = mouse_strength_percent is not None
@@ -13963,6 +14291,7 @@ def main(argv=None, *, _dpi_context_active=False):
 
     def stop_visual_teaching(message=None, *, clear_all_projects=False):
         nonlocal visual_region_frame_id, visual_region_generation, visual_region_mode, start
+        cancel_visual_mouse_click()
         projects = tuple(visual_projects.values()) if clear_all_projects else (visual_project,)
         for project in projects:
             project.clear_region_selection()
@@ -13990,6 +14319,7 @@ def main(argv=None, *, _dpi_context_active=False):
         return True
 
     def pause_visual_teaching():
+        cancel_visual_mouse_click()
         if visual_project.recorder.state != "recording":
             status.set("Visual teaching is not recording.")
             return
@@ -14234,6 +14564,7 @@ def main(argv=None, *, _dpi_context_active=False):
 
     def handle_focus_loss(_event=None):
         if getattr(_event, "widget", None) is root:
+            cancel_visual_mouse_click()
             try:
                 visual_mouse_strength_var.set(0)
             except tk.TclError:
@@ -15206,6 +15537,7 @@ def main(argv=None, *, _dpi_context_active=False):
             return
         if active_page == "learning_data" and not workspace_panel.confirm_pending_changes():
             return
+        cancel_visual_mouse_click()
         if one_direction_action_panel is not None:
             try:
                 if one_direction_action_panel.state().pending:
@@ -17308,10 +17640,15 @@ def main(argv=None, *, _dpi_context_active=False):
         )
 
     def begin(event):
-        nonlocal start, crop_mode
+        nonlocal start, crop_mode, visual_mouse_click_press
         nonlocal narrow_gesture_snapshot
         nonlocal bar_selection_start, bar_selection_snapshot, bar_selection_generation
         nonlocal bar_selection_masks
+        if visual_mouse_click_press is not None and visual_mouse_click_binding is None:
+            visual_mouse_click_press = None
+        if visual_mouse_click_binding is not None:
+            begin_visual_mouse_click(event)
+            return "break"
         if frame is None or photo is None or not (0 <= event.x < photo.width() and 0 <= event.y < photo.height()):
             return
         if digit_strip_selection_mode:
@@ -17367,6 +17704,9 @@ def main(argv=None, *, _dpi_context_active=False):
         start = event.x, event.y
 
     def drag(event):
+        if visual_mouse_click_press is not None:
+            drag_visual_mouse_click(event)
+            return "break"
         if digit_strip_selection_mode and start is not None:
             if (preview_running
                     or not retained_scope_snapshot_is_current(digit_strip_selection_snapshot)):
@@ -17417,6 +17757,9 @@ def main(argv=None, *, _dpi_context_active=False):
         nonlocal visual_scope_generation
         nonlocal visual_scope_mode
         nonlocal digit_strip_selection_mode, digit_strip_selection_snapshot
+        if visual_mouse_click_press is not None:
+            finish_visual_mouse_click(event)
+            return "break"
         if digit_strip_selection_mode:
             first = start
             expected = digit_strip_selection_snapshot
@@ -20773,6 +21116,17 @@ def main(argv=None, *, _dpi_context_active=False):
         variable.trace_add("write", lambda *_args: clear_visual_prediction(
             "Action source settings changed. Preview the authorized region again."
         ))
+    for variable in (*visual_source_vars.values(), visual_action_source, visual_label_text):
+        variable.trace_add("write", visual_mouse_click_input_changed)
+    visual_mouse_strength_scale.bind(
+        "<ButtonPress-1>", visual_mouse_click_input_changed, add="+",
+    )
+    visual_mouse_strength_scale.bind(
+        "<KeyPress>", visual_mouse_click_input_changed, add="+",
+    )
+    visual_mouse_strength_scale.bind(
+        "<MouseWheel>", visual_mouse_click_input_changed, add="+",
+    )
     render_visual_examples()
     update_ai_buttons()
     update_monitor_buttons()
@@ -20787,6 +21141,7 @@ def main(argv=None, *, _dpi_context_active=False):
     visual_keyboard_focus_button.bind("<FocusIn>", reveal_monitor_keyboard_focus, add="+")
     visual_mouse_strength_scale.bind("<FocusIn>", reveal_monitor_keyboard_focus, add="+")
     visual_mouse_strength_button.bind("<FocusIn>", reveal_monitor_keyboard_focus, add="+")
+    visual_mouse_click_button.bind("<FocusIn>", reveal_monitor_keyboard_focus, add="+")
     canvas.bind("<FocusOut>", visual_canvas_focus_out)
     canvas.bind("<KeyPress>", visual_key_press)
     canvas.bind("<KeyRelease>", visual_key_release)

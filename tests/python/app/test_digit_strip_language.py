@@ -37,6 +37,12 @@ _EXPECTED_MESSAGES = {
         "Region: not selected", "區域：尚未選取", "區域：尚未選取", "区域：尚未选择",
     ),
     "Apply region": ("Apply region", "套用區域", "套用區域", "应用区域"),
+    "Coordinates changed. Apply the region before confirming, reading or comparing digits.": (
+        "Coordinates changed. Apply the region before confirming, reading or comparing digits.",
+        "座標已變更。確認樣本、讀取數字或比較數值前，請先套用區域。",
+        "座標已變更。確認樣本、讀取數字或比較數值前，請先套用區域。",
+        "坐标已更改。确认样本、读取数字或比较数值前，请先应用区域。",
+    ),
     "Cells": ("Cells", "格數", "格數", "格数"),
     "Digits (ASCII)": (
         "Digits (ASCII)", "數字（ASCII）", "數字（ASCII）", "数字（ASCII）",
@@ -364,6 +370,7 @@ class DigitStripLanguageTests(unittest.TestCase):
             ("Value change: {0} − {1} = {2}", ("0012", "0007", "+0005")),
             ("Value change: {0} − {1} = {2}", ("0001", "0011", "-0010")),
             ("Value change: {0} − {1} = {2}", ("0000", "0000", "+0000")),
+            ("Coordinates changed. Apply the region before confirming, reading or comparing digits.", ()),
         )
         try:
             for code in _CODES:

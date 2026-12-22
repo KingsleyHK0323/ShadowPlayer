@@ -29,6 +29,9 @@ _MIN_CELL_EDGE = 8
 _MAX_CELL_EDGE = 128
 _MAX_REGION_PIXELS = 131_072
 _MAX_COORDINATE_DIGITS = 4
+_COORDINATES_CHANGED = (
+    "Coordinates changed. Apply the region before confirming, reading or comparing digits."
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -148,6 +151,8 @@ class DigitStripPanel:
         self._latest_reading = None
         self._comparison = None
         self._selection_stamp = None
+        self._coordinate_syncing = False
+        self._coordinate_revision = 0
         self._reader = DigitStripReader()
         self._toggle_text = tk.StringVar(master=parent, value="Read digit strip locally")
         self._explanation_text = tk.StringVar(
@@ -193,11 +198,17 @@ class DigitStripPanel:
         self.coordinate_row = ttk.Frame(self.body)
         self.coordinate_row.pack(fill="x", anchor="w", pady=(3, 2))
         self.coordinate_entries = []
+        self._coordinate_vars = []
         for label_text in ("x0", "y0", "x1", "y1"):
             ttk.Label(self.coordinate_row, text=label_text).pack(side="left", padx=(2, 1))
-            entry = ttk.Entry(self.coordinate_row, width=7)
+            coordinate_var = tk.StringVar(master=parent, value="")
+            entry = ttk.Entry(
+                self.coordinate_row, width=7, textvariable=coordinate_var,
+            )
             entry.pack(side="left", padx=(0, 4))
             self.coordinate_entries.append(entry)
+            self._coordinate_vars.append(coordinate_var)
+            coordinate_var.trace_add("write", self._coordinate_fields_changed)
         self.apply_region_button = ttk.Button(
             self.coordinate_row, text="Apply region", command=self.apply_region,
         )
@@ -325,14 +336,21 @@ class DigitStripPanel:
         return True
 
     def apply_region(self):
-        values = tuple(entry.get() for entry in self.coordinate_entries)
-        if any(type(value) is not str or not value or not value.isascii()
-               or not value.isdigit() or len(value) > _MAX_COORDINATE_DIGITS
-               for value in values):
+        values = self._coordinate_values()
+        if (len(values) != 4
+                or any(
+                    type(value) is not str or not value or not value.isascii()
+                    or not value.isdigit() or len(value) > _MAX_COORDINATE_DIGITS
+                    for value in values
+                )):
             self._set_status("Enter four non-negative ASCII pixel coordinates.")
             return False
+        coordinate_revision = self._coordinate_revision
         region = tuple(int(value) for value in values)
         context, stamp = self._current_context()
+        if coordinate_revision != self._coordinate_revision:
+            self._require_applied_coordinates()
+            return False
         if context is None:
             self.invalidate()
             self._set_status("The current paused frame is unavailable.")
@@ -354,8 +372,11 @@ class DigitStripPanel:
     def confirm_sample(self):
         if self._busy:
             return False
+        if not self._require_applied_coordinates():
+            return False
+        coordinate_revision = self._coordinate_revision
         context, stamp = self._ready_context()
-        if context is None:
+        if context is None or coordinate_revision != self._coordinate_revision:
             return False
         settings = self._selected_settings()
         if settings is None:
@@ -390,8 +411,16 @@ class DigitStripPanel:
             error = exc
         except Exception:
             unexpected_failure = True
+        if coordinate_revision != self._coordinate_revision:
+            self._busy = False
+            self._reset_learning()
+            self._show_coordinate_status()
+            self._update_controls()
+            return False
         current = self._context_is_same(context, stamp, ticket)
         self._busy = False
+        if self._abort_coordinate_operation(coordinate_revision):
+            return False
         if not current:
             self._update_controls()
             return False
@@ -416,12 +445,16 @@ class DigitStripPanel:
             )
         self._update_controls()
         if not self._context_is_same(context, stamp, ticket):
+            self._abort_coordinate_operation(coordinate_revision)
             return False
         return True
 
     def read_digits(self):
         if self._busy:
             return False
+        if not self._require_applied_coordinates():
+            return False
+        coordinate_revision = self._coordinate_revision
         settings = self._selected_settings()
         if settings is None:
             self._set_status("Choose the cell count and direction explicitly.")
@@ -429,7 +462,7 @@ class DigitStripPanel:
         count, direction = settings
         self._adopt_settings(settings)
         context, stamp = self._ready_context()
-        if context is None:
+        if context is None or coordinate_revision != self._coordinate_revision:
             return False
         if len(self._sample_frame_ids) < 2:
             self._set_status("Confirm samples from two newer frames before reading.")
@@ -465,8 +498,16 @@ class DigitStripPanel:
             error = exc
         except Exception:
             self._set_status("The digits could not be read from this frame.")
+        if coordinate_revision != self._coordinate_revision:
+            self._busy = False
+            self._reset_learning()
+            self._show_coordinate_status()
+            self._update_controls()
+            return False
         current = self._context_is_same(context, stamp, ticket)
         self._busy = False
+        if self._abort_coordinate_operation(coordinate_revision):
+            return False
         if not current:
             self._update_controls()
             return False
@@ -490,6 +531,7 @@ class DigitStripPanel:
                 self._set_status("One or more digits are unknown. Confirm more samples before comparing.")
             self._update_controls()
             self._context_is_same(context, stamp, ticket)
+            self._abort_coordinate_operation(coordinate_revision)
             return False
         if (self._baseline_reading is not None
                 and self._baseline_reading.scope_fingerprint != mark.scope_fingerprint):
@@ -517,14 +559,23 @@ class DigitStripPanel:
         self._set_status("The value is a local reading, not general OCR or an event history.")
         self._update_controls()
         if not self._context_is_same(context, stamp, ticket):
+            self._abort_coordinate_operation(coordinate_revision)
             return False
         return True
 
     def compare_values(self):
+        if not self._require_applied_coordinates():
+            return False
         if self._busy or self._comparison is None:
             return False
-        first, second = self._comparison
+        coordinate_revision = self._coordinate_revision
+        comparison = self._comparison
+        first, second = comparison
+        ticket = self._generation
         context, stamp = self._current_context()
+        if (coordinate_revision != self._coordinate_revision
+                or self._comparison is not comparison or self._generation != ticket):
+            return False
         if (context is None or stamp.scope_fingerprint != first.scope_fingerprint
                 or first.scope_fingerprint != second.scope_fingerprint):
             self.invalidate()
@@ -534,7 +585,6 @@ class DigitStripPanel:
                 or context.captured_at_ms != second.captured_at_ms):
             self.frame_changed()
             return False
-        ticket = self._generation
         difference = int(second.value) - int(first.value)
         digits = len(first.value)
         signed_difference = f"{difference:+0{digits + 1}d}"
@@ -590,8 +640,17 @@ class DigitStripPanel:
         self._latest_reading = None
         self._comparison = None
         self._selection_stamp = None
-        for entry in getattr(self, "coordinate_entries", ()):
-            entry.delete(0, "end")
+        self._coordinate_syncing = True
+        try:
+            coordinate_vars = getattr(self, "_coordinate_vars", ())
+            if coordinate_vars:
+                for coordinate_var in coordinate_vars:
+                    coordinate_var.set("")
+            else:
+                for entry in getattr(self, "coordinate_entries", ()):
+                    entry.delete(0, "end")
+        finally:
+            self._coordinate_syncing = False
         if hasattr(self, "digits_entry"):
             self.digits_entry.delete(0, "end")
         if hasattr(self, "count_choice"):
@@ -676,15 +735,97 @@ class DigitStripPanel:
         self._comparison = None
         self._set_result("")
 
+    def _coordinate_values(self):
+        coordinate_vars = getattr(self, "_coordinate_vars", ())
+        if coordinate_vars:
+            try:
+                return tuple(variable.get() for variable in coordinate_vars)
+            except Exception:
+                return ()
+        try:
+            return tuple(entry.get() for entry in self.coordinate_entries)
+        except Exception:
+            return ()
+
+    def _coordinates_match_region(self):
+        region = getattr(self, "_region", None)
+        values = self._coordinate_values()
+        if region is None or len(values) != 4:
+            return False
+        if any(type(value) is not str or not value or not value.isascii()
+               or not value.isdigit() or len(value) > _MAX_COORDINATE_DIGITS
+               for value in values):
+            return False
+        try:
+            return tuple(int(value) for value in values) == tuple(region)
+        except (TypeError, ValueError):
+            return False
+
+    def _show_coordinate_status(self):
+        if self._coordinates_match_region():
+            sample_frame_ids = getattr(self, "_sample_frame_ids", ())
+            if len(sample_frame_ids) >= 2:
+                message = (
+                    "At least two samples confirmed. Resume then pause on another frame before reading."
+                )
+            elif sample_frame_ids:
+                message = "One sample confirmed in memory. Confirm a second, newer frame."
+            else:
+                message = "Region selected. Choose cells and direction, then confirm samples."
+            self._set_status(message)
+        else:
+            self._set_status(_COORDINATES_CHANGED)
+
+    def _require_applied_coordinates(self):
+        if self._coordinates_match_region():
+            return True
+        self._clear_readings()
+        if hasattr(self, "digits_entry"):
+            self.digits_entry.delete(0, "end")
+        self._cancel_pending_selection()
+        self._set_status(_COORDINATES_CHANGED)
+        self._update_controls()
+        return False
+
+    def _coordinate_fields_changed(self, *_args):
+        if getattr(self, "_coordinate_syncing", False):
+            return
+        self._coordinate_revision = getattr(self, "_coordinate_revision", 0) + 1
+        self._generation = getattr(self, "_generation", 0) + 1
+        self._clear_readings()
+        if hasattr(self, "digits_entry"):
+            self.digits_entry.delete(0, "end")
+        self._cancel_pending_selection()
+        self._show_coordinate_status()
+        self._update_controls()
+
+    def _abort_coordinate_operation(self, coordinate_revision):
+        if coordinate_revision == getattr(self, "_coordinate_revision", 0):
+            return False
+        self._busy = False
+        self._reset_learning()
+        self._show_coordinate_status()
+        self._update_controls()
+        return True
+
     def _set_region(self, region, scope_fingerprint):
         self._reset_learning()
         self._region = region
         self._scope_fingerprint = scope_fingerprint
         self._selection_stamp = None
         self._settings = self._selected_settings()
-        for entry, value in zip(self.coordinate_entries, region):
-            entry.delete(0, "end")
-            entry.insert(0, str(value))
+        self._coordinate_syncing = True
+        try:
+            coordinate_vars = getattr(self, "_coordinate_vars", ())
+            if coordinate_vars:
+                for coordinate_var, value in zip(coordinate_vars, region):
+                    coordinate_var.set(str(value))
+            else:
+                for entry, value in zip(self.coordinate_entries, region):
+                    entry.delete(0, "end")
+                    entry.insert(0, str(value))
+        finally:
+            self._coordinate_syncing = False
         self._region_text.set(
             "Region: {0}".format(self._format_region(region))
         )
@@ -847,18 +988,24 @@ class DigitStripPanel:
             return
         settings_ready = self._selected_settings() is not None
         region_ready = self._region is not None and self._scope_fingerprint is not None
+        coordinates_ready = region_ready and self._coordinates_match_region()
         state = "disabled" if self._busy else "normal"
         self.select_button.configure(state=state)
         self.apply_region_button.configure(state=state)
-        enabled = "normal" if not self._busy and region_ready and settings_ready else "disabled"
+        enabled = (
+            "normal" if not self._busy and coordinates_ready and settings_ready
+            else "disabled"
+        )
         self.sample_button.configure(state=enabled)
-        can_read = (not self._busy and region_ready and settings_ready
+        can_read = (not self._busy and coordinates_ready and settings_ready
                     and len(self._sample_frame_ids) >= 2)
         self.read_button.configure(state="normal" if can_read else "disabled")
         self.compare_button.configure(
-            state=("normal" if not self._busy and self._comparison is not None else "disabled"),
+            state=("normal" if not self._busy and coordinates_ready
+                   and self._comparison is not None else "disabled"),
         )
         self.clear_button.configure(state=state)
 
 
 # OpenAI-Codex_Source_Code_03
+# OpenAI-Codex_SourceCode03

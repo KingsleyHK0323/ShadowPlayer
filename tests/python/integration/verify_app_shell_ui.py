@@ -421,6 +421,101 @@ def _check_monitor_mouse_strength_controls(root, selected_pages) -> None:
            stage, "MOUSE_STRENGTH_SCALE_NOT_AT_ZERO")
 
 
+def _check_monitor_mouse_click_button(root, selected_pages) -> None:
+    stage = "MONITOR_MOUSE_CLICK"
+    _check(selected_pages() == ("Game Monitor",),
+           stage, "MONITOR_PAGE_NOT_SELECTED")
+    monitor_page = _page_from_title(root, "Game Monitor")
+
+    def displayed_button_text(widget):
+        if widget.winfo_class() != "TButton":
+            return None
+        variable_name = str(widget.cget("textvariable"))
+        if variable_name:
+            return str(root.getvar(variable_name))
+        return str(widget.cget("text"))
+
+    record_matches = [
+        widget for widget in _widgets(monitor_page)
+        if widget.winfo_class() == "TButton"
+        and displayed_button_text(widget) == "Record next preview click"
+    ]
+    _check(len(record_matches) == 1,
+           stage, "PREVIEW_CLICK_BUTTON_NOT_UNIQUE")
+    button = record_matches[0]
+    _check(button.winfo_viewable() == 1,
+           stage, "PREVIEW_CLICK_BUTTON_NOT_VISIBLE")
+    viewport = _scroll_canvas_ancestor(button, root)
+    _check(viewport is not None,
+           stage, "PREVIEW_CLICK_SCROLL_VIEWPORT_NOT_FOUND")
+    original_xview = viewport.xview()
+    original_yview = viewport.yview()
+    try:
+        root.update_idletasks()
+        if not _widget_fully_visible(button, viewport):
+            bounds = viewport.bbox("all")
+            _check(bounds is not None and len(bounds) == 4,
+                   stage, "PREVIEW_CLICK_SCROLL_BOUNDS_MISSING")
+            viewport_width = viewport.winfo_width()
+            viewport_height = viewport.winfo_height()
+            _check(viewport_width > 0 and viewport_height > 0,
+                   stage, "PREVIEW_CLICK_SCROLL_VIEWPORT_EMPTY")
+            target_left = viewport.canvasx(
+                button.winfo_rootx() - viewport.winfo_rootx(),
+            )
+            target_top = viewport.canvasy(
+                button.winfo_rooty() - viewport.winfo_rooty(),
+            )
+            target_right = target_left + button.winfo_width()
+            target_bottom = target_top + button.winfo_height()
+            visible_left = viewport.canvasx(0)
+            visible_top = viewport.canvasy(0)
+            desired_left = visible_left
+            desired_top = visible_top
+            if target_left < visible_left:
+                desired_left = target_left
+            elif target_right > visible_left + viewport_width:
+                desired_left = target_right - viewport_width
+            if target_top < visible_top:
+                desired_top = target_top
+            elif target_bottom > visible_top + viewport_height:
+                desired_top = target_bottom - viewport_height
+            content_width = bounds[2] - bounds[0]
+            content_height = bounds[3] - bounds[1]
+            if content_width > viewport_width + 1:
+                maximum_left = max(bounds[0], bounds[2] - viewport_width)
+                desired_left = max(bounds[0], min(maximum_left, desired_left))
+                fraction = (desired_left - bounds[0]) / max(1, content_width)
+                viewport.xview_moveto(min(1.0, max(0.0, fraction)))
+            if content_height > viewport_height + 1:
+                maximum_top = max(bounds[1], bounds[3] - viewport_height)
+                desired_top = max(bounds[1], min(maximum_top, desired_top))
+                fraction = (desired_top - bounds[1]) / max(1, content_height)
+                viewport.yview_moveto(min(1.0, max(0.0, fraction)))
+            root.update_idletasks()
+        _check(button.winfo_viewable() == 1
+               and _widget_fully_visible(button, viewport),
+               stage, "PREVIEW_CLICK_BUTTON_NOT_VISIBLE_AFTER_SCROLL")
+        _check(str(button.cget("state")) == "disabled",
+               stage, "PREVIEW_CLICK_BUTTON_ENABLED_WITHOUT_MOUSE_SCOPE")
+        cancel_matches = [
+            widget for widget in _widgets(monitor_page)
+            if widget.winfo_class() == "TButton"
+            and displayed_button_text(widget) == "Cancel preview click"
+        ]
+        _check(not cancel_matches,
+               stage, "PREVIEW_CLICK_BUTTON_ARMED_WITHOUT_MOUSE_SCOPE")
+    finally:
+        viewport.xview_moveto(original_xview[0])
+        viewport.yview_moveto(original_yview[0])
+        root.update_idletasks()
+    restored_xview = viewport.xview()
+    restored_yview = viewport.yview()
+    _check(abs(restored_xview[0] - original_xview[0]) <= 0.01
+           and abs(restored_yview[0] - original_yview[0]) <= 0.01,
+           stage, "PREVIEW_CLICK_SCROLL_POSITION_NOT_RESTORED")
+
+
 def _check_monitor_keyboard_focus(root, selected_pages, state) -> None:
     stage = "MONITOR_KEYBOARD_FOCUS"
     original_geometry = root.geometry()
@@ -1053,6 +1148,7 @@ def _run_ui(runner_temp: Path, source_root: Path) -> int:
                                "MONITOR_ACTIONS", "MOUSE_ACTION_ENABLED_WITHOUT_SCOPE")
 
                     _check_monitor_mouse_strength_controls(root, selected_pages)
+                    _check_monitor_mouse_click_button(root, selected_pages)
                     _check_monitor_keyboard_focus(root, selected_pages, state)
 
                 if label == "AI assist":

@@ -304,6 +304,7 @@ def _make_context(*, selected_ids=("sample-0001",), current_page="learning_data"
         state=lambda: SimpleNamespace(pending=False), invalidate=Mock(),
     )
     clear_scene_history = Mock()
+    cancel_visual_mouse_click = Mock()
     namespace = {
         "Empty": Empty,
         "Queue": Queue,
@@ -385,6 +386,7 @@ def _make_context(*, selected_ids=("sample-0001",), current_page="learning_data"
         "export_review_epoch": [0],
         "clear_location_preview": lambda: None,
         "clear_scene_history": clear_scene_history,
+        "cancel_visual_mouse_click": cancel_visual_mouse_click,
         "clear_numeric_reading": lambda: None,
         "ai_review_epoch": SimpleNamespace(invalidate=lambda: None),
         "page_transition_actions": lambda *_args: (),
@@ -798,8 +800,13 @@ class SourceImitationIntegrationTests(unittest.TestCase):
         self.assertIsNot(context.controller.policy, context.model)
 
         clear_count = context.namespace["clear_scene_history"].call_count
+        mouse_click_cancel_count = context.namespace["cancel_visual_mouse_click"].call_count
         context.callbacks["show_page"]("home")
         self.assertGreater(context.namespace["clear_scene_history"].call_count, clear_count)
+        self.assertEqual(
+            context.namespace["cancel_visual_mouse_click"].call_count,
+            mouse_click_cancel_count + 1,
+        )
 
         self.assertEqual(context.snapshot()["active_page"], "home")
         self.assertIs(context.controller.policy, context.model)
@@ -1395,3 +1402,6 @@ class SourceImitationIntegrationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# OpenAI-Codex_SourceCode03

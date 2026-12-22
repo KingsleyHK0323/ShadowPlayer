@@ -139,8 +139,14 @@ def _frame(images, text, frame_id, captured_at_ms, *, scope_key=("display", "pri
 
 def _panel_for(frame):
     current = {"frame": frame}
+    provider_calls = []
     panel = DigitStripPanel.__new__(DigitStripPanel)
-    panel._context_provider = lambda: current["frame"]
+
+    def context_provider():
+        provider_calls.append(current["frame"])
+        return current["frame"]
+
+    panel._context_provider = context_provider
     panel._begin_selection = lambda: True
     panel._cancel_selection = None
     panel._scope_salt = b"0123456789abcdef0123456789abcdef"
@@ -157,6 +163,9 @@ def _panel_for(frame):
     panel._latest_reading = None
     panel._comparison = None
     panel._selection_stamp = None
+    panel._coordinate_syncing = False
+    panel._coordinate_revision = 0
+    panel._coordinate_vars = ()
     panel._reader = DigitStripReader()
     panel.digits_entry = _Entry()
     panel.count_choice = _Choice(3)
@@ -174,6 +183,7 @@ def _panel_for(frame):
     panel.read_button = _Button()
     panel.compare_button = _Button()
     panel.clear_button = _Button()
+    panel._test_provider_calls = provider_calls
     return panel, current
 
 
@@ -183,6 +193,56 @@ def _set_digits(panel, digits):
 
 
 class DigitStripIntegrationTests(unittest.TestCase):
+    def test_dirty_coordinates_reject_real_reader_calls_and_restore_applied_region(self):
+        images = []
+        try:
+            first = _frame(images, "0011", 1, 100)
+            second = _frame(images, "0011", 2, 200)
+            third = _frame(images, "0011", 3, 300)
+            panel, current = _panel_for(first)
+
+            self.assertTrue(panel.apply_region())
+            _set_digits(panel, "0011")
+            self.assertTrue(panel.confirm_sample())
+            current["frame"] = second
+            _set_digits(panel, "0011")
+            self.assertTrue(panel.confirm_sample())
+            reader = panel._reader
+            samples = panel._sample_frame_ids
+
+            panel.coordinate_entries[0].set("1")
+            panel._coordinate_fields_changed()
+            self.assertEqual(panel._status_text_var.get(), (
+                "Coordinates changed. Apply the region before confirming, reading or comparing digits."
+            ))
+            self.assertEqual(panel._result_text_var.get(), "")
+            self.assertEqual(panel._sample_frame_ids, samples)
+            self.assertIs(panel._reader, reader)
+            calls_before = len(panel._test_provider_calls)
+            self.assertFalse(panel.confirm_sample())
+            self.assertFalse(panel.read_digits())
+            self.assertFalse(panel.compare_values())
+            self.assertEqual(len(panel._test_provider_calls), calls_before)
+
+            panel.coordinate_entries[0].set("0")
+            panel._coordinate_fields_changed()
+            self.assertEqual(panel._sample_frame_ids, samples)
+            self.assertEqual(panel._result_text_var.get(), "")
+            current["frame"] = third
+            self.assertTrue(panel.read_digits())
+            self.assertEqual(panel._latest_reading.value, "0011")
+
+            panel.coordinate_entries[0].set("32")
+            panel.coordinate_entries[2].set("128")
+            self.assertTrue(panel.apply_region())
+            self.assertEqual(panel._region, (32, 0, 128, 32))
+            self.assertEqual(panel._sample_frame_ids, ())
+            self.assertIsNone(panel._latest_reading)
+            self.assertEqual(panel._result_text_var.get(), "")
+        finally:
+            for image in images:
+                image.close()
+
     def test_panel_reads_and_compares_leading_zero_values_from_distinct_frames(self):
         images = []
         try:
@@ -255,3 +315,6 @@ class DigitStripIntegrationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# OpenAI-Codex_SourceCode03

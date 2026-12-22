@@ -12,7 +12,9 @@ from unittest.mock import Mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
 
 from shadowplayer_worker.app import scope_preview as scope_module
-from shadowplayer_worker.teaching.visual_teaching_runtime import VisualTeachingProject
+from shadowplayer_worker.teaching.visual_teaching_runtime import (
+    VisualTeachingProject, preview_click_strength,
+)
 from shadowplayer_worker.teaching.visual_teaching_session import validate_confirmed_label
 
 try:
@@ -40,6 +42,16 @@ class MouseExampleCallbackTests(unittest.TestCase):
             "visual_keyboard_focus_is_ready",
             "focus_visual_keyboard_preview",
             "visual_key_press",
+            "visual_mouse_click_ready",
+            "visual_mouse_click_label_is_valid",
+            "visual_mouse_click_binding_is_current",
+            "visual_mouse_click_press_is_current",
+            "cancel_visual_mouse_click",
+            "toggle_visual_mouse_click",
+            "begin_visual_mouse_click",
+            "drag_visual_mouse_click",
+            "finish_visual_mouse_click",
+            "begin", "drag", "finish",
             "update_mouse_record_controls",
             "clear_mouse_record_evidence",
             "capture_visual_example", "record_visual_mouse_strength",
@@ -76,6 +88,17 @@ class MouseExampleCallbackTests(unittest.TestCase):
             row_name = node.args[0].id
             text_node = next((item.value for item in node.keywords if item.arg == "text"), None)
             command_node = next((item.value for item in node.keywords if item.arg == "command"), None)
+            if row_name == "visual_mouse_click_row":
+                if not isinstance(command_node, ast.Lambda):
+                    continue
+                expression = ast.Expression(body=copy.deepcopy(command_node))
+                ast.fix_missing_locations(expression)
+                command = eval(
+                    compile(expression, "<production visual record button>", "eval"), state
+                )
+                commands["Record next preview click"] = command
+                commands["Cancel preview click"] = command
+                continue
             if not isinstance(text_node, ast.Constant) or type(text_node.value) is not str:
                 continue
             if not isinstance(command_node, ast.Lambda):
@@ -138,7 +161,21 @@ class MouseExampleCallbackTests(unittest.TestCase):
             for y in range(60) for x in range(80)
         ])
         self.addCleanup(frame.close)
+
+        class FakePhoto:
+            def __init__(self, width=80, height=60):
+                self.width_value = width
+                self.height_value = height
+
+            def width(self):
+                return self.width_value
+
+            def height(self):
+                return self.height_value
+
+        photo = FakePhoto()
         consent = [True]
+        label_value = ["confirmed target"]
         selected_source = [source]
         enabled_sources = [frozenset(selected_inputs)]
         scope_current = [True]
@@ -148,6 +185,11 @@ class MouseExampleCallbackTests(unittest.TestCase):
         focus_target = [None]
         strength_value = [0]
         strength_get_raises = [False]
+        click_text_value = ["Record next preview click"]
+        click_text_get = Mock(side_effect=lambda: click_text_value[0])
+        click_text_set = Mock(side_effect=lambda value: click_text_value.__setitem__(0, value))
+        click_text = SimpleNamespace(get=click_text_get, set=click_text_set)
+        click_button = Mock()
 
         class FakeIntVar:
             def get(self):
@@ -195,9 +237,24 @@ class MouseExampleCallbackTests(unittest.TestCase):
             active_page="monitor",
             canvas=canvas,
             root=root,
+            photo=photo,
+            visual_frame_captured_at_monotonic=1.010,
+            visual_region_generation=1,
+            visual_region_mode=False,
+            crop_mode=False,
+            mask_mode=False,
+            bar_measurement_mode=False,
+            digit_strip_selection_mode=False,
+            preview_running=False,
+            start=None,
+            narrow_gesture_snapshot=None,
+            retained_scope_snapshot=lambda: ("retained",),
+            invalidate_analysis=Mock(),
+            tk=SimpleNamespace(TclError=RuntimeError),
+            preview_click_strength=preview_click_strength,
             visual_teach_consent=SimpleNamespace(get=lambda: consent[0]),
             vision_masks=(),
-            visual_label_text=SimpleNamespace(get=lambda: "confirmed target"),
+            visual_label_text=SimpleNamespace(get=lambda: label_value[0]),
             frame=frame,
             target=None,
             source_rect=(0, 0, 80, 60),
@@ -208,6 +265,11 @@ class MouseExampleCallbackTests(unittest.TestCase):
             visual_mouse_strength_var=strength_var,
             visual_mouse_strength_scale=strength_scale,
             visual_mouse_strength_button=strength_button,
+            visual_mouse_click_binding=None,
+            visual_mouse_click_press=None,
+            visual_mouse_click_consumed_frame_id=None,
+            visual_mouse_click_button=click_button,
+            visual_mouse_click_text=click_text,
             visual_region_status=SimpleNamespace(set=Mock()),
             _visual_action_source_token=lambda: selected_source[0],
             _visual_enabled_sources=lambda: enabled_sources[0],
@@ -239,12 +301,17 @@ class MouseExampleCallbackTests(unittest.TestCase):
             selected_source=selected_source,
             enabled_sources=enabled_sources,
             scope_current=scope_current,
+            label_value=label_value,
+            photo=photo,
             buttons=buttons,
             record_button=record_button,
             keyboard_focus_button=keyboard_focus_button,
             canvas=canvas,
             strength_value=strength_value,
             strength_get_raises=strength_get_raises,
+            click_text_value=click_text_value,
+            click_text_get=click_text_get,
+            click_button=click_button,
             strength_var=strength_var,
             strength_scale=strength_scale,
             strength_button=strength_button,
@@ -259,7 +326,10 @@ class MouseExampleCallbackTests(unittest.TestCase):
                 fixture = self._fixture()
                 self.assertEqual(
                     set(fixture.commands),
-                    set(expected) | {"Record shown example", "Focus preview", "Record strength"},
+                    set(expected) | {
+                        "Record shown example", "Focus preview", "Record strength",
+                        "Record next preview click", "Cancel preview click",
+                    },
                 )
                 fixture.state["update_mouse_record_controls"]()
                 self.assertEqual(
@@ -725,7 +795,10 @@ class MouseExampleCallbackTests(unittest.TestCase):
         self.assertEqual(fixture.strength_var.get(), 0)
         self.assertEqual(
             set(fixture.commands),
-            {"Left", "Stop 0", "Right", "Record shown example", "Focus preview", "Record strength"},
+            {
+                "Left", "Stop 0", "Right", "Record shown example", "Focus preview",
+                "Record strength", "Record next preview click", "Cancel preview click",
+            },
         )
         messages = [call.args[0] for call in fixture.state["status"].set.call_args_list
                     if call.args]
@@ -733,6 +806,240 @@ class MouseExampleCallbackTests(unittest.TestCase):
             "Recorded mouse strength of 0% and stopped. Select a new image to continue.",
             messages,
         )
+
+    # PreviewClick_10 callback regressions. OpenAI-Codex_SourceCode02.
+    def _preview_click_event(self, fixture, x, y):
+        return SimpleNamespace(widget=fixture.canvas, x=x, y=y)
+
+    def _arm_preview_click(self, fixture):
+        self.assertTrue(fixture.commands["Record next preview click"]())
+        fixture.canvas.focus_set()
+
+    def test_preview_click_button_refreshes_state_and_reads_its_text_variable(self):
+        fixture = self._fixture(scope_mode="selected_window")
+        button = fixture.click_button
+        self.assertEqual(fixture.click_text_value[0], "Record next preview click")
+        button.configure.reset_mock()
+        fixture.click_text_get.reset_mock()
+        fixture.state["update_mouse_record_controls"]()
+        self.assertTrue(fixture.click_text_get.called)
+        self.assertEqual(button.configure.call_args.kwargs["state"], "normal")
+
+        self.assertTrue(fixture.commands["Record next preview click"]())
+        fixture.canvas.focus_set()
+        self.assertEqual(fixture.click_text_value[0], "Cancel preview click")
+        button.configure.reset_mock()
+        fixture.click_text_get.reset_mock()
+        fixture.state["update_mouse_record_controls"]()
+        self.assertEqual(fixture.click_text_value[0], "Cancel preview click")
+        self.assertTrue(fixture.click_text_get.called)
+        self.assertEqual(button.configure.call_args.kwargs["state"], "normal")
+
+        event = self._preview_click_event(fixture, 40, 20)
+        self.assertEqual(fixture.state["begin"](event), "break")
+        self.assertEqual(fixture.state["finish"](event), "break")
+        self.assertEqual(len(fixture.project.examples), 1)
+        button.configure.reset_mock()
+        fixture.click_text_get.reset_mock()
+        fixture.state["update_mouse_record_controls"]()
+        self.assertEqual(fixture.click_text_value[0], "Record next preview click")
+        self.assertTrue(fixture.click_text_get.called)
+        self.assertEqual(button.configure.call_args.kwargs["state"], "disabled")
+
+    def test_preview_click_records_only_strength_once_on_the_current_frame(self):
+        for x, percent in ((4, -100), (40, 0), (75, 100)):
+            with self.subTest(x=x, percent=percent):
+                fixture = self._fixture(scope_mode="selected_window")
+                frame = fixture.state["frame"]
+                captures = []
+                original_capture = fixture.project.capture_aligned
+
+                def capture_spy(captured_frame, **values):
+                    captures.append((captured_frame, dict(values)))
+                    return original_capture(captured_frame, **values)
+
+                fixture.project.capture_aligned = capture_spy
+                self._arm_preview_click(fixture)
+                self.assertEqual(
+                    fixture.state["visual_mouse_click_text"].set.call_args.args[0],
+                    "Cancel preview click",
+                )
+                event = self._preview_click_event(fixture, x, 20)
+                self.assertEqual(fixture.state["begin"](event), "break")
+                press = fixture.state["visual_mouse_click_press"]
+                self.assertTrue(press["valid"])
+                self.assertNotIn("x", press)
+                self.assertNotIn("y", press)
+                self.assertNotIn("point", press)
+                self.assertEqual(fixture.state["finish"](event), "break")
+
+                self.assertEqual(len(fixture.project.examples), 1)
+                self.assertEqual(
+                    (fixture.project.examples[0].action,
+                     fixture.project.examples[0].input_source),
+                    (percent / 100.0, "mouse"),
+                )
+                self.assertEqual(len(captures), 1)
+                self.assertIs(captures[0][0], frame)
+                self.assertEqual(captures[0][1]["mouse_strength_percent"], percent)
+                self.assertNotIn("mouse_action", captures[0][1])
+                self.assertFalse(
+                    {"x", "y", "point", "cursor", "path"} & set(captures[0][1])
+                )
+                self.assertIsNone(fixture.state["visual_mouse_click_press"])
+                self.assertIsNone(fixture.state["visual_mouse_click_binding"])
+                self.assertFalse(fixture.commands["Record next preview click"]())
+                self.assertEqual(len(fixture.project.examples), 1)
+
+    def test_preview_click_stays_armed_until_a_fresh_continuous_frame_is_clicked(self):
+        fixture = self._fixture(scope_mode="selected_window")
+        first_frame = fixture.state["frame"]
+        next_frame = Image.new("RGB", (80, 60), "blue")
+        next_frame.putdata([
+            (20, 35, 60) if (x // 8 + y // 8) % 2 else (240, 210, 150)
+            for y in range(60) for x in range(80)
+        ])
+        self.addCleanup(next_frame.close)
+        captures = []
+        original_capture = fixture.project.capture_aligned
+
+        def capture_spy(captured_frame, **values):
+            captures.append((captured_frame, dict(values)))
+            return original_capture(captured_frame, **values)
+
+        fixture.project.capture_aligned = capture_spy
+        self._arm_preview_click(fixture)
+        fixture.state["frame"] = next_frame
+        fixture.state["photo"] = fixture.photo.__class__()
+        fixture.state["visual_frame_id"] = 2
+        fixture.state["visual_frame_captured_at_ms"] = 20
+        fixture.state["visual_frame_captured_at_monotonic"] = 1.020
+        fixture.clock[0] = 1.020
+        self.assertTrue(fixture.state["bind_visual_alignment_frame"]())
+        fixture.state["update_mouse_record_controls"]()
+        self.assertIsNotNone(fixture.state["visual_mouse_click_binding"])
+        self.assertEqual(len(fixture.project.examples), 0)
+
+        event = self._preview_click_event(fixture, 75, 20)
+        self.assertEqual(fixture.state["begin"](event), "break")
+        self.assertEqual(fixture.state["finish"](event), "break")
+        self.assertEqual(len(fixture.project.examples), 1)
+        self.assertIs(captures[0][0], next_frame)
+        self.assertIsNot(captures[0][0], first_frame)
+        self.assertEqual(captures[0][1]["frame_id"], 2)
+        self.assertEqual(captures[0][1]["frame_timestamp_ms"], 20)
+        self.assertEqual(captures[0][1]["mouse_strength_percent"], 100)
+        self.assertEqual(
+            (fixture.project.examples[0].action, fixture.project.examples[0].input_source),
+            (1.0, "mouse"),
+        )
+
+    def test_preview_click_rejects_missing_focus_repeat_press_drag_and_outside(self):
+        unfocused = self._fixture(scope_mode="selected_window")
+        self.assertTrue(unfocused.commands["Record next preview click"]())
+        event = self._preview_click_event(unfocused, 40, 20)
+        self.assertEqual(unfocused.state["begin"](event), "break")
+        self.assertEqual(unfocused.state["finish"](event), "break")
+        self.assertEqual(unfocused.project.examples, ())
+        self.assertIn(
+            "Click not recorded. Use a fresh frame and click once inside the teaching box.",
+            [call.args[0] for call in unfocused.state["status"].set.call_args_list if call.args],
+        )
+
+        repeated = self._fixture(scope_mode="selected_window")
+        self._arm_preview_click(repeated)
+        event = self._preview_click_event(repeated, 40, 20)
+        self.assertEqual(repeated.state["begin"](event), "break")
+        self.assertTrue(repeated.state["visual_mouse_click_press"]["valid"])
+        self.assertEqual(repeated.state["begin"](event), "break")
+        self.assertFalse(repeated.state["visual_mouse_click_press"]["valid"])
+        self.assertEqual(repeated.state["finish"](event), "break")
+        self.assertEqual(repeated.project.examples, ())
+        self.assertFalse(repeated.commands["Record next preview click"]())
+        self.assertEqual(repeated.project.examples, ())
+
+        dragged = self._fixture(scope_mode="selected_window")
+        self._arm_preview_click(dragged)
+        event = self._preview_click_event(dragged, 40, 20)
+        self.assertEqual(dragged.state["begin"](event), "break")
+        self.assertEqual(
+            dragged.state["drag"](self._preview_click_event(dragged, 41, 20)),
+            "break",
+        )
+        self.assertEqual(dragged.state["finish"](event), "break")
+        self.assertEqual(dragged.project.examples, ())
+
+        outside = self._fixture(scope_mode="selected_window")
+        self._arm_preview_click(outside)
+        event = self._preview_click_event(outside, 3, 20)
+        self.assertEqual(outside.state["begin"](event), "break")
+        self.assertEqual(outside.state["finish"](event), "break")
+        self.assertEqual(outside.project.examples, ())
+
+    def test_preview_click_rejects_scope_changes_and_masked_regions(self):
+        for changed in (
+                "focus", "focus-none", "focus-error", "consent", "source", "label",
+                "mask", "frame", "photo", "display-size", "generation"):
+            with self.subTest(changed=changed):
+                fixture = self._fixture(scope_mode="selected_window")
+                self._arm_preview_click(fixture)
+                event = self._preview_click_event(fixture, 40, 20)
+                self.assertEqual(fixture.state["begin"](event), "break")
+                if changed == "focus":
+                    fixture.state["root"].focus_get = lambda: object()
+                elif changed == "focus-none":
+                    fixture.state["root"].focus_get = lambda: None
+                elif changed == "focus-error":
+                    def stale_focus_name():
+                        raise KeyError("synthetic invalid focus name")
+                    fixture.state["root"].focus_get = stale_focus_name
+                elif changed == "consent":
+                    fixture.consent[0] = False
+                elif changed == "source":
+                    fixture.selected_source[0] = "keyboard"
+                elif changed == "label":
+                    fixture.label_value[0] = "replacement label"
+                elif changed == "mask":
+                    fixture.state["vision_masks"] = ((10, 10, 12, 12),)
+                elif changed == "frame":
+                    fixture.state["visual_frame_id"] = 2
+                elif changed == "photo":
+                    fixture.state["photo"] = SimpleNamespace(
+                        width=lambda: 80, height=lambda: 60,
+                    )
+                elif changed == "display-size":
+                    fixture.photo.width_value = 81
+                else:
+                    fixture.state["visual_scope_generation"] = 2
+                self.assertEqual(fixture.state["finish"](event), "break")
+                self.assertEqual(fixture.project.examples, ())
+                self.assertIsNone(fixture.state["visual_mouse_click_binding"])
+
+        masked = self._fixture(scope_mode="selected_window")
+        masks = ((10, 10, 12, 12),)
+        masked.state["vision_masks"] = masks
+        masked.context["masks"] = masks
+        self._arm_preview_click(masked)
+        event = self._preview_click_event(masked, 10, 10)
+        self.assertEqual(masked.state["begin"](event), "break")
+        self.assertEqual(masked.state["finish"](event), "break")
+        self.assertEqual(masked.project.examples, ())
+
+    def test_cancelled_preview_click_leaves_unarmed_selection_gesture_unchanged(self):
+        fixture = self._fixture(scope_mode="selected_window")
+        self._arm_preview_click(fixture)
+        self.assertTrue(fixture.commands["Cancel preview click"]())
+        self.assertIsNone(fixture.state["visual_mouse_click_binding"])
+        self.assertIsNone(fixture.state["visual_mouse_click_press"])
+        self.assertEqual(
+            fixture.state["visual_mouse_click_text"].set.call_args.args[0],
+            "Record next preview click",
+        )
+        event = self._preview_click_event(fixture, 22, 18)
+        self.assertIsNone(fixture.state["begin"](event))
+        self.assertEqual(fixture.state["start"], (22, 18))
+        self.assertTrue(fixture.state["invalidate_analysis"].called)
+        self.assertEqual(fixture.project.examples, ())
 
 if __name__ == "__main__":
     unittest.main()
