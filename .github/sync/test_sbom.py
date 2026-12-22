@@ -142,6 +142,46 @@ class SbomContractTests(unittest.TestCase):
                 "1",
             )
 
+    def test_nuget_identity_casefolds_across_projects_while_purl_preserves_display_case(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            reference = '<ItemGroup><PackageReference Include="Example.NuGet" Version="2.4.1" /></ItemGroup>'
+            _write_fixture(root, _requirement(), _project(reference))
+            second_project = root / "src" / "dotnet" / "ShadowPlayer.Tool" / "ShadowPlayer.Tool.csproj"
+            second_project.parent.mkdir(parents=True)
+            second_project.write_text(
+                _project('<ItemGroup><PackageReference Include="example.nuget" Version="2.4.1" /></ItemGroup>'),
+                encoding="utf-8",
+            )
+            bom = build_bom(root, timestamp=FIXED_TIME)
+
+            packages = [item for item in bom["components"] if item.get("purl", "").startswith("pkg:nuget/")]
+            self.assertEqual(len(packages), 1)
+            package = packages[0]
+            self.assertEqual(package["name"], "Example.NuGet")
+            self.assertEqual(package["purl"], "pkg:nuget/Example.NuGet@2.4.1")
+            evidence = sorted(
+                value["value"] for value in package["properties"]
+                if value["name"] == "shadowplayer:evidence-source"
+            )
+            self.assertEqual(
+                evidence,
+                [
+                    "src/dotnet/ShadowPlayer.Host/ShadowPlayer.Host.csproj",
+                    "src/dotnet/ShadowPlayer.Tool/ShadowPlayer.Tool.csproj",
+                ],
+            )
+
+            dependencies = {item["ref"]: item["dependsOn"] for item in bom["dependencies"]}
+            self.assertEqual(
+                dependencies["urn:shadowplayer:dotnet-project:ShadowPlayer.Host"],
+                [package["bom-ref"]],
+            )
+            self.assertEqual(
+                dependencies["urn:shadowplayer:dotnet-project:ShadowPlayer.Tool"],
+                [package["bom-ref"]],
+            )
+
     def test_conflicting_dotnet_versions_in_one_project_are_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

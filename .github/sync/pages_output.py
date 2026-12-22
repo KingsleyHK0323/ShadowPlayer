@@ -131,7 +131,7 @@ SECRET_RE = re.compile(
     r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|"
     r"\b(?:password|secret|api[_ -]?key|access[_ -]?token)\s*[:=]\s*"
     r"['\"]?(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|"
-    r"[A-Za-z0-9+/=_-]{32,})"
+    r"[A-Za-z0-9+/=_-]{32,}))"
 )
 LOCAL_PATH_RE = re.compile(r"(?i)(?:\b[A-Z]:\\Users\\|\b/home/[A-Za-z0-9_.-]+/|file://)")
 NON_ENGLISH_RE = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]")

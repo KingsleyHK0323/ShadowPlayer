@@ -373,11 +373,13 @@ def build_bom(source_root: str | os.PathLike[str], *, timestamp: str | None = No
         })
         root_deps.append(ref)
 
-    nuget_components: dict[str, dict[str, object]] = {}
+    # NuGet identity is case-insensitive, while PURL name spelling is preserved.
+    nuget_components: dict[tuple[str, str], dict[str, object]] = {}
     for item in nuget:
-        ref = _purl("nuget", item["name"].casefold(), item["version"])
-        if ref not in nuget_components:
-            nuget_components[ref] = {
+        identity = (item["name"].casefold(), item["version"])
+        if identity not in nuget_components:
+            ref = _purl("nuget", item["name"], item["version"])
+            nuget_components[identity] = {
                 "type": "library",
                 "name": item["name"],
                 "version": item["version"],
@@ -389,8 +391,11 @@ def build_bom(source_root: str | os.PathLike[str], *, timestamp: str | None = No
                     _prop("shadowplayer:evidence-source", item["evidence"]),
                 ],
             }
-        elif _prop("shadowplayer:evidence-source", item["evidence"]) not in nuget_components[ref]["properties"]:
-            nuget_components[ref]["properties"].append(_prop("shadowplayer:evidence-source", item["evidence"]))
+        else:
+            ref = str(nuget_components[identity]["bom-ref"])
+            evidence = _prop("shadowplayer:evidence-source", item["evidence"])
+            if evidence not in nuget_components[identity]["properties"]:
+                nuget_components[identity]["properties"].append(evidence)
         project_deps[item["project_ref"]].append(ref)
     components.extend(nuget_components.values())
 
