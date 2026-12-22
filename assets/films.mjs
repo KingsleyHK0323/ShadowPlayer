@@ -1,4 +1,5 @@
 /* OpenAI-Codex_website01 */
+/* Modified by: OpenAI-Codex_FallbackD14 */
 const allowedFilmIds = new Set(["01-tour", "02-website", "03-trailer", "04-tutorial"]);
 const supportedLocales = new Set(["en", "zh-Hant", "zh-Hans", "ja", "ko", "fr", "de", "es", "pt-BR", "it", "ru", "pl", "tr", "ar", "hi", "id", "th", "vi"]);
 const captionNames = Object.freeze({
@@ -83,6 +84,7 @@ if (page && hero) {
     captionLocale: null,
     captionManual: false,
     captionMode: null,
+    captionFallback: false,
     selectedId: null,
     selectedRecord: null,
     selectionToken: 0,
@@ -102,6 +104,7 @@ if (page && hero) {
   }
 
   function selectedCaptionLocale() {
+    if (state.captionFallback) return "en";
     return state.captionManual && supportedLocales.has(state.captionLocale) ? state.captionLocale : locale();
   }
 
@@ -610,7 +613,7 @@ if (page && hero) {
     }
   }
 
-  function replaceTrack(record, token, language = selectedCaptionLocale()) {
+  function replaceTrack(record, token, language = selectedCaptionLocale(), { preserveCaptionError = false } = {}) {
     const selectedLanguage = supportedLocales.has(language) ? language : "en";
     const source = captionUrl(record, selectedLanguage);
     const currentMode = ui.track?.track?.mode;
@@ -627,10 +630,16 @@ if (page && hero) {
       track.src = source.href;
       track.addEventListener("error", () => {
         if (token !== state.selectionToken || ui.track !== track || !state.selectedId) return;
+        if (selectedLanguage !== "en" && captionUrl(record, "en")) {
+          state.captionFallback = true;
+          replaceTrack(record, token, "en", { preserveCaptionError: true });
+        }
         setStatus(copy("captionsError"), false, "captions");
       });
       track.addEventListener("load", () => {
-        if (token === state.selectionToken && ui.track === track && state.statusKind === "captions") setStatus("", false);
+        if (token === state.selectionToken && ui.track === track && state.statusKind === "captions" && !preserveCaptionError) {
+          setStatus("", false);
+        }
       });
     }
     ui.track.replaceWith(track);
@@ -640,7 +649,7 @@ if (page && hero) {
     }
     if (ui.captionLanguage) ui.captionLanguage.value = selectedLanguage;
     setDownload(page.querySelector('[data-film-download="vtt"]'), source, record, selectedLanguage);
-    if (state.statusKind === "captions") setStatus("", false);
+    if (state.statusKind === "captions" && !preserveCaptionError) setStatus("", false);
   }
 
   function tryPlaySelected(token) {
@@ -678,6 +687,7 @@ if (page && hero) {
     state.chapterController?.abort();
     state.selectedId = id;
     state.selectedRecord = record;
+    state.captionFallback = false;
     state.pendingSeek = null;
     state.lastSharedSecond = Math.floor(Number(seekSeconds) || 0);
     ui.player.hidden = false;
@@ -714,6 +724,7 @@ if (page && hero) {
     rememberCaptionMode();
     state.selectedId = null;
     state.selectedRecord = null;
+    state.captionFallback = false;
     state.pendingSeek = null;
     state.chapterController?.abort();
     state.chapterController = null;
@@ -883,6 +894,7 @@ if (page && hero) {
     if (!supportedLocales.has(language)) { syncCaptionLanguageControl(); return; }
     state.captionManual = true;
     state.captionLocale = language;
+    state.captionFallback = false;
     syncCaptionLanguageControl();
     if (state.selectedRecord && state.selectedId) replaceTrack(state.selectedRecord, state.selectionToken, language);
   });
@@ -922,7 +934,10 @@ if (page && hero) {
     state.focusIntentToken += 1;
     applyCopy();
     renderCatalog();
-    if (state.selectedRecord && !state.captionManual) replaceTrack(state.selectedRecord, state.selectionToken, locale());
+    if (state.selectedRecord && !state.captionManual) {
+      state.captionFallback = false;
+      replaceTrack(state.selectedRecord, state.selectionToken, locale());
+    }
     const statusKey = state.statusKind === "media" ? "loadError" : state.statusKind === "details" ? "manifestError" : state.statusKind === "captions" ? "captionsError" : "";
     if (statusKey) setStatus(copy(statusKey), Boolean(ui.retry && !ui.retry.hidden), state.statusKind);
     if (state.selectedRecord) ui.downloads.forEach(restoreDownloadLink);

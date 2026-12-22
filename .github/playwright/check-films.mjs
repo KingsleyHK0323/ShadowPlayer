@@ -1174,13 +1174,20 @@ async function checkCaptionLanguageLifecycle(page, engine, base, data, id, local
     } catch { /* A failed browser navigation already discarded the page-local probe. */ }
   }
 }
+async function waitForMetadata(page, minimumReadyState = 1, expectedSource = null) {
+  await page.waitForFunction(({ minimum, source }) => {
+    const node = document.querySelector("[data-film-player] > video[data-film-video]");
+    return Boolean(node && (node.error || (node.readyState >= minimum && (!source || node.currentSrc === source))));
+  }, { minimum: minimumReadyState, source: expectedSource }, { timeout: 20_000 });
+  return page.locator("[data-film-player] > video[data-film-video]").evaluate((node) => ({ readyState: node.readyState, duration: node.duration, error: node.error?.code ?? null, currentSrc: node.currentSrc }));
+}
 async function checkDecodedFilm(page, engine, data, id, { activate = true, expectedPlaying = true, expectedTime = null } = {}) {
   const { video, item, chapters } = await checkFilmControls(page, engine, page.url(), data, id, true, activate);
   const expectedSource = voicePlaybackHref(page.url(), data, id, item);
   let metadata;
   try { metadata = await waitForMetadata(page, expectedPlaying ? 2 : 1, expectedPlaying ? expectedSource : null); }
   catch (error) {
-    check(engine, `metadata-${id}`, false, `Timed out waiting for ${id} metadata.`);
+    check(engine, `metadata-${id}`, false, `${id} metadata wait failed: ${safeDiagnosticTail(error)}`);
     if (expectedPlaying) check(engine, `decoded-frame-${id}`, false, `Timed out waiting for a decoded frame from ${id}.`);
     return { video, item, chapters, metadata: null };
   }
@@ -2245,3 +2252,4 @@ async function main() {
 
 await main();
 // Modified by: OpenAI-Codex_Website03
+// Modified by: OpenAI-Codex_D14
