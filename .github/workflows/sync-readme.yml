@@ -1,0 +1,277 @@
+# Authored by: OpenAI-Codex_GitHubREPOManager02
+name: Sync release notes
+
+on:
+  release:
+    types:
+      - published
+  workflow_dispatch: {}
+
+permissions: {}
+
+concurrency:
+  group: shadowplayer-pages-workflow
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Update Source_Code release documentation
+    if: >-
+      ${{ github.repository == 'KingsleyHK0323/ShadowPlayer' &&
+      ((github.event_name == 'release' && github.event.action == 'published') ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/Source_Code')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - name: Check out trusted Source_Code history
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: refs/heads/Source_Code
+          path: source
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify event, branch and isolated output paths
+        id: prepare
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_ACTION: ${{ github.event.action }}
+          REPOSITORY: ${{ github.repository }}
+          REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          if [[ "$REPOSITORY" != 'KingsleyHK0323/ShadowPlayer' ]]; then
+            echo '::error::This workflow only accepts the official repository.'
+            exit 1
+          fi
+          case "$EVENT_NAME" in
+            release)
+              if [[ "$EVENT_ACTION" != 'published' ]]; then
+                echo '::error::Only a published release is accepted.'
+                exit 1
+              fi
+              ;;
+            workflow_dispatch)
+              if [[ "$REF" != 'refs/heads/Source_Code' ]]; then
+                echo '::error::Manual runs must use Source_Code.'
+                exit 1
+              fi
+              ;;
+            *)
+              echo '::error::The event type is not allowlisted.'
+              exit 1
+              ;;
+          esac
+          SRC="$GITHUB_WORKSPACE/source"
+          OUT="$RUNNER_TEMP/shadowplayer-readme-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          DRAFT="$RUNNER_TEMP/release-draft.md"
+          PATCH="$RUNNER_TEMP/shadowplayer-readme-patch-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          if [[ ! -d "$SRC" || -L "$SRC" || "$(git -C "$SRC" branch --show-current)" != 'Source_Code' ]]; then
+            echo '::error::The trusted Source_Code checkout is unavailable.'
+            exit 1
+          fi
+          for path in "$OUT" "$DRAFT" "$PATCH"; do
+            if [[ -e "$path" || -L "$path" ]]; then
+              echo '::error::A unique runner output path already exists.'
+              exit 1
+            fi
+          done
+          if [[ -n "$(git -C "$SRC" status --porcelain=v1 --untracked-files=all)" ]]; then
+            echo '::error::The Source_Code checkout is not clean.'
+            exit 1
+          fi
+          base_sha="$(git -C "$SRC" rev-parse --verify HEAD)"
+          if [[ ! "$base_sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo '::error::The Source_Code checkout did not resolve to a full commit id.'
+            exit 1
+          fi
+          printf 'SRC=%s\nOUT=%s\nDRAFT=%s\nPATCH=%s\nSOURCE_BASE_SHA=%s\n' "$SRC" "$OUT" "$DRAFT" "$PATCH" "$base_sha" >> "$GITHUB_ENV"
+          printf 'base_sha=%s\n' "$base_sha" >> "$GITHUB_OUTPUT"
+          printf 'Source_Code commit: %s\n' "$base_sha"
+
+      - name: Check branch protection and concurrent updates
+        id: branch
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_BASE_SHA: ${{ steps.prepare.outputs.base_sha }}
+        run: |
+          set -euo pipefail
+          push_allowed='false'
+          reason='protection-unverified'
+          protected='unknown'
+          if value="$(gh api repos/KingsleyHK0323/ShadowPlayer/branches/Source_Code --jq '.protected' 2>/dev/null)"; then
+            case "$value" in
+              true) protected='true' ;;
+              false) protected='false' ;;
+              *) protected='unknown' ;;
+            esac
+          fi
+          remote_sha="$(git ls-remote https://github.com/KingsleyHK0323/ShadowPlayer.git refs/heads/Source_Code 2>/dev/null | awk '$2 == "refs/heads/Source_Code" { print $1 }' || true)"
+          if [[ "$remote_sha" != "$SOURCE_BASE_SHA" ]]; then
+            reason='source-branch-moved'
+          elif [[ "$protected" == 'true' ]]; then
+            reason='source-branch-protected'
+          elif [[ "$protected" == 'false' ]]; then
+            push_allowed='true'
+            reason='unprotected-and-current'
+          fi
+          printf 'push_allowed=%s\nreason=%s\n' "$push_allowed" "$reason" >> "$GITHUB_OUTPUT"
+
+      - name: Run independent synchronization unit tests
+        shell: bash
+        run: python3 -B -m unittest discover -s "$SRC/.github/sync" -p 'test_*.py' -v
+
+      - name: Read published release data
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B "$SRC/.github/sync/release_data.py" --out "$OUT"
+
+      - name: Update README and Change Log draft
+        shell: bash
+        run: python3 -B "$SRC/.github/sync/release_notes.py" --source "$SRC" --out "$OUT" --write --draft "$DRAFT"
+
+      - name: Commit permitted documentation or prepare a review patch
+        id: sync
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PUSH_ALLOWED: ${{ steps.branch.outputs.push_allowed }}
+          BLOCK_REASON: ${{ steps.branch.outputs.reason }}
+          SOURCE_BASE_SHA: ${{ steps.prepare.outputs.base_sha }}
+        run: |
+          set -euo pipefail
+          make_patch() {
+            local reason="$1"
+            local commit_sha="${2:-}"
+            if [[ -e "$PATCH" || -L "$PATCH" ]]; then
+              echo '::error::The review patch path already exists.'
+              return 1
+            fi
+            mkdir -m 700 -- "$PATCH"
+            local patch_file="$PATCH/Source_Code-release-notes.patch"
+            local info_file="$PATCH/README.txt"
+            if [[ -n "$commit_sha" ]]; then
+              git -C "$SRC" show --format= --binary --no-ext-diff "$commit_sha" -- README.md 'Change Log.md' > "$patch_file"
+            else
+              git -C "$SRC" diff --binary --no-ext-diff -- README.md 'Change Log.md' > "$patch_file"
+            fi
+            if [[ ! -s "$patch_file" ]]; then
+              echo '::error::A requested review patch is empty.'
+              return 1
+            fi
+            printf 'Reason: %s\nBase commit: %s\nFiles: README.md, Change Log.md\n\nReview this exact patch through the repository authorized pull request process. This workflow does not open a pull request, bypass branch protection, or modify a release.\n' "$reason" "$SOURCE_BASE_SHA" > "$info_file"
+            printf 'changed=true\nfallback=true\nresult=manual-review-required\npatch_dir=%s\n' "$PATCH" >> "$GITHUB_OUTPUT"
+          }
+          if ! git -C "$SRC" diff --cached --quiet; then
+            echo '::error::The synchronization checkout has unexpected staged changes.'
+            exit 1
+          fi
+          if [[ -n "$(git -C "$SRC" ls-files --others --exclude-standard)" ]]; then
+            echo '::error::The synchronization checkout has unexpected untracked files.'
+            exit 1
+          fi
+          changed="$(git -C "$SRC" diff --name-only --no-renames)"
+          if [[ -z "$changed" ]]; then
+            if [[ -n "$(git -C "$SRC" status --porcelain=v1 --untracked-files=all)" ]]; then
+              echo '::error::The synchronization checkout has an unexpected file state.'
+              exit 1
+            fi
+            printf 'changed=false\nfallback=false\nresult=no-change\n' >> "$GITHUB_OUTPUT"
+            echo 'No release documentation changes were required.'
+            exit 0
+          fi
+          while IFS= read -r path; do
+            case "$path" in
+              README.md|'Change Log.md') ;;
+              *) echo '::error::The generator changed a file outside the documentation allowlist.'; exit 1 ;;
+            esac
+          done <<< "$changed"
+          git -C "$SRC" diff --check
+          if [[ "$PUSH_ALLOWED" != 'true' ]]; then
+            make_patch "$BLOCK_REASON"
+            exit 0
+          fi
+          remote_before="$(git ls-remote https://github.com/KingsleyHK0323/ShadowPlayer.git refs/heads/Source_Code 2>/dev/null | awk '$2 == "refs/heads/Source_Code" { print $1 }' || true)"
+          if [[ "$remote_before" != "$SOURCE_BASE_SHA" ]]; then
+            make_patch 'source-branch-moved-before-commit'
+            exit 0
+          fi
+          git -C "$SRC" add -- README.md 'Change Log.md'
+          staged="$(git -C "$SRC" diff --cached --name-only --no-renames)"
+          while IFS= read -r path; do
+            case "$path" in
+              README.md|'Change Log.md') ;;
+              *) echo '::error::The staged update is outside the documentation allowlist.'; exit 1 ;;
+            esac
+          done <<< "$staged"
+          git -C "$SRC" diff --cached --check
+          git -C "$SRC" -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m 'Synchronize published release metadata [skip ci]'
+          commit_sha="$(git -C "$SRC" rev-parse --verify HEAD)"
+          parent_sha="$(git -C "$SRC" rev-parse --verify HEAD^)"
+          if [[ "$parent_sha" != "$SOURCE_BASE_SHA" || -n "$(git -C "$SRC" status --porcelain=v1 --untracked-files=all)" ]]; then
+            echo '::error::The documentation commit does not match its verified base.'
+            exit 1
+          fi
+          remote_before_push="$(git ls-remote https://github.com/KingsleyHK0323/ShadowPlayer.git refs/heads/Source_Code 2>/dev/null | awk '$2 == "refs/heads/Source_Code" { print $1 }' || true)"
+          if [[ "$remote_before_push" != "$SOURCE_BASE_SHA" ]]; then
+            make_patch 'source-branch-moved-before-push' "$commit_sha"
+            exit 0
+          fi
+          askpass="$RUNNER_TEMP/shadowplayer-git-askpass-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.sh"
+          if [[ -e "$askpass" || -L "$askpass" ]]; then
+            echo '::error::The isolated Git authentication helper already exists.'
+            exit 1
+          fi
+          umask 077
+          set -C
+          cat > "$askpass" <<'ASKPASS'
+          #!/bin/sh
+          case "$1" in
+            *Username*) printf '%s\n' 'x-access-token' ;;
+            *Password*) printf '%s\n' "$GITHUB_TOKEN" ;;
+            *) exit 1 ;;
+          esac
+          ASKPASS
+          set +C
+          chmod 700 "$askpass"
+          set +e
+          GIT_ASKPASS="$askpass" GIT_TERMINAL_PROMPT=0 git -C "$SRC" push origin HEAD:refs/heads/Source_Code >/dev/null 2>&1
+          push_code=$?
+          set -e
+          remote_after="$(git ls-remote https://github.com/KingsleyHK0323/ShadowPlayer.git refs/heads/Source_Code 2>/dev/null | awk '$2 == "refs/heads/Source_Code" { print $1 }' || true)"
+          if [[ "$remote_after" == "$commit_sha" ]]; then
+            printf 'changed=true\nfallback=false\nresult=pushed\n' >> "$GITHUB_OUTPUT"
+            printf 'Documentation commit pushed: %s\n' "$commit_sha"
+            exit 0
+          fi
+          if git -C "$SRC" fetch --no-tags origin refs/heads/Source_Code >/dev/null 2>&1 && git -C "$SRC" merge-base --is-ancestor "$commit_sha" FETCH_HEAD; then
+            printf 'changed=true\nfallback=false\nresult=pushed-and-advanced\n' >> "$GITHUB_OUTPUT"
+            printf 'Documentation commit is present in Source_Code: %s\n' "$commit_sha"
+            exit 0
+          fi
+          if [[ "$push_code" -eq 0 ]]; then
+            make_patch 'push-result-could-not-be-confirmed' "$commit_sha"
+          else
+            make_patch 'push-denied-or-source-branch-moved' "$commit_sha"
+          fi
+
+      - name: Upload exact manual review patch
+        if: always() && steps.sync.outputs.fallback == 'true'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: shadowplayer-readme-review-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ steps.sync.outputs.patch_dir }}
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Report blocked automatic documentation update
+        if: steps.sync.outputs.fallback == 'true'
+        shell: bash
+        run: |
+          echo '::error::Automatic Source_Code documentation update was blocked; review the uploaded patch artifact.'
+          exit 1

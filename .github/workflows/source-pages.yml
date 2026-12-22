@@ -1,14 +1,33 @@
-# Authored by: OpenAI-Codex
-name: Deploy website on source updates
+# Authored by: OpenAI-Codex_GitHubREPOManager02
+name: Publish Pages from trusted source and site
 
 on:
   push:
     branches:
       - Source_Code
-  workflow_dispatch:
+    paths:
+      - README.md
+      - Change Log.md
+      - docs/**
+      - .github/sync/**
+      - .github/workflows/source-pages.yml
+      - .github/workflows/sync-readme.yml
+      - packaging/windows/beta/requirements-build.txt
+      - src/dotnet/ShadowPlayer.Host/ShadowPlayer.Host.csproj
+  release:
+    types:
+      - published
+  workflow_dispatch: {}
+  workflow_run:
+    workflows:
+      - Windows beta candidate
+      - Sync release notes
+    types:
+      - completed
 
 permissions:
   contents: read
+  actions: read
   pages: read
 
 concurrency:
@@ -16,81 +35,334 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  package:
-    name: Package the Website branch
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
+  gate:
+    name: Validate trusted Source_Code event
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
     outputs:
-      site_ready: ${{ steps.site.outputs.ready }}
+      approved: ${{ steps.event.outputs.approved }}
+      trigger_kind: ${{ steps.event.outputs.trigger_kind }}
+      trigger_run_id: ${{ steps.event.outputs.trigger_run_id }}
+      trigger_run_conclusion: ${{ steps.event.outputs.trigger_run_conclusion }}
     steps:
-      - name: Check whether the Website branch exists
-        id: branch
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Reject untrusted event metadata
+        id: event
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REPOSITORY: ${{ github.repository }}
+          REF: ${{ github.ref }}
+          RELEASE_ACTION: ${{ github.event.action }}
+          RUN_REPOSITORY: ${{ github.event.workflow_run.repository.full_name }}
+          RUN_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          RUN_EVENT: ${{ github.event.workflow_run.event }}
+          RUN_NAME: ${{ github.event.workflow_run.name }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
         run: |
           set -euo pipefail
-          status="$(curl --silent --show-error --output /dev/null \
-            --write-out '%{http_code}' \
-            --header 'Accept: application/vnd.github+json' \
-            --header "Authorization: Bearer $GH_TOKEN" \
-            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/git/ref/heads/Website")"
-          case "$status" in
-            200)
-              echo "exists=true" >> "$GITHUB_OUTPUT"
+          if [[ "$REPOSITORY" != 'KingsleyHK0323/ShadowPlayer' ]]; then
+            echo '::error::This workflow only accepts the official repository.'
+            exit 1
+          fi
+          trigger_kind='none'
+          trigger_run_id=''
+          trigger_run_conclusion='not-applicable'
+          case "$EVENT_NAME" in
+            push)
+              if [[ "$REF" != 'refs/heads/Source_Code' ]]; then
+                echo '::error::A Source_Code push is required.'
+                exit 1
+              fi
               ;;
-            404)
-              echo "exists=false" >> "$GITHUB_OUTPUT"
-              echo "::notice::Website branch is unavailable; deployment is skipped."
+            release)
+              if [[ "$RELEASE_ACTION" != 'published' ]]; then
+                echo '::error::Only a published release is accepted.'
+                exit 1
+              fi
+              ;;
+            workflow_dispatch)
+              if [[ "$REF" != 'refs/heads/Source_Code' ]]; then
+                echo '::error::Manual runs must use Source_Code.'
+                exit 1
+              fi
+              ;;
+            workflow_run)
+              if [[ "$RUN_REPOSITORY" != 'KingsleyHK0323/ShadowPlayer' || ! "$RUN_ID" =~ ^[0-9]{1,20}$ ]]; then
+                echo '::error::The completed workflow is not from the official repository.'
+                exit 1
+              fi
+              case "$RUN_CONCLUSION" in
+                success|failure|cancelled|timed_out|action_required|neutral|skipped|stale) ;;
+                *) echo '::error::The completed workflow conclusion is missing or invalid.'; exit 1 ;;
+              esac
+              case "$RUN_NAME" in
+                'Windows beta candidate')
+                  if [[ "$RUN_BRANCH" != 'Source_Code' || ( "$RUN_EVENT" != 'push' && "$RUN_EVENT" != 'workflow_dispatch' ) ]]; then
+                    echo '::error::The Windows candidate run is outside the Source_Code push/manual allowlist.'
+                    exit 1
+                  fi
+                  trigger_kind='windows-beta'
+                  ;;
+                'Sync release notes')
+                  if [[ "$RUN_EVENT" != 'release' && "$RUN_EVENT" != 'workflow_dispatch' ]]; then
+                    echo '::error::The documentation sync run is outside its release/manual allowlist.'
+                    exit 1
+                  fi
+                  trigger_kind='readme-sync'
+                  ;;
+                *)
+                  echo '::error::The completed workflow name is not allowlisted.'
+                  exit 1
+                  ;;
+              esac
+              trigger_run_id="$RUN_ID"
+              trigger_run_conclusion="$RUN_CONCLUSION"
               ;;
             *)
-              echo "::error::Unable to inspect the Website branch (HTTP $status)."
+              echo '::error::The event type is not allowlisted.'
               exit 1
               ;;
           esac
+          echo 'approved=true' >> "$GITHUB_OUTPUT"
+          printf 'trigger_kind=%s\ntrigger_run_id=%s\ntrigger_run_conclusion=%s\n' "$trigger_kind" "$trigger_run_id" "$trigger_run_conclusion" >> "$GITHUB_OUTPUT"
+          if [[ "$trigger_kind" != 'none' ]]; then
+            printf 'Completed %s run %s concluded: %s.\n' "$trigger_kind" "$trigger_run_id" "$trigger_run_conclusion" >> "$GITHUB_STEP_SUMMARY"
+          fi
 
-      - name: Check out Website
-        if: steps.branch.outputs.exists == 'true'
+  package:
+    name: Build and verify the Pages artifact
+    needs: gate
+    if: needs.gate.outputs.approved == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+      pages: read
+    outputs:
+      verified: ${{ steps.verify.outputs.verified }}
+      source_sha: ${{ steps.prepare.outputs.source_sha }}
+      site_sha: ${{ steps.prepare.outputs.site_sha }}
+    steps:
+      - name: Check out trusted Source_Code history
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          ref: Website
+          ref: refs/heads/Source_Code
+          path: source
+          fetch-depth: 0
           persist-credentials: false
 
-      - name: Inspect static website
-        if: steps.branch.outputs.exists == 'true'
-        id: site
+      - name: Check out the Website branch
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: KingsleyHK0323/ShadowPlayer
+          ref: refs/heads/Website
+          path: site
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify checkouts and reserve isolated output path
+        id: prepare
+        shell: bash
+        env:
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [[ "$REPOSITORY" != 'KingsleyHK0323/ShadowPlayer' ]]; then
+            echo '::error::Unexpected repository.'
+            exit 1
+          fi
+          SRC="$GITHUB_WORKSPACE/source"
+          SITE="$GITHUB_WORKSPACE/site"
+          OUT="$RUNNER_TEMP/shadowplayer-pages-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          if [[ ! -d "$SRC" || -L "$SRC" || ! -d "$SITE" || -L "$SITE" ]]; then
+            echo '::error::A trusted checkout is missing or linked.'
+            exit 1
+          fi
+          if [[ -e "$OUT" || -L "$OUT" ]]; then
+            echo '::error::The unique output path already exists.'
+            exit 1
+          fi
+          source_branch="$(git -C "$SRC" branch --show-current)"
+          site_branch="$(git -C "$SITE" branch --show-current)"
+          source_sha="$(git -C "$SRC" rev-parse --verify HEAD)"
+          site_sha="$(git -C "$SITE" rev-parse --verify HEAD)"
+          if [[ "$source_branch" != 'Source_Code' || "$site_branch" != 'Website' ]]; then
+            echo '::error::A checkout is not on its allowlisted branch.'
+            exit 1
+          fi
+          if [[ ! "$source_sha" =~ ^[0-9a-f]{40}$ || ! "$site_sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo '::error::A checkout did not resolve to a full commit id.'
+            exit 1
+          fi
+          if [[ -n "$(git -C "$SRC" status --porcelain=v1)" || -n "$(git -C "$SITE" status --porcelain=v1)" ]]; then
+            echo '::error::A checkout is not clean.'
+            exit 1
+          fi
+          printf 'SRC=%s\nSITE=%s\nOUT=%s\nSOURCE_SHA=%s\nSITE_SHA=%s\n' "$SRC" "$SITE" "$OUT" "$source_sha" "$site_sha" >> "$GITHUB_ENV"
+          printf 'source_sha=%s\nsite_sha=%s\nout=%s\n' "$source_sha" "$site_sha" "$OUT" >> "$GITHUB_OUTPUT"
+          printf 'Source_Code commit: %s\nWebsite commit: %s\n' "$source_sha" "$site_sha"
+
+      - name: Verify exact Website commit passed its hosted workflow
+        id: website_ci
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SITE_SHA: ${{ steps.prepare.outputs.site_sha }}
+          WEBSITE_CI_WORKFLOW_PATH: .github/workflows/website-pages.yml
+        run: |
+          set -euo pipefail
+          if [[ ! "$SITE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo '::error::The Website checkout is not a full commit id.'
+            exit 1
+          fi
+          runs_json="$(gh api --paginate --slurp "repos/KingsleyHK0323/ShadowPlayer/actions/runs?head_sha=$SITE_SHA&branch=Website&per_page=100")"
+          run_json="$(printf '%s' "$runs_json" | jq -cer --arg sha "$SITE_SHA" --arg repo 'KingsleyHK0323/ShadowPlayer' --arg path "$WEBSITE_CI_WORKFLOW_PATH" '
+            [.[].workflow_runs[]? |
+              select(
+                .head_sha == $sha and
+                .head_branch == "Website" and
+                (.event == "push" or .event == "workflow_dispatch") and
+                ((.repository.full_name // "") == $repo) and
+                ((.head_repository.full_name // .repository.full_name // "") == $repo) and
+                (.path == $path or .path == ($path + "@refs/heads/Website"))
+              )
+            ]
+            | sort_by(.run_number, .run_attempt)
+            | if length == 0 then error("no exact Website workflow run") else last end
+          ' 2>/dev/null)" || {
+            echo '::error::No trusted Website workflow run exists for the exact Website commit.'
+            exit 1
+          }
+          if ! printf '%s' "$run_json" | jq -e --arg sha "$SITE_SHA" '
+            .head_sha == $sha and .head_branch == "Website" and
+            (.event == "push" or .event == "workflow_dispatch") and
+            .status == "completed" and .conclusion == "success"
+          ' >/dev/null; then
+            echo '::error::The latest exact-commit Website workflow did not complete successfully.'
+            exit 1
+          fi
+          run_id="$(printf '%s' "$run_json" | jq -er '.id | select(type == "number")')"
+          run_attempt="$(printf '%s' "$run_json" | jq -er '.run_attempt | select(type == "number" and . >= 1)')"
+          workflow_id="$(printf '%s' "$run_json" | jq -er '.workflow_id | select(type == "number")')"
+          if [[ ! "$run_id" =~ ^[0-9]{1,20}$ || ! "$run_attempt" =~ ^[1-9][0-9]{0,3}$ || ! "$workflow_id" =~ ^[0-9]{1,20}$ ]]; then
+            echo '::error::The Website workflow identifiers are invalid.'
+            exit 1
+          fi
+          workflow_json="$(gh api "repos/KingsleyHK0323/ShadowPlayer/actions/workflows/$workflow_id")"
+          if ! printf '%s' "$workflow_json" | jq -e --arg path "$WEBSITE_CI_WORKFLOW_PATH" --argjson id "$workflow_id" '
+            .id == $id and .path == $path and .state == "active"
+          ' >/dev/null; then
+            echo '::error::The exact Website workflow id does not match the required workflow path.'
+            exit 1
+          fi
+          jobs_pages="$(gh api --paginate --slurp "repos/KingsleyHK0323/ShadowPlayer/actions/runs/$run_id/attempts/$run_attempt/jobs?per_page=100")"
+          jobs_json="$(printf '%s' "$jobs_pages" | jq -cer '[.[].jobs[]?]' 2>/dev/null)" || {
+            echo '::error::The exact Website workflow attempt jobs could not be read.'
+            exit 1
+          }
+          job_set="$(printf '%s' "$jobs_json" | jq -er --arg browser 'Browser-check deployed Pages' '
+            def ok($n): ([.[] | select(.name == $n)]) as $m | (($m | length) == 1 and $m[0].status == "completed" and $m[0].conclusion == "success");
+            def browser_ok: ([.[] | select(.name == $browser)]) as $m | if ($m | length) == 0 then true elif ($m | length) == 1 then ($m[0].status == "completed" and ($m[0].conclusion == "success" or $m[0].conclusion == "skipped")) else false end;
+            def d12: ok("Check and package website") and ok("Deploy to GitHub Pages") and browser_ok;
+            def d13: ok("Check Website source and hosted preview") and ok("Trusted Website push/manual gate and Pages package") and ok("Deploy to GitHub Pages") and browser_ok;
+            if (d12 and (d13 | not)) then "D12"
+            elif (d13 and (d12 | not)) then "D13"
+            else error("required Website jobs are absent, skipped, incomplete, or unsuccessful") end
+          ' 2>/dev/null)" || {
+            echo '::error::The same-attempt Website jobs are missing, skipped or unsuccessful.'
+            exit 1
+          }
+          printf 'run_id=%s\nrun_attempt=%s\nworkflow_id=%s\njob_set=%s\n' "$run_id" "$run_attempt" "$workflow_id" "$job_set" >> "$GITHUB_OUTPUT"
+          printf 'Accepted Website CI run %s attempt %s for %s with the %s required-job set.\n' "$run_id" "$run_attempt" "$SITE_SHA" "$job_set"
+          printf 'Accepted Website CI: run %s, attempt %s, commit %s, job set %s.\n' "$run_id" "$run_attempt" "$SITE_SHA" "$job_set" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Preserve Website entry and symlink checks
         shell: bash
         run: |
           set -euo pipefail
-          if [[ -L index.html ]]; then
-            echo "::error::The website entry point must not be a symbolic link."
+          if [[ -L "$SITE/index.html" || ! -f "$SITE/index.html" ]]; then
+            echo '::error::The Website checkout needs a regular root index.html.'
             exit 1
-          elif [[ ! -f index.html ]]; then
-            echo "ready=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::No root index.html exists; deployment is skipped."
-          else
-            if find . -path './.git' -prune -o -type l -print -quit | grep -q .; then
-              echo "::error::The website contains a symbolic link."
-              exit 1
-            fi
-            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+          if find "$SITE" -path "$SITE/.git" -prune -o -type l -print -quit | grep -q .; then
+            echo '::error::The Website checkout contains a symbolic link.'
+            exit 1
+          fi
+          if [[ -L "$SRC/.github/sync" || ! -d "$SRC/.github/sync" ]]; then
+            echo '::error::Trusted synchronization tools are missing or linked.'
+            exit 1
+          fi
+
+      - name: Run trusted synchronization unit tests
+        shell: bash
+        run: python3 -B -m unittest discover -s "$SRC/.github/sync" -p 'test_*.py' -v
+
+      - name: Build static Pages output
+        shell: bash
+        run: python3 -B "$SRC/.github/sync/pages_output.py" --site "$SITE" --source "$SRC" --out "$OUT"
+
+      - name: Read published release metadata
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B "$SRC/.github/sync/release_data.py" --out "$OUT"
+
+      - name: Build release change data
+        shell: bash
+        run: python3 -B "$SRC/.github/sync/release_notes.py" --source "$SRC" --out "$OUT"
+
+      - name: Read Windows candidate metrics
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SYNC_TRIGGER_KIND: ${{ needs.gate.outputs.trigger_kind }}
+          SYNC_TRIGGER_RUN_ID: ${{ needs.gate.outputs.trigger_run_id }}
+          SYNC_TRIGGER_RUN_CONCLUSION: ${{ needs.gate.outputs.trigger_run_conclusion }}
+        run: python3 -B "$SRC/.github/sync/metrics.py" --out "$OUT"
+
+      - name: Generate software bill of materials
+        shell: bash
+        run: python3 -B "$SRC/.github/sync/sbom.py" --source "$SRC" --out "$OUT"
+
+      - name: Verify every Pages output and required CI check
+        id: verify
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B "$SRC/.github/sync/verify_output.py" --out "$OUT" --source "$SRC" --site "$SITE"
+          echo 'verified=true' >> "$GITHUB_OUTPUT"
+
+      - name: Recheck both branch heads before upload
+        shell: bash
+        env:
+          EXPECTED_SOURCE_SHA: ${{ steps.prepare.outputs.source_sha }}
+          EXPECTED_SITE_SHA: ${{ steps.prepare.outputs.site_sha }}
+        run: |
+          set -euo pipefail
+          refs="$(git ls-remote https://github.com/KingsleyHK0323/ShadowPlayer.git refs/heads/Source_Code refs/heads/Website)"
+          source_sha="$(printf '%s\n' "$refs" | awk '$2 == "refs/heads/Source_Code" { print $1 }')"
+          site_sha="$(printf '%s\n' "$refs" | awk '$2 == "refs/heads/Website" { print $1 }')"
+          if [[ "$source_sha" != "$EXPECTED_SOURCE_SHA" || "$site_sha" != "$EXPECTED_SITE_SHA" ]]; then
+            echo '::error::A branch head moved during Pages validation.'
+            exit 1
           fi
 
       - name: Configure GitHub Pages
-        if: steps.site.outputs.ready == 'true'
         uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5
 
-      - name: Upload website artifact
-        if: steps.site.outputs.ready == 'true'
+      - name: Upload only the verified Pages output
         uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4
         with:
-          path: .
+          path: ${{ steps.prepare.outputs.out }}
 
   deploy:
     name: Deploy to GitHub Pages
     needs: package
-    if: needs.package.outputs.site_ready == 'true'
-    runs-on: ubuntu-latest
+    if: needs.package.result == 'success' && needs.package.outputs.verified == 'true'
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       pages: write
@@ -102,6 +374,26 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
-      - name: Deploy website
+      - name: Recheck Source_Code and Website heads before deployment
+        shell: bash
+        env:
+          EXPECTED_SOURCE_SHA: ${{ needs.package.outputs.source_sha }}
+          EXPECTED_SITE_SHA: ${{ needs.package.outputs.site_sha }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$EXPECTED_SOURCE_SHA" =~ ^[0-9a-f]{40}$ || ! "$EXPECTED_SITE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo '::error::Verified branch commit ids are missing.'
+            exit 1
+          fi
+          refs="$(git ls-remote https://github.com/KingsleyHK0323/ShadowPlayer.git refs/heads/Source_Code refs/heads/Website)"
+          source_sha="$(printf '%s\n' "$refs" | awk '$2 == "refs/heads/Source_Code" { print $1 }')"
+          site_sha="$(printf '%s\n' "$refs" | awk '$2 == "refs/heads/Website" { print $1 }')"
+          if [[ "$source_sha" != "$EXPECTED_SOURCE_SHA" || "$site_sha" != "$EXPECTED_SITE_SHA" ]]; then
+            echo '::error::A branch head moved after Pages validation.'
+            exit 1
+          fi
+          printf 'Deploying verified Source_Code commit: %s\nVerified Website commit: %s\n' "$EXPECTED_SOURCE_SHA" "$EXPECTED_SITE_SHA"
+
+      - name: Deploy verified website artifact
         id: deployment
         uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4

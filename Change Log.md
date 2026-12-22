@@ -1,24 +1,29 @@
 # Change Log
 
-## Unreleased Snapshot v1.0.1 — learning ZIP compatibility (#35)
+<!-- RELEASE-START -->
+No synchronized release notes are available here yet. See the [GitHub Releases page](https://github.com/KingsleyHK0323/ShadowPlayer/releases).
+<!-- RELEASE-END -->
+
+- Document the proposed GitHub release metadata and Pages synchronization contract, generated release-summary regions, and manual recovery. Workflow integration remains pending review. <!-- OpenAI-Codex_SourceCode01 -->
+## 2026-12-22 — Snapshot v1.0.1 public testing package (#35)
 
 - Document per-sample undo and distinct-frame support, v8 round-status requirements for source policies after reload, and local-only historical comparison export scope.
-- Align the first-use notice, Setup compatibility message, and MSI feature and welcome text with **ShadowPlayer Snapshot v1.0.1**. Keep product/file version `1.0.1`, PE version `1.0.1.0`, the product name, publisher, shortcut, and notice-policy version unchanged. Hosted verification remains pending. <!-- OpenAI-Codex_SourceCode01 -->
-- Document the proposed Snapshot v1.0.1 learning-file preparation flow: export a learning ZIP, restart ShadowPlayer, and review it with **Load local learning ZIP…**. Check the release title, tag and installer SHA-256 before installation. After installation, compare the 40-character source commit shown under **Settings > About, license and privacy** with the Release metadata.
-- Keep published v1.0.0 historical, identify Snapshot v1.0.1 by its own release title and tag, and require separate verification for any later formal version.
+- Align the first-use notice, Setup compatibility message, and MSI feature and welcome text with **ShadowPlayer Snapshot v1.0.1**. Keep product/file version `1.0.1`, PE version `1.0.1.0`, the product name, publisher, shortcut, and notice-policy version unchanged. The Snapshot is a public testing package, not a formal release. <!-- OpenAI-Codex_SourceCode01 -->
+- Link to the [Snapshot v1.0.1 GitHub Release](https://github.com/KingsleyHK0323/ShadowPlayer/releases/tag/Snapshot-v1.0.1) and `docs/learning-files.md`. Recommend saving offline copies of the relevant game data folder and learning ZIP before installing or upgrading. Retain the tag, installer checksum and post-install source-commit checks.
+- Keep the v1.0.0 Release title **ShadowPlayer 1.0.0 testing Version** and the `latest` title **Error Version 0.0.1 Public Beta** unchanged. Keep the formal-release decision at **No-Go** and do not promise compatibility with a future formal version.
 - Clarify per-game workspace reconnection, JSONL row export, and that ZIP loading does not restore capture, teaching, AI or input permissions.
 - Cover a separate synthetic v4 learning-ZIP round trip and fixed synthetic v5 and v8 learning-ZIP fixtures in the compatibility tests.
-- Plan GitHub-hosted Windows checks that launch the virtual environment through its base interpreter, retain the venv context and verify the actual child PID. Also check fixed refusal classifications, workspace reopen and install-data retention. No test or release result is claimed.
+- Record the GitHub-hosted Windows run [50966585734](https://github.com/KingsleyHK0323/ShadowPlayer/actions/runs/50966585734), which checked synthetic-data retention, app reopen and uninstall. These checks do not establish real-game, physical-device, live-AI or full human acceptance.
 - Validate the fixed selected-window rectangle and exclusion boxes before capture. Reject invalid coordinates or masks, allow a valid empty mask list, and crop and black-mask retained frames before preview or downstream use. Native `PrintWindow` still renders the selected window client. Planned GitHub-hosted Windows checks use the app-owned synthetic Practice child and do not cover a real desktop or third-party games. Acceptance remains pending.
 - Invalidate an in-progress undo when a frame-change notification arrives, even if no earlier reading is displayed. Report each conflicting cell by its physical left-to-right position, including multiple cells that contain the same conflicting shape.
 - Show two comparisons in all five display languages. The first compares the accepted local AI annotation with all human training examples. The second excludes the selected human answer from the reference group. Both count every holdout row, including unknown results. Direction accuracy counts only answered rows. The existing `.spcompare.json` export lets you recompute the reference and assisted results without the selected human answer. It omits that answer and the three-group report. Export sends no further request.
-- Hosted acceptance remains pending.
+- Full human acceptance remains pending. The formal-release No-Go remains in effect.
 <!-- Signature: OpenAI-Codex_SourceCode01 -->
 
-## Unreleased — Mouse strength preview click and v1.0.0 release identification
+## 2026-12-22 — Mouse strength preview click and v1.0.0 release identification (#35)
 
 - Add a one-shot preview click for Mouse teaching. A single in-box click maps its horizontal position to integer strength from -100% to +100%. A drag or frame change records nothing.
-- Show the preview-click prompt in the five existing display languages. Hosted acceptance remains pending.
+- Show the preview-click prompt in the five existing display languages. The Snapshot is for public testing and does not establish real-game, physical-device or full human acceptance.
 - Clarify v1.0.0 identity checks for the repository, exact tag, source commit, installer filename and full SHA-256. Explain the editable Release title and require matching values across the Release body, SHA256SUMS.txt, the GitHub asset digest and downloaded file.
 - Block digit-strip confirmation, reading and comparison while any coordinate differs from the applied region. Clear the current reading and prior comparison, require a new read after restoring coordinates, and require new samples after a region or mask change.
 <!-- Signature: OpenAI-Codex_SourceCode01 -->
@@ -50,7 +55,7 @@
 - Extend the installed GUI self-check with an in-memory synthetic version 5-to-8 learning-package round trip that checks manual samples, a locally reviewed AI annotation, reloaded model samples and review provenance.
 - Add offline fake-transport coverage for six cloud-provider and Ollama-local pairings, plus hosted Tk coverage for a synthetic Ollama metadata failure. The UI check verifies the fixed diagnostic and unchanged provider and model selection without exposing raw error details. No passing hosted result or live AI behavior is claimed. <!-- OpenAI-Codex_SourceCode04 -->
 
-- These Snapshot v1.0.1 candidate changes have not been verified with live Ollama or physical controller hardware and do not establish full real-user acceptance. <!-- OpenAI-Codex_Source_Code_05 -->
+- These Snapshot v1.0.1 changes have not been verified with live Ollama or physical controller hardware and do not establish full real-user acceptance. <!-- OpenAI-Codex_Source_Code_05 -->
 
 ## 2026-12-21 — Windows 1.0.1 package identity
 
