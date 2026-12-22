@@ -785,7 +785,7 @@ class DigitStripPanel:
 
     def frame_changed(self):
         """Clear frame-local UI state without asking for another image."""
-        changed = False
+        changed = self._busy
         if self._cancel_pending_selection():
             changed = True
         if self._digits_value():
@@ -1298,3 +1298,4 @@ class DigitStripPanel:
 
 # OpenAI-Codex_Source_Code_03
 # OpenAI-Codex_SourceCode03
+# OpenAI-Codex_SourceCode01

@@ -258,6 +258,211 @@ class DisplayLanguageCoreTests(unittest.TestCase):
                 for translated in translations:
                     self.assertEqual(self._placeholder_signature(translated), expected)
 
+    def test_historical_comparison_uses_translated_templates_before_formatting(self):
+        from shadowplayer_worker.app.locale_feedback import MESSAGES as feedback_messages
+        from shadowplayer_worker.providers.historical_review import (
+            HistoricalComparison,
+            format_historical_comparison,
+        )
+
+        expected = {
+            "Direction accuracy among answered rows: {0}/{1}.": (
+                "Direction accuracy among answered rows: {0}/{1}.",
+                "已回答資料列的方向正確率：{0}/{1}。",
+                "已回答資料列的方向正確率：{0}/{1}。",
+                "已回答数据行的方向准确率：{0}/{1}。",
+            ),
+            "Direction accuracy is not available.": (
+                "Direction accuracy is not available.",
+                "方向正確率無法提供。",
+                "方向正確率無法提供。",
+                "方向准确率不可用。",
+            ),
+            "Local historical Teach review · retrospective comparison only": (
+                "Local historical Teach review · retrospective comparison only",
+                "本機歷史示範教學覆核 · 僅作回顧比較",
+                "本機歷史示範教學覆核 · 僅供回顧比較",
+                "本地历史示范教学复核 · 仅作回顾比较",
+            ),
+            "The same manually selected human holdout was used for all three groups ({0} rows).": (
+                "The same manually selected human holdout was used for all three groups ({0} rows).",
+                "三個組別均使用相同的人工選取保留集（{0} 列）。",
+                "三個組別均使用相同的人工選取保留集（{0} 列）。",
+                "三个组别均使用相同的人工选取保留集（{0} 行）。",
+            ),
+            "Original human-only data · {0} manual training rows · holdout {1} · correct {2} · incorrect {3} · unknown {4} · {5}": (
+                "Original human-only data · {0} manual training rows · holdout {1} · correct {2} · incorrect {3} · unknown {4} · {5}",
+                "原始純人工資料 · 手動訓練資料列 {0} 筆 · 保留集 {1} · 正確 {2} · 錯誤 {3} · 未知 {4} · {5}",
+                "原始純人工資料 · 手動訓練資料列 {0} 筆 · 保留集 {1} · 正確 {2} · 錯誤 {3} · 未知 {4} · {5}",
+                "原始纯人工数据 · 手动训练数据行 {0} 条 · 保留集 {1} · 正确 {2} · 错误 {3} · 未知 {4} · {5}",
+            ),
+            "After excluding the selected human label · {0} manual training rows · holdout {1} · correct {2} · incorrect {3} · unknown {4} · {5}": (
+                "After excluding the selected human label · {0} manual training rows · holdout {1} · correct {2} · incorrect {3} · unknown {4} · {5}",
+                "排除所選人工標籤後 · 手動訓練資料列 {0} 筆 · 保留集 {1} · 正確 {2} · 錯誤 {3} · 未知 {4} · {5}",
+                "排除所選人工標籤後 · 手動訓練資料列 {0} 筆 · 保留集 {1} · 正確 {2} · 錯誤 {3} · 未知 {4} · {5}",
+                "排除所选人工标签后 · 手动训练数据行 {0} 条 · 保留集 {1} · 正确 {2} · 错误 {3} · 未知 {4} · {5}",
+            ),
+            "With the accepted local annotation · {0} manual training rows · holdout {1} · correct {2} · incorrect {3} · unknown {4} · {5}": (
+                "With the accepted local annotation · {0} manual training rows · holdout {1} · correct {2} · incorrect {3} · unknown {4} · {5}",
+                "加入已採納的本機標註後 · 手動訓練資料列 {0} 筆 · 保留集 {1} · 正確 {2} · 錯誤 {3} · 未知 {4} · {5}",
+                "加入已採納的本機標註後 · 手動訓練資料列 {0} 筆 · 保留集 {1} · 正確 {2} · 錯誤 {3} · 未知 {4} · {5}",
+                "加入已采纳的本地标注后 · 手动训练数据行 {0} 条 · 保留集 {1} · 正确 {2} · 错误 {3} · 未知 {4} · {5}",
+            ),
+            "Assisted versus label-excluded manual reference · same denominator {0} human holdout rows · {1} improved · {2} tied · {3} regressed.": (
+                "Assisted versus label-excluded manual reference · same denominator {0} human holdout rows · {1} improved · {2} tied · {3} regressed.",
+                "採納標註與排除所選標籤後人工基準的比較 · 相同分母為 {0} 筆人工保留資料列 · 改善 {1} · 持平 {2} · 退步 {3}。",
+                "採納標註與排除所選標籤後人工基準的比較 · 相同分母為 {0} 筆人工保留資料列 · 改善 {1} · 持平 {2} · 退步 {3}。",
+                "采纳标注与排除所选标签后人工基准的比较 · 相同分母为 {0} 条人工保留数据行 · 改善 {1} · 持平 {2} · 退步 {3}。",
+            ),
+            "Assisted versus original human-only data · same denominator {0} human holdout rows · {1} improved · {2} tied · {3} regressed.": (
+                "Assisted versus original human-only data · same denominator {0} human holdout rows · {1} improved · {2} tied · {3} regressed.",
+                "採納標註與原始純人工資料的比較 · 相同分母為 {0} 筆人工保留資料列 · 改善 {1} · 持平 {2} · 退步 {3}。",
+                "採納標註與原始純人工資料的比較 · 相同分母為 {0} 筆人工保留資料列 · 改善 {1} · 持平 {2} · 退步 {3}。",
+                "采纳标注与原始纯人工数据的比较 · 相同分母为 {0} 条人工保留数据行 · 改善 {1} · 持平 {2} · 退步 {3}。",
+            ),
+            "Paired direction outcomes rank correct above unknown above incorrect on the same human holdout. These are not game success rates.": (
+                "Paired direction outcomes rank correct above unknown above incorrect on the same human holdout. These are not game success rates.",
+                "配對方向結果在相同人工保留集上以正確高於未知、未知高於錯誤的次序排列。這些不是遊戲成功率。",
+                "配對方向結果在相同人工保留集上以正確高於未知、未知高於錯誤的次序排列。這些不是遊戲成功率。",
+                "配对方向结果在相同人工保留集上按正确高于未知、未知高于错误的次序排列。这些不是游戏成功率。",
+            ),
+            "Older AI rows were excluded from every variant · local {0} · cloud {1} · mode not recorded {2}.": (
+                "Older AI rows were excluded from every variant · local {0} · cloud {1} · mode not recorded {2}.",
+                "較舊 AI 資料列已從所有變體排除 · 本機 {0} · 雲端 {1} · 未記錄模式 {2}。",
+                "較舊 AI 資料列已從所有變體排除 · 本機 {0} · 雲端 {1} · 未記錄模式 {2}。",
+                "较旧 AI 数据行已从所有变体排除 · 本地 {0} · 云端 {1} · 未记录模式 {2}。",
+            ),
+            "The three variants compare direction only. Other continuous control values remain in the comparison data, but their magnitude, game response, and independent test performance are not measured.": (
+                "The three variants compare direction only. Other continuous control values remain in the comparison data, but their magnitude, game response, and independent test performance are not measured.",
+                "三個變體只比較方向。比較資料仍保留其他連續控制值，但沒有評估其幅度、遊戲反應或獨立測試表現。",
+                "三個變體只比較方向。比較資料仍保留其他連續控制值，但沒有評估其幅度、遊戲反應或獨立測試表現。",
+                "三个变体仅比较方向。比较数据仍保留其他连续控制值，但未测量其幅度、游戏反应或独立测试表现。",
+            ),
+            "The active model and original Teach rows were not changed. The AI annotation exists only in this separate comparison copy.": (
+                "The active model and original Teach rows were not changed. The AI annotation exists only in this separate comparison copy.",
+                "啟用中的模型和原始示範教學資料列均未變更。AI 標註只存在於這份獨立比較副本。",
+                "啟用中的模型和原始示範教學資料列均未變更。AI 標註只存在於這份獨立比較副本。",
+                "当前模型和原始示范教学数据行均未更改。AI 标注仅存在于这份独立比较副本。",
+            ),
+            "Reload compares the label-excluded reference with one accepted local annotation on the same human holdout. The original human-only group is not saved.": (
+                "Reload compares the label-excluded reference with one accepted local annotation on the same human holdout. The original human-only group is not saved.",
+                "重新載入時會在相同人工保留集上比較排除所選標籤的基準與一筆已採納的本機標註。檔案不會儲存原始純人工組別。",
+                "重新載入時會在相同人工保留集上比較排除所選標籤的基準與一筆已採納的本機標註。檔案不會儲存原始純人工組別。",
+                "重新加载时会在相同人工保留集上比较排除所选标签后的基准与一条已采纳的本地标注。文件不会保存原始纯人工组别。",
+            ),
+        }
+        self.assertEqual(len(expected), 14)
+        for english, translations in expected.items():
+            with self.subTest(message=english):
+                self.assertEqual(feedback_messages.get(english), translations)
+                self.assertEqual(language.MESSAGES.get(english), translations)
+                signature = self._placeholder_signature(english)
+                for translated in translations:
+                    self.assertEqual(self._placeholder_signature(translated), signature)
+
+        result = HistoricalComparison(
+            original_training_count=14,
+            reference_training_count=13,
+            existing_local_ai_count=2,
+            existing_cloud_ai_count=3,
+            existing_unknown_ai_count=4,
+            holdout_count=5,
+            original_correct=0,
+            original_incorrect=0,
+            original_unknown=5,
+            reference_correct=0,
+            reference_incorrect=2,
+            reference_unknown=3,
+            assisted_correct=1,
+            assisted_incorrect=1,
+            assisted_unknown=3,
+            improved_count=3,
+            tied_count=1,
+            regressed_count=1,
+            dataset=None,
+            original_improved_count=1,
+            original_tied_count=3,
+            original_regressed_count=1,
+        )
+        formatter_keys = tuple(expected)[:-1]
+        codes = (("en-GB", 0), ("en-US", 0), ("zh-HK", 1), ("zh-TW", 2), ("zh-CN", 3))
+        for code, index in codes:
+            with self.subTest(language=code):
+                translated_templates = []
+
+                def translate(template):
+                    translated_templates.append(template)
+                    return language.text(template, code)
+
+                rendered = format_historical_comparison(result, translate=translate)
+                self.assertEqual(set(translated_templates), set(formatter_keys))
+                self.assertEqual(
+                    translated_templates.count("Direction accuracy among answered rows: {0}/{1}."),
+                    2,
+                )
+                self.assertEqual(
+                    translated_templates.count("Direction accuracy is not available."),
+                    1,
+                )
+                accuracy_unavailable = language.text(
+                    "Direction accuracy is not available.", code,
+                )
+                accuracy_reference = language.text(
+                    "Direction accuracy among answered rows: {0}/{1}.", code,
+                ).format(0, 2)
+                accuracy_assisted = language.text(
+                    "Direction accuracy among answered rows: {0}/{1}.", code,
+                ).format(1, 2)
+                expected_lines = [
+                    language.text("Local historical Teach review · retrospective comparison only", code),
+                    language.text(
+                        "The same manually selected human holdout was used for all three groups ({0} rows).",
+                        code,
+                    ).format(5),
+                    language.text(
+                        "Original human-only data · {0} manual training rows · holdout {1} · correct {2} · incorrect {3} · unknown {4} · {5}",
+                        code,
+                    ).format(14, 5, 0, 0, 5, accuracy_unavailable),
+                    language.text(
+                        "After excluding the selected human label · {0} manual training rows · holdout {1} · correct {2} · incorrect {3} · unknown {4} · {5}",
+                        code,
+                    ).format(13, 5, 0, 2, 3, accuracy_reference),
+                    language.text(
+                        "With the accepted local annotation · {0} manual training rows · holdout {1} · correct {2} · incorrect {3} · unknown {4} · {5}",
+                        code,
+                    ).format(13, 5, 1, 1, 3, accuracy_assisted),
+                    language.text(
+                        "Assisted versus label-excluded manual reference · same denominator {0} human holdout rows · {1} improved · {2} tied · {3} regressed.",
+                        code,
+                    ).format(5, 3, 1, 1),
+                    language.text(
+                        "Assisted versus original human-only data · same denominator {0} human holdout rows · {1} improved · {2} tied · {3} regressed.",
+                        code,
+                    ).format(5, 1, 3, 1),
+                    language.text(
+                        "Paired direction outcomes rank correct above unknown above incorrect on the same human holdout. These are not game success rates.",
+                        code,
+                    ),
+                    language.text(
+                        "Older AI rows were excluded from every variant · local {0} · cloud {1} · mode not recorded {2}.",
+                        code,
+                    ).format(2, 3, 4),
+                    language.text(
+                        "The three variants compare direction only. Other continuous control values remain in the comparison data, but their magnitude, game response, and independent test performance are not measured.",
+                        code,
+                    ),
+                    language.text(
+                        "The active model and original Teach rows were not changed. The AI annotation exists only in this separate comparison copy.",
+                        code,
+                    ),
+                ]
+                self.assertEqual(rendered.splitlines(), expected_lines)
+                export_hint = next(reversed(expected))
+                self.assertEqual(language.text(export_hint, code), expected[export_hint][index])
+                private_text = "Unregistered private review note; keep it unchanged."
+                self.assertNotIn(private_text, language.MESSAGES)
+                self.assertEqual(language.text(private_text, code), private_text)
+
     def test_conflicting_duplicate_locale_entries_are_rejected(self):
         first = {"A sufficiently long fixed label {0}": ("A sufficiently long fixed label {0}", "甲{0}", "甲{0}", "甲{0}")}
         second = {"A sufficiently long fixed label {0}": ("A sufficiently long fixed label {0}", "乙{0}", "乙{0}", "乙{0}")}
@@ -711,3 +916,4 @@ class DisplayLanguageUiAdapterTests(unittest.TestCase):
 # Signature: OpenAI-Codex_Source_Code_04
 
 # Signature: OpenAI-Codex_SourceCode04
+# Signature: OpenAI-Codex_SourceCode03

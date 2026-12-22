@@ -9825,13 +9825,28 @@ def main(argv=None, *, _dpi_context_active=False):
             update_historical_controls()
             update_ai_buttons()
             return
+        try:
+            comparison_report = format_historical_comparison(
+                result, translate=language.text,
+            )
+            if type(comparison_report) is not str or not comparison_report.strip():
+                raise ValueError
+        except Exception:
+            historical_comparison_result = None
+            historical_suggestion_adopted = False
+            historical_review_status.set(
+                "The isolated comparison could not be completed or its data changed. Run a new comparison first."
+            )
+            update_historical_controls()
+            update_ai_buttons()
+            return
         historical_comparison_result = result
         historical_suggestion_adopted = True
         historical_review_status.set(
             "The accepted local label appears only in this isolated comparison copy. The active model and original rows are unchanged."
         )
         historical_suggestion_text.set(
-            historical_suggestion_text.get() + "\n\n" + format_historical_comparison(result)
+            historical_suggestion_text.get() + "\n\n" + comparison_report
         )
         update_historical_controls()
         update_ai_buttons()
@@ -9981,7 +9996,12 @@ def main(argv=None, *, _dpi_context_active=False):
         if not export_is_current():
             historical_review_status.set("The selected row or comparison changed. Nothing was exported.")
             return
-        full_preview = format_historical_comparison(result) + "\n\n" + preview_text
+        full_preview = (
+            language.text(
+                "Reload compares the label-excluded reference with one accepted local annotation "
+                "on the same human holdout. The original human-only group is not saved."
+            ) + "\n\n" + preview_text
+        )
         path = filedialog.asksaveasfilename(
             parent=root, title="Export isolated historical comparison",
             defaultextension=".spcompare.json", confirmoverwrite=False,
@@ -10000,7 +10020,7 @@ def main(argv=None, *, _dpi_context_active=False):
                 "Review isolated comparison export",
                 f"This file contains the manual training rows, one adopted local label, and the same human holdout.\n\n"
                 f"{full_preview}\n\nThe active model and original Teach rows remain unchanged.",
-                parent=root) is not True:
+                parent=root, default="cancel") is not True:
             historical_review_status.set("Comparison export was declined. No file was written.")
             return
         if (not export_is_current() or Path(path).exists()

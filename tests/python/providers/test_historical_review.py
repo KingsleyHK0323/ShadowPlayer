@@ -1,4 +1,4 @@
-"""Synthetic tests for isolated historical Teach review. OpenAI-Codex_Source_Code_05."""
+"""Synthetic tests for isolated historical Teach review. OpenAI-Codex_Source_Code_05. OpenAI-Codex_SourceCode05."""
 
 import ast
 from dataclasses import replace
@@ -9,7 +9,7 @@ import tempfile
 from threading import Thread, get_ident
 from time import monotonic
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
 
@@ -27,7 +27,8 @@ from shadowplayer_worker.providers.historical_review import (
     validate_historical_suggestion,
 )
 from shadowplayer_worker.learning.learning_comparison import (
-    ComparisonDataset, compare_learning_data,
+    ComparisonDataset, ComparisonReport, ComparisonRow, GroupResult, RowPrediction,
+    compare_learning_data,
 )
 from shadowplayer_worker.learning.learning_comparison_package import (
     load_comparison, load_comparison_bytes, prepare_comparison_preview,
@@ -267,6 +268,151 @@ class HistoricalReviewTests(unittest.TestCase):
         self.assertEqual(plan.original_human_dataset.training_rows, original_human_training)
         self.assertEqual(plan.reference_dataset.training_rows, reference_training)
 
+    def _three_holdout_plan(self, examples):
+        examples = tuple(examples)
+        initial = self._dataset(examples)
+        all_rows = initial.training_rows + initial.human_holdout_rows
+        holdout_ids = {"sample-0014", "sample-0015", "sample-0016"}
+        dataset = ComparisonDataset(
+            training_rows=tuple(row for row in all_rows if row.sample_id not in holdout_ids),
+            reviewed_ai_rows=initial.reviewed_ai_rows,
+            human_holdout_rows=tuple(row for row in all_rows if row.sample_id in holdout_ids),
+        )
+        return prepare_historical_review(dataset, examples, "sample-0002")
+
+    def _synthetic_report(self, mode, holdout_rows, outcomes, *, reverse=False):
+        predictions = []
+        totals = {"correct": 0, "incorrect": 0, "unknown": 0}
+        for row in holdout_rows:
+            action = row.row[3]
+            expected = 1 if action > 0 else -1 if action < 0 else 0
+            outcome = outcomes[row.sample_id]
+            totals[outcome] += 1
+            if outcome == "unknown":
+                predicted = None
+                predicted_action = None
+            elif outcome == "correct":
+                predicted = expected
+                predicted_action = expected
+            else:
+                predicted = 1 if expected <= 0 else -1
+                predicted_action = predicted
+            predictions.append(RowPrediction(
+                row.sample_id, predicted_action, expected, predicted, outcome, None, None,
+            ))
+        if reverse:
+            predictions.reverse()
+        group = GroupResult(
+            mode, "available", 12, 0, len(holdout_rows),
+            totals["correct"] + totals["incorrect"],
+            totals["correct"], totals["incorrect"], totals["unknown"],
+            None, None, None, None, None, tuple(predictions),
+            None, None, None, None, None,
+        )
+        return ComparisonReport("available", None, len(holdout_rows), (group,))
+
+    def test_paired_counts_validate_the_true_holdout_and_accept_reordered_rows(self):
+        examples = self._examples()
+        plan = self._three_holdout_plan(examples)
+        holdout = plan.original_human_dataset.human_holdout_rows
+        self.assertTrue(all(type(row) is ComparisonRow for row in holdout))
+        original_training_before = plan.original_human_dataset.training_rows
+        original_holdout_before = plan.original_human_dataset.human_holdout_rows
+        reference_training_before = plan.reference_dataset.training_rows
+        reference_holdout_before = plan.reference_dataset.human_holdout_rows
+        original_ai_before = plan.original_human_dataset.reviewed_ai_rows
+        reference_ai_before = plan.reference_dataset.reviewed_ai_rows
+        original = self._synthetic_report("baseline", holdout, {
+            "sample-0014": "correct", "sample-0015": "incorrect",
+            "sample-0016": "correct",
+        })
+        reference = self._synthetic_report("baseline", holdout, {
+            "sample-0014": "incorrect", "sample-0015": "unknown",
+            "sample-0016": "correct",
+        }, reverse=True)
+        assisted = self._synthetic_report("local", holdout, {
+            "sample-0014": "correct", "sample-0015": "correct",
+            "sample-0016": "unknown",
+        }, reverse=True)
+        suggestion = validate_historical_suggestion(
+            "right", "Synthetic paired comparison.", .9, plan=plan,
+        )
+        with patch(
+                "shadowplayer_worker.providers.historical_review.compare_learning_data",
+                side_effect=(original, reference, assisted),
+        ) as compare:
+            result = compare_historical_variants(
+                plan, suggestion, accepted=True, reason="Synthetic acceptance reason.",
+            )
+        self.assertEqual((result.improved_count, result.tied_count, result.regressed_count), (2, 0, 1))
+        self.assertEqual(
+            (result.original_improved_count, result.original_tied_count,
+             result.original_regressed_count),
+            (1, 1, 1),
+        )
+        self.assertEqual(compare.call_count, 3)
+        holdout_ids = {row.sample_id for row in holdout}
+        for call in compare.call_args_list:
+            compared = call.args[0]
+            self.assertEqual(compared.human_holdout_rows, holdout)
+            self.assertTrue(holdout_ids.isdisjoint(
+                {row.sample_id for row in compared.training_rows},
+            ))
+        self.assertEqual(plan.original_human_dataset.training_rows, original_training_before)
+        self.assertEqual(plan.original_human_dataset.human_holdout_rows, original_holdout_before)
+        self.assertEqual(plan.reference_dataset.training_rows, reference_training_before)
+        self.assertEqual(plan.reference_dataset.human_holdout_rows, reference_holdout_before)
+        self.assertEqual(plan.original_human_dataset.reviewed_ai_rows, original_ai_before)
+        self.assertEqual(plan.reference_dataset.reviewed_ai_rows, reference_ai_before)
+
+    def test_paired_comparison_rejects_misaligned_predictions_and_aggregates(self):
+        plan = self._three_holdout_plan(self._examples())
+        holdout = plan.original_human_dataset.human_holdout_rows
+        outcomes = {"sample-0014": "correct", "sample-0015": "incorrect", "sample-0016": "unknown"}
+        original = self._synthetic_report("baseline", holdout, outcomes)
+        reference = self._synthetic_report("baseline", holdout, outcomes)
+        assisted = self._synthetic_report("local", holdout, outcomes)
+        baseline_group = original.groups[0]
+        first, second, third = baseline_group.predictions
+        duplicate = replace(baseline_group, predictions=(first, first, third))
+        shortened = replace(baseline_group, predictions=(first, second))
+        unexpected = replace(
+            baseline_group, predictions=(first, second, replace(third, sample_id="sample-9999")),
+        )
+        additional = replace(
+            baseline_group, predictions=(*baseline_group.predictions, replace(third, sample_id="sample-9999")),
+        )
+        wrong_direction = replace(
+            baseline_group, predictions=(replace(first, expected_direction=-first.expected_direction), second, third),
+        )
+        invalid_outcome = replace(
+            baseline_group, predictions=(replace(first, outcome="not-an-outcome"), second, third),
+        )
+        bad_total = replace(baseline_group, correct_count=baseline_group.correct_count + 1)
+        cases = (
+            ("duplicate", replace(original, groups=(duplicate,))),
+            ("missing", replace(original, groups=(shortened,))),
+            ("unexpected id", replace(original, groups=(unexpected,))),
+            ("additional row", replace(original, groups=(additional,))),
+            ("wrong expected direction", replace(original, groups=(wrong_direction,))),
+            ("invalid outcome", replace(original, groups=(invalid_outcome,))),
+            ("aggregate mismatch", replace(original, groups=(bad_total,))),
+            ("denominator mismatch", replace(original, holdout_count=2)),
+            ("group denominator mismatch", replace(original, groups=(replace(baseline_group, holdout_count=2),))),
+        )
+        suggestion = validate_historical_suggestion(
+            "stay", "Synthetic paired comparison.", .9, plan=plan,
+        )
+        for name, broken_original in cases:
+            with self.subTest(case=name):
+                with patch(
+                        "shadowplayer_worker.providers.historical_review.compare_learning_data",
+                        side_effect=(broken_original, reference, assisted),
+                ), self.assertRaises(ValueError):
+                    compare_historical_variants(
+                        plan, suggestion, accepted=True, reason="Synthetic acceptance reason.",
+                    )
+
     def test_continuous_rows_and_observed_zero_survive_direction_only_review(self):
         examples = list(self._examples())
         examples[5] = replace(
@@ -314,6 +460,20 @@ class HistoricalReviewTests(unittest.TestCase):
         )
         report = format_historical_comparison(result)
         self.assertIn("compare direction only", report)
+        self.assertIn("Assisted versus label-excluded manual reference", report)
+        self.assertIn("Assisted versus original human-only data", report)
+        self.assertIn("These are not game success rates.", report)
+        reference_template = (
+            "Assisted versus label-excluded manual reference · same denominator "
+            "{0} human holdout rows · {1} improved · {2} tied · {3} regressed."
+        )
+        def translate(template):
+            if template == reference_template:
+                return "Reference baseline · {0} rows · improved {1} · tied {2} · regressed {3}."
+            return template
+
+        translated = format_historical_comparison(result, translate=translate)
+        self.assertIn("Reference baseline · 1 rows · improved ", translated)
         self.assertIn("Other continuous control values remain in the comparison data", report)
         self.assertIn("magnitude", report)
         self.assertNotIn("All rows use discrete direction labels", report)

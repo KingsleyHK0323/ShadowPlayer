@@ -1,8 +1,10 @@
 # Change Log
 
-## Unreleased 1.0.1 candidate — digit-strip and comparison guidance (#35 DigitRepair_13)
+## Unreleased 1.0.1 candidate — digit-strip and paired historical review (#35)
 
 - Document per-sample undo and distinct-frame support, v8 round-status requirements for source policies after reload, and local-only historical comparison export scope.
+- Invalidate an in-progress undo when a frame-change notification arrives, even if no earlier reading is displayed. Report each conflicting cell by its physical left-to-right position, including multiple cells that contain the same conflicting shape.
+- Show two comparisons in all five display languages. The first compares the accepted local AI annotation with all human training examples. The second excludes the selected human answer from the reference group. Both count every holdout row, including unknown results. Direction accuracy counts only answered rows. The existing `.spcompare.json` export lets you recompute the reference and assisted results without the selected human answer. It omits that answer and the three-group report. Export sends no further request.
 - Hosted acceptance remains pending.
 <!-- Signature: OpenAI-Codex_SourceCode01 -->
 

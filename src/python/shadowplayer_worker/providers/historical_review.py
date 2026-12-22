@@ -1,4 +1,4 @@
-"""Prepare isolated, local historical Teach comparisons. OpenAI-Codex."""
+"""Prepare isolated, local historical Teach comparisons. OpenAI-Codex. OpenAI-Codex_SourceCode05."""
 
 from __future__ import annotations
 
@@ -6,12 +6,13 @@ from dataclasses import dataclass, field
 import hashlib
 import math
 import re
+from string import Formatter
 from threading import Lock
 import unicodedata
 
 from shadowplayer_worker.learning.learning_comparison import (
-    ComparisonDataset, ComparisonRow, compare_learning_data,
-    validate_comparison_dataset,
+    ComparisonDataset, ComparisonReport, ComparisonRow, GroupResult, RowPrediction,
+    compare_learning_data, validate_comparison_dataset,
 )
 from shadowplayer_worker.app.learning_comparison_ui import build_comparison_dataset
 from shadowplayer_worker.learning.learning_review import ReviewedExample
@@ -93,6 +94,9 @@ class HistoricalComparison:
     tied_count: int
     regressed_count: int
     dataset: ComparisonDataset = field(repr=False)
+    original_improved_count: int
+    original_tied_count: int
+    original_regressed_count: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -640,15 +644,28 @@ def build_historical_comparison(plan, suggestion, *, accepted=False, reason=None
     return assisted
 
 
-def _group(report, mode):
-    if getattr(report, "status", None) != "available":
+def _group(report, mode, holdout_count):
+    if (type(report) is not ComparisonReport
+            or report.status != "available"
+            or type(report.holdout_count) is not int
+            or report.holdout_count != holdout_count
+            or type(report.groups) is not tuple):
         raise ValueError("The historical comparison is unavailable for this dataset.")
-    return next((item for item in report.groups if item.mode == mode), None)
+    matches = tuple(
+        item for item in report.groups
+        if type(item) is GroupResult and item.mode == mode
+    )
+    if len(matches) != 1:
+        raise ValueError("The historical comparison is unavailable for this dataset.")
+    return matches[0]
 
 
 def _counts(group, holdout_count):
     names = ("correct_count", "incorrect_count", "unknown_count")
-    if group is None or group.status != "available":
+    if (type(group) is not GroupResult
+            or group.status != "available"
+            or type(group.holdout_count) is not int
+            or group.holdout_count != holdout_count):
         raise ValueError("The historical comparison is unavailable for this dataset.")
     values = tuple(getattr(group, name, None) for name in names)
     if (any(type(value) is not int or value < 0 for value in values)
@@ -657,36 +674,139 @@ def _counts(group, holdout_count):
     return values
 
 
+def _holdout_expectations(rows):
+    if type(rows) is not tuple or not rows:
+        raise ValueError("The historical comparison requires the selected human holdout.")
+    identifiers = []
+    directions = {}
+    signatures = []
+    for row in rows:
+        if (type(row) is not ComparisonRow
+                or type(row.sample_id) is not str
+                or not row.sample_id
+                or row.sample_id in directions
+                or type(row.source_category) is not str
+                or row.source_category not in _MANUAL_SOURCES
+                or row.ai_mode is not None):
+            raise ValueError("The historical comparison holdout could not be verified.")
+        if type(row.row) is not tuple or len(row.row) != 4:
+            raise ValueError("The historical comparison holdout could not be verified.")
+        action = _finite_number(
+            row.row[3], minimum=-1, maximum=1,
+            message="The historical comparison holdout could not be verified.",
+        )
+        direction = 1 if action > 0 else -1 if action < 0 else 0
+        identifiers.append(row.sample_id)
+        directions[row.sample_id] = direction
+        signatures.append((
+            row.sample_id, _typed_row_signature(row.row),
+            row.source_category, row.ai_mode,
+        ))
+    return tuple(identifiers), directions, tuple(signatures)
+
+
+def _validated_prediction_rows(group, expected_directions, sample_ids, holdout_count):
+    if (type(group) is not GroupResult
+            or type(group.holdout_count) is not int
+            or group.holdout_count != holdout_count
+            or type(group.predictions) is not tuple
+            or len(group.predictions) != holdout_count):
+        raise ValueError("The historical comparison holdout changed between variants.")
+    rows = {}
+    totals = {"correct": 0, "incorrect": 0, "unknown": 0}
+    for prediction in group.predictions:
+        if type(prediction) is not RowPrediction:
+            raise ValueError("The historical comparison holdout changed between variants.")
+        sample_id = prediction.sample_id
+        if (type(sample_id) is not str
+                or sample_id not in expected_directions
+                or sample_id in rows):
+            raise ValueError("The historical comparison holdout changed between variants.")
+        expected = expected_directions[sample_id]
+        if (type(prediction.expected_direction) is not int
+                or prediction.expected_direction != expected):
+            raise ValueError("The historical comparison holdout changed between variants.")
+        outcome = prediction.outcome
+        if type(outcome) is not str or outcome not in ("correct", "incorrect", "unknown"):
+            raise ValueError("The historical comparison produced an invalid row outcome.")
+        predicted_direction = prediction.predicted_direction
+        if outcome == "unknown":
+            if predicted_direction is not None or prediction.prediction is not None:
+                raise ValueError("The historical comparison produced an invalid row outcome.")
+        else:
+            if (type(predicted_direction) is not int
+                    or predicted_direction not in (-1, 0, 1)):
+                raise ValueError("The historical comparison produced an invalid row outcome.")
+            predicted_action = _finite_number(
+                prediction.prediction, minimum=-1, maximum=1,
+                message="The historical comparison produced an invalid row outcome.",
+            )
+            actual_direction = (
+                1 if predicted_action > 0 else -1 if predicted_action < 0 else 0
+            )
+            if (predicted_direction != actual_direction
+                    or (outcome == "correct") != (predicted_direction == expected)):
+                raise ValueError("The historical comparison produced an invalid row outcome.")
+        rows[sample_id] = prediction
+        totals[outcome] += 1
+    if set(rows) != set(sample_ids):
+        raise ValueError("The historical comparison holdout changed between variants.")
+    if tuple(totals[name] for name in ("correct", "incorrect", "unknown")) != _counts(
+            group, holdout_count):
+        raise ValueError("The historical comparison did not produce complete holdout counts.")
+    return rows
+
+
+def _paired_outcome_counts(baseline, assisted, sample_ids):
+    rank = {"incorrect": 0, "unknown": 1, "correct": 2}
+    improved = tied = regressed = 0
+    for sample_id in sample_ids:
+        delta = rank[assisted[sample_id].outcome] - rank[baseline[sample_id].outcome]
+        improved += delta > 0
+        regressed += delta < 0
+        tied += delta == 0
+    return improved, tied, regressed
+
+
 def compare_historical_variants(plan, suggestion, *, accepted=False, reason=None,
                                 configured_secrets=()) -> HistoricalComparison:
-    """Score original manual, candidate-excluded, and one-label copies on one holdout."""
+    """Score three isolated variants against one validated human holdout."""
     assisted = build_historical_comparison(
         plan, suggestion, accepted=accepted, reason=reason,
         configured_secrets=configured_secrets,
     )
+    holdout_rows = plan.original_human_dataset.human_holdout_rows
+    sample_ids, expected_directions, holdout_signature = _holdout_expectations(holdout_rows)
+    holdout_count = len(sample_ids)
+    for dataset in (plan.reference_dataset, assisted):
+        _ids, _directions, signature = _holdout_expectations(dataset.human_holdout_rows)
+        if signature != holdout_signature:
+            raise ValueError("The historical comparison holdout changed between variants.")
+
     original_report = compare_learning_data(plan.original_human_dataset)
     reference_report = compare_learning_data(plan.reference_dataset)
     assisted_report = compare_learning_data(assisted)
-    holdout_count = len(plan.original_human_dataset.human_holdout_rows)
-    if holdout_count < 1:
-        raise ValueError("The historical comparison requires the previously selected human holdout.")
-    original_counts = _counts(_group(original_report, "baseline"), holdout_count)
-    reference_group = _group(reference_report, "baseline")
+    original_group = _group(original_report, "baseline", holdout_count)
+    reference_group = _group(reference_report, "baseline", holdout_count)
+    assisted_group = _group(assisted_report, "local", holdout_count)
+    original_counts = _counts(original_group, holdout_count)
     reference_counts = _counts(reference_group, holdout_count)
-    assisted_group = _group(assisted_report, "local")
     assisted_counts = _counts(assisted_group, holdout_count)
-    reference_rows = {item.sample_id: item for item in reference_group.predictions}
-    assisted_rows = {item.sample_id: item for item in assisted_group.predictions}
-    if set(reference_rows) != set(assisted_rows) or len(reference_rows) != holdout_count:
-        raise ValueError("The historical comparison holdout changed between variants.")
-    rank = {"incorrect": 0, "unknown": 1, "correct": 2}
-    improved = tied = regressed = 0
-    for sample_id, reference_row in reference_rows.items():
-        candidate_row = assisted_rows[sample_id]
-        delta = rank[candidate_row.outcome] - rank[reference_row.outcome]
-        improved += delta > 0
-        regressed += delta < 0
-        tied += delta == 0
+    original_rows = _validated_prediction_rows(
+        original_group, expected_directions, sample_ids, holdout_count,
+    )
+    reference_rows = _validated_prediction_rows(
+        reference_group, expected_directions, sample_ids, holdout_count,
+    )
+    assisted_rows = _validated_prediction_rows(
+        assisted_group, expected_directions, sample_ids, holdout_count,
+    )
+    improved, tied, regressed = _paired_outcome_counts(
+        reference_rows, assisted_rows, sample_ids,
+    )
+    original_improved, original_tied, original_regressed = _paired_outcome_counts(
+        original_rows, assisted_rows, sample_ids,
+    )
     return HistoricalComparison(
         len(plan.original_human_dataset.training_rows),
         len(plan.reference_dataset.training_rows),
@@ -694,43 +814,93 @@ def compare_historical_variants(plan, suggestion, *, accepted=False, reason=None
         plan.existing_unknown_ai_count, holdout_count,
         *original_counts, *reference_counts, *assisted_counts,
         improved, tied, regressed, assisted,
+        original_improved, original_tied, original_regressed,
     )
 
 
-def format_historical_comparison(result) -> str:
-    """Format aggregate-only results without IDs, labels, reasons, or numeric rows."""
+def format_historical_comparison(result, *, translate=None) -> str:
+    """Format aggregate-only paired results with optional template translation."""
     if type(result) is not HistoricalComparison or type(result.holdout_count) is not int:
         raise ValueError("The historical comparison cannot be displayed.")
     denominator = result.holdout_count
-    if denominator < 1:
+    summary_counts = (
+        result.original_training_count, result.reference_training_count,
+        result.existing_local_ai_count, result.existing_cloud_ai_count,
+        result.existing_unknown_ai_count, result.original_correct,
+        result.original_incorrect, result.original_unknown, result.reference_correct,
+        result.reference_incorrect, result.reference_unknown, result.assisted_correct,
+        result.assisted_incorrect, result.assisted_unknown, result.improved_count,
+        result.tied_count, result.regressed_count, result.original_improved_count,
+        result.original_tied_count, result.original_regressed_count,
+    )
+    if (denominator < 1
+            or any(type(value) is not int or value < 0 for value in summary_counts)
+            or result.improved_count + result.tied_count + result.regressed_count != denominator
+            or result.original_improved_count + result.original_tied_count
+            + result.original_regressed_count != denominator):
         raise ValueError("The historical comparison cannot be displayed.")
+    if translate is not None and not callable(translate):
+        raise ValueError("The historical comparison translation could not be verified.")
 
-    def outcomes(title, training_count, correct, incorrect, unknown):
+    def render(template, *values):
+        try:
+            localized = template if translate is None else translate(template)
+            if type(localized) is not str:
+                raise ValueError
+            expected_fields = {str(index) for index in range(len(values))}
+            fields = []
+            for _literal, field_name, format_spec, conversion in Formatter().parse(localized):
+                if field_name is None:
+                    continue
+                if (type(field_name) is not str or field_name not in expected_fields
+                        or format_spec or conversion is not None):
+                    raise ValueError
+                fields.append(field_name)
+            if len(fields) != len(values) or set(fields) != expected_fields:
+                raise ValueError
+            return localized.format(*values)
+        except Exception:
+            raise ValueError(
+                "The historical comparison translation template could not be verified."
+            ) from None
+
+    def outcomes(template, training_count, correct, incorrect, unknown):
         if (any(type(value) is not int or value < 0
                 for value in (training_count, correct, incorrect, unknown))
                 or correct + incorrect + unknown != denominator):
             raise ValueError("The historical comparison cannot be displayed.")
         answered = correct + incorrect
-        accuracy = f"{correct}/{answered} answered" if answered else "not available"
-        return (f"{title} · {training_count} manual training rows · holdout {denominator} · "
-                f"correct {correct} · incorrect {incorrect} · unknown {unknown} · "
-                f"direction accuracy {accuracy}.")
+        accuracy = (
+            render("Direction accuracy among answered rows: {0}/{1}.", correct, answered)
+            if answered else render("Direction accuracy is not available.")
+        )
+        return render(
+            template, training_count, denominator, correct, incorrect, unknown, accuracy,
+        )
 
     return "\n".join((
-        "Local historical Teach review · retrospective comparison only",
-        f"The same manually selected human holdout was used for all three groups ({denominator} rows).",
-        outcomes("Original human-only data", result.original_training_count,
-                 result.original_correct, result.original_incorrect, result.original_unknown),
-        outcomes("After excluding the selected human label", result.reference_training_count,
-                 result.reference_correct, result.reference_incorrect, result.reference_unknown),
-        outcomes("With the accepted local annotation", result.reference_training_count,
-                 result.assisted_correct, result.assisted_incorrect, result.assisted_unknown),
-        (f"Assisted versus label-excluded reference · {result.improved_count} improved · "
-         f"{result.tied_count} tied · {result.regressed_count} regressed."),
-        (f"Older AI rows were excluded from every variant · local {result.existing_local_ai_count} · "
-         f"cloud {result.existing_cloud_ai_count} · mode not recorded {result.existing_unknown_ai_count}."),
-        "The three variants compare direction only. Other continuous control values remain in the comparison data, but their magnitude, game response, and independent test performance are not measured.",
-        "The active model and original Teach rows were not changed. The AI annotation exists only in this separate comparison copy.",
+        render("Local historical Teach review · retrospective comparison only"),
+        render("The same manually selected human holdout was used for all three groups ({0} rows).", denominator),
+        outcomes("Original human-only data · {0} manual training rows · holdout {1} · correct {2} · incorrect {3} · unknown {4} · {5}",
+                 result.original_training_count, result.original_correct,
+                 result.original_incorrect, result.original_unknown),
+        outcomes("After excluding the selected human label · {0} manual training rows · holdout {1} · correct {2} · incorrect {3} · unknown {4} · {5}",
+                 result.reference_training_count, result.reference_correct,
+                 result.reference_incorrect, result.reference_unknown),
+        outcomes("With the accepted local annotation · {0} manual training rows · holdout {1} · correct {2} · incorrect {3} · unknown {4} · {5}",
+                 result.reference_training_count, result.assisted_correct,
+                 result.assisted_incorrect, result.assisted_unknown),
+        render("Assisted versus label-excluded manual reference · same denominator {0} human holdout rows · {1} improved · {2} tied · {3} regressed.",
+               denominator, result.improved_count, result.tied_count, result.regressed_count),
+        render("Assisted versus original human-only data · same denominator {0} human holdout rows · {1} improved · {2} tied · {3} regressed.",
+               denominator, result.original_improved_count,
+               result.original_tied_count, result.original_regressed_count),
+        render("Paired direction outcomes rank correct above unknown above incorrect on the same human holdout. These are not game success rates."),
+        render("Older AI rows were excluded from every variant · local {0} · cloud {1} · mode not recorded {2}.",
+               result.existing_local_ai_count, result.existing_cloud_ai_count,
+               result.existing_unknown_ai_count),
+        render("The three variants compare direction only. Other continuous control values remain in the comparison data, but their magnitude, game response, and independent test performance are not measured."),
+        render("The active model and original Teach rows were not changed. The AI annotation exists only in this separate comparison copy."),
     ))
 
 

@@ -9598,6 +9598,259 @@ class HistoricalPreSendFailureClassificationTests(unittest.TestCase):
         self.assertIn("CANCELLED_OR_BUSY", names)
 
 
+class HistoricalPairedComparisonDisplayCallbackTests(unittest.TestCase):
+    def _callbacks(self, formatter, *, confirm_export=True):
+        import textwrap
+
+        source_path = Path(scope_module.__file__)
+        tree = ast.parse(source_path.read_text(encoding="utf-8"))
+        main = next(node for node in tree.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        functions = {node.name: node for node in ast.walk(main)
+                     if isinstance(node, ast.FunctionDef)}
+        poll = functions["_poll_historical_comparison"]
+        export = functions["export_historical_comparison"]
+
+        class Value:
+            def __init__(self, value=None):
+                self.value = value
+
+            def get(self):
+                return self.value
+
+            def set(self, value):
+                self.value = value
+
+        class NoExistingPath:
+            def __init__(self, _value):
+                pass
+
+            def exists(self):
+                return False
+
+        package_data = b"synthetic comparison package"
+        preview = SimpleNamespace(
+            data=package_data,
+            sha256=hashlib.sha256(package_data).hexdigest(),
+            size_bytes=len(package_data),
+        )
+        preview_text = (
+            f"Package size: {preview.size_bytes} bytes; SHA-256 {preview.sha256}; "
+            "all comparison entries and content scope are shown."
+        )
+        result = SimpleNamespace(dataset=object())
+        confirmation = [confirm_export]
+        language_code = ["en-US"]
+        change_selection_on_path = [False]
+        change_selection_on_confirm = [False]
+        prompt_messages = []
+        prompt_options = []
+        writes = []
+
+        wrapper = textwrap.dedent("""
+            def build():
+                historical_review_generation = 7
+                historical_review_busy = True
+                historical_review_busy_kind = 'comparison'
+                historical_review_after = 'comparison-poll'
+                historical_review_plan = plan
+                historical_review_suggestion = suggestion
+                historical_comparison_result = None
+                historical_suggestion_adopted = False
+                historical_review_status = Value()
+                historical_suggestion_text = Value(
+                    'Original manual direction: left. Local suggestion: right.'
+                )
+                comparison_status_hint = Value()
+                selected_current = [True]
+                binding_current = [True]
+                root = object()
+
+                def translate(text):
+                    return language_code[0] + '::' + text
+
+                language = SimpleNamespace(text=translate)
+
+                def _selected_historical_row_is_current(current_plan):
+                    return current_plan is historical_review_plan and selected_current[0]
+
+                def historical_binding_is_current():
+                    return binding_current[0]
+
+                def choose_path(**_kwargs):
+                    if change_selection_on_path[0]:
+                        selected_current[0] = False
+                    return 'synthetic.spcompare.json'
+
+                def confirm(_title, message, parent=None, **options):
+                    prompt_messages.append(message)
+                    prompt_options.append(options)
+                    if change_selection_on_confirm[0]:
+                        selected_current[0] = False
+                    return confirmation[0]
+
+                filedialog = SimpleNamespace(asksaveasfilename=choose_path)
+                messagebox = SimpleNamespace(askokcancel=confirm)
+
+                def get_state():
+                    return {
+                        'result': historical_comparison_result,
+                        'adopted': historical_suggestion_adopted,
+                        'busy': historical_review_busy,
+                        'busy_kind': historical_review_busy_kind,
+                        'status': historical_review_status.get(),
+                        'text': historical_suggestion_text.get(),
+                    }
+        """)
+        wrapper += textwrap.indent(ast.unparse(poll) + "\n\n" + ast.unparse(export), "    ")
+        wrapper += (
+            "\n    return (_poll_historical_comparison, export_historical_comparison,\n"
+            "            get_state, selected_current, language, prompt_messages)\n"
+        )
+
+        namespace = {
+            "Queue": Queue,
+            "Empty": Empty,
+            "SimpleNamespace": SimpleNamespace,
+            "Value": Value,
+            "plan": object(),
+            "suggestion": object(),
+            "language_code": language_code,
+            "change_selection_on_path": change_selection_on_path,
+            "change_selection_on_confirm": change_selection_on_confirm,
+            "prompt_messages": prompt_messages,
+            "prompt_options": prompt_options,
+            "confirmation": confirmation,
+            "format_historical_comparison": formatter,
+            "update_historical_controls": Mock(),
+            "update_ai_buttons": Mock(),
+            "format_comparison_package_preview": lambda _preview, _summary: preview_text,
+            "prepare_comparison_preview": lambda _dataset: preview,
+            "summarize_comparison_dataset": lambda _dataset: object(),
+            "save_comparison_preview": lambda _preview, path: writes.append(path),
+            "verify_exported_bytes": lambda _path, _data: "verified",
+            "run_one_export_at_a_time": lambda callback: callback,
+            "Path": NoExistingPath,
+            "hashlib": hashlib,
+            "preview_text": preview_text,
+            "preview": preview,
+            "writes": writes,
+        }
+        exec(compile(wrapper, "<historical paired comparison callbacks>", "exec"), namespace)
+        poll_callback, export_callback, get_state, selected_current, language, prompts = namespace["build"]()
+        return SimpleNamespace(
+            poll=poll_callback,
+            export=export_callback,
+            state=get_state,
+            selected_current=selected_current,
+            language=language,
+            language_code=language_code,
+            change_selection_on_path=change_selection_on_path,
+            change_selection_on_confirm=change_selection_on_confirm,
+            prompts=prompts,
+            prompt_options=prompt_options,
+            writes=writes,
+            result=result,
+            plan=namespace["plan"],
+            suggestion=namespace["suggestion"],
+            preview_text=preview_text,
+        )
+
+    def test_current_poll_localizes_report_and_export_preview_avoids_duplicate_report(self):
+        reminder = (
+            "Reload compares the label-excluded reference with one accepted local annotation "
+            "on the same human holdout. The original human-only group is not saved."
+        )
+        formatter_calls = []
+
+        def format_report(result, *, translate):
+            formatter_calls.append((result, translate))
+            return translate("Synthetic paired report")
+
+        callbacks = self._callbacks(format_report, confirm_export=True)
+        callbacks.language_code[0] = "zh-HK"
+        queue = Queue(maxsize=1)
+        queue.put_nowait((callbacks.result, None))
+        callbacks.poll(7, callbacks.plan, callbacks.suggestion, "private adoption reason", queue)
+
+        state = callbacks.state()
+        self.assertIs(state["result"], callbacks.result)
+        self.assertTrue(state["adopted"])
+        self.assertIn("zh-HK::Synthetic paired report", state["text"])
+        self.assertEqual(formatter_calls, [(callbacks.result, callbacks.language.text)])
+
+        callbacks.export()
+        self.assertEqual(callbacks.writes, ["synthetic.spcompare.json"])
+        self.assertEqual(len(callbacks.prompts), 1)
+        confirmation_text = callbacks.prompts[0]
+        self.assertIn("zh-HK::" + reminder, confirmation_text)
+        self.assertIn(callbacks.preview_text, confirmation_text)
+        self.assertNotIn("Synthetic paired report", confirmation_text)
+        self.assertEqual(callbacks.prompt_options, [{"default": "cancel"}])
+        self.assertNotIn("private adoption reason", state["text"])
+
+    def test_cancelled_or_stale_selection_export_never_writes(self):
+        def format_report(_result, *, translate):
+            return translate("Paired report")
+
+        cancelled = self._callbacks(format_report, confirm_export=False)
+        queue = Queue(maxsize=1)
+        queue.put_nowait((cancelled.result, None))
+        cancelled.poll(7, cancelled.plan, cancelled.suggestion, "reason", queue)
+        cancelled.export()
+        self.assertEqual(cancelled.writes, [])
+        self.assertEqual(len(cancelled.prompts), 1)
+
+        stale = self._callbacks(format_report, confirm_export=True)
+        queue = Queue(maxsize=1)
+        queue.put_nowait((stale.result, None))
+        stale.poll(7, stale.plan, stale.suggestion, "reason", queue)
+        stale.change_selection_on_path[0] = True
+        stale.export()
+        self.assertEqual(stale.prompts, [])
+        self.assertEqual(stale.writes, [])
+        self.assertIn("Nothing was exported", stale.state()["status"])
+
+        stale_after_confirm = self._callbacks(format_report, confirm_export=True)
+        queue = Queue(maxsize=1)
+        queue.put_nowait((stale_after_confirm.result, None))
+        stale_after_confirm.poll(
+            7, stale_after_confirm.plan, stale_after_confirm.suggestion, "reason", queue,
+        )
+        stale_after_confirm.change_selection_on_confirm[0] = True
+        stale_after_confirm.export()
+        self.assertEqual(len(stale_after_confirm.prompts), 1)
+        self.assertEqual(stale_after_confirm.writes, [])
+        self.assertIn("No file was written", stale_after_confirm.state()["status"])
+
+    def test_formatter_failure_and_old_poll_do_not_leave_exportable_results(self):
+        def broken_formatter(_result, *, translate):
+            raise RuntimeError("synthetic formatter detail")
+
+        callbacks = self._callbacks(broken_formatter, confirm_export=True)
+        queue = Queue(maxsize=1)
+        queue.put_nowait((callbacks.result, None))
+        callbacks.poll(7, callbacks.plan, callbacks.suggestion, "reason", queue)
+        state = callbacks.state()
+        self.assertIsNone(state["result"])
+        self.assertFalse(state["adopted"])
+        self.assertIn("Run a new comparison first", state["status"])
+        callbacks.export()
+        self.assertEqual(callbacks.prompts, [])
+        self.assertEqual(callbacks.writes, [])
+
+        stale = self._callbacks(Mock(), confirm_export=True)
+        queue = Queue(maxsize=1)
+        queue.put_nowait((stale.result, None))
+        before = stale.state()
+        stale.poll(6, stale.plan, stale.suggestion, "reason", queue)
+        self.assertEqual(stale.state(), before)
+        self.assertEqual(queue.qsize(), 1)
+        stale.export()
+        self.assertEqual(stale.prompts, [])
+        self.assertEqual(stale.writes, [])
+
+
 if __name__ == "__main__":
     unittest.main()
 

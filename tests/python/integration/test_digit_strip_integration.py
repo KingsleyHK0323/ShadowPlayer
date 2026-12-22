@@ -359,7 +359,8 @@ class DigitStripIntegrationTests(unittest.TestCase):
             self.assertEqual(panel._status_text_var.get(), (
                 "Digit samples conflict. Undo a mistaken sample or clear and teach this region again."
             ))
-            self.assertEqual(panel._conflicting_positions_text.get(), "1")
+            self.assertEqual(panel._conflicting_positions_text.get(), "1, 2, 3, 4")
+            self.assertEqual(panel._unknown_positions_text.get(), "")
             self.assertTrue(panel.conflicting_positions_row.visible)
             self.assertEqual(panel._result_text_var.get(), "")
 
@@ -380,6 +381,60 @@ class DigitStripIntegrationTests(unittest.TestCase):
             self.assertEqual(panel._result_text_var.get(), (
                 "Read 0000. Resume then pause on another frame to compare."
             ))
+        finally:
+            for image in images:
+                image.close()
+
+    def test_only_first_conflicting_cell_is_reported_and_undo_allows_newer_frame(self):
+        images = []
+        try:
+            first = _frame(images, "0000", 1, 100)
+            second = _frame(images, "0000", 2, 200)
+            mistaken = _frame(images, "0000", 3, 300)
+            conflict_read = _frame(images, "0   ", 4, 400)
+            corrected_read = _frame(images, "0000", 5, 500)
+            panel, current = _panel_for(first)
+
+            self.assertTrue(panel.apply_region())
+            _set_digits(panel, "0000")
+            self.assertTrue(panel.confirm_sample())
+            current["frame"] = second
+            _set_digits(panel, "0000")
+            self.assertTrue(panel.confirm_sample())
+            current["frame"] = mistaken
+            _set_digits(panel, "1000")
+            self.assertTrue(panel.confirm_sample())
+            self.assertEqual(panel._sample_frame_ids, (2, 3))
+            self.assertEqual(panel._confirmed_counts_text.get(), "0×3 · 1×1")
+
+            current["frame"] = conflict_read
+            self.assertFalse(panel.read_digits())
+            self.assertEqual(panel._status_text_var.get(), (
+                "Digit samples conflict. Undo a mistaken sample or clear and teach this region again."
+            ))
+            self.assertEqual(panel._conflicting_positions_text.get(), "1")
+            self.assertEqual(panel._unknown_positions_text.get(), "2, 3, 4")
+            self.assertTrue(panel.conflicting_positions_row.visible)
+            self.assertTrue(panel.unknown_positions_row.visible)
+            self.assertEqual(panel._result_text_var.get(), "")
+
+            self.assertTrue(panel.undo_last_sample())
+            self.assertEqual(panel._reader.confirmed_frame_ids(), (1, 2))
+            self.assertEqual(panel._sample_frame_ids, (1, 2))
+            self.assertEqual(panel._confirmed_counts_text.get(), "0×2")
+            self.assertEqual(panel._conflicting_positions_text.get(), "")
+            self.assertEqual(panel._unknown_positions_text.get(), "")
+            self.assertFalse(panel.conflicting_positions_row.visible)
+            self.assertFalse(panel.unknown_positions_row.visible)
+            self.assertIsNone(panel._latest_reading)
+            self.assertIsNone(panel._comparison)
+            self.assertEqual(panel._last_activity_frame_id, 4)
+
+            self.assertFalse(panel.read_digits())
+            self.assertEqual(panel._reader.confirmed_frame_ids(), (1, 2))
+            current["frame"] = corrected_read
+            self.assertTrue(panel.read_digits())
+            self.assertEqual(panel._latest_reading.value, "0000")
         finally:
             for image in images:
                 image.close()
