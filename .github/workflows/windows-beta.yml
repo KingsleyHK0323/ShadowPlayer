@@ -1,4 +1,5 @@
 # Authored by: OpenAI-Codex
+# Modified by: OpenAI-Codex_GitHubREPOManager02
 name: Windows beta candidate
 
 on:
@@ -407,6 +408,66 @@ jobs:
           $payload = Join-Path $env:RUNNER_TEMP 'ShadowPlayerDist/ShadowPlayer_1.0.1_x64'
           if (-not (Test-Path -LiteralPath $payload -PathType Container)) { throw 'The staged onedir payload is missing.' }
 
+      - name: Download and verify the published v1.0.0 MSI for candidate migration
+        id: build_previous_msi
+        shell: pwsh
+        env:
+          EXPECTED_MSI_BYTES: '27602944'
+          EXPECTED_MSI_SHA256: bef6dfde795932b2c0be699cfa3cd49c07d99117c0499ecd227a491635f40b35
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Assert-NoReparseAncestors([string]$Path) {
+            $current = [IO.Path]::GetFullPath($Path)
+            while (-not [string]::IsNullOrEmpty($current)) {
+              if (Test-Path -LiteralPath $current) {
+                $item = Get-Item -LiteralPath $current -Force
+                if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'A previous installer path contains a reparse point.' }
+              }
+              $parent = [IO.Directory]::GetParent($current)
+              if ($null -eq $parent) { break }
+              $current = $parent.FullName
+            }
+          }
+          function Save-PinnedAsset([string]$Uri, [string]$Path, [long]$ExpectedBytes, [string]$ExpectedSha256) {
+            $fullPath = [IO.Path]::GetFullPath($Path)
+            $runnerRoot = [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($env:RUNNER_TEMP)) + [IO.Path]::DirectorySeparatorChar
+            if (-not $fullPath.StartsWith($runnerRoot, [StringComparison]::OrdinalIgnoreCase) -or (Test-Path -LiteralPath $fullPath)) { throw 'A previous installer destination is not new and isolated.' }
+            Assert-NoReparseAncestors $fullPath
+            $sourceUri = [Uri]$Uri
+            if (-not $sourceUri.IsAbsoluteUri -or $sourceUri.Scheme -cne 'https' -or $sourceUri.Host -cne 'github.com') { throw 'The previous installer URL must use pinned GitHub HTTPS.' }
+            $handler = [Net.Http.HttpClientHandler]::new()
+            $handler.MaxAutomaticRedirections = 5
+            $client = [Net.Http.HttpClient]::new($handler)
+            $client.Timeout = [TimeSpan]::FromSeconds(45)
+            $client.MaxResponseContentBufferSize = $ExpectedBytes
+            $response = $null
+            try {
+              $response = $client.GetAsync($sourceUri, [Net.Http.HttpCompletionOption]::ResponseContentRead).GetAwaiter().GetResult()
+              [void]$response.EnsureSuccessStatusCode()
+              $finalUri = $response.RequestMessage.RequestUri
+              if ($null -eq $finalUri -or $finalUri.Scheme -cne 'https' -or $finalUri.Host -cnotin @('github.com','release-assets.githubusercontent.com') -or $response.Content.Headers.ContentLength -ne $ExpectedBytes) { throw 'The previous installer response is outside its pinned HTTPS size limits.' }
+              $bytes = $response.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
+              if ($bytes.LongLength -ne $ExpectedBytes -or [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant() -cne $ExpectedSha256) { throw 'The previous installer bytes do not match the pinned size and SHA-256.' }
+              $stream = [IO.File]::Open($fullPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+              try { $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Dispose() }
+            }
+            catch { throw 'The published v1.0.0 MSI failed its bounded HTTPS, size or SHA-256 check.' }
+            finally {
+              if ($null -ne $response) { $response.Dispose() }
+              $client.Dispose()
+            }
+            Assert-NoReparseAncestors $fullPath
+            $item = Get-Item -LiteralPath $fullPath -Force
+            if ($item.Length -ne $ExpectedBytes -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'The previous installer file is not the pinned regular file.' }
+          }
+          $downloadRoot = Join-Path $env:RUNNER_TEMP "shadowplayer-build-previous-v1.0.0-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          if (Test-Path -LiteralPath $downloadRoot) { throw 'The previous MSI directory must be new.' }
+          [void][IO.Directory]::CreateDirectory($downloadRoot)
+          Assert-NoReparseAncestors $downloadRoot
+          $previousPath = Join-Path $downloadRoot 'ShadowPlayer_1.0.0_x64_en-US.msi'
+          Save-PinnedAsset -Uri 'https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/v1.0.0/ShadowPlayer_1.0.0_x64_en-US.msi' -Path $previousPath -ExpectedBytes ([long]$env:EXPECTED_MSI_BYTES) -ExpectedSha256 $env:EXPECTED_MSI_SHA256
+          "previous_msi_path=$previousPath" >> $env:GITHUB_OUTPUT
+
       - name: Build the onedir payload and validate its manifest
         id: package
         shell: pwsh
@@ -414,6 +475,7 @@ jobs:
           SOURCE_SHA: ${{ github.sha }}
           MANIFEST_PATH: ${{ runner.temp }}/shadowplayer-payload-${{ github.run_id }}-${{ github.run_attempt }}.json
           OUTPUT_DIRECTORY: ${{ runner.temp }}/shadowplayer-installers-${{ github.run_id }}-${{ github.run_attempt }}
+          PREVIOUS_MSI_PATH: ${{ steps.build_previous_msi.outputs.previous_msi_path }}
         run: |
           $ErrorActionPreference = 'Stop'
           $python = $env:SHADOWPLAYER_PYTHON
@@ -453,7 +515,8 @@ jobs:
             $previous = $path
           }
           $manifestHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $env:MANIFEST_PATH).Hash.ToLowerInvariant()
-          & pwsh -NoLogo -NoProfile -NonInteractive -File packaging/windows/beta/installer/Build-WindowsCandidate.ps1 -PayloadRoot $payload -ManifestPath $env:MANIFEST_PATH -OutputDirectory $env:OUTPUT_DIRECTORY -ExpectedManifestSha256 $manifestHash
+          if ([string]::IsNullOrWhiteSpace($env:PREVIOUS_MSI_PATH)) { throw 'The verified v1.0.0 MSI is required for candidate migration data.' }
+          & pwsh -NoLogo -NoProfile -NonInteractive -File packaging/windows/beta/installer/Build-WindowsCandidate.ps1 -PayloadRoot $payload -ManifestPath $env:MANIFEST_PATH -OutputDirectory $env:OUTPUT_DIRECTORY -ExpectedManifestSha256 $manifestHash -PreviousMsiPath $env:PREVIOUS_MSI_PATH
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $children = @(Get-ChildItem -LiteralPath $env:OUTPUT_DIRECTORY -Force)
           if (@($children | Where-Object { $_.PSIsContainer }).Count -ne 0) { throw 'The installer output must not contain subdirectories.' }
@@ -561,6 +624,7 @@ jobs:
         scenario:
           - fresh
           - upgrade
+          - setup-upgrade
     permissions:
       contents: read
     steps:
@@ -580,7 +644,7 @@ jobs:
           if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted') { throw 'Tests require a GitHub-hosted Actions environment.' }
           if ($env:GITHUB_REPOSITORY -cne 'KingsleyHK0323/ShadowPlayer' -or $env:GITHUB_REF -cne 'refs/heads/Source_Code' -or $env:RUNNER_OS -cne 'Windows') { throw 'Tests are restricted to the official Source_Code Windows run.' }
           if ($env:CANDIDATE_KIND -notin @('msi', 'exe')) { throw 'Unknown installation test kind.' }
-          if ($env:CANDIDATE_SCENARIO -notin @('fresh', 'upgrade')) { throw 'Unknown installation test scenario.' }
+          if ($env:CANDIDATE_SCENARIO -notin @('fresh', 'upgrade', 'setup-upgrade')) { throw 'Unknown installation test scenario.' }
 
       - name: Require a fresh artifact directory
         shell: pwsh
@@ -623,24 +687,74 @@ jobs:
           $expectedSums = "$msiHash  ShadowPlayer_1.0.1_x64_en-US.msi$lf$setupHash  ShadowPlayer_1.0.1_x64-setup.exe$lf"
           if ($sumText -cne $expectedSums) { throw 'SHA256SUMS.txt does not match the two installer files.' }
 
-      - name: Download and verify the published v1.0.0 MSI for upgrade
-        id: previous_msi
-        if: ${{ matrix.scenario == 'upgrade' }}
+      - name: Download and verify the published v1.0.0 installers for upgrade
+        id: previous_assets
+        if: ${{ matrix.scenario == 'upgrade' || matrix.scenario == 'setup-upgrade' }}
         shell: pwsh
         env:
+          EXPECTED_MSI_BYTES: '27602944'
           EXPECTED_MSI_SHA256: bef6dfde795932b2c0be699cfa3cd49c07d99117c0499ecd227a491635f40b35
+          CANDIDATE_SCENARIO: ${{ matrix.scenario }}
+          EXPECTED_SETUP_BYTES: '27617336'
+          EXPECTED_SETUP_SHA256: 85894309e4244f8976af1a026dfc6efa164a10418754e9962e114c7aa349d245
         run: |
           $ErrorActionPreference = 'Stop'
-          $previousRoot = Join-Path $env:RUNNER_TEMP 'shadowplayer-previous-v1.0.0'
-          if (Test-Path -LiteralPath $previousRoot) { throw 'The previous MSI download path must be new.' }
-          [IO.Directory]::CreateDirectory($previousRoot) | Out-Null
-          $previousPath = Join-Path $previousRoot 'ShadowPlayer_1.0.0_x64_en-US.msi'
-          Invoke-WebRequest -Uri 'https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/v1.0.0/ShadowPlayer_1.0.0_x64_en-US.msi' -Method Get -MaximumRedirection 5 -TimeoutSec 45 -OutFile $previousPath -ErrorAction Stop
-          $previousItem = Get-Item -LiteralPath $previousPath -Force
-          if ($previousItem.Length -le 0 -or ($previousItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'The previous MSI download is not a regular file.' }
-          $actualPreviousHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $previousPath).Hash.ToLowerInvariant()
-          if ($actualPreviousHash -cne $env:EXPECTED_MSI_SHA256) { throw 'The published v1.0.0 MSI SHA-256 is unexpected.' }
-          "previous_msi_path=$previousPath" >> $env:GITHUB_OUTPUT
+          function Assert-NoReparseAncestors([string]$Path) {
+            $current = [IO.Path]::GetFullPath($Path)
+            while (-not [string]::IsNullOrEmpty($current)) {
+              if (Test-Path -LiteralPath $current) {
+                $item = Get-Item -LiteralPath $current -Force
+                if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'A previous installer path contains a reparse point.' }
+              }
+              $parent = [IO.Directory]::GetParent($current)
+              if ($null -eq $parent) { break }
+              $current = $parent.FullName
+            }
+          }
+          function Save-PinnedAsset([string]$Uri, [string]$Path, [long]$ExpectedBytes, [string]$ExpectedSha256) {
+            $fullPath = [IO.Path]::GetFullPath($Path)
+            $runnerRoot = [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($env:RUNNER_TEMP)) + [IO.Path]::DirectorySeparatorChar
+            if (-not $fullPath.StartsWith($runnerRoot, [StringComparison]::OrdinalIgnoreCase) -or (Test-Path -LiteralPath $fullPath)) { throw 'A previous installer destination is not new and isolated.' }
+            Assert-NoReparseAncestors $fullPath
+            $sourceUri = [Uri]$Uri
+            if (-not $sourceUri.IsAbsoluteUri -or $sourceUri.Scheme -cne 'https' -or $sourceUri.Host -cne 'github.com') { throw 'The previous installer URL must use pinned GitHub HTTPS.' }
+            $handler = [Net.Http.HttpClientHandler]::new()
+            $handler.MaxAutomaticRedirections = 5
+            $client = [Net.Http.HttpClient]::new($handler)
+            $client.Timeout = [TimeSpan]::FromSeconds(45)
+            $client.MaxResponseContentBufferSize = $ExpectedBytes
+            $response = $null
+            try {
+              $response = $client.GetAsync($sourceUri, [Net.Http.HttpCompletionOption]::ResponseContentRead).GetAwaiter().GetResult()
+              [void]$response.EnsureSuccessStatusCode()
+              $finalUri = $response.RequestMessage.RequestUri
+              if ($null -eq $finalUri -or $finalUri.Scheme -cne 'https' -or $finalUri.Host -cnotin @('github.com','release-assets.githubusercontent.com') -or $response.Content.Headers.ContentLength -ne $ExpectedBytes) { throw 'The previous installer response is outside its pinned HTTPS size limits.' }
+              $bytes = $response.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
+              if ($bytes.LongLength -ne $ExpectedBytes -or [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant() -cne $ExpectedSha256) { throw 'The previous installer bytes do not match the pinned size and SHA-256.' }
+              $stream = [IO.File]::Open($fullPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+              try { $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Dispose() }
+            }
+            catch { throw 'The published v1.0.0 installer failed its bounded HTTPS, size or SHA-256 check.' }
+            finally {
+              if ($null -ne $response) { $response.Dispose() }
+              $client.Dispose()
+            }
+            Assert-NoReparseAncestors $fullPath
+            $item = Get-Item -LiteralPath $fullPath -Force
+            if ($item.Length -ne $ExpectedBytes -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'The previous installer file is not the pinned regular file.' }
+          }
+          $previousRoot = Join-Path $env:RUNNER_TEMP "shadowplayer-previous-v1.0.0-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          if (Test-Path -LiteralPath $previousRoot) { throw 'The previous installer directory must be new.' }
+          [void][IO.Directory]::CreateDirectory($previousRoot)
+          Assert-NoReparseAncestors $previousRoot
+          $previousMsi = Join-Path $previousRoot 'ShadowPlayer_1.0.0_x64_en-US.msi'
+          Save-PinnedAsset -Uri 'https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/v1.0.0/ShadowPlayer_1.0.0_x64_en-US.msi' -Path $previousMsi -ExpectedBytes ([long]$env:EXPECTED_MSI_BYTES) -ExpectedSha256 $env:EXPECTED_MSI_SHA256
+          "previous_msi_path=$previousMsi" >> $env:GITHUB_OUTPUT
+          if ($env:CANDIDATE_SCENARIO -ceq 'setup-upgrade') {
+            $previousSetup = Join-Path $previousRoot 'ShadowPlayer_1.0.0_x64-setup.exe'
+            Save-PinnedAsset -Uri 'https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/v1.0.0/ShadowPlayer_1.0.0_x64-setup.exe' -Path $previousSetup -ExpectedBytes ([long]$env:EXPECTED_SETUP_BYTES) -ExpectedSha256 $env:EXPECTED_SETUP_SHA256
+            "previous_setup_path=$previousSetup" >> $env:GITHUB_OUTPUT
+          }
 
       - name: Require the installed-candidate verifier
         shell: pwsh
@@ -654,7 +768,8 @@ jobs:
           ARTIFACT_DIRECTORY: ${{ runner.temp }}/candidate-${{ matrix.kind }}-${{ matrix.scenario }}
           CANDIDATE_KIND: ${{ matrix.kind }}
           CANDIDATE_SCENARIO: ${{ matrix.scenario }}
-          PREVIOUS_MSI_PATH: ${{ steps.previous_msi.outputs.previous_msi_path }}
+          PREVIOUS_MSI_PATH: ${{ steps.previous_assets.outputs.previous_msi_path }}
+          PREVIOUS_SETUP_PATH: ${{ steps.previous_assets.outputs.previous_setup_path }}
           MSI_SHA256: ${{ needs.build.outputs.msi_sha256 }}
           SETUP_SHA256: ${{ needs.build.outputs.setup_sha256 }}
         run: |
@@ -666,10 +781,15 @@ jobs:
             '-MsiSha256', $env:MSI_SHA256,
             '-SetupSha256', $env:SETUP_SHA256
           )
-          if ($env:CANDIDATE_SCENARIO -ceq 'upgrade') {
+          if ($env:CANDIDATE_SCENARIO -in @('upgrade', 'setup-upgrade')) {
             if ([string]::IsNullOrWhiteSpace($env:PREVIOUS_MSI_PATH)) { throw 'The upgrade scenario requires the verified v1.0.0 MSI.' }
             $arguments += @('-PreviousMsiPath', $env:PREVIOUS_MSI_PATH)
           }
           elseif (-not [string]::IsNullOrWhiteSpace($env:PREVIOUS_MSI_PATH)) { throw 'The fresh scenario must not receive a previous MSI.' }
+          if ($env:CANDIDATE_SCENARIO -ceq 'setup-upgrade') {
+            if ([string]::IsNullOrWhiteSpace($env:PREVIOUS_SETUP_PATH)) { throw 'The Setup upgrade scenario requires the verified v1.0.0 Setup EXE.' }
+            $arguments += @('-PreviousSetupPath', $env:PREVIOUS_SETUP_PATH)
+          }
+          elseif (-not [string]::IsNullOrWhiteSpace($env:PREVIOUS_SETUP_PATH)) { throw 'Only the Setup upgrade scenario may receive a previous Setup EXE.' }
           & pwsh -NoLogo -NoProfile -NonInteractive -File ./packaging/windows/beta/installer/Test-InstalledCandidate.ps1 @arguments
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

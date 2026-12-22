@@ -1,5 +1,6 @@
 #Requires -Version 7.2
 # OpenAI-Codex
+# OpenAI-Codex_SourceCode01
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)][string]$PackageDirectory,
@@ -21,6 +22,10 @@ $manufacturer = 'KingsleyHK0323'
 $productCode = '{88286D65-1B19-4DE5-9623-CD172180311A}'
 $upgradeCode = '{4A5315AC-1648-50E0-A775-EA9B27AE5C70}'
 $previousProductCode = '{C6E1EF7A-153E-5C57-8A1D-EBB732EAC5A0}'
+$legacyMsiLength = [long]27602944
+$legacyMsiSha256 = 'bef6dfde795932b2c0be699cfa3cd49c07d99117c0499ecd227a491635f40b35'
+$legacyMsiResourceName = 'ShadowPlayer.Legacy100.msi'
+$fatalErrorInstruction = 'Setup could not complete. If an upgrade cannot find the v1.0.0 installation source, cancel and use the verified Setup package containing the recovery source. For other failures, review the Windows Installer message and local log.'
 $shortcutComponentGuid = '{35F5F153-91D8-4053-9C0E-F2C7840B60D5}'
 $footerMagic = 'SPSETUPMSI000001'
 $footerSize = 56
@@ -97,6 +102,26 @@ function Assert-SetupEmbeddedMsi {
     if ((Get-Sha256Hex -Path $TemporaryPath) -cne $ExpectedMsiSha256) { throw 'Setup executable embedded bytes do not equal the standalone MSI.' }
 }
 
+function Assert-SetupEmbeddedLegacyMsi {
+    param([Parameter(Mandatory = $true)][string]$SetupPath)
+    $setupBytes = [IO.File]::ReadAllBytes($SetupPath)
+    $assembly = [Reflection.Assembly]::Load([byte[]]$setupBytes)
+    if (-not [string]::IsNullOrEmpty([string]$assembly.Location)) { throw 'Setup metadata must be inspected from the verified package bytes.' }
+    $resourceNames = @($assembly.GetManifestResourceNames())
+    $legacyResourceNames = @($resourceNames | Where-Object { [string]$_ -ceq $legacyMsiResourceName })
+    if ($legacyResourceNames.Count -ne 1) { throw 'Setup must contain exactly one v1.0.0 recovery MSI resource with the fixed name.' }
+    $legacyStream = $assembly.GetManifestResourceStream($legacyMsiResourceName)
+    if ($null -eq $legacyStream) { throw 'Setup v1.0.0 recovery MSI resource cannot be opened.' }
+    try {
+        if (-not $legacyStream.CanSeek -or [long]$legacyStream.Length -ne $legacyMsiLength) { throw 'Setup v1.0.0 recovery MSI resource length is invalid.' }
+        $legacyHasher = [Security.Cryptography.SHA256]::Create()
+        try { $legacySha = [Convert]::ToHexString($legacyHasher.ComputeHash($legacyStream)).ToLowerInvariant() }
+        finally { $legacyHasher.Dispose() }
+        if ($legacySha -cne $legacyMsiSha256) { throw 'Setup v1.0.0 recovery MSI resource SHA-256 is invalid.' }
+    }
+    finally { $legacyStream.Dispose() }
+}
+
 $packageRoot = Get-CanonicalPath $PackageDirectory
 if (-not (Test-Path -LiteralPath $packageRoot -PathType Container)) { throw 'PackageDirectory does not exist.' }
 Assert-NoReparseAncestors -Path $packageRoot
@@ -131,12 +156,13 @@ try {
     $tempCreated = $true
     $embeddedMsi = Join-Path $tempWork 'embedded.msi'
     Assert-SetupEmbeddedMsi -SetupPath $setupPath -MsiPath $msiPath -ExpectedMsiSha256 $msiSha -TemporaryPath $embeddedMsi
+    Assert-SetupEmbeddedLegacyMsi -SetupPath $setupPath
 
     $installer = New-WindowsInstallerCom
     $database = $installer.OpenDatabase($msiPath, 0)
     $properties = Get-MsiProperties -Database $database
     foreach ($pair in @(
-        @('ProductCode',$productCode),@('ProductVersion',$productVersion),@('ProductName',$productName),@('Manufacturer',$manufacturer),@('UpgradeCode',$upgradeCode)
+        @('ProductCode',$productCode),@('ProductVersion',$productVersion),@('ProductName',$productName),@('Manufacturer',$manufacturer),@('UpgradeCode',$upgradeCode),@('ErrorDialog','ErrorDialog')
     )) {
         if (-not $properties.ContainsKey($pair[0]) -or $properties[$pair[0]] -cne $pair[1]) { throw "MSI property mismatch: $($pair[0])" }
     }
@@ -163,6 +189,34 @@ try {
 
     $tables = @(Read-MsiRows -Database $database -Table '_Tables' -Columns @('Name') | ForEach-Object { [string]$_.Name })
     if (@($tables | Where-Object { $_ -ceq 'CustomAction' }).Count -gt 0) { throw 'MSI custom actions are not allowed.' }
+    $errorDialogRows = @(Read-MsiRows -Database $database -Table 'Dialog' -Columns @('Dialog','Width','Height','Attributes','Control_First','Control_Default','Control_Cancel') | Where-Object { [string]$_.Dialog -ceq 'ErrorDialog' })
+    if ($errorDialogRows.Count -ne 1 -or [int]$errorDialogRows[0].Width -ne 450 -or [int]$errorDialogRows[0].Height -ne 150 -or
+        [int]$errorDialogRows[0].Attributes -ne 65539 -or [string]$errorDialogRows[0].Control_First -cne 'ErrorText' -or
+        [string]$errorDialogRows[0].Control_Default -cne 'ErrorOk' -or [string]$errorDialogRows[0].Control_Cancel -cne 'ErrorCancel') {
+        throw 'MSI ErrorDialog must be a visible modal error-style dialog that starts with ErrorText.'
+    }
+    $controlRows = @(Read-MsiRows -Database $database -Table 'Control' -Columns @('Dialog_','Control','Type','Attributes','Text','Control_Next','X','Y','Width','Height'))
+    $errorControlRows = @($controlRows | Where-Object { [string]$_.Dialog_ -ceq 'ErrorDialog' })
+    $expectedErrorControls = @('ErrorText','ErrorAbort','ErrorCancel','ErrorIgnore','ErrorNo','ErrorOk','ErrorRetry','ErrorYes')
+    if ($errorControlRows.Count -ne $expectedErrorControls.Count) { throw 'MSI ErrorDialog must contain exactly ErrorText and its seven decision buttons.' }
+    $errorControlNames = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($row in $errorControlRows) {
+        $controlName = [string]$row.Control
+        if (-not $errorControlNames.Add($controlName) -or -not ($expectedErrorControls -ccontains $controlName)) {
+            throw 'MSI ErrorDialog contains a duplicate or unexpected control.'
+        }
+        $expectedType = if ($controlName -ceq 'ErrorText') { 'Text' } else { 'PushButton' }
+        if ([string]$row.Type -cne $expectedType -or [int]$row.Attributes -ne 3 -or [string]$row.Control_Next -cne '') {
+            throw 'MSI ErrorDialog controls must be visible, enabled, correctly typed, and have no Control_Next links.'
+        }
+    }
+    foreach ($expectedControl in $expectedErrorControls) {
+        if (-not $errorControlNames.Contains($expectedControl)) { throw "MSI ErrorDialog is missing control $expectedControl." }
+    }
+    $fatalErrorTextRows = @($controlRows | Where-Object { [string]$_.Dialog_ -ceq 'FatalErrorDlg' -and [string]$_.Control -ceq 'ErrorText' })
+    if ($fatalErrorTextRows.Count -ne 1 -or [string]$fatalErrorTextRows[0].Text -cne $fatalErrorInstruction) {
+        throw 'MSI FatalErrorDlg must direct a missing v1.0.0 source upgrade to cancel and use the recovery Setup package.'
+    }
     if (-not ($tables -ccontains 'Upgrade')) { throw 'MSI Upgrade table is missing.' }
     $upgradeRows = @(Read-MsiRows -Database $database -Table 'Upgrade' -Columns @(
         'UpgradeCode','VersionMin','VersionMax','Language','Attributes','Remove','ActionProperty'
@@ -360,7 +414,23 @@ try {
         $uiMap['LaunchConditions'] -ne 100 -or $uiMap['FindRelatedProducts'] -ne 60) {
         throw 'MSI UI sequence must find related products after AppSearch 50 and before LaunchConditions 100.'
     }
+    $fatalDialogSequence = @($uiRows | Where-Object { [string]$_.Action -ceq 'FatalErrorDlg' })
+    if ($fatalDialogSequence.Count -ne 1 -or [int]$fatalDialogSequence[0].Sequence -ne -3) {
+        throw 'MSI FatalErrorDlg must remain in its existing fatal-error UI sequence position.'
+    }
     $controlEvents = @(Read-MsiRows -Database $database -Table 'ControlEvent' -Columns @('Dialog_','Control_','Event','Argument','Condition','Ordering'))
+    $errorDialogEvents = @($controlEvents | Where-Object { [string]$_.Dialog_ -ceq 'ErrorDialog' })
+    $expectedErrorButtons = @('ErrorAbort','ErrorCancel','ErrorIgnore','ErrorNo','ErrorOk','ErrorRetry','ErrorYes')
+    if ($errorDialogEvents.Count -ne $expectedErrorButtons.Count) { throw 'MSI ErrorDialog must contain exactly seven button EndDialog events.' }
+    foreach ($button in $expectedErrorButtons) {
+        $matchingEvents = @($errorDialogEvents | Where-Object {
+            [string]$_.Control_ -ceq $button -and [string]$_.Event -ceq 'EndDialog' -and
+            [string]$_.Argument -ceq $button -and [string]$_.Condition -ceq '1'
+        })
+        if ($matchingEvents.Count -ne 1 -or [int]$matchingEvents[0].Ordering -ne 1) {
+            throw "MSI ErrorDialog button $button must end the dialog with its matching result."
+        }
+    }
     foreach ($requiredEvent in @(
         @('MaintenanceDlg','RepairButton','[REINSTALL]','ALL','1'),
         @('MaintenanceDlg','RepairButton','[REINSTALLMODE]','amus','1'),

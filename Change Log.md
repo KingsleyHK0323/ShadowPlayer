@@ -1,5 +1,13 @@
 # Change Log
 
+## Unreleased — Windows Installer source recovery
+
+- Verify the embedded current MSI before staging a no-overwrite, content-addressed source copy for Windows Installer.
+- Embed the verified published v1.0.0 MSI in each candidate Setup EXE at build time and deploy it only when the exact v1.0.0 package is already installed. Keep the standalone MSI byte-identical to the current MSI inside Setup.
+- Correct the MSI error dialog in the installer candidate.
+- Add two GitHub-hosted Setup-upgrade cases from v1.0.0 Setup launched with `--ci-silent` after its temporary source is removed. Verify upgrades to the candidate Setup EXE and candidate MSI, stable-source checks and Windows Installer source verification from an independent empty directory. These candidate checks are not claimed as passed.
+- The source-recovery and error-dialog changes are not in the published Snapshot v1.0.1. GitHub-hosted verification is pending. <!-- OpenAI-Codex_SourceCode02 -->
+
 <!-- RELEASE-START -->
 No synchronized release notes are available here yet. See the [GitHub Releases page](https://github.com/KingsleyHK0323/ShadowPlayer/releases).
 <!-- RELEASE-END -->

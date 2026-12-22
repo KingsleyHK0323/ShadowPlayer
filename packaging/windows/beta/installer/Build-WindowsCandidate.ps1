@@ -1,11 +1,13 @@
 #Requires -Version 7.2
 # OpenAI-Codex
+# OpenAI-Codex_SourceCode01
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)][string]$PayloadRoot,
     [Parameter(Mandatory = $true)][string]$ManifestPath,
     [Parameter(Mandatory = $true)][string]$OutputDirectory,
-    [Parameter(Mandatory = $true)][ValidatePattern('^[0-9A-Fa-f]{64}$')][string]$ExpectedManifestSha256
+    [Parameter(Mandatory = $true)][ValidatePattern('^[0-9A-Fa-f]{64}$')][string]$ExpectedManifestSha256,
+    [Parameter(Mandatory = $true)][string]$PreviousMsiPath
 )
 
 Set-StrictMode -Version Latest
@@ -22,6 +24,10 @@ $upgradeCode = '{4A5315AC-1648-50E0-A775-EA9B27AE5C70}'
 $productCode = '{88286D65-1B19-4DE5-9623-CD172180311A}'
 $msiFileName = 'ShadowPlayer_1.0.1_x64_en-US.msi'
 $setupFileName = 'ShadowPlayer_1.0.1_x64-setup.exe'
+$previousMsiFileName = 'ShadowPlayer_1.0.0_x64_en-US.msi'
+$previousMsiLength = [long]27602944
+$previousMsiSha256 = 'bef6dfde795932b2c0be699cfa3cd49c07d99117c0499ecd227a491635f40b35'
+$previousMsiResourceName = 'ShadowPlayer.Legacy100.msi'
 $cabinetName = 'ShadowPlayerPayload.cab'
 $summaryTemplate = 'x64;1033'
 $footerMagic = 'SPSETUPMSI000001'
@@ -47,6 +53,15 @@ if (Test-PathWithin -Parent $payloadFullPath -Child $manifest.FullPath) { throw 
 
 $runnerTemp = Get-CanonicalPath $env:RUNNER_TEMP
 Assert-NoReparseAncestors -Path $runnerTemp
+$previousMsiFullPath = Get-CanonicalPath $PreviousMsiPath
+if (-not (Test-Path -LiteralPath $previousMsiFullPath -PathType Leaf)) { throw 'The verified v1.0.0 MSI source does not exist as a regular file.' }
+if (-not (Test-PathWithin -Parent $runnerTemp -Child $previousMsiFullPath)) { throw 'The previous MSI source must remain inside RUNNER_TEMP.' }
+Assert-NoReparseAncestors -Path $previousMsiFullPath
+$previousMsiInfo = Get-Item -LiteralPath $previousMsiFullPath -Force
+if ($previousMsiInfo.Name -cne $previousMsiFileName -or [long]$previousMsiInfo.Length -ne $previousMsiLength) {
+    throw 'The previous MSI source filename or length does not match the v1.0.0 migration contract.'
+}
+if ((Get-Sha256Hex -Path $previousMsiFullPath) -cne $previousMsiSha256) { throw 'The previous MSI source SHA-256 does not match the verified v1.0.0 package.' }
 $workRoot = Join-Path $runnerTemp ('ShadowPlayerCandidate-' + [Guid]::NewGuid().ToString('N'))
 $stagedOutput = Join-Path $outputParent ('.ShadowPlayerCandidate-' + [Guid]::NewGuid().ToString('N'))
 if ((Test-Path -LiteralPath $workRoot) -or (Test-Path -LiteralPath $stagedOutput)) { throw 'A generated unique work path already exists.' }
@@ -62,13 +77,20 @@ try {
     $stageCreated = $true
 
     $runnerTempAscii = [Text.Encoding]::ASCII.GetString([Text.Encoding]::ASCII.GetBytes($runnerTemp))
-    if ($runnerTempAscii -cne $runnerTemp -or $runnerTemp.Contains('"')) { throw 'RUNNER_TEMP must be ASCII and quote-free for the built-in makecab definition file.' }
+    if ($runnerTempAscii -cne $runnerTemp -or $runnerTemp.Contains('"') -or $runnerTemp.Contains(',')) { throw 'RUNNER_TEMP must be ASCII, quote-free, and comma-free for the built-in packaging tools.' }
     $stagingPayload = Join-Path $workRoot 'payload'
     $cabRoot = Join-Path $workRoot 'cab'
     $cabExtract = Join-Path $workRoot 'cab-extracted'
     [void][IO.Directory]::CreateDirectory($stagingPayload)
     [void][IO.Directory]::CreateDirectory($cabRoot)
     [void][IO.Directory]::CreateDirectory($cabExtract)
+
+    $legacyMsiStage = Join-Path $workRoot 'legacy100.msi'
+    [IO.File]::Copy($previousMsiFullPath, $legacyMsiStage, $false)
+    $legacyMsiStageInfo = Get-Item -LiteralPath $legacyMsiStage -Force
+    if ([long]$legacyMsiStageInfo.Length -ne $previousMsiLength -or (Get-Sha256Hex -Path $legacyMsiStage) -cne $previousMsiSha256) {
+        throw 'The staged v1.0.0 MSI resource does not match the verified source bytes.'
+    }
 
     $stagedFiles = [Collections.Generic.List[object]]::new()
     foreach ($file in $plan.Files) {
@@ -157,6 +179,7 @@ try {
         @('Manufacturer',$manufacturer),
         @('UpgradeCode',$upgradeCode),
         @('SecureCustomProperties','SPPREVIOUS;SPNEWER'),
+        @('ErrorDialog','ErrorDialog'),
         @('ARPCOMMENTS','Per-user Windows 10/11 x64 public beta candidate.')
     )
     foreach ($row in $properties) { Add-MsiRow -Installer $installer -Database $database -Table 'Property' -Columns @('Property','Value') -Values $row }
@@ -218,7 +241,8 @@ try {
         @('ProgressDlg',50,50,370,160,17,'ShadowPlayer Setup','CancelButton',$null,'CancelButton'),
         @('ExitDialog',50,50,370,190,3,'ShadowPlayer Setup','ExitButton','ExitButton','ExitButton'),
         @('UserExitDlg',50,50,370,150,3,'Setup cancelled','CancelOk','CancelOk','CancelOk'),
-        @('FatalErrorDlg',50,50,370,150,3,'Setup failed','ErrorOk','ErrorOk','ErrorOk')
+        @('FatalErrorDlg',50,50,370,150,3,'Setup failed','ErrorOk','ErrorOk','ErrorOk'),
+        @('ErrorDialog',50,50,450,150,65539,'ShadowPlayer Setup Error','ErrorText','ErrorOk','ErrorCancel')
     )
     foreach ($row in $dialogs) { Add-MsiRow -Installer $installer -Database $database -Table 'Dialog' -Columns @('Dialog','HCentering','VCentering','Width','Height','Attributes','Title','Control_First','Control_Default','Control_Cancel') -Values $row }
     $controls = @(
@@ -236,8 +260,16 @@ try {
         @('ExitDialog','ExitButton','PushButton',300,150,55,20,3,$null,'&Close','ExitButton',$null),
         @('UserExitDlg','CancelText','Text',20,20,330,55,3,$null,'Setup was cancelled. No additional action is required.',$null,$null),
         @('UserExitDlg','CancelOk','PushButton',300,110,55,20,3,$null,'&Close','CancelOk',$null),
-        @('FatalErrorDlg','ErrorText','Text',20,20,330,55,3,$null,'Setup could not complete. Review the Windows Installer message and local log.',$null,$null),
-        @('FatalErrorDlg','ErrorOk','PushButton',300,110,55,20,3,$null,'&Close','ErrorOk',$null)
+        @('FatalErrorDlg','ErrorText','Text',20,20,330,55,3,$null,'Setup could not complete. If an upgrade cannot find the v1.0.0 installation source, cancel and use the verified Setup package containing the recovery source. For other failures, review the Windows Installer message and local log.',$null,$null),
+        @('FatalErrorDlg','ErrorOk','PushButton',300,110,55,20,3,$null,'&Close','ErrorOk',$null),
+        @('ErrorDialog','ErrorText','Text',20,20,410,72,3,$null,'Windows Installer reported an error. Review the message, then choose an action.',$null,$null),
+        @('ErrorDialog','ErrorAbort','PushButton',20,105,55,24,3,$null,'&Abort',$null,$null),
+        @('ErrorDialog','ErrorCancel','PushButton',78,105,55,24,3,$null,'Cancel',$null,$null),
+        @('ErrorDialog','ErrorIgnore','PushButton',136,105,55,24,3,$null,'&Ignore',$null,$null),
+        @('ErrorDialog','ErrorNo','PushButton',194,105,55,24,3,$null,'&No',$null,$null),
+        @('ErrorDialog','ErrorOk','PushButton',252,105,55,24,3,$null,'&OK',$null,$null),
+        @('ErrorDialog','ErrorRetry','PushButton',310,105,55,24,3,$null,'&Retry',$null,$null),
+        @('ErrorDialog','ErrorYes','PushButton',368,105,55,24,3,$null,'&Yes',$null,$null)
     )
     foreach ($row in $controls) { Add-MsiRow -Installer $installer -Database $database -Table 'Control' -Columns @('Dialog_','Control','Type','X','Y','Width','Height','Attributes','Property','Text','Control_Next','Help') -Values $row }
     $events = @(
@@ -245,7 +277,11 @@ try {
         @('MaintenanceDlg','RepairButton','[REINSTALL]','ALL','1',1),@('MaintenanceDlg','RepairButton','[REINSTALLMODE]','amus','1',2),@('MaintenanceDlg','RepairButton','EndDialog','Return','1',3),
         @('MaintenanceDlg','RemoveButton','[REMOVE]','ALL','1',1),@('MaintenanceDlg','RemoveButton','EndDialog','Return','1',2),@('MaintenanceDlg','CancelButton','EndDialog','Exit','1',1),
         @('ProgressDlg','CancelButton','EndDialog','Exit','1',1),@('ExitDialog','ExitButton','EndDialog','Return','1',1),
-        @('UserExitDlg','CancelOk','EndDialog','Return','1',1),@('FatalErrorDlg','ErrorOk','EndDialog','Return','1',1)
+        @('UserExitDlg','CancelOk','EndDialog','Return','1',1),@('FatalErrorDlg','ErrorOk','EndDialog','Return','1',1),
+        @('ErrorDialog','ErrorAbort','EndDialog','ErrorAbort','1',1),@('ErrorDialog','ErrorCancel','EndDialog','ErrorCancel','1',1),
+        @('ErrorDialog','ErrorIgnore','EndDialog','ErrorIgnore','1',1),@('ErrorDialog','ErrorNo','EndDialog','ErrorNo','1',1),
+        @('ErrorDialog','ErrorOk','EndDialog','ErrorOk','1',1),@('ErrorDialog','ErrorRetry','EndDialog','ErrorRetry','1',1),
+        @('ErrorDialog','ErrorYes','EndDialog','ErrorYes','1',1)
     )
     foreach ($row in $events) { Add-MsiRow -Installer $installer -Database $database -Table 'ControlEvent' -Columns @('Dialog_','Control_','Event','Argument','Condition','Ordering') -Values $row }
     Add-MsiRow -Installer $installer -Database $database -Table 'EventMapping' -Columns @('Dialog_','Control_','Event','Attribute') -Values @('ProgressDlg','ProgressBar','SetProgress','Progress')
@@ -282,7 +318,7 @@ try {
     $generatedPath = Join-Path $workRoot 'SetupLauncher.generated.cs'
     [IO.File]::WriteAllText($generatedPath, $generatedSource, [Text.UTF8Encoding]::new($false))
     $stubPath = Join-Path $workRoot 'SetupLauncher.stub.exe'
-    & $compiler /nologo /target:winexe /platform:x64 /optimize+ /warnaserror+ "/out:$stubPath" /reference:System.dll /reference:System.Core.dll /reference:System.Security.dll /reference:System.Windows.Forms.dll $generatedPath | Out-Null
+    & $compiler /nologo /target:winexe /platform:x64 /optimize+ /warnaserror+ "/out:$stubPath" "/resource:$legacyMsiStage,$previousMsiResourceName" /reference:System.dll /reference:System.Core.dll /reference:System.Security.dll /reference:System.Windows.Forms.dll $generatedPath | Out-Null
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $stubPath -PathType Leaf)) { throw ".NET Framework C# compiler failed with exit code $LASTEXITCODE." }
 
     $setupPath = Join-Path $stagedOutput $setupFileName
