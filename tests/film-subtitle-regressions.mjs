@@ -1,6 +1,7 @@
 // Static subtitle, film-entry, and legacy-link contract checks for the published Website.
 // Modified by: OpenAI-Codex_Website02
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { readFile, readdir } from "node:fs/promises";
 
 const root = new URL("../", import.meta.url);
@@ -116,13 +117,15 @@ function timestampMilliseconds(value, label) {
   return ((hours * 60 + minutes) * 60 + seconds) * 1000 + milliseconds;
 }
 
-function parseVtt(text, label) {
+function parseVtt(text, label, { requireOpenAiSignature = true } = {}) {
   assert.doesNotMatch(text, /\r(?!\n)/, label + " uses LF or CRLF line endings");
   const blocks = text.replace(/\r\n/g, "\n").split(/\n[ \t]*\n/).map((block) => block.trim()).filter(Boolean);
   assert.ok(blocks.length > 1, label + " has a header and content");
   assert.match(blocks[0], /^WEBVTT(?:[ \t].*)?$/, label + " has a WebVTT header");
-  const notes = blocks.filter((block) => /^NOTE(?:[ \t]|$)/.test(block));
-  assert.ok(notes.some((block) => /^NOTE(?:[ \t]|$)[^\n]*OpenAI-Codex/im.test(block)), label + " has an OpenAI-Codex NOTE signature");
+  if (requireOpenAiSignature) {
+    const notes = blocks.filter((block) => /^NOTE(?:[ \t]|$)/.test(block));
+    assert.ok(notes.some((block) => /^NOTE(?:[ \t]|$)[^\n]*OpenAI-Codex/im.test(block)), label + " has an OpenAI-Codex NOTE signature");
+  }
   const cueBlocks = blocks.filter((block) => block.split("\n").some((line) => line.includes("-->")));
   assert.ok(cueBlocks.length > 0, label + " has cue blocks");
   const cues = cueBlocks.map((block) => {
@@ -154,6 +157,10 @@ function cacheReferences(source) {
 }
 
 const manifest = await readJson("videos/manifest.json");
+assert.equal(manifest.modifiedBy, "OpenAI-Codex", "Manifest records its producer");
+assert.match(String(manifest.verifiedBy ?? ""), /^OpenAI-Codex(?:_[A-Za-z0-9][A-Za-z0-9-]*)+$/, "Manifest records a reviewer signature");
+assert.match(String(manifest.sourceCommit ?? ""), /^[0-9a-f]{40}$/, "Manifest records a full source commit");
+assert.ok(manifest.files && typeof manifest.files === "object", "Manifest provides per-file integrity metadata");
 const filmStrings = await readJson("assets/film-strings.json");
 assert.ok(filmStrings.messages && typeof filmStrings.messages === "object", "Film copy has locale messages");
 assert.deepEqual(Object.keys(filmStrings.messages).sort(), [...localeCodes].sort(), "Film copy has the exact 18 supported locales");
@@ -182,10 +189,26 @@ assert.equal(records[4].vtt, null, "Hero remains without a subtitle track");
 for (const record of films) {
   assert.equal(typeof record.vtt, "string", record.id + " declares its English master VTT");
   assert.doesNotMatch(record.vtt, /[?#\\]/, record.id + " manifest VTT path is not versioned");
-  const master = parseVtt(await readText("videos/" + record.vtt, record.id + " English VTT"), record.id + " English VTT");
+  const masterLabel = record.id + " English VTT";
+  const masterBytes = await readBytes("videos/" + record.vtt, masterLabel);
+  let masterText;
+  try {
+    masterText = new TextDecoder("utf-8", { fatal: true }).decode(masterBytes);
+  } catch {
+    assert.fail(masterLabel + " is valid UTF-8");
+  }
+  assert.ok(Buffer.from(masterText, "utf8").equals(masterBytes), masterLabel + " round-trips as UTF-8");
+  const masterMetadata = manifest.files[record.vtt];
+  assert.ok(masterMetadata && typeof masterMetadata === "object", masterLabel + " has manifest integrity metadata");
+  assert.equal(masterMetadata.bytes, masterBytes.byteLength, masterLabel + " byte count matches the manifest");
+  assert.match(String(masterMetadata.sha256 ?? ""), /^[0-9a-f]{64}$/, masterLabel + " has a lowercase SHA-256");
+  assert.equal(createHash("sha256").update(masterBytes).digest("hex"), masterMetadata.sha256, masterLabel + " bytes match the manifest SHA-256");
+  const master = parseVtt(masterText, masterLabel, { requireOpenAiSignature: false });
   for (const locale of localeCodes) {
     const path = locale === "en" ? "videos/" + record.vtt : "assets/film-captions/" + record.id + "/" + locale + ".vtt";
-    const translated = parseVtt(await readText(path, record.id + " " + locale + " VTT"), record.id + " " + locale + " VTT");
+    const translated = locale === "en"
+      ? master
+      : parseVtt(await readText(path, record.id + " " + locale + " VTT"), record.id + " " + locale + " VTT");
     assert.deepEqual(translated, master, record.id + " " + locale + " retains cue IDs and exact timecodes");
   }
 }
@@ -413,4 +436,4 @@ for (const value of ["tour", "full", "teaser", "trailer", "01-tour", "03-trailer
   assert.ok(playerModule.includes("\"" + value + "\""), "Legacy migration covers " + value);
 }
 
-console.log("Static film subtitle, safe-link, and migration contracts: four films, 18 locales, 72 VTTs, 29 routes.");
+console.log("Static film subtitle, provenance, safe-link, and migration contracts: four hash-verified English masters, 68 NOTE-signed translations, 72 VTTs, 29 routes.");
