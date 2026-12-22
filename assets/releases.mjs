@@ -1,0 +1,558 @@
+// OpenAI-Codex_Website01
+
+const page = document.querySelector("[data-release-library]");
+const siteRoot = new URL("../", import.meta.url);
+const copyUrl = new URL("./release-strings.json?v=sync45-1", import.meta.url);
+const repository = "https://github.com/KingsleyHK0323/ShadowPlayer";
+const localeCodes = new Set(["en", "zh-Hant", "zh-Hans", "ja", "ko", "fr", "de", "es", "pt-BR", "it", "ru", "pl", "tr", "ar", "hi", "id", "th", "vi"]);
+const english = Object.freeze({
+  sectionHeading: "Releases and downloads",
+  sectionIntro: "Downloads are checked against SHA-256. This does not verify a publisher signature.",
+  notFinalRelease: "Prototype builds for testing. Game and device compatibility still needs verification.",
+  latestRelease: "Latest release",
+  published: "Published",
+  channelRelease: "Versioned release",
+  channelSnapshot: "Snapshot",
+  channelLegacy: "Legacy release",
+  channelUnknown: "Unclassified release",
+  downloads: "Downloads",
+  setupAsset: "Windows setup",
+  msiAsset: "Windows MSI",
+  checksumsAsset: "Checksum file",
+  sha256: "SHA-256",
+  assetsUnavailable: "Installer links are hidden until both installers and their checksum file are verified.",
+  testsHeading: "Windows Python test record",
+  testsUnavailable: "No completed Windows test record is available.",
+  passed: "Passed",
+  skipped: "Skipped",
+  failed: "Failed",
+  viewTestRun: "View test run",
+  updatesHeading: "Recent updates",
+  atomFeed: "Atom feed",
+  docsHeading: "Documentation and dependency data",
+  openRelease: "View release information",
+  releaseUnavailable: "Release data is unavailable. Check GitHub Releases directly.",
+  sourceRevision: "Source revision",
+  websiteRevision: "Website revision",
+  sbomNotice: "The dependency list covers the source build. Installer contents may differ."
+});
+
+if (page) {
+  const status = page.querySelector("[data-release-status]");
+  const current = page.querySelector("[data-release-current]");
+  const assetArea = page.querySelector("[data-release-assets]");
+  const assetList = page.querySelector("[data-release-asset-list]");
+  const assetNotice = page.querySelector("[data-release-assets-unavailable]");
+  const finalStatusNotice = page.querySelector("[data-release-final-status]");
+  const testsPanel = page.querySelector("[data-release-tests]");
+  const historyPanel = page.querySelector("[data-release-history]");
+  const historyItems = page.querySelector("[data-release-history-items]");
+  const documentsPanel = page.querySelector("[data-release-documents]");
+  const documentList = page.querySelector("[data-release-document-list]");
+  const feedLink = page.querySelector("[data-release-feed]");
+  const sbomLink = page.querySelector("[data-release-sbom]");
+  let locale = localeCodes.has(window.shadowPlayerI18n?.locale)
+    ? window.shadowPlayerI18n.locale
+    : localeCodes.has(document.documentElement.lang) ? document.documentElement.lang : "en";
+  let localized = new Map([["en", english]]);
+  let testPayload = null;
+  let testsLoaded = false;
+
+  function copy(key) {
+    return localized.get(locale)?.[key] ?? english[key] ?? key;
+  }
+
+  function applyCopy() {
+    for (const node of document.querySelectorAll("[data-release-copy]")) {
+      const key = node.dataset.releaseCopy;
+      if (typeof (localized.get(locale)?.[key] ?? english[key]) === "string") {
+        node.textContent = localized.get(locale)?.[key] ?? english[key];
+      }
+    }
+    for (const node of document.querySelectorAll("[data-release-date-kind]")) {
+      const value = node.dateTime;
+      if (value) node.textContent = formatDate(value);
+    }
+    if (status?.dataset.releaseStatusKey) status.textContent = copy(status.dataset.releaseStatusKey);
+    if (testsLoaded) renderTests(testPayload);
+  }
+
+  function withinSite(url) {
+    return url instanceof URL && url.origin === siteRoot.origin && url.pathname.startsWith(siteRoot.pathname);
+  }
+
+  function localUrl(path) {
+    if (typeof path !== "string" || !path || path.length > 240 || path.startsWith("/") || path.includes("\\") || /[?#\u0000-\u001f]/.test(path)) return null;
+    const parts = path.split("/");
+    if (parts.some((part) => !part || part === "." || part === "..")) return null;
+    try {
+      const url = new URL(path, siteRoot);
+      return withinSite(url) ? url : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async function request(url, method = "GET", timeoutMs = 6500) {
+    if (!withinSite(url)) return null;
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const response = await fetch(url.href, {
+        method,
+        mode: "same-origin",
+        credentials: "omit",
+        cache: "no-cache",
+        redirect: "error",
+        signal: controller.signal
+      });
+      if (!response.ok || response.type === "opaque" || new URL(response.url).href !== url.href) return null;
+      return method === "HEAD" ? true : await response.json();
+    } catch {
+      return null;
+    } finally {
+      window.clearTimeout(timer);
+    }
+  }
+
+  function fetchJson(path) {
+    const url = localUrl(path);
+    return url ? request(url) : Promise.resolve(null);
+  }
+
+  async function loadCopy() {
+    const payload = await request(copyUrl);
+    if (!payload || payload.version !== 1 || !payload.messages || typeof payload.messages !== "object") return;
+    const next = new Map([["en", english]]);
+    for (const code of localeCodes) {
+      const source = payload.messages[code];
+      if (!source || typeof source !== "object" || Array.isArray(source)) continue;
+      const messages = {};
+      for (const key of Object.keys(english)) {
+        if (typeof source[key] === "string" && source[key].trim() && source[key].length <= 1000) messages[key] = source[key];
+      }
+      next.set(code, messages);
+    }
+    localized = next;
+    applyCopy();
+  }
+
+  function validTag(tag) {
+    return typeof tag === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(tag);
+  }
+
+  function validVersion(version) {
+    return version === null || (typeof version === "string" && /^\d+\.\d+\.\d+$/.test(version));
+  }
+
+  function validDate(value) {
+    return typeof value === "string"
+      && /^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2}))?$/.test(value)
+      && Number.isFinite(Date.parse(value));
+  }
+
+  function formatDate(value) {
+    try {
+      return new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeZone: "UTC" }).format(new Date(value));
+    } catch {
+      return value.slice(0, 10);
+    }
+  }
+
+  function releasePageUrl(value, tag, version) {
+    if (!validTag(tag) || !validVersion(version) || typeof value !== "string") return null;
+    const expected = version === null ? `${repository}/releases` : `${repository}/releases/tag/${encodeURIComponent(tag)}`;
+    try {
+      const url = new URL(value);
+      return url.href === expected && url.protocol === "https:" ? url : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function assetUrl(value, tag, name) {
+    if (typeof name !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._+-]{0,119}$/.test(name) || typeof value !== "string") return null;
+    const expected = `${repository}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(name)}`;
+    try {
+      const url = new URL(value);
+      return url.href === expected && url.protocol === "https:" ? url : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function validateRelease(value, requireSchemaVersion = true) {
+    const schemaMatches = requireSchemaVersion ? value?.schemaVersion === 1 : value?.schemaVersion === undefined || value.schemaVersion === 1;
+    if (!value || typeof value !== "object" || !schemaMatches || typeof value.available !== "boolean") return null;
+    if (!value.available) return { available: false };
+    if (!validTag(value.tag) || !validVersion(value.version) || !["snapshot", "release", "legacy", "unknown"].includes(value.channel)) return null;
+    const url = releasePageUrl(value.url, value.tag, value.version);
+    if (!url || !validDate(value.publishedAt) || !Array.isArray(value.assets) || value.assets.length > 12 || typeof value.verified !== "boolean") return null;
+    const names = new Set();
+    const kinds = new Set();
+    const assets = [];
+    for (const item of value.assets) {
+      if (!item || typeof item !== "object" || !["setup", "msi", "checksums"].includes(item.kind)) return null;
+      if (names.has(item.name) || kinds.has(item.kind)) return null;
+      if (!Number.isSafeInteger(item.size) || item.size <= 0) return null;
+      const href = assetUrl(item.url, value.tag, item.name);
+      const hash = item.sha256 === null ? null : typeof item.sha256 === "string" && /^[a-f0-9]{64}$/.test(item.sha256) ? item.sha256 : undefined;
+      if (!href || hash === undefined) return null;
+      names.add(item.name);
+      kinds.add(item.kind);
+      assets.push({ kind: item.kind, name: item.name, size: item.size, sha256: hash, url: href });
+    }
+    const byKind = new Map(assets.map((item) => [item.kind, item]));
+    const hasVerifiedSet = Boolean(byKind.get("setup")?.sha256 && byKind.get("msi")?.sha256 && byKind.get("checksums")?.sha256);
+    return {
+      available: true,
+      tag: value.tag,
+      version: value.version,
+      channel: value.channel,
+      publishedAt: value.publishedAt,
+      url,
+      assets,
+      byKind,
+      verified: value.verified && hasVerifiedSet
+    };
+  }
+
+  function setTime(node, value) {
+    if (!node || !validDate(value)) return false;
+    node.dateTime = value;
+    node.textContent = formatDate(value);
+    node.dataset.releaseDateKind = "date";
+    node.hidden = false;
+    return true;
+  }
+
+  function safeRunUrl(value) {
+    if (typeof value !== "string") return null;
+    try {
+      const url = new URL(value);
+      return url.protocol === "https:" && url.origin === "https://github.com" && !url.username && !url.password
+        && /^\/KingsleyHK0323\/ShadowPlayer\/actions\/runs\/\d+$/.test(url.pathname) && !url.search && !url.hash ? url : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function renderTests(payload) {
+    if (!testsPanel) return;
+    testsPanel.hidden = false;
+    const unavailable = testsPanel.querySelector("[data-release-tests-unavailable]");
+    const conclusion = testsPanel.querySelector("[data-release-test-conclusion]");
+    const runLink = testsPanel.querySelector("[data-release-test-run]");
+    const countNodes = [...testsPanel.querySelectorAll("[data-release-test-count]")];
+    const validCounts = payload && ["passed", "skipped", "failed"].every((name) => payload[name] === null || (Number.isSafeInteger(payload[name]) && payload[name] >= 0));
+    if (!payload || payload.schemaVersion !== 1 || typeof payload.available !== "boolean" || !payload.available
+      || !validDate(payload.completedAt) || !validCommit(payload.commit) || !validCounts) {
+      if (unavailable) unavailable.hidden = false;
+      if (conclusion) conclusion.hidden = true;
+      if (runLink) runLink.hidden = true;
+      for (const node of countNodes) {
+        node.textContent = "";
+        node.closest("div").hidden = true;
+      }
+      return;
+    }
+    if (unavailable) unavailable.hidden = true;
+    if (["success", "failure"].includes(payload.conclusion)) {
+      conclusion.dataset.releaseCopy = payload.conclusion === "success" ? "passed" : "failed";
+      conclusion.hidden = false;
+    } else {
+      conclusion.hidden = true;
+    }
+    for (const node of countNodes) {
+      const name = node.dataset.releaseTestCount;
+      const value = payload[name];
+      const row = node.closest("div");
+      if (value === null) {
+        node.textContent = "";
+        row.hidden = true;
+      } else if (Number.isSafeInteger(value) && value >= 0) {
+        node.textContent = new Intl.NumberFormat(locale).format(value);
+        row.hidden = false;
+      } else {
+        testsPanel.hidden = true;
+        return;
+      }
+    }
+    setTime(testsPanel.querySelector("[data-release-tests-completed]"), payload.completedAt);
+    const run = safeRunUrl(payload.runUrl);
+    if (run && runLink) {
+      runLink.href = run.href;
+      runLink.hidden = false;
+    } else if (runLink) {
+      runLink.hidden = true;
+    }
+  }
+
+  function renderCurrent(release, version) {
+    if (!release?.available || !current) {
+      if (status) {
+        status.dataset.releaseStatusKey = "releaseUnavailable";
+        status.textContent = copy("releaseUnavailable");
+      }
+      return;
+    }
+    current.hidden = false;
+    const prototypeBuild = release.channel === "snapshot"
+      || (release.channel === "release" && release.tag === "v1.0.0" && release.version === "1.0.0");
+    if (finalStatusNotice) finalStatusNotice.hidden = !prototypeBuild;
+    if (status) {
+      delete status.dataset.releaseStatusKey;
+      status.textContent = "";
+    }
+    const channel = current.querySelector("[data-release-channel]");
+    channel.dataset.releaseCopy = `channel${release.channel[0].toUpperCase()}${release.channel.slice(1)}`;
+    channel.textContent = copy(channel.dataset.releaseCopy);
+    current.querySelector("[data-release-tag]").textContent = release.tag;
+    const versionNode = current.querySelector("[data-release-version]");
+    versionNode.hidden = release.version === null;
+    versionNode.textContent = release.version === null ? "" : release.version;
+    setTime(current.querySelector("[data-release-published]"), release.publishedAt);
+    const releaseLink = current.querySelector("[data-release-url]");
+    releaseLink.href = release.url.href;
+    releaseLink.hidden = false;
+
+    const setup = release.byKind.get("setup");
+    const versionMatches = Boolean(setup && sameReleaseSnapshot(release, version)
+      && version.downloadUrl === setup.url.href && version.sha256 === setup.sha256);
+    const downloadsVerified = release.verified && versionMatches && approvedVersionedInstallers(release);
+    if (!downloadsVerified) {
+      if (assetNotice) assetNotice.hidden = false;
+      return;
+    }
+    if (!assetArea || !assetList) return;
+    assetList.replaceChildren();
+    const labels = { setup: "setupAsset", msi: "msiAsset", checksums: "checksumsAsset" };
+    for (const asset of release.assets) {
+      const item = document.createElement("li");
+      const link = document.createElement("a");
+      link.className = "release-download-link";
+      link.href = asset.url.href;
+      link.download = asset.name;
+      link.dataset.releaseAsset = "";
+      link.dataset.kind = asset.kind;
+      const label = document.createElement("span");
+      label.dataset.releaseCopy = labels[asset.kind];
+      label.textContent = copy(labels[asset.kind]);
+      const filename = document.createElement("code");
+      filename.className = "release-asset-name";
+      filename.dir = "ltr";
+      filename.textContent = asset.name;
+      item.append(link);
+      link.append(label, filename);
+      if (asset.sha256) {
+        const digestRow = document.createElement("p");
+        digestRow.className = "release-digest";
+        const digestLabel = document.createElement("span");
+        digestLabel.dataset.releaseCopy = "sha256";
+        digestLabel.textContent = copy("sha256");
+        const digest = document.createElement("code");
+        digest.textContent = asset.sha256;
+        digestRow.append(digestLabel, document.createTextNode(": "), digest);
+        item.append(digestRow);
+      }
+      assetList.append(item);
+    }
+    assetArea.hidden = false;
+  }
+
+  function validCommit(value) {
+    return typeof value === "string" && /^[a-f0-9]{40}$/.test(value);
+  }
+
+  function sameReleaseSnapshot(left, right) {
+    if (!left?.available || !right?.available || left.tag !== right.tag || left.version !== right.version
+      || left.channel !== right.channel || left.publishedAt !== right.publishedAt || left.url.href !== right.url.href
+      || left.verified !== right.verified || left.assets.length !== right.assets.length) return false;
+    return left.assets.every((asset) => {
+      const match = right.byKind.get(asset.kind);
+      return match && asset.name === match.name && asset.size === match.size && asset.sha256 === match.sha256 && asset.url.href === match.url.href;
+    });
+  }
+
+  function approvedVersionedInstallers(release) {
+    const snapshot = /^Snapshot-v(\d+\.\d+\.\d+)$/.exec(release.tag);
+    const versionedRelease = /^v(\d+\.\d+\.\d+)$/.exec(release.tag);
+    const version = snapshot?.[1] ?? versionedRelease?.[1];
+    const channel = snapshot ? "snapshot" : versionedRelease ? "release" : null;
+    if (!version || release.channel !== channel || release.version !== version || release.assets.length !== 3) return false;
+    const expected = {
+      setup: `ShadowPlayer_${version}_x64-setup.exe`,
+      msi: `ShadowPlayer_${version}_x64_en-US.msi`,
+      checksums: "SHA256SUMS.txt"
+    };
+    return Object.entries(expected).every(([kind, name]) => {
+      const asset = release.byKind.get(kind);
+      return asset && asset.name === name && Boolean(asset.sha256);
+    });
+  }
+
+  function renderHistory(releasePayload, changePayload, latest) {
+    if (!historyPanel || !historyItems || !releasePayload || !changePayload) return;
+    if (releasePayload.schemaVersion !== 1 || !Array.isArray(releasePayload.releases) || releasePayload.releases.length > 50
+      || changePayload.schemaVersion !== 1 || !Array.isArray(changePayload.releases) || changePayload.releases.length > 50) return;
+    const releases = new Map();
+    for (const raw of releasePayload.releases) {
+      const item = validateRelease(raw, false);
+      if (!item?.available || releases.has(item.tag)) return;
+      releases.set(item.tag, item);
+    }
+    if (latest?.available) {
+      const matching = releases.get(latest.tag);
+      if (!matching || !sameReleaseSnapshot(latest, matching)) return;
+    }
+    const changes = new Map();
+    for (const raw of changePayload.releases) {
+      if (!raw || !validTag(raw.tag) || changes.has(raw.tag) || !releases.has(raw.tag)
+        || !validDate(raw.publishedAt) || typeof raw.url !== "string" || typeof raw.summary !== "string"
+        || !raw.summary.trim() || raw.summary.length > 3000 || !Array.isArray(raw.commits)) return;
+      const release = releases.get(raw.tag);
+      const url = releasePageUrl(raw.url, raw.tag, release.version);
+      if (!url || url.href !== release.url.href || raw.publishedAt !== release.publishedAt) return;
+      const commits = [];
+      const hashes = new Set();
+      for (const commit of raw.commits.slice(0, 100)) {
+        if (!commit || typeof commit.sha !== "string" || !/^[a-f0-9]{7,40}$/.test(commit.sha) || hashes.has(commit.sha)
+          || typeof commit.category !== "string" || !/^[A-Za-z][A-Za-z0-9_-]{0,39}$/.test(commit.category)) return;
+        hashes.add(commit.sha);
+        commits.push({ sha: commit.sha, category: commit.category });
+      }
+      changes.set(raw.tag, { summary: raw.summary, commits });
+    }
+    const entries = [...releases.values()]
+      .filter((release) => changes.has(release.tag))
+      .sort((a, b) => Date.parse(b.publishedAt) - Date.parse(a.publishedAt))
+      .slice(0, 5);
+    if (!entries.length) return;
+    historyItems.replaceChildren();
+    for (const release of entries) {
+      const change = changes.get(release.tag);
+      const article = document.createElement("article");
+      article.className = "release-history-item";
+      const heading = document.createElement("h3");
+      const link = document.createElement("a");
+      link.href = release.url.href;
+      link.textContent = release.tag;
+      heading.append(link);
+      const date = document.createElement("time");
+      date.dateTime = release.publishedAt;
+      date.textContent = formatDate(release.publishedAt);
+      date.dataset.releaseDateKind = "date";
+      const summary = document.createElement("p");
+      summary.textContent = change.summary;
+      summary.lang = "en";
+      article.append(heading, date, summary);
+      if (change.commits.length) {
+        const commitList = document.createElement("ul");
+        commitList.className = "release-commit-list";
+        for (const commit of change.commits.slice(0, 12)) {
+          const item = document.createElement("li");
+          const sha = document.createElement("code");
+          sha.textContent = commit.sha;
+          const category = document.createElement("span");
+          category.textContent = commit.category;
+          category.lang = "en";
+          item.append(sha, category);
+          commitList.append(item);
+        }
+        article.append(commitList);
+      }
+      historyItems.append(article);
+    }
+    historyPanel.hidden = false;
+  }
+
+  async function renderDocuments(payload) {
+    if (!documentsPanel || !documentList || !payload || payload.schemaVersion !== 1 || !validCommit(payload.sourceCommit) || !validCommit(payload.websiteCommit)
+      || !Array.isArray(payload.documents) || payload.documents.length > 20) return;
+    const paths = [...new Set(payload.documents)];
+    if (paths.length !== payload.documents.length) return;
+    const candidates = paths.map((path) => {
+      if (typeof path !== "string" || !/^docs\/[A-Za-z0-9._/-]+\.md$/.test(path) || path.split("/").some((part) => part === ".." || part === "." || !part)) return null;
+      return localUrl(path);
+    });
+    if (candidates.some((url) => !url)) return;
+    const sbomUrl = localUrl("docs/sbom.cdx.json");
+    const [available, sbomAvailable] = await Promise.all([
+      Promise.all(candidates.map((url) => request(url, "HEAD", 4500))),
+      sbomUrl ? request(sbomUrl, "HEAD", 4500) : Promise.resolve(null)
+    ]);
+    documentList.replaceChildren();
+    for (let index = 0; index < candidates.length; index += 1) {
+      if (available[index] !== true) continue;
+      const item = document.createElement("li");
+      const link = document.createElement("a");
+      link.href = candidates[index].href;
+      link.textContent = paths[index].slice("docs/".length);
+      item.append(link);
+      documentList.append(item);
+    }
+    if (sbomLink) {
+      if (sbomUrl && sbomAvailable === true) {
+        sbomLink.href = sbomUrl.href;
+        sbomLink.hidden = false;
+      } else {
+        sbomLink.href = "#releases";
+        sbomLink.hidden = true;
+      }
+    }
+    const source = documentsPanel.querySelector("[data-release-source-commit]");
+    const website = documentsPanel.querySelector("[data-release-website-commit]");
+    if (source) source.textContent = payload.sourceCommit;
+    if (website) website.textContent = payload.websiteCommit;
+    documentsPanel.hidden = false;
+  }
+
+  async function init() {
+    if (status) {
+      status.removeAttribute("data-release-copy");
+      status.dataset.releaseStatusKey = "releaseUnavailable";
+    }
+    applyCopy();
+    window.addEventListener("shadowplayer:localechange", (event) => {
+      const requested = event.detail?.locale;
+      if (!localeCodes.has(requested)) return;
+      locale = requested;
+      applyCopy();
+    });
+    const copyTask = loadCopy();
+    const [latestRaw, versionRaw, releasesRaw, changesRaw, deploymentRaw, testsRaw] = await Promise.all([
+      fetchJson("data/latest-release.json"),
+      fetchJson("version.json"),
+      fetchJson("data/releases.json"),
+      fetchJson("data/changes.json"),
+      fetchJson("data/deployment.json"),
+      fetchJson("data/tests.json")
+    ]);
+    const latest = validateRelease(latestRaw);
+    const version = validateRelease(versionRaw);
+    renderCurrent(latest, versionRaw && version ? { ...version, downloadUrl: versionRaw.downloadUrl, sha256: versionRaw.sha256 } : null);
+    testPayload = testsRaw;
+    testsLoaded = true;
+    renderTests(testPayload);
+    renderHistory(releasesRaw, changesRaw, latest);
+    await renderDocuments(deploymentRaw);
+    const feedUrl = localUrl("releases.atom");
+    if (feedUrl && feedLink && await request(feedUrl, "HEAD", 4500) === true) {
+      feedLink.href = feedUrl.href;
+      feedLink.hidden = false;
+      if (!document.head.querySelector('link[rel="alternate"][type="application/atom+xml"]')) {
+        const alternate = document.createElement("link");
+        alternate.rel = "alternate";
+        alternate.type = "application/atom+xml";
+        alternate.title = copy("atomFeed");
+        alternate.dataset.releaseCopy = "atomFeed";
+        alternate.href = feedUrl.href;
+        document.head.append(alternate);
+      }
+    }
+    await copyTask;
+    applyCopy();
+  }
+
+  void init();
+}

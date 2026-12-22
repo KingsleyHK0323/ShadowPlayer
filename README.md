@@ -107,6 +107,18 @@ The `Source_Code` branch contains early Python worker and C#/.NET console-host p
 
 Version `v0.0.1` is UI-only: it provides interface screens, with no product functionality, and is not a complete end-user application or installer. The Website branch also includes a browser-only six-screen interface preview; its synthetic interactions do not operate the Windows application. The AI-review prototype does not establish a verified local or cloud model integration, and it does not control a game. Windows 10 and Windows 11 are initial targets, but compatibility with either version or any game has not been verified. Future Windows releases will be evaluated individually before compatibility is claimed. Linux is a future plan, not a current target. The project aims to avoid a game whitelist; this remains a goal, not a verified capability. Website demonstrations are separate from these application prototypes. <!-- Updated by: OpenAI-Codex -->
 
+## Release data and publication
+
+ShadowPlayer uses one GitHub repository with separate `Source_Code` and `Website` branches. The current Website source is static and links directly to GitHub Releases. The browser does not call the GitHub API. The proposed release panel reads same-origin generated files, but its release-sync tools and workflow are not integrated in the reviewed `Source_Code` baseline, so that panel is not active on the current Website.
+
+The proposed hosted flow would check both branch revisions, copy only approved public Website files and generated data into an isolated Pages output, verify that output, and publish only that output. It would not upload either full checkout, test fixtures, or private data. The existing Website Pages workflow publishes the `Website` branch. The coordinated Source_Code path remains proposed until its sync tools and workflow integration are present and validated.
+
+Planned public data includes current release and version records, retained release and change history, the source and Website revision pair with public-document links, the latest completed Windows Python-suite summary, an Atom feed, and a CycloneDX SBOM for `Source_Code`. Missing test data remains unavailable rather than zero. The test summary covers only that Windows Python suite, not overall CI. The SBOM describes the source build, not the installed EXE or MSI. A valid SHA-256 identifies the listed installer bytes only and does not establish a publisher signature, successful installation, Windows or game compatibility, or model behavior. GitHub keeps older releases, while the proposed Website history shows only the five most recent entries.
+
+The release data contract exposes installer links and their SHA-256 only after the release and version records match and both installer assets and the checksum manifest pass verification. The current `releases.mjs` candidate also renders the release-version label as metadata before that installer gate, so that label alone does not confirm a verified download. Planned browser requests stay on the same origin; GitHub release and workflow data are read by the hosted generator. The sync design does not write to Notion, GitHub Projects, or Discussions.
+
+Snapshot `v1.0.1` is an unsigned Windows test snapshot, not a formal release. The released `v1.0.0` Public Beta remains the formal release.
+
 ## Local preview
 
 The site is static and has no frontend package-install or build step. Serve the `Website` branch over HTTP because some pages use JavaScript modules that browsers may restrict when opened directly as `file://` URLs.

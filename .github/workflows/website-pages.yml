@@ -1,17 +1,69 @@
 # Authored by: OpenAI-Codex
+# Modified by: OpenAI-Codex_GitHubREPOManager01
 name: Website checks and deployment
 
 on:
   push:
     branches:
       - Website
+    paths:
+      - '**/*.html'
+      - README.md
+      - 'Change Log.md'
+      - robots.txt
+      - sitemap.xml
+      - .nojekyll
+      - assets/**
+      - data/**
+      - docs/**
+      - videos/README.md
+      - videos/manifest.json
+      - videos/*/chapters.json
+      - videos/*/*.mp4
+      - videos/*/*.webm
+      - videos/*/*.webp
+      - videos/*/*.vtt
+      - videos/*/thumbnails/*.webp
+      - videos/*/thumbnails/*.png
+      - videos/*/thumbnails/*.jpg
+      - .github/playwright/check-site.mjs
+      - .github/playwright/check-films.mjs
+      - .github/playwright/check-releases.mjs
+      - .github/playwright/package.json
+      - tests/*.mjs
+      - .github/workflows/website-pages.yml
   pull_request:
     branches:
       - Website
-
+    paths:
+      - '**/*.html'
+      - README.md
+      - 'Change Log.md'
+      - robots.txt
+      - sitemap.xml
+      - .nojekyll
+      - assets/**
+      - data/**
+      - docs/**
+      - videos/README.md
+      - videos/manifest.json
+      - videos/*/chapters.json
+      - videos/*/*.mp4
+      - videos/*/*.webm
+      - videos/*/*.webp
+      - videos/*/*.vtt
+      - videos/*/thumbnails/*.webp
+      - videos/*/thumbnails/*.png
+      - videos/*/thumbnails/*.jpg
+      - .github/playwright/check-site.mjs
+      - .github/playwright/check-films.mjs
+      - .github/playwright/check-releases.mjs
+      - .github/playwright/package.json
+      - tests/*.mjs
+      - .github/workflows/website-pages.yml
+  workflow_dispatch:
 permissions:
   contents: read
-  pages: read
 
 concurrency:
   group: ${{ github.event_name == 'pull_request' && format('shadowplayer-pr-{0}', github.ref) || 'shadowplayer-pages-workflow' }}
@@ -19,14 +71,19 @@ concurrency:
 
 jobs:
   validate:
-    name: Check and package website
+    name: Check Website source and hosted preview
     if: >-
-      ${{ !(github.event_name == 'push' &&
+      ${{ github.repository == 'KingsleyHK0323/ShadowPlayer' &&
+      (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/Website') &&
+      !(github.event_name == 'push' &&
       contains(github.event.head_commit.message, '[film-build]')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
     outputs:
       site_ready: ${{ steps.site.outputs.ready }}
+      publishable: ${{ steps.publication.outputs.ready }}
     steps:
       - name: Check out website
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -251,6 +308,34 @@ jobs:
             node "$test_file"
           done
 
+      - name: Decide whether this trusted Website revision may publish
+        id: publication
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_REF: ${{ github.ref }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          EVENT_SHA: ${{ github.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ready=false
+          if [[ "$EVENT_NAME" == "workflow_dispatch" && "$EVENT_REF" == "refs/heads/Website" ]]; then
+            ready=true
+          elif [[ "$EVENT_NAME" == "push" && "$EVENT_REF" == "refs/heads/Website" ]] &&
+            [[ -n "$PUSH_BEFORE" ]] && [[ ! "$PUSH_BEFORE" =~ ^0+$ ]] &&
+            git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
+            while IFS= read -r -d '' path; do
+              case "$path" in
+                *.html|README.md|"Change Log.md"|robots.txt|sitemap.xml|.nojekyll|assets/*|data/*|docs/*|videos/README.md|videos/manifest.json|videos/*/chapters.json|videos/*/*.mp4|videos/*/*.webm|videos/*/*.webp|videos/*/*.vtt|videos/*/thumbnails/*.webp|videos/*/thumbnails/*.png|videos/*/thumbnails/*.jpg)
+                  ready=true
+                  break
+                  ;;
+              esac
+            done < <(git diff --name-only -z "$PUSH_BEFORE" "$EVENT_SHA")
+          else
+            echo "::notice::No trusted public Website change was detected; validation will not publish an artifact."
+          fi
+          echo "ready=$ready" >> "$GITHUB_OUTPUT"
       - name: Install pinned Playwright in runner temporary storage
         if: steps.site.outputs.ready == 'true' && steps.site.outputs.films == 'true'
         shell: bash
@@ -275,20 +360,207 @@ jobs:
           set -euo pipefail
           node "$RUNNER_TEMP/shadowplayer-film-preview-check/check-films.mjs" preview
 
+  trusted_publish:
+    name: Trusted Website push/manual gate and Pages package
+    needs: validate
+    if: >-
+      ${{ needs.validate.result == 'success' &&
+      needs.validate.outputs.site_ready == 'true' &&
+      needs.validate.outputs.publishable == 'true' &&
+      github.repository == 'KingsleyHK0323/ShadowPlayer' &&
+      github.ref == 'refs/heads/Website' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      actions: read
+      contents: read
+      pages: read
+    outputs:
+      ready: ${{ steps.output.outputs.ready }}
+    steps:
+      - name: Check out latest trusted Source_Code
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: Source_Code
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check out the immutable Website event commit
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          path: site
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify trusted checkout refs are current
+        env:
+          SRC: ${{ github.workspace }}
+          SITE: ${{ github.workspace }}/site
+          EVENT_SHA: ${{ github.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          source_sha="$(git -C "$SRC" rev-parse --verify HEAD)"
+          site_sha="$(git -C "$SITE" rev-parse --verify HEAD)"
+          latest_source="$(git -C "$SRC" ls-remote origin refs/heads/Source_Code | awk 'NR == 1 {print $1}')"
+          latest_site="$(git -C "$SITE" ls-remote origin refs/heads/Website | awk 'NR == 1 {print $1}')"
+          if [[ "$site_sha" != "$EVENT_SHA" || "$latest_site" != "$EVENT_SHA" ]]; then
+            echo "::error::The Website checkout is not the current trusted event revision."
+            exit 1
+          fi
+          if [[ -z "$source_sha" || "$latest_source" != "$source_sha" ]]; then
+            echo "::error::Source_Code moved while the trusted Website job was starting."
+            exit 1
+          fi
+          printf 'Website commit: %s\nSource_Code commit: %s\n' "$site_sha" "$source_sha"
+
+      - name: Run Source_Code sync unit tests
+        env:
+          SRC: ${{ github.workspace }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B -m unittest discover -s "$SRC/.github/sync" -p 'test_*.py' -v
+
+      - name: Reserve a fresh isolated Pages output path
+        id: output
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/shadowplayer-pages-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          case "$out" in
+            "$RUNNER_TEMP"/*) ;;
+            *) echo "::error::The Pages output path escaped runner temporary storage."; exit 1 ;;
+          esac
+          if [[ ! -d "$RUNNER_TEMP" || -L "$RUNNER_TEMP" ]]; then
+            echo "::error::The Pages output parent is missing or not a real directory."
+            exit 1
+          fi
+          if [[ -e "$out" || -L "$out" ]]; then
+            echo "::error::The Pages output directory already exists."
+            exit 1
+          fi
+          echo "path=$out" >> "$GITHUB_OUTPUT"
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+
+      - name: Build the public Website output
+        env:
+          SRC: ${{ github.workspace }}
+          SITE: ${{ github.workspace }}/site
+          OUT: ${{ steps.output.outputs.path }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B "$SRC/.github/sync/pages_output.py" --site "$SITE" --source "$SRC" --out "$OUT"
+
+      - name: Read and verify published Release data
+        env:
+          SRC: ${{ github.workspace }}
+          OUT: ${{ steps.output.outputs.path }}
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B "$SRC/.github/sync/release_data.py" --out "$OUT"
+
+      - name: Generate Release notes data
+        env:
+          SRC: ${{ github.workspace }}
+          OUT: ${{ steps.output.outputs.path }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B "$SRC/.github/sync/release_notes.py" --source "$SRC" --out "$OUT"
+
+      - name: Read GitHub workflow metrics
+        env:
+          SRC: ${{ github.workspace }}
+          OUT: ${{ steps.output.outputs.path }}
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B "$SRC/.github/sync/metrics.py" --out "$OUT"
+
+      - name: Generate the Source_Code SBOM
+        env:
+          SRC: ${{ github.workspace }}
+          OUT: ${{ steps.output.outputs.path }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B "$SRC/.github/sync/sbom.py" --source "$SRC" --out "$OUT"
+
+      - name: Verify the generated Pages output
+        env:
+          SRC: ${{ github.workspace }}
+          SITE: ${{ github.workspace }}/site
+          OUT: ${{ steps.output.outputs.path }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B "$SRC/.github/sync/verify_output.py" --out "$OUT" --source "$SRC" --site "$SITE"
+
+      - name: Install pinned Playwright and copy the Release checker
+        env:
+          SITE: ${{ github.workspace }}/site
+        shell: bash
+        run: |
+          set -euo pipefail
+          check_dir="$RUNNER_TEMP/shadowplayer-film-preview-check"
+          if [[ -e "$check_dir" || -L "$check_dir" ]]; then
+            echo "::error::The isolated Release preview directory already exists."
+            exit 1
+          fi
+          mkdir -m 700 "$check_dir"
+          cp "$SITE/.github/playwright/package.json" "$SITE/.github/playwright/check-releases.mjs" "$check_dir/"
+          npm install --prefix "$check_dir" --no-save --no-package-lock --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org --cache "$RUNNER_TEMP/shadowplayer-film-preview-npm-cache"
+          command -v google-chrome >/dev/null
+          google-chrome --version | sed -n '1p'
+
+      - name: Check the generated Release pages in hosted Chrome
+        env:
+          OUT: ${{ steps.output.outputs.path }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$OUT"
+          node "$RUNNER_TEMP/shadowplayer-film-preview-check/check-releases.mjs" preview
+
+      - name: Recheck trusted refs before uploading
+        env:
+          SRC: ${{ github.workspace }}
+          SITE: ${{ github.workspace }}/site
+          EVENT_SHA: ${{ github.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          latest_source="$(git -C "$SRC" ls-remote origin refs/heads/Source_Code | awk 'NR == 1 {print $1}')"
+          latest_site="$(git -C "$SITE" ls-remote origin refs/heads/Website | awk 'NR == 1 {print $1}')"
+          source_sha="$(git -C "$SRC" rev-parse --verify HEAD)"
+          if [[ "$latest_site" != "$EVENT_SHA" || "$latest_source" != "$source_sha" ]]; then
+            echo "::error::A trusted branch moved before Pages artifact upload."
+            exit 1
+          fi
+
       - name: Configure GitHub Pages
-        if: github.event_name == 'push' && steps.site.outputs.ready == 'true'
         uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5
 
-      - name: Upload website artifact
-        if: github.event_name == 'push' && steps.site.outputs.ready == 'true'
+      - name: Upload only the verified Website output
         uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4
         with:
-          path: .
-
+          path: ${{ steps.output.outputs.path }}
   deploy:
     name: Deploy to GitHub Pages
-    needs: validate
-    if: github.event_name == 'push' && needs.validate.outputs.site_ready == 'true'
+    needs: trusted_publish
+    if: >-
+      ${{ needs.trusted_publish.result == 'success' &&
+      needs.trusted_publish.outputs.ready == 'true' &&
+      github.repository == 'KingsleyHK0323/ShadowPlayer' &&
+      github.ref == 'refs/heads/Website' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -310,11 +582,13 @@ jobs:
     name: Browser-check deployed Pages
     needs: deploy
     if: >-
-      ${{ github.event_name == 'push' &&
+      ${{ github.event.repository.visibility == 'public' &&
+      github.repository == 'KingsleyHK0323/ShadowPlayer' &&
       github.ref == 'refs/heads/Website' &&
-      github.event.repository.visibility == 'public' &&
-      contains(github.event.head_commit.message, '[browser-check]') &&
-      needs.deploy.result == 'success' }}
+      needs.deploy.result == 'success' &&
+      ((github.event_name == 'push' &&
+      contains(github.event.head_commit.message, '[browser-check]')) ||
+      github.event_name == 'workflow_dispatch') }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -364,3 +638,10 @@ jobs:
           steps.install_browsers.outcome == 'success' &&
           steps.prepare_audio.outcome == 'success' }}
         run: node .github/playwright/check-films.mjs published
+      - name: Check the published Release pages
+        if: >-
+          ${{ !cancelled() &&
+          steps.install_playwright.outcome == 'success' &&
+          steps.install_browsers.outcome == 'success' &&
+          steps.prepare_audio.outcome == 'success' }}
+        run: node .github/playwright/check-releases.mjs published

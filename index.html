@@ -84,6 +84,7 @@
 <script type="application/ld+json" id="shadowplayer-seo">{"@context":"https://schema.org","@graph":[{"@type":"WebSite","@id":"https://kingsleyhk0323.github.io/ShadowPlayer/#website","name":"ShadowPlayer","url":"https://kingsleyhk0323.github.io/ShadowPlayer/","inLanguage":"en"},{"@type":"WebPage","@id":"https://kingsleyhk0323.github.io/ShadowPlayer/","url":"https://kingsleyhk0323.github.io/ShadowPlayer/","name":"ShadowPlayer: Player-Led Gameplay Learning & AI","description":"Explore ShadowPlayer’s goal of learning from player demonstrations with optional AI. Prototypes remain early, with no verified app, live model, or game support.","inLanguage":"en","isPartOf":{"@id":"https://kingsleyhk0323.github.io/ShadowPlayer/#website"}}]}</script>
 <!-- Modified by: OpenAI-Codex -->
   <link rel="stylesheet" href="assets/films.css?v=film44-gain12"> <!-- OpenAI-Codex_website01 -->
+  <link rel="stylesheet" href="assets/releases.css?v=sync45-1"> <!-- OpenAI-Codex_Website01 -->
 </head>
 <body data-locale-flow>
   <!-- Page plan: software; candy-on-black palette with cyan signal accents; Chivo and Chivo Mono; statement hero; model-goal hub and host-worker sync diagrams. -->
@@ -130,7 +131,7 @@
             <div><dt>Python tests</dt><dd><a href="https://github.com/KingsleyHK0323/ShadowPlayer/blob/Source_Code/README.md">See the Source_Code README for setup details.</a></dd></div>
             <div><dt>.NET build</dt><dd><a href="https://github.com/KingsleyHK0323/ShadowPlayer/actions/runs/50745667913/job/156590766928">v1.0.0 · #50745667913</a></dd></div>
             <div><dt>Integration</dt><dd>Host-worker health-check prototype</dd></div>
-            <div><dt>Application</dt><dd><a href="https://github.com/KingsleyHK0323/ShadowPlayer/releases/tag/v1.0.0">v1.0.0 Public Beta</a></dd></div> <!-- OpenAI-Codex_website01 -->
+            <div><dt>Application</dt><dd><a href="#releases" data-release-copy="openRelease">View release information</a></dd></div> <!-- OpenAI-Codex_Website01 -->
           </dl>
         </div>
       </div>
@@ -226,6 +227,71 @@
               <a class="btn btn--secondary" data-film-download="vtt" download><span data-film-copy="downloadCaptions">Download subtitles</span></a>
             </div>
           </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section release-library" id="releases" data-release-library aria-labelledby="release-heading">
+      <div class="wrap release-wrap">
+        <header class="section-head release-section-head">
+          <h2 id="release-heading" data-release-copy="sectionHeading">Releases and downloads</h2>
+          <p data-release-copy="sectionIntro">Downloads are checked against SHA-256. This does not verify a publisher signature.</p>
+        </header>
+
+        <p class="release-status" data-release-status data-release-copy="releaseUnavailable" role="status" aria-live="polite" aria-atomic="true">Release data is unavailable. Check GitHub Releases directly.</p>
+
+        <div class="release-grid">
+          <article class="release-card release-card--current" data-release-current hidden>
+            <h3 data-release-copy="latestRelease">Latest release</h3>
+            <div class="release-card-heading">
+              <p class="release-eyebrow" data-release-channel></p>
+              <p class="release-tag" data-release-tag></p>
+            </div>
+            <p class="release-version" data-release-version hidden></p>
+            <p class="release-published"><span data-release-copy="published">Published</span> <time data-release-published></time></p>
+            <a class="release-link" data-release-url hidden><span data-release-copy="openRelease">View release information</span></a>
+            <section class="release-downloads" data-release-assets hidden aria-labelledby="release-downloads-heading">
+              <h3 id="release-downloads-heading" data-release-copy="downloads">Downloads</h3>
+              <ul data-release-asset-list></ul>
+            </section>
+            <p class="release-notice" data-release-assets-unavailable hidden data-release-copy="assetsUnavailable">Installer links are hidden until both installers and their checksum file are verified.</p>
+            <p class="release-notice" data-release-final-status hidden data-release-copy="notFinalRelease">Prototype builds for testing. Game and device compatibility still needs verification.</p>
+          </article>
+
+          <article class="release-card" data-release-tests hidden>
+            <h3 data-release-copy="testsHeading">Windows Python test record</h3>
+            <p class="release-notice" data-release-tests-unavailable hidden data-release-copy="testsUnavailable">No completed Windows test record is available.</p>
+            <p class="release-test-conclusion" data-release-test-conclusion></p>
+            <dl class="release-test-counts">
+              <div><dt data-release-copy="passed">Passed</dt><dd data-release-test-count="passed"></dd></div>
+              <div><dt data-release-copy="skipped">Skipped</dt><dd data-release-test-count="skipped"></dd></div>
+              <div><dt data-release-copy="failed">Failed</dt><dd data-release-test-count="failed"></dd></div>
+            </dl>
+            <p class="release-published"><time data-release-tests-completed></time></p>
+            <a class="release-link" data-release-test-run hidden><span data-release-copy="viewTestRun">View test run</span></a>
+          </article>
+        </div>
+
+        <div class="release-support-grid">
+          <details class="release-card release-history" data-release-history hidden>
+            <summary data-release-copy="updatesHeading">Recent updates</summary>
+            <div class="release-history-items" data-release-history-items></div>
+          </details>
+          <section class="release-card release-documents" data-release-documents hidden aria-labelledby="release-documents-heading">
+            <h3 id="release-documents-heading" data-release-copy="docsHeading">Documentation and dependency data</h3>
+            <dl class="release-revisions">
+              <div><dt data-release-copy="sourceRevision">Source revision</dt><dd><code data-release-source-commit></code></dd></div>
+              <div><dt data-release-copy="websiteRevision">Website revision</dt><dd><code data-release-website-commit></code></dd></div>
+            </dl>
+            <ul data-release-document-list></ul>
+            <p class="release-notice"><span data-release-copy="sbomNotice">The dependency list covers the source build. Installer contents may differ.</span> <a data-release-sbom href="#releases" hidden rel="noopener">CycloneDX SBOM</a></p>
+          </section>
+        </div>
+
+        <div class="release-fallbacks">
+          <a class="release-link" data-release-fallback href="https://github.com/KingsleyHK0323/ShadowPlayer/releases/latest" rel="noopener"><span data-release-copy="openRelease">View release information</span></a>
+          <p class="release-legacy"><span data-release-copy="channelLegacy">Legacy release</span> · <a data-release-legacy href="https://github.com/KingsleyHK0323/ShadowPlayer/releases/tag/v1.0.0" lang="en" rel="noopener">v1.0.0 Public Beta</a></p>
+          <a class="release-link" data-release-feed href="#releases" hidden><span data-release-copy="atomFeed">Atom feed</span></a>
         </div>
       </div>
     </section>
@@ -418,5 +484,6 @@
 
   <script type="module" src="assets/i18n-boot.js?v=20261215-qa-2"></script>
   <script type="module" src="assets/films.mjs?v=film44-gain12"></script> <!-- OpenAI-Codex_website01 -->
+  <script type="module" src="assets/releases.mjs?v=sync45-1"></script> <!-- OpenAI-Codex_Website01 -->
 </body>
 </html>

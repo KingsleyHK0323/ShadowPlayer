@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- 2026-12-22 - Document the proposed two-branch release-data flow and its verification limits. On caption failure, restore English captions while preserving playback position and play/pause state. Fix the hosted film playback check. <!-- OpenAI-Codex_film44_docs -->
+
 - 2026-12-22 - Document the film-library replacement for the interactive tour, legacy-link and no-storage behavior, 18-language caption selection and downloads, and audio mastering targets. <!-- OpenAI-Codex_Website03Docs -->
 
 - 2026-12-22 - Correct the Windows installer download instructions in the tutorial. Identify it as an illustrated guide to the released `v1.0.0` Public Beta and direct users to verify the repository, fixed release tag and installer SHA-256. Refresh the production run link and QA summary. <!-- OpenAI-Codex_website01 -->

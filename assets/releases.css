@@ -1,0 +1,279 @@
+/* OpenAI-Codex_Website01 */
+
+main > #releases {
+  block-size: auto;
+  min-block-size: 0;
+  padding-block: clamp(3.75rem, 7vw, 6.5rem);
+  background: linear-gradient(145deg, #07141b 0%, #0a1018 52%, #10131d 100%);
+}
+
+main > #releases > .release-wrap {
+  display: grid;
+  block-size: auto;
+  min-block-size: 0;
+  gap: clamp(1.25rem, 2.4vw, 2rem);
+  align-content: start;
+}
+
+.release-library {
+  color: var(--p-ink, #f4fcff);
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+
+.release-section-head {
+  max-inline-size: 62rem;
+  margin-block-end: 0;
+}
+
+.release-section-head h2 {
+  margin-block-end: .45em;
+  color: var(--p-ink, #f4fcff);
+}
+
+.release-section-head p,
+.release-published,
+.release-notice,
+.release-legacy {
+  color: var(--p-muted, #aec0c6);
+}
+
+.release-status {
+  margin: 0;
+  padding: .8rem 1rem;
+  border-inline-start: 3px solid var(--p-accent, #93f1f7);
+  color: var(--p-ink, #f4fcff);
+  background: #0d1a22;
+  overflow-wrap: anywhere;
+}
+
+.release-grid,
+.release-support-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: clamp(1rem, 2vw, 1.5rem);
+  align-items: start;
+}
+
+.release-card {
+  min-inline-size: 0;
+  padding: clamp(1rem, 2.4vw, 1.5rem);
+  border: 1px solid #29434d;
+  border-radius: 1rem;
+  background: linear-gradient(145deg, rgb(15 31 39 / 96%), rgb(10 18 25 / 96%));
+  box-shadow: 0 1rem 2.5rem rgb(0 0 0 / 18%);
+  overflow-wrap: anywhere;
+}
+
+.release-card h3 {
+  margin-block: 0 .8rem;
+  color: var(--p-ink, #f4fcff);
+  font-size: clamp(1.1rem, 1.4vw, 1.35rem);
+  line-height: 1.35;
+}
+
+.release-card p { margin-block: .6rem; }
+
+.release-card-heading {
+  display: flex;
+  min-inline-size: 0;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: .5rem 1rem;
+}
+
+.release-eyebrow {
+  margin: 0;
+  color: var(--p-accent, #93f1f7);
+  font-size: .92rem;
+  font-weight: 700;
+}
+
+.release-tag {
+  margin: 0;
+  color: var(--p-ink, #f4fcff);
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: clamp(1.15rem, 1.7vw, 1.55rem);
+  font-weight: 700;
+}
+
+.release-version {
+  color: #b7d1d8;
+  font-family: var(--font-mono, ui-monospace, monospace);
+}
+
+.release-published { font-size: .95rem; }
+
+.release-downloads { margin-block-start: 1.2rem; }
+.release-downloads h3 { margin-block-end: .6rem; }
+.release-downloads ul,
+.release-documents ul,
+.release-history-items ul {
+  display: grid;
+  min-inline-size: 0;
+  gap: .75rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.release-downloads li {
+  min-inline-size: 0;
+  padding-block-end: .65rem;
+  border-block-end: 1px solid #243943;
+}
+
+.release-download-link,
+.release-link {
+  display: inline-flex;
+  min-inline-size: 0;
+  min-block-size: 44px;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .4rem .7rem;
+  color: var(--p-accent, #93f1f7);
+  font-weight: 700;
+  overflow-wrap: anywhere;
+  text-decoration-thickness: .08em;
+  text-underline-offset: .2em;
+}
+
+.release-download-link {
+  display: flex;
+  inline-size: fit-content;
+  max-inline-size: 100%;
+  padding: .4rem .7rem;
+  border: 1px solid #385660;
+  border-radius: .6rem;
+  background: #10232c;
+}
+.release-asset-name {
+  display: block;
+  min-inline-size: 0;
+  max-inline-size: 100%;
+  direction: ltr;
+  unicode-bidi: isolate;
+  font-family: var(--font-mono, ui-monospace, monospace);
+  white-space: normal;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.release-digest {
+  margin: .25rem 0 0;
+  color: #d7e8ec;
+  font-size: .8rem;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.release-digest code,
+.release-revisions code,
+.release-commit-list code {
+  color: #d7e8ec;
+  font-family: var(--font-mono, ui-monospace, monospace);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.release-test-counts,
+.release-revisions {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: .65rem;
+  margin: 1rem 0;
+}
+
+.release-test-counts > div,
+.release-revisions > div {
+  min-inline-size: 0;
+  padding: .7rem;
+  border: 1px solid #253d47;
+  border-radius: .7rem;
+  background: #0a151c;
+}
+
+.release-test-counts dt,
+.release-revisions dt {
+  color: var(--p-muted, #aec0c6);
+  font-size: .82rem;
+}
+
+.release-test-counts dd,
+.release-revisions dd {
+  margin: .25rem 0 0;
+  color: var(--p-ink, #f4fcff);
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+
+.release-revisions { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.release-revisions dd { font-size: .76rem; }
+.release-notice { line-height: 1.6; }
+.release-documents .release-notice a { display: inline; }
+
+.release-history summary {
+  min-block-size: 44px;
+  align-content: center;
+  color: var(--p-ink, #f4fcff);
+  cursor: pointer;
+  font-size: 1.05rem;
+  font-weight: 700;
+  line-height: 1.4;
+}
+
+.release-history-items {
+  display: grid;
+  min-inline-size: 0;
+  gap: 1.25rem;
+  margin-block-start: 1rem;
+}
+
+.release-history-item {
+  min-inline-size: 0;
+  padding-block-start: 1rem;
+  border-block-start: 1px solid #29434d;
+}
+
+.release-history-item h3 { margin-block-end: .3rem; }
+.release-history-item time { color: var(--p-muted, #aec0c6); font-size: .86rem; }
+.release-history-item p { line-height: 1.6; }
+.release-commit-list { margin-block-start: .7rem !important; }
+.release-commit-list li { display: flex; flex-wrap: wrap; gap: .4rem .8rem; }
+.release-commit-list span { color: #b7d1d8; font-size: .85rem; }
+
+.release-fallbacks {
+  display: flex;
+  min-inline-size: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .5rem 1.2rem;
+}
+
+.release-legacy { margin: 0; line-height: 1.5; }
+.release-legacy a { color: #d5e9ee; }
+
+.release-library :is(a, summary):focus-visible {
+  outline: 3px solid #93f1f7;
+  outline-offset: 3px;
+}
+
+.release-library [hidden] { display: none !important; }
+
+@media (max-width: 720px) {
+  .release-grid,
+  .release-support-grid { grid-template-columns: minmax(0, 1fr); }
+}
+
+@media (max-width: 380px) {
+  .release-test-counts,
+  .release-revisions { grid-template-columns: minmax(0, 1fr); }
+}
+
+@media (forced-colors: active) {
+  .release-card,
+  .release-status,
+  .release-download-link { border: 1px solid CanvasText; }
+  .release-library :is(a, summary):focus-visible { outline-color: Highlight; }
+}
