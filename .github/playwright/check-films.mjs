@@ -870,7 +870,7 @@ async function checkFilmJumpEntry(page, engine) {
 function voicePlaybackHref(base, data, id, item) {
   const siteBase = new URL(base);
   const manifestUrl = new URL("videos/manifest.json", siteBase);
-  const videoBase = new URL("videos/", manifestUrl);
+  const videoBase = new URL("./", manifestUrl);
   if (manifestUrl.search || manifestUrl.hash || data.manifestUrl?.href !== manifestUrl.href ||
       data.manifestUrl.origin !== siteBase.origin || data.videoBase.href !== videoBase.href) {
     throw new Error("The fixed manifest URL did not pass the same-origin site check.");
@@ -1979,14 +1979,40 @@ async function checkPreviewLegacyFilmAliases(browser, localBase, engine) {
         check(aliasEngine, "legacy-tour-alias-rejected-" + label, state.film.length === 0 && state.selected.length === 0,
           `Rejected alias created ${state.film.length} film parameters and ${state.selected.length} selected film(s).`);
       } else {
+        const fixedBase = new URL(FIXED_PUBLISHED_BASE);
+        const existingExpected = {
+          origin: fixedBase.origin,
+          pathname: fixedBase.pathname,
+          film: "02-website",
+          time: "7",
+          language: "zh-Hant"
+        };
+        let existingReady = false;
+        let waitDetail = "";
+        try {
+          await page.waitForFunction((expected) => {
+            const url = new URL(location.href);
+            const params = url.searchParams;
+            const selected = [...document.querySelectorAll('[data-film-select][aria-pressed="true"]')]
+              .map((node) => node.getAttribute("data-film-select"));
+            return url.origin === expected.origin && url.pathname === expected.pathname &&
+              params.getAll("film").length === 1 && params.get("film") === expected.film &&
+              params.getAll("t").length === 1 && params.get("t") === expected.time &&
+              params.getAll("lang").length === 1 && params.get("lang") === expected.language &&
+              selected.length === 1 && selected[0] === expected.film;
+          }, existingExpected, { timeout: 6_000 });
+          existingReady = true;
+        } catch (error) {
+          waitDetail = safeDiagnosticTail(error);
+        }
         const state = await page.evaluate(() => {
           const params = new URLSearchParams(location.search);
           const selected = [...document.querySelectorAll('[data-film-select][aria-pressed="true"]')].map((node) => node.getAttribute("data-film-select"));
           return { film: params.get("film"), time: params.get("t"), lang: params.get("lang"), selected };
         });
-        check(aliasEngine, "existing-film-query-not-overwritten", state.film === "02-website" && state.time === "7" &&
+        check(aliasEngine, "existing-film-query-not-overwritten", existingReady && state.film === "02-website" && state.time === "7" &&
           state.lang === "zh-Hant" && state.selected.length === 1 && state.selected[0] === "02-website",
-          `Existing film=${state.film}, time=${state.time}, language=${state.lang}, selected=${state.selected.join(",")}.`);
+          `Ready=${existingReady}; wait=${waitDetail || "matched"}; film=${state.film}, time=${state.time}, language=${state.lang}, selected=${state.selected.join(",")}.`);
       }
       await page.close();
     };
@@ -2218,3 +2244,4 @@ async function main() {
 }
 
 await main();
+// Modified by: OpenAI-Codex_Website03
