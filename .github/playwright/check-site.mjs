@@ -1,16 +1,23 @@
-// OpenAI-Codex_GitHubREPOManager01
+// OpenAI-Codex_NavD17
 import { createHash } from "node:crypto";
 import { appendFile, readFile } from "node:fs/promises";
 import { chromium, firefox, webkit } from "playwright";
 
 const FIXED_BASE_URL = "https://kingsleyhk0323.github.io/ShadowPlayer/";
 const BASE_URL = new URL(FIXED_BASE_URL);
+const FILM_STRINGS_URL = new URL("assets/film-strings.json?v=film44-gain12", BASE_URL);
 const HERO_WEBM_PATH = "05-hero/shadowplayer_05_hero-loop_v1.webm";
 const HERO_WEBM_URL = new URL(`videos/${HERO_WEBM_PATH}`, BASE_URL).href;
+const TOUR_MP4_URL = new URL("videos/01-tour/shadowplayer_01_project-tour_v1.mp4?v=film44-gain12", BASE_URL).href;
+// The source MP4 declares AVC High@4.2 and AAC LC.
+const TOUR_MP4_MIME = 'video/mp4; codecs="avc1.64002A, mp4a.40.2"';
 const NAVIGATION_TIMEOUT_MS = 12_000;
+const NAVIGATION_READY_TIMEOUT_MS = 4_000;
+const NAVIGATION_PAINT_TIMEOUT_MS = 1_500;
 const SUITE_TIME_LIMIT_MS = 22 * 60 * 1_000;
 const startedAt = Date.now();
 let heroWebmVerificationPromise;
+let filmStringsDocumentPromise;
 
 if (BASE_URL.protocol !== "https:" || !BASE_URL.pathname.endsWith("/")) {
   throw new Error("The target must be the fixed HTTPS GitHub Pages URL with a trailing slash.");
@@ -150,6 +157,30 @@ async function verifyPublishedHeroWebm() {
   return heroWebmVerificationPromise;
 }
 
+async function expectedFilmSectionTitle(locale) {
+  try {
+    filmStringsDocumentPromise ??= readFile(new URL("../../assets/film-strings.json", import.meta.url), "utf8")
+      .then((content) => JSON.parse(content));
+    const document = await filmStringsDocumentPromise;
+    const value = document?.messages?.[locale]?.sectionTitle ?? document?.messages?.en?.sectionTitle;
+    return typeof value === "string" && value.trim() ? value.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+async function expectedTourFilmTitle(locale) {
+  try {
+    filmStringsDocumentPromise ??= readFile(new URL("../../assets/film-strings.json", import.meta.url), "utf8")
+      .then((content) => JSON.parse(content));
+    const document = await filmStringsDocumentPromise;
+    const value = document?.messages?.[locale]?.title01 ?? document?.messages?.en?.title01;
+    return typeof value === "string" && value.trim() ? value.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
 async function readHeroFrameState(page) {
   try {
     return await page.evaluate((expectedUrl) => {
@@ -204,6 +235,37 @@ async function verifyDeferredHeroAborts(diagnostics, engine, route, viewport, fr
   console.log(`Hero WebM abort proof ${passed ? "passed" : "failed"} (${viewport}; matching aborts=${count}; decoded frame=${decoded ? "yes" : "no"}; manifest hash=${hostedAssetMatchesManifest ? "matched" : "unverified"}).`);
 }
 
+function knownTourMp4AbortCode(engine) {
+  if (engine === "Chromium") return "net::ERR_ABORTED";
+  if (engine === "Firefox") return "NS_BINDING_ABORTED";
+  return null;
+}
+
+function hasValidTourMp4Response(diagnostics) {
+  return diagnostics.tourMp4Responses.some((response) =>
+    response.url === TOUR_MP4_URL && response.method === "GET" &&
+    (response.status === 200 || response.status === 206) &&
+    response.contentType.split(";", 1)[0].trim().toLowerCase() === "video/mp4");
+}
+
+async function verifyDeferredTourMp4Aborts(diagnostics, engine, route, viewport) {
+  const aborts = diagnostics.deferredTourMp4Aborts;
+  const unscoped = diagnostics.tourMp4UnscopedFailures;
+  const closeWindow = diagnostics.tourMp4CloseWindow;
+  const proof = closeWindow.proof;
+  const code = knownTourMp4AbortCode(engine);
+  const codesValid = aborts.every((abort) => abort.errorText === code &&
+    closeWindow.openedAt !== null && closeWindow.closedAt !== null &&
+    abort.at >= closeWindow.openedAt && abort.at <= closeWindow.closedAt && abort.url === TOUR_MP4_URL);
+  const responseValid = hasValidTourMp4Response(diagnostics);
+  const passed = unscoped.length === 0 && (aborts.length === 0 || Boolean(proof?.closeConfirmed &&
+    proof?.sourceMatches && proof?.loadedMetadata && proof?.paused && proof?.selectedId === "01-tour" &&
+    proof?.selectedTitleMatches && responseValid && codesValid));
+  if (aborts.length > 0 && !passed) results.get(engine).assetFailures += aborts.length;
+  probe(engine, route, viewport, "film-jump-mp4-close-abort-proof", passed,
+    `Aborted requests=${aborts.length}, unscoped failures=${unscoped.length}, code=${code || "none"}, exact source=${aborts.every((abort) => abort.url === TOUR_MP4_URL)}, HTTP media response=${responseValid}, selected=01-tour, selected title=${Boolean(proof?.selectedTitleMatches)}, loadedmetadata=${Boolean(proof?.loadedMetadata)}, paused=${Boolean(proof?.paused)}, explicit close=${Boolean(proof?.closeConfirmed)}.`);
+}
+
 async function closePageWithHeroAbortProof(page, diagnostics, engine, route, viewport, frameState = null) {
   if (engine === "Chromium" && route === "./" && page && !page.isClosed()) {
     frameState = await readHeroFrameState(page);
@@ -212,6 +274,7 @@ async function closePageWithHeroAbortProof(page, diagnostics, engine, route, vie
     if (page && !page.isClosed()) await page.close();
   } finally {
     await verifyDeferredHeroAborts(diagnostics, engine, route, viewport, frameState);
+    await verifyDeferredTourMp4Aborts(diagnostics, engine, route, viewport);
   }
 }
 
@@ -460,17 +523,120 @@ function expectedFilmForRoute(route) {
   return route === "./" ? null : "04-tutorial";
 }
 
-async function inspectFilmNavigation(page, engine, route, viewport, legacyTourAssetRequests) {
-  const snapshot = await page.evaluate(() => {
-    const visible = (node) => {
-      if (!node || node.hidden || !node.getClientRects().length) return false;
+async function waitForFilmNavigationTarget(page, route, expectedTitle, dictionaryState) {
+  const isHome = route === "./";
+  const selector = isHome ? "[data-film-jump]" : "a[data-film-entry]";
+  const locator = page.locator(selector).first();
+  try {
+    await locator.waitFor({ state: "attached", timeout: NAVIGATION_READY_TIMEOUT_MS });
+    await locator.scrollIntoViewIfNeeded({ timeout: NAVIGATION_READY_TIMEOUT_MS });
+  } catch {
+    // The following probes retain the exact missing, hidden, or obstructed target details.
+  }
+
+  let ready = false;
+  const deadline = Date.now() + NAVIGATION_READY_TIMEOUT_MS;
+  while (!dictionaryState.settled && Date.now() < deadline) await page.waitForTimeout(50);
+  if (dictionaryState.requested && dictionaryState.status === 200 && expectedTitle) {
+    try {
+      await page.waitForFunction(({ targetSelector, title, stringsUrl, home }) => {
+        const nodes = [...document.querySelectorAll(targetSelector)];
+        if (nodes.length !== 1) return false;
+        const node = nodes[0];
+        const label = home
+          ? node.querySelector('[data-film-copy="sectionTitle"]')
+          : node.querySelector("[data-film-entry-label]");
+        if (!label || label.textContent.trim() !== title) return false;
+        if (!stringsUrl.startsWith(location.origin + "/")) return false;
+        for (let current = node; current; current = current.parentElement) {
+          const style = getComputedStyle(current);
+          if (current.hidden || current.inert || current.getAttribute("aria-hidden") === "true" ||
+              style.display === "none" || ["hidden", "collapse"].includes(style.visibility) ||
+              style.contentVisibility === "hidden" || Number(style.opacity) < 0.98 || style.pointerEvents === "none") return false;
+        }
+        const rect = node.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0 && rect.right > 0 && rect.bottom > 0 &&
+          rect.left < window.innerWidth && rect.top < window.innerHeight;
+      }, { targetSelector: selector, title: expectedTitle, stringsUrl: FILM_STRINGS_URL.href, home: isHome },
+      { timeout: NAVIGATION_PAINT_TIMEOUT_MS });
+      ready = true;
+    } catch {
+      // Snapshot data below distinguishes translation, visibility, and geometry failures.
+    }
+  }
+
+  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  let first = null;
+  let second = null;
+  let stable = false;
+  for (let attempt = 0; attempt < 4 && !stable; attempt += 1) {
+    first = await locator.boundingBox().catch(() => null);
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    second = await locator.boundingBox().catch(() => null);
+    stable = Boolean(first && second && ["x", "y", "width", "height"].every((key) =>
+      Math.abs(first[key] - second[key]) <= 0.75));
+  }
+  return { selector, ready, stable, first, second };
+}
+
+async function inspectFilmNavigation(page, engine, route, viewport, legacyTourAssetRequests, diagnostics) {
+  const pageLang = await page.locator("html").getAttribute("lang").catch(() => "") || "";
+  const expectedTitle = await expectedFilmSectionTitle(pageLang);
+  const expectedTourTitle = route === "./" ? await expectedTourFilmTitle(pageLang) : null;
+  const navigation = await waitForFilmNavigationTarget(page, route, expectedTitle, diagnostics.filmStringsState);
+  let entryFocusReached = false;
+  let entryPointerActionable = false;
+  if (route !== "./") {
+    try {
+      const entryLocator = page.locator("a[data-film-entry]");
+      if (await entryLocator.count() === 1) {
+        await entryLocator.click({ trial: true, timeout: 1_500 });
+        entryPointerActionable = true;
+      }
+    } catch {
+      entryPointerActionable = false;
+    }
+    try {
+      const entryLocator = page.locator("a[data-film-entry]");
+      if (await entryLocator.count() === 1) {
+        await entryLocator.focus({ timeout: 1_500 });
+        entryFocusReached = await entryLocator.evaluate((node) => document.activeElement === node);
+        await entryLocator.evaluate((node) => { if (document.activeElement === node) node.blur(); });
+      }
+    } catch {
+      entryFocusReached = false;
+    }
+  }
+
+  const snapshot = await page.evaluate(({ entryFocusReached: focusReached, entryPointerActionable: pointerActionable }) => {
+    const inspectVisibility = (node) => {
+      if (!node) return { visible: false, inViewport: false, reason: "missing", rect: null };
+      const reasons = [];
       for (let current = node; current; current = current.parentElement) {
         const style = getComputedStyle(current);
-        if (style.display === "none" || style.visibility === "hidden" || Number(style.opacity) <= 0) return false;
+        if (current.hidden) reasons.push("hidden");
+        if (current.inert) reasons.push("inert");
+        if (current.getAttribute("aria-hidden") === "true") reasons.push("aria-hidden");
+        if (style.display === "none") reasons.push("display-none");
+        if (["hidden", "collapse"].includes(style.visibility)) reasons.push("visibility-hidden");
+        if (style.contentVisibility === "hidden") reasons.push("content-visibility-hidden");
+        if (Number(style.opacity) <= 0) reasons.push("opacity-zero");
+        if (style.pointerEvents === "none") reasons.push("pointer-events-none");
       }
       const rect = node.getBoundingClientRect();
-      return rect.width > 0 && rect.height > 0;
+      const inViewport = rect.right > 0 && rect.bottom > 0 && rect.left < window.innerWidth && rect.top < window.innerHeight;
+      if (rect.width <= 0 || rect.height <= 0) reasons.push("zero-size");
+      if (!inViewport) reasons.push("outside-viewport");
+      return {
+        visible: reasons.length === 0,
+        inViewport,
+        reason: reasons.length ? [...new Set(reasons)].join(",") : "clear",
+        rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
+      };
     };
+    const nativeActionable = (node) => Boolean(node &&
+      ((node.tagName === "A" && node.hasAttribute("href")) || node.tagName === "BUTTON") &&
+      node.tabIndex >= 0 && !node.matches(":disabled") && node.getAttribute("aria-disabled") !== "true");
     const legacyNodes = document.querySelectorAll(
       '[data-tour-start], [data-tour-open], [data-tour-preview], [data-tour-failure], [data-tour-progress], dialog.tour-dialog, iframe[data-tour-preview]'
     );
@@ -486,6 +652,10 @@ async function inspectFilmNavigation(page, engine, route, viewport, legacyTourAs
     });
     const jump = [...document.querySelectorAll("[data-film-jump]")];
     const entries = [...document.querySelectorAll("a[data-film-entry]")];
+    const jumpVisibility = inspectVisibility(jump[0]);
+    const jumpRect = jumpVisibility.rect;
+    const entryVisibility = inspectVisibility(entries[0]);
+    const entryRect = entryVisibility.rect;
     return {
       legacyNodeCount: legacyNodes.length,
       legacyResources,
@@ -493,55 +663,150 @@ async function inspectFilmNavigation(page, engine, route, viewport, legacyTourAs
       storageAccess: Array.isArray(window.__legacyTourStorageAccess) ? [...window.__legacyTourStorageAccess] : [],
       jumpCount: jump.length,
       jumpTag: jump[0]?.tagName?.toLowerCase() || "",
-      jumpVisible: visible(jump[0]),
-      jumpSize: jump[0] ? [jump[0].getBoundingClientRect().width, jump[0].getBoundingClientRect().height] : [0, 0],
+      jumpVisible: jumpVisibility.visible,
+      jumpVisibleReason: jumpVisibility.reason,
+      jumpInViewport: jumpVisibility.inViewport,
+      jumpSize: jumpRect ? [jumpRect.width, jumpRect.height] : [0, 0],
       jumpTitleCount: jump[0]?.querySelectorAll('[data-film-copy="sectionTitle"]').length || 0,
-      jumpLabel: jump[0]?.getAttribute("aria-label") || jump[0]?.innerText?.trim() || "",
+      jumpLabel: jump[0]?.querySelector('[data-film-copy="sectionTitle"]')?.textContent?.trim() || "",
+      jumpNativeActionable: nativeActionable(jump[0]),
       entryCount: entries.length,
       entry: entries[0] ? {
+        tag: entries[0].tagName.toLowerCase(),
+        film: entries[0].dataset.filmEntry || "",
         href: entries[0].href,
+        hrefAttribute: entries[0].getAttribute("href") || "",
         inheritedLang: entries[0].closest("[lang]")?.getAttribute("lang") || "",
         pageLang: document.documentElement.lang || "",
-        visible: visible(entries[0]),
-        size: [entries[0].getBoundingClientRect().width, entries[0].getBoundingClientRect().height],
+        visible: entryVisibility.visible,
+        visibleReason: entryVisibility.reason,
+        inViewport: entryVisibility.inViewport,
+        size: entryRect ? [entryRect.width, entryRect.height] : [0, 0],
+        nativeActionable: nativeActionable(entries[0]),
+        focusReached,
+        pointerActionable,
       } : null,
     };
-  });
+  }, { entryFocusReached, entryPointerActionable });
   const legacyFree = snapshot.legacyNodeCount === 0 && snapshot.legacyResources.length === 0 &&
     legacyTourAssetRequests.length === 0 && snapshot.storageAccess.length === 0;
   probe(engine, route, viewport, "legacy-tour-removed", legacyFree,
     `Legacy DOM=${snapshot.legacyNodeCount}, resources=${snapshot.legacyResources.length + legacyTourAssetRequests.length}, storage accesses=${snapshot.storageAccess.length}.`);
-  const filmStringsVersionMatches = snapshot.filmStringsResources.length > 0 && snapshot.filmStringsResources.every((name) => {
+  const performanceFilmStringsVersionMatches = snapshot.filmStringsResources.length === 0 || snapshot.filmStringsResources.every((name) => {
     try { const url = new URL(name); return url.search === "?v=film44-gain12" && !url.hash; }
     catch { return false; }
   });
+  const filmStringsVersionMatches = diagnostics.filmStringsRequests.length > 0 &&
+    diagnostics.filmStringsRequests.every((request) => request.method === "GET" && request.url === FILM_STRINGS_URL.href) &&
+    performanceFilmStringsVersionMatches;
   probe(engine, route, viewport, "film-strings-cache-version", filmStringsVersionMatches,
-    `Dictionary requests=${snapshot.filmStringsResources.length}, all use the exact film44-gain12 cache key=${filmStringsVersionMatches}.`);
+    `Observed dictionary requests=${diagnostics.filmStringsRequests.length}, performance entries=${snapshot.filmStringsResources.length}, all use the exact film44-gain12 cache key=${filmStringsVersionMatches}.`);
+  const filmStringsResponseValid = diagnostics.filmStringsState.settled && diagnostics.filmStringsState.status === 200;
+  probe(engine, route, viewport, "film-strings-http-200", filmStringsResponseValid,
+    `Dictionary completed=${diagnostics.filmStringsState.settled}, HTTP=${diagnostics.filmStringsState.status ?? "missing"}.`);
 
   if (route === "./") {
     const jumpValid = snapshot.jumpCount === 1 && ["a", "button"].includes(snapshot.jumpTag) && snapshot.jumpVisible &&
-      snapshot.jumpSize[0] >= 44 && snapshot.jumpSize[1] >= 44 && snapshot.jumpTitleCount === 1 && Boolean(snapshot.jumpLabel);
+      snapshot.jumpInViewport && snapshot.jumpNativeActionable && snapshot.jumpSize[0] >= 44 && snapshot.jumpSize[1] >= 44 &&
+      snapshot.jumpTitleCount === 1 && snapshot.jumpLabel === expectedTitle && navigation.ready && navigation.stable && filmStringsResponseValid;
     probe(engine, route, viewport, "film-jump-control", jumpValid,
-      `Count=${snapshot.jumpCount}, tag=${snapshot.jumpTag || "missing"}, size=${snapshot.jumpSize.map(Math.round).join("x")}, title copies=${snapshot.jumpTitleCount}.`);
+      `Count=${snapshot.jumpCount}, tag=${snapshot.jumpTag || "missing"}, width=${snapshot.jumpSize[0].toFixed(2)}, height=${snapshot.jumpSize[1].toFixed(2)}, lang=${pageLang || "missing"}, labelMatch=${snapshot.jumpLabel === expectedTitle}, visible=${snapshot.jumpVisible} (${snapshot.jumpVisibleReason}), inViewport=${snapshot.jumpInViewport}, stable=${navigation.stable}, dictionaryHTTP=${diagnostics.filmStringsState.status ?? "missing"}, title copies=${snapshot.jumpTitleCount}.`);
     if (!jumpValid) return;
     try {
       const jump = page.locator("[data-film-jump]");
       await jump.focus();
       await page.keyboard.press("Enter");
-      await page.waitForFunction(() => {
+      await page.waitForFunction(({ expectedUrl, expectedTitle, expectedMime }) => {
         const player = document.querySelector("[data-film-player]");
         const video = player?.querySelector(":scope > video[data-film-video]");
         const selected = document.querySelector('[data-film-select="01-tour"]');
+        const playerTitle = player?.querySelector("[data-film-player-title]");
+        const mp4Sources = [...(video?.querySelectorAll('source[type="video/mp4"]') || [])];
+        const mp4SourceMatches = mp4Sources.length === 1 && mp4Sources[0].src === expectedUrl;
+        const nativeSupport = video?.canPlayType(expectedMime) || "";
+        const download = player?.querySelector('a[data-film-download="mp4"]');
+        const expectedFilename = new URL(expectedUrl).pathname.split("/").pop();
+        const downloadAvailable = Boolean(download && !download.hidden && download.href === expectedUrl &&
+          download.download === expectedFilename && download.getClientRects().length > 0);
         const cards = document.querySelectorAll("[data-film-select]");
         const visible = Boolean(player && !player.hidden && getComputedStyle(player).display !== "none");
-        return visible && cards.length === 4 && selected?.getAttribute("aria-pressed") === "true" && video?.paused === true;
-      }, null, { timeout: 5_000 });
-      probe(engine, route, viewport, "keyboard-film-jump-opens-paused-tour", true,
-        "Keyboard activation selected the paused 01-tour player and exposed all four film choices.");
+        const selectedAndVisible = visible && cards.length === 4 && selected?.getAttribute("aria-pressed") === "true" &&
+          playerTitle?.tagName === "H3" && playerTitle.textContent.trim() === expectedTitle && video?.paused === true && mp4SourceMatches;
+        return selectedAndVisible && (nativeSupport ? video?.currentSrc === expectedUrl && video?.readyState >= 1 && video?.error === null : downloadAvailable);
+      }, { expectedUrl: TOUR_MP4_URL, expectedTitle: expectedTourTitle, expectedMime: TOUR_MP4_MIME }, { timeout: 8_000 });
+      const playbackState = await page.evaluate(({ expectedUrl, expectedTitle, expectedMime }) => {
+        const player = document.querySelector("[data-film-player]");
+        const video = player?.querySelector(":scope > video[data-film-video]");
+        const selected = document.querySelector('[data-film-select="01-tour"]');
+        const playerTitle = player?.querySelector("[data-film-player-title]");
+        const mp4Sources = [...(video?.querySelectorAll('source[type="video/mp4"]') || [])];
+        const mp4SourceMatches = mp4Sources.length === 1 && mp4Sources[0].src === expectedUrl;
+        const nativeSupport = video?.canPlayType(expectedMime) || "";
+        const download = player?.querySelector('a[data-film-download="mp4"]');
+        const expectedFilename = new URL(expectedUrl).pathname.split("/").pop();
+        const downloadAvailable = Boolean(download && !download.hidden && download.href === expectedUrl &&
+          download.download === expectedFilename && download.getClientRects().length > 0);
+        return {
+          selectedId: selected?.dataset.filmSelect || "",
+          selected: selected?.getAttribute("aria-pressed") === "true",
+          selectedTitleMatches: playerTitle?.tagName === "H3" && playerTitle.textContent.trim() === expectedTitle,
+          visible: Boolean(player && !player.hidden && getComputedStyle(player).display !== "none"),
+          nativeSupport,
+          mp4SourceCount: mp4Sources.length,
+          mp4SourceMatches,
+          downloadAvailable,
+          downloadHref: download?.href || "",
+          downloadName: download?.download || "",
+          sourceMatches: video?.currentSrc === expectedUrl,
+          loadedMetadata: Boolean(video && video.readyState >= 1 && video.error === null),
+          hasMediaError: video?.error !== null,
+          paused: video?.paused === true,
+        };
+      }, { expectedUrl: TOUR_MP4_URL, expectedTitle: expectedTourTitle, expectedMime: TOUR_MP4_MIME });
+      const mediaResponseValid = hasValidTourMp4Response(diagnostics);
+      const commonStateValid = playbackState.selectedId === "01-tour" && playbackState.selected && playbackState.visible &&
+        playbackState.selectedTitleMatches && playbackState.mp4SourceMatches && playbackState.paused;
+      const nativeAvailable = playbackState.nativeSupport.length > 0;
+      const nativePlaybackValid = nativeAvailable && commonStateValid && playbackState.sourceMatches &&
+        playbackState.loadedMetadata && !playbackState.hasMediaError && mediaResponseValid;
+      let downloadPointerActionable = false;
+      if (!nativeAvailable) {
+        try {
+          await page.locator('[data-film-player] a[data-film-download="mp4"]').click({ trial: true, timeout: 1_500 });
+          downloadPointerActionable = true;
+        } catch {
+          downloadPointerActionable = false;
+        }
+      }
+      const fallbackValid = !nativeAvailable && commonStateValid && playbackState.downloadAvailable && downloadPointerActionable;
+      const selectionStateValid = commonStateValid && (nativePlaybackValid || fallbackValid);
+      console.log(`Film jump MP4 ${engine}/${viewport}: native=${playbackState.nativeSupport || "native-unavailable"}; playback-verified=${nativePlaybackValid}; exact-download-fallback-verified=${fallbackValid}${nativeAvailable ? "" : "; playback not claimed"}.`);
+      probe(engine, route, viewport, "keyboard-film-jump-native-or-download-fallback", selectionStateValid,
+        `Selected=${playbackState.selectedId}, pressed=${playbackState.selected}, title01 H3=${playbackState.selectedTitleMatches}, visible=${playbackState.visible}, MP4 source element count=${playbackState.mp4SourceCount}, exact source element=${playbackState.mp4SourceMatches}, canPlayType=${playbackState.nativeSupport || "native-unavailable"}, native currentSrc=${playbackState.sourceMatches}, loadedmetadata=${playbackState.loadedMetadata}, media error=${playbackState.hasMediaError}, paused=${playbackState.paused}, valid HTTP media response=${mediaResponseValid}, exact visible download fallback=${playbackState.downloadAvailable}, download pointer actionable=${downloadPointerActionable}${nativeAvailable ? "" : " (native-unavailable; not counted as playback)"}.`);
       const close = page.locator("[data-film-close]");
-      if (await close.count() === 1 && await close.isVisible()) await close.click({ timeout: 3_000 });
+      let closeConfirmed = false;
+      if (await close.count() === 1 && await close.isVisible()) {
+        if (nativePlaybackValid) diagnostics.tourMp4CloseWindow.openedAt = Date.now();
+        try {
+          await close.click({ timeout: 3_000 });
+          await page.waitForFunction(() => {
+            const player = document.querySelector("[data-film-player]");
+            return Boolean(player && (player.hidden || getComputedStyle(player).display === "none"));
+          }, null, { timeout: 3_000 });
+          closeConfirmed = true;
+        } catch {
+          closeConfirmed = false;
+        }
+        if (nativePlaybackValid) {
+          await page.waitForTimeout(500);
+          diagnostics.tourMp4CloseWindow.closedAt = Date.now();
+          diagnostics.tourMp4CloseWindow.proof = { ...playbackState, responseValid: mediaResponseValid, closeConfirmed };
+        }
+      }
+      probe(engine, route, viewport, "film-jump-mp4-close", selectionStateValid && closeConfirmed,
+        `Selected=${playbackState.selectedId}, native=${nativeAvailable ? "available" : "unavailable"}, exact fallback=${playbackState.downloadAvailable}, paused=${playbackState.paused}, close control confirmed=${closeConfirmed}.`);
     } catch (error) {
-      probe(engine, route, viewport, "keyboard-film-jump-opens-paused-tour", false, error.message);
+      probe(engine, route, viewport, "keyboard-film-jump-native-or-download-fallback", false, error.message);
     }
     return;
   }
@@ -552,18 +817,58 @@ async function inspectFilmNavigation(page, engine, route, viewport, legacyTourAs
   try {
     const target = entry ? new URL(entry.href, page.url()) : null;
     const expectedHome = new URL("index.html", BASE_URL);
-    mappingValid = snapshot.entryCount === 1 && entry?.visible && entry.size[0] >= 44 && entry.size[1] >= 44 &&
-      entry.inheritedLang === entry.pageLang && Boolean(entry.pageLang) && target.origin === new URL(page.url()).origin &&
+    mappingValid = snapshot.entryCount === 1 && entry?.tag === "a" && entry.nativeActionable && entry.focusReached &&
+      entry.visible && entry.inViewport && entry.pointerActionable && entry.size[0] >= 44 && entry.size[1] >= 44 && navigation.ready && navigation.stable &&
+      filmStringsResponseValid && entry.film === expectedFilm && entry.inheritedLang === entry.pageLang &&
+      Boolean(entry.pageLang) && filmStringsVersionMatches && entry.hrefAttribute.length > 0 &&
+      target.origin === new URL(page.url()).origin &&
       target.pathname === expectedHome.pathname && target.searchParams.get("film") === expectedFilm &&
       target.searchParams.get("lang") === entry.pageLang && target.searchParams.get("t") === "0" &&
       target.hash === "#films" && !target.searchParams.has("tour");
   } catch { mappingValid = false; }
   probe(engine, route, viewport, "film-entry-route-and-target", mappingValid,
-    `Entry count=${snapshot.entryCount}, expected film=${expectedFilm}, page language=${entry?.pageLang || "missing"}.`);
+    `Count=${snapshot.entryCount}, tag=${entry?.tag || "missing"}, film=${entry?.film || "missing"}/${expectedFilm}, width=${entry?.size?.[0]?.toFixed(2) ?? "0.00"}, height=${entry?.size?.[1]?.toFixed(2) ?? "0.00"}, lang=${entry?.pageLang || "missing"}, inheritedLang=${entry?.inheritedLang || "missing"}, href=${entry?.hrefAttribute || "missing"}, visible=${Boolean(entry?.visible)} (${entry?.visibleReason || "missing"}), inViewport=${Boolean(entry?.inViewport)}, pointerActionable=${Boolean(entry?.pointerActionable)}, focusReached=${Boolean(entry?.focusReached)}, stable=${navigation.stable}, dictionaryHTTP=${diagnostics.filmStringsState.status ?? "missing"}.`);
 }
 function attachPageDiagnostics(page, engine, route, viewport) {
   const stats = results.get(engine);
   const deferredHeroAborts = [];
+  const deferredTourMp4Aborts = [];
+  const tourMp4UnscopedFailures = [];
+  const tourMp4Responses = [];
+  const filmStringsRequests = [];
+  const filmStringsState = {
+    requested: false,
+    settled: false,
+    status: null,
+    requestAt: null,
+    completedAt: null,
+    errorText: null,
+  };
+  const tourMp4CloseWindow = { openedAt: null, closedAt: null, proof: null };
+
+  const isFilmStringsUrl = (value) => {
+    try {
+      const url = new URL(value);
+      return url.origin === BASE_URL.origin && url.pathname === FILM_STRINGS_URL.pathname;
+    } catch {
+      return false;
+    }
+  };
+  const isExpectedFilmStringsRequest = (request) => request.method() === "GET" && request.url() === FILM_STRINGS_URL.href;
+
+  page.on("request", (request) => {
+    if (!isFilmStringsUrl(request.url())) return;
+    filmStringsRequests.push({ url: request.url(), method: request.method() });
+    if (isExpectedFilmStringsRequest(request)) {
+      filmStringsState.requested = true;
+      filmStringsState.requestAt ??= Date.now();
+    }
+  });
+  page.on("requestfinished", (request) => {
+    if (!isExpectedFilmStringsRequest(request)) return;
+    filmStringsState.settled = true;
+    filmStringsState.completedAt = Date.now();
+  });
   page.on("pageerror", (error) => {
     stats.pageErrors += 1;
     recordFailure(engine, route, viewport, "page-error", error.message);
@@ -578,6 +883,15 @@ function attachPageDiagnostics(page, engine, route, viewport) {
     const request = response.request();
     const requestUrl = new URL(response.url());
     const resourceType = request.resourceType();
+    if (isExpectedFilmStringsRequest(request)) filmStringsState.status = response.status();
+    if (request.method() === "GET" && response.url() === TOUR_MP4_URL) {
+      tourMp4Responses.push({
+        url: response.url(),
+        method: request.method(),
+        status: response.status(),
+        contentType: response.headers()["content-type"] || "",
+      });
+    }
     const firstParty = requestUrl.origin === BASE_URL.origin && requestUrl.pathname.startsWith(BASE_URL.pathname);
     const externalHttpsImageOrFont = ["image", "font"].includes(resourceType) && requestUrl.protocol === "https:";
     if (resourceType === "document" || (!firstParty && !externalHttpsImageOrFont)) return;
@@ -589,11 +903,24 @@ function attachPageDiagnostics(page, engine, route, viewport) {
     }
   });
   page.on("requestfailed", (request) => {
-    const requestUrl = new URL(request.url());
+    let requestUrl;
+    try {
+      requestUrl = new URL(request.url());
+    } catch {
+      stats.assetFailures += 1;
+      recordFailure(engine, route, viewport, "asset-request", request.failure()?.errorText || "request failed", asUrl(route));
+      return;
+    }
     const resourceType = request.resourceType();
     const firstParty = requestUrl.origin === BASE_URL.origin && requestUrl.pathname.startsWith(BASE_URL.pathname);
     const externalAsset = ["image", "font"].includes(resourceType);
     if (resourceType === "document" || (!firstParty && !externalAsset)) return;
+
+    if (isExpectedFilmStringsRequest(request)) {
+      filmStringsState.settled = true;
+      filmStringsState.completedAt = Date.now();
+      filmStringsState.errorText = request.failure()?.errorText || "request failed";
+    }
 
     const scopedHeroAbort = engine === "Chromium" && route === "./" &&
       (viewport === "desktop" || viewport === "mobile") && request.method() === "GET" &&
@@ -604,11 +931,36 @@ function attachPageDiagnostics(page, engine, route, viewport) {
       return;
     }
 
+    if (requestUrl.href === TOUR_MP4_URL && request.method() === "GET" && resourceType === "media") {
+      const at = Date.now();
+      const errorText = request.failure()?.errorText || "request failed";
+      const expectedCode = knownTourMp4AbortCode(engine);
+      const openedAt = tourMp4CloseWindow.openedAt;
+      const withinCloseWindow = openedAt !== null &&
+        (tourMp4CloseWindow.closedAt === null
+          ? at >= openedAt && at - openedAt <= 5_000
+          : at >= openedAt && at <= tourMp4CloseWindow.closedAt);
+      if (route === "./" && (viewport === "desktop" || viewport === "mobile") &&
+          expectedCode && errorText === expectedCode && withinCloseWindow) {
+        deferredTourMp4Aborts.push({ url: requestUrl.href, errorText, at });
+        return;
+      }
+      tourMp4UnscopedFailures.push({ url: requestUrl.href, errorText, at });
+    }
+
     stats.assetFailures += 1;
     const insecure = !firstParty && requestUrl.protocol !== "https:";
     recordFailure(engine, route, viewport, insecure ? "insecure-external-asset" : "asset-request", request.failure()?.errorText || "request failed", request.url());
   });
-  return { deferredHeroAborts };
+  return {
+    deferredHeroAborts,
+    deferredTourMp4Aborts,
+    tourMp4UnscopedFailures,
+    tourMp4Responses,
+    tourMp4CloseWindow,
+    filmStringsRequests,
+    filmStringsState,
+  };
 }
 
 async function checkPage(context, engine, viewport, route) {
@@ -695,7 +1047,7 @@ async function checkPage(context, engine, viewport, route) {
     probe(engine, route, viewport.name, "hero-webm-frame", decoded,
       "The homepage Hero WebM did not expose a decoded native frame.", page.url());
   }
-  await inspectFilmNavigation(page, engine, route, viewport.name, legacyTourAssetRequests);
+  await inspectFilmNavigation(page, engine, route, viewport.name, legacyTourAssetRequests, diagnostics);
   await scrollForLazyAssets(page);
   if (route === './') await verifyHomeFilmPosters(page, engine, viewport.name);
   const layout = await page.evaluate(() => ({
@@ -727,7 +1079,7 @@ function markdownSummary(routeSource, expectedPages) {
       const probeStats = stats.probes[key] || { passed: 0, total: 0 };
       return `${probeStats.passed}/${probeStats.total}`;
     };
-    return `| ${name} ${stats.browserVersion} | ${stats.pageRuns}/${expectedPages * VIEWPORTS.length} | ${probeCell("http-200")} | ${probeCell("page-title")} | ${probeCell("visible-content")} | ${probeCell("horizontal-overflow")} | ${probeCell("hero-webm-frame")} | ${probeCell("hero-webm-abort-proof")} | ${stats.assetResponses}/${stats.assetFailures} | ${stats.pageErrors} | ${stats.consoleErrors} | ${probeCell("app-navigation")} | ${probeCell("guide-replay-complete")} | ${probeCell("locale-return-to-english")} | ${probeCell("film-jump-control")} | ${probeCell("keyboard-film-jump-opens-paused-tour")} | ${probeCell("film-entry-route-and-target")} | ${probeCell("legacy-tour-removed")} | ${probeCell("home-film-posters")} |`;
+    return `| ${name} ${stats.browserVersion} | ${stats.pageRuns}/${expectedPages * VIEWPORTS.length} | ${probeCell("http-200")} | ${probeCell("page-title")} | ${probeCell("visible-content")} | ${probeCell("horizontal-overflow")} | ${probeCell("hero-webm-frame")} | ${probeCell("hero-webm-abort-proof")} | ${stats.assetResponses}/${stats.assetFailures} | ${stats.pageErrors} | ${stats.consoleErrors} | ${probeCell("app-navigation")} | ${probeCell("guide-replay-complete")} | ${probeCell("locale-return-to-english")} | ${probeCell("film-strings-cache-version")} | ${probeCell("film-strings-http-200")} | ${probeCell("film-jump-control")} | ${probeCell("keyboard-film-jump-native-or-download-fallback")} | ${probeCell("film-jump-mp4-close")} | ${probeCell("film-jump-mp4-close-abort-proof")} | ${probeCell("film-entry-route-and-target")} | ${probeCell("legacy-tour-removed")} | ${probeCell("home-film-posters")} |`;
   });
 
   const lines = [
@@ -737,8 +1089,8 @@ function markdownSummary(routeSource, expectedPages) {
     `Route source: ${routeSource}`,
     `Route count: ${expectedPages}; viewport sizes: 1366×768 and 390×844; engines: Chromium, Firefox, WebKit.`,
     "",
-    "| Engine | Page loads | HTTP 200 | Title | Visible content | No horizontal overflow | Hero WebM frame | Hero WebM abort proof | Assets checked/failed | Page errors | Console errors | App navigation | Guide replay | Locale round trip | Film jump | Keyboard film open | Inner film entry | Legacy tour absent | Home film posters |",
-    "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    "| Engine | Page loads | HTTP 200 | Title | Visible content | No horizontal overflow | Hero WebM frame | Hero WebM abort proof | Assets checked/failed | Page errors | Console errors | App navigation | Guide replay | Locale round trip | Dictionary cache key | Dictionary HTTP | Film jump | Keyboard film or fallback | Film player close | Film MP4 close abort proof | Inner film entry | Legacy tour absent | Home film posters |",
+    "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ...rows,
     "",
     `Result: ${failures.length === 0 ? "PASS" : `FAIL (${failures.length} issue(s))`}.`,
