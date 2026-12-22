@@ -276,7 +276,27 @@ for (const route of expectedRoutes) {
     const jumps = tagsWith(html, "a", "data-film-jump");
     assert.equal(jumps.length, 1, "Homepage has one film-library CTA");
     assert.equal(attribute(jumps[0].tag, "href"), "#films", "Homepage CTA jumps directly to the film library");
-    assert.equal(attribute(jumps[0].tag, "data-film-copy"), "sectionTitle", "Homepage CTA uses the shared translated title");
+    const homepageFilmHashLinks = tagsWith(html, "a", "href")
+      .filter((item) => attribute(item.tag, "href") === "#films");
+    assert.equal(homepageFilmHashLinks.length, 1, "Homepage has one unique fragment link to the film library");
+    const homepageIds = [...html.matchAll(/<[^>]+\bid\s*=\s*["']([^"']+)["'][^>]*>/gi)].map((match) => match[1]);
+    assert.equal(new Set(homepageIds).size, homepageIds.length, "Homepage element IDs are unique");
+    const filmTargets = tagsWith(html, "section", "id")
+      .filter((item) => attribute(item.tag, "id") === "films");
+    assert.equal(filmTargets.length, 1, "Film-library fragment target exists exactly once");
+    const jumpLabels = tagsWith(jumps[0].outer, "span", "data-film-copy");
+    assert.equal(jumpLabels.length, 1, "Homepage CTA has one translated title span");
+    assert.equal(attribute(jumpLabels[0].tag, "data-film-copy"), "sectionTitle",
+      "Homepage CTA child span uses the shared translated title key");
+    const jumpInner = jumps[0].outer.replace(/^<a\b[^>]*>/i, "").replace(/<\/a>\s*$/i, "").trim();
+    assert.equal(jumpLabels[0].outer.trim(), jumpInner, "Translated title is the CTA's direct and only child");
+    const jumpLabelText = jumpLabels[0].outer.replace(/<[^>]*>/g, "").trim();
+    assert.ok(jumpLabelText, "Homepage CTA translated title is non-empty");
+    assert.equal(jumpLabelText, filmStrings.messages.en.sectionTitle, "Homepage CTA starts with the English master title");
+    assert.doesNotMatch(jumpLabels[0].tag, /\bhidden\b|aria-hidden\s*=\s*["']true/i,
+      "Homepage CTA title span is visible and exposed");
+    assert.doesNotMatch(jumpLabels[0].tag, /style\s*=\s*["'][^"']*display\s*:\s*none/i,
+      "Homepage CTA title span is not hidden inline");
     assert.equal(hasAttribute(jumps[0].tag, "hidden"), false, "Homepage CTA is not hidden");
     assert.notEqual(attribute(jumps[0].tag, "aria-hidden"), "true", "Homepage CTA is exposed to assistive technology");
     assert.equal(tagsWith(html, "a", "data-film-entry").length, 0, "Homepage does not duplicate its entry");
