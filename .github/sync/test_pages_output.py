@@ -21,6 +21,7 @@ from pages_output import (
     OutputError,
     _ReferenceParser,
     _collect_asset_closure,
+    _extract_js_references,
     _is_publishable_resource_path,
     _validate_public_document,
     is_safe_relative_path,
@@ -137,6 +138,104 @@ class PublicPageTests(unittest.TestCase):
             )
             with self.assertRaises(OutputError):
                 _collect_asset_closure(site, tracked, {"index.html"})
+
+    def test_js_comment_refs(self) -> None:
+        text = '/* "assets/diagrams/diagram.css" */\n// "./comment-only.js"\nimport "./diagram.js";'
+        self.assertEqual(_extract_js_references(text, "assets/diagrams/mount.js"), ("./diagram.js",))
+
+    def test_import_gates(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            site = Path(temporary)
+            assets = site / "assets"
+            assets.mkdir()
+            (site / "404.html").write_text("<p>Not found</p>", encoding="utf-8")
+            index = site / "index.html"
+            index.write_text('<script src="assets/system.js"></script>', encoding="utf-8")
+            references = ("effects/fx.js", "ui/ui.js", "moments/moments.js")
+            (assets / "system.js").write_text(
+                "\n".join(f"new URL('{path}', HERE);" for path in references),
+                encoding="utf-8",
+            )
+            tracked = {"404.html", "index.html", "assets/system.js"}
+            self.assertEqual(_collect_asset_closure(site, tracked, {"index.html"}), {"assets/system.js"})
+
+            index.write_text(
+                '<script src="assets/system.js"></script>'
+                '<i data-fx></i><i data-ui></i><i data-moment></i>',
+                encoding="utf-8",
+            )
+            for reference in references:
+                path = "assets/" + reference
+                target = site.joinpath(*path.split("/"))
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("export default {};\n", encoding="utf-8")
+                tracked.add(path)
+            selected = _collect_asset_closure(site, tracked, {"index.html"})
+            self.assertEqual(selected, {"assets/system.js"} | {"assets/" + path for path in references})
+            with self.assertRaises(OutputError):
+                _collect_asset_closure(site, tracked - {"assets/effects/fx.js"}, {"index.html"})
+
+            ui_module = site / "assets" / "ui" / "ui.js"
+            ui_module.write_text(
+                "new URL('meta.json', base); new URL('fragment.html', base); new URL('fragment.css', base);\n",
+                encoding="utf-8",
+            )
+            index.write_text('<script src="assets/ui/ui.js"></script>', encoding="utf-8")
+            self.assertEqual(
+                _collect_asset_closure(site, tracked, {"index.html"}),
+                {"assets/ui/ui.js"},
+            )
+            index.write_text(
+                '<script src="assets/ui/ui.js"></script><div data-ui-load="calendar"></div>',
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(OutputError, "Active data-ui"):
+                _collect_asset_closure(site, tracked, {"index.html"})
+
+    def test_diagram_presets(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            site = Path(temporary)
+            diagrams = site / "assets" / "diagrams"
+            diagrams.mkdir(parents=True)
+            (site / "404.html").write_text("<p>Not found</p>", encoding="utf-8")
+            index = site / "index.html"
+            index.write_text(
+                '<script src="assets/diagrams/diagram.js"></script>'
+                '<div data-diagram><script type="application/json">{}</script></div>',
+                encoding="utf-8",
+            )
+            (diagrams / "diagram.js").write_text("new URL('presets.json', HERE);\n", encoding="utf-8")
+            tracked = {"404.html", "index.html", "assets/diagrams/diagram.js"}
+            self.assertEqual(
+                _collect_asset_closure(site, tracked, {"index.html"}),
+                {"assets/diagrams/diagram.js"},
+            )
+            index.write_text(
+                '<script src="assets/diagrams/diagram.js"></script><div data-diagram="named"></div>',
+                encoding="utf-8",
+            )
+            with self.assertRaises(OutputError):
+                _collect_asset_closure(site, tracked, {"index.html"})
+            (diagrams / "presets.json").write_text('{"presets":{}}', encoding="utf-8")
+            tracked.add("assets/diagrams/presets.json")
+            self.assertEqual(
+                _collect_asset_closure(site, tracked, {"index.html"}),
+                {"assets/diagrams/diagram.js", "assets/diagrams/presets.json"},
+            )
+
+    def test_learning_labels(self) -> None:
+        cases = (
+            ("app-ui/learning-data.mjs", 'const names = ["manifest.json", "samples.json"];'),
+            ("app-ui/learning-data-model.mjs", 'const names = ["manifest.json", "samples.json", "session-01.json", "operation-log.json", "imported-manifest.json"];'),
+        )
+        for parent, code in cases:
+            self.assertEqual(_extract_js_references(code, parent), ())
+        for parent, expression, expected in (
+            ("app-ui/learning-data.mjs", 'fetch("manifest.json")', "manifest.json"),
+            ("app-ui/learning-data.mjs", 'import("samples.json")', "samples.json"),
+            ("app-ui/learning-data-model.mjs", 'new URL("session-01.json", import.meta.url)', "session-01.json"),
+        ):
+            self.assertEqual(_extract_js_references(expression, parent), (expected,))
 
     def test_release_root_generated_references_are_scoped_to_release_module(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

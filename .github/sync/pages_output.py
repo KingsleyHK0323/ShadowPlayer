@@ -123,6 +123,13 @@ JS_RESOURCE_RE = re.compile(
     r")(?:\?[^'\"]*)?)(?P=quote)",
     re.IGNORECASE,
 )
+JS_LOAD_EXPRESSION_RE = re.compile(
+    r"(?:\b(?:fetch\w*|import|load\w*|read\w*|open\w*)\s*\(\s*|"
+    r"\bimport\s+(?:[^;]*?\sfrom\s+)?|"
+    r"\bexport\s+[^;]*?\sfrom\s+|"
+    r"\bnew\s+(?:URL|Request)\s*\(\s*)\Z",
+    re.IGNORECASE,
+)
 CSS_URL_RE = re.compile(r"url\(\s*(?:\"([^\"]+)\"|'([^']+)'|([^)'\"]+))\s*\)", re.I)
 CSS_IMPORT_RE = re.compile(r"@import\s+(?:url\(\s*)?['\"]([^'\"]+)['\"]", re.I)
 SECRET_RE = re.compile(
@@ -152,6 +159,19 @@ RELEASE_GENERATED_ROOT_REFERENCES = frozenset(
         "docs/sbom.cdx.json",
     }
 )
+OPTIONAL_JS_REFERENCE_FEATURES = {
+    ("assets/system.js", "effects/fx.js"): "effects",
+    ("assets/system.js", "ui/ui.js"): "ui",
+    ("assets/system.js", "moments/moments.js"): "moments",
+    ("assets/diagrams/diagram.js", "presets.json"): "diagram-presets",
+}
+OPTIONAL_UI_DYNAMIC_REFERENCES = frozenset({"meta.json", "fragment.html", "fragment.css"})
+LEARNING_DATA_LABEL_REFERENCES = {
+    "app-ui/learning-data.mjs": frozenset({"manifest.json", "samples.json"}),
+    "app-ui/learning-data-model.mjs": frozenset(
+        {"manifest.json", "samples.json", "session-01.json", "operation-log.json", "imported-manifest.json"}
+    ),
+}
 
 
 class OutputError(ValueError):
@@ -328,11 +348,27 @@ class _ReferenceParser(html.parser.HTMLParser):
         self.inline_css: list[str] = []
         self.inline_js: list[str] = []
         self.canonicals: list[str] = []
+        self.optional_features: set[str] = set()
         self._capture: str | None = None
+        self._open_elements: list[dict[str, object]] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         values = {key.casefold(): value or "" for key, value in attrs}
         tag_name = tag.casefold()
+        if "data-fx" in values or "data-glow" in values:
+            self.optional_features.add("effects")
+        if "data-moment" in values:
+            self.optional_features.add("moments")
+        if "data-ui" in values or "data-ui-load" in values:
+            self.optional_features.add("ui")
+        if self._open_elements:
+            parent = self._open_elements[-1]
+            if (
+                parent.get("data_diagram")
+                and tag_name == "script"
+                and values.get("type", "").casefold() == "application/json"
+            ):
+                parent["inline_json"] = True
         if tag_name == "link":
             rel = set(values.get("rel", "").casefold().split())
             href = values.get("href", "")
@@ -364,10 +400,38 @@ class _ReferenceParser(html.parser.HTMLParser):
             self._capture = "script"
         elif tag_name == "style":
             self._capture = "style"
+        if tag_name not in {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}:
+            self._open_elements.append(
+                {
+                    "tag": tag_name,
+                    "data_diagram": "data-diagram" in values,
+                    "diagram_value": values.get("data-diagram", ""),
+                    "inline_json": False,
+                }
+            )
 
     def handle_endtag(self, tag: str) -> None:
-        if tag.casefold() in {"script", "style"}:
+        tag_name = tag.casefold()
+        if tag_name in {"script", "style"}:
             self._capture = None
+        for index in range(len(self._open_elements) - 1, -1, -1):
+            if self._open_elements[index]["tag"] == tag_name:
+                self._finish_elements(index)
+                break
+
+    def _finish_elements(self, start: int) -> None:
+        completed = self._open_elements[start:]
+        del self._open_elements[start:]
+        for element in completed:
+            if not element.get("data_diagram"):
+                continue
+            value = str(element.get("diagram_value", "")).strip()
+            if value and not value.startswith("{") and not element.get("inline_json"):
+                self.optional_features.add("diagram-presets")
+
+    def close(self) -> None:
+        super().close()
+        self._finish_elements(0)
 
     def handle_data(self, data: str) -> None:
         if self._capture == "script":
@@ -382,8 +446,82 @@ def _extract_css_references(text: str) -> tuple[str, ...]:
     return tuple(value.strip().strip("\"'") for value in found if value.strip())
 
 
-def _extract_js_references(text: str) -> tuple[str, ...]:
-    return tuple(match.group("path") for match in JS_RESOURCE_RE.finditer(text))
+def _strip_js_comments(text: str) -> str:
+    """Mask JavaScript comments while preserving quoted literals."""
+    output: list[str] = []
+    index = 0
+    quote: str | None = None
+    while index < len(text):
+        character = text[index]
+        if quote is not None:
+            output.append(character)
+            if character == "\\" and index + 1 < len(text):
+                output.append(text[index + 1])
+                index += 2
+                continue
+            if character == quote:
+                quote = None
+            index += 1
+            continue
+        if character in {"'", '"', chr(96)}:
+            quote = character
+            output.append(character)
+            index += 1
+            continue
+        if text.startswith("//", index):
+            output.extend((" ", " "))
+            index += 2
+            while index < len(text) and text[index] not in "\r\n":
+                output.append(" ")
+                index += 1
+            continue
+        if text.startswith("/*", index):
+            output.extend((" ", " "))
+            index += 2
+            while index < len(text):
+                if text.startswith("*/", index):
+                    output.extend((" ", " "))
+                    index += 2
+                    break
+                output.append(text[index] if text[index] in "\r\n" else " ")
+                index += 1
+            continue
+        output.append(character)
+        index += 1
+    return "".join(output)
+
+
+def _extract_js_references(text: str, parent_path: str = "") -> tuple[str, ...]:
+    uncommented = _strip_js_comments(text)
+    label_references = LEARNING_DATA_LABEL_REFERENCES.get(parent_path, frozenset())
+    found: list[str] = []
+    for match in JS_RESOURCE_RE.finditer(uncommented):
+        path = match.group("path")
+        if urlsplit(path).path in label_references:
+            prefix = uncommented[: match.start()]
+            if not JS_LOAD_EXPRESSION_RE.search(prefix):
+                continue
+        found.append(path)
+    return tuple(found)
+
+
+def _site_optional_features(site: Path, tracked: set[str], page_paths: Iterable[str]) -> frozenset[str]:
+    candidates = {path for path in page_paths if PurePosixPath(path).suffix.casefold() in {".html", ".htm"}}
+    public_html = ROOT_PAGES | APP_UI_PAGES | FEATURE_PAGES | {"404.html", "installed-files.html"}
+    candidates.update(tracked.intersection(public_html))
+    candidates.add("404.html")
+    features: set[str] = set()
+    for parent in sorted(candidates):
+        raw = _read_regular_file(_site_file(site, parent), MAX_FILE_BYTES)
+        try:
+            text = raw.decode("utf-8-sig", errors="strict")
+        except UnicodeDecodeError as exc:
+            raise OutputError(f"Public HTML is not UTF-8: {parent}") from exc
+        parser = _ReferenceParser()
+        parser.feed(text)
+        parser.close()
+        features.update(parser.optional_features)
+    return frozenset(features)
 
 
 def resolve_local_reference(parent_path: str, reference: str) -> str | None:
@@ -770,7 +908,9 @@ def _collect_asset_closure(
     allowed_video_paths: Iterable[str] = (),
 ) -> set[str]:
     selected: set[str] = set()
-    queue: list[str] = list(page_paths) + ["404.html"]
+    page_sequence = tuple(page_paths)
+    optional_features = _site_optional_features(site, tracked, page_sequence)
+    queue: list[str] = list(page_sequence) + ["404.html"]
     videos = set(allowed_video_paths)
     visited: set[str] = set()
     while queue:
@@ -795,17 +935,26 @@ def _collect_asset_closure(
             for block in parser.inline_css:
                 references.extend(_extract_css_references(block))
             for block in parser.inline_js:
-                references.extend(_extract_js_references(block))
+                references.extend(_extract_js_references(block, parent))
         elif suffix == ".css":
             references.extend(_extract_css_references(text))
         elif suffix in {".js", ".mjs"}:
-            references.extend(_extract_js_references(text))
+            references.extend(_extract_js_references(text, parent))
         else:
             continue
         for reference in references:
             if reference.strip().casefold().startswith("data:"):
                 continue
             candidate_path = urlsplit(reference.strip()).path
+            optional_feature = OPTIONAL_JS_REFERENCE_FEATURES.get((parent, unquote(candidate_path)))
+            if optional_feature and optional_feature not in optional_features:
+                continue
+            if parent == "assets/ui/ui.js" and unquote(candidate_path) in OPTIONAL_UI_DYNAMIC_REFERENCES:
+                if "ui" in optional_features:
+                    raise OutputError(
+                        "Active data-ui fragment resources are not safely resolvable"
+                    )
+                continue
             if parent == "assets/releases.mjs" and unquote(candidate_path) in RELEASE_GENERATED_ROOT_REFERENCES:
                 continue
             if PurePosixPath(unquote(candidate_path)).suffix.casefold() not in MEDIA_REFERENCE_SUFFIXES:
