@@ -1908,11 +1908,214 @@ class ScopeTests(unittest.TestCase):
         self.api.render.return_value.crop.assert_called_once_with((10, 20, 310, 320))
         self.api.render.return_value.close.assert_called_once()
 
-    def test_monitor_snapshot_rejects_out_of_bounds_crop_and_closes_frame(self):
+    def test_monitor_snapshot_rejects_out_of_bounds_crop_before_capture(self):
         with self.assertRaisesRegex(ValueError, "outside"):
             monitor_snapshot(self.api, self.target, (-1, 0, 20, 20))
+        self.api.render.assert_not_called()
         self.api.render.return_value.crop.assert_not_called()
-        self.api.render.return_value.close.assert_called_once()
+        self.api.render.return_value.close.assert_not_called()
+
+    def test_monitor_snapshot_rejects_bool_and_invalid_falsey_rectangles_before_capture(self):
+        invalid_rectangles = (
+            False, 0, "", (),
+            (False, 0, self.target.size[0], self.target.size[1]),
+            (0, 0, True, self.target.size[1]),
+            (0, 0, self.target.size[0], float(self.target.size[1])),
+        )
+        for rect in invalid_rectangles:
+            with self.subTest(rect=rect):
+                api = Mock()
+                api.identify.return_value = self.target
+                api.render.return_value.size = self.target.size
+                with self.assertRaises(ValueError):
+                    monitor_snapshot(api, self.target, rect)
+                api.render.assert_not_called()
+
+    def test_monitor_snapshot_preserves_none_full_client_and_mutable_full_rect(self):
+        for rect in (None, (0, 0, *self.target.size), [0, 0, *self.target.size]):
+            with self.subTest(rect=rect):
+                api = Mock()
+                api.identify.return_value = self.target
+                api.render.return_value.size = self.target.size
+                result = monitor_snapshot(api, self.target, rect)
+                self.assertIs(result, api.render.return_value)
+                api.render.assert_called_once_with(self.target.handle, self.target.size)
+                api.render.return_value.crop.assert_not_called()
+
+    def test_masked_capture_rejects_invalid_falsey_and_oversized_masks_before_capture(self):
+        invalid_masks = (
+            None, False, 0, "", b"",
+            ((False, 0, 1, 1),),
+            ((0, 0.0, 1, 1),),
+            ((0, 0, 801, 1),),
+            ((290, 0, 301, 1),),
+            ((0, 0, 1, 1),) * 65,
+        )
+        for masks in invalid_masks:
+            with self.subTest(masks=masks):
+                api = Mock()
+                api.identify.return_value = self.target
+                api.render.return_value.size = self.target.size
+                with self.assertRaises(ValueError):
+                    scope_module.capture_masked_monitor_snapshot(
+                        api, self.target, (10, 20, 310, 320), masks,
+                    )
+                api.render.assert_not_called()
+
+    def test_masked_capture_accepts_empty_tuple_and_list_without_masking(self):
+        for masks in ((), []):
+            with self.subTest(masks=masks):
+                api = Mock()
+                api.identify.return_value = self.target
+                api.render.return_value.size = self.target.size
+                cropped = api.render.return_value.crop.return_value
+                result = scope_module.capture_masked_monitor_snapshot(
+                    api, self.target, (10, 20, 310, 320), masks,
+                )
+                self.assertIs(result, cropped)
+                api.render.return_value.crop.assert_called_once_with((10, 20, 310, 320))
+
+    @unittest.skipIf(Image is None, "Image checks require Pillow")
+    def test_masked_capture_freezes_mutable_crop_and_masks_before_renderer_or_callback(self):
+        for mutation_point in ("render", "on_captured"):
+            with self.subTest(mutation_point=mutation_point):
+                topology = (MonitorGeometry(1, (0, 0, 800, 450), True),)
+                geometry = make_window_geometry(
+                    client_size=(8, 6), client_origin=(0, 0), client_end=(8, 6),
+                    dpi=96, monitor_handle=1, monitor_bounds=(0, 0, 800, 450),
+                    topology=topology,
+                )
+                target = replace(self.target, size=(8, 6), geometry=geometry)
+                source = Image.new("RGB", target.size)
+                for y in range(source.height):
+                    for x in range(source.width):
+                        source.putpixel((x, y), (x * 20, y * 30, 77))
+                source_rect = [1, 1, 7, 5]
+                masks = [[2, 1, 4, 3]]
+
+                def mutate_inputs():
+                    source_rect[:] = [0, 0, 8, 6]
+                    masks.clear()
+
+                api = Mock()
+                api.identify.return_value = target
+
+                def render(_handle, _size):
+                    if mutation_point == "render":
+                        mutate_inputs()
+                    return source.copy()
+
+                api.render.side_effect = render
+
+                def on_captured():
+                    if mutation_point == "on_captured":
+                        mutate_inputs()
+
+                result = scope_module.capture_masked_monitor_snapshot(
+                    api, target, source_rect, masks, on_captured=on_captured,
+                )
+                try:
+                    self.assertEqual(source_rect, [0, 0, 8, 6])
+                    self.assertEqual(masks, [])
+                    self.assertEqual(result.size, (6, 4))
+                    self.assertEqual(result.getpixel((0, 0)), source.getpixel((1, 1)))
+                    self.assertEqual(result.getpixel((2, 1)), (0, 0, 0))
+                    self.assertEqual(result.getpixel((3, 2)), (0, 0, 0))
+                finally:
+                    result.close()
+                    source.close()
+
+    @unittest.skipIf(Image is None, "Image checks require Pillow")
+    def test_authorized_snapshot_freezes_crop_and_inner_masks_before_authorization_apis(self):
+        for mutation_point in ("foreground_pid", "identify"):
+            with self.subTest(mutation_point=mutation_point):
+                target = self.target
+                source = Image.new("RGB", target.size, (40, 60, 80))
+                source_rect = [1, 1, 7, 5]
+                masks = ([2, 1, 4, 3],)
+                changed = [False]
+
+                def mutate_inputs_once():
+                    if not changed[0]:
+                        changed[0] = True
+                        source_rect.clear()
+                        masks[0].clear()
+
+                api = Mock()
+                api.render.side_effect = lambda _handle, _size: source.copy()
+                if mutation_point == "foreground_pid":
+                    api.identify.return_value = target
+
+                    def foreground_pid():
+                        mutate_inputs_once()
+                        return 41
+
+                    api.foreground_pid.side_effect = foreground_pid
+                else:
+                    api.foreground_pid.return_value = 41
+
+                    def identify(_handle):
+                        mutate_inputs_once()
+                        return target
+
+                    api.identify.side_effect = identify
+
+                result = scope_module.authorized_monitor_snapshot(
+                    api, target, source_rect, masks, 41,
+                )
+                try:
+                    self.assertTrue(changed[0])
+                    self.assertEqual(source_rect, [])
+                    self.assertEqual(masks[0], [])
+                    self.assertEqual(result.size, (6, 4))
+                    self.assertEqual(result.getpixel((0, 0)), (40, 60, 80))
+                    self.assertEqual(result.getpixel((2, 1)), (0, 0, 0))
+                finally:
+                    result.close()
+                    source.close()
+
+    def test_authorized_snapshot_missing_target_keeps_permission_error_without_api_access(self):
+        with self.assertRaises(PermissionError):
+            scope_module.authorized_monitor_snapshot(
+                self.api, None, (0, 0, 10, 10), (), 41,
+            )
+        self.api.foreground_pid.assert_not_called()
+        self.api.identify.assert_not_called()
+        self.api.render.assert_not_called()
+
+    def test_snapshot_releases_frame_when_callback_or_crop_fails(self):
+        api = Mock()
+        api.identify.return_value = self.target
+        api.render.return_value.size = self.target.size
+
+        def fail_callback():
+            raise RuntimeError("synthetic capture callback failure")
+
+        with self.assertRaisesRegex(RuntimeError, "callback"):
+            monitor_snapshot(api, self.target, (10, 20, 310, 320), on_captured=fail_callback)
+        api.render.return_value.close.assert_called_once()
+        api.render.return_value.crop.assert_not_called()
+
+        api = Mock()
+        api.identify.return_value = self.target
+        api.render.return_value.size = self.target.size
+        api.render.return_value.crop.side_effect = OSError("synthetic crop failure")
+        with self.assertRaisesRegex(OSError, "crop"):
+            monitor_snapshot(api, self.target, (10, 20, 310, 320))
+        api.render.return_value.close.assert_called_once()
+
+    def test_mask_application_failure_closes_the_cropped_capture(self):
+        api = Mock()
+        api.identify.return_value = self.target
+        api.render.return_value.size = self.target.size
+        cropped = api.render.return_value.crop.return_value
+        with patch.object(scope_module, "apply_exclusion_masks", side_effect=ValueError("synthetic mask failure")):
+            with self.assertRaisesRegex(ValueError, "mask"):
+                scope_module.capture_masked_monitor_snapshot(
+                    api, self.target, (10, 20, 310, 320), ((1, 1, 2, 2),),
+                )
+        api.render.return_value.close.assert_called_once()
+        cropped.close.assert_called_once()
 
     def test_focus_loss_is_fail_closed(self):
         self.assertFalse(focus_was_lost(12, 12))

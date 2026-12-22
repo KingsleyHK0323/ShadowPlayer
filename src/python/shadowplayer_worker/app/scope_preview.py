@@ -1775,6 +1775,41 @@ def fixed_crop(frame, origin):
     return frame.crop((x, y, x + crop_width, y + crop_height))
 
 
+def _validate_mask_image_size(width, height):
+    """Keep the established local mask dimensions and pixel-count limit."""
+    if (type(width) is not int or type(height) is not int
+            or width <= 0 or height <= 0 or width > 8192 or height > 8192
+            or width * height > 16_000_000):
+        raise ValueError("The selected image exceeds safe dimensions")
+
+
+def _validated_exclusion_masks(masks, width, height):
+    """Validate and freeze half-open mask rectangles for one retained image."""
+    if type(masks) not in (tuple, list) or len(masks) > 64:
+        raise ValueError("The exclusion mask list is invalid")
+    try:
+        candidates = tuple(masks)
+    except Exception:
+        raise ValueError("The exclusion mask list is invalid") from None
+    if len(candidates) > 64:
+        raise ValueError("The exclusion mask list is invalid")
+    validated = []
+    for candidate in candidates:
+        if type(candidate) not in (tuple, list) or len(candidate) != 4:
+            raise ValueError("An exclusion mask has invalid bounds")
+        try:
+            rect = tuple(candidate)
+        except Exception:
+            raise ValueError("An exclusion mask has invalid bounds") from None
+        if len(rect) != 4 or any(type(value) is not int for value in rect):
+            raise ValueError("An exclusion mask has invalid bounds")
+        left, top, right, bottom = rect
+        if not (0 <= left < right <= width and 0 <= top < bottom <= height):
+            raise ValueError("An exclusion mask is outside the selected image")
+        validated.append((left, top, right, bottom))
+    return tuple(validated)
+
+
 def apply_exclusion_masks(frame, masks):
     """Return a copied frame with every selected exclusion rectangle blacked out."""
     from PIL import Image, ImageDraw
@@ -1782,27 +1817,14 @@ def apply_exclusion_masks(frame, masks):
     if not isinstance(frame, Image.Image):
         raise ValueError("A retained local image is required")
     width, height = frame.size
-    if (width <= 0 or height <= 0 or width > 8192 or height > 8192
-            or width * height > 16_000_000):
-        raise ValueError("The selected image exceeds safe dimensions")
-    if not isinstance(masks, (tuple, list)) or len(masks) > 64:
-        raise ValueError("The exclusion mask list is invalid")
-    validated = []
-    for rect in masks:
-        if (not isinstance(rect, (tuple, list)) or len(rect) != 4
-                or any(type(value) is not int for value in rect)):
-            raise ValueError("An exclusion mask has invalid bounds")
-        left, top, right, bottom = rect
-        if not (0 <= left < right <= width and 0 <= top < bottom <= height):
-            raise ValueError("An exclusion mask is outside the selected image")
-        validated.append((left, top, right, bottom))
+    _validate_mask_image_size(width, height)
+    validated = _validated_exclusion_masks(masks, width, height)
     masked = frame.convert("RGBA" if "A" in frame.getbands() else "RGB")
     draw = ImageDraw.Draw(masked)
     for left, top, right, bottom in validated:
         fill = (0, 0, 0, 255) if masked.mode == "RGBA" else (0, 0, 0)
         draw.rectangle((left, top, right - 1, bottom - 1), fill=fill)
     return masked
-
 
 def _format_visible_change_percentage(changed_pixels, visible_pixels):
     """Format a pixel-count ratio without rounding nonzero changes to zero or all pixels."""
@@ -3859,20 +3881,38 @@ def snapshot(api, target, *, on_captured=None):
     return frame
 
 
+def _validated_monitor_source_rect(target, source_rect):
+    """Freeze a client size and half-open crop before any capture begins."""
+    size = getattr(target, "size", None)
+    if (type(size) is not tuple or len(size) != 2
+            or any(type(value) is not int or value <= 0 for value in size)
+            or size[0] * size[1] > 16_777_216):
+        raise ValueError("The authorized client size is invalid")
+    width, height = size
+    if source_rect is None:
+        return None, size
+    if type(source_rect) not in (tuple, list) or len(source_rect) != 4:
+        raise ValueError("Invalid selected-window crop")
+    try:
+        rect = tuple(source_rect)
+    except Exception:
+        raise ValueError("Invalid selected-window crop") from None
+    if len(rect) != 4 or any(type(value) is not int for value in rect):
+        raise ValueError("Invalid selected-window crop")
+    left, top, right, bottom = rect
+    if not (0 <= left < right <= width and 0 <= top < bottom <= height):
+        raise ValueError("Selected-window crop is outside the authorized client area")
+    return rect, size
+
+
 def monitor_snapshot(api, target, source_rect=None, *, on_captured=None):
     """Capture only the authorized window, optionally retaining its authorized crop."""
+    rect, size = _validated_monitor_source_rect(target, source_rect)
     frame = snapshot(api, target, on_captured=on_captured)
-    if source_rect is None or source_rect == (0, 0, *target.size):
+    if rect is None or rect == (0, 0, *size):
         return frame
     try:
-        if (not isinstance(source_rect, (tuple, list)) or len(source_rect) != 4
-                or any(type(value) is not int for value in source_rect)):
-            raise ValueError("Invalid selected-window crop")
-        left, top, right, bottom = source_rect
-        width, height = target.size
-        if not (0 <= left < right <= width and 0 <= top < bottom <= height):
-            raise ValueError("Selected-window crop is outside the authorized client area")
-        cropped = frame.crop(tuple(source_rect))
+        cropped = frame.crop(rect)
     except Exception:
         frame.close()
         raise
@@ -3881,15 +3921,19 @@ def monitor_snapshot(api, target, source_rect=None, *, on_captured=None):
 
 
 def capture_masked_monitor_snapshot(api, target, source_rect, masks, *, on_captured=None):
-    """Capture one authorized region and apply the bound masks before queueing it."""
-    captured = monitor_snapshot(api, target, source_rect, on_captured=on_captured)
-    if not masks:
+    """Capture one authorized region after freezing its crop and exclusion masks."""
+    rect, size = _validated_monitor_source_rect(target, source_rect)
+    width, height = size if rect is None else (rect[2] - rect[0], rect[3] - rect[1])
+    validated_masks = _validated_exclusion_masks(masks, width, height)
+    if validated_masks:
+        _validate_mask_image_size(width, height)
+    captured = monitor_snapshot(api, target, rect, on_captured=on_captured)
+    if not validated_masks:
         return captured
     try:
-        return apply_exclusion_masks(captured, masks)
+        return apply_exclusion_masks(captured, validated_masks)
     finally:
         captured.close()
-
 
 def narrow_retained_scope_frame(frame, source_rect, masks, selected_rect):
     """Crop only a strict half-open child and clip inherited exclusions to it."""
@@ -4168,10 +4212,18 @@ def _source_callback_is_current(source_is_current, api, target, source_label, ap
 def authorized_monitor_snapshot(api, target, source_rect, masks, application_pid=None,
                                 *, on_captured=None):
     """Capture only while foreground and target identity checks succeed before and after."""
-    if target is None or not foreground_scope_is_current(api, target, application_pid):
+    if target is None:
+        raise PermissionError("Foreground or selected-window authorization could not be verified")
+    rect, size = _validated_monitor_source_rect(target, source_rect)
+    mask_width, mask_height = (size if rect is None else
+                               (rect[2] - rect[0], rect[3] - rect[1]))
+    validated_masks = _validated_exclusion_masks(masks, mask_width, mask_height)
+    if validated_masks:
+        _validate_mask_image_size(mask_width, mask_height)
+    if not foreground_scope_is_current(api, target, application_pid):
         raise PermissionError("Foreground or selected-window authorization could not be verified")
     image = capture_masked_monitor_snapshot(
-        api, target, source_rect, masks, on_captured=on_captured,
+        api, target, rect, validated_masks, on_captured=on_captured,
     )
     try:
         if not foreground_scope_is_current(api, target, application_pid):

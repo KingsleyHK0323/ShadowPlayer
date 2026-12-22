@@ -936,6 +936,223 @@ def _remember_failure(result: dict, failure: _CheckFailure) -> None:
         result["failure"] = failure
 
 
+def _verify_native_practice_capture(tk, scope_preview, practice_host, practice_target) -> None:
+    import secrets
+    import subprocess
+
+    stage = "NATIVE_CAPTURE"
+    host = None
+    overlay = None
+    images = []
+    stop_requested = False
+    process_exited = False
+
+    def own(image):
+        images.append(image)
+        return image
+
+    try:
+        _check(__name__ == "__main__", stage, "DIRECT_HOSTED_INVOCATION_REQUIRED")
+        api = scope_preview.Windows()
+        try:
+            host = practice_host.PracticeHost.launch(
+                secrets.token_hex(16), "dry", 0, api=api,
+            )
+        except Exception as error:
+            raise _CheckFailure(
+                stage, "PRACTICE_CHILD_LAUNCH_FAILED",
+                _last_traceback_line(error.__traceback__),
+            ) from None
+
+        handle, pid = host.hwnd, host.pid
+        _check(type(handle) is int and handle > 0,
+               stage, "PRACTICE_WINDOW_HANDLE_INVALID")
+        _check(type(pid) is int and pid > 0 and pid != os.getpid(),
+               stage, "PRACTICE_CHILD_IDENTITY_INVALID")
+        target = api.identify(handle)
+        _check(
+            target is not None
+            and target.handle == handle
+            and target.pid == pid
+            and target.title == practice_host.PRACTICE_WINDOW_TITLE
+            and target.kind == practice_host.PRACTICE_WINDOW_CLASS
+            and target.size == practice_host.PRACTICE_CLIENT_SIZE,
+            stage, "PRACTICE_WINDOW_IDENTITY_INVALID",
+        )
+        geometry = target.geometry
+        _check(geometry is not None
+               and geometry.client_size == target.size
+               and type(geometry.client_origin) is tuple
+               and type(geometry.client_end) is tuple
+               and type(geometry.monitor_bounds) is tuple,
+               stage, "PRACTICE_WINDOW_GEOMETRY_INVALID")
+        left, top = geometry.client_origin
+        right, bottom = geometry.client_end
+        monitor_left, monitor_top, monitor_right, monitor_bottom = geometry.monitor_bounds
+        _check(
+            all(type(value) is int for value in (
+                left, top, right, bottom,
+                monitor_left, monitor_top, monitor_right, monitor_bottom,
+            ))
+            and left < right and top < bottom
+            and monitor_left <= left and monitor_top <= top
+            and right <= monitor_right and bottom <= monitor_bottom,
+            stage, "PRACTICE_WINDOW_OUTSIDE_MONITOR",
+        )
+        _check(
+            scope_preview.target_identity_matches(api, target, api.identify(handle)) is True,
+            stage, "PRACTICE_WINDOW_IDENTITY_CHANGED",
+        )
+
+        width, height = target.size
+        source_rect = (4, 2, width - 4, height - 2)
+        crop_width = source_rect[2] - source_rect[0]
+        crop_height = source_rect[3] - source_rect[1]
+        initial_state = practice_target._initial_state("dry", 0)
+        expected_frame = own(practice_target.render_practice_frame(initial_state))
+        expected = own(expected_frame.crop(source_rect))
+        _check(
+            expected_frame.size == target.size
+            and expected_frame.mode == "RGB"
+            and expected.size == (crop_width, crop_height)
+            and expected.getpixel((initial_state.signal_x - source_rect[0], 18 - source_rect[1]))
+            == practice_target.BALL_COLOR
+            and expected.getpixel((initial_state.paddle_center_x - source_rect[0], 273 - source_rect[1]))
+            == practice_target.PADDLE_COLOR,
+            stage, "PRACTICE_REFERENCE_INVALID",
+        )
+        reference = own(scope_preview.capture_masked_monitor_snapshot(
+            api, target, source_rect, (),
+        ))
+        _check(
+            reference.size == (crop_width, crop_height)
+            and reference.mode == "RGB"
+            and reference.tobytes() == expected.tobytes()
+            and reference.getpixel((25, 1)) == practice_target.BACKGROUND_COLOR
+            and reference.getextrema() != ((0, 0), (0, 0), (0, 0)),
+            stage, "PRACTICE_BASELINE_CAPTURE_MISMATCH",
+        )
+
+        mask = (0, 0, 24, 24)
+        overlay_color = "#f00dc9"
+        with scope_preview.thread_dpi_awareness_context(
+                api.SetThreadDpiAwarenessContext) as dpi_active:
+            _check(dpi_active is True, stage, "OVERLAY_DPI_CONTEXT_UNAVAILABLE")
+            overlay = tk.Tk()
+            overlay.withdraw()
+            overlay.overrideredirect(True)
+            overlay.attributes("-topmost", True)
+            overlay.configure(
+                background=overlay_color, borderwidth=0, highlightthickness=0,
+            )
+            overlay.geometry(f"{width}x{height}{left:+d}{top:+d}")
+            overlay.deiconify()
+            overlay.lift()
+            overlay.update_idletasks()
+            overlay.update()
+            overlay_bounds = (
+                overlay.winfo_rootx(), overlay.winfo_rooty(),
+                overlay.winfo_rootx() + overlay.winfo_width(),
+                overlay.winfo_rooty() + overlay.winfo_height(),
+            )
+            overlay_rgb = tuple(value >> 8 for value in overlay.winfo_rgb(
+                overlay.cget("background"),
+            ))
+            _check(
+                overlay.winfo_viewable() == 1
+                and overlay.winfo_ismapped() == 1
+                and bool(overlay.attributes("-topmost"))
+                and overlay_bounds == geometry.client_origin + geometry.client_end,
+                stage, "OVERLAY_GEOMETRY_NOT_VERIFIED",
+            )
+            _check(
+                overlay_rgb == (0xF0, 0x0D, 0xC9),
+                stage, "OVERLAY_COLOR_NOT_VERIFIED",
+            )
+            covered = own(scope_preview.capture_masked_monitor_snapshot(
+                api, target, source_rect, (mask,),
+            ))
+
+        mask_probe = own(covered.crop(mask))
+        reference_top = own(reference.crop((24, 0, crop_width, 24)))
+        covered_top = own(covered.crop((24, 0, crop_width, 24)))
+        reference_lower = own(reference.crop((0, 24, crop_width, crop_height)))
+        covered_lower = own(covered.crop((0, 24, crop_width, crop_height)))
+        _check(
+            mask_probe.getextrema() == ((0, 0), (0, 0), (0, 0)),
+            stage, "EXCLUSION_MASK_NOT_BLACK",
+        )
+        _check(
+            covered_top.tobytes() == reference_top.tobytes()
+            and covered_lower.tobytes() == reference_lower.tobytes()
+            and covered.getpixel((25, 1)) == practice_target.BACKGROUND_COLOR,
+            stage, "COVERED_CAPTURE_OR_VISIBLE_PIXELS_CHANGED",
+        )
+
+        overlay.destroy()
+        overlay = None
+        host.stop()
+        stop_requested = True
+        process = host._process
+        _check(process is not None, stage, "PRACTICE_PROCESS_MISSING")
+        try:
+            process.wait(timeout=2.0)
+            process_exited = True
+        except subprocess.TimeoutExpired:
+            raise _CheckFailure(stage, "PRACTICE_STOP_TIMEOUT", sys._getframe().f_lineno) from None
+        _check(api.identify(handle) is None, stage, "STOPPED_PRACTICE_WINDOW_STILL_VALID")
+        stale_rejected = False
+        stale_capture = None
+        try:
+            stale_capture = scope_preview.capture_masked_monitor_snapshot(
+                api, target, source_rect, (),
+            )
+        except ValueError:
+            stale_rejected = True
+        else:
+            if stale_capture is not None:
+                own(stale_capture)
+        _check(stale_rejected is True, stage, "STOPPED_PRACTICE_CAPTURE_ACCEPTED")
+    except _CheckFailure:
+        raise
+    except Exception as error:
+        raise _CheckFailure(
+            stage, "NATIVE_PRACTICE_CAPTURE_FAILED",
+            _last_traceback_line(error.__traceback__),
+        ) from None
+    finally:
+        cleanup_failed = False
+        if overlay is not None:
+            try:
+                overlay.destroy()
+            except Exception:
+                cleanup_failed = True
+        if host is not None:
+            if not stop_requested:
+                try:
+                    host.stop()
+                    stop_requested = True
+                except Exception:
+                    cleanup_failed = True
+            process = getattr(host, "_process", None)
+            if process is not None and not process_exited:
+                try:
+                    process.wait(timeout=2.0)
+                    process_exited = True
+                except Exception:
+                    cleanup_failed = True
+        for image in images:
+            try:
+                image.close()
+            except Exception:
+                cleanup_failed = True
+        if cleanup_failed:
+            raise _CheckFailure(
+                "NATIVE_CLEANUP", "NATIVE_RESOURCE_CLEANUP_FAILED",
+                sys._getframe().f_lineno,
+            )
+
+
 def _run_ui(runner_temp: Path, source_root: Path) -> int:
     source_python = source_root / "src" / "python"
     entry = source_python / "shadowplayer_worker" / "app" / "scope_preview.py"
@@ -950,8 +1167,11 @@ def _run_ui(runner_temp: Path, source_root: Path) -> int:
         from shadowplayer_worker.devices import input_devices, window_action_win32
         from shadowplayer_worker.privacy import privacy_notice
         from shadowplayer_worker.providers import ai_assist, ollama_local
+        from shadowplayer_worker.practice import practice_host, practice_target
     except Exception as error:
         return _emit_failure("IMPORT", "APP_IMPORT_FAILED", _last_traceback_line(error.__traceback__))
+
+    _verify_native_practice_capture(tk, scope_preview, practice_host, practice_target)
 
     state = {
         "failure": None,

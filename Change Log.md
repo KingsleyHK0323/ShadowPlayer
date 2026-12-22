@@ -3,6 +3,7 @@
 ## Unreleased 1.0.1 candidate — digit-strip and paired historical review (#35)
 
 - Document per-sample undo and distinct-frame support, v8 round-status requirements for source policies after reload, and local-only historical comparison export scope.
+- Validate the fixed selected-window rectangle and exclusion boxes before capture. Reject invalid coordinates or masks, allow a valid empty mask list, and crop and black-mask retained frames before preview or downstream use. Native `PrintWindow` still renders the selected window client. Planned GitHub-hosted Windows checks use the app-owned synthetic Practice child and do not cover a real desktop or third-party games. Acceptance remains pending.
 - Invalidate an in-progress undo when a frame-change notification arrives, even if no earlier reading is displayed. Report each conflicting cell by its physical left-to-right position, including multiple cells that contain the same conflicting shape.
 - Show two comparisons in all five display languages. The first compares the accepted local AI annotation with all human training examples. The second excludes the selected human answer from the reference group. Both count every holdout row, including unknown results. Direction accuracy counts only answered rows. The existing `.spcompare.json` export lets you recompute the reference and assisted results without the selected human answer. It omits that answer and the three-group report. Export sends no further request.
 - Hosted acceptance remains pending.

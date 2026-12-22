@@ -89,6 +89,9 @@ The independent C# Windows Forms preview source is in `src/dotnet/ShadowPlayer.U
 
 The grid baseline uses synthetic data. Signal Catch below can learn from manual play in its in-app canvas or the separately authorized first-party practice child window. A one-shot preview can capture a selected window or screen region, but broad game compatibility and external device control remain unverified. The optional Playwright adapter opens a blank browser page.
 
+Before capture, the app validates the fixed rectangle for the selected window and each exclusion box. Invalid coordinates or masks prevent capture, while a valid empty mask list is allowed. Native `PrintWindow` still renders the selected window client. The retained frame is cropped and black masks are applied before preview or downstream use. Planned GitHub-hosted Windows checks use the app-owned synthetic Practice child and do not cover a real desktop or third-party games. Acceptance remains pending.
+<!-- Signature: OpenAI-Codex_SourceCode01 -->
+
 ### Signal Catch — local visual play preview
 
 From the Source_Code directory on Windows, run `python src/python/shadowplayer_worker/worker.py --visual-play`. The preview was tested with Python 3.14, Tk and Pillow 13.0.0. Visual modes require Pillow with Windows window capture support.
