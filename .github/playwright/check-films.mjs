@@ -1962,6 +1962,12 @@ async function checkPreviewLegacyFilmAliases(browser, localBase, engine) {
   const localRoot = new URL(localBase);
   const blocked = { external: 0, method: 0, media: 0, unsafe: 0, localFetch: 0 };
   const localFiles = new Set();
+  // Modified by: OpenAI-Codex_Website01
+  const sourceGeneratedOutputs = new Set([
+    "data/latest-release.json", "version.json", "data/releases.json", "data/changes.json",
+    "data/deployment.json", "data/tests.json", "docs/sbom.cdx.json", "releases.atom"
+  ]);
+  const sourceGenerated404s = new Map();
   let context;
   try {
     context = await browser.newContext({ viewport: { width: 1280, height: 800 }, serviceWorkers: "block" });
@@ -2002,7 +2008,23 @@ async function checkPreviewLegacyFilmAliases(browser, localBase, engine) {
       try {
         const response = await route.fetch({ url: localTarget.href, maxRedirects: 0, timeout: BASE_TIMEOUT_MS });
         const responseUrl = new URL(response.url());
-        if (responseUrl.origin !== localRoot.origin || !responseUrl.pathname.startsWith(localRoot.pathname) || response.status() < 200 || response.status() >= 300) {
+        if (responseUrl.origin !== localRoot.origin || !responseUrl.pathname.startsWith(localRoot.pathname)) {
+          blocked.localFetch++;
+          try { await route.abort("blockedbyclient"); } catch { /* The request is already closed. */ }
+          return;
+        }
+        const expectedMethod = relativePath === "docs/sbom.cdx.json" || relativePath === "releases.atom" ? "HEAD" : "GET";
+        const exactGeneratedRequest = sourceGeneratedOutputs.has(relativePath)
+          && request.method() === expectedMethod
+          && !url.search && !url.hash
+          && url.href === new URL(relativePath, publishedRoot).href
+          && responseUrl.href === new URL(relativePath, localRoot).href;
+        if (response.status() === 404 && exactGeneratedRequest) {
+          sourceGenerated404s.set(relativePath, (sourceGenerated404s.get(relativePath) || 0) + 1);
+          await route.fulfill({ response });
+          return;
+        }
+        if (response.status() < 200 || response.status() >= 300) {
           blocked.localFetch++;
           try { await route.abort("blockedbyclient"); } catch { /* The request is already closed. */ }
           return;
@@ -2179,9 +2201,14 @@ async function checkPreviewLegacyFilmAliases(browser, localBase, engine) {
     const localSourceServed = required.every((relative) => localFiles.has(relative));
     const noMediaServed = [...localFiles].every((relative) => !/\.(?:mp4|webm|mp3|m4a|wav|ogg|opus|aac|flac)$/i.test(relative));
     const noLegacyTourAssets = !localFiles.has("assets/tour.js") && !localFiles.has("assets/tour.css");
+    const sourceGenerated404Summary = [...sourceGenerated404s.entries()]
+      .sort(([left], [right]) => left.localeCompare(right))
+      .map(([relative, count]) => `${relative}=404x${count}`)
+      .join(", ") || "none";
+    console.log(`${aliasEngine}: source-generated HTTP 404 summary=${sourceGenerated404Summary}.`);
     const requestBoundary = localSourceServed && noMediaServed && noLegacyTourAssets && blocked.localFetch === 0 && blocked.external === 0 && blocked.method === 0 && blocked.unsafe === 0;
     check(aliasEngine, "fixed-root-loopback-only", requestBoundary,
-      `Local files=${localFiles.size}; required sources=${localSourceServed}, legacy tour assets=${noLegacyTourAssets}, blocked external=${blocked.external}, method=${blocked.method}, media=${blocked.media}, unsafe=${blocked.unsafe}, local failures=${blocked.localFetch}.`);
+      `Local files=${localFiles.size}; source-generated 404s=${sourceGenerated404Summary}; required sources=${localSourceServed}, legacy tour assets=${noLegacyTourAssets}, blocked external=${blocked.external}, method=${blocked.method}, media=${blocked.media}, unsafe=${blocked.unsafe}, unexpected local failures=${blocked.localFetch}.`);
     check(aliasEngine, "film-alias-page-errors", pageErrorCount === 0,
       pageErrorCount ? `Page errors=${pageErrorCount}; ${pageErrorTails.join(" | ")}` : "No uncaught page errors.");
   } catch (error) {
