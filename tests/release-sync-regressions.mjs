@@ -63,7 +63,7 @@ test("download names and release qualification have English fallbacks", () => {
   assert.ok(releaseScript.includes('notFinalRelease: "Prototype builds for testing. Game and device compatibility still needs verification."'));
   assert.ok(releaseScript.includes('release.channel === "snapshot"'));
   assert.ok(releaseScript.includes('release.tag === "v1.0.0" && release.version === "1.0.0"'));
-  for (const value of ["release-asset-name", "filename.dir = \\"ltr\\"", "filename.textContent = asset.name", "link.append(label, filename)"]) {
+  for (const value of ["release-asset-name", "filename.dir = \"ltr\"", "filename.textContent = asset.name", "link.append(label, filename)"]) {
     assert.ok(releaseScript.includes(value), "Missing visible filename or release notice rule " + value);
   }
   for (const value of [".release-asset-name", "direction: ltr", "font-family: var(--font-mono, ui-monospace, monospace)", "overflow-wrap: anywhere", "user-select: text"]) {
@@ -115,7 +115,7 @@ test("hosted browser check modes and negative fixtures are present", () => {
 
 test("browser coverage includes records, documents, RTL, keyboard, and compact widths", () => {
   for (const value of ["data-release-test-run", "data-release-history-items", "data-release-document-list",
-    "data-release-sbom", "releases.atom", "assertSbomDocumentLink", "new URL(\"docs/sbom.cdx.json\", base).href", "getAttribute(\"href\") === expected", "[data-release-sbom]", "displayName === expected.name", "displayNameDir === \\"ltr\\"", "displayNameSelectable", "displayNameOverflow", "finalStatusVisible", "expectsFinalStatus", "release.tag === \\"v1.0.0\\"", "response.status() === 200", "response.url() === expected", "response.request().redirectedFrom() === null", "contentType.includes(\"application/json\")", "response.json()", "bomFormat === \"CycloneDX\"", "specVersion === \"1.6\"", "Array.isArray(sbom.components)", "await link.click()", 'picker.selectOption("ar")', 'document.documentElement.dir === "rtl"',
+    "data-release-sbom", "releases.atom", "assertSbomDocumentLink", "new URL(\"docs/sbom.cdx.json\", base).href", "getAttribute(\"href\") === expected", "[data-release-sbom]", "displayName === expected.name", "displayNameDir === \"ltr\"", "displayNameSelectable", "displayNameOverflow", "finalStatusVisible", "expectsFinalStatus", "seed.latest.tag === \"v1.0.0\"", "response.status() === 200", "response.url() === expected", "response.request().redirectedFrom() === null", "contentType.includes(\"application/json\")", "response.json()", "bomFormat === \"CycloneDX\"", "specVersion === \"1.6\"", "Array.isArray(sbom.components)", "await link.click()", 'picker.selectOption("ar")', 'document.documentElement.dir === "rtl"',
     ":focus-visible", "width: 320, height: 568", "width: 390, height: 844", "width: 568, height: 320"]) {
     assert.ok(browserScript.includes(value), "Missing live browser assertion " + value);
   }
