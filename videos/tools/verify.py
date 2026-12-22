@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Offline artifact verification for the ShadowPlayer five-video release."""
+# Modified by: OpenAI-Codex_Website02
 
 from __future__ import annotations
 
@@ -37,6 +38,8 @@ BLACK_MIN_SECONDS = 0.25
 FREEZE_MIN_SECONDS = 5.0
 SILENCE_DB = -55.0
 SILENCE_MIN_SECONDS = 3.0
+AUDIO_LUFS_MIN = -28.0
+AUDIO_LUFS_MAX = -26.0
 MAX_SCENES = 2000
 MAX_SAMPLES = 4096
 PUBLIC_VIDEO_IDS = ("SP44-01", "SP44-02", "SP44-03", "SP44-04", "SP44-05")
@@ -693,16 +696,52 @@ def _event_failure_details(events: object, scenes: object, media_duration: objec
         return f"events={count}; numeric details unavailable"
 
 
+def _parse_integrated_lufs(text: str, media_name: str) -> float:
+    values = re.findall(
+        r"\bI:\s*([+-]?(?:inf|nan)|[-+]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?)\s+LUFS",
+        text,
+        flags=re.IGNORECASE,
+    )
+    if not values:
+        raise VerificationError(f"Could not measure finite integrated loudness for {media_name}")
+    try:
+        lufs = float(values[-1])
+    except (OverflowError, ValueError) as exc:
+        raise VerificationError(f"Could not measure finite integrated loudness for {media_name}") from exc
+    if not math.isfinite(lufs):
+        raise VerificationError(f"Could not measure finite integrated loudness for {media_name}")
+    return lufs
+
+
+def _validate_integrated_lufs(value: object, media_name: str) -> float:
+    try:
+        lufs = float(value)
+    except (OverflowError, TypeError, ValueError) as exc:
+        raise VerificationError(f"Integrated loudness measurement is invalid for {media_name}") from exc
+    if not math.isfinite(lufs):
+        raise VerificationError(f"Integrated loudness measurement is not finite for {media_name}")
+    if not AUDIO_LUFS_MIN <= lufs <= AUDIO_LUFS_MAX:
+        raise VerificationError(
+            f"Integrated loudness is outside {AUDIO_LUFS_MIN:g}..{AUDIO_LUFS_MAX:g} LUFS: {lufs:.2f}"
+        )
+    return lufs
+
+
+def _validate_audio_streams(slug: str, audio_streams: list[dict[str, object]], media_name: str) -> None:
+    if slug == "05-hero":
+        if audio_streams:
+            raise VerificationError("Hero MP4 must not contain an audio stream")
+    elif len(audio_streams) != 1 or audio_streams[0].get("codec_name") != "aac":
+        raise VerificationError(f"Expected exactly one AAC audio stream in {media_name}")
+
+
 def _integrated_lufs(path: Path, timeout: float) -> float:
     result = _run(
         ["ffmpeg", "-hide_banner", "-nostats", "-v", "info", "-i", str(path), "-map", "0:a:0", "-af", "ebur128=framelog=verbose", "-vn", "-f", "null", "-"],
         timeout,
     )
     text = result.stderr.decode("utf-8", "replace")
-    values = re.findall(r"\bI:\s*(-?inf|[-+]?[0-9]+(?:\.[0-9]+)?)\s+LUFS", text)
-    if not values or values[-1] == "-inf":
-        raise VerificationError(f"Could not measure finite integrated loudness for {path.name}")
-    return float(values[-1])
+    return _parse_integrated_lufs(text, path.name)
 
 
 def _decode_selected_frames(path: Path, frames: list[int], width: int, height: int, timeout: float, pixel_format: str = "rgb24") -> list[bytes]:
@@ -1301,11 +1340,8 @@ def _check_video(path: Path, slug: str, expected_frames: int, timeout: float, *,
             raise VerificationError("Hero WebM must contain VP9 video and no audio stream")
     elif video.get("codec_name") != "h264" or video.get("pix_fmt") != "yuv420p":
         raise VerificationError(f"Expected H.264 yuv420p video in {path.name}")
-    elif slug == "05-hero":
-        if audio_streams:
-            raise VerificationError("Hero MP4 must not contain an audio stream")
-    elif len(audio_streams) != 1 or audio_streams[0].get("codec_name") != "aac":
-        raise VerificationError(f"Expected exactly one AAC audio stream in {path.name}")
+    else:
+        _validate_audio_streams(slug, audio_streams, path.name)
     audio_format: dict[str, object] | None = None
     audio_tolerance = 2 * 1024 / 48000
     try:
@@ -1499,9 +1535,7 @@ def _verify_slug(slug: str, out_root: Path) -> dict[str, object]:
             details = _event_failure_details(silence, timeline["scenes"], expected_duration)
             raise VerificationError(f"Sustained silence of at least {SILENCE_MIN_SECONDS:g}s detected; {details}")
         outputs["silenceEvents"] = {"noiseDb": SILENCE_DB, "thresholdSeconds": SILENCE_MIN_SECONDS, "events": silence}
-        lufs = _integrated_lufs(mp4, timeout)
-        if not -16.0 <= lufs <= -14.0:
-            raise VerificationError(f"Integrated loudness is outside -16..-14 LUFS: {lufs:.2f}")
+        lufs = _validate_integrated_lufs(_integrated_lufs(mp4, timeout), mp4.name)
         outputs["integratedLufs"] = lufs
 
     for media in [mp4] + ([webm] if webm else []):
@@ -1837,7 +1871,7 @@ def _verify_all(out_root: Path) -> bool:
             "mainVideoBytesStrictMax": 89_000_000,
             "heroBytesHardMax": 5_000_000,
             "heroBytesCompressionTarget": [2_000_000, 5_000_000],
-            "lufs": [-16.0, -14.0],
+            "lufs": [AUDIO_LUFS_MIN, AUDIO_LUFS_MAX],
             "blackDetectSeconds": BLACK_MIN_SECONDS,
             "freezeDetectSeconds": FREEZE_MIN_SECONDS,
             "silenceDb": SILENCE_DB,

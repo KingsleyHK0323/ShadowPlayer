@@ -1,6 +1,7 @@
 """Offline standard-library checks for WebVTT verification.
 
 Author: OpenAI-Codex_candidate_quality_review
+Modified by: OpenAI-Codex_Website02
 """
 from __future__ import annotations
 
@@ -10,7 +11,13 @@ import unittest
 from pathlib import Path
 
 from verify import (
+    AUDIO_LUFS_MAX,
+    AUDIO_LUFS_MIN,
     PUBLIC_VIDEO_IDS,
+    SLUGS,
+    _parse_integrated_lufs,
+    _validate_audio_streams,
+    _validate_integrated_lufs,
     VerificationError,
     _check_vtt,
     _embedded_watermark_code,
@@ -197,6 +204,53 @@ class EventDiagnosticChecks(unittest.TestCase):
             with self.subTest(event=event):
                 with self.assertRaises(VerificationError):
                     _event_summary([event], scenes, 10.0)
+
+
+class IntegratedLoudnessChecks(unittest.TestCase):
+    def test_accepts_target_and_inclusive_boundaries(self) -> None:
+        self.assertEqual(_validate_integrated_lufs(-28.0, "clip.mp4"), -28.0)
+        self.assertEqual(_validate_integrated_lufs(-27.0, "clip.mp4"), -27.0)
+        self.assertEqual(_validate_integrated_lufs(-26.0, "clip.mp4"), -26.0)
+        self.assertEqual((AUDIO_LUFS_MIN, AUDIO_LUFS_MAX), (-28.0, -26.0))
+
+    def test_rejects_old_mix_level_and_values_outside_the_gain_target(self) -> None:
+        for value in (-16.0, -15.0, -14.0, -28.01, -29.0, -25.99, -25.0):
+            with self.subTest(value=value):
+                with self.assertRaises(VerificationError):
+                    _validate_integrated_lufs(value, "clip.mp4")
+
+    def test_rejects_nonfinite_and_invalid_measurements(self) -> None:
+        for value in (float("nan"), float("inf"), float("-inf"), None, "invalid"):
+            with self.subTest(value=value):
+                with self.assertRaises(VerificationError):
+                    _validate_integrated_lufs(value, "clip.mp4")
+
+    def test_measurement_parser_rejects_missing_silence_and_nonfinite_output(self) -> None:
+        for report in ("", "ebur128 produced no integrated result", "I: -inf LUFS", "I: +inf LUFS", "I: nan LUFS"):
+            with self.subTest(report=report):
+                with self.assertRaises(VerificationError):
+                    _parse_integrated_lufs(report, "clip.mp4")
+
+    def test_audio_films_reject_missing_non_aac_and_duplicate_audio(self) -> None:
+        audio_slugs = tuple(slug for slug in SLUGS if slug != "05-hero")
+        for slug in audio_slugs:
+            with self.subTest(slug=slug):
+                _validate_audio_streams(slug, [{"codec_name": "aac"}], "clip.mp4")
+                with self.assertRaises(VerificationError):
+                    _validate_audio_streams(slug, [], "clip.mp4")
+                with self.assertRaises(VerificationError):
+                    _validate_audio_streams(slug, [{"codec_name": "mp3"}], "clip.mp4")
+                with self.assertRaises(VerificationError):
+                    _validate_audio_streams(slug, [{"codec_name": "aac"}, {"codec_name": "aac"}], "clip.mp4")
+
+    def test_hero_audio_stream_remains_forbidden(self) -> None:
+        _validate_audio_streams("05-hero", [], "hero.mp4")
+        with self.assertRaises(VerificationError):
+            _validate_audio_streams("05-hero", [{"codec_name": "aac"}], "hero.mp4")
+
+    def test_measurement_parser_uses_the_final_ffmpeg_integrated_value(self) -> None:
+        report = "I: -15.0 LUFS" + chr(10) + "I: -27.0 LUFS"
+        self.assertEqual(_parse_integrated_lufs(report, "clip.mp4"), -27.0)
 
 
 class FrameWatermarkChecks(unittest.TestCase):

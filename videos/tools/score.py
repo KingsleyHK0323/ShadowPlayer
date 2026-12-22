@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 # OpenAI-Codex_film44_audio
+# OpenAI-Codex_Website03
 
 FPS = 60
 SAMPLE_RATE = 48_000
@@ -36,6 +37,7 @@ MAX_SCENE_BEATS = 4_096
 LOUDNESS_I = -15.0
 LOUDNESS_TP = -1.5
 LOUDNESS_LRA = 11.0
+MIX_OUTPUT_ATTENUATION_DB = -12.0
 SOFT_SLUGS = {"01-tour", "02-website", "04-tutorial"}
 ALL_SLUGS = SOFT_SLUGS | {"03-trailer", "05-hero"}
 MAJOR_SCALE = (0, 2, 4, 5, 7, 9, 11)
@@ -888,6 +890,32 @@ def _ffmpeg(command: list[str], label: str) -> subprocess.CompletedProcess[str]:
     return result
 
 
+def _normalized_mix_filter(values: dict[str, float], total_samples: int) -> str:
+    return (
+        f"loudnorm=I={LOUDNESS_I}:TP={LOUDNESS_TP}:LRA={LOUDNESS_LRA}:"
+        f"measured_I={values['input_i']}:measured_TP={values['input_tp']}:"
+        f"measured_LRA={values['input_lra']}:measured_thresh={values['input_thresh']}:"
+        f"offset={values['target_offset']}:linear=true:print_format=json,"
+        f"volume={MIX_OUTPUT_ATTENUATION_DB:g}dB:precision=double,"
+        f"aresample={SAMPLE_RATE},apad=whole_len={total_samples},"
+        f"atrim=end_sample={total_samples}"
+    )
+
+
+def _validate_normalized_wav(destination: Path, total_samples: int) -> None:
+    try:
+        with wave.open(str(destination), "rb") as result:
+            if (
+                result.getnchannels() != 2
+                or result.getsampwidth() != 2
+                or result.getframerate() != SAMPLE_RATE
+                or result.getnframes() != total_samples
+            ):
+                raise ScoreError("Normalized WAV did not retain exact 48 kHz stereo duration.")
+    except (OSError, wave.Error) as exc:
+        raise ScoreError(f"Unable to validate normalized WAV: {exc}") from exc
+
+
 def _normalize(source: Path, destination: Path, total_samples: int, executable: str) -> None:
     analysis = _ffmpeg(
         [
@@ -905,14 +933,7 @@ def _normalize(source: Path, destination: Path, total_samples: int, executable: 
     }
     if os.path.lexists(destination):
         raise ScoreError("Temporary normalized output unexpectedly exists.")
-    audio_filter = (
-        f"loudnorm=I={LOUDNESS_I}:TP={LOUDNESS_TP}:LRA={LOUDNESS_LRA}:"
-        f"measured_I={values['input_i']}:measured_TP={values['input_tp']}:"
-        f"measured_LRA={values['input_lra']}:measured_thresh={values['input_thresh']}:"
-        f"offset={values['target_offset']}:linear=true:print_format=json,"
-        f"aresample={SAMPLE_RATE},apad=whole_len={total_samples},"
-        f"atrim=end_sample={total_samples}"
-    )
+    audio_filter = _normalized_mix_filter(values, total_samples)
     normalized = _ffmpeg(
         [
             executable, "-nostdin", "-hide_banner", "-loglevel", "info",
@@ -927,17 +948,7 @@ def _normalize(source: Path, destination: Path, total_samples: int, executable: 
         raise ScoreError("FFmpeg could not reach the requested -15 LUFS target.")
     if _report_value(report, "output_tp") > LOUDNESS_TP + 0.2:
         raise ScoreError("FFmpeg output exceeded the true-peak ceiling.")
-    try:
-        with wave.open(str(destination), "rb") as result:
-            if (
-                result.getnchannels() != 2
-                or result.getsampwidth() != 2
-                or result.getframerate() != SAMPLE_RATE
-                or result.getnframes() != total_samples
-            ):
-                raise ScoreError("Normalized WAV did not retain exact 48 kHz stereo duration.")
-    except (OSError, wave.Error) as exc:
-        raise ScoreError(f"Unable to validate normalized WAV: {exc}") from exc
+    _validate_normalized_wav(destination, total_samples)
 
 
 def _hero(slug: str, data: dict[str, Any]) -> dict[str, Any]:
