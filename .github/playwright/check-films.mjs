@@ -2022,6 +2022,22 @@ async function checkPreviewLegacyFilmAliases(browser, localBase, engine) {
         pageErrorCount++;
         if (pageErrorTails.length < 2) pageErrorTails.push(safeDiagnosticTail(error));
       });
+      const blockedSelectedMedia = expectation.kind === "existing-blocked-localechange"
+        ? page.waitForEvent("requestfailed", {
+          predicate: (request) => {
+            try {
+              const url = new URL(request.url());
+              return url.origin === publishedRoot.origin &&
+                url.pathname.startsWith(`${publishedRoot.pathname}videos/02-website/`) &&
+                /\.(?:mp4|webm)$/i.test(url.pathname);
+            } catch { return false; }
+          },
+          timeout: 8_000,
+        }).then((request) => ({
+          path: new URL(request.url()).pathname,
+          failure: request.failure()?.errorText || "requestfailed",
+        })).catch((error) => ({ path: "not-observed", failure: safeDiagnosticTail(error) }))
+        : null;
       await gotoWithRetry(page, FIXED_PUBLISHED_BASE + query);
       if (expectation.kind === "valid") {
         await page.waitForFunction((expected) => {
@@ -2043,14 +2059,14 @@ async function checkPreviewLegacyFilmAliases(browser, localBase, engine) {
         const state = await page.evaluate(() => ({ film: new URL(location.href).searchParams.getAll("film"), selected: [...document.querySelectorAll('[data-film-select][aria-pressed="true"]')].map((node) => node.getAttribute("data-film-select")) }));
         check(aliasEngine, "legacy-tour-alias-rejected-" + label, state.film.length === 0 && state.selected.length === 0,
           `Rejected alias created ${state.film.length} film parameters and ${state.selected.length} selected film(s).`);
-      } else {
+      } else if (expectation.kind === "existing" || expectation.kind === "existing-blocked-localechange") {
         const fixedBase = new URL(FIXED_PUBLISHED_BASE);
         const existingExpected = {
           origin: fixedBase.origin,
           pathname: fixedBase.pathname,
           film: "02-website",
           time: "7",
-          language: "zh-Hant"
+          language: "zh-Hant",
         };
         let existingReady = false;
         let waitDetail = "";
@@ -2070,14 +2086,84 @@ async function checkPreviewLegacyFilmAliases(browser, localBase, engine) {
         } catch (error) {
           waitDetail = safeDiagnosticTail(error);
         }
+        let documentLocaleReady = expectation.kind !== "existing-blocked-localechange";
+        let localeWaitDetail = "not requested";
+        if (expectation.kind === "existing-blocked-localechange") {
+          try {
+            await page.waitForFunction(() => document.documentElement.lang === "zh-Hant", null, { timeout: 6_000 });
+            documentLocaleReady = true;
+            localeWaitDetail = "matched";
+          } catch (error) {
+            localeWaitDetail = safeDiagnosticTail(error);
+          }
+        }
         const state = await page.evaluate(() => {
           const params = new URLSearchParams(location.search);
           const selected = [...document.querySelectorAll('[data-film-select][aria-pressed="true"]')].map((node) => node.getAttribute("data-film-select"));
           return { film: params.get("film"), time: params.get("t"), lang: params.get("lang"), selected };
         });
-        check(aliasEngine, "existing-film-query-not-overwritten", existingReady && state.film === "02-website" && state.time === "7" &&
-          state.lang === "zh-Hant" && state.selected.length === 1 && state.selected[0] === "02-website",
-          `Ready=${existingReady}; wait=${waitDetail || "matched"}; film=${state.film}, time=${state.time}, language=${state.lang}, selected=${state.selected.join(",")}.`);
+        if (expectation.kind === "existing") {
+          check(aliasEngine, "existing-film-query-not-overwritten", existingReady && state.film === "02-website" && state.time === "7" &&
+            state.lang === "zh-Hant" && state.selected.length === 1 && state.selected[0] === "02-website",
+            `Ready=${existingReady}; wait=${waitDetail || "matched"}; film=${state.film}, time=${state.time}, language=${state.lang}, selected=${state.selected.join(",")}.`);
+        }
+        if (expectation.kind === "existing-blocked-localechange") {
+          const blocked = await blockedSelectedMedia;
+          const readBlockedState = () => page.evaluate(() => {
+            const video = document.querySelector("[data-film-player] > video[data-film-video]");
+            const params = new URLSearchParams(location.search);
+            const selected = [...document.querySelectorAll('[data-film-select][aria-pressed="true"]')]
+              .map((node) => node.getAttribute("data-film-select"));
+            return {
+              url: location.href,
+              film: params.get("film"),
+              time: params.get("t"),
+              language: params.get("lang"),
+              selected,
+              documentLocale: document.documentElement.lang,
+              readyState: video?.readyState ?? -1,
+              mediaError: video?.error?.code ?? null,
+            };
+          });
+          const beforeEvent = await readBlockedState();
+          const metadataBlocked = blocked.path !== "not-observed" && beforeEvent.readyState < 1;
+          const initialQueryStillMatched = beforeEvent.film === "02-website" && beforeEvent.time === "7" &&
+            beforeEvent.language === "zh-Hant" && beforeEvent.documentLocale === "zh-Hant" &&
+            beforeEvent.selected.length === 1 && beforeEvent.selected[0] === "02-website";
+          let timeupdateEvent = { type: "not-dispatched", currentTime: null };
+          let localeEvent = { type: "not-dispatched", locale: "" };
+          let afterTimeupdate = beforeEvent;
+          let afterEvent = beforeEvent;
+          if (metadataBlocked && documentLocaleReady && initialQueryStillMatched) {
+            timeupdateEvent = await page.locator("[data-film-player] > video[data-film-video]").evaluate((video) => {
+              const event = new Event("timeupdate");
+              video.dispatchEvent(event);
+              return { type: event.type, currentTime: video.currentTime };
+            });
+            await page.waitForTimeout(100);
+            afterTimeupdate = await readBlockedState();
+            localeEvent = await page.evaluate(() => {
+              const locale = document.documentElement.lang;
+              const event = new CustomEvent("shadowplayer:localechange", { detail: { locale } });
+              window.dispatchEvent(event);
+              return { type: event.type, locale };
+            });
+            await page.waitForTimeout(100);
+            afterEvent = await readBlockedState();
+          }
+          const sameLocaleEvent = localeEvent.type === "shadowplayer:localechange" &&
+            localeEvent.locale === beforeEvent.documentLocale && localeEvent.locale === "zh-Hant";
+          const timeupdatePreserved = beforeEvent.url === afterTimeupdate.url && afterTimeupdate.film === "02-website" &&
+            afterTimeupdate.time === "7" && afterTimeupdate.language === "zh-Hant" &&
+            afterTimeupdate.selected.length === 1 && afterTimeupdate.selected[0] === "02-website";
+          const localeChangePreserved = beforeEvent.url === afterEvent.url && afterEvent.film === "02-website" &&
+            afterEvent.time === "7" && afterEvent.language === "zh-Hant" && afterEvent.documentLocale === "zh-Hant" &&
+            afterEvent.selected.length === 1 && afterEvent.selected[0] === "02-website";
+          check(aliasEngine, `metadata-blocked-localechange-preserves-t7-${label}`,
+            existingReady && documentLocaleReady && metadataBlocked && initialQueryStillMatched &&
+            timeupdateEvent.type === "timeupdate" && timeupdatePreserved && sameLocaleEvent && localeChangePreserved,
+            `Ready=${existingReady}; documentLocale=${beforeEvent.documentLocale} (${localeWaitDetail}); media=${blocked.path} (${blocked.failure}); readyState=${beforeEvent.readyState}, error=${beforeEvent.mediaError}; events=${timeupdateEvent.type}@${timeupdateEvent.currentTime}/${localeEvent.type}@${localeEvent.locale}; before=${beforeEvent.film}/${beforeEvent.time}/${beforeEvent.language}; afterTimeupdate=${afterTimeupdate.film}/${afterTimeupdate.time}/${afterTimeupdate.language}; afterLocalechange=${afterEvent.film}/${afterEvent.time}/${afterEvent.language}; URL unchanged=${beforeEvent.url === afterTimeupdate.url && beforeEvent.url === afterEvent.url}.`);
+        }
       }
       await page.close();
     };
@@ -2088,6 +2174,7 @@ async function checkPreviewLegacyFilmAliases(browser, localBase, engine) {
     await openCase("?tour=unknown&t=1&lang=zh-Hant", "unknown", { kind: "rejected" });
     await openCase("?tour=full&tour=trailer&t=1&lang=zh-Hant", "duplicate", { kind: "rejected" });
     await openCase("?tour=full&film=02-website&t=7&lang=zh-Hant", "existing-film", { kind: "existing" });
+    await openCase("?film=02-website&t=7&lang=zh-Hant", "existing-metadata-blocked", { kind: "existing-blocked-localechange" });
     const required = ["index.html", "assets/films.mjs", "assets/film-strings.json", "videos/manifest.json"];
     const localSourceServed = required.every((relative) => localFiles.has(relative));
     const noMediaServed = [...localFiles].every((relative) => !/\.(?:mp4|webm|mp3|m4a|wav|ogg|opus|aac|flac)$/i.test(relative));
@@ -2327,3 +2414,4 @@ await main();
 // Modified by: OpenAI-Codex_Website03
 // Modified by: OpenAI-Codex_D14
 // Modified by: OpenAI-Codex_D15
+// Modified by: OpenAI-Codex_AliasD16

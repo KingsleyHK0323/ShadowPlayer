@@ -404,6 +404,14 @@ if (page && hero) {
     updateHeroToggle();
   }
 
+  // Modified by: OpenAI-Codex_SeekD16
+  const shareTimeEpsilon = 0.05;
+
+  function shareSecond(seconds) {
+    const numeric = Number(seconds);
+    return Math.floor((Number.isFinite(numeric) ? Math.max(0, numeric) : 0) + shareTimeEpsilon);
+  }
+
   function writeShareUrl(id, seconds = 0, { setAnchor = false } = {}) {
     const url = new URL(location.href);
     const params = new URLSearchParams(url.search);
@@ -411,9 +419,13 @@ if (page && hero) {
       params.set("film", id);
       params.delete("tour");
       params.set("lang", locale());
-      const upperBound = state.selectedRecord?.duration ?? Math.max(0, Number(seconds) || 0);
-      const boundedTime = Math.min(upperBound, Math.max(0, Number(seconds) || 0));
-      params.set("t", String(Math.floor(boundedTime)));
+      const pending = state.pendingSeek;
+      const pendingSeconds = pending && pending.id === id && pending.token === state.selectionToken
+        ? pending.seconds : seconds;
+      const upperBound = state.selectedRecord?.duration ?? Math.max(0, Number(pendingSeconds) || 0);
+      const boundedTime = Math.min(upperBound, Math.max(0, Number(pendingSeconds) || 0));
+      const finalSecond = Number.isFinite(upperBound) ? Math.max(0, Math.floor(upperBound)) : shareSecond(boundedTime);
+      params.set("t", String(Math.min(shareSecond(boundedTime), finalSecond)));
       if (setAnchor) url.hash = "films";
     } else {
       params.delete("film");
@@ -564,21 +576,47 @@ if (page && hero) {
 
   function setPendingSeek(seconds, token) {
     const numeric = Number(seconds);
-    if (!Number.isFinite(numeric) || numeric < 0 || !state.selectedRecord) return;
-    state.pendingSeek = { seconds: Math.min(numeric, state.selectedRecord.duration), token };
+    if (!Number.isFinite(numeric) || numeric < 0 || !state.selectedId || !state.selectedRecord || token !== state.selectionToken) return false;
+    state.pendingSeek = {
+      id: state.selectedId,
+      seconds: Math.min(numeric, state.selectedRecord.duration),
+      token,
+      target: null,
+      applied: false
+    };
     if (ui.video?.readyState >= 1) applyPendingSeek(token);
+    return true;
+  }
+
+  function finishPendingSeek(pending) {
+    if (!pending || pending !== state.pendingSeek || pending.id !== state.selectedId ||
+        pending.token !== state.selectionToken || !pending.applied || !ui.video || ui.video.seeking ||
+        !sourceMatchesActive() || !Number.isFinite(ui.video.currentTime) || !Number.isFinite(pending.target)) return false;
+    if (Math.abs(ui.video.currentTime - pending.target) > .2) return false;
+    state.pendingSeek = null;
+    state.lastSharedSecond = shareSecond(pending.seconds);
+    writeShareUrl(pending.id, pending.seconds);
+    return true;
   }
 
   function applyPendingSeek(token) {
     const pending = state.pendingSeek;
-    if (!pending || pending.token !== token || token !== state.selectionToken || !ui.video) return;
+    if (!pending || pending.token !== token || pending.token !== state.selectionToken ||
+        pending.id !== state.selectedId || !ui.video || ui.video.readyState < 1 ||
+        ui.video.error || !sourceMatchesActive()) return false;
+    if (pending.applied) return finishPendingSeek(pending);
     const mediaDuration = Number.isFinite(ui.video.duration) && ui.video.duration > 0
       ? ui.video.duration : state.selectedRecord?.duration;
-    if (!Number.isFinite(mediaDuration) || mediaDuration <= 0) return;
-    try { ui.video.currentTime = Math.min(pending.seconds, Math.max(0, mediaDuration - .05)); }
-    catch { return; }
-    state.pendingSeek = null;
-    writeShareUrl(state.selectedId, ui.video.currentTime);
+    if (!Number.isFinite(mediaDuration) || mediaDuration <= 0) return false;
+    pending.target = Math.min(pending.seconds, Math.max(0, mediaDuration - .05));
+    pending.applied = true;
+    try { ui.video.currentTime = pending.target; }
+    catch {
+      pending.applied = false;
+      pending.target = null;
+      return false;
+    }
+    return finishPendingSeek(pending);
   }
 
   function focusPlayer() {
@@ -894,7 +932,9 @@ if (page && hero) {
   ui.retry?.addEventListener("click", () => {
     if (state.selectedId) {
       const id = state.selectedId;
-      const position = Number.isFinite(ui.video.currentTime) ? ui.video.currentTime : 0;
+      const pending = state.pendingSeek;
+      const position = pending && pending.id === id && pending.token === state.selectionToken
+        ? pending.seconds : Number.isFinite(ui.video.currentTime) ? ui.video.currentTime : 0;
       void selectFilm(id, { seekSeconds: position, updateUrl: false, focus: false, forceReload: true });
     } else {
       void loadManifest(true);
@@ -924,8 +964,13 @@ if (page && hero) {
     if (event.isTrusted && token === state.selectionToken && selectedId === state.selectedId && ui.chapters.contains(button)) focusPlayer();
   });
   ui.video?.addEventListener("loadedmetadata", () => applyPendingSeek(state.selectionToken));
+  ui.video?.addEventListener("seeked", () => {
+    const pending = state.pendingSeek;
+    if (pending) finishPendingSeek(pending);
+  });
   ui.video?.addEventListener("ratechange", syncPlaybackRateFromMedia);
   ui.video?.addEventListener("canplay", () => {
+    if (state.pendingSeek) applyPendingSeek(state.selectionToken);
     if (state.selectedId && sourceMatchesActive() && state.statusKind === "media") setStatus("", false);
   });
   ui.video?.addEventListener("error", () => {
@@ -937,10 +982,16 @@ if (page && hero) {
   ui.video?.textTracks?.addEventListener("change", rememberCaptionMode);
   ui.video?.addEventListener("timeupdate", () => {
     if (!state.selectedId || !sourceMatchesActive() || !Number.isFinite(ui.video.currentTime)) return;
-    const second = Math.floor(ui.video.currentTime);
+    const pending = state.pendingSeek;
+    if (pending && pending.id === state.selectedId && pending.token === state.selectionToken) {
+      if (pending.applied) finishPendingSeek(pending);
+      else applyPendingSeek(state.selectionToken);
+      return;
+    }
+    const second = shareSecond(ui.video.currentTime);
     if (second === state.lastSharedSecond) return;
     state.lastSharedSecond = second;
-    writeShareUrl(state.selectedId, second);
+    writeShareUrl(state.selectedId, ui.video.currentTime);
   });
   window.addEventListener("popstate", currentDeepLink);
   window.addEventListener("resize", () => keepFocusedChapterVisible(), { passive: true });
