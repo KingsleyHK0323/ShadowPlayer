@@ -108,9 +108,22 @@ if (page && hero) {
     return state.captionManual && supportedLocales.has(state.captionLocale) ? state.captionLocale : locale();
   }
 
+  // Modified by: OpenAI-Codex_CaptionD15
+  function activeCaptionTrack() {
+    const track = ui.track;
+    if (!state.selectedId || state.selectedRecord?.id !== state.selectedId || !ui.video || !track) return null;
+    if (!track.hasAttribute("data-film-track") || !ui.video.contains(track) || !track.hasAttribute("src") || !track.src) return null;
+    const source = captionUrl(state.selectedRecord, track.srclang);
+    return source?.href === track.src ? track : null;
+  }
+
   function rememberCaptionMode() {
-    const mode = ui.track?.track?.mode;
-    if (["disabled", "hidden", "showing"].includes(mode)) state.captionMode = mode;
+    const track = activeCaptionTrack();
+    const mode = track?.track?.mode;
+    if (!["disabled", "hidden", "showing"].includes(mode)) return;
+    // A default track can briefly report disabled before its first successful load.
+    if (mode === "disabled" && track.default && track.readyState !== 2) return;
+    state.captionMode = mode;
   }
 
   function captionUrl(record, language = selectedCaptionLocale()) {
@@ -616,10 +629,10 @@ if (page && hero) {
   function replaceTrack(record, token, language = selectedCaptionLocale(), { preserveCaptionError = false } = {}) {
     const selectedLanguage = supportedLocales.has(language) ? language : "en";
     const source = captionUrl(record, selectedLanguage);
-    const currentMode = ui.track?.track?.mode;
-    const previousMode = ui.track?.hasAttribute("src") && ["disabled", "hidden", "showing"].includes(currentMode)
-      ? currentMode
-      : state.captionMode;
+    if (state.selectedId === record.id) rememberCaptionMode();
+    const previousMode = ["disabled", "hidden", "showing"].includes(state.captionMode)
+      ? state.captionMode
+      : null;
     const track = document.createElement("track");
     track.dataset.filmTrack = "";
     track.kind = "subtitles";
@@ -682,6 +695,7 @@ if (page && hero) {
     if (!forceReload && reuseActiveFilm(id, { focus, focusIntentToken, cardActivation })) return;
     const record = records?.get(id);
     if (!record) { setStatus(copy("manifestError"), true, "details"); return; }
+    if (state.selectedId && state.selectedRecord) rememberCaptionMode();
     state.selectionToken += 1;
     const token = state.selectionToken;
     state.chapterController?.abort();

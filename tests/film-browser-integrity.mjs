@@ -29,3 +29,40 @@ test("Hindi caption failure still requires the versioned English track and downl
 });
 
 // OpenAI-Codex_D14
+
+test("the first keyboard film entry strictly requires one default native subtitle track before close", () => {
+  const start = checker.indexOf("async function checkFilmJumpEntry(");
+  const end = checker.indexOf("function voicePlaybackHref(", start);
+  assert.ok(start >= 0 && end > start, "The film-jump check has a bounded source block");
+  const source = checker.slice(start, end);
+  assert.match(source, /film-jump-initial-caption-default/);
+  assert.match(source, /initialTrack\.count === 1[\s\S]*?initialTrack\.isDefault === true/);
+  assert.match(source, /window\.__shadowPlayerCaptionModeBeforeFilmJumpClose = \{ \.\.\.snapshot, evidence: "before-close" \}/);
+  assert.ok(source.indexOf("initialDefaultMatches") < source.indexOf("window.__shadowPlayerCaptionModeBeforeFilmJumpClose"));
+  assert.ok(source.indexOf("window.__shadowPlayerCaptionModeBeforeFilmJumpClose") < source.indexOf("await close.click"));
+});
+
+test("later film selections compare default against the observed prior native mode", () => {
+  const start = checker.indexOf("async function checkFilmControls(");
+  const end = checker.indexOf("async function checkCaptionLanguageLifecycle(", start);
+  assert.ok(start >= 0 && end > start, "The selected-film check has a bounded source block");
+  const source = checker.slice(start, end);
+  const trackMatch = source.match(/const trackMatches = ([^;]+);\s*const previousModeKnown/);
+  assert.match(source, /const previousTrack = await video\.evaluate\([\s\S]*?if \(activate\) await card\.click\(\)/);
+  assert.match(source, /!\(previousTrack\.mode === "disabled" && \(!previousTrack\.isDefault \|\| previousTrack\.readyState === 2\)\)/);
+  assert.match(source, /caption-default-follows-previous-mode-\$\{id\}/);
+  assert.match(source, /previous=\$\{previousTrack \? `\$\{previousTrack\.mode\}\/\$\{previousTrack\.isDefault\}\/\$\{previousTrack\.readyState\}/);
+  assert.match(source, /firstSelection \? true : null/);
+  assert.doesNotMatch(source, /!previousTrack && !activate/);
+  assert.ok(trackMatch, "Caption metadata checks retain a bounded track-match expression");
+  assert.doesNotMatch(trackMatch[1], /isDefault/);
+});
+
+test("native subtitle disabled-state and Chrome decode checks remain present", () => {
+  assert.match(checker, /"caption-switch-preserves-native-cc-disabled-" \+ id/);
+  assert.match(checker, /decoded-frame-\$\{id\}/);
+  assert.match(checker, /expectedPlaying \? expectedSource : null/);
+  assert.match(checker, /caption-language-options-18-/);
+});
+
+// OpenAI-Codex_D15

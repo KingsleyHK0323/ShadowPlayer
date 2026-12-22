@@ -861,6 +861,27 @@ async function checkFilmJumpEntry(page, engine) {
         selected?.getAttribute("aria-pressed") === "true" && video?.paused === true);
     }, null, { timeout: 5_000 });
     check(engine, "keyboard-film-jump-opens-paused-01-tour", true, "Keyboard activation displayed the paused 01-tour player and four-film menu.");
+    const initialTrack = await page.locator("[data-film-player] > video[data-film-video]").evaluate((node) => {
+      const tracks = [...node.querySelectorAll(":scope > track[data-film-track]")];
+      const track = tracks[0];
+      return {
+        count: tracks.length,
+        src: track?.src || "",
+        kind: track?.kind || "",
+        lang: track?.srclang || "",
+        label: track?.label || "",
+        isDefault: track?.default ?? null,
+        mode: track?.track?.mode || "missing",
+        readyState: track?.readyState ?? -1,
+      };
+    });
+    const initialDefaultMatches = initialTrack.count === 1 && Boolean(initialTrack.src) && initialTrack.kind === "subtitles" &&
+      Boolean(initialTrack.lang) && Boolean(initialTrack.label) && initialTrack.isDefault === true;
+    check(engine, "film-jump-initial-caption-default", initialDefaultMatches,
+      `src=${initialTrack.src || "missing"}; kind=${initialTrack.kind || "missing"}; lang=${initialTrack.lang || "missing"}; label=${initialTrack.label || "missing"}; default=${initialTrack.isDefault}; expected=true; current=${initialTrack.mode}; previous=none (first entry).`);
+    await page.evaluate((snapshot) => {
+      window.__shadowPlayerCaptionModeBeforeFilmJumpClose = { ...snapshot, evidence: "before-close" };
+    }, initialTrack);
     const close = page.locator("[data-film-close]");
     if (await close.count() === 1 && await close.isVisible()) await close.click({ timeout: 3_000 });
   } catch (error) {
@@ -895,13 +916,36 @@ async function checkInitialMediaPolicy(page, engine, requests, reduced) {
   check(engine, "initial-only-hero", unexpected.length === 0, `Initial page requested non-hero video media: ${unexpected.map((entry) => entry.id).join(", ")}.`);
 }
 
-async function checkFilmControls(page, engine, base, data, id, allowDecode, activate = true) {
+async function checkFilmControls(page, engine, base, data, id, allowDecode, activate = true, firstSelection = false) {
   const item = data.byId.get(id);
   const card = page.locator(`[data-film-select="${id}"]`);
   const player = page.locator("[data-film-player]");
   const video = page.locator("[data-film-player] > video[data-film-video]");
   const mp4 = page.locator('[data-film-download="mp4"]');
   const vtt = page.locator('[data-film-download="vtt"]');
+  const previousTrack = await video.evaluate((node, shouldActivate) => {
+    const snapshotKey = "__shadowPlayerCaptionModeBeforeFilmJumpClose";
+    const snapshot = window[snapshotKey];
+    if (snapshot) {
+      delete window[snapshotKey];
+      return snapshot;
+    }
+    if (!shouldActivate) return null;
+    const tracks = [...node.querySelectorAll(":scope > track[data-film-track]")];
+    const track = tracks.length === 1 ? tracks[0] : null;
+    if (!track) return null;
+    return {
+      count: tracks.length,
+      src: track.src || "",
+      kind: track.kind || "",
+      lang: track.srclang || "",
+      label: track.label || "",
+      isDefault: track.default,
+      mode: track.track?.mode || "missing",
+      readyState: track.readyState ?? -1,
+      evidence: "before-card-click",
+    };
+  }, activate);
   if (activate) await card.click();
   await page.waitForFunction((expected) => document.querySelector(`[data-film-select="${expected}"]`)?.getAttribute("aria-pressed") === "true", id, { timeout: 5_000 });
   await page.waitForFunction((expected) => {
@@ -919,7 +963,10 @@ async function checkFilmControls(page, engine, base, data, id, allowDecode, acti
       paused: videoNode?.paused ?? true,
       poster: videoNode?.poster || "",
       sources: [...(videoNode?.querySelectorAll(":scope > source") || [])].map((source) => ({ type: source.type, src: source.src })),
-      track: [...(videoNode?.querySelectorAll(":scope > track[data-film-track]") || [])].map((track) => ({ src: track.src, kind: track.kind, language: track.srclang, label: track.label, isDefault: track.default })),
+      track: [...(videoNode?.querySelectorAll(":scope > track[data-film-track]") || [])].map((track) => ({
+        src: track.src, kind: track.kind, language: track.srclang, label: track.label, isDefault: track.default,
+        readyState: track.readyState, mode: track.track?.mode || "missing",
+      })),
       captionLocale: selector?.value || "",
       captionLabel: selectedOption?.textContent?.trim() || "",
       captionDownload: download?.href || "",
@@ -949,7 +996,18 @@ async function checkFilmControls(page, engine, base, data, id, allowDecode, acti
     `Card poster URL disagrees with manifest for ${id}.`);
   const trackMatches = Boolean(expectedCaption) && state.track.length === 1 && state.track[0].src === expectedCaption &&
     state.track[0].kind === "subtitles" && state.track[0].language === state.captionLocale &&
-    state.track[0].label === state.captionLabel && state.track[0].isDefault;
+    state.track[0].label === state.captionLabel;
+  const previousModeKnown = Boolean(previousTrack) && previousTrack.count === 1 && Boolean(previousTrack.src) &&
+    previousTrack.kind === "subtitles" && Boolean(previousTrack.lang) && Boolean(previousTrack.label) &&
+    typeof previousTrack.isDefault === "boolean" && ["disabled", "hidden", "showing"].includes(previousTrack.mode) &&
+    Number.isInteger(previousTrack.readyState) && previousTrack.readyState >= 0;
+  const expectedDefault = previousModeKnown
+    ? !(previousTrack.mode === "disabled" && (!previousTrack.isDefault || previousTrack.readyState === 2))
+    : (firstSelection ? true : null);
+  const currentTrack = state.track[0] || {};
+  const defaultMatches = expectedDefault !== null && state.track.length === 1 && currentTrack.isDefault === expectedDefault;
+  check(engine, `caption-default-follows-previous-mode-${id}`, defaultMatches,
+    `src=${currentTrack.src || "missing"}; kind=${currentTrack.kind || "missing"}; lang=${currentTrack.language || "missing"}; label=${currentTrack.label || "missing"}; default=${currentTrack.isDefault}; expected=${expectedDefault === null ? "unavailable" : expectedDefault}; current=${currentTrack.mode || "missing"}; previous=${previousTrack ? `${previousTrack.mode}/${previousTrack.isDefault}/${previousTrack.readyState} (${previousTrack.evidence || "observed"})` : "none (first entry)"}.`);
   const expectedFilename = expectedCaption ? new URL(expectedCaption).pathname.split("/").at(-1) : "";
   const filenameMatches = state.captionLocale === "en"
     ? state.captionFilename === expectedFilename
@@ -1181,8 +1239,8 @@ async function waitForMetadata(page, minimumReadyState = 1, expectedSource = nul
   }, { minimum: minimumReadyState, source: expectedSource }, { timeout: 20_000 });
   return page.locator("[data-film-player] > video[data-film-video]").evaluate((node) => ({ readyState: node.readyState, duration: node.duration, error: node.error?.code ?? null, currentSrc: node.currentSrc }));
 }
-async function checkDecodedFilm(page, engine, data, id, { activate = true, expectedPlaying = true, expectedTime = null } = {}) {
-  const { video, item, chapters } = await checkFilmControls(page, engine, page.url(), data, id, true, activate);
+async function checkDecodedFilm(page, engine, data, id, { activate = true, expectedPlaying = true, expectedTime = null, firstSelection = false } = {}) {
+  const { video, item, chapters } = await checkFilmControls(page, engine, page.url(), data, id, true, activate, firstSelection);
   const expectedSource = voicePlaybackHref(page.url(), data, id, item);
   let metadata;
   try { metadata = await waitForMetadata(page, expectedPlaying ? 2 : 1, expectedPlaying ? expectedSource : null); }
@@ -2097,11 +2155,26 @@ async function checkEngine(name, launcher, channel, mode, base, data) {
         await gotoWithRetry(page, deepUrl.href);
         await page.waitForFunction(() => document.querySelector('[data-film-select="01-tour"]')?.getAttribute("aria-pressed") === "true", null, { timeout: 8_000 });
         const expectedDeepTime = Number(deepUrl.searchParams.get("t"));
-        await checkDecodedFilm(page, name, data, "01-tour", { activate: false, expectedPlaying: false, expectedTime: expectedDeepTime });
+        await checkDecodedFilm(page, name, data, "01-tour", { activate: false, expectedPlaying: false, expectedTime: expectedDeepTime, firstSelection: true });
         check(name, "finite-time-deep-link", new URL(page.url()).searchParams.get("film") === "01-tour" && Number.isFinite(Number(new URL(page.url()).searchParams.get("t"))) && new URL(page.url()).hash === "#films",
           "Film deep-link parameters were not preserved as finite values.");
         const keyboardCard = page.locator('[data-film-select="01-tour"]');
         await keyboardCard.focus();
+        await page.locator("[data-film-player] > video[data-film-video]").evaluate((node) => {
+          const tracks = [...node.querySelectorAll(":scope > track[data-film-track]")];
+          const track = tracks.length === 1 ? tracks[0] : null;
+          window.__shadowPlayerCaptionModeBeforeFilmJumpClose = track ? {
+            count: tracks.length,
+            src: track.src || "",
+            kind: track.kind || "",
+            lang: track.srclang || "",
+            label: track.label || "",
+            isDefault: track.default,
+            mode: track.track?.mode || "missing",
+            readyState: track.readyState ?? -1,
+            evidence: "before-keyboard-selection",
+          } : null;
+        });
         await page.keyboard.press("Enter");
         check(name, "keyboard-selection", await keyboardCard.getAttribute("aria-pressed") === "true", "Enter did not activate a focused film selection button.");
         const first = await checkDecodedFilm(page, name, data, "01-tour", { activate: false, expectedPlaying: true });
@@ -2253,3 +2326,4 @@ async function main() {
 await main();
 // Modified by: OpenAI-Codex_Website03
 // Modified by: OpenAI-Codex_D14
+// Modified by: OpenAI-Codex_D15

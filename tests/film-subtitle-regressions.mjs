@@ -1,5 +1,6 @@
 // Static subtitle, film-entry, and legacy-link contract checks for the published Website.
 // Modified by: OpenAI-Codex_Website02
+// Modified by: OpenAI-Codex_CaptionD15
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFile, readdir } from "node:fs/promises";
@@ -420,10 +421,65 @@ assert.match(playerModule, /(?:ui\.)?track\.src\s*=/, "Selected VTT is assigned 
 assert.match(playerModule, /download/, "Subtitle download uses a native downloadable asset");
 assert.match(playerModule, /film-captions/, "Translated VTT files use the local caption directory");
 assert.match(playerModule, /textTracks|\.mode\b/, "Caption switching reads native track state");
-assert.match(playerModule, /const previousMode\s*=\s*ui\.track\?\.hasAttribute\(["']src["']\)[\s\S]*?\[["']disabled["']\s*,\s*["']hidden["']\s*,\s*["']showing["']\]/,
-  "Caption replacement captures the native disabled, hidden, or showing state");
-assert.match(playerModule, /track\.default\s*=\s*previousMode\s*!==\s*["']disabled["']/, "A disabled native CC choice stays disabled on the replacement track");
-assert.match(playerModule, /track\.track\.mode\s*=\s*previousMode/, "Replacement track restores the user's previous native caption mode");
+const activeTrackStart = playerModule.indexOf("function activeCaptionTrack()");
+const activeTrackEnd = playerModule.indexOf("\n  function rememberCaptionMode()", activeTrackStart);
+assert.ok(activeTrackStart >= 0 && activeTrackEnd > activeTrackStart,
+  "Caption mode capture has a bounded active-track ownership check");
+const activeTrackSource = playerModule.slice(activeTrackStart, activeTrackEnd);
+assert.match(activeTrackSource, /!state\.selectedId/, "No pre-selection placeholder track can become a caption preference");
+assert.match(activeTrackSource, /state\.selectedRecord\?\.id\s*!==\s*state\.selectedId/,
+  "Only the currently selected film may own the native track");
+assert.match(activeTrackSource, /track\.hasAttribute\(["']data-film-track["']\)/,
+  "The recorded node must be the player's film track");
+assert.match(activeTrackSource, /ui\.video\.contains\(track\)/, "The selected video must own the track node");
+assert.match(activeTrackSource, /!track\.hasAttribute\(["']src["']\)\s*\|\|\s*!track\.src/,
+  "A missing subtitle source cannot be recorded as a preference");
+assert.match(activeTrackSource, /captionUrl\(state\.selectedRecord,\s*track\.srclang\)/,
+  "Track language must resolve through the current film's safe caption URL");
+assert.match(activeTrackSource, /source\?\.href\s*===\s*track\.src/,
+  "Only the exact validated source assigned to this track is accepted");
+const rememberStart = playerModule.indexOf("function rememberCaptionMode()");
+const rememberEnd = playerModule.indexOf("\n  function captionUrl(", rememberStart);
+assert.ok(rememberStart >= 0 && rememberEnd > rememberStart, "Native caption mode recording remains bounded");
+const rememberSource = playerModule.slice(rememberStart, rememberEnd);
+assert.match(rememberSource, /activeCaptionTrack\(\)/, "Mode capture uses the validated active owner");
+assert.match(rememberSource, /["']disabled["']\s*,\s*["']hidden["']\s*,\s*["']showing["']/,
+  "Only the three native subtitle modes are retained");
+assert.match(rememberSource, /mode\s*===\s*["']disabled["']\s*&&\s*track\.default\s*&&\s*track\.readyState\s*!==\s*2/,
+  "A transient disabled default before the track loads does not replace the default preference");
+assert.ok(rememberSource.indexOf("track.readyState !== 2") < rememberSource.indexOf("state.captionMode = mode"),
+  "The initial default guard runs before storing native mode");
+assert.match(playerModule, /captionMode:\s*null/, "A first-open placeholder does not initialize a disabled preference");
+const replaceStart = playerModule.indexOf("function replaceTrack(");
+const replaceEnd = playerModule.indexOf("\n  function tryPlaySelected(", replaceStart);
+assert.ok(replaceStart >= 0 && replaceEnd > replaceStart, "Native track replacement remains bounded");
+const replaceSource = playerModule.slice(replaceStart, replaceEnd);
+assert.match(replaceSource, /state\.selectedId\s*===\s*record\.id\)\s*rememberCaptionMode\(\)/,
+  "Same-film language replacement records its current user mode first");
+assert.match(replaceSource, /const previousMode\s*=\s*\[["']disabled["']\s*,\s*["']hidden["']\s*,\s*["']showing["']\]\s*\.includes\(state\.captionMode\)/,
+  "Replacement uses the validated remembered mode, not an unrelated old track");
+assert.match(replaceSource, /track\.default\s*=\s*previousMode\s*!==\s*["']disabled["']/,
+  "An explicitly disabled native CC choice stays disabled on the replacement track");
+assert.match(replaceSource, /track\.track\.mode\s*=\s*previousMode/,
+  "Replacement restores hidden or showing native caption mode");
+const switchStart = playerModule.indexOf("async function selectFilm(");
+const switchEnd = playerModule.indexOf("\n  function closePlayer(", switchStart);
+assert.ok(switchStart >= 0 && switchEnd > switchStart, "Film switching mode capture remains bounded");
+const switchSource = playerModule.slice(switchStart, switchEnd);
+const switchCapture = switchSource.indexOf("rememberCaptionMode()");
+const switchSelection = switchSource.indexOf("state.selectedId = id");
+assert.ok(switchCapture >= 0 && switchSelection > switchCapture,
+  "The old active track is captured before the selected film owner changes");
+const closeStart = playerModule.indexOf("function closePlayer(");
+const closeEnd = playerModule.indexOf("\n  async function loadManifest(", closeStart);
+assert.ok(closeStart >= 0 && closeEnd > closeStart, "Player close mode capture remains bounded");
+const closeSource = playerModule.slice(closeStart, closeEnd);
+const closeCapture = closeSource.indexOf("rememberCaptionMode()");
+const closeOwnerClear = closeSource.indexOf("state.selectedId = null");
+const closeSourceRemoval = closeSource.indexOf('ui.track.removeAttribute("src")');
+const closeLoad = closeSource.indexOf("ui.video.load()");
+assert.ok(closeCapture >= 0 && closeOwnerClear > closeCapture && closeSourceRemoval > closeOwnerClear && closeLoad > closeSourceRemoval,
+  "Close captures the real mode before owner/source removal and video.load()");
 assert.match(playerModule, /captionsError/, "Subtitle failures retain a translated recovery message");
 
 assert.match(playerModule, /URLSearchParams/, "Legacy links are parsed with URL parameters");
