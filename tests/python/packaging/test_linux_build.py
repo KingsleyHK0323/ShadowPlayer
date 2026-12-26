@@ -272,6 +272,33 @@ class DebianSonameAdvisoryTests(unittest.TestCase):
             with self.subTest(failure=failure), self.assertRaisesRegex(linux_build.LinuxBuildError, failure):
                 self.resolve(message, inventory=inventory)
 
+    # OpenAI-Codex_SourceCode05
+    def test_hyphenated_version_uses_the_dpkg_key_without_weakening_other_checks(self):
+        self.assertEqual(linux_build._shlibs_local_key("libfoo-4abc.so"), ("libfoo", "4abc"))
+        self.assertEqual(linux_build._shlibs_local_key("lib-4.so"), ("lib", "4"))
+        self.assertEqual(linux_build._shlibs_local_key("libfoo-4abc-5rc.so"), ("libfoo-4abc", "5rc"))
+        self.assertEqual(linux_build._shlibs_local_key("libfoo.so.4.1"), ("libfoo", "4.1"))
+        self.assertEqual(linux_build._shlibs_local_key("libfoo-alpha.so"), ("libfoo-alpha", "0"))
+        with self.assertRaises(linux_build.LinuxBuildError):
+            linux_build._shlibs_local_key("libfoo-4/colon.so")
+        with self.assertRaisesRegex(linux_build.LinuxBuildError, "unverified SONAME advisory"):
+            self.resolve(self.warning("libfoo-4abc.so"), inventory=("libfoo-4abc.so",))
+
+    def test_only_public_sonames_also_verified_in_the_bundle_are_disclosed(self):
+        names = ("libtk8.6.so", "libunknown-SECRET.so")
+        lines = (
+            "dpkg-shlibdeps: warning: /private/a has an unexpected SONAME (libtk8.6.so)\n"
+            "dpkg-shlibdeps: warning: /private/b has an unexpected SONAME (libunknown-SECRET.so)\n"
+            "dpkg-shlibdeps: warning: /private/c has an unexpected SONAME (libtcl8.6.so)\n"
+        )
+        with self.assertRaisesRegex(linux_build.LinuxBuildError, "unknown-format") as failure:
+            self.resolve(lines, inventory=names)
+        message = str(failure.exception)
+        self.assertIn("unexpected SONAME (libtk8.6.so)", message)
+        self.assertIn("unexpected SONAME (<soname>)", message)
+        for raw in ("/private", "libunknown-SECRET.so", "libtcl8.6.so"):
+            self.assertNotIn(raw, message)
+
     def test_verified_advisory_does_not_allow_missing_dependencies_or_failure(self):
         soname = "libtk8.6.so"
         for context in ({"stdout": ""}, {"stdout": "shlibs:Depends=\n"}, {"returncode": 2}):
@@ -322,6 +349,20 @@ class DebianPythonSymbolWarningTests(unittest.TestCase):
             fields = linux_build._debian_dependencies(self.app_root, scan_dir)
         return fields, diagnostic.getvalue(), process, readelf
 
+    def test_dpkg_environment_excludes_loader_overrides_only_in_child(self):
+        loader_vars = {"LD_LIBRARY_PATH": "/private/python", "LD_PRELOAD": "/private/preload",
+                       "LD_AUDIT": "/private/audit", "PATH": "/usr/bin"}
+        with patch.dict(os.environ, loader_vars):
+            fields, _diagnostic, process, _readelf = self.resolve([])
+            command = process.call_args.args[0]
+            child_environment = process.call_args.kwargs["env"]
+            self.assertEqual(os.environ["LD_LIBRARY_PATH"], loader_vars["LD_LIBRARY_PATH"])
+        self.assertIn("libc6", fields)
+        self.assertEqual(child_environment["LC_ALL"], "C")
+        self.assertEqual(child_environment["PATH"], "/usr/bin")
+        self.assertFalse(any(name.startswith("LD_") for name in child_environment))
+        self.assertTrue(any(argument.startswith("-l") for argument in command))
+
     def test_verifies_both_warning_forms_and_caches_the_extension_symbol_table(self):
         fields, diagnostic, process, readelf = self.resolve(
             [
@@ -359,7 +400,8 @@ class DebianPythonSymbolWarningTests(unittest.TestCase):
     def test_rejects_symbols_without_a_matching_runtime_definition(self):
         with self.assertRaisesRegex(linux_build.LinuxBuildError, "reason=no-runtime-export") as failure:
             self.resolve([self.plugin_warning(self.extension, "PyUnprovenFixture")])
-        self.assertIn(f"component={self.extension.name}", str(failure.exception))
+        self.assertIn("component=bundled-elf", str(failure.exception))
+        self.assertNotIn(self.extension.name, str(failure.exception))
         self.assertNotIn("PyUnprovenFixture", str(failure.exception))
         self.assertNotIn(str(self.workspace), str(failure.exception))
 
@@ -395,6 +437,82 @@ class DebianPythonSymbolWarningTests(unittest.TestCase):
         ) as failure:
             self.resolve(["dpkg-shlibdeps: warning: UNTRUSTED PRINTABLE FIXTURE"])
         self.assertNotIn("UNTRUSTED PRINTABLE FIXTURE", str(failure.exception))
+
+    def test_reports_distinct_public_templates_without_diagnostic_arguments(self):
+        prefix = "dpkg-shlibdeps: warning: "
+        lines = [
+            prefix + "couldn't parse dynamic symbol definition: USERDATA PyFakeTOKEN " + str(self.workspace),
+            prefix + "couldn't parse dynamic symbol definition: SECOND-HIDDEN",
+            prefix + "couldn't parse dynamic relocation record: PRIVATE-RELOCATION",
+            prefix + f"{self.workspace}/username has an unexpected SONAME (libprivate-token.so)",
+            prefix + f"shared libs info file '{self.workspace}/username' line 9876: bad line 'PRIVATE-LINE'",
+            prefix + "deprecated use of LD_LIBRARY_PATH with private library directory which interferes with "
+            "cross-building, please use -l option instead",
+            prefix + "diversions involved - output may be incorrect",
+        ]
+        with self.assertRaises(linux_build.LinuxBuildError) as failure:
+            self.resolve(lines)
+        message = str(failure.exception)
+        for code in ("dynamic-symbol-definition", "dynamic-relocation-record", "unexpected-soname",
+                     "invalid-shlibs", "private-library-search"):
+            self.assertEqual(message.count(f"template={code}:"), 1)
+        self.assertIn("couldn't parse dynamic symbol definition: <record>", message)
+        self.assertIn("<path> has an unexpected SONAME (<soname>)", message)
+        self.assertIn("shared libs info file '<quoted>' line <number>: bad line '<value>'", message)
+        self.assertIn("Additional ELF dependency resolver diagnostic categories were omitted.", message)
+        self.assertNotIn("template=diversion", message)
+        for raw in (str(self.workspace), "USERDATA", "PyFakeTOKEN", "SECOND-HIDDEN", "PRIVATE-RELOCATION",
+                    "libprivate-token.so", "9876", "PRIVATE-LINE", "username"):
+            self.assertNotIn(raw, message)
+
+    def test_unknown_shape_has_no_token_content_and_failed_exit_still_blocks(self):
+        with self.assertRaises(linux_build.LinuxBuildError) as failure:
+            self.resolve([
+                "dpkg-shlibdeps: warning: TOKEN123 /private/runner/id 4111111 ⚿",
+                "dpkg-shlibdeps: warning: TOKEN456 /another/hidden/id 4222222 ✓",
+            ], returncode=2)
+        message = str(failure.exception)
+        self.assertIn("kind=tool-exit code=2", message)
+        self.assertEqual(message.count("reason=unknown-format"), 1)
+        self.assertIn("shape=identifier,path-like,number,non-ascii length=17-64 words=1-4", message)
+        for raw in ("TOKEN123", "TOKEN456", "/private", "/another", "4111111", "4222222", "⚿", "✓"):
+            self.assertNotIn(raw, message)
+
+    def test_verbose_limits_are_checked_before_diagnostic_classification(self):
+        cases = (
+            ({"MAX_ELF_RESOLVER_STDOUT": 4}, [], "ééé", "output exceeds its limit"),
+            ({"MAX_ELF_RESOLVER_STDERR": 4}, ["ééé"], "", "output exceeds its limit"),
+            ({"MAX_ELF_DIAGNOSTIC_LINES": 1}, ["PRIVATE", "LOCATION"], "", "structure exceeds its limit"),
+            ({"MAX_ELF_DIAGNOSTIC_LINE": 4}, ["PRIVATE"], "", "structure exceeds its limit"),
+        )
+        for limits, lines, stdout, expected in cases:
+            with (self.subTest(limits=limits), patch.multiple(linux_build, **limits),
+                  self.assertRaisesRegex(linux_build.LinuxBuildError, expected) as failure):
+                self.resolve(lines, stdout=stdout)
+            self.assertNotIn("PRIVATE", str(failure.exception))
+
+    def test_origin_diversion_and_error_templates_only_report_fixed_text(self):
+        with self.assertRaises(linux_build.LinuxBuildError) as failure:
+            self.resolve([
+                f"dpkg-shlibdeps: warning: $ORIGIN is used in RPATH of {self.extension} and the corresponding "
+                "directory could not be identified due to lack of DEBIAN sub-directory in the root of package's build tree",
+                "dpkg-shlibdeps: warning: diversions involved - output may be incorrect",
+                f"dpkg-shlibdeps: error: cannot find library libPRIVATE.so needed by {self.extension} "
+                "(ELF format: 'PRIVATE-FORMAT' abi: 'PRIVATE-ABI'; RPATH: '/private/token')",
+            ])
+        message = str(failure.exception)
+        self.assertIn("template=origin-rpath: $ORIGIN is used in RPATH of <path>", message)
+        self.assertIn("template=diversion: diversions involved - output may be incorrect", message)
+        self.assertIn("(ELF format: '<value>' abi: '<value>'; RPATH: '<value>')", message)
+        for raw in (str(self.workspace), self.extension.name, "libPRIVATE.so",
+                    "PRIVATE-FORMAT", "PRIVATE-ABI", "/private/token"):
+            self.assertNotIn(raw, message)
+
+    def test_large_suppressed_counts_report_a_fixed_category(self):
+        with self.assertRaisesRegex(linux_build.LinuxBuildError, "count=above-limit") as failure:
+            self.resolve(["dpkg-shlibdeps: warning: 987654321 other similar warnings have been skipped "
+                          "(use -v to see them all)"])
+        self.assertNotIn("987654321", str(failure.exception))
 
     def test_rejects_fatal_library_errors_and_duplicate_fields(self):
         with self.assertRaisesRegex(linux_build.LinuxBuildError, "reason=missing-library"):

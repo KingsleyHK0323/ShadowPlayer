@@ -38,6 +38,7 @@ MAX_ELF_RESOLVER_STDOUT = 32 * 1024 * 1024
 MAX_ELF_RESOLVER_STDERR = 2 * 1024 * 1024
 MAX_ELF_DIAGNOSTIC_LINES = 4096
 MAX_ELF_DIAGNOSTIC_LINE = 8192
+MAX_ELF_REPORTED_REASONS = 5
 LICENSE_SUFFIXES = {"", ".txt", ".md", ".rst", ".terms"}
 COMPONENT_LICENSE_NAMES = frozenset(("LICENSE.APACHE", "LICENSE.BSD"))
 EXPLICIT_RUNTIME_DEPENDENCIES = ("libxi6",)
@@ -810,6 +811,11 @@ def _readelf_dynamic_symbols(path: Path, readelf: str):
     return frozenset(defined), frozenset(undefined)
 
 
+_SHLIBS_HYPHEN_SONAME = re.compile(
+    r"(?P<library>lib[A-Za-z0-9_+.-]*)-(?P<version>[0-9][A-Za-z0-9_+.-]*)\.so"
+)
+
+
 def _shlibs_local_key(soname: str) -> tuple[str, str]:
     versioned = re.fullmatch(
         r"(?P<library>lib[A-Za-z0-9_+.-]+)\.so\.(?P<version>[0-9]+(?:\.[0-9]+)*)",
@@ -817,6 +823,10 @@ def _shlibs_local_key(soname: str) -> tuple[str, str]:
     )
     if versioned is not None:
         return versioned.group("library"), versioned.group("version")
+    # The dpkg 1.22.6 split_soname branch for <name>-<version>.so is digit-led.
+    hyphenated = _SHLIBS_HYPHEN_SONAME.fullmatch(soname)
+    if hyphenated is not None:
+        return hyphenated.group("library"), hyphenated.group("version")
     unversioned = re.fullmatch(r"(?P<library>lib[A-Za-z0-9_+.-]+)\.so", soname)
     if unversioned is not None:
         return unversioned.group("library"), "0"
@@ -848,6 +858,10 @@ _DPKG_SYMBOL_WARNINGS = (
         rf"symbol (?P<symbol>{_DPKG_SYMBOL}): it's probably a plugin",
     )),
 )
+_DPKG_UNVERSIONED_SONAME = re.compile(
+    r"dpkg-shlibdeps: warning: can't extract name and version from library name "
+    r"'(?P<soname>lib[A-Za-z0-9_+.-]+\.so)'",
+)
 _DPKG_SUPPRESSED_WARNINGS = re.compile(
     r"dpkg-shlibdeps: warning: (?P<count>[0-9]{1,9}) "
     r"(?:similar warning has been skipped \(use -v to see it\)|"
@@ -860,14 +874,161 @@ _DPKG_REDUNDANT_DEPENDENCY = re.compile(
 )
 
 
-def _unproven_symbol(kind: str, line: int, reason: str, *, component=None, symbol=None):
-    """Report fixed categories and identifiers already verified in the bundle."""
+# C-locale messages from dpkg 1.22.6, scripts/dpkg-shlibdeps.pl.
+# OpenAI-Codex_SourceCode05
+_DPKG_DIAGNOSTIC_TEMPLATES = (
+    ("package-directory",
+     "binaries to analyze should already be installed in their package's directory"),
+    ("origin-rpath",
+     "$ORIGIN is used in RPATH of {path} and the corresponding directory could not be "
+     "identified due to lack of DEBIAN sub-directory in the root of package's build tree"),
+    ("unneeded-link",
+     "{path} should not be linked against {soname} (it uses none of the library's symbols)"),
+    ("unexpected-soname", "{path} has an unexpected SONAME ({soname})"),
+    # Dpkg/Shlibs/Objdump/Object.pm and Dpkg/Shlibs.pm, also from dpkg 1.22.6.
+    ("dynamic-symbol-definition", "couldn't parse dynamic symbol definition: {record}"),
+    ("dynamic-relocation-record", "couldn't parse dynamic relocation record: {record}"),
+    ("unknown-executable-format", "unknown executable format in file '{quoted}'"),
+    ("private-library-search",
+     "deprecated use of LD_LIBRARY_PATH with private library directory which interferes with "
+     "cross-building, please use -l option instead"),
+    ("private-library-search", "use -l option instead of LD_LIBRARY_PATH"),
+    ("unversioned-soname", "can't extract name and version from library name '{soname}'"),
+    ("missing-library",
+     "cannot find library {soname} needed by {path} (ELF format: '{value}' abi: '{value}'; RPATH: '{value}')"),
+    ("missing-dependency-info", "no dependency information found for {path} (used by {path})"),
+    ("invalid-shlibs", "shared libs info file '{quoted}' line {number}: bad line '{value}'"),
+    ("missing-shlibs-file", "unable to open shared libs info file '{quoted}'"),
+    ("cannot-open-file", "cannot open file {path}"),
+    ("invalid-dependency", "invalid dependency got generated: {path}"),
+    ("lookup-output", "unknown output from dpkg --search: '{value}'"),
+    ("diversion", "diversions involved - output may be incorrect"),
+    ("invalid-admin-directory", "administrative directory '{quoted}' does not exist"),
+    ("unknown-dependency-field", "unrecognized dependency field '{value}'"),
+    ("dependency-parse", "cannot parse Build-Depends/Build-Depends-Arch field"),
+    ("dependency-errors", "cannot continue due to the error above"),
+    ("dependency-errors", "cannot continue due to the errors listed above"),
+)
+_DPKG_DIAGNOSTIC_SLOTS = {
+    "path": r".{1,8192}?",
+    "quoted": r"[^']{1,8192}",
+    "record": r".{1,8192}",
+    "value": r"[^']{0,8192}",
+    "number": r"[0-9]{1,9}",
+    "soname": r"(?P<soname>[A-Za-z0-9_+.-]{1,128})",
+}
+_DPKG_PUBLIC_BUNDLED_SONAMES = frozenset((
+    "libtcl8.6.so", "libtk8.6.so", "libpython3.14.so", "libpython3.14.so.1.0",
+))
+
+
+def _dpkg_diagnostic_template_pattern(template):
+    parts = re.split(r"(\{[a-z]+\})", template)
+    return re.compile("".join(
+        _DPKG_DIAGNOSTIC_SLOTS[part[1:-1]] if index % 2 else re.escape(part)
+        for index, part in enumerate(parts)
+    ))
+
+
+_DPKG_PUBLIC_DIAGNOSTICS = tuple(
+    (code, template, _dpkg_diagnostic_template_pattern(template))
+    for code, template in _DPKG_DIAGNOSTIC_TEMPLATES
+)
+
+
+def _dpkg_size_band(size):
+    if size == 0:
+        return "empty"
+    for limit, label in ((4, "1-4"), (16, "5-16"), (64, "17-64"), (256, "65-256")):
+        if size <= limit:
+            return label
+    return "257+"
+
+
+def _dpkg_unknown_shape(message):
+    words = message.split()
+    kinds = []
+    for token in words[:6]:
+        if re.fullmatch(r"[A-Za-z]+", token):
+            kind = "word"
+        elif re.fullmatch(r"[0-9]+", token):
+            kind = "number"
+        elif not token.isascii():
+            kind = "non-ascii"
+        elif not token.isprintable():
+            kind = "control"
+        elif "/" in token or "\\" in token:
+            kind = "path-like"
+        elif re.fullmatch(r"[A-Za-z0-9_@.+-]+", token):
+            kind = "identifier"
+        else:
+            kind = "punctuated"
+        kinds.append(kind)
+    shape = ",".join(kinds) or "empty"
+    if len(words) > 6:
+        shape += ",more"
+    return f"shape={shape} length={_dpkg_size_band(len(message))} words={_dpkg_size_band(len(words))}"
+
+
+def _dpkg_public_diagnostic(line, sonames):
+    prefix = re.match(r"dpkg-shlibdeps: (warning|error):[ \t]*", line)
+    kind = prefix.group(1) if prefix else "stderr"
+    body = line[prefix.end():] if prefix else line
+    if prefix:
+        for code, template, matcher in _DPKG_PUBLIC_DIAGNOSTICS:
+            match = matcher.fullmatch(body)
+            if match is None:
+                continue
+            soname = match.groupdict().get("soname")
+            public_soname = soname if soname in _DPKG_PUBLIC_BUNDLED_SONAMES and soname in sonames else "<soname>"
+            rendered = re.sub(
+                r"\{([a-z]+)\}",
+                lambda slot: public_soname if slot.group(1) == "soname" else f"<{slot.group(1)}>",
+                template,
+            )
+            return kind, code, f"template={code}: {rendered}"
+    return kind, "other", _dpkg_unknown_shape(body)
+
+
+class _DpkgFailures:
+    """Keep the first occurrence of up to five distinct, public diagnostics."""
+
+    def __init__(self):
+        self.messages = {}
+        self.more = False
+
+    def add(self, key, message):
+        if key in self.messages:
+            return
+        if len(self.messages) >= MAX_ELF_REPORTED_REASONS:
+            self.more = True
+            return
+        self.messages[key] = message
+
+    def add_unclassified(self, line, line_number, sonames):
+        kind, code, detail = _dpkg_public_diagnostic(line, sonames)
+        self.add(
+            ("unknown-format", kind, code, detail),
+            "The ELF dependency resolver emitted an unclassified warning "
+            f"(kind={kind} line={line_number} reason=unknown-format). {detail}",
+        )
+
+    def fail_if_present(self):
+        if self.messages:
+            summary = "\n".join(self.messages.values())
+            if self.more:
+                summary += "\nAdditional ELF dependency resolver diagnostic categories were omitted."
+            raise LinuxBuildError(summary)
+
+
+def _unproven_symbol(kind: str, line: int, reason: str, *, verified_component=False,
+                     verified_symbol=None):
     context = f"kind={kind} line={line} reason={reason}"
-    if component is not None and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.+-]{0,95}", component):
-        context += f" component={component}"
-    if symbol is not None:
-        context += f" symbol={symbol}"
-    return LinuxBuildError(f"The ELF resolver reported an unproven missing symbol ({context}).")
+    if verified_component:
+        context += " component=bundled-elf"
+    if verified_symbol is not None and re.fullmatch(r"(?:Py|_Py)[A-Za-z0-9_]{1,125}", verified_symbol):
+        context += f" symbol={verified_symbol}"
+    return f"The ELF resolver reported an unproven missing symbol ({context})."
 
 
 def _debian_dependencies(app_root: Path, workspace: Path) -> str:
@@ -906,7 +1067,8 @@ def _debian_dependencies(app_root: Path, workspace: Path) -> str:
     command = ["dpkg-shlibdeps", "-v", "-O", "-xshadowplayer"]
     command.extend(f"-e{path}" for path in elf_files)
     command.extend(f"-l{directory}" for directory in library_dirs)
-    environment = dict(os.environ)
+    # Keep setup-python and the host loader environment out of dpkg's library search.
+    environment = {name: value for name, value in os.environ.items() if not name.startswith("LD_")}
     environment["LC_ALL"] = "C"
     try:
         result = subprocess.run(command, cwd=workspace, env=environment,
@@ -915,8 +1077,11 @@ def _debian_dependencies(app_root: Path, workspace: Path) -> str:
                                 errors="replace", check=False)
     except OSError:
         raise LinuxBuildError("The ELF dependency resolver could not be started.") from None
-    if len(result.stdout) > MAX_ELF_RESOLVER_STDOUT or len(result.stderr) > MAX_ELF_RESOLVER_STDERR:
-        raise LinuxBuildError("The ELF resolver diagnostic output exceeds its limit.")
+    # The verbose tool output is captured and only examined within these byte limits.
+    for stream, limit in ((result.stdout, MAX_ELF_RESOLVER_STDOUT),
+                          (result.stderr, MAX_ELF_RESOLVER_STDERR)):
+        if len(stream) > limit or len(stream.encode("utf-8", errors="replace")) > limit:
+            raise LinuxBuildError("The ELF resolver diagnostic output exceeds its limit.")
     stderr_lines = tuple(line.strip() for line in result.stderr.splitlines() if line.strip())
     if (len(stderr_lines) > MAX_ELF_DIAGNOSTIC_LINES
             or any(len(line) > MAX_ELF_DIAGNOSTIC_LINE for line in stderr_lines)):
@@ -928,25 +1093,44 @@ def _debian_dependencies(app_root: Path, workspace: Path) -> str:
         ("missing-symbol-information", ("cannot extract symbols", "could not extract symbols",
                                         "unresolved")),
     )
+    failures = _DpkgFailures()
+    preflight_errors = set()
     for line_number, line in enumerate(stderr_lines, start=1):
         skipped = _DPKG_SUPPRESSED_WARNINGS.fullmatch(line)
         if skipped is not None:
-            raise LinuxBuildError(
+            count = int(skipped.group("count"))
+            reported_count = count if count <= MAX_ELF_DIAGNOSTIC_LINES else "above-limit"
+            failures.add(
+                "skipped-warnings",
                 "The ELF dependency resolver suppressed symbol warnings "
-                f"(kind=skipped-warnings line={line_number} count={int(skipped.group('count'))})."
+                f"(kind=skipped-warnings line={line_number} count={reported_count}).",
             )
+            preflight_errors.add(line_number)
+            continue
         folded = line.casefold()
         for reason, fragments in fatal_diagnostics:
             if any(fragment in folded for fragment in fragments):
-                raise LinuxBuildError(
+                _kind, _code, detail = _dpkg_public_diagnostic(line, sonames)
+                failures.add(
+                    ("dependency-failure", reason, detail),
                     "The ELF dependency resolver did not produce a clean result "
-                    f"(kind=dependency-failure line={line_number} reason={reason})."
+                    f"(kind=dependency-failure line={line_number} reason={reason}). {detail}",
                 )
+                preflight_errors.add(line_number)
     if result.returncode != 0:
-        raise LinuxBuildError(
-            f"The ELF dependency resolver did not produce a clean result "
-            f"(kind=tool-exit code={result.returncode} stderr-lines={len(stderr_lines)})."
+        failures.add(
+            "tool-exit",
+            "The ELF dependency resolver did not produce a clean result "
+            f"(kind=tool-exit code={result.returncode} stderr-lines={len(stderr_lines)}).",
         )
+    if failures.messages:
+        for line_number, line in enumerate(stderr_lines, start=1):
+            if (line_number not in preflight_errors
+                    and _DPKG_REDUNDANT_DEPENDENCY.fullmatch(line) is None
+                    and _DPKG_UNVERSIONED_SONAME.fullmatch(line) is None
+                    and not any(pattern.fullmatch(line) for _kind, pattern in _DPKG_SYMBOL_WARNINGS)):
+                failures.add_unclassified(line, line_number, sonames)
+        failures.fail_if_present()
 
     readelf = shutil.which("readelf")
     if readelf is None:
@@ -954,6 +1138,7 @@ def _debian_dependencies(app_root: Path, workspace: Path) -> str:
     canonical_root = app_root.resolve(strict=True)
     elf_paths = frozenset(path.resolve(strict=True) for path in elf_files)
     python_exports = None
+    runtime_table_failed = False
     symbol_tables = {}
     accepted_python_api_warnings = {"public": 0, "plugin": 0}
     unversioned_soname_advisories = 0
@@ -962,72 +1147,75 @@ def _debian_dependencies(app_root: Path, workspace: Path) -> str:
         if _DPKG_REDUNDANT_DEPENDENCY.fullmatch(line) is not None:
             redundant_dependency_advisories += 1
             continue
-        unversioned_warning = re.fullmatch(
-            r"dpkg-shlibdeps: warning: can't extract name and version from library name "
-            r"'(?P<soname>lib[A-Za-z0-9_+.-]+\.so)'",
-            line,
-        )
+        unversioned_warning = _DPKG_UNVERSIONED_SONAME.fullmatch(line)
         if unversioned_warning is not None:
             soname = unversioned_warning.group("soname")
             # dpkg also recognizes <name>-<version>.so as a versioned SONAME.
-            if soname not in sonames or re.search(r"-[0-9].*\.so$", soname):
-                raise LinuxBuildError(
+            if soname not in sonames or _SHLIBS_HYPHEN_SONAME.fullmatch(soname) is not None:
+                _kind, _code, detail = _dpkg_public_diagnostic(line, sonames)
+                failures.add(
+                    ("soname", detail),
                     "The ELF resolver reported an unverified SONAME advisory "
-                    f"(kind=soname line={line_number} reason=unproven-unversioned-soname)."
+                    f"(kind=soname line={line_number} reason=unproven-unversioned-soname). {detail}",
                 )
-            unversioned_soname_advisories += 1
+            else:
+                unversioned_soname_advisories += 1
             continue
         for kind, pattern in _DPKG_SYMBOL_WARNINGS:
             match = pattern.fullmatch(line)
             if match is not None:
                 break
         else:
-            if line.startswith("dpkg-shlibdeps: warning:"):
-                category = "warning"
-            elif line.startswith("dpkg-shlibdeps: error:"):
-                category = "error"
-            else:
-                category = "stderr"
-            raise LinuxBuildError(
-                "The ELF dependency resolver emitted an unclassified warning "
-                f"(kind={category} line={line_number} reason=unknown-format)."
-            )
+            failures.add_unclassified(line, line_number, sonames)
+            continue
 
         path = Path(match.group("path"))
         if not path.is_absolute():
             path = workspace / path
         if not path.is_relative_to(canonical_root) or path not in elf_paths or path.suffix != ".so":
-            raise _unproven_symbol(kind, line_number, "unverified-extension-path")
+            reason = "unverified-extension-path"
+            failures.add((kind, reason), _unproven_symbol(kind, line_number, reason))
+            continue
 
         symbol = match.group("symbol")
+        verified_symbol = None
         if not symbol.startswith(("Py", "_Py")):
-            raise _unproven_symbol(kind, line_number, "not-cpython-api", component=path.name)
-        if python_exports is None:
-            try:
-                python_exports = _bundled_python_api_exports(elf_paths, readelf)
-            except LinuxBuildError:
-                raise _unproven_symbol(
-                    kind, line_number, "runtime-symbol-table", component=path.name,
-                ) from None
-        if symbol not in python_exports:
-            raise _unproven_symbol(kind, line_number, "no-runtime-export", component=path.name)
-        if path not in symbol_tables:
-            try:
-                symbol_tables[path] = _readelf_dynamic_symbols(path, readelf)
-            except LinuxBuildError:
-                raise _unproven_symbol(
-                    kind, line_number, "extension-symbol-table", component=path.name, symbol=symbol,
-                ) from None
-        defined, undefined = symbol_tables[path]
-        if not any(re.fullmatch(r"PyInit_[A-Za-z0-9_]+", name) for name in defined):
-            raise _unproven_symbol(
-                kind, line_number, "no-extension-entry-point", component=path.name, symbol=symbol,
-            )
-        if symbol not in undefined:
-            raise _unproven_symbol(
-                kind, line_number, "no-undefined-reference", component=path.name, symbol=symbol,
-            )
-        accepted_python_api_warnings[kind] += 1
+            reason = "not-cpython-api"
+        else:
+            if python_exports is None and not runtime_table_failed:
+                try:
+                    python_exports = _bundled_python_api_exports(elf_paths, readelf)
+                except LinuxBuildError:
+                    runtime_table_failed = True
+            if runtime_table_failed:
+                reason = "runtime-symbol-table"
+            elif symbol not in python_exports:
+                reason = "no-runtime-export"
+            else:
+                verified_symbol = symbol
+                if path not in symbol_tables:
+                    try:
+                        symbol_tables[path] = _readelf_dynamic_symbols(path, readelf)
+                    except LinuxBuildError:
+                        symbol_tables[path] = None
+                tables = symbol_tables[path]
+                if tables is None:
+                    reason = "extension-symbol-table"
+                else:
+                    defined, undefined = tables
+                    if not any(re.fullmatch(r"PyInit_[A-Za-z0-9_]+", name) for name in defined):
+                        reason = "no-extension-entry-point"
+                    elif symbol not in undefined:
+                        reason = "no-undefined-reference"
+                    else:
+                        accepted_python_api_warnings[kind] += 1
+                        continue
+        failures.add(
+            (kind, reason),
+            _unproven_symbol(kind, line_number, reason, verified_component=True,
+                             verified_symbol=verified_symbol),
+        )
+    failures.fail_if_present()
     fields = [line[len("shlibs:Depends="):] for line in result.stdout.splitlines()
               if line.startswith("shlibs:Depends=")]
     if len(fields) != 1 or not fields[0].strip():
