@@ -11,8 +11,10 @@ use a game, network service, or user learning files.
 from __future__ import annotations
 
 # OpenAI-Codex_LinuxPack
+# OpenAI-Codex_SourceCode01
 
 import argparse
+from array import array
 import hashlib
 import importlib.metadata
 import json
@@ -418,27 +420,32 @@ def _x11_connection():
         support = root.get_full_property(
             connection.intern_atom("_NET_SUPPORTING_WM_CHECK"), X.AnyPropertyType,
         )
-        client_list = root.get_full_property(
-            connection.intern_atom("_NET_CLIENT_LIST"), Xatom.WINDOW,
-        )
+        client_list_atom = connection.intern_atom("_NET_CLIENT_LIST")
     except Exception:
         raise AcceptanceFailure("x11_connection") from None
     _require(support is not None and len(support.value) == 1, "x11_window_manager")
-    _require(client_list is not None, "x11_window_manager")
-    return connection, root, X, Xatom, xevent
+    _client_window_ids(root, client_list_atom, Xatom)
+    return connection, root, X, Xatom, xevent, client_list_atom
 
 
-def _client_window_ids(root, Xatom) -> tuple[int, ...]:
+def _client_window_ids(root, client_list_atom: int, Xatom) -> tuple[int, ...]:
     try:
-        prop = root.get_full_property(root.display.intern_atom("_NET_CLIENT_LIST"), Xatom.WINDOW)
+        prop = root.get_full_property(client_list_atom, Xatom.WINDOW)
     except Exception:
-        return ()
-    if prop is None:
-        return ()
-    try:
-        return tuple(int(item) for item in prop.value)
-    except (TypeError, ValueError, OverflowError):
-        return ()
+        raise AcceptanceFailure("x11_client_list_read") from None
+    # python-xlib decodes a 32-bit property to an unsigned array, even when empty.
+    values = getattr(prop, "value", None)
+    _require(
+        getattr(prop, "property_type", None) == Xatom.WINDOW
+        and getattr(prop, "format", None) == 32
+        and getattr(prop, "bytes_after", None) == 0
+        and isinstance(values, array) and values.typecode in ("I", "L")
+        and values.itemsize == 4,
+        "x11_client_list_invalid",
+    )
+    ids = tuple(values)
+    _require(0 not in ids and len(set(ids)) == len(ids), "x11_client_list_invalid")
+    return ids
 
 
 def _pid_for_window(window, pid_atom: int, Xatom) -> int | None:
@@ -466,12 +473,14 @@ def _window_title(window, connection, Xatom) -> str | None:
 
 
 def _find_owned_visible_window(connection, root, pid: int, *, X, Xatom,
+                               client_list_atom: int,
                                expected_window_id: int | None = None):
+    candidates = _client_window_ids(root, client_list_atom, Xatom)
+    if expected_window_id is not None:
+        if expected_window_id not in candidates:
+            return None
+        candidates = (expected_window_id,)
     pid_atom = connection.intern_atom("_NET_WM_PID")
-    candidates = (
-        (expected_window_id,) if expected_window_id is not None
-        else _client_window_ids(root, Xatom)
-    )
     for window_id in candidates:
         try:
             window = connection.create_resource_object("window", int(window_id))
@@ -489,7 +498,7 @@ def _find_owned_visible_window(connection, root, pid: int, *, X, Xatom,
 
 
 def _wait_for_owned_window(connection, root, process: subprocess.Popen, *,
-                           X, Xatom, title_parts: tuple[str, ...],
+                           X, Xatom, client_list_atom: int, title_parts: tuple[str, ...],
                            window_id: int | None = None, timeout: float = 20.0):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -500,7 +509,7 @@ def _wait_for_owned_window(connection, root, process: subprocess.Popen, *,
             raise AcceptanceFailure("x11_connection") from None
         result = _find_owned_visible_window(
             connection, root, process.pid, X=X, Xatom=Xatom,
-            expected_window_id=window_id,
+            client_list_atom=client_list_atom, expected_window_id=window_id,
         )
         if result is not None and all(part in result[1] for part in title_parts):
             return result
@@ -538,17 +547,18 @@ def _wait_for_exit(process: subprocess.Popen, *, code: str, timeout: float) -> N
     _require(return_code == 0, code)
 
 
-def _wait_window_removed(root, window_id: int, Xatom, *, code: str) -> None:
+def _wait_window_removed(root, window_id: int, Xatom, *, client_list_atom: int,
+                         code: str) -> None:
     deadline = time.monotonic() + 3.0
     while time.monotonic() < deadline:
-        if window_id not in _client_window_ids(root, Xatom):
+        if window_id not in _client_window_ids(root, client_list_atom, Xatom):
             return
         time.sleep(0.05)
     raise AcceptanceFailure(code)
 
 
 def _check_gui_window(executable: Path, *, environment: dict[str, str],
-                      connection, root, X, Xatom, xevent) -> None:
+                      connection, root, X, Xatom, xevent, client_list_atom: int) -> None:
     try:
         process = subprocess.Popen(
             [str(executable)], cwd=str(executable.parent), env=environment,
@@ -559,13 +569,14 @@ def _check_gui_window(executable: Path, *, environment: dict[str, str],
         raise AcceptanceFailure("gui_launch") from None
     try:
         window_id, title, window = _wait_for_owned_window(
-            connection, root, process, X=X, Xatom=Xatom,
+            connection, root, process, X=X, Xatom=Xatom, client_list_atom=client_list_atom,
             title_parts=EXPECTED_NOTICE_TITLE_PARTS,
         )
         _require(all(part in title for part in EXPECTED_NOTICE_TITLE_PARTS), "notice_title")
         _request_close(connection, window, X=X, Xatom=Xatom, xevent=xevent)
         _wait_for_exit(process, code="gui_stop", timeout=5.0)
-        _wait_window_removed(root, window_id, Xatom, code="gui_window_persisted")
+        _wait_window_removed(root, window_id, Xatom, client_list_atom=client_list_atom,
+                             code="gui_window_persisted")
     finally:
         if process.poll() is None:
             _stop_direct_process(process)
@@ -626,7 +637,7 @@ def _write_protocol(process: subprocess.Popen, message: dict, code: str) -> None
 
 
 def _check_practice_child(binary: Path, *, environment: dict[str, str],
-                          connection, root, X, Xatom) -> None:
+                          connection, root, X, Xatom, client_list_atom: int) -> None:
     code = "practice_protocol"
     try:
         process = subprocess.Popen(
@@ -657,7 +668,7 @@ def _check_practice_child(binary: Path, *, environment: dict[str, str],
             code,
         )
         window_id, title, _window = _wait_for_owned_window(
-            connection, root, process, X=X, Xatom=Xatom,
+            connection, root, process, X=X, Xatom=Xatom, client_list_atom=client_list_atom,
             title_parts=(PRACTICE_WINDOW_TITLE,), window_id=opened["hwnd"],
         )
         _require(title == PRACTICE_WINDOW_TITLE, code)
@@ -683,14 +694,15 @@ def _check_practice_child(binary: Path, *, environment: dict[str, str],
         _require(
             _find_owned_visible_window(
                 connection, root, process.pid, X=X, Xatom=Xatom,
-                expected_window_id=window_id,
+                client_list_atom=client_list_atom, expected_window_id=window_id,
             ) is not None,
             code,
         )
         process.stdin.close()
         process.stdin = None
         _wait_for_exit(process, code="practice_stop", timeout=5.0)
-        _wait_window_removed(root, window_id, Xatom, code="practice_window_persisted")
+        _wait_window_removed(root, window_id, Xatom, client_list_atom=client_list_atom,
+                             code="practice_window_persisted")
     finally:
         reader.close()
         if process.stdin is not None:
@@ -727,15 +739,17 @@ def main(argv=None) -> int:
             practice, app="ShadowPlayerPractice", commit=commit,
             environment=child_environment, gui=False,
         )
-        connection, root, X, Xatom, xevent = _x11_connection()
+        connection, root, X, Xatom, xevent, client_list_atom = _x11_connection()
         try:
             _check_gui_window(
                 executable, environment=child_environment,
                 connection=connection, root=root, X=X, Xatom=Xatom, xevent=xevent,
+                client_list_atom=client_list_atom,
             )
             _check_practice_child(
                 practice, environment=child_environment,
                 connection=connection, root=root, X=X, Xatom=Xatom,
+                client_list_atom=client_list_atom,
             )
         finally:
             connection.close()

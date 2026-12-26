@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from contextlib import redirect_stderr
+import hashlib
 import io
 import importlib.util
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -348,6 +349,202 @@ class DebianPythonSymbolWarningTests(unittest.TestCase):
               redirect_stderr(io.StringIO()) as diagnostic):
             fields = linux_build._debian_dependencies(self.app_root, scan_dir)
         return fields, diagnostic.getvalue(), process, readelf
+
+    # OpenAI-Codex_SourceCode05
+    @staticmethod
+    def diversion_lines(package, original, archive):
+        warning = "dpkg-shlibdeps: warning: diversions involved - output may be incorrect"
+        return [warning, f" diversion by {package} from: {original}",
+                warning, f" diversion by {package} to: {archive}"]
+
+    def verify_diversion_fixture(self, *, merged=True, missing_archive=False, mismatch=False,
+                                 installed=True, official=True, field=True, ambiguous=False):
+        original = ("/lib/x86_64-linux-gnu/libc.so.6" if merged
+                    else "/usr/lib/x86_64-linux-gnu/libc.so.6")
+        canonical = "/usr/lib/x86_64-linux-gnu/libc.so.6"
+        archive = original + ".usr-is-merged"
+        package = "libc6"
+        version = "2.39-0ubuntu8.7"
+        lines = self.diversion_lines(package, original, archive)
+        pair = [lines[1].strip(), lines[3].strip()]
+        calls = []
+
+        def database(tool, *args):
+            calls.append((tool, *args))
+            if "--listpackage" in args:
+                return [package]
+            if "--truename" in args:
+                return [archive + ".unrelated" if mismatch else archive]
+            if "--search" in args:
+                return pair + ([f"libc6:amd64: {canonical}"] if args[-1] == canonical else [])
+            if "--show" in args:
+                status = "install ok installed" if installed else "install ok unpacked"
+                return [f"libc6:amd64\tamd64\t{status}\t{version}"]
+            if tool == "apt-cache":
+                origin = "azure.archive.ubuntu.com" if official else "archive.ubuntu.com.example.invalid"
+                return [f"  Installed: {version}", "  Version table:",
+                        f" *** {version} 500", f"        500 http://{origin}/ubuntu noble-updates/main amd64 Packages"]
+            self.fail(f"Unexpected read-only tool {tool}")
+
+        def system_library(path):
+            return PurePosixPath(canonical if path in (original, canonical) else path)
+
+        traces = f"dpkg-shlibdeps: debug: Library libc.so.6 found in {original}\n"
+        if ambiguous:
+            traces += "dpkg-shlibdeps: debug: Library libc.so.6 found in /usr/lib/x86_64-linux-gnu/other.so.6\n"
+        traces += "shlibs:Depends=" + ("libc6 (>= 2.34)" if field else "libgcc-s1") + "\n"
+        with (patch.object(linux_build, "_diversion_query", side_effect=database),
+              patch.object(linux_build, "_diversion_system_library", side_effect=system_library),
+              patch.object(linux_build, "_diversion_archive",
+                           return_value=None if merged or missing_archive else PurePosixPath(archive)),
+              patch.object(linux_build, "_diversion_elf") as elf,
+              patch.object(linux_build, "_diversion_library_checksum") as checksum):
+            fields, diagnostic, _process, _readelf = self.resolve(lines + lines, stdout=traces)
+        return fields, diagnostic, calls, elf.call_args_list, checksum.call_args_list
+
+    def test_verifies_repeated_official_merged_usr_pair_without_archive(self):
+        fields, diagnostic, calls, elf, checksum = self.verify_diversion_fixture()
+        self.assertEqual(fields, "libc6 (>= 2.34), libxi6")
+        self.assertEqual(diagnostic, "dpkg-shlibdeps verified system library diversions: 1 (libc6/libc.so.6).\n")
+        self.assertEqual(sum("--listpackage" in call for call in calls), 1)
+        self.assertEqual(sum("--truename" in call for call in calls), 1)
+        self.assertEqual(sum(call[0] == "apt-cache" for call in calls), 1)
+        self.assertEqual([call.args for call in elf], [(PurePosixPath("/usr/lib/x86_64-linux-gnu/libc.so.6"), "libc.so.6")])
+        self.assertEqual(len(checksum), 1)
+
+    # OpenAI-Codex_SourceCode05
+    def test_diversion_package_cache_proves_the_exact_architecture(self):
+        version = "2.39-0ubuntu8.7"
+        identity = [f"libc6:amd64\tamd64\tinstall ok installed\t{version}"]
+        policy = [f"  Installed: {version}", f" *** {version} 500",
+                  "        500 http://azure.archive.ubuntu.com/ubuntu noble-updates/main amd64 Packages"]
+        checked = {}
+        with patch.object(linux_build, "_diversion_query", side_effect=[identity, policy, identity]) as query:
+            self.assertEqual(linux_build._installed_ubuntu_package("libc6", checked), "libc6:amd64")
+            self.assertEqual(linux_build._installed_ubuntu_package("libc6:amd64", checked), "libc6:amd64")
+            self.assertEqual(query.call_count, 2)
+            self.assertEqual(query.call_args.args, ("apt-cache", "policy", "--", "libc6:amd64"))
+            with self.assertRaisesRegex(linux_build.LinuxBuildError, "reason=package-architecture"):
+                linux_build._installed_ubuntu_package("libc6:all", checked)
+            self.assertEqual(query.call_count, 3)
+        self.assertEqual(checked, {"libc6": "libc6:amd64", "libc6:amd64": "libc6:amd64"})
+
+        checked.clear()
+        with patch.object(linux_build, "_diversion_query", side_effect=[identity, policy]):
+            self.assertEqual(linux_build._installed_ubuntu_package("libc6:amd64", checked), "libc6:amd64")
+        self.assertNotIn("libc6", checked)
+
+    def test_diversion_rejects_disagreeing_dpkg_identity_before_archive_lookup(self):
+        cases = (
+            ("libc6:all\tamd64\tinstall ok installed\t2.39", "package-architecture"),
+            ("other:amd64\tamd64\tinstall ok installed\t2.39", "package-identity"),
+        )
+        for record, reason in cases:
+            with (self.subTest(reason=reason),
+                  patch.object(linux_build, "_diversion_query", return_value=[record]) as query,
+                  self.assertRaisesRegex(linux_build.LinuxBuildError, f"reason={reason}")):
+                linux_build._installed_ubuntu_package("libc6", {})
+            query.assert_called_once()
+
+    def test_diversion_reports_only_independently_proved_names(self):
+        with self.assertRaisesRegex(linux_build.LinuxBuildError, "reason=missing-provider-dependency") as failure:
+            self.verify_diversion_fixture(field=False)
+        self.assertIn("diverter=libc6 provider=libc6 soname=libc.so.6", str(failure.exception))
+        self.assertNotIn("/lib/", str(failure.exception))
+        with self.assertRaisesRegex(linux_build.LinuxBuildError, "reason=resolver-provider") as failure:
+            self.verify_diversion_fixture(ambiguous=True)
+        message = str(failure.exception)
+        self.assertIn("diverter=libc6", message)
+        self.assertNotIn("provider=", message)
+        self.assertNotIn("soname=", message)
+        self.assertNotIn("other.so.6", message)
+
+    def test_missing_depends_field_stops_before_diversion_queries(self):
+        path = "/lib/x86_64-linux-gnu/libc.so.6"
+        lines = self.diversion_lines("libc6", path, path + ".usr-is-merged")
+        trace = f"dpkg-shlibdeps: debug: Library libc.so.6 found in {path}\n"
+        with (patch.object(linux_build, "_diversion_query") as query,
+              self.assertRaisesRegex(linux_build.LinuxBuildError, "dependencies could not be resolved")):
+            self.resolve(lines, stdout=trace)
+        query.assert_not_called()
+
+    def test_diversion_tool_failure_preserves_only_fixed_operation_code(self):
+        result = SimpleNamespace(returncode=1, stdout="/tmp/PRIVATE_FROM", stderr="private-token\n")
+        with (patch.object(linux_build.subprocess, "run", return_value=result),
+              self.assertRaisesRegex(linux_build.LinuxBuildError,
+                                     "reason=query-failed operation=divert-target") as failure):
+            linux_build._diversion_query("dpkg-divert", "--truename", "/tmp/PRIVATE_FROM")
+        self.assertNotIn("/tmp", str(failure.exception))
+        self.assertNotIn("private-token", str(failure.exception))
+
+    def test_verifies_archived_file_for_non_merged_system_diversion(self):
+        _fields, _diagnostic, _calls, elf, checksum = self.verify_diversion_fixture(merged=False)
+        self.assertEqual(len(elf), 2)
+        self.assertEqual(len(checksum), 2)
+        self.assertTrue(str(elf[1].args[0]).endswith(".usr-is-merged"))
+
+    def test_diversion_requires_exact_ledger_origin_provider_and_dependency(self):
+        cases = (
+            ({"mismatch": True}, "diversion-database"),
+            ({"installed": False}, "package-not-installed"),
+            ({"official": False}, "package-archive-origin"),
+            ({"merged": False, "missing_archive": True}, "archive-not-merged"),
+            ({"field": False}, "missing-provider-dependency"),
+            ({"ambiguous": True}, "resolver-provider"),
+        )
+        for inputs, reason in cases:
+            with (self.subTest(reason=reason),
+                  self.assertRaisesRegex(linux_build.LinuxBuildError, f"reason={reason}") as failure):
+                self.verify_diversion_fixture(**inputs)
+            self.assertNotIn("/usr/", str(failure.exception))
+            self.assertNotIn("/lib/", str(failure.exception))
+
+    def test_unpaired_local_and_malformed_diversion_lines_have_no_exemption(self):
+        original = "/lib/x86_64-linux-gnu/libc.so.6"
+        archive = original + ".usr-is-merged"
+        lines = self.diversion_lines("libc6", original, archive)
+        cases = (
+            lines[:2],
+            lines[2:] + lines[:2],
+            lines[:3] + [lines[3].replace("libc6", "libgcc-s1")],
+            [line.replace("diversion by libc6", "local diversion") for line in lines],
+            lines + ["dpkg-shlibdeps: warning: PRIVATE-UNRELATED"],
+        )
+        for stderr in cases:
+            with (self.subTest(stderr=stderr), patch.object(linux_build, "_diversion_query") as query,
+                  self.assertRaisesRegex(linux_build.LinuxBuildError, "unknown-format") as failure):
+                self.resolve(stderr)
+            query.assert_not_called()
+            self.assertNotIn("/lib/", str(failure.exception))
+            self.assertNotIn("PRIVATE-UNRELATED", str(failure.exception))
+
+    def test_diversion_traversal_and_nonzero_exit_fail_without_system_queries(self):
+        original = "/lib/x86_64-linux-gnu/libc.so.6"
+        cases = (
+            (self.diversion_lines("libc6", "/lib/../usr/lib/libc.so.6", original + ".distrib"), 0, "system-path"),
+            (self.diversion_lines("libc6", original, original + ".distrib"), 2, "tool-exit"),
+        )
+        for lines, returncode, reason in cases:
+            with (self.subTest(reason=reason), patch.object(linux_build, "_diversion_query") as query,
+                  self.assertRaisesRegex(linux_build.LinuxBuildError, reason)):
+                self.resolve(lines, returncode=returncode)
+            query.assert_not_called()
+
+    def test_diversion_requires_package_file_content_and_matching_elf_soname(self):
+        payload = self.workspace / "verified-library.so"
+        payload.write_bytes(b"fixture")
+        package_path = "usr/lib/x86_64-linux-gnu/libc.so.6"
+        checksum = hashlib.md5(b"fixture", usedforsecurity=False).hexdigest()
+        with patch.object(linux_build, "_diversion_query", return_value=[f"{checksum}  {package_path}"]):
+            linux_build._diversion_library_checksum(payload, "libc6:amd64", {package_path})
+            payload.write_bytes(b"changed")
+            with self.assertRaisesRegex(linux_build.LinuxBuildError, "reason=library-checksum"):
+                linux_build._diversion_library_checksum(payload, "libc6:amd64", {package_path})
+        header = ["  Class: ELF64", "  Type: DYN (Shared object file)", "  Machine: Advanced Micro Devices X86-64"]
+        with patch.object(linux_build, "_diversion_query", return_value=header + [" 0x01 (SONAME) [libc.so.6]"]):
+            linux_build._diversion_elf(payload, "libc.so.6")
+            with self.assertRaisesRegex(linux_build.LinuxBuildError, "reason=library-elf"):
+                linux_build._diversion_elf(payload, "libother.so.6")
 
     def test_dpkg_environment_excludes_loader_overrides_only_in_child(self):
         loader_vars = {"LD_LIBRARY_PATH": "/private/python", "LD_PRELOAD": "/private/preload",

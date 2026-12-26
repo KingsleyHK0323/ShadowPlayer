@@ -39,6 +39,8 @@ MAX_ELF_RESOLVER_STDERR = 2 * 1024 * 1024
 MAX_ELF_DIAGNOSTIC_LINES = 4096
 MAX_ELF_DIAGNOSTIC_LINE = 8192
 MAX_ELF_REPORTED_REASONS = 5
+MAX_DIVERSION_LIBRARY_BYTES = 128 * 1024 * 1024
+MAX_DPKG_DIVERSION_PAIRS = 32
 LICENSE_SUFFIXES = {"", ".txt", ".md", ".rst", ".terms"}
 COMPONENT_LICENSE_NAMES = frozenset(("LICENSE.APACHE", "LICENSE.BSD"))
 EXPLICIT_RUNTIME_DEPENDENCIES = ("libxi6",)
@@ -148,7 +150,7 @@ def _output_path(value: str, runner_temp: Path) -> Path:
 
 def _require_build_tools():
     missing = tuple(name for name in (
-        "dpkg-deb", "dpkg-query", "dpkg-shlibdeps", "ldd", "readelf",
+        "apt-cache", "dpkg-deb", "dpkg-divert", "dpkg-query", "dpkg-shlibdeps", "ldd", "readelf",
     )
                     if shutil.which(name) is None)
     if missing:
@@ -1031,6 +1033,287 @@ def _unproven_symbol(kind: str, line: int, reason: str, *, verified_component=Fa
     return f"The ELF resolver reported an unproven missing symbol ({context})."
 
 
+# dpkg 1.22.6 scripts/dpkg-shlibdeps.pl find_packages() and src/query/main.c.
+# OpenAI-Codex_SourceCode05
+_DPKG_DIVERSION_WARNING = "dpkg-shlibdeps: warning: diversions involved - output may be incorrect"
+_DEBIAN_PACKAGE_SPEC = r"[a-z0-9][a-z0-9+.-]{0,99}(?::(?:amd64|all))?"
+_DPKG_DIVERSION_DETAIL = re.compile(
+    rf" diversion by (?P<package>{_DEBIAN_PACKAGE_SPEC}) (?P<side>from|to): (?P<path>/\S+)"
+)
+_SYSTEM_LIBRARY_RECORD = re.compile(
+    r"/(?:usr/)?lib(?:64)?/(?:[A-Za-z0-9][A-Za-z0-9_+.-]{0,63}/){0,4}"
+    r"[A-Za-z0-9][A-Za-z0-9_+.-]{0,159}"
+)
+_UBUNTU_NOBLE_INDEX = re.compile(
+    r"\s+[0-9]+ https?://(?:[a-z0-9-]+\.)?archive\.ubuntu\.com/ubuntu/? "
+    r"noble(?:-updates|-security)?/(?:main|universe) (?:amd64|all) Packages"
+    r"|\s+[0-9]+ https?://security\.ubuntu\.com/ubuntu/? "
+    r"noble-security/(?:main|universe) (?:amd64|all) Packages"
+)
+
+
+def _dpkg_diversion_blocks(lines):
+    pairs = {}
+    consumed = set()
+    for index in range(len(lines) - 3):
+        # The query emits each pair in order and shlibdeps prefixes one warning per record.
+        if lines[index] != _DPKG_DIVERSION_WARNING or lines[index + 2] != _DPKG_DIVERSION_WARNING:
+            continue
+        first = _DPKG_DIVERSION_DETAIL.fullmatch(lines[index + 1])
+        second = _DPKG_DIVERSION_DETAIL.fullmatch(lines[index + 3])
+        if (first is None or second is None or first["side"] != "from" or second["side"] != "to"
+                or first["package"] != second["package"]):
+            continue
+        if index + 1 in consumed:
+            continue
+        key = (first["package"], first["path"], second["path"])
+        pairs.setdefault(key, index + 1)
+        consumed.update(range(index + 1, index + 5))
+    return pairs, consumed
+
+
+def _diversion_failed(reason, *, operation=None):
+    context = f"reason={reason}"
+    if operation is not None:
+        context += f" operation={operation}"
+    return LinuxBuildError(f"The system library diversion could not be verified ({context}).")
+
+
+def _diversion_query(tool, *arguments):
+    """Run only read-only system queries with an isolated loader and package environment."""
+    operations = {
+        "dpkg-divert": {"--listpackage": "divert-owner", "--truename": "divert-target"},
+        "dpkg-query": {"--show": "package-identity", "--search": "file-owner",
+                       "--control-show": "file-checksum-metadata"},
+    }
+    fallback = {"apt-cache": "archive-policy", "readelf": "elf-inspection"}.get(tool, "system-query")
+    operation = next((label for flag, label in operations.get(tool, {}).items() if flag in arguments), fallback)
+    try:
+        result = subprocess.run(
+            [f"/usr/bin/{tool}", *arguments], cwd="/",
+            env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"},
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", errors="strict", timeout=15, check=False,
+        )
+    except (OSError, UnicodeError, subprocess.TimeoutExpired):
+        raise _diversion_failed("query-failed", operation=operation) from None
+    if (result.returncode != 0 or result.stderr
+            or len(result.stdout) > MAX_ELF_RESOLVER_STDERR):
+        raise _diversion_failed("query-failed", operation=operation)
+    return result.stdout.splitlines()
+
+
+def _root_controlled(path):
+    for item in (path, *path.parents):
+        info = item.lstat()
+        if info.st_uid != 0 or (not stat.S_ISLNK(info.st_mode) and info.st_mode & 0o022):
+            raise _diversion_failed("path-owner")
+
+
+def _diversion_system_library(value):
+    if _SYSTEM_LIBRARY_RECORD.fullmatch(value) is None:
+        raise _diversion_failed("system-path")
+    path = Path(value)
+    try:
+        _root_controlled(path)
+        resolved = path.resolve(strict=True)
+        _root_controlled(resolved)
+    except (OSError, RuntimeError, ValueError):
+        raise _diversion_failed("system-path") from None
+    if (_SYSTEM_LIBRARY_RECORD.fullmatch(str(resolved)) is None
+            or not _regular_file(resolved, limit=MAX_DIVERSION_LIBRARY_BYTES)):
+        raise _diversion_failed("system-path")
+    return resolved
+
+
+def _diversion_archive(value):
+    """A missing archive is valid only when the caller proves a merged-/usr alias."""
+    path = Path(value)
+    try:
+        parent = path.parent.resolve(strict=True)
+        _root_controlled(path.parent)
+        _root_controlled(parent)
+    except (OSError, RuntimeError, ValueError):
+        raise _diversion_failed("archive-path") from None
+    if _SYSTEM_LIBRARY_RECORD.fullmatch(str(parent / path.name)) is None:
+        raise _diversion_failed("archive-path")
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise _diversion_failed("archive-path") from None
+    return _diversion_system_library(value)
+
+
+def _installed_ubuntu_package(spec, checked):
+    # OpenAI-Codex_SourceCode05
+    if re.fullmatch(_DEBIAN_PACKAGE_SPEC, spec) is None:
+        raise _diversion_failed("package-architecture")
+    if spec in checked:
+        return checked[spec]
+    fields = _diversion_query(
+        "dpkg-query", "--admindir=/var/lib/dpkg", "--show",
+        "--showformat=${binary:Package}\t${Architecture}\t${Status}\t${Version}\n", "--", spec,
+    )
+    identity = re.fullmatch(
+        rf"({_DEBIAN_PACKAGE_SPEC})\t(amd64|all)\tinstall ok installed\t([A-Za-z0-9:.+~\-]{{1,128}})",
+        fields[0] if len(fields) == 1 else "",
+    )
+    if identity is None:
+        raise _diversion_failed("package-not-installed")
+    binary, architecture, version = identity.groups()
+    requested_base, _, requested_arch = spec.partition(":")
+    binary_base, _, binary_arch = binary.partition(":")
+    if binary_base != requested_base:
+        raise _diversion_failed("package-identity")
+    if ((requested_arch and requested_arch != architecture)
+            or (binary_arch and binary_arch != architecture)):
+        raise _diversion_failed("package-architecture")
+    qualified = f"{binary_base}:{architecture}"
+    version_header = re.compile(r"\s*(?:\*\*\* )?([A-Za-z0-9:.+~\-]+) [0-9]+")
+    # apt indexes Architecture: all packages under the bare package name.
+    policy_spec = binary_base if architecture == "all" else qualified
+    policy = _diversion_query("apt-cache", "policy", "--", policy_spec)
+    if [line.strip() for line in policy if line.strip().startswith("Installed:")] != [f"Installed: {version}"]:
+        raise _diversion_failed("package-archive-origin")
+    in_version = False
+    for line in policy:
+        header = version_header.fullmatch(line)
+        if header is not None:
+            in_version = header[1] == version
+        elif in_version and _UBUNTU_NOBLE_INDEX.fullmatch(line):
+            # Bare-name lookup proves this architecture only. A qualified lookup does
+            # not establish which binary an independent bare-name query would select.
+            checked[spec] = binary
+            checked[qualified] = binary
+            return binary
+    raise _diversion_failed("package-archive-origin")
+
+
+def _diversion_owner(path, from_line, to_line, *, alias_only=False):
+    result = _diversion_query("dpkg-query", "--admindir=/var/lib/dpkg", "--search", "--", path)
+    has_diversion = result[:2] == [from_line, to_line]
+    if has_diversion:
+        result = result[2:]
+    if alias_only and has_diversion and not result:
+        return None
+    if len(result) != 1:
+        raise _diversion_failed("library-owner")
+    match = re.fullmatch(rf"({_DEBIAN_PACKAGE_SPEC}): {re.escape(path)}", result[0])
+    if match is None:
+        raise _diversion_failed("library-owner")
+    return match[1]
+
+
+def _diversion_library_checksum(path, package, recorded_paths):
+    # dpkg md5sums are the installed package's file-integrity metadata.
+    records = _diversion_query("dpkg-query", "--admindir=/var/lib/dpkg", "--control-show", package, "md5sums")
+    digests = set()
+    for entry in records:
+        match = re.fullmatch(r"([a-f0-9]{32})[ \t]+(.+)", entry)
+        if match is not None and match[2] in recorded_paths:
+            digests.add(match[1])
+    if len(digests) != 1:
+        raise _diversion_failed("library-checksum")
+    digest = hashlib.md5(usedforsecurity=False)
+    try:
+        with path.open("rb") as stream:
+            remaining = MAX_DIVERSION_LIBRARY_BYTES
+            while chunk := stream.read(min(remaining + 1, 65536)):
+                remaining -= len(chunk)
+                if remaining < 0:
+                    raise _diversion_failed("library-checksum")
+                digest.update(chunk)
+    except OSError:
+        raise _diversion_failed("library-checksum") from None
+    if digest.hexdigest() not in digests:
+        raise _diversion_failed("library-checksum")
+
+
+def _diversion_elf(path, soname):
+    info = "\n".join(_diversion_query("readelf", "--file-header", "--dynamic", "--wide", str(path)))
+    if (re.search(r"^\s*Class:\s+ELF64\s*$", info, re.MULTILINE) is None
+            or re.search(r"^\s*Machine:.*X86-64\s*$", info, re.MULTILINE | re.IGNORECASE) is None
+            or re.search(r"^\s*Type:\s+DYN\b", info, re.MULTILINE) is None
+            or re.findall(r"\(SONAME\).*?\[([A-Za-z0-9_+.-]+)\]", info) != [soname]
+            or info.count("(SONAME)") != 1):
+        raise _diversion_failed("library-elf")
+
+
+def _verify_dpkg_diversion(package, original, archive, traces, dependencies, checked, evidence):
+    if (original == archive or _SYSTEM_LIBRARY_RECORD.fullmatch(original) is None
+            or _SYSTEM_LIBRARY_RECORD.fullmatch(archive) is None):
+        raise _diversion_failed("system-path")
+    soname = PurePosixPath(original).name
+    if re.fullmatch(r"(?:lib|ld-)[A-Za-z0-9_.+-]{1,128}\.so(?:\.[A-Za-z0-9_.+-]+)?", soname) is None:
+        raise _diversion_failed("library-soname")
+    if (_diversion_query("dpkg-divert", "--admindir=/var/lib/dpkg", "--listpackage", original) != [package]
+            or _diversion_query("dpkg-divert", "--admindir=/var/lib/dpkg", "--truename", original) != [archive]):
+        raise _diversion_failed("diversion-database")
+    diverter = _installed_ubuntu_package(package, checked)
+    evidence["diverter"] = diverter.split(":", 1)[0]
+    provided = _diversion_system_library(original)
+    archived = _diversion_archive(archive)
+    merged_alias = (original.startswith(("/lib/", "/lib64/"))
+                    and str(provided).startswith(("/usr/lib/", "/usr/lib64/"))
+                    and _diversion_system_library("/usr" + original) == provided)
+    if archived is None and not merged_alias:
+        raise _diversion_failed("archive-not-merged")
+    if archived is not None and archived == provided:
+        raise _diversion_failed("archive-path")
+    eligible = traces.get(soname, ())
+    if not eligible or any(_diversion_system_library(path) != provided for path in sorted(eligible)):
+        raise _diversion_failed("resolver-provider")
+    from_line = f"diversion by {package} from: {original}"
+    to_line = f"diversion by {package} to: {archive}"
+    owner = _diversion_owner(str(provided), from_line, to_line)
+    if original != str(provided):
+        historical = _diversion_owner(original, from_line, to_line, alias_only=merged_alias)
+        if historical is not None and historical != owner:
+            raise _diversion_failed("library-owner")
+    owner_spec = _installed_ubuntu_package(owner, checked)
+    provider_package = owner_spec.split(":", 1)[0]
+    evidence["provider"] = provider_package
+    _diversion_elf(provided, soname)
+    recorded_paths = {str(provided).lstrip("/"), original.lstrip("/")}
+    _diversion_library_checksum(provided, owner_spec, recorded_paths)
+    evidence["soname"] = soname
+    if provider_package not in dependencies:
+        raise _diversion_failed("missing-provider-dependency")
+    if archived is not None:
+        _diversion_elf(archived, soname)
+        _diversion_library_checksum(archived, owner_spec, recorded_paths)
+    return provider_package, soname
+
+
+def _verify_dpkg_diversions(pairs, stdout, dependencies):
+    traces = {}
+    for line in stdout.splitlines():
+        match = re.fullmatch(r"dpkg-shlibdeps: debug: Library ([A-Za-z0-9_+.-]+) found in (.+)", line)
+        if match is not None:
+            traces.setdefault(match[1], set()).add(match[2])
+    checked = {}
+    proved = set()
+    failures = _DpkgFailures()
+    for (package, original, archive), line in pairs.items():
+        evidence = {}
+        try:
+            proved.add(_verify_dpkg_diversion(
+                package, original, archive, traces, dependencies, checked, evidence,
+            ))
+        except LinuxBuildError as error:
+            # Names appear only after their package or file proof succeeds.
+            verified = tuple(
+                f"{key}={evidence[key]}" for key in ("diverter", "provider", "soname")
+                if key in evidence
+            )
+            context = " ".join((f"line={line}", *verified))
+            failures.add((str(error), verified), f"{error} ({context}).")
+    failures.fail_if_present()
+    return proved
+
+
 def _debian_dependencies(app_root: Path, workspace: Path) -> str:
     control_dir = workspace / "debian"
     control_dir.mkdir()
@@ -1082,10 +1365,11 @@ def _debian_dependencies(app_root: Path, workspace: Path) -> str:
                           (result.stderr, MAX_ELF_RESOLVER_STDERR)):
         if len(stream) > limit or len(stream.encode("utf-8", errors="replace")) > limit:
             raise LinuxBuildError("The ELF resolver diagnostic output exceeds its limit.")
-    stderr_lines = tuple(line.strip() for line in result.stderr.splitlines() if line.strip())
-    if (len(stderr_lines) > MAX_ELF_DIAGNOSTIC_LINES
-            or any(len(line) > MAX_ELF_DIAGNOSTIC_LINE for line in stderr_lines)):
+    stderr_records = tuple(line for line in result.stderr.splitlines() if line.strip())
+    if (len(stderr_records) > MAX_ELF_DIAGNOSTIC_LINES
+            or any(len(line) > MAX_ELF_DIAGNOSTIC_LINE for line in stderr_records)):
         raise LinuxBuildError("The ELF resolver diagnostic structure exceeds its limit.")
+    stderr_lines = tuple(line.strip() for line in stderr_records)
     fatal_diagnostics = (
         ("missing-library", ("cannot find library", "can't find library", "couldn't find library",
                              "unknown library")),
@@ -1132,6 +1416,9 @@ def _debian_dependencies(app_root: Path, workspace: Path) -> str:
                 failures.add_unclassified(line, line_number, sonames)
         failures.fail_if_present()
 
+    diversion_pairs, diversion_lines = _dpkg_diversion_blocks(stderr_records)
+    if len(diversion_pairs) > MAX_DPKG_DIVERSION_PAIRS:
+        raise _diversion_failed("record-limit")
     readelf = shutil.which("readelf")
     if readelf is None:
         raise LinuxBuildError("The Ubuntu runner is missing readelf.")
@@ -1144,6 +1431,8 @@ def _debian_dependencies(app_root: Path, workspace: Path) -> str:
     unversioned_soname_advisories = 0
     redundant_dependency_advisories = 0
     for line_number, line in enumerate(stderr_lines, start=1):
+        if line_number in diversion_lines:
+            continue
         if _DPKG_REDUNDANT_DEPENDENCY.fullmatch(line) is not None:
             redundant_dependency_advisories += 1
             continue
@@ -1227,6 +1516,10 @@ def _debian_dependencies(app_root: Path, workspace: Path) -> str:
     if any(re.fullmatch(package_name + relation, part) is None for part in parts):
         raise LinuxBuildError("The ELF dependency resolver returned an invalid Debian field.")
     included_names = {part.split(" ", maxsplit=1)[0] for part in parts}
+    if diversion_pairs:
+        proved = _verify_dpkg_diversions(diversion_pairs, result.stdout, included_names)
+        names = ", ".join(f"{package}/{soname}" for package, soname in sorted(proved)[:MAX_ELF_REPORTED_REASONS])
+        sys.stderr.write(f"dpkg-shlibdeps verified system library diversions: {len(proved)} ({names}).\n")
     explicit = []
     for package in EXPLICIT_RUNTIME_DEPENDENCIES:
         if re.fullmatch(package_name, package) is None:

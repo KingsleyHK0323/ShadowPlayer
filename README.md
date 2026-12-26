@@ -482,6 +482,10 @@ At the same commit, the Linux suite reported 1,885 tests with 3 skipped. The six
 
 PyInstaller completed COLLECT. Linux packaging then stopped after `dpkg-shlibdeps` reported an unclassified warning on line 1. The log omitted the warning text. The follow-up candidate adds bounded diagnostics, corrects Debian shlibs parsing for private library filenames such as `libfoo-4abc.so`, and isolates inherited `LD_*` settings. The cause of the warning remains unconfirmed. Linux packages were not produced or published, and hosted packaging and installation verification remain pending. <!-- OpenAI-Codex_SourceCode05 --> [Linux packaging job 160644300779](https://github.com/KingsleyHK0323/ShadowPlayer/actions/runs/51957515766/job/160644300779) Earlier hosted evidence is available for [Windows](https://github.com/KingsleyHK0323/ShadowPlayer/actions/runs/51955447005), [Linux](https://github.com/KingsleyHK0323/ShadowPlayer/actions/runs/51955446994) and the [Linux packaging job](https://github.com/KingsleyHK0323/ShadowPlayer/actions/runs/51955446994/job/160638278699).
 
+In the follow-up hosted Linux run, PyInstaller completed COLLECT, then `dpkg-shlibdeps` reported `diversions involved - output may be incorrect` with `diversion by` entries. The proposed check requires both diagnostic forms and independently verifies the Ubuntu package diversion records, the installed library provider, and the dependency selected for the bundled binary. Packaging still fails whenever the evidence is missing or inconsistent. Linux package assembly and installation validation remain pending. <!-- OpenAI-Codex_SourceCode03 --> [Linux packaging job 160651042193](https://github.com/KingsleyHK0323/ShadowPlayer/actions/runs/51959519933/job/160651042193)
+
+The proposed hosted Linux installer check queries `_NET_CLIENT_LIST` through the high-level `Display.intern_atom` API in python-xlib 0.33. Startup and removal checks distinguish a valid empty list from a read failure. A failed read cannot establish that the window was removed. <!-- OpenAI-Codex_SourceCode03 -->
+
 <!-- OpenAI-Codex_SourceCode03 -->
 ## Quick start
 
