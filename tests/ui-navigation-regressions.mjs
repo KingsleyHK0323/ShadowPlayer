@@ -59,7 +59,7 @@ for (const file of appScreens) {
   if (["app-ui/teach.html", "app-ui/imitate.html", "app-ui/ai-assist.html"].includes(file)) {
     assert.match(html, /feature-pages\.js\?v=20261215-qa-1/, `${file} must load the current feature-page behavior.`);
   }
-  assert.match(html, /mobile-nav\.css\?v=20261213-touch-targets-1/, `${file} must load the current responsive menu layout.`);
+  assert.match(html, /mobile-nav\.css\?v=ux47-1/, `${file} must load the current responsive menu layout.`);
   assert.match(html, /class="mobile-nav-toggle"[^>]*data-mobile-nav-toggle[^>]*aria-controls="([^"]+)"[^>]*aria-expanded="false"[^>]*aria-label="Menu"/,
     `${file} must provide an accessible collapsed navigation control.`);
   assertNamedLinks(html, file);
@@ -116,7 +116,7 @@ assert.match(home, /<body\b[^>]*\bdata-locale-flow\b/i, "Homepage locale changes
 assert.match(home, /id="hero-h"\s+data-i18n-key="AI gameplay assistant for gamers"/);
 assert.match(homeInteractions, /shadowplayer:localechange[\s\S]*?updateHeadline|addEventListener\("shadowplayer:localechange", updateHeadline\)/);
 assert.match(homeInteractions, /shadowPlayerI18n\?\.t\(sourceKey\)/);
-assert.match(home, /system\.css\?v=20261215-qa-1/, "The mobile homepage must load the refreshed natural-height rules.");
+assert.match(home, /system\.css\?v=ux47-1/, "The mobile homepage must load the refreshed natural-height rules.");
 assert.match(systemCss, /@media\s*\(max-width:\s*639px\)[\s\S]*?height:\s*auto;\s*min-height:\s*0;/,
   "Homepage sections use natural content height on phones.");
 assert.match(system, /requestAnimationFrame\([\s\S]*?\.nav__links a\[href\][\s\S]*?\.focus\(\{\s*preventScroll:\s*true\s*\}\)/);
@@ -156,7 +156,7 @@ for (const catalog of catalogs) {
 }
 assert.equal(catalogs[0].messages["AI gameplay assistant for gamers"], "AI gameplay assistant for gamers");
 assert.notEqual(catalogs.find((catalog) => catalog.locale === "zh-Hant").messages["AI gameplay assistant for gamers"], catalogs[0].messages["AI gameplay assistant for gamers"]);
-assert.equal(sourceKeys.length, 1350, "The locale source dictionary count must match the documented total.");
+assert.equal(sourceKeys.length, 1416, "The locale source dictionary count must match the documented total.");
 for (const catalog of catalogs) {
   for (const key of ["Menu", "Open navigation", "Close navigation"]) {
     assert.ok(catalog.messages[key], `${catalog.locale} is missing ${key}.`);
@@ -213,7 +213,7 @@ for (const file of publicPages) {
   assert.match(html, /<h1\b/i, `${file} must have a page heading.`);
 }
 for (const file of pages.filter((page) => page !== "legal.html")) {
-  assert.match(read(file), /i18n-boot\.js\?v=20261215-qa-2/, `${file} must load the fresh shared locale flow.`);
+  assert.match(read(file), /i18n-boot\.js\?v=ux47-1/, `${file} must load the fresh shared locale flow.`);
 }
 
 const mediaChangeHandlers = [];
@@ -322,3 +322,43 @@ console.log(`PASS: ${publicPages.length + appScreens.length + guidePages.length}
 // Modified by: OpenAI-Codex
 // Modified by: OpenAI-Codex_Website03Routes
 // Modified by: OpenAI-Codex_Website01
+
+assert.match(home, /href="installed-files\.html">Installed file details<\/a>/, "Release information links to the installation records.");
+assert.match(home, /href="#status">Read the project status<\/a>/, "The overview links to current status.");
+for (const id of ["01-tour", "02-website", "03-trailer", "04-tutorial"]) {
+  assert.ok(home.includes("?film=" + id + "#films"), "The overview links to " + id + ".");
+}
+assert.match(systemCss, /max-width:\s*1279px/, "Compact navigation protects the 1180px layout.");
+assert.match(read("app-ui/home.css"), /\.home-brand\s*>\s*span\s*\{[^}]*white-space:\s*nowrap/, "The brand stays on one line.");
+// Modified by: OpenAI-Codex_UXWeb
+
+// Resource and download URLs must remain byte-for-byte authored.
+for (const resource of [
+  "docs/sbom.cdx.json", "../releases.atom", "data/latest-release.json?version=1#data",
+  "assets/captions/en.vtt", "docs/guide.md", "files/package.zip", "assets/help.html"
+]) {
+  assert.equal(localizedInternalHref(resource, { base: localeBase, root: localeRoot, locale: "ar" }), null,
+    "Non-page resource must not be localized: " + resource);
+}
+assert.equal(localizedInternalHref("../", { base: localeBase, root: localeRoot, locale: "ar" }),
+  "/ShadowPlayer/?lang=ar", "The site root retains the selected language.");
+assert.ok(i18n.includes('if (!anchor || anchor.hasAttribute("download")) return;'),
+  "Click and auxiliary navigation preserve download links.");
+assert.ok(i18n.includes('if (anchor.hasAttribute("download")) return;'),
+  "Bulk locale changes preserve download links.");
+assert.match(i18n, /locale-navigation\.mjs\?v=ux47-1/, "The locale helper uses the current cache revision.");
+assert.match(read("assets/i18n-boot.js"), /i18n\.js\?v=ux47-1/, "The bootstrap loads the current locale module.");
+assert.match(read("assets/legal.js"), /i18n\.js\?v=ux47-1/, "Legal pages use the same locale revision.");
+assert.match(read("legal.html"), /legal\.js\?v=ux47-1/, "Legal pages load the current bootstrap.");
+for (const page of pages) {
+  for (const code of localeCodes) {
+    const href = localizedInternalHref(page + "?view=1#section", { base: localeRoot, root: localeRoot, locale: code });
+    assert.ok(href, "Published page must be localizable: " + page);
+    const url = new URL(href, localeRoot);
+    assert.equal(url.pathname, new URL(page, localeRoot).pathname);
+    assert.equal(url.searchParams.get("view"), "1");
+    assert.equal(url.searchParams.get("lang"), code === "en" ? null : code);
+    assert.equal(url.hash, "#section");
+  }
+}
+// Modified by: OpenAI-Codex_WebDelivery

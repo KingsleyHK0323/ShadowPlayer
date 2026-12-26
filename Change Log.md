@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- 2026-12-26 - Preserve exact resource and download URLs during locale changes while retaining language on published page links. <!-- OpenAI-Codex_WebDelivery -->
+
+- 2026-12-26 - Add a one-minute film overview and installation-record link, clarify prototype status and separate app-preview examples, and improve compact navigation and route-board guidance. Add optional local demo JSON import, export and clearing with bounded validation. <!-- OpenAI-Codex_UXWeb -->
+
+
 - 2026-12-22 - Document the proposed two-branch release-data flow and its verification limits. On caption failure, restore English captions while preserving playback position and play/pause state. Fix the hosted film playback check. <!-- OpenAI-Codex_film44_docs -->
 
 - 2026-12-22 - Add a Windows installation records page for published Setup and MSI inventories, with build and installer selection, path search, hidden-entry filtering, pagination, verification metadata, first-run and Windows-managed path notes, and empty or invalid-data states. <!-- OpenAI-Codex_film44_docs -->

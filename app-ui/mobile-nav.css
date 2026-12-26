@@ -23,7 +23,7 @@
     background: #0d1213;
     color: var(--white);
     font: inherit;
-    font-size: 11px;
+    font-size: 12px;
     line-height: 1.3;
     white-space: normal;
     overflow-wrap: anywhere;
@@ -60,7 +60,7 @@
   .sidebar-group, .feature-app-menu { width: 100%; display: grid; }
   .sidebar-heading { grid-column: 1 / -1; margin: 0 4px 2px; }
   .sidebar .nav-item, .sidebar .nav-item > span, .sidebar .nav-item > span:not(.home-mark) { min-width: 0; min-height: 44px; display: inline-flex; align-items: center; }
-  .sidebar .nav-item { padding: 5px 7px; justify-content: flex-start; gap: 6px; font-size: 10px; line-height: 1.35; text-align: start; white-space: normal; overflow-wrap: anywhere; }
+  .sidebar .nav-item { padding: 5px 7px; justify-content: flex-start; gap: 6px; font-size: 12px; line-height: 1.35; text-align: start; white-space: normal; overflow-wrap: anywhere; }
   .sidebar .nav-item .icon { width: 15px; height: 15px; flex: 0 0 15px; }
   .sidebar .nav-item.is-active::before { inset-inline-start: 8px; inset-inline-end: 8px; inset-block-start: auto; inset-block-end: -7px; width: auto; height: 2px; }
   .sidebar-feature-guides { margin: 0; }
@@ -183,10 +183,23 @@
 
 body[data-learning-data] .ld-tree-quick-entry { display: none; }
 @media (max-width: 720px) {
-  body[data-learning-data] .ld-tree-quick-entry { min-inline-size: 44px; min-block-size: 44px; padding: 4px 9px; display: inline-flex; align-items: center; justify-content: center; border: 1px solid var(--control-edge); border-radius: 5px; color: var(--cyan); font-size: 11px; line-height: 1.3; text-align: center; text-decoration: none; overflow-wrap: anywhere; }
+  body[data-learning-data] .ld-tree-quick-entry { min-inline-size: 44px; min-block-size: 44px; padding: 4px 9px; display: inline-flex; align-items: center; justify-content: center; border: 1px solid var(--control-edge); border-radius: 5px; color: var(--cyan); font-size: 12px; line-height: 1.3; text-align: center; text-decoration: none; overflow-wrap: anywhere; }
   body[data-learning-data] .feature-locale-row { justify-content: space-between; }
   body[data-learning-data] .feature-locale-row .locale-host { width: auto; flex: 0 1 auto; }
 }
 @media (max-width: 620px) {
   body[data-learning-data] .feature-locale-row { flex-direction: row; flex-wrap: wrap; align-items: center; }
 }
+@media (max-width: 280px) {
+  .home-brand-block {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-areas: "brand" "menu" "profile";
+    align-items: start;
+  }
+  .home-brand-block > .mobile-nav-toggle { justify-self: start; }
+  .home-brand { gap: 7px; font-size: 13px; }
+  .home-brand img { width: 34px; height: 34px; flex-basis: 34px; }
+}
+/* Modified by: OpenAI-Codex_WebNav47 */
+/* OpenAI-Codex_Touch47 */
+/* Modified by: OpenAI-Codex_UXWeb */

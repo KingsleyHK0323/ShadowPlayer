@@ -1,5 +1,5 @@
-// OpenAI-Codex
-import { initI18n, fetchLocaleJson } from "./i18n.js?v=20261215-qa-2";
+// OpenAI-Codex; OpenAI-Codex_Cache47
+import { initI18n, fetchLocaleJson } from "./i18n.js?v=ux47-1";
 
 const blocks = Array.from(document.querySelectorAll("[data-policy]"), element => ({
   element, source: element.cloneNode(true),
@@ -58,3 +58,4 @@ async function loadPolicy(code) {
 }
 
 await initI18n(loadPolicy);
+// Modified by: OpenAI-Codex_UXWeb

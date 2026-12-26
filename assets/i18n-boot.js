@@ -1,13 +1,13 @@
-import { initI18n } from "./i18n.js?v=20261215-qa-2";
+import { initI18n } from "./i18n.js?v=ux47-1";
 
 await initI18n();
 
 const isHome = Boolean(document.querySelector("[data-route-demo]"));
 if (isHome) {
   await import("./home-interactions.js?v=20261215-qa-1");
-  await import("./route-learning-model.js");
-  await import("./route-demo.js");
-  await import("./system.js?v=20261213-placeholder-guard-2");
+  await import("./route-learning-model.js?v=ux47-1");
+  await import("./route-demo.js?v=ux47-1");
+  await import("./system.js?v=ux47-1");
   await import("./motion/motion.js");
   await import("./layout/layout.js");
   await import("./diagrams/mount.js");
@@ -19,4 +19,5 @@ if (isHome) {
   }
 }
 
-// Updated by: OpenAI-Codex
+// Updated by: OpenAI-Codex; OpenAI-Codex_Cache47
+// Modified by: OpenAI-Codex_UXWeb

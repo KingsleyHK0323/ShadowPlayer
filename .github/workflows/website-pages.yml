@@ -30,6 +30,10 @@ on:
       - .github/playwright/check-films.mjs
       - .github/playwright/check-releases.mjs
       - .github/playwright/check-installed-files.mjs
+      - .github/playwright/check-ux.mjs
+      - .github/playwright/check-film-accessibility.mjs
+      - .github/playwright/run-reader.sh
+      - .github/playwright/check-reader.mjs
       - .github/playwright/package.json
       - tests/*.mjs
       - .github/workflows/website-pages.yml
@@ -60,6 +64,10 @@ on:
       - .github/playwright/check-films.mjs
       - .github/playwright/check-releases.mjs
       - .github/playwright/check-installed-files.mjs
+      - .github/playwright/check-ux.mjs
+      - .github/playwright/check-film-accessibility.mjs
+      - .github/playwright/run-reader.sh
+      - .github/playwright/check-reader.mjs
       - .github/playwright/package.json
       - tests/*.mjs
       - .github/workflows/website-pages.yml
@@ -86,6 +94,7 @@ jobs:
     outputs:
       site_ready: ${{ steps.site.outputs.ready }}
       publishable: ${{ steps.publication.outputs.ready }}
+      checks_only: ${{ steps.publication.outputs.checks_only }}
     steps:
       - name: Check out website
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -338,6 +347,22 @@ jobs:
             echo "::notice::No trusted public Website change was detected; validation will not publish an artifact."
           fi
           echo "ready=$ready" >> "$GITHUB_OUTPUT"
+          checks_only=false
+          if [[ "$EVENT_NAME" == "push" && "$EVENT_REF" == "refs/heads/Website" ]] &&
+            [[ -n "$PUSH_BEFORE" && ! "$PUSH_BEFORE" =~ ^0+$ ]] &&
+            git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
+            count=0
+            allowed=true
+            while IFS= read -r -d '' path; do
+              count=$((count + 1))
+              case "$path" in
+                tests/*.mjs|.github/playwright/check-site.mjs|.github/playwright/check-films.mjs|.github/playwright/check-releases.mjs|.github/playwright/check-installed-files.mjs|.github/playwright/check-ux.mjs|.github/playwright/check-film-accessibility.mjs|.github/playwright/check-reader.mjs|.github/playwright/run-reader.sh|.github/playwright/package.json|.github/workflows/website-pages.yml) ;;
+                *) allowed=false ;;
+              esac
+            done < <(git diff --no-renames --name-only -z "$PUSH_BEFORE" "$EVENT_SHA")
+            if (( count > 0 )) && [[ "$allowed" == true ]]; then checks_only=true; fi
+          fi
+          echo "checks_only=$checks_only" >> "$GITHUB_OUTPUT"
       - name: Install pinned Playwright in runner temporary storage
         if: steps.site.outputs.ready == 'true' && steps.site.outputs.films == 'true'
         shell: bash
@@ -582,26 +607,70 @@ jobs:
   # Authored by: OpenAI-Codex
   browser-check:
     name: Browser-check deployed Pages
-    needs: deploy
+    needs: [validate, deploy]
     if: >-
-      ${{ github.event.repository.visibility == 'public' &&
+      ${{ always() && !cancelled() &&
+      github.event.repository.visibility == 'public' &&
       github.repository == 'KingsleyHK0323/ShadowPlayer' &&
       github.ref == 'refs/heads/Website' &&
-      needs.deploy.result == 'success' &&
+      (needs.deploy.result == 'success' || needs.deploy.result == 'failure' ||
+      (needs.deploy.result == 'skipped' && needs.validate.result == 'success' &&
+      needs.validate.outputs.site_ready == 'true' && needs.validate.outputs.checks_only == 'true' &&
+      needs.validate.outputs.publishable == 'false')) &&
       ((github.event_name == 'push' &&
       contains(github.event.head_commit.message, '[browser-check]')) ||
       github.event_name == 'workflow_dispatch') }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
       contents: read
     steps:
+      - name: Confirm deployment or test-only validation
+        env:
+          DEPLOY_RESULT: ${{ needs.deploy.result }}
+          CHECKS_ONLY: ${{ needs.validate.outputs.checks_only }}
+          PUBLISHABLE: ${{ needs.validate.outputs.publishable }}
+          VALIDATE_RESULT: ${{ needs.validate.result }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$DEPLOY_RESULT" == "success" ]]; then
+            echo 'Pages deployment succeeded.'
+          elif [[ "$DEPLOY_RESULT" == "skipped" && "$CHECKS_ONLY" == "true" &&
+            "$PUBLISHABLE" == "false" && "$VALIDATE_RESULT" == "success" ]]; then
+            echo '::notice::Only allowlisted test or workflow files changed; checking the existing public site.'
+          else
+            echo '::error::Pages deployment did not succeed.'
+            exit 1
+          fi
       - name: Check out Website source
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
 
+      - name: Verify hosted accessibility check inputs
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_ENVIRONMENT" != "github-hosted" ]] ||
+            ! grep -Eq '^ID="?ubuntu"?$' /etc/os-release ||
+            ! grep -Eq '^VERSION_ID="?24\.04"?$' /etc/os-release; then
+            echo '::error::GitHub-hosted Ubuntu 24.04 is required.'
+            exit 1
+          fi
+          for file in .github/playwright/package.json \
+            .github/playwright/check-ux.mjs .github/playwright/check-film-accessibility.mjs \
+            .github/playwright/run-reader.sh .github/playwright/check-reader.mjs; do
+            if [[ ! -f "$file" || -L "$file" ]]; then
+              echo '::error::A required hosted accessibility check input is missing or linked.'
+              exit 1
+            fi
+          done
+          command -v google-chrome >/dev/null
+          google-chrome --version | sed -n '1p'
       - name: Install pinned Playwright package
         id: install_playwright
         run: npm install --prefix .github/playwright --no-save --no-package-lock --ignore-scripts
@@ -647,3 +716,54 @@ jobs:
           steps.install_browsers.outcome == 'success' &&
           steps.prepare_audio.outcome == 'success' }}
         run: node .github/playwright/check-releases.mjs published
+
+      - name: Check the deployed site user experience
+        if: >-
+          ${{ !cancelled() &&
+          steps.install_playwright.outcome == 'success' &&
+          steps.install_browsers.outcome == 'success' }}
+        run: node .github/playwright/check-ux.mjs
+
+      - name: Check accessibility of the published film player
+        if: >-
+          ${{ !cancelled() && hashFiles('videos/manifest.json') != '' &&
+          steps.install_playwright.outcome == 'success' &&
+          steps.install_browsers.outcome == 'success' &&
+          steps.prepare_audio.outcome == 'success' }}
+        run: node .github/playwright/check-film-accessibility.mjs
+
+      - name: Install Ubuntu screen reader packages
+        id: install_reader
+        if: >-
+          ${{ !cancelled() &&
+          steps.install_playwright.outcome == 'success' &&
+          steps.install_browsers.outcome == 'success' &&
+          steps.prepare_audio.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            orca \
+            speech-dispatcher \
+            speech-dispatcher-espeak-ng \
+            espeak-ng \
+            python3-speechd \
+            dbus-daemon \
+            dbus-x11 \
+            at-spi2-core \
+            xvfb \
+            xauth \
+            openbox
+
+      - name: Check screen reader and accessibility output
+        if: >-
+          ${{ !cancelled() &&
+          steps.install_playwright.outcome == 'success' &&
+          steps.install_browsers.outcome == 'success' &&
+          steps.prepare_audio.outcome == 'success' &&
+          steps.install_reader.outcome == 'success' }}
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        shell: bash
+        run: bash .github/playwright/run-reader.sh

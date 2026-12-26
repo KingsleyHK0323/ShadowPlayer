@@ -1,4 +1,5 @@
 /* Modified by: OpenAI-Codex */
+/* Updated by: OpenAI-Codex_Board47 */
 .route-demo-section .section-head { max-width: 58rem; }
 .route-demo {
   display: grid;
@@ -86,11 +87,113 @@
 }
 .route-learning h3 { margin: 0; font-size: 1.2rem; }
 .route-learning .eyebrow { margin: 0 0 .35rem; }
-.route-learning-copy, .route-learning-note { margin: .45rem 0 0; color: var(--muted); font-size: .84rem; }
+.route-learning-copy, .route-learning-note, .route-learning-match-note { margin: .45rem 0 0; color: var(--muted); font-size: .84rem; line-height: 1.45; }
 .route-learning-stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .5rem; margin: 0; }
 .route-learning-stats div { min-width: 0; padding: .55rem; border-radius: .55rem; background: color-mix(in oklab, var(--surface) 80%, var(--accent)); }
 .route-learning-stats dt { color: var(--muted); font-size: .69rem; line-height: 1.25; }
 .route-learning-stats dd { margin: .15rem 0 0; color: var(--ink); font: 650 1.15rem/1.1 "Chivo Mono", ui-monospace, monospace; }
+.route-learning-journey {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: .45rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  counter-reset: route-step;
+}
+.route-learning-step {
+  display: flex;
+  align-items: flex-start;
+  gap: .45rem;
+  min-width: 0;
+  padding: .55rem .6rem;
+  border: 1px solid var(--line);
+  border-radius: .55rem;
+  color: var(--muted);
+  font-size: .76rem;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+  counter-increment: route-step;
+}
+.route-learning-step::before {
+  display: grid;
+  flex: 0 0 1.45rem;
+  width: 1.45rem;
+  height: 1.45rem;
+  place-items: center;
+  border-radius: 50%;
+  background: color-mix(in oklab, var(--muted) 16%, var(--surface));
+  color: var(--ink);
+  content: counter(route-step);
+  font: 650 .72rem/1 "Chivo Mono", ui-monospace, monospace;
+}
+.route-learning-step[data-state="current"] {
+  border-color: var(--accent);
+  background: color-mix(in oklab, var(--accent) 9%, var(--surface));
+  color: var(--ink);
+}
+.route-learning-step[data-state="current"]::before {
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+.route-learning-step[data-state="complete"]::before {
+  content: "✓";
+}
+.route-learning-next {
+  margin: -.45rem 0 0;
+  color: var(--ink);
+  font-size: .84rem;
+  font-weight: 600;
+}
+.route-learning-next.is-next-step { padding-inline-start: .6rem; border-inline-start: 3px solid var(--accent); }
+.route-board-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .35rem .75rem;
+  width: min(100%, 27rem);
+  margin: .55rem auto 0;
+  padding: 0;
+  list-style: none;
+  color: var(--muted);
+  font-size: .72rem;
+  line-height: 1.35;
+}
+.route-board-legend-item { display: inline-flex; align-items: center; gap: .35rem; min-width: 0; }
+.route-board-key {
+  display: inline-block;
+  flex: 0 0 .8rem;
+  width: .8rem;
+  height: .8rem;
+  border: 2px solid var(--muted);
+  border-radius: .2rem;
+}
+.route-board-key--route { background: var(--accent); border-color: var(--accent); }
+.route-board-key--sample { border-color: #ffce8d; }
+.route-board-key--suggestion { border-style: dashed; border-color: var(--accent); }
+.route-board-key--choice { border-color: #ffce8d; box-shadow: inset 0 0 0 2px var(--surface); }
+.route-cell.is-reference-sample { box-shadow: inset 0 0 0 2px #ffce8d; }
+.route-cell.is-correction-choice { border-color: #ffce8d; box-shadow: inset 0 0 0 2px #ffce8d; }
+.route-grid.is-next-step { outline: 2px solid var(--accent); outline-offset: .45rem; }
+.route-cell.is-next-step { box-shadow: 0 0 0 3px color-mix(in oklab, var(--accent) 72%, transparent); }
+.route-learning-journey [hidden], .route-comparison[hidden] { display: none; }
+.route-comparison {
+  display: grid;
+  gap: .45rem;
+  min-width: 0;
+  padding: .75rem;
+  border-inline-start: 3px solid var(--accent);
+  border-radius: .45rem;
+  background: color-mix(in oklab, var(--surface) 82%, var(--accent));
+}
+.route-comparison-heading { margin: 0; color: var(--ink); font-size: .95rem; }
+.route-comparison-line { display: flex; flex-wrap: wrap; justify-content: space-between; gap: .3rem .75rem; min-width: 0; margin: 0; }
+.route-comparison-label { color: var(--muted); }
+.route-comparison-value { min-width: 0; color: var(--ink); overflow-wrap: anywhere; }
+.route-comparison[data-result="matched"] { border-inline-start-color: #94f8bf; }
+.route-data-tools { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; min-width: 0; }
+.route-data-button { min-width: 0; min-height: 44px; max-width: 100%; height: auto; white-space: normal; overflow-wrap: anywhere; }
+.route-data-note { flex: 1 1 100%; min-width: 0; margin: 0; color: var(--muted); font-size: .75rem; line-height: 1.45; }
+.route-learning-actions .is-next-step, .route-data-tools .is-next-step { outline: 2px solid var(--accent); outline-offset: 2px; }
 .route-learning-actions { display: flex; flex-wrap: wrap; gap: .55rem; }
 .route-learning-actions button { min-width: 0; min-height: 44px; max-width: 100%; white-space: normal; }
 .route-learning-actions button[hidden] { display: none; }
@@ -102,6 +205,7 @@
   .route-demo { grid-template-columns: minmax(0, 1fr); gap: 1.25rem; }
   .route-button-row button { min-width: 0; max-width: 100%; height: auto; white-space: normal; overflow-wrap: anywhere; }
   .route-controls { gap: .85rem; }
+  .route-learning-journey { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 24rem) {
   .route-demo { padding: 0; border: 0; border-radius: 0; background: transparent; }
@@ -112,13 +216,18 @@
   .route-learning-stats div { padding: .45rem; }
   .route-learning-stats dt { font-size: .64rem; }
   .route-learning-actions button { flex: 1 1 100%; }
+  .route-learning-journey { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .route-learning-step { padding: .45rem; font-size: .72rem; }
+  .route-data-tools { display: grid; grid-template-columns: minmax(0, 1fr); }
+  .route-data-button { width: 100%; }
+  .route-comparison { padding: .6rem; }
 }
 @media (prefers-reduced-motion: reduce) {
   .route-cell { transition: none; }
 }
 @media (forced-colors: active) {
   .route-demo, .route-grid, .route-cell { border: 1px solid CanvasText; }
-  .route-cell.is-player, .route-cell.is-shadow, .route-cell.is-shadow-position, .route-cell.is-test-position, .route-cell.is-predicted { outline: 2px solid Highlight; }
+  .route-cell.is-player, .route-cell.is-shadow, .route-cell.is-shadow-position, .route-cell.is-test-position, .route-cell.is-predicted, .route-cell.is-reference-sample, .route-cell.is-correction-choice, .route-grid.is-next-step { outline: 2px solid Highlight; }
 }
 
 /* Modified by: OpenAI-Codex
@@ -133,3 +242,4 @@
 }
 
 /* Modified by: OpenAI-Codex */
+/* Modified by: OpenAI-Codex_UXWeb */

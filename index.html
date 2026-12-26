@@ -11,14 +11,14 @@
   <link rel="icon" href="assets/brand/shadowplayer-app-icon-96.png" type="image/png" sizes="96x96">
   <link rel="apple-touch-icon" href="assets/brand/shadowplayer-app-icon.png">
   <meta name="theme-color" content="#000000">
-  <link rel="stylesheet" href="assets/system.css?v=20261215-qa-1">
+  <link rel="stylesheet" href="assets/system.css?v=ux47-1">
   <link rel="stylesheet" href="assets/ui/cards.css">
   <link rel="stylesheet" href="assets/motion/motion.css">
   <link rel="stylesheet" href="assets/backgrounds/backgrounds.css">
   <link rel="stylesheet" href="assets/layout/layout.css">
   <link rel="stylesheet" href="assets/icons/icon.css">
   <link rel="stylesheet" href="assets/diagrams/diagram.css">
-  <link rel="stylesheet" href="assets/route-demo.css">
+  <link rel="stylesheet" href="assets/route-demo.css?v=ux47-1">
   <link rel="stylesheet" href="assets/home-interactions.css">
   <style>
   :root {
@@ -40,7 +40,7 @@
   <link rel="stylesheet" href="assets/ui/base.css">
   <script>document.documentElement.classList.add('m-enter');setTimeout(()=>document.documentElement.classList.add('m-enter-done'),700)</script>
   <script src="assets/backgrounds/backgrounds.js" defer></script>
-  <!-- OpenAI-Codex_links -->
+  <!-- OpenAI-Codex_links, OpenAI-Codex_Cache47 -->
   <link rel="stylesheet" href="assets/legal-links.css">
   <link rel="stylesheet" href="assets/privacy.css">
   <script defer src="assets/privacy.js?v=20261215-qa-2"></script>
@@ -85,6 +85,7 @@
 <!-- Modified by: OpenAI-Codex -->
   <link rel="stylesheet" href="assets/films.css?v=film44-gain12"> <!-- OpenAI-Codex_website01 -->
   <link rel="stylesheet" href="assets/releases.css?v=sync45-1"> <!-- OpenAI-Codex_Website01 -->
+  <link rel="stylesheet" href="assets/visit-guide.css?v=ux47-1"> <!-- OpenAI-Codex_Clarity47 -->
 </head>
 <body data-locale-flow>
   <!-- Page plan: software; candy-on-black palette with cyan signal accents; Chivo and Chivo Mono; statement hero; model-goal hub and host-worker sync diagrams. -->
@@ -147,6 +148,30 @@
           <h2 id="films-title" data-film-copy="sectionTitle">Watch films</h2>
           <p data-film-copy="sectionIntro">Four films. One shared player.</p>
         </header>
+        <details class="visit-film-summary" data-film-overview>
+          <summary>One-minute overview</summary>
+          <div class="visit-film-summary-body">
+            <p>These films outline the project, show website previews, and describe current limits. They do not demonstrate verified game play.</p>
+            <ul class="visit-film-chapters">
+              <li>The project tour shows how a player’s example becomes a prediction and why each move needs review.</li>
+              <li>The website walkthrough shows where to try the previews, check the current limits and find the guides.</li>
+              <li>The trailer gives a quick look at the Windows prototype.</li>
+              <li>The app tutorial covers checking the installer, selecting a safe view, teaching Signal Catch, stopping playback and saving your work.</li>
+            </ul>
+            <div class="visit-film-links">
+              <a href="?film=01-tour#films"><span data-film-copy="title01">Project tour</span></a>
+              <a href="?film=02-website#films"><span data-film-copy="title02">Website walkthrough</span></a>
+              <a href="?film=03-trailer#films"><span data-film-copy="title03">Windows Beta trailer</span></a>
+              <a href="?film=04-tutorial#films"><span data-film-copy="title04">App tutorial</span></a>
+            </div>
+            <nav class="visit-film-links" aria-label="One-minute overview">
+              <a href="#route-demo">Try the route demo</a>
+              <a href="#releases">Review releases and downloads</a>
+              <a href="#status">Read the project status</a>
+              <a href="guide.html#compatibility">View compatibility limits</a>
+            </nav>
+          </div>
+        </details>
         <div class="film-grid" role="group" aria-labelledby="films-title">
           <button class="film-card" type="button" data-film-select="01-tour" aria-pressed="false">
             <span class="film-card-poster"><img data-film-poster="01-tour" src="videos/01-tour/poster.webp" width="1920" height="1080" alt="" loading="lazy" decoding="async"></span>
@@ -290,8 +315,13 @@
 
         <div class="release-fallbacks">
           <a class="release-link" data-release-fallback href="https://github.com/KingsleyHK0323/ShadowPlayer/releases/latest" rel="noopener"><span data-release-copy="openRelease">View release information</span></a>
+          <p class="visit-release-context">The v1.0.0 public beta is a prototype. The linked .NET check tested communication between the host and worker. Game and device compatibility remain unverified.</p>
           <p class="release-legacy"><span data-release-copy="channelLegacy">Legacy release</span> · <a data-release-legacy href="https://github.com/KingsleyHK0323/ShadowPlayer/releases/tag/v1.0.0" lang="en" rel="noopener">v1.0.0 Public Beta</a></p>
           <a class="release-link" data-release-feed href="#releases" hidden><span data-release-copy="atomFeed">Atom feed</span></a>
+          <nav class="visit-release-links" aria-label="Review releases and downloads">
+            <a href="installed-files.html">Installed file details</a>
+            <a href="guide.html#compatibility">View compatibility limits</a>
+          </nav>
         </div>
       </div>
     </section>
@@ -482,8 +512,9 @@
     </div>
   </footer>
 
-  <script type="module" src="assets/i18n-boot.js?v=20261215-qa-2"></script>
+  <script type="module" src="assets/i18n-boot.js?v=ux47-1"></script>
   <script type="module" src="assets/films.mjs?v=film44-gain12"></script> <!-- OpenAI-Codex_website01 -->
   <script type="module" src="assets/releases.mjs?v=sync45-1"></script> <!-- OpenAI-Codex_Website01 -->
 </body>
 </html>
+<!-- Modified by: OpenAI-Codex_UXWeb -->

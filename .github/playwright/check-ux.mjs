@@ -1,0 +1,573 @@
+// Hosted browser regression checks for navigation, app previews, and the route-learning demo.
+// Signature: OpenAI-Codex_film44_isolation_qa
+
+const FIXED_BASE = "https://kingsleyhk0323.github.io/ShadowPlayer/";
+const FIXED_ORIGIN = new URL(FIXED_BASE).origin;
+const DEFAULT_TIMEOUT_MS = 9_000;
+const CONFIRM_CLEAR = "Clear all route and learning data from this page?";
+const CONFIRM_IMPORT = "Replace the current route and learning data with this file?";
+const failures = [];
+const completedChecks = [];
+
+function failFast(message) {
+  console.error(message);
+  process.exitCode = 2;
+}
+
+function record(engine, category, passed, detail = "") {
+  const result = { engine, category, passed: Boolean(passed), detail: String(detail || "") };
+  completedChecks.push(result);
+  if (!result.passed) failures.push(result);
+}
+
+function ensure(condition, message) {
+  if (!condition) throw new Error(message);
+}
+
+function safeDetail(error) {
+  return String(error?.message ?? error ?? "check failed")
+    .replace(/https?:\/\/[^\s"'<>]+/gi, "[url]")
+    .replace(/[A-Za-z]:[\\/][^\s"'<>]+/g, "[path]")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 180) || "check failed";
+}
+
+async function stage(engine, category, operation) {
+  try {
+    await operation();
+    record(engine, category, true);
+  } catch (error) {
+    record(engine, category, false, safeDetail(error));
+  }
+}
+
+function homeUrl(language = "en", hash = "") {
+  const url = new URL("index.html", FIXED_BASE);
+  url.searchParams.set("lang", language);
+  url.hash = hash;
+  return url.href;
+}
+
+function appUrl(page, language = "en") {
+  const url = new URL(`app-ui/${page}.html`, FIXED_BASE);
+  url.searchParams.set("lang", language);
+  return url.href;
+}
+
+async function waitForLocale(page, language) {
+  await page.waitForFunction((expected) => document.documentElement.lang === expected, language, { timeout: DEFAULT_TIMEOUT_MS });
+}
+
+async function checkNoHorizontalOverflow(page, label) {
+  const state = await page.evaluate(() => ({
+    client: document.documentElement.clientWidth,
+    scroll: document.documentElement.scrollWidth,
+    viewport: window.innerWidth,
+  }));
+  ensure(state.scroll <= state.viewport + 1, `${label}: document width ${state.scroll}px exceeds viewport ${state.viewport}px.`);
+}
+
+async function checkNavigationLayout(page) {
+  const result = await page.locator(".nav__bar").evaluate((bar) => {
+    const visible = (el) => {
+      const r = el.getBoundingClientRect(), s = getComputedStyle(el);
+      return r.width > 0 && r.height > 0 && s.visibility !== "hidden" && s.display !== "none";
+    };
+    const links = [...bar.querySelectorAll(".nav__links > .nav__item > .nav__link, .nav__actions > a")].filter(visible);
+    const controls = [...bar.querySelectorAll(".nav__logo, .nav__toggle")].filter(visible);
+    const items = [...links, ...controls].map((el) => el.getBoundingClientRect());
+    const overlaps = items.some((a, i) => items.slice(i + 1).some((b) =>
+      Math.min(a.right, b.right) - Math.max(a.left, b.left) > 1 &&
+      Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 1));
+    const nav = bar.querySelector(".nav__links"), toggle = bar.querySelector(".nav__toggle");
+    return {
+      brand: Boolean(bar.querySelector(".nav__logo") && visible(bar.querySelector(".nav__logo"))),
+      collapsed: Boolean(toggle && visible(toggle)), links: links.length,
+      clipped: Boolean(nav && visible(nav) && nav.scrollWidth > nav.clientWidth + 1),
+      outside: items.some((r) => r.left < -1 || r.right > innerWidth + 1), overlaps
+    };
+  });
+  ensure(result.brand && (result.collapsed || result.links >= 4), "Header navigation is unavailable.");
+  ensure(!result.clipped && !result.outside && !result.overlaps, "Header navigation is clipped or overlapping.");
+}
+
+async function activateTouch(page, locator) {
+  if (await page.evaluate(() => navigator.maxTouchPoints > 0)) await locator.tap();
+  else await locator.click();
+}
+
+async function checkLocaleNarrow(page) {
+  const locales = ["en", "zh-Hant", "zh-Hans", "ja", "ko", "fr", "de", "es", "pt-BR", "it", "ru", "pl", "tr", "ar", "hi", "id", "th", "vi"];
+  await page.setViewportSize({ width: 320, height: 760 });
+  for (const locale of locales) {
+    for (const target of ["home", "teach", "imitate"]) {
+      await page.goto(target === "home" ? homeUrl(locale) : appUrl(target, locale), { waitUntil: "domcontentloaded" });
+      await waitForLocale(page, locale);
+      ensure(await page.locator("html").getAttribute("dir") === (locale === "ar" ? "rtl" : "ltr"), "Unexpected locale direction.");
+      const toggle = page.locator(target === "home" ? ".nav__toggle" : "[data-mobile-nav-toggle]");
+      await activateTouch(page, toggle);
+      await page.waitForFunction((selector) => document.querySelector(selector)?.getAttribute("aria-expanded") === "true",
+        target === "home" ? ".nav__toggle" : "[data-mobile-nav-toggle]");
+      await checkNoHorizontalOverflow(page, "320px " + locale + " " + target);
+      const menu = page.locator(target === "home" ? ".nav__links" : "#feature-app-menu");
+      ensure((await menu.innerText()).trim().length > 0, "Localized menu is empty.");
+      await page.keyboard.press("Escape");
+      await page.waitForFunction((selector) => document.querySelector(selector)?.getAttribute("aria-expanded") === "false",
+        target === "home" ? ".nav__toggle" : "[data-mobile-nav-toggle]");
+    }
+  }
+}
+
+async function focusVisible(page) {
+  return page.evaluate(() => {
+    const element = document.activeElement;
+    if (!element || element === document.body) return false;
+    const style = getComputedStyle(element);
+    const outline = style.outlineStyle !== "none" && Number.parseFloat(style.outlineWidth) > 0;
+    const shadow = style.boxShadow && style.boxShadow !== "none";
+    return element.matches(":focus-visible") && Boolean(outline || shadow);
+  });
+}
+
+async function keyboardNavigateHome(page) {
+  const toggle = page.locator(".nav__toggle");
+  await toggle.waitFor({ state: "visible" });
+  let reachedToggle = false;
+  for (let index = 0; index < 24; index += 1) {
+    if (await toggle.evaluate((element) => element === document.activeElement)) {
+      reachedToggle = true;
+      break;
+    }
+    await page.keyboard.press("Tab");
+  }
+  ensure(reachedToggle, "Keyboard navigation: Tab did not reach the site menu button.");
+  ensure(await focusVisible(page), "Keyboard navigation: the menu button has no visible keyboard focus indicator.");
+  await page.keyboard.press("Enter");
+  await page.waitForFunction(() => document.querySelector(".nav__toggle")?.getAttribute("aria-expanded") === "true");
+  await page.waitForFunction(() => document.querySelector(".nav__links a[href]") === document.activeElement);
+  ensure(await focusVisible(page), "Keyboard navigation: opening the menu did not leave visible focus on a link.");
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => document.querySelector(".nav__toggle")?.getAttribute("aria-expanded") === "false");
+  ensure(await toggle.evaluate((element) => element === document.activeElement), "Keyboard navigation: Escape did not return focus to the menu button.");
+  ensure(await focusVisible(page), "Keyboard navigation: focus is not visible after closing the menu.");
+}
+
+async function touchHomeMenu(page) {
+  const toggle = page.locator(".nav__toggle");
+  await activateTouch(page, toggle);
+  await page.waitForFunction(() => document.querySelector(".nav__toggle")?.getAttribute("aria-expanded") === "true");
+  ensure(await page.locator(".nav.is-open .nav__links").isVisible(), "Touch navigation: the opened menu is not visible.");
+  await activateTouch(page, page.locator('.nav__links a[href="#approach"]'));
+  await page.waitForFunction(() => document.querySelector(".nav__toggle")?.getAttribute("aria-expanded") === "false");
+  ensure(new URL(page.url()).hash === "#approach", "Touch navigation: selecting Project did not reach its section.");
+}
+
+async function brokenWords(page, selector) {
+  return page.locator(selector).evaluateAll((roots) => {
+    const wordPattern = /[\p{L}\p{N}]+(?:['’_-][\p{L}\p{N}]+)*/gu;
+    const broken = [];
+    for (const root of roots) {
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+      let node;
+      while ((node = walker.nextNode())) {
+        if (!node.textContent?.trim() || node.parentElement?.closest("script, style, [aria-hidden='true']")) continue;
+        const words = [...node.textContent.matchAll(wordPattern)];
+        for (const match of words) {
+          const range = document.createRange();
+          range.setStart(node, match.index);
+          range.setEnd(node, match.index + match[0].length);
+          const rects = [...range.getClientRects()].filter((rect) => rect.width > 0 && rect.height > 0);
+          const lineTops = [...new Set(rects.map((rect) => Math.round(rect.top)))];
+          if (lineTops.length > 1) broken.push({ selector: root.className || root.tagName, length: match[0].length, lines: lineTops.length });
+        }
+      }
+    }
+    return broken.slice(0, 8);
+  });
+}
+
+async function checkNoBrokenWords(page, selector, label) {
+  const broken = await brokenWords(page, selector);
+  ensure(broken.length === 0, `${label}: ${broken.length} word fragment(s) span multiple lines.`);
+}
+
+async function checkMobileLocaleLayout(page, language, expectRtl, selector, expectedVisibleText, label) {
+  await page.setViewportSize({ width: 320, height: 760 });
+  await page.goto(language.startsWith("app:") ? appUrl(language.slice(4), expectRtl ? "ar" : "de") : homeUrl(expectRtl ? "ar" : "de"), { waitUntil: "domcontentloaded" });
+  const requested = expectRtl ? "ar" : "de";
+  await waitForLocale(page, requested);
+  const direction = await page.locator("html").getAttribute("dir");
+  ensure(direction === (expectRtl ? "rtl" : "ltr"), `${label}: expected ${requested} page direction, received ${direction || "unset"}.`);
+  await checkNoHorizontalOverflow(page, label);
+  if (selector.includes(".feature-sidebar")) {
+    const toggle = page.locator("[data-mobile-nav-toggle]");
+    await activateTouch(page, toggle);
+    await page.waitForFunction(() => document.querySelector("[data-mobile-nav-toggle]")?.getAttribute("aria-expanded") === "true");
+    ensure(await page.locator("#feature-app-menu").isVisible(), `${label}: preview sidebar menu did not open on touch.`);
+    ensure((await page.locator("#feature-app-menu").innerText()).includes(expectedVisibleText), `${label}: expected localized sidebar text was not applied.`);
+    await checkNoHorizontalOverflow(page, label);
+    await checkNoBrokenWords(page, selector, label);
+    await page.keyboard.press("Escape");
+    await page.waitForFunction(() => document.querySelector("[data-mobile-nav-toggle]")?.getAttribute("aria-expanded") === "false");
+  } else {
+    const toggle = page.locator(".nav__toggle");
+    await activateTouch(page, toggle);
+    await page.waitForFunction(() => document.querySelector(".nav__toggle")?.getAttribute("aria-expanded") === "true");
+    ensure((await page.locator(".nav__links").innerText()).includes(expectedVisibleText), `${label}: expected localized navigation text was not applied.`);
+    await checkNoHorizontalOverflow(page, label);
+    await checkNoBrokenWords(page, selector, label);
+    await page.keyboard.press("Escape");
+    await page.waitForFunction(() => document.querySelector(".nav__toggle")?.getAttribute("aria-expanded") === "false");
+  }
+}
+
+async function checkFeatureInteractions(page) {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(appUrl("teach", "en"), { waitUntil: "domcontentloaded" });
+  const start = page.locator("[data-teach-start]");
+  await start.waitFor({ state: "visible" });
+  await start.click();
+  await page.locator('[data-teach-action="Move right"]').click();
+  await page.locator('[data-teach-action="Jump"]').click();
+  const actions = await page.locator("[data-teach-list] > li:not(.teach-empty)").allTextContents();
+  ensure(actions.length === 2 && actions[0].includes("Move right") && actions[1].includes("Jump"), "Teach preview did not retain the two selected sample actions.");
+
+  await page.goto(appUrl("imitate", "en"), { waitUntil: "domcontentloaded" });
+  const stage = page.locator("[data-imitate-stage]");
+  await stage.waitFor({ state: "visible" });
+  const before = await stage.getAttribute("data-step");
+  await page.locator("[data-imitate-next]").click();
+  await page.waitForFunction((previous) => document.querySelector("[data-imitate-stage]")?.getAttribute("data-step") !== previous, before);
+  ensure(await stage.getAttribute("role") === "img", "Imitate preview no longer exposes its illustrative route as a labelled graphic.");
+  ensure(await page.locator(".imitate-route--player, .imitate-route--model").count() >= 2, "Imitate preview is missing the two illustrative route paths.");
+}
+
+const ROUTE_KEYS = ["ArrowRight", "ArrowDown", "ArrowDown", "ArrowRight", "ArrowRight", "ArrowRight", "ArrowRight", "ArrowUp", "ArrowUp"];
+const ROUTE_CELLS = [13, 19, 25, 26, 27, 28, 29, 23, 17];
+const ACTION_KEY_BY_CELL = new Map([[6, "ArrowUp"], [13, "ArrowRight"], [18, "ArrowDown"]]);
+
+async function completeRecordedRoute(page, interaction) {
+  const activate = async (locator) => {
+    if (interaction === "touch") await locator.tap();
+    else await locator.click();
+  };
+  await page.setViewportSize(interaction === "touch" ? { width: 390, height: 844 } : { width: 1180, height: 900 });
+  await page.goto(homeUrl("en", "route-demo"), { waitUntil: "domcontentloaded" });
+  const grid = page.locator("[data-route-grid]");
+  await grid.waitFor({ state: "visible" });
+  if (interaction === "keyboard") {
+    await page.locator('[data-route-grid] [data-cell="12"]').focus();
+    for (const key of ROUTE_KEYS) await page.keyboard.press(key);
+  } else {
+    for (const cell of ROUTE_CELLS) await page.locator(`[data-route-grid] [data-cell="${cell}"]`).tap();
+  }
+  await page.waitForFunction(() => /Route complete in 9 moves/i.test(document.querySelector("[data-route-status]")?.textContent || ""));
+  ensure(await page.locator('[data-route-grid] [data-cell="17"]').evaluate((cell) => cell.classList.contains("is-player")), "The nine-move route did not finish on its target tile.");
+  ensure(await page.locator('[data-route-learning-step="learn"]').getAttribute("aria-current") === "step", "Learning step did not follow route completion.");
+  await activate(page.locator("[data-learning-train]"));
+  await page.waitForFunction(() => document.querySelector("[data-learning-demo-count]")?.textContent === "9");
+  ensure(await page.locator("[data-learning-select]").isVisible(), "Training did not enable test-start selection.");
+  await activate(page.locator("[data-learning-select]"));
+  if (interaction === "keyboard") await page.keyboard.press("Enter");
+  else await page.locator('[data-route-grid] [data-cell="12"]').tap();
+  await page.waitForFunction(() => document.querySelector("[data-route-grid]")?.dataset.mode === "testing");
+  const suggested = await page.locator("[data-route-grid] .is-predicted").getAttribute("data-cell");
+  ensure(suggested !== null, "The selected test start did not expose a suggested move.");
+  const correctionCell = [18, 6, 13].find((cell) => String(cell) !== suggested);
+  ensure(correctionCell !== undefined, "No different legal neighboring move was available for a correction.");
+  if (interaction === "keyboard") {
+    await page.locator('[data-route-grid] [data-cell="12"]').focus();
+    await page.keyboard.press(ACTION_KEY_BY_CELL.get(correctionCell));
+  } else {
+    await page.locator(`[data-route-grid] [data-cell="${correctionCell}"]`).tap();
+  }
+  await page.waitForFunction(() => document.querySelector("[data-learning-correction-count]")?.textContent === "1");
+  ensure(await page.locator("[data-route-comparison]").getAttribute("data-result") === "different", "The different legal move was not shown as a correction.");
+  ensure((await page.locator("[data-route-original-suggestion]").innerText()).trim() &&
+    (await page.locator("[data-route-my-choice]").innerText()).trim(), "Comparison labels are missing.");
+  await activate(page.locator("[data-learning-retry]"));
+  await page.waitForFunction((expected) => document.querySelector("[data-route-grid] .is-predicted")?.getAttribute("data-cell") === expected, String(correctionCell));
+  if (interaction === "keyboard") await page.keyboard.press(ACTION_KEY_BY_CELL.get(correctionCell));
+  else await page.locator(`[data-route-grid] [data-cell="${correctionCell}"]`).tap();
+  await page.waitForFunction(() => document.querySelector("[data-learning-match-count]")?.textContent === "1");
+  ensure(await page.locator("[data-route-comparison]").getAttribute("data-result") === "matched", "Following the saved correction was not counted as a match.");
+}
+
+async function boardState(page) {
+  return page.evaluate(() => {
+    const grid = document.querySelector("[data-route-grid]");
+    const position = grid?.querySelector(".is-player, .is-test-position")?.getAttribute("data-cell") ?? null;
+    return {
+      position,
+      routeTiles: grid?.querySelectorAll(".is-path").length ?? 0,
+      demos: document.querySelector("[data-learning-demo-count]")?.textContent ?? "",
+      corrections: document.querySelector("[data-learning-correction-count]")?.textContent ?? "",
+      matches: document.querySelector("[data-learning-match-count]")?.textContent ?? "",
+    };
+  });
+}
+
+function sameBoardState(left, right) {
+  return left.position === right.position && left.routeTiles === right.routeTiles && left.demos === right.demos && left.corrections === right.corrections && left.matches === right.matches;
+}
+
+async function readDownloadBuffer(download, maximumBytes = 128_000) {
+  const stream = await download.createReadStream();
+  ensure(stream, "The download did not expose an in-memory stream.");
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of stream) {
+    size += chunk.byteLength;
+    ensure(size <= maximumBytes, "The exported demo exceeded the 128 KB in-memory test limit.");
+    chunks.push(Buffer.from(chunk));
+  }
+  return Buffer.concat(chunks, size);
+}
+
+async function expectDialog(page, trigger, expectedMessage, accept) {
+  const dialogResult = page.waitForEvent("dialog", { timeout: 5_000 }).then(async (dialog) => {
+    const message = dialog.message();
+    if (message !== expectedMessage) {
+      await dialog.dismiss();
+      return { message, matched: false };
+    }
+    if (accept) await dialog.accept();
+    else await dialog.dismiss();
+    return { message, matched: true };
+  }).catch(() => null);
+  await trigger();
+  return dialogResult;
+}
+
+async function importBuffer(page, name, buffer) {
+  await page.locator("[data-route-import-file]").setInputFiles({ name, mimeType: "application/json", buffer });
+}
+
+async function importInvalidWithoutDialog(page, name, buffer, expectedStatus) {
+  let dialogMessage = null;
+  const handler = async (dialog) => {
+    dialogMessage = dialog.message();
+    await dialog.dismiss();
+  };
+  page.on("dialog", handler);
+  try {
+    await importBuffer(page, name, buffer);
+    await page.waitForFunction((expected) => document.querySelector("[data-learning-status]")?.textContent.includes(expected), expectedStatus);
+  } finally {
+    page.off("dialog", handler);
+  }
+  ensure(dialogMessage === null, `${name}: an invalid file opened a replacement confirmation.`);
+}
+
+async function checkExportReloadImportAndClear(page) {
+  const downloadPromise = page.waitForEvent("download", { timeout: DEFAULT_TIMEOUT_MS });
+  await page.locator("[data-route-export]").click();
+  const download = await downloadPromise;
+  ensure(download.suggestedFilename() === "shadowplayer-route-demo.json", "The route export had an unexpected filename.");
+  const exportedBytes = await readDownloadBuffer(download);
+  const exported = JSON.parse(exportedBytes.toString("utf8"));
+  ensure(exported.type === "shadowplayer-route-demo" && exported.schemaVersion === 1, "The downloaded file did not contain the supported route-demo schema.");
+  ensure(Array.isArray(exported.route) && exported.route.length === 10 && Array.isArray(exported.examples), "The downloaded file did not retain the completed route and examples.");
+  ensure(exported.examples.some((example) => example.kind === "correction") && exported.matches === 1, "The downloaded file did not retain correction and match results.");
+
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await page.locator("[data-route-grid]").waitFor({ state: "visible" });
+  const blank = await boardState(page);
+  ensure(blank.position === "12" && blank.routeTiles === 1 && blank.demos === "0" && blank.corrections === "0" && blank.matches === "0", "Reload did not reopen the route demo in a blank in-memory state.");
+  const memoryNote = await page.locator(".route-learning-note").innerText();
+  ensure(/page memory/i.test(memoryNote) && /reload|leaving/i.test(memoryNote) && /discard/i.test(memoryNote), "The route demo did not explain that in-memory data may be discarded.");
+
+  await page.goto(appUrl("teach", "en"), { waitUntil: "domcontentloaded" });
+  await page.goBack({ waitUntil: "domcontentloaded" });
+  await page.locator("[data-route-grid]").waitFor({ state: "visible" });
+  const returned = await boardState(page);
+  ensure(returned.position === "12" && returned.routeTiles === 1 && returned.demos === "0", "Returning to the reloaded page did not show its blank demo state.");
+  ensure(/page memory/i.test(await page.locator(".route-learning-note").innerText()), "The returning page did not show the in-memory data notice.");
+
+  await importBuffer(page, download.suggestedFilename(), exportedBytes);
+  await page.waitForFunction(() => /Demo data imported/i.test(document.querySelector("[data-learning-status]")?.textContent || ""));
+  const restored = await boardState(page);
+  ensure(restored.position === "17" && restored.routeTiles === 10 && restored.demos === "9" && restored.corrections === "1" && restored.matches === "1", "Importing the downloaded JSON did not restore the route and learning results.");
+
+  await importInvalidWithoutDialog(page, "invalid-route-demo.json", Buffer.from("{ invalid json", "utf8"), "JSON file could not be read");
+  await importInvalidWithoutDialog(page, "unsupported-route-demo.json", Buffer.from(JSON.stringify({ schemaVersion: 1, type: "unsupported-route-demo" }), "utf8"), "not a supported route demo");
+  ensure(sameBoardState(restored, await boardState(page)), "An invalid JSON import changed the existing route or learning results.");
+
+  const replacement = { ...exported, matches: exported.matches + 1 };
+  const replacementBytes = Buffer.from(`${JSON.stringify(replacement)}\n`, "utf8");
+  const cancelledImport = await expectDialog(page, () => importBuffer(page, "replacement-route-demo.json", replacementBytes), CONFIRM_IMPORT, false);
+  ensure(cancelledImport?.matched, "Valid replacement did not show the fixed confirmation message before cancellation.");
+  ensure(sameBoardState(restored, await boardState(page)), "Cancelling a valid replacement changed the existing route or learning results.");
+
+  const acceptedImport = await expectDialog(page, () => importBuffer(page, "replacement-route-demo.json", replacementBytes), CONFIRM_IMPORT, true);
+  ensure(acceptedImport?.matched, "Accepting a valid replacement did not show the fixed confirmation message.");
+  await page.waitForFunction(() => document.querySelector("[data-learning-match-count]")?.textContent === "2");
+  const replaced = await boardState(page);
+  ensure(replaced.position === "17" && replaced.routeTiles === 10 && replaced.demos === "9" && replaced.corrections === "1" && replaced.matches === "2", "Accepting a valid replacement did not apply its data.");
+
+  const cancelledClear = await expectDialog(page, () => page.locator("[data-route-clear-all]").click(), CONFIRM_CLEAR, false);
+  ensure(cancelledClear?.matched, "Clear all did not show the fixed confirmation message before cancellation.");
+  ensure(sameBoardState(replaced, await boardState(page)), "Cancelling Clear all changed the current route or learning results.");
+
+  const acceptedClear = await expectDialog(page, () => page.locator("[data-route-clear-all]").click(), CONFIRM_CLEAR, true);
+  ensure(acceptedClear?.matched, "Accepting Clear all did not show the fixed confirmation message.");
+  await page.waitForFunction(() => document.querySelector("[data-learning-status]")?.textContent === "All demo data cleared from this page.");
+  const cleared = await boardState(page);
+  ensure(cleared.position === "12" && cleared.routeTiles === 1 && cleared.demos === "0" && cleared.corrections === "0" && cleared.matches === "0", "Accepting Clear all did not clear the route and learning data.");
+}
+
+async function runEngine(name, browserType, launchOptions) {
+  let browser;
+  try {
+    browser = await browserType.launch(launchOptions);
+  } catch (error) {
+    record(name, "engine-launch", false, safeDetail(error));
+    return;
+  }
+
+  const context = await browser.newContext({
+    acceptDownloads: true,
+    hasTouch: name !== "firefox",
+    locale: "en-US",
+    viewport: { width: 1180, height: 900 },
+  });
+  const crossOriginRequests = [];
+  const outboundRequests = [];
+  const badStatuses = [];
+  const pageErrors = [];
+  await context.route("**/*", async (route) => {
+    let url;
+    try { url = new URL(route.request().url()); }
+    catch {
+      crossOriginRequests.push("invalid request URL");
+      await route.abort("blockedbyclient");
+      return;
+    }
+    if (url.origin !== FIXED_ORIGIN || !["http:", "https:"].includes(url.protocol)) {
+      crossOriginRequests.push("cross-origin request blocked");
+      await route.abort("blockedbyclient");
+      return;
+    }
+    if (!["GET", "HEAD"].includes(route.request().method().toUpperCase())) {
+      outboundRequests.push("non-read-only request blocked");
+      await route.abort("blockedbyclient");
+      return;
+    }
+    await route.continue();
+  });
+  context.on("response", (response) => {
+    if (response.status() < 400) return;
+    try {
+      const url = new URL(response.url());
+      if (url.origin === FIXED_ORIGIN) badStatuses.push({ status: response.status(), path: url.pathname.replace(/^\/ShadowPlayer\//, "") });
+    } catch { badStatuses.push({ status: response.status(), path: "invalid URL" }); }
+  });
+  const page = await context.newPage();
+  page.setDefaultTimeout(DEFAULT_TIMEOUT_MS);
+  page.on("pageerror", (error) => pageErrors.push(safeDetail(error)));
+
+  try {
+    await stage(name, "header-layout-1180", async () => {
+      await page.setViewportSize({ width: 1180, height: 900 });
+      await page.goto(homeUrl("en"), { waitUntil: "domcontentloaded" });
+      await page.locator(".nav__bar").waitFor({ state: "visible" });
+      for (const width of [1180, 1279, 1280, 1366]) {
+        for (const locale of ["en", "de", "ar"]) {
+          await page.setViewportSize({ width, height: 900 });
+          await page.goto(homeUrl(locale), { waitUntil: "domcontentloaded" });
+          await waitForLocale(page, locale);
+          await checkNavigationLayout(page);
+        }
+      }
+    });
+
+    await stage(name, "keyboard-focus", async () => {
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.goto(homeUrl("en"), { waitUntil: "domcontentloaded" });
+      await keyboardNavigateHome(page);
+    });
+
+    await stage(name, "mobile-touch-navigation", async () => {
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.goto(homeUrl("en"), { waitUntil: "domcontentloaded" });
+      await touchHomeMenu(page);
+      await checkNoHorizontalOverflow(page, "mobile homepage");
+    });
+
+    await stage(name, "long-locale-mobile-layout", async () => {
+      await checkMobileLocaleLayout(page, "home", false, ".nav__links, .nav__actions", "Dokumentation", "German mobile navigation");
+    });
+
+    await stage(name, "rtl-mobile-layout", async () => {
+      await checkMobileLocaleLayout(page, "home", true, ".nav__links, .nav__actions", "الوثائق", "Arabic mobile navigation");
+    });
+
+    await stage(name, "preview-sidebar-long-locale", async () => {
+      await checkMobileLocaleLayout(page, "app:teach", false, ".feature-sidebar", "Vormachen", "German Teach preview sidebar");
+    });
+
+    await stage(name, "preview-sidebar-rtl", async () => {
+      await checkMobileLocaleLayout(page, "app:imitate", true, ".feature-sidebar", "قلّد", "Arabic Imitate preview sidebar");
+    });
+
+    await stage(name, "teach-and-imitate-preview", async () => {
+      await checkFeatureInteractions(page);
+    });
+
+    await stage(name, "board-touch-smoke", async () => {
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.goto(homeUrl("en", "route-demo"), { waitUntil: "domcontentloaded" });
+      await page.locator("[data-route-grid]").waitFor({ state: "visible" });
+      await activateTouch(page, page.locator('[data-route-grid] [data-cell="13"]'));
+      await page.waitForFunction(() => document.querySelector('[data-route-grid] [data-cell="13"]')?.classList.contains("is-player"));
+      await checkNoHorizontalOverflow(page, "mobile route board");
+    });
+
+    if (name === "chromium") {
+      await stage(name, "all-locales-320px-navigation", async () => {
+        await checkLocaleNarrow(page);
+      });
+      await stage(name, "board-keyboard-learning-flow", async () => {
+        await completeRecordedRoute(page, "keyboard");
+      });
+      await stage(name, "export-reload-import-confirm-clear", async () => {
+        await checkExportReloadImportAndClear(page);
+      });
+      await stage(name, "board-touch-learning-flow", async () => {
+        await completeRecordedRoute(page, "touch");
+      });
+    }
+  } finally {
+    record(name, "same-origin-only", crossOriginRequests.length === 0, crossOriginRequests.length ? `${crossOriginRequests.length} non-same-origin request(s) were blocked.` : "");
+    record(name, "read-only-requests", outboundRequests.length === 0, outboundRequests.length ? `${outboundRequests.length} non-read-only request(s) were blocked.` : "");
+    record(name, "http-status", badStatuses.length === 0, badStatuses.length ? `${badStatuses.length} same-origin HTTP error(s): ${badStatuses.slice(0, 3).map((item) => `${item.status} ${item.path}`).join(", ")}.` : "");
+    record(name, "page-errors", pageErrors.length === 0, pageErrors.length ? `${pageErrors.length} uncaught page error(s): ${pageErrors.slice(0, 2).join("; ")}` : "");
+    await context.close();
+    await browser.close();
+  }
+}
+
+async function main() {
+  if (process.argv.length !== 2) {
+    failFast("Usage: node .github/playwright/check-ux.mjs");
+    return;
+  }
+  if (process.env.GITHUB_ACTIONS !== "true") {
+    failFast("This check is restricted to GitHub Actions.");
+    return;
+  }
+  const { chromium, firefox, webkit } = await import("playwright");
+  const started = Date.now();
+  await runEngine("chromium", chromium, { channel: "chrome", headless: true });
+  await runEngine("firefox", firefox, { headless: true });
+  await runEngine("webkit", webkit, { headless: true });
+  const passed = completedChecks.filter((item) => item.passed).length;
+  console.log(`Hosted UX checks: ${passed}/${completedChecks.length} passed in ${Math.round((Date.now() - started) / 1000)}s.`);
+  for (const failure of failures) console.error(`[FAIL] ${failure.engine} ${failure.category}: ${failure.detail}`);
+  if (failures.length) process.exitCode = 1;
+}
+
+await main();
+
+// OpenAI-Codex_Website03UXQA

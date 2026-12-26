@@ -1,5 +1,5 @@
 // Modified by: OpenAI-Codex
-import { localizedInternalHref } from "./locale-navigation.mjs?v=20261213-mobile-nav-locale-1";
+import { localizedInternalHref } from "./locale-navigation.mjs?v=ux47-1";
 import { syncLocalizedSeo } from "./seo-meta.mjs?v=20261215-qa-1";
 
 const localeCatalog = [
@@ -49,7 +49,7 @@ function preserveLocaleOnNavigation(event) {
   if (event.button !== undefined && event.button !== 0 && event.button !== 1) return;
   const target = event.target instanceof Element ? event.target : event.target?.parentElement;
   const anchor = target?.closest("a[href]");
-  if (!anchor) return;
+  if (!anchor || anchor.hasAttribute("download")) return;
   const localizedHref = localizedInternalHref(anchor.getAttribute("href"), {
     base: document.baseURI,
     root: websiteRoot,
@@ -118,7 +118,7 @@ async function fetchLocale(code) {
   const entry = localeCatalog.find((item) => item.code === code);
   if (!entry) return null;
   try {
-    const data = await fetchLocaleJson(new URL(`./locales/${encodeURIComponent(code)}.json`, import.meta.url));
+    const data = await fetchLocaleJson(new URL(`./locales/${encodeURIComponent(code)}.json?v=ux47-1`, import.meta.url));
     if (data.locale !== code || !data.messages || typeof data.messages !== "object") return null;
     const resolved = { ...data, dir: data.dir === "rtl" ? "rtl" : entry.dir };
     localeCache.set(code, resolved);
@@ -335,6 +335,7 @@ function syncLocaleFlow(code) {
   window.history.replaceState(window.history.state, "", currentUrl);
 
   document.querySelectorAll("a[href]").forEach((anchor) => {
+    if (anchor.hasAttribute("download")) return;
     const localizedHref = localizedInternalHref(anchor.getAttribute("href"), {
       base: document.baseURI,
       root: websiteRoot,
@@ -373,4 +374,7 @@ window.shadowPlayerI18n = {
   locales: localeCatalog,
 };
 
-// Updated by: OpenAI-Codex
+// Updated by: OpenAI-Codex; OpenAI-Codex_Cache47
+// Modified by: OpenAI-Codex_UXWeb
+
+// Modified by: OpenAI-Codex_WebDelivery

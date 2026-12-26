@@ -1,6 +1,6 @@
 /* Offline regressions for the Windows app policy disclosure on the Website.
  * This test reads repository files only; it does not start a server or browser.
- * Signature: OpenAI-Codex
+ * Signature: OpenAI-Codex; OpenAI-Codex_Cache47
  */
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
@@ -54,7 +54,7 @@ const sourceLocale = readJson("assets/locales/en.json").messages;
 assert.deepEqual(Object.keys(sourcePolicy.messages).sort(), sortedPolicyKeys, "English policy catalog contains the original 56 and 40 added keys.");
 assert.ok(sourcePolicy.modifiedBy?.includes("OpenAI-Codex"), "English policy catalog is signed.");
 assert.deepEqual(uiKeys.filter((key) => !(key in sourceLocale)), [], "English locale source contains every new Settings label.");
-assert.equal(Object.keys(sourceLocale).length, 1350, "The English locale count includes eight Windows app policy labels.");
+assert.equal(Object.keys(sourceLocale).length, 1416, "The English locale count includes eight Windows app policy labels and 66 UX47 labels.");
 
 // Preserve the original Website policy wording with per-locale hashes that work
 // from a source archive and do not depend on the current Git HEAD.
@@ -107,7 +107,8 @@ const policyElements = [...html.matchAll(/\bdata-policy="(p\d+)"/g)].map((match)
 assert.deepEqual([...new Set(policyElements)].sort((left, right) => Number(left.slice(1)) - Number(right.slice(1))), policyKeys, "Static HTML contains exactly one source node for each policy key.");
 assert.equal(policyElements.length, policyKeys.length, "Policy keys are not duplicated in the HTML template.");
 assert.match(html, /This section covers only this website and its browser features, not the Windows application\./);
-assert.match(html, /<script\s+type="module"\s+src="assets\/legal\.js\?v=20261215-qa-2"/);
+assert.match(html, /<script\s+type="module"\s+src="assets\/legal\.js\?v=ux47-1"/);
+assert.ok(read("assets/i18n.js").includes("encodeURIComponent(code)}.json?v=ux47-1"), "Locale catalog requests use the current cache revision.");
 assert.match(read("assets/legal.js"), /\.policy-index a, \.policy-footer nav a/);
 assert.doesNotMatch(read("assets/legal.js"), /\.policy-footer nav[^\n]*setAttribute\(["']aria-label/);
 assert.match(read("assets/i18n.js"), /const names = \["aria-label", "aria-valuetext", "alt", "placeholder", "title"\]/, "Settings navigation labels are localized through the shared attribute flow.");
@@ -138,11 +139,11 @@ assert.equal(declaration(broadHomeAnchorRule, "min-height"), "32px", "The regres
 assert.equal(declaration(cookieAnchorRule, "min-height"), "44px", "The cookie-specific selector wins over the broad 32px rule.");
 assert.equal(declaration(cookieAnchorRule, "display"), "flex");
 assert.equal(declaration(cookieAnchorRule, "align-items"), "center");
-assert.equal(declaration(cookieAnchorRule, "font-size"), "10px");
+assert.equal(declaration(cookieAnchorRule, "font-size"), "12px");
 assert.equal(declaration(cookieAnchorRule, "overflow-wrap"), "anywhere");
 assert.ok((cookieAnchorRule.match(/\./g) || []).length > (broadHomeAnchorRule.match(/\./g) || []).length, "The cookie-specific selector has greater class specificity than the overriding selector.");
 assert.match(homeIndex, /<a\s+class="home-cookie-policy-link"\s+href="\.\.\/legal\.html#cookies">Website cookie policy<\/a>/);
-assert.match(homeIndex, /home\.css\?v=20261213-home-cookie-target-1/, "The homepage reloads the updated cascade after deployment.");
+assert.match(homeIndex, /home\.css\?v=ux47-1/, "The homepage reloads the updated cascade after deployment.");
 for (const file of appUiFiles) {
   const appHtml = read(`app-ui/${file}`);
   assert.match(appHtml, /<details\b(?=[^>]*\bclass="[^"]*\bapp-settings\b[^"]*")[^>]*>[\s\S]*?Windows app information[\s\S]*?<\/details>/i, `${file} exposes the information in Settings.`);
@@ -161,3 +162,4 @@ for (const file of appUiFiles) {
 }
 
 console.log(`App policy regressions passed: ${locales.length} locale catalogs, ${policyKeys.length} policy keys, 12 indexed sections, seven provider links and six Settings entry points.`);
+// Modified by: OpenAI-Codex_UXWeb
