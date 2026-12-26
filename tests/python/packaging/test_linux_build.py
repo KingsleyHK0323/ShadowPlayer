@@ -434,6 +434,91 @@ class DebianPythonSymbolWarningTests(unittest.TestCase):
             self.assertEqual(linux_build._installed_ubuntu_package("libc6:amd64", checked), "libc6:amd64")
         self.assertNotIn("libc6", checked)
 
+    # OpenAI-Codex_SourceCode05
+    @staticmethod
+    def noble_archive_policy_fixture(index_rows, *, installed="2.39-0ubuntu8.7", version="2.39-0ubuntu8.7"):
+        identity = [f"libc6:amd64\tamd64\tinstall ok installed\t{version}"]
+        policy = [f"  Installed: {installed}", "  Version table:", *index_rows]
+        return identity, policy
+
+    def test_diversion_accepts_official_regional_ec2_archive_indexes(self):
+        cases = (
+            ("http://us-west-2.ec2.archive.ubuntu.com/ubuntu", "noble/main", "amd64"),
+            ("https://eu-west-1.ec2.archive.ubuntu.com/ubuntu", "noble-updates/main", "amd64"),
+            ("http://ap-southeast-2.ec2.archive.ubuntu.com/ubuntu/", "noble-security/main", "amd64"),
+            ("http://ca-central-1.ec2.archive.ubuntu.com/ubuntu", "noble-updates/universe", "all"),
+            ("http://archive.ubuntu.com/ubuntu", "noble/main", "amd64"),
+            ("http://azure.archive.ubuntu.com/ubuntu", "noble-updates/main", "amd64"),
+            ("https://security.ubuntu.com/ubuntu", "noble-security/main", "amd64"),
+        )
+        for mirror, suite, architecture in cases:
+            with self.subTest(mirror=mirror, suite=suite, architecture=architecture):
+                identity, policy = self.noble_archive_policy_fixture([
+                    " *** 2.39-0ubuntu8.7 500",
+                    f"        500 {mirror} {suite} {architecture} Packages",
+                    "        100 /var/lib/dpkg/status",
+                ])
+                checked = {}
+                with patch.object(linux_build, "_diversion_query", side_effect=[identity, policy]):
+                    self.assertEqual(linux_build._installed_ubuntu_package("libc6", checked), "libc6:amd64")
+                self.assertEqual(checked, {"libc6": "libc6:amd64", "libc6:amd64": "libc6:amd64"})
+
+    def test_diversion_rejects_lookalikes_and_invalid_archive_index_fields(self):
+        trusted = "http://us-west-2.ec2.archive.ubuntu.com/ubuntu"
+        cases = (
+            ("https://us-west-2.ec2.archive.ubuntu.com.example.invalid/ubuntu", "noble/main amd64", "index-mirror"),
+            ("http://prefix.us-west-2.ec2.archive.ubuntu.com/ubuntu", "noble/main amd64", "index-mirror"),
+            ("http://us-west-2.snap.ec2.archive.ubuntu.com/ubuntu", "noble/main amd64", "index-mirror"),
+            ("http://us-west-9.ec2.archive.ubuntu.com/ubuntu", "noble/main amd64", "index-mirror"),
+            ("http://unknown.ec2.archive.ubuntu.com/ubuntu", "noble/main amd64", "index-mirror"),
+            ("http://ec2.archive.ubuntu.com/ubuntu", "noble/main amd64", "index-mirror"),
+            ("http://security.ubuntu.com/ubuntu", "noble-updates/main amd64", "index-suite"),
+            (trusted, "jammy/main amd64", "index-suite"),
+            (trusted, "noble/restricted amd64", "index-component"),
+            (trusted, "noble/main arm64", "index-architecture"),
+            (trusted + "/private-token", "noble/main amd64", "index-format"),
+            ("http://name:private-token@us-west-2.ec2.archive.ubuntu.com/ubuntu",
+             "noble/main amd64", "index-format"),
+        )
+        for mirror, fields, detail in cases:
+            with self.subTest(mirror=mirror, fields=fields):
+                identity, policy = self.noble_archive_policy_fixture([
+                    " *** 2.39-0ubuntu8.7 500",
+                    f"        500 {mirror} {fields} Packages",
+                    "        100 /var/lib/dpkg/status",
+                ])
+                checked = {}
+                with (patch.object(linux_build, "_diversion_query", side_effect=[identity, policy]),
+                      self.assertRaisesRegex(linux_build.LinuxBuildError,
+                                             f"reason=package-archive-origin detail={detail}") as failure):
+                    linux_build._installed_ubuntu_package("libc6", checked)
+                self.assertEqual(checked, {})
+                self.assertNotIn("ubuntu.com", str(failure.exception))
+                self.assertNotIn("private-token", str(failure.exception))
+
+    def test_diversion_does_not_borrow_ec2_origin_from_another_package_version(self):
+        newer = [
+            "     2.39-0ubuntu8.8 500",
+            "        500 http://us-west-2.ec2.archive.ubuntu.com/ubuntu noble-updates/main amd64 Packages",
+        ]
+        status_only = [" *** 2.39-0ubuntu8.7 100", "        100 /var/lib/dpkg/status"]
+        cases = (
+            ("2.39-0ubuntu8.8", newer + status_only, "installed-version-mismatch"),
+            ("2.39-0ubuntu8.7", newer, "installed-version-not-indexed"),
+            ("2.39-0ubuntu8.7", status_only + newer, "index-missing"),
+        )
+        for installed, rows, detail in cases:
+            with self.subTest(detail=detail):
+                identity, policy = self.noble_archive_policy_fixture(rows, installed=installed)
+                checked = {}
+                with (patch.object(linux_build, "_diversion_query", side_effect=[identity, policy]),
+                      self.assertRaisesRegex(linux_build.LinuxBuildError,
+                                             f"reason=package-archive-origin detail={detail}") as failure):
+                    linux_build._installed_ubuntu_package("libc6", checked)
+                self.assertEqual(checked, {})
+                self.assertNotIn("/var/lib", str(failure.exception))
+                self.assertNotIn("2.39-0ubuntu8", str(failure.exception))
+
     def test_diversion_rejects_disagreeing_dpkg_identity_before_archive_lookup(self):
         cases = (
             ("libc6:all\tamd64\tinstall ok installed\t2.39", "package-architecture"),

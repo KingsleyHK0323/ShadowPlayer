@@ -1044,12 +1044,50 @@ _SYSTEM_LIBRARY_RECORD = re.compile(
     r"/(?:usr/)?lib(?:64)?/(?:[A-Za-z0-9][A-Za-z0-9_+.-]{0,63}/){0,4}"
     r"[A-Za-z0-9][A-Za-z0-9_+.-]{0,159}"
 )
+# Commercial EC2 regions from the AWS Botocore endpoint table, blob 65cbc2d1e861e12fc113cecd6667571ef4fd0fe0.
+# OpenAI-Codex_SourceCode05
+_UBUNTU_EC2_REGIONS = frozenset((
+    "af-south-1", "ap-east-1", "ap-east-2", "ap-northeast-1", "ap-northeast-2", "ap-northeast-3",
+    "ap-south-1", "ap-south-2", "ap-southeast-1", "ap-southeast-2", "ap-southeast-3",
+    "ap-southeast-4", "ap-southeast-5", "ap-southeast-6", "ap-southeast-7", "ca-central-1",
+    "ca-west-1", "eu-central-1", "eu-central-2", "eu-north-1", "eu-south-1", "eu-south-2",
+    "eu-west-1", "eu-west-2", "eu-west-3", "il-central-1", "me-central-1", "me-south-1",
+    "mx-central-1", "sa-east-1", "sa-west-1", "us-east-1", "us-east-2", "us-west-1", "us-west-2",
+))
 _UBUNTU_NOBLE_INDEX = re.compile(
-    r"\s+[0-9]+ https?://(?:[a-z0-9-]+\.)?archive\.ubuntu\.com/ubuntu/? "
-    r"noble(?:-updates|-security)?/(?:main|universe) (?:amd64|all) Packages"
-    r"|\s+[0-9]+ https?://security\.ubuntu\.com/ubuntu/? "
-    r"noble-security/(?:main|universe) (?:amd64|all) Packages"
+    r"\s+[0-9]+ https?://(?P<host>[a-z0-9.-]+)/ubuntu/? "
+    r"(?P<suite>[a-z0-9-]+)/(?P<component>[a-z0-9-]+) (?P<architecture>[a-z0-9-]+) Packages"
 )
+_APT_POLICY_URL_ROW = re.compile(r"\s+[0-9]+ [a-zA-Z][a-zA-Z0-9+.-]*:")
+
+
+def _ubuntu_noble_index_rejection(line):
+    index = _UBUNTU_NOBLE_INDEX.fullmatch(line)
+    if index is None:
+        return "index-format"
+    host = index["host"]
+    suite = index["suite"]
+    if host == "security.ubuntu.com":
+        suites = ("noble-security",)
+    else:
+        ec2_suffix = ".ec2.archive.ubuntu.com"
+        if host.endswith(ec2_suffix):
+            mirror_allowed = host.removesuffix(ec2_suffix) in _UBUNTU_EC2_REGIONS
+        else:
+            mirror_allowed = (
+                host != "ec2.archive.ubuntu.com"
+                and re.fullmatch(r"(?:[a-z0-9-]+\.)?archive\.ubuntu\.com", host) is not None
+            )
+        if not mirror_allowed:
+            return "index-mirror"
+        suites = ("noble", "noble-updates", "noble-security")
+    if suite not in suites:
+        return "index-suite"
+    if index["component"] not in ("main", "universe"):
+        return "index-component"
+    if index["architecture"] not in ("amd64", "all"):
+        return "index-architecture"
+    return None
 
 
 def _dpkg_diversion_blocks(lines):
@@ -1072,10 +1110,12 @@ def _dpkg_diversion_blocks(lines):
     return pairs, consumed
 
 
-def _diversion_failed(reason, *, operation=None):
+def _diversion_failed(reason, *, operation=None, detail=None):
     context = f"reason={reason}"
     if operation is not None:
         context += f" operation={operation}"
+    if detail is not None:
+        context += f" detail={detail}"
     return LinuxBuildError(f"The system library diversion could not be verified ({context}).")
 
 
@@ -1176,19 +1216,31 @@ def _installed_ubuntu_package(spec, checked):
     policy_spec = binary_base if architecture == "all" else qualified
     policy = _diversion_query("apt-cache", "policy", "--", policy_spec)
     if [line.strip() for line in policy if line.strip().startswith("Installed:")] != [f"Installed: {version}"]:
-        raise _diversion_failed("package-archive-origin")
+        raise _diversion_failed("package-archive-origin", detail="installed-version-mismatch")
     in_version = False
+    seen_version = False
+    rejected_indexes = set()
     for line in policy:
         header = version_header.fullmatch(line)
         if header is not None:
             in_version = header[1] == version
-        elif in_version and _UBUNTU_NOBLE_INDEX.fullmatch(line):
+            seen_version = seen_version or in_version
+        elif in_version and _APT_POLICY_URL_ROW.match(line):
+            rejection = _ubuntu_noble_index_rejection(line)
+            if rejection is not None:
+                rejected_indexes.add(rejection)
+                continue
             # Bare-name lookup proves this architecture only. A qualified lookup does
             # not establish which binary an independent bare-name query would select.
             checked[spec] = binary
             checked[qualified] = binary
             return binary
-    raise _diversion_failed("package-archive-origin")
+    detail = next(
+        (reason for reason in ("index-architecture", "index-component", "index-suite",
+                               "index-mirror", "index-format") if reason in rejected_indexes),
+        "index-missing" if seen_version else "installed-version-not-indexed",
+    )
+    raise _diversion_failed("package-archive-origin", detail=detail)
 
 
 def _diversion_owner(path, from_line, to_line, *, alias_only=False):
