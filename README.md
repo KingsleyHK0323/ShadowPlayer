@@ -476,6 +476,12 @@ At source commit `9da20da`, the Linux hosted suite reported 1,862 tests with 3 s
 
 At the same commit, Windows reported 1,862 tests with 25 skipped. All five hosted UI checks and the five-seed synthetic baseline passed. Packaging stopped when the official Tcl/Tk license download returned HTTP 503. The follow-up candidate updates the Linux Python license lookup and adds bounded retries for transient Windows downloads. Both paths still require license verification before packaging. <!-- OpenAI-Codex_SourceCode01 --> [Windows hosted run 51952053398](https://github.com/KingsleyHK0323/ShadowPlayer/actions/runs/51952053398)
 
+At source commit `8490458`, Windows ran 1,875 tests with 31 skipped. All five hosted UI checks and the five-seed synthetic baseline passed. Both the EXE and MSI passed fresh installation, upgrade and Setup-to-candidate upgrade. All six scenarios verified fixture data retention, first-run cancellation, Practice, self-check and removal. These results apply to the development build. The published Snapshot v1.0.1 still refers to `4033c71`. [Windows hosted run 51955447005](https://github.com/KingsleyHK0323/ShadowPlayer/actions/runs/51955447005)
+
+At the same commit, Linux ran 1,875 tests with 3 skipped. All six app pages, scoped capture, synthetic keyboard and mouse input, and first-party Practice passed under Xvfb. XI2 protocol negotiation passed without a selected physical device. The seven-file synthetic exchange passed from Ubuntu to Windows and back. [Linux hosted run 51955446994](https://github.com/KingsleyHK0323/ShadowPlayer/actions/runs/51955446994)
+
+PyInstaller completed COLLECT. Linux package assembly then stopped at an unclassified ELF dependency resolver warning. The log omitted the specific warning text. The follow-up candidate adds per-symbol checks for dpkg private extensions and more detail for unclassified diagnostics. Linux packaging and installation require another hosted validation run. <!-- OpenAI-Codex_SourceCode05 --> [Linux packaging job 160638278699](https://github.com/KingsleyHK0323/ShadowPlayer/actions/runs/51955446994/job/160638278699)
+
 <!-- OpenAI-Codex_SourceCode03 -->
 ## Quick start
 

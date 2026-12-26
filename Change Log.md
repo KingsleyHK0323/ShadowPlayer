@@ -1,5 +1,11 @@
 # Change Log
 
+## Unreleased — Linux ELF dependency validation
+
+- At `8490458`, Windows ran 1,875 tests with 31 skipped. Five hosted UI checks, the five-seed synthetic baseline and all six EXE/MSI fresh, upgrade and Setup-to-candidate upgrade scenarios passed. The six installer scenarios verified fixture data retention, first-run cancellation, Practice, self-check and removal. The published Snapshot v1.0.1 still refers to `4033c71`. [Windows hosted run 51955447005](https://github.com/KingsleyHK0323/ShadowPlayer/actions/runs/51955447005)
+- Linux ran 1,875 tests with 3 skipped. The six-page Xvfb shell, scoped capture, synthetic keyboard and mouse input, and first-party Practice passed. XI2 protocol negotiation passed without a selected physical device. The seven-file synthetic exchange passed from Ubuntu to Windows and back. [Linux hosted run 51955446994](https://github.com/KingsleyHK0323/ShadowPlayer/actions/runs/51955446994)
+- PyInstaller completed COLLECT before Linux packaging stopped at an unclassified ELF dependency resolver warning. The log omitted the specific warning text. The follow-up candidate adds per-symbol checks for dpkg private extensions and more detail for unclassified diagnostics. Hosted Linux packaging and installation validation remain pending. <!-- OpenAI-Codex_SourceCode05 --> [Linux packaging job 160638278699](https://github.com/KingsleyHK0323/ShadowPlayer/actions/runs/51955446994/job/160638278699)
+
 ## Unreleased — Cross-platform package license verification
 
 - At `9da20da`, Linux reported 1,862 tests with 3 skipped. All six app pages passed under Xvfb, including the Teach canvas opening RGB check. Scoped capture and first-party Practice passed. XI2 protocol negotiation passed without a selected physical device. The seven-file synthetic exchange passed across Ubuntu → Windows → Ubuntu. Package assembly stopped after PyInstaller because the Python standard-library license notice could not be found. [Linux hosted run 51952053468](https://github.com/KingsleyHK0323/ShadowPlayer/actions/runs/51952053468)

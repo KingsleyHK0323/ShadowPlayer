@@ -279,8 +279,153 @@ class DebianSonameAdvisoryTests(unittest.TestCase):
                 self.resolve(self.warning(soname), inventory=(soname,), **context)
 
 
+class DebianPythonSymbolWarningTests(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.workspace = Path(scratch.name).resolve()
+        self.app_root = self.workspace / "bundle"
+        self.app_root.mkdir()
+        self.runtime = self.app_root / "libpython3.14.so.1.0"
+        self.extension = self.app_root / "fixture.cpython-314-x86_64-linux-gnu.so"
+        self.unknown = self.app_root / "unscanned-fixture.so"
+        for path in (self.runtime, self.extension, self.unknown):
+            path.write_bytes(b"ELF inventory fixture")
+        self.tables = {
+            self.runtime: (frozenset(("PyLong_FromLong", "_Py_Dealloc")), frozenset()),
+            self.extension: (
+                frozenset(("PyInit_fixture",)), frozenset(("PyLong_FromLong", "_Py_Dealloc")),
+            ),
+        }
+
+    @staticmethod
+    def public_warning(path, symbol):
+        return f"dpkg-shlibdeps: warning: symbol {symbol} used by {path} found in none of the libraries"
+
+    @staticmethod
+    def plugin_warning(path, symbol):
+        return (
+            f"dpkg-shlibdeps: warning: {path} contains an unresolvable reference to "
+            f"symbol {symbol}: it's probably a plugin"
+        )
+
+    def resolve(self, lines, *, stdout="shlibs:Depends=libc6 (>= 2.34)\n", returncode=0):
+        result = SimpleNamespace(returncode=returncode, stdout=stdout, stderr="\n".join(lines))
+        inventory = ((self.runtime, self.extension), ("libpython3.14.so.1.0",))
+        scan_dir = Path(tempfile.mkdtemp(dir=self.workspace))
+        with (patch.object(linux_build, "_elf_inventory", return_value=inventory),
+              patch.object(linux_build.shutil, "which", return_value="readelf"),
+              patch.object(linux_build.subprocess, "run", return_value=result) as process,
+              patch.object(linux_build, "_readelf_dynamic_symbols",
+                           side_effect=lambda path, _readelf: self.tables[path]) as readelf,
+              redirect_stderr(io.StringIO()) as diagnostic):
+            fields = linux_build._debian_dependencies(self.app_root, scan_dir)
+        return fields, diagnostic.getvalue(), process, readelf
+
+    def test_verifies_both_warning_forms_and_caches_the_extension_symbol_table(self):
+        fields, diagnostic, process, readelf = self.resolve(
+            [
+                self.public_warning(self.extension, "PyLong_FromLong"),
+                self.plugin_warning(self.extension, "_Py_Dealloc"),
+                self.plugin_warning(self.extension, "PyLong_FromLong"),
+            ],
+            stdout=(
+                "dpkg-shlibdeps: debug: inspecting a private build location\n"
+                "shlibs:Depends=libc6 (>= 2.34)\n"
+                "dpkg-shlibdeps: debug: completed inspection\n"
+            ),
+        )
+        self.assertEqual(fields, "libc6 (>= 2.34), libxi6")
+        self.assertEqual(
+            diagnostic,
+            "dpkg-shlibdeps verified bundled CPython API advisories (public=1 plugin=2 extensions=1).\n",
+        )
+        self.assertEqual(process.call_args.args[0][:4], ["dpkg-shlibdeps", "-v", "-O", "-xshadowplayer"])
+        self.assertEqual(process.call_args.kwargs["env"]["LC_ALL"], "C")
+        self.assertEqual([entry.args[0] for entry in readelf.call_args_list],
+                         [self.runtime, self.extension])
+
+    def test_rejects_unknown_paths_without_disclosing_them(self):
+        outside = self.workspace / "PRIVATE-PATH" / "component.so"
+        with self.assertRaisesRegex(linux_build.LinuxBuildError, "reason=unverified-extension-path") as failure:
+            self.resolve([self.plugin_warning(outside, "PyLong_FromLong")])
+        self.assertNotIn("PRIVATE-PATH", str(failure.exception))
+        self.assertNotIn(str(self.workspace), str(failure.exception))
+
+    def test_rejects_existing_but_unscanned_elf_paths(self):
+        with self.assertRaisesRegex(linux_build.LinuxBuildError, "reason=unverified-extension-path"):
+            self.resolve([self.public_warning(self.unknown, "PyLong_FromLong")])
+
+    def test_rejects_symbols_without_a_matching_runtime_definition(self):
+        with self.assertRaisesRegex(linux_build.LinuxBuildError, "reason=no-runtime-export") as failure:
+            self.resolve([self.plugin_warning(self.extension, "PyUnprovenFixture")])
+        self.assertIn(f"component={self.extension.name}", str(failure.exception))
+        self.assertNotIn("PyUnprovenFixture", str(failure.exception))
+        self.assertNotIn(str(self.workspace), str(failure.exception))
+
+    def test_rejects_an_elf_without_an_exported_python_entry_point(self):
+        self.tables[self.extension] = (frozenset(), frozenset(("PyLong_FromLong",)))
+        with self.assertRaisesRegex(linux_build.LinuxBuildError, "reason=no-extension-entry-point") as failure:
+            self.resolve([self.public_warning(self.extension, "PyLong_FromLong")])
+        self.assertIn("symbol=PyLong_FromLong", str(failure.exception))
+        self.assertNotIn(str(self.workspace), str(failure.exception))
+
+    def test_rejects_an_absent_undefined_symbol_reference(self):
+        self.tables[self.extension] = (frozenset(("PyInit_fixture",)), frozenset())
+        with self.assertRaisesRegex(linux_build.LinuxBuildError, "reason=no-undefined-reference"):
+            self.resolve([self.plugin_warning(self.extension, "_Py_Dealloc")])
+
+    def test_rejects_suppressed_warnings_even_after_an_eligible_warning(self):
+        for summary, count in (
+            ("1 similar warning has been skipped (use -v to see it)", 1),
+            ("12 other similar warnings have been skipped (use -v to see them all)", 12),
+        ):
+            with self.subTest(summary=summary):
+                with self.assertRaisesRegex(
+                    linux_build.LinuxBuildError, rf"kind=skipped-warnings line=2 count={count}",
+                ):
+                    self.resolve([
+                        self.plugin_warning(self.extension, "_Py_Dealloc"),
+                        "dpkg-shlibdeps: warning: " + summary,
+                    ])
+
+    def test_reports_a_fixed_unknown_category_without_raw_diagnostic(self):
+        with self.assertRaisesRegex(
+            linux_build.LinuxBuildError, "kind=warning line=1 reason=unknown-format",
+        ) as failure:
+            self.resolve(["dpkg-shlibdeps: warning: UNTRUSTED PRINTABLE FIXTURE"])
+        self.assertNotIn("UNTRUSTED PRINTABLE FIXTURE", str(failure.exception))
+
+    def test_rejects_fatal_library_errors_and_duplicate_fields(self):
+        with self.assertRaisesRegex(linux_build.LinuxBuildError, "reason=missing-library"):
+            self.resolve(["dpkg-shlibdeps: error: cannot find library missing-fixture.so"], returncode=2)
+        with self.assertRaisesRegex(linux_build.LinuxBuildError, "dependencies could not be resolved"):
+            self.resolve([], stdout="shlibs:Depends=libc6\nshlibs:Depends=libc6\n")
+
+
+class ReadelfDynamicSymbolTests(unittest.TestCase):
+    def test_only_dynamic_external_exports_and_exact_symbol_versions_can_prove_use(self):
+        result = SimpleNamespace(returncode=0, stderr="", stdout=(
+            "\nSymbol table '.dynsym' contains 7 entries:\n"
+            "   Num:    Value          Size Type    Bind   Vis      Ndx Name\n"
+            "     0: 0000000000000000     0 NOTYPE  LOCAL  DEFAULT  UND\n"
+            "     1: 0000000000001010    26 FUNC    GLOBAL DEFAULT   12 PyInit_fixture\n"
+            "     2: 0000000000000000     0 FUNC    GLOBAL DEFAULT  UND PyFoo@V1 (2)\n"
+            "     3: 0000000000001020    16 FUNC    GLOBAL HIDDEN    12 PyHidden\n"
+            "     4: 0000000000001030    16 FUNC    LOCAL  DEFAULT   12 PyLocal\n"
+            "     5: 0000000000001040    16 FUNC    WEAK   PROTECTED 12 PyDefault@@V2\n"
+            "     6: 0000000000001050    16 FUNC    GLOBAL DEFAULT   12 PyOld@V1\n"
+        ))
+        with patch.object(linux_build.subprocess, "run", return_value=result) as readelf:
+            defined, undefined = linux_build._readelf_dynamic_symbols(Path("fixture.so"), "readelf")
+        self.assertEqual(defined, {"PyInit_fixture", "PyDefault", "PyDefault@V2", "PyOld@V1"})
+        self.assertEqual(undefined, {"PyFoo@V1"})
+        self.assertEqual(readelf.call_args.kwargs["env"]["LC_ALL"], "C")
+
+
 if __name__ == "__main__":
     unittest.main()
 
 
 # Signature: OpenAI-Codex_SourceCode04
+# Signature: OpenAI-Codex_DualFix07_SC04

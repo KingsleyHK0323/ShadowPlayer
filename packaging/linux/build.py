@@ -34,6 +34,10 @@ MAX_DISTRIBUTION_NOTICE_FILES = 8
 MAX_SETUPTOOLS_NOTICE_FILES = 32
 MAX_PAYLOAD_FILES = 100_000
 MAX_PAYLOAD_BYTES = 2 * 1024 * 1024 * 1024
+MAX_ELF_RESOLVER_STDOUT = 32 * 1024 * 1024
+MAX_ELF_RESOLVER_STDERR = 2 * 1024 * 1024
+MAX_ELF_DIAGNOSTIC_LINES = 4096
+MAX_ELF_DIAGNOSTIC_LINE = 8192
 LICENSE_SUFFIXES = {"", ".txt", ".md", ".rst", ".terms"}
 COMPONENT_LICENSE_NAMES = frozenset(("LICENSE.APACHE", "LICENSE.BSD"))
 EXPLICIT_RUNTIME_DEPENDENCIES = ("libxi6",)
@@ -688,6 +692,7 @@ def _elf_inventory(app_root: Path):
     readelf = shutil.which("readelf")
     if readelf is None:
         raise LinuxBuildError("The Ubuntu runner is missing readelf.")
+    environment = dict(os.environ, LC_ALL="C")
     for _name, path, kind, _size in _tree_entries(app_root):
         if kind != "file":
             continue
@@ -700,13 +705,13 @@ def _elf_inventory(app_root: Path):
             try:
                 header = subprocess.run(
                     [readelf, "--file-header", str(path)],
-                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                    env=environment, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE, text=True, encoding="utf-8",
                     errors="replace", check=False,
                 )
                 dynamic = subprocess.run(
                     [readelf, "--dynamic", "--wide", str(path)],
-                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                    env=environment, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE, text=True, encoding="utf-8",
                     errors="replace", check=False,
                 )
@@ -760,7 +765,7 @@ def _readelf_dynamic_symbols(path: Path, readelf: str):
     try:
         result = subprocess.run(
             [readelf, "--dyn-syms", "--wide", str(path)],
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            env=dict(os.environ, LC_ALL="C"), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, text=True, encoding="utf-8",
             errors="replace", check=False,
         )
@@ -782,8 +787,9 @@ def _readelf_dynamic_symbols(path: Path, readelf: str):
         if re.match(r"^\s*[0-9]+:", line) is None:
             continue
         match = re.match(
-            r"^\s*[0-9]+:\s+[0-9A-Fa-f]+\s+[0-9]+\s+\S+\s+\S+\s+\S+"
-            r"\s+(?P<section>\S+)(?:\s+(?P<name>\S+))?(?:\s+.*)?$",
+            r"^\s*[0-9]+:\s+[0-9A-Fa-f]+\s+(?:[0-9]+|0x[0-9a-fA-F]+)\s+\S+"
+            r"\s+(?P<binding>\S+)\s+(?P<visibility>\S+)\s+(?P<section>\S+)"
+            r"(?:\s+(?P<name>\S+))?(?:\s+.*)?$",
             line,
         )
         if match is None:
@@ -791,11 +797,16 @@ def _readelf_dynamic_symbols(path: Path, readelf: str):
         name = match.group("name")
         if not name:
             continue
-        canonical_name = re.split(r"@+", name, maxsplit=1)[0]
-        if not canonical_name:
+        canonical_name = name.replace("@@", "@", 1)
+        if canonical_name.startswith("@"):
             raise LinuxBuildError("An ELF dynamic symbol name is invalid.")
-        target = undefined if match.group("section") == "UND" else defined
-        target.add(canonical_name)
+        if match.group("section") == "UND":
+            undefined.add(canonical_name)
+        elif (match.group("binding") in ("GLOBAL", "WEAK")
+                and match.group("visibility") in ("DEFAULT", "PROTECTED")):
+            defined.add(canonical_name)
+            if "@@" in name:
+                defined.add(name.split("@@", maxsplit=1)[0])
     return frozenset(defined), frozenset(undefined)
 
 
@@ -812,48 +823,51 @@ def _shlibs_local_key(soname: str) -> tuple[str, str]:
     raise LinuxBuildError("A bundled ELF SONAME has no safe Debian shlibs representation.")
 
 
-def _bundled_python_api_exports(app_root: Path, readelf: str) -> frozenset[str]:
-    entries = _tree_entries(app_root)
+def _bundled_python_api_exports(elf_paths: frozenset[Path], readelf: str) -> frozenset[str]:
     candidates = [
-        path for _name, path, kind, _size in entries
-        if kind == "file" and path.name.startswith("libpython3.14.so")
+        path for path in elf_paths
+        if re.fullmatch(r"libpython3\.14\.so(?:\.[0-9]+)*", path.name)
     ]
     if len(candidates) != 1:
         raise LinuxBuildError("The bundled CPython dynamic library is missing or ambiguous.")
     defined, _undefined = _readelf_dynamic_symbols(candidates[0], readelf)
-    exports = frozenset(
-        name for name in defined if name.startswith(("Py", "_Py"))
-    )
+    exports = frozenset(name for name in defined if name.startswith(("Py", "_Py")))
     if not exports:
         raise LinuxBuildError("The bundled CPython API exports could not be verified.")
     return exports
 
 
-def _verified_python_api_warning(line: str, app_root: Path, workspace: Path,
-                                 readelf: str, elf_paths: frozenset[Path],
-                                 python_exports: frozenset[str]) -> bool:
-    match = re.fullmatch(
-        r"dpkg-shlibdeps: warning: symbol (?P<symbol>[A-Za-z_][A-Za-z0-9_@.]*)"
+_DPKG_SYMBOL = r"[A-Za-z_][A-Za-z0-9_.$]{0,127}(?:@[A-Za-z0-9_.-]{1,64})?"
+_DPKG_SYMBOL_WARNINGS = (
+    ("public", re.compile(
+        rf"dpkg-shlibdeps: warning: symbol (?P<symbol>{_DPKG_SYMBOL})"
         r" used by (?P<path>.+) found in none of the libraries",
-        line,
-    )
-    if match is None:
-        return False
-    symbol = re.split(r"@+", match.group("symbol"), maxsplit=1)[0]
-    if not symbol.startswith(("Py", "_Py")) or symbol not in python_exports:
-        return False
-    raw_path = Path(match.group("path"))
-    if not raw_path.is_absolute():
-        raw_path = workspace / raw_path
-    try:
-        resolved = raw_path.resolve(strict=True)
-        resolved.relative_to(app_root.resolve(strict=True))
-    except (OSError, RuntimeError, ValueError):
-        return False
-    if resolved not in elf_paths:
-        return False
-    defined, undefined = _readelf_dynamic_symbols(resolved, readelf)
-    return symbol in undefined and any(name.startswith("PyInit_") for name in defined)
+    )),
+    ("plugin", re.compile(
+        r"dpkg-shlibdeps: warning: (?P<path>.+) contains an unresolvable reference to "
+        rf"symbol (?P<symbol>{_DPKG_SYMBOL}): it's probably a plugin",
+    )),
+)
+_DPKG_SUPPRESSED_WARNINGS = re.compile(
+    r"dpkg-shlibdeps: warning: (?P<count>[0-9]{1,9}) "
+    r"(?:similar warning has been skipped \(use -v to see it\)|"
+    r"other similar warnings have been skipped \(use -v to see them all\))"
+)
+_DPKG_REDUNDANT_DEPENDENCY = re.compile(
+    r"dpkg-shlibdeps: warning: package could avoid a useless dependency if .+ "
+    r"(?:was not linked against [A-Za-z0-9_+.-]+ \(it uses none of the library's symbols\)|"
+    r"were not linked against [A-Za-z0-9_+.-]+ \(they use none of the library's symbols\))"
+)
+
+
+def _unproven_symbol(kind: str, line: int, reason: str, *, component=None, symbol=None):
+    """Report fixed categories and identifiers already verified in the bundle."""
+    context = f"kind={kind} line={line} reason={reason}"
+    if component is not None and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.+-]{0,95}", component):
+        context += f" component={component}"
+    if symbol is not None:
+        context += f" symbol={symbol}"
+    return LinuxBuildError(f"The ELF resolver reported an unproven missing symbol ({context}).")
 
 
 def _debian_dependencies(app_root: Path, workspace: Path) -> str:
@@ -887,7 +901,9 @@ def _debian_dependencies(app_root: Path, workspace: Path) -> str:
             for library, version in sorted(local_keys)
         )
         _write_exclusive(control_dir / "shlibs.local", local_shlibs.encode("utf-8"))
-    command = ["dpkg-shlibdeps", "-O", "-xshadowplayer"]
+    # One verbose level forces dpkg to report each missing symbol on stderr.
+    # The accompanying debug output on stdout is never forwarded.
+    command = ["dpkg-shlibdeps", "-v", "-O", "-xshadowplayer"]
     command.extend(f"-e{path}" for path in elf_files)
     command.extend(f"-l{directory}" for directory in library_dirs)
     environment = dict(os.environ)
@@ -899,28 +915,51 @@ def _debian_dependencies(app_root: Path, workspace: Path) -> str:
                                 errors="replace", check=False)
     except OSError:
         raise LinuxBuildError("The ELF dependency resolver could not be started.") from None
+    if len(result.stdout) > MAX_ELF_RESOLVER_STDOUT or len(result.stderr) > MAX_ELF_RESOLVER_STDERR:
+        raise LinuxBuildError("The ELF resolver diagnostic output exceeds its limit.")
     stderr_lines = tuple(line.strip() for line in result.stderr.splitlines() if line.strip())
-    unresolved_tokens = (
-        "cannot find library", "can't find library", "couldn't find library",
-        "no dependency information found", "cannot extract symbols",
-        "could not extract symbols", "unknown library", "unresolved",
+    if (len(stderr_lines) > MAX_ELF_DIAGNOSTIC_LINES
+            or any(len(line) > MAX_ELF_DIAGNOSTIC_LINE for line in stderr_lines)):
+        raise LinuxBuildError("The ELF resolver diagnostic structure exceeds its limit.")
+    fatal_diagnostics = (
+        ("missing-library", ("cannot find library", "can't find library", "couldn't find library",
+                             "unknown library")),
+        ("missing-dependency-info", ("no dependency information found",)),
+        ("missing-symbol-information", ("cannot extract symbols", "could not extract symbols",
+                                        "unresolved")),
     )
-    if result.returncode != 0 or any(
-            any(token in line.casefold() for token in unresolved_tokens)
-            for line in stderr_lines):
-        raise LinuxBuildError("The ELF dependency resolver did not produce a clean result.")
+    for line_number, line in enumerate(stderr_lines, start=1):
+        skipped = _DPKG_SUPPRESSED_WARNINGS.fullmatch(line)
+        if skipped is not None:
+            raise LinuxBuildError(
+                "The ELF dependency resolver suppressed symbol warnings "
+                f"(kind=skipped-warnings line={line_number} count={int(skipped.group('count'))})."
+            )
+        folded = line.casefold()
+        for reason, fragments in fatal_diagnostics:
+            if any(fragment in folded for fragment in fragments):
+                raise LinuxBuildError(
+                    "The ELF dependency resolver did not produce a clean result "
+                    f"(kind=dependency-failure line={line_number} reason={reason})."
+                )
+    if result.returncode != 0:
+        raise LinuxBuildError(
+            f"The ELF dependency resolver did not produce a clean result "
+            f"(kind=tool-exit code={result.returncode} stderr-lines={len(stderr_lines)})."
+        )
+
     readelf = shutil.which("readelf")
     if readelf is None:
         raise LinuxBuildError("The Ubuntu runner is missing readelf.")
+    canonical_root = app_root.resolve(strict=True)
     elf_paths = frozenset(path.resolve(strict=True) for path in elf_files)
     python_exports = None
-    accepted_python_api_warnings = 0
+    symbol_tables = {}
+    accepted_python_api_warnings = {"public": 0, "plugin": 0}
     unversioned_soname_advisories = 0
     redundant_dependency_advisories = 0
-    for line in stderr_lines:
-        folded = line.casefold()
-        if (folded.startswith("dpkg-shlibdeps: warning:")
-                and "package could avoid a useless dependency" in folded):
+    for line_number, line in enumerate(stderr_lines, start=1):
+        if _DPKG_REDUNDANT_DEPENDENCY.fullmatch(line) is not None:
             redundant_dependency_advisories += 1
             continue
         unversioned_warning = re.fullmatch(
@@ -932,24 +971,63 @@ def _debian_dependencies(app_root: Path, workspace: Path) -> str:
             soname = unversioned_warning.group("soname")
             # dpkg also recognizes <name>-<version>.so as a versioned SONAME.
             if soname not in sonames or re.search(r"-[0-9].*\.so$", soname):
-                raise LinuxBuildError("The ELF resolver reported an unverified SONAME advisory.")
+                raise LinuxBuildError(
+                    "The ELF resolver reported an unverified SONAME advisory "
+                    f"(kind=soname line={line_number} reason=unproven-unversioned-soname)."
+                )
             unversioned_soname_advisories += 1
             continue
-        if "symbol " in folded and " found in none of the libraries" in folded:
-            if python_exports is None:
-                python_exports = _bundled_python_api_exports(app_root, readelf)
-            if not _verified_python_api_warning(
-                    line, app_root, workspace, readelf, elf_paths, python_exports):
-                raise LinuxBuildError("The ELF resolver reported an unproven missing symbol.")
-            accepted_python_api_warnings += 1
-            continue
-        raise LinuxBuildError("The ELF dependency resolver emitted an unclassified warning.")
-    if redundant_dependency_advisories:
-        sys.stderr.write("dpkg-shlibdeps reported a redundant-dependency advisory.\n")
-    if accepted_python_api_warnings:
-        sys.stderr.write(
-            "dpkg-shlibdeps CPython API warnings matched exports from the bundled runtime.\n"
-        )
+        for kind, pattern in _DPKG_SYMBOL_WARNINGS:
+            match = pattern.fullmatch(line)
+            if match is not None:
+                break
+        else:
+            if line.startswith("dpkg-shlibdeps: warning:"):
+                category = "warning"
+            elif line.startswith("dpkg-shlibdeps: error:"):
+                category = "error"
+            else:
+                category = "stderr"
+            raise LinuxBuildError(
+                "The ELF dependency resolver emitted an unclassified warning "
+                f"(kind={category} line={line_number} reason=unknown-format)."
+            )
+
+        path = Path(match.group("path"))
+        if not path.is_absolute():
+            path = workspace / path
+        if not path.is_relative_to(canonical_root) or path not in elf_paths or path.suffix != ".so":
+            raise _unproven_symbol(kind, line_number, "unverified-extension-path")
+
+        symbol = match.group("symbol")
+        if not symbol.startswith(("Py", "_Py")):
+            raise _unproven_symbol(kind, line_number, "not-cpython-api", component=path.name)
+        if python_exports is None:
+            try:
+                python_exports = _bundled_python_api_exports(elf_paths, readelf)
+            except LinuxBuildError:
+                raise _unproven_symbol(
+                    kind, line_number, "runtime-symbol-table", component=path.name,
+                ) from None
+        if symbol not in python_exports:
+            raise _unproven_symbol(kind, line_number, "no-runtime-export", component=path.name)
+        if path not in symbol_tables:
+            try:
+                symbol_tables[path] = _readelf_dynamic_symbols(path, readelf)
+            except LinuxBuildError:
+                raise _unproven_symbol(
+                    kind, line_number, "extension-symbol-table", component=path.name, symbol=symbol,
+                ) from None
+        defined, undefined = symbol_tables[path]
+        if not any(re.fullmatch(r"PyInit_[A-Za-z0-9_]+", name) for name in defined):
+            raise _unproven_symbol(
+                kind, line_number, "no-extension-entry-point", component=path.name, symbol=symbol,
+            )
+        if symbol not in undefined:
+            raise _unproven_symbol(
+                kind, line_number, "no-undefined-reference", component=path.name, symbol=symbol,
+            )
+        accepted_python_api_warnings[kind] += 1
     fields = [line[len("shlibs:Depends="):] for line in result.stdout.splitlines()
               if line.startswith("shlibs:Depends=")]
     if len(fields) != 1 or not fields[0].strip():
@@ -967,6 +1045,17 @@ def _debian_dependencies(app_root: Path, workspace: Path) -> str:
             raise LinuxBuildError("An explicit Linux runtime dependency is invalid.")
         if package not in included_names:
             explicit.append(package)
+    if redundant_dependency_advisories:
+        sys.stderr.write(
+            f"dpkg-shlibdeps redundant-dependency advisories: {redundant_dependency_advisories}.\n"
+        )
+    if any(accepted_python_api_warnings.values()):
+        sys.stderr.write(
+            "dpkg-shlibdeps verified bundled CPython API advisories "
+            f"(public={accepted_python_api_warnings['public']} "
+            f"plugin={accepted_python_api_warnings['plugin']} "
+            f"extensions={len(symbol_tables)}).\n"
+        )
     if unversioned_soname_advisories:
         sys.stderr.write(
             f"dpkg-shlibdeps verified unversioned bundled SONAME advisories: "
@@ -1250,3 +1339,4 @@ if __name__ == "__main__":
 # OpenAI-Codex_linux_packaging
 # OpenAI-Codex_LinuxPack
 # Signature: OpenAI-Codex_SourceCode04
+# Signature: OpenAI-Codex_DualFix07_SC04
