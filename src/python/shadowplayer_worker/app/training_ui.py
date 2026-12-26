@@ -197,12 +197,18 @@ def training_scroll_units(event):
 
 def bind_training_scroll(canvas, content):
     """Scroll only this settings viewport, without changing focused input values."""
-    canvas.configure(yscrollincrement=24)
+    # OpenAI-Codex_SourceCode03: let focus reveal align to an exact pixel.
+    canvas.configure(yscrollincrement=1)
 
     def wheel(event):
         units = training_scroll_units(event)
-        if units:
-            canvas.yview_scroll(units, "units")
+        if not units:
+            return None
+        previous_top = canvas.yview()[0]
+        canvas.yview_scroll(units * 24, "units")
+        # OpenAI-Codex_SourceCode03: suppress class wheel edits even at a scroll boundary.
+        if (canvas.yview()[0] != previous_top
+                or event.widget.winfo_class() in ("TCombobox", "TSpinbox", "Spinbox")):
             return "break"
         return None
 

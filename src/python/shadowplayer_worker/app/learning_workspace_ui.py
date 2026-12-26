@@ -30,6 +30,12 @@ _WORKSPACE_LABELS = {
         "這是最後一次確認。取消即可保留所選資料。",
         "这是最后一次确认。取消可保留所选数据。",
     ),
+    "Unsaved row changes": (
+        "Unsaved row changes",
+        "資料列有未儲存的變更",
+        "資料列有未儲存的變更",
+        "数据行有未保存的更改",
+    ),
     "Discard unsaved row changes?": (
         "Discard unsaved row changes?",
         "捨棄尚未儲存的資料列變更？",
@@ -496,7 +502,7 @@ class _DraftConfirmation:
         return True
 
     def resolve(self, states, panels, message, *, target_current=None, defer_discard=False,
-                save_state=None):
+                save_state=None, preserve_open_drafts=False):
         owner = self.owner
         approved_states = {id(state) for state in states}
         approved_panels = {id(panel) for panel in panels}
@@ -533,13 +539,15 @@ class _DraftConfirmation:
                             or workspace.normalize_newlines(saved.text) != workspace.normalize_newlines(text)):
                         return self.changed()
                     self.text_drafts[key] = (state, saved, editor, tab, text)
-                elif not defer_discard:
+                elif not (defer_discard or preserve_open_drafts):
                     if not owner._replace_editor_text(state, document.text, before_commit=current):
                         return False
                     self.text_drafts[key] = (state, document, editor, tab, document.text)
                 if not current():
                     return False
 
+        if preserve_open_drafts:
+            return current()
         for key in rows:
             if not current():
                 return False
@@ -2070,6 +2078,15 @@ class LearningWorkspacePanel:
         return self._run_draft_action(lambda confirmation: confirmation.resolve(
             self.documents.values(), self.database_panels.values(),
             "Leave the Learning data page or close ShadowPlayer?",
+        ))
+
+    # OpenAI-Codex_SourceCode04
+    def confirm_pending_close(self):
+        """Confirm closing, save approved text, and leave other drafts open until destruction."""
+        return self._run_draft_action(lambda confirmation: confirmation.resolve(
+            self.documents.values(), self.database_panels.values(),
+            "Leave the Learning data page or close ShadowPlayer?",
+            preserve_open_drafts=True,
         ))
 
     def _current_path_for_state(self, state):

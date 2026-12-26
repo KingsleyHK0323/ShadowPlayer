@@ -62,6 +62,42 @@ class EmbeddedControllerTests(unittest.TestCase):
         neutral = SimpleNamespace(predict_supported_with_reason=lambda *_: (0.0, "supported"))
         self.assertIs(type(play.resolve_imitation_action(neutral, 0, 20)), float)
 
+    # OpenAI-Codex_SourceCode04
+    def test_teach_settings_vertical_scrollbar_scales_only_unit_requests(self):
+        for args, expected in (
+            (("scroll", "-1", "units"), ("scroll", -24, "units")),
+            (("scroll", "2", "units"), ("scroll", 48, "units")),
+            (("scroll", "0", "units"), ("scroll", 0, "units")),
+            (("scroll", -2, "units"), ("scroll", -48, "units")),
+            (("scroll", "-1", "pages"), ("scroll", "-1", "pages")),
+            (("scroll", "2", "pages"), ("scroll", "2", "pages")),
+            (("moveto", "0.375"), ("moveto", "0.375")),
+        ):
+            with self.subTest(args=args):
+                self.assertEqual(play._input_settings_vertical_scroll_args(*args), expected)
+
+    def test_teach_settings_wires_only_the_vertical_scrollbar_through_the_adapter(self):
+        tree = ast.parse(Path(play.__file__).read_text(encoding="utf-8"))
+        settings = next(node for node in ast.walk(tree)
+                        if isinstance(node, ast.FunctionDef) and node.name == "open_input_settings")
+        targets = {"vertical_scrollbar", "horizontal_scrollbar"}
+        assignments = [node for node in settings.body if isinstance(node, ast.Assign)
+                       and any(isinstance(target, ast.Name) and target.id in targets
+                               for target in node.targets)]
+        fixture = compile(ast.Module(body=assignments, type_ignores=[]), "<teach-settings-scrollbar>", "exec")
+        canvas = Mock()
+        ttk = SimpleNamespace(Scrollbar=Mock())
+        exec(fixture, dict(
+            ttk=ttk, scroll_area=object(), settings_canvas=canvas,
+            _input_settings_vertical_scroll_args=play._input_settings_vertical_scroll_args,
+        ))
+        commands = {entry.kwargs["orient"]: entry.kwargs["command"] for entry in ttk.Scrollbar.call_args_list}
+        self.assertEqual(set(commands), {"vertical", "horizontal"})
+        commands["vertical"]("scroll", "-1", "units")
+        canvas.yview.assert_called_once_with("scroll", -24, "units")
+        commands["horizontal"]("scroll", "-1", "units")
+        canvas.xview.assert_called_once_with("scroll", "-1", "units")
+
     # OpenAI-Codex_SourceCode01
     def _embedded_button_environment(self):
         return dict(
@@ -1522,6 +1558,42 @@ class TeachLabelEvidenceTests(unittest.TestCase):
         session.stop()
 
     # OpenAI-Codex_SourceCode04
+    def test_teach_canvas_motion_and_leave_are_inert_without_an_active_shared_source(self):
+        tree = ast.parse(Path(play.__file__).read_text(encoding="utf-8"))
+        main = next(node for node in tree.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        names = {"record_canvas_motion", "cancel_canvas_shared_pointer"}
+        callbacks = [node for node in main.body if isinstance(node, ast.FunctionDef) and node.name in names]
+        binding = next(
+            node for node in main.body if isinstance(node, ast.If)
+            and any(isinstance(child, ast.Constant) and child.value == "<Motion>" for child in ast.walk(node))
+        )
+        fixture = compile(ast.Module(body=[*callbacks, binding], type_ignores=[]),
+                          "<teach-canvas-shared-pointer-guard>", "exec")
+        for state in (
+            {"active": False},  # An inactive callback must not even read the source selection.
+            {"active": True, "enabled_sources": frozenset((devices.SOURCE_KEYBOARD,))},
+        ):
+            with self.subTest(active=state["active"]):
+                session = SimpleNamespace(**state)  # No input methods or sampling fields are available.
+                canvas = Mock()
+                inside_canvas = Mock(side_effect=AssertionError("Unexpected focus or canvas geometry check"))
+                sync_pointer = Mock(side_effect=AssertionError("Unexpected Teach evidence update"))
+                exec(fixture, dict(
+                    canvas=canvas, input_session=session, embedded_mode="Teach",
+                    SOURCE_SHARED_POINTER=devices.SOURCE_SHARED_POINTER,
+                    shared_pointer_is_inside_canvas=inside_canvas, sync_pointer_change=sync_pointer,
+                ))
+                handlers = {registered.args[0]: registered.args[1] for registered in canvas.bind.call_args_list}
+                self.assertEqual(set(handlers), {"<Motion>", "<Leave>"})
+                canvas.reset_mock()
+                for handler in handlers.values():
+                    self.assertIsNone(handler(object()))  # No pointer coordinates are available.
+                self.assertEqual(vars(session), state)
+                self.assertEqual(canvas.mock_calls, [])
+                inside_canvas.assert_not_called()
+                sync_pointer.assert_not_called()
+
     def test_teach_canvas_leave_clears_shared_evidence_until_new_in_bounds_motion(self):
         tree = ast.parse(Path(play.__file__).read_text(encoding="utf-8"))
         main = next(node for node in tree.body

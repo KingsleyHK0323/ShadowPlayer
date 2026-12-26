@@ -1736,9 +1736,19 @@ def _run_ui(runner_temp: Path, source_root: Path, budget: _UiBudget) -> int:
         def selected_sources_are_unavailable(self):
             return False
 
+        # OpenAI-Codex_SourceCode02: record fixed diagnostics for blocked input paths.
         def _deny_device_access(self, operation):
             state["blocked_calls"].append(f"device:{operation}")
-            raise RuntimeError("The hosted shell check denies device input")
+            code = {
+                "configure": "DEVICE_CONFIGURE_BLOCKED",
+                "poll": "DEVICE_POLL_BLOCKED",
+                "receive_pointer": "DEVICE_NATIVE_POINTER_BLOCKED",
+                "record_shared_pointer": "DEVICE_SHARED_POINTER_RECORD_BLOCKED",
+                "cancel_shared_pointer": "DEVICE_SHARED_POINTER_CANCEL_BLOCKED",
+            }.get(operation, "DEVICE_UNEXPECTED_ACCESS_BLOCKED")
+            failure = _CheckFailure("ISOLATION", code, sys._getframe().f_lineno)
+            _remember_failure(state, failure)
+            raise failure
 
         def configure(self, *args, **kwargs):
             self._deny_device_access("configure")
@@ -1751,6 +1761,9 @@ def _run_ui(runner_temp: Path, source_root: Path, budget: _UiBudget) -> int:
 
         def record_shared_pointer(self, *args, **kwargs):
             self._deny_device_access("record_shared_pointer")
+
+        def cancel_shared_pointer(self):
+            self._deny_device_access("cancel_shared_pointer")
 
         def stop(self):
             self.active = False

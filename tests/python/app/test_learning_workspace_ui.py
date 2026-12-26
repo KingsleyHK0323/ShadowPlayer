@@ -29,12 +29,27 @@ from shadowplayer_worker.workspace import learning_workspace as workspace
 class FakeVariable:
     def __init__(self, value=""):
         self.value = value
+        self.traces = {}
+        self.trace_serial = 0
 
     def get(self):
         return self.value
 
     def set(self, value):
         self.value = value
+        for callback in tuple(self.traces.values()):
+            callback("variable", "", "write")
+
+    def trace_add(self, mode, callback):
+        assert mode == "write"
+        self.trace_serial += 1
+        token = str(self.trace_serial)
+        self.traces[token] = callback
+        return token
+
+    def trace_remove(self, mode, token):
+        assert mode == "write"
+        del self.traces[token]
 
 
 class FakeWidget:
@@ -107,28 +122,47 @@ class FakeEntry(FakeWidget):
         self.value = ""
 
     def insert(self, _index, value):
-        self.value = value
+        variable = self.options.get("textvariable")
+        if variable is None:
+            self.value = value
+        else:
+            variable.set(value)
 
     def get(self):
-        return self.value
+        variable = self.options.get("textvariable")
+        return self.value if variable is None else variable.get()
 
 
 class FakeText(FakeWidget):
     def __init__(self, *_args, **kwargs):
         super().__init__(*_args, **kwargs)
         self.value = ""
+        self.modified = False
 
     def insert(self, _index, value):
         self.value += value
+        self.edit_modified(True)
 
     def delete(self, *_args):
         self.value = ""
+        self.edit_modified(True)
 
     def get(self, *_args):
         return self.value
 
-    def edit_modified(self, value):
-        self.modified = value
+    def index(self, index):
+        assert index == "end-1c"
+        lines = self.value.split("\n")
+        return f"{len(lines)}.{len(lines[-1])}"
+
+    def edit_modified(self, value=None):
+        if value is None:
+            return self.modified
+        if self.modified != value:
+            self.modified = value
+            event = self.bindings.get("<<Modified>>")
+            if event is not None:
+                event(SimpleNamespace(widget=self))
 
 
 class FakeButton(FakeWidget):
@@ -231,9 +265,31 @@ class FakeDialog(FakeWidget):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.protocols = {}
+        self.timers = {}
+        self.timer_serial = 0
 
     def protocol(self, name, callback):
         self.protocols[name] = callback
+
+    def after(self, delay, callback):
+        self.timer_serial += 1
+        token = str(self.timer_serial)
+        self.timers[token] = (delay, callback)
+        return token
+
+    def after_cancel(self, token):
+        del self.timers[token]
+
+    def run_next_timer(self):
+        token = next(iter(self.timers))
+        _delay, callback = self.timers.pop(token)
+        callback()
+
+    def destroy(self):
+        super().destroy()
+        callback = self.bindings.get("<Destroy>")
+        if callback is not None:
+            callback(SimpleNamespace(widget=self))
 
 
 class FakeToolkit:
@@ -584,6 +640,71 @@ class LearningWorkspaceDatabaseUITests(unittest.TestCase):
                 self.assertEqual(store.open_database(self.root, self.database_path).rows, ())
                 self.assertEqual(self.steps, [])
 
+    def test_sqlite_unsaved_indicator_tracks_all_fields_and_clears_without_losing_status(self):
+        self.panel.add_row()
+        dialog = self.panel._row_dialog
+        fields = dialog.children
+        indicator = fields["row_dirty_status"]
+        status = fields["row_form_status"]
+        payload = fields["row_payload"]
+        read_payload = Mock(wraps=payload.get)
+        payload.get = read_payload
+        self.assertEqual(indicator.options["text"], "")
+
+        fields["row_label"].insert(0, "changed")
+        fields["row_kind"].insert(0, "kind")
+        self.assertEqual(len(dialog.timers), 1)
+        read_payload.assert_not_called()
+        dialog.run_next_timer()
+        read_payload.assert_not_called()
+        fields["row_label"].options["textvariable"].set("")
+        with patch.object(workspace_ui.language, "current", return_value="en-US"):
+            next(button for button in reversed(FakeButton.instances)
+                 if button.text == "Confirm and save").invoke()
+        message = status.options["text"]
+        self.assertTrue(message.startswith("Enter a label with 1 to "), message)
+        for code, expected in {
+            "en-US": "Unsaved row changes", "en-GB": "Unsaved row changes",
+            "zh-HK": "資料列有未儲存的變更", "zh-TW": "資料列有未儲存的變更",
+            "zh-CN": "数据行有未保存的更改",
+        }.items():
+            with self.subTest(code=code):
+                indicator._shadowplayer_refresh_choice_labels(code)
+                self.assertEqual(indicator.options["text"], expected)
+                self.assertEqual(status.options["text"], message)
+
+        fields["row_label"].options["textvariable"].set("")
+        fields["row_kind"].options["textvariable"].set("")
+        dialog.run_next_timer()
+        self.assertEqual(indicator.options["text"], "")
+
+        read_payload.reset_mock()
+        for token in ("x", "y", "z"):
+            payload.insert("end", token)
+        self.assertEqual(len(dialog.timers), 1)
+        self.assertGreater(next(iter(dialog.timers.values()))[0], 0)
+        read_payload.assert_not_called()
+        dialog.run_next_timer()
+        read_payload.assert_not_called()
+        self.assertTrue(indicator.options["text"])
+
+        payload.delete("1.0", "end")
+        payload.insert("1.0", "[]")  # Same end index as the original payload, different content.
+        dialog.run_next_timer()
+        read_payload.assert_called_once_with("1.0", "end-1c")
+        self.assertTrue(indicator.options["text"])
+        payload.delete("1.0", "end")
+        payload.insert("1.0", "{}")
+        dialog.run_next_timer()
+        self.assertEqual(indicator.options["text"], "")
+
+        fields["row_kind"].insert(0, "a queued edit")
+        self.assertEqual(len(dialog.timers), 1)
+        self.panel._dismiss_row_form()
+        self.assertEqual(dialog.timers, {})
+        for field in ("row_label", "row_kind"):
+            self.assertEqual(fields[field].options["textvariable"].traces, {})
+
     def _workspace_with_close_drafts(self, count=1):
         panel = workspace_ui.LearningWorkspacePanel.__new__(workspace_ui.LearningWorkspacePanel)
         panel.tk = FakeToolkit
@@ -640,6 +761,90 @@ class LearningWorkspaceDatabaseUITests(unittest.TestCase):
         panel.documents[path] = state
         panel.states_by_tab[state["tab"]] = state
         return path, state
+
+    def test_pending_close_keeps_mixed_drafts_when_the_caller_does_not_destroy_the_window(self):
+        panel, dialog = self._workspace_with_close_drafts()
+        self._add_close_test_draft(panel, self.root, "extra.jsonl", '{"draft":true}\n')
+        panel.editor_tabs.select(self.panel.tab)
+        database_bytes = self.database_path.read_bytes()
+        files = {path: (path.read_bytes(), state["editor"].get())
+                 for path, state in panel.documents.items()}
+        row_draft = self.panel._row_form_snapshot()
+        prompts = []
+
+        def approve_row(title, _message, *, parent, default):
+            self.assertIs(parent, dialog)
+            prompts.append((title, default))
+            return True
+
+        def discard_text(title, _message, *, parent, default):
+            self.assertIs(parent, panel.shell)
+            prompts.append((title, default))
+            self.assertFalse(panel.confirm_pending_close())
+            return False
+
+        self.confirmation = approve_row
+        panel.messagebox.askyesnocancel = discard_text
+        self.assertTrue(panel.confirm_pending_close())
+        self.assertEqual(prompts, [("Discard unsaved row changes?", "no"),
+                                  ("Unsaved learning data", "cancel")])
+        self.assertFalse(dialog.destroyed)
+        self.assertEqual(self.panel._row_form_snapshot(), row_draft)
+        self.assertEqual(self.database_path.read_bytes(), database_bytes)
+        for path, (original, draft) in files.items():
+            self.assertEqual(path.read_bytes(), original)
+            self.assertEqual(panel.documents[path]["editor"].get(), draft)
+            self.assertTrue(panel._is_dirty(panel.documents[path]))
+        self.assertEqual(self.steps, [])
+
+        # A later navigation must ask again. The close approval was never consumed.
+        self.confirmation = lambda *_args, **_kwargs: False
+        self.assertFalse(panel.confirm_pending_changes())
+        self.assertFalse(dialog.destroyed)
+        self.assertEqual(self.steps, [])
+
+    def test_pending_close_rejects_cancel_and_drafts_or_selection_changed_during_approval(self):
+        for outcome in ("cancel", "changed_text", "changed_row", "changed_tab"):
+            with self.subTest(outcome=outcome):
+                panel, dialog = self._workspace_with_close_drafts()
+                path, state = next(iter(panel.documents.items()))
+                database_bytes = self.database_path.read_bytes()
+
+                def reply(*_args, **_kwargs):
+                    if outcome == "changed_text":
+                        state["editor"].insert("end", " ")
+                    elif outcome == "changed_row":
+                        dialog.children["row_kind"].insert(0, "fresh draft")
+                    elif outcome == "changed_tab":
+                        panel.editor_tabs.select(state["tab"])
+                    return None if outcome == "cancel" else False
+
+                panel.messagebox.askyesnocancel = reply
+                self.assertFalse(panel.confirm_pending_close())
+                self.assertFalse(dialog.destroyed)
+                self.assertIs(self.panel._row_dialog, dialog)
+                self.assertEqual(dialog.children["row_kind"].get(),
+                                 "fresh draft" if outcome == "changed_row" else "draft type")
+                self.assertEqual(state["editor"].get(),
+                                 '{"value": 1} ' if outcome == "changed_text" else '{"value": 1}')
+                self.assertEqual(path.read_bytes(), b"{}")
+                self.assertEqual(self.database_path.read_bytes(), database_bytes)
+                self.assertEqual(self.steps, [])
+                self.panel._dismiss_row_form()
+
+    def test_pending_close_saves_approved_text_but_keeps_the_sqlite_draft_open(self):
+        panel, dialog = self._workspace_with_close_drafts()
+        path, state = next(iter(panel.documents.items()))
+        database_bytes = self.database_path.read_bytes()
+        panel.messagebox.askyesnocancel = lambda *_args, **_kwargs: True
+        self.assertTrue(panel.confirm_pending_close())
+        self.assertEqual(path.read_bytes(), b'{"value": 1}')
+        self.assertFalse(panel._is_dirty(state))
+        self.assertIs(self.panel._row_dialog, dialog)
+        self.assertFalse(dialog.destroyed)
+        self.assertEqual(dialog.children["row_kind"].get(), "draft type")
+        self.assertEqual(self.database_path.read_bytes(), database_bytes)
+        self.assertEqual([args[0] for args, _ in self.steps], ["save_text"])
 
     def test_workspace_close_respects_sqlite_guard_and_defers_discard_until_text_approval(self):
         panel, dialog = self._workspace_with_close_drafts()

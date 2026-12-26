@@ -11,9 +11,10 @@ from shadowplayer_worker.app import training_ui
 
 
 class Widget:
-    def __init__(self, children=(), *, width=800, requested=100):
+    def __init__(self, children=(), *, width=800, requested=100, tk_class="Frame"):
         self.width = width
         self.requested = requested
+        self.tk_class = tk_class
         self.idle = []
         self.grid_options = {}
         self.children = list(children)
@@ -30,6 +31,9 @@ class Widget:
 
     def bind(self, sequence, callback, *, add):
         self.bindings.setdefault(sequence, []).append((callback, add))
+
+    def winfo_class(self):
+        return self.tk_class
 
     def winfo_children(self):
         return self.children
@@ -62,6 +66,33 @@ class Widget:
 
     def yview_scroll(self, units, kind):
         self.scrolls.append((units, kind))
+
+
+# OpenAI-Codex_SourceCode03: model Canvas unit scrolling, rounding, and confinement in pixels.
+class ScrollCanvas(Widget):
+    def __init__(self):
+        super().__init__(tk_class="Canvas")
+        self.content_height = 503
+        self.height = 120
+        self.top = 0
+
+    def _move_to(self, top):
+        self.top = max(0, min(top, self.content_height - self.height))
+
+    def yview(self):
+        return (
+            self.top / self.content_height,
+            min(1.0, (self.top + self.height) / self.content_height),
+        )
+
+    def yview_scroll(self, units, kind):
+        super().yview_scroll(units, kind)
+        self._move_to(self.top + units * self.options["yscrollincrement"])
+
+    def yview_moveto(self, fraction):
+        increment = self.options["yscrollincrement"]
+        requested_top = round(fraction * self.content_height)
+        self._move_to(((requested_top + increment // 2) // increment) * increment)
 
 
 class FakeStringVar:
@@ -107,22 +138,105 @@ class TrainingLayoutTests(unittest.TestCase):
     def test_narrow_settings_and_local_wheel_do_not_edit_values(self):
         entry = Widget()
         content = Widget((entry,))
-        canvas = Widget()
+        canvas = ScrollCanvas()
         training_ui.bind_training_scroll(canvas, content)
-        self.assertEqual(canvas.options["yscrollincrement"], 24)
-        for event, sequence, expected in (
-            (SimpleNamespace(delta=120), "<MouseWheel>", -1),
-            (SimpleNamespace(delta=-240), "<MouseWheel>", 2),
-            (SimpleNamespace(num=4), "<Button-4>", -1),
-            (SimpleNamespace(num=5), "<Button-5>", 1),
+        self.assertEqual(canvas.options["yscrollincrement"], 1)
+        canvas.yview_moveto(144 / canvas.content_height)
+        for event, sequence, pixels in (
+            (SimpleNamespace(delta=120), "<MouseWheel>", -24),
+            (SimpleNamespace(delta=-240), "<MouseWheel>", 48),
+            (SimpleNamespace(num=4), "<Button-4>", -24),
+            (SimpleNamespace(num=5), "<Button-5>", 24),
+            (SimpleNamespace(delta=9999), "<MouseWheel>", -72),
+            (SimpleNamespace(delta=-9999), "<MouseWheel>", 72),
         ):
             callback, add = entry.bindings[sequence][0]
             self.assertEqual(add, "+")
+            previous_top = canvas.top
+            event.widget = entry
             self.assertEqual(callback(event), "break")
-            self.assertEqual(canvas.scrolls[-1], (expected, "units"))
+            self.assertEqual(canvas.top, previous_top + pixels)
+            self.assertEqual(canvas.scrolls[-1], (pixels, "units"))
         self.assertEqual(entry.options, {})
         self.assertEqual(training_ui.training_scroll_units(SimpleNamespace(delta=9999)), -3)
 
+    def test_focus_scroll_aligns_both_edges_after_viewport_resize(self):
+        canvas = ScrollCanvas()
+        training_ui.bind_training_scroll(canvas, Widget())
+        lower_control_bottom = 364
+        canvas.yview_moveto((lower_control_bottom - canvas.height) / canvas.content_height)
+        self.assertEqual(canvas.top + canvas.height, lower_control_bottom)
+
+        canvas.height = 180
+        canvas.yview_moveto(319 / canvas.content_height)
+        upper_control_top = 254
+        self.assertGreater(canvas.top, upper_control_top)
+        canvas.yview_moveto(upper_control_top / canvas.content_height)
+        self.assertEqual(canvas.top, upper_control_top)
+
+    def test_wheel_only_consumes_events_that_move_the_viewport(self):
+        canvas = ScrollCanvas()
+        entry = Widget(tk_class="TEntry")
+        training_ui.bind_training_scroll(canvas, Widget((entry,)))
+        wheel, _add = entry.bindings["<MouseWheel>"][0]
+        self.assertIsNone(wheel(SimpleNamespace(widget=entry, delta=0)))
+        self.assertEqual(canvas.scrolls, [])
+        self.assertIsNone(wheel(SimpleNamespace(widget=entry, delta=120)))
+        self.assertEqual(canvas.top, 0)
+
+        canvas.height = 180
+        canvas.yview_moveto(320 / canvas.content_height)
+        self.assertEqual(wheel(SimpleNamespace(widget=entry, delta=-120)), "break")
+        self.assertEqual(canvas.top, 323)
+        self.assertIsNone(wheel(SimpleNamespace(widget=entry, delta=-120)))
+        self.assertEqual(canvas.top, 323)
+        self.assertEqual(wheel(SimpleNamespace(widget=entry, delta=120)), "break")
+        self.assertEqual(canvas.top, 299)
+
+        canvas.yview_moveto(5 / canvas.content_height)
+        self.assertEqual(wheel(SimpleNamespace(widget=entry, delta=120)), "break")
+        self.assertEqual(canvas.top, 0)
+        canvas.height = canvas.content_height
+        self.assertIsNone(wheel(SimpleNamespace(widget=entry, delta=-120)))
+        self.assertEqual(canvas.top, 0)
+
+    # OpenAI-Codex_SourceCode03: model the class edit that would follow widget bindings.
+    def test_value_controls_block_wheel_edits_at_all_scroll_boundaries(self):
+        for tk_class, initial, alternate in (
+            ("TCombobox", "Y", "X"),
+            ("TSpinbox", "3", "4"),
+            ("Spinbox", "3", "4"),
+        ):
+            control = Widget(tk_class=tk_class)
+            canvas = ScrollCanvas()
+            training_ui.bind_training_scroll(canvas, Widget((control,)))
+
+            for height, top, delta, button in (
+                (180, 0, 120, 4),
+                (180, 323, -120, 5),
+                (503, 0, 120, 4),
+                (503, 0, -120, 5),
+            ):
+                canvas.height = height
+                canvas.yview_moveto(top / canvas.content_height)
+                for sequence, fields in (
+                    ("<MouseWheel>", {"delta": delta}),
+                    (f"<Button-{button}>", {"num": button}),
+                ):
+                    with self.subTest(tk_class=tk_class, height=height, top=top, sequence=sequence):
+                        value = FakeStringVar(value=initial)
+                        callback, _add = control.bindings[sequence][0]
+                        result = callback(SimpleNamespace(widget=control, **fields))
+                        if result != "break":
+                            value.set(alternate)
+                        self.assertEqual(value.get(), initial)
+                        self.assertEqual(result, "break")
+                        self.assertEqual(canvas.top, top)
+
+            wheel, _add = control.bindings["<MouseWheel>"][0]
+            scrolls_before = tuple(canvas.scrolls)
+            self.assertIsNone(wheel(SimpleNamespace(widget=control, delta=0)))
+            self.assertEqual(tuple(canvas.scrolls), scrolls_before)
 
     def test_requested_widths_reflow_at_each_scale(self):
         self.assertEqual(training_ui.training_input_columns(620, (300, 280)), 2)

@@ -3099,8 +3099,8 @@ def format_visual_bundle_preview(plan, examples=None, *, configured_secrets=()):
 
 def format_learning_candidate_preview(
         candidate, filename, selected_strategy, *, configured_secrets=()):
-    """Describe a validated v1-v7 package before active model or scope changes."""
-    name = Path(filename).name
+    """Describe a validated v1-v8 package before active model or scope changes."""
+    name = _safe_configured_text(Path(filename).name, configured_secrets)
     review_notice = ""
     review_rows = getattr(candidate, "review_provenance", None)
     if review_rows is not None:
@@ -3165,7 +3165,7 @@ def format_learning_candidate_preview(
         temporal_rows = tuple(candidate.temporal_indices)
         provenance = candidate.provenance
         groups = group_visual_examples(visual_rows) if visual_rows else ()
-        labels = sorted({row.confirmed_label for row in visual_rows})
+        labels = _learning_preview_visual_labels(visual_rows)
         algorithms = tuple(getattr(provenance, "algorithms", ()))
         return review_notice + "\n".join((
             f"Review validated {'v8 with v6 visual data' if review_rows is not None else 'v6'} learning bundle: {name}",
@@ -3173,8 +3173,7 @@ def format_learning_candidate_preview(
             f"Temporal mapping: {len(temporal_rows)} row(s); temporal policy: "
             f"{'included' if candidate.temporal_policy is not None else 'not included'}.",
             f"Visual teaching: {len(visual_rows)} reviewed example(s) across {len(groups)} region group(s).",
-            "Visual labels: " + (", ".join(labels[:12]) + (" …" if len(labels) > 12 else "")
-                                 if labels else "none"),
+            f"Visual labels: {labels}",
             "Algorithms: " + (", ".join(algorithms) if algorithms else "not recorded"),
             f"PlayStyle source category: {provenance.source_category}; "
             f"export scope: {provenance.consent_scope}.",
@@ -3193,6 +3192,27 @@ def format_learning_candidate_preview(
         f"Current selected imitation strategy remains {selected_strategy}; loading will not switch it.",
         "Loading does not restore capture, input or AI permission. Existing files are not changed.",
     ))
+
+
+# OpenAI-Codex_SourceCode05: review the exact loaded ZIP without reopening it.
+def _learning_preview_visual_labels(rows):
+    labels = sorted({row.confirmed_label for row in rows})
+    visible = [
+        "[path omitted]" if "/" in label or "\\" in label else label
+        for label in labels[:12]
+    ]
+    return (", ".join(visible) or "none") + (" …" if len(labels) > 12 else "")
+
+
+def learning_zip_import_preview(review, text):
+    """Pair the summary with metadata from the same validated import snapshot."""
+    summary = f"{text}\n\nZIP format: v{review.version} · {review.size_bytes:,} bytes"
+    details = [f"Archive: {review.size_bytes:,} bytes · SHA-256 {review.sha256}"]
+    details.extend(
+        f"{entry.name}: {entry.size_bytes:,} bytes · SHA-256 {entry.sha256}"
+        for entry in review.entries
+    )
+    return summary, "\n".join(details)
 
 
 def confirm_scrolled_preview(tk, ttk, parent, title, text, *, hash_details=None):
@@ -3286,8 +3306,7 @@ def preview_point(point, displayed_size, source_size):
             (2 * y * source_height + shown_height) // (2 * shown_height))
 
 
-def load_local_learning_package(path):
-    """Load one bounded ZIP package from a local drive; reject network paths."""
+def _local_learning_package_path(path):
     candidate = os.fspath(path)
     if (not isinstance(candidate, str) or not candidate.strip()
             or candidate.startswith(("\\\\", "//"))
@@ -3306,8 +3325,20 @@ def load_local_learning_package(path):
     elif sys.platform == "linux":
         from shadowplayer_worker.privacy.linux_storage import require_local_path
         require_local_path(candidate)
+    return candidate
+
+
+def load_local_learning_package(path):
+    """Load one bounded ZIP package from a local drive; reject network paths."""
     from shadowplayer_worker.learning.learning_package import load_learning_project
-    return load_learning_project(candidate)
+
+    return load_learning_project(_local_learning_package_path(path))
+
+
+def _load_local_learning_review(path):
+    from shadowplayer_worker.learning.learning_package import load_learning_project_review
+
+    return load_learning_project_review(_local_learning_package_path(path))
 
 
 def confirmed_learning_candidate(current, candidate, confirmed):
@@ -5669,6 +5700,7 @@ def main(argv=None, *, _dpi_context_active=False):
     from shadowplayer_worker.devices.human_input import format_quality_summary
     from shadowplayer_worker.devices.input_devices import InputDeviceSession, JOYSTICK_SOURCES
     from shadowplayer_worker.app.learning_workspace_ui import LearningWorkspacePanel
+    from shadowplayer_worker.app import review_layout
     from shadowplayer_worker.app.preview_polling import SingleCallbackLoop, discard_dimension_mismatch
     from shadowplayer_worker.teaching.visual_teaching_runtime import (
         VisualTeachingFrameLedger, VisualTeachingProject,
@@ -8676,6 +8708,41 @@ def main(argv=None, *, _dpi_context_active=False):
         job["status"].configure(text=detail)
         return True
 
+    # OpenAI-Codex_SourceCode05
+    def return_teach_comparison_focus(job):
+        """Hand off focus while the current comparison still owns it."""
+        if job is None or active_page != "teach" or frame_search_shutdown:
+            return
+        try:
+            if not teach_round_comparison_job_is_current(job) or root.grab_current() is not None:
+                return
+            parent = job["parent"]
+            opener = job["opener"]
+            if (parent is not teach_round_dialog or opener is None
+                    or opener is not teach_round_comparison_button
+                    or not opener.winfo_viewable() or opener.instate(("disabled",))):
+                return
+            focused = root.focus_displayof()
+            if focused is None or focused.winfo_toplevel() is not job["window"]:
+                return
+            # The opener lives in the fixed footer. Its whole bounds must fit.
+            left, top = opener.winfo_rootx(), opener.winfo_rooty()
+            right = left + opener.winfo_width()
+            bottom = top + opener.winfo_height()
+            ancestor = opener.master
+            while ancestor is not None and ancestor.winfo_viewable():
+                x, y = ancestor.winfo_rootx(), ancestor.winfo_rooty()
+                if not (x <= left < right <= x + ancestor.winfo_width()
+                        and y <= top < bottom <= y + ancestor.winfo_height()):
+                    return
+                if ancestor is parent:
+                    # No idle callback can outlive this comparison or steal later focus.
+                    opener.focus_set()
+                    return
+                ancestor = ancestor.master
+        except (tk.TclError, KeyError):
+            return
+
     def close_teach_round_comparison(expected_window=None):
         if (expected_window is not None
                 and expected_window is not teach_round_comparison_window):
@@ -8684,6 +8751,8 @@ def main(argv=None, *, _dpi_context_active=False):
             run_teach_round_ui_update(lambda: teach_round_status.set(
                 "The comparison was closed or cancelled. The pending round remains reviewable and no learning data changed."
             ))
+        if expected_window is not None:
+            return_teach_comparison_focus(teach_round_comparison_job)
         invalidate_teach_round_comparison("Teach comparison was closed or cancelled.")
         return "break"
 
@@ -8784,10 +8853,13 @@ def main(argv=None, *, _dpi_context_active=False):
                     label = format_teach_timing_event(event)
                     cells[index] = f"{cells[index]} | {label}" if cells[index] else label
             job["timing_cells"] = timing_cells
-            job["headline"].configure(text=format_teach_comparison_headline(comparison))
             job["summary"].configure(state="normal")
             job["summary"].delete("1.0", "end")
-            job["summary"].insert("1.0", format_teach_comparison_summary(comparison))
+            job["summary"].insert("1.0", "\n\n".join((
+                format_teach_comparison_headline(comparison),
+                job["summary_intro"],
+                format_teach_comparison_summary(comparison),
+            )))
             job["summary"].configure(state="disabled")
             render_teach_round_comparison_rows(job)
         except Exception:
@@ -8870,42 +8942,41 @@ def main(argv=None, *, _dpi_context_active=False):
         worker = None
         try:
             window = tk.Toplevel(parent)
+            # OpenAI-Codex_SourceCode01
             window.title("Compare pending Teach round")
-            window.geometry("1180x760")
-            window.minsize(760, 500)
             window.transient(parent)
+            review_layout.configure_review_dialog(
+                root, window, (1180, 760), linux_api=linux_api, owner=parent,
+            )
             shell = ttk.Frame(window, padding=10)
             shell.pack(fill="both", expand=True)
             shell.columnconfigure(0, weight=1)
-            shell.rowconfigure(3, weight=1)
-            shell.rowconfigure(4, weight=3)
-            ttk.Label(
-                shell,
-                text=("Read-only comparison with the frozen model from before this round. "
-                      "Predictions are compared with your demonstrated actions only after calculation."),
-                wraplength=1120, justify="left",
-            ).grid(row=0, column=0, sticky="ew", pady=(0, 5))
-            status_label = ttk.Label(shell, text="Preparing a local comparison…")
-            status_label.grid(row=1, column=0, sticky="ew", pady=(0, 5))
-            headline = ttk.Label(
-                shell,
-                text="Predictions are being calculated from the frozen pre-round state.",
-                wraplength=1120, justify="left",
-            )
-            headline.grid(row=2, column=0, sticky="ew", pady=(0, 5))
+            shell.rowconfigure(2, weight=1)
+            status_label = ttk.Label(shell, text="Preparing a local comparison…", justify="left", wraplength=400)
+            status_label.grid(row=0, column=0, sticky="ew", pady=(0, 5))
+            review_layout.bind_review_wrap(shell, (status_label,), inset=20)
+            summary_intro = "\n\n".join((
+                language.text(
+                    "Read-only comparison with the frozen model from before this round. "
+                    "Predictions are compared with your demonstrated actions only after calculation."
+                ),
+                language.text("Closing or cancelling keeps the pending round. No data is saved or appended."),
+            ))
             summary_frame = ttk.Frame(shell)
-            summary_frame.grid(row=3, column=0, sticky="nsew")
+            summary_frame.grid(row=1, column=0, sticky="ew")
             summary_frame.columnconfigure(0, weight=1)
-            summary_frame.rowconfigure(0, weight=1)
-            summary = tk.Text(summary_frame, height=8, wrap="word", state="disabled")
-            summary_scroll = ttk.Scrollbar(
-                summary_frame, orient="vertical", command=summary.yview,
-            )
+            summary = tk.Text(summary_frame, width=1, height=3, wrap="word", takefocus=True)
+            summary.insert("1.0", "\n\n".join((
+                language.text("Predictions are being calculated from the frozen pre-round state."), summary_intro,
+            )))
+            summary.configure(state="disabled")
+            review_layout.bind_review_text_tab(summary)
+            summary_scroll = ttk.Scrollbar(summary_frame, orient="vertical", command=summary.yview)
             summary.configure(yscrollcommand=summary_scroll.set)
             summary.grid(row=0, column=0, sticky="nsew")
             summary_scroll.grid(row=0, column=1, sticky="ns")
             detail_frame = ttk.Frame(shell)
-            detail_frame.grid(row=4, column=0, sticky="nsew", pady=(6, 0))
+            detail_frame.grid(row=2, column=0, sticky="nsew", pady=(6, 0))
             detail_frame.columnconfigure(0, weight=1)
             detail_frame.rowconfigure(0, weight=1)
             columns = (
@@ -8917,7 +8988,9 @@ def main(argv=None, *, _dpi_context_active=False):
                 "rule_reason", "rule_match", "rule_magnitude",
                 "play_timing", "temporal_timing", "rule_timing",
             )
-            tree = ttk.Treeview(detail_frame, columns=columns, show="headings", height=12)
+            tree = ttk.Treeview(
+                detail_frame, name="teach_comparison_rows", columns=columns, show="headings", height=4,
+            )
             titles = (
                 ("row", "Row", 55), ("time", "Round time", 90),
                 ("source", "Input source", 145), ("pose", "dx, dy", 105),
@@ -8950,27 +9023,52 @@ def main(argv=None, *, _dpi_context_active=False):
             vertical.grid(row=0, column=1, sticky="ns")
             horizontal.grid(row=1, column=0, sticky="ew")
             actions = ttk.Frame(shell)
-            actions.grid(row=5, column=0, sticky="ew", pady=(7, 0))
-            ttk.Button(
-                actions, text="Cancel comparison",
-                command=lambda owner=window: close_teach_round_comparison(owner),
-            ).pack(side="left")
+            actions.grid(row=3, column=0, sticky="ew", pady=(7, 0))
             timing_choice = ttk.Combobox(
-                actions, state="readonly", width=19,
+                actions, name="teach_comparison_strategy", state="readonly", width=14,
                 values=("PlayStyle", "Temporal", "Fixed dx rule"),
             )
             bind_display_choices(timing_choice)
             timing_choice.current(0)
-            timing_choice.pack(side="left", padx=(8, 2))
-            ttk.Button(
-                actions, text="Find first timing difference",
+            find_button = ttk.Button(
+                actions, name="teach_comparison_timing", text="Find first timing difference",
                 command=lambda owner=window: locate_teach_timing_deviation(owner, timing_choice.current()),
-            ).pack(side="left")
-            ttk.Label(
-                actions,
-                text="Closing or cancelling keeps the pending round. No data is saved or appended.",
-                wraplength=900, justify="left",
-            ).pack(side="left", padx=(8, 0))
+            )
+            cancel_button = ttk.Button(
+                actions, name="teach_comparison_close", text="Cancel comparison",
+                command=lambda owner=window: close_teach_round_comparison(owner),
+            )
+            review_layout.bind_review_actions(
+                ttk, actions, ((timing_choice, find_button), (cancel_button,)), translate=language.text,
+            )
+            original_columns = {name: (title, width) for name, title, width in titles}
+            primary = ()
+
+            def fit_primary_columns(event=None):
+                width = tree.winfo_width() if event is None else event.width
+                if width > 1:
+                    for name, fitted_width in zip(primary, review_layout.comparison_primary_widths(width)):
+                        tree.column(name, width=fitted_width)
+
+            def prioritize_strategy(_event=None):
+                nonlocal primary
+                order = review_layout.comparison_display_columns(columns, timing_choice.current())
+                for name in primary:
+                    if name not in order[:4]:
+                        title, width = original_columns[name]
+                        tree.heading(name, text=title)
+                        tree.column(name, width=width)
+                primary = order[:4]
+                for name, caption in zip(primary, ("Row", "Demonstrated", "Prediction", "Direction match")):
+                    tree.heading(name, text=language.text(caption))
+                tree.configure(displaycolumns=order)
+                fit_primary_columns()
+                tree.xview_moveto(0)
+
+            tree.bind("<Configure>", fit_primary_columns, add="+")
+            timing_choice.bind("<<ComboboxSelected>>", prioritize_strategy, add="+")
+            prioritize_strategy()
+            cancel_button.focus_set()
             window.bind(
                 "<Escape>",
                 lambda _event, owner=window: close_teach_round_comparison(owner),
@@ -8986,9 +9084,10 @@ def main(argv=None, *, _dpi_context_active=False):
                 "baseline": baseline,
                 "outcome": outcome,
                 "parent": parent,
+                "opener": teach_round_comparison_button,
                 "window": window,
                 "tree": tree,
-                "headline": headline,
+                "summary_intro": summary_intro,
                 "summary": summary,
                 "status": status_label,
                 "phase": "starting",
@@ -9510,14 +9609,13 @@ def main(argv=None, *, _dpi_context_active=False):
         dialog = tk.Toplevel(root)
         teach_round_dialog = dialog
         dialog.title("Review supplementary Teach round")
-        dialog.geometry("940x650")
-        dialog.minsize(420, 340)
         dialog.transient(root)
+        review_layout.configure_review_dialog(root, dialog, (940, 650), linux_api=linux_api)
         shell = ttk.Frame(dialog, padding=8)
         shell.pack(fill="both", expand=True)
         shell.columnconfigure(0, weight=1)
         shell.rowconfigure(0, weight=1)
-        viewport = tk.Canvas(shell, highlightthickness=0, takefocus=True)
+        viewport = tk.Canvas(shell, width=1, height=1, highlightthickness=0, takefocus=True)
         viewport.grid(row=0, column=0, sticky="nsew")
         scroll_y = ttk.Scrollbar(shell, orient="vertical", command=viewport.yview)
         scroll_x = ttk.Scrollbar(shell, orient="horizontal", command=viewport.xview)
@@ -9527,9 +9625,6 @@ def main(argv=None, *, _dpi_context_active=False):
         body = ttk.Frame(viewport, padding=8)
         body_window = viewport.create_window(0, 0, window=body, anchor="nw")
         body.bind("<Configure>", lambda event: viewport.configure(scrollregion=viewport.bbox("all")))
-        viewport.bind("<Configure>", lambda event: viewport.itemconfigure(
-            body_window, width=max(400, event.width),
-        ))
         viewport.bind("<Prior>", lambda event: (viewport.yview_scroll(-1, "pages"), "break")[1])
         viewport.bind("<Next>", lambda event: (viewport.yview_scroll(1, "pages"), "break")[1])
         def reveal_review_focus(event):
@@ -9537,7 +9632,7 @@ def main(argv=None, *, _dpi_context_active=False):
             ancestor = widget
             while ancestor is not None and ancestor is not body:
                 ancestor = getattr(ancestor, "master", None)
-            if ancestor is not body:
+            if ancestor is not body or not widget.winfo_ismapped():
                 return
             top = widget.winfo_rooty() - body.winfo_rooty()
             bottom = top + widget.winfo_height()
@@ -9551,34 +9646,40 @@ def main(argv=None, *, _dpi_context_active=False):
 
         dialog.bind("<FocusIn>", reveal_review_focus, add="+")
         body.columnconfigure(0, weight=1)
-        ttk.Label(body, textvariable=teach_round_status, wraplength=400,
-                  justify="left").grid(row=0, column=0, sticky="ew", pady=(0, 5))
-        ttk.Label(body, textvariable=teach_round_preview, wraplength=400,
-                  justify="left").grid(row=1, column=0, sticky="ew", pady=(0, 7))
+        status_copy = ttk.Label(body, textvariable=teach_round_status, wraplength=400, justify="left")
+        status_copy.grid(row=0, column=0, sticky="ew", pady=(0, 5))
+        preview_copy = ttk.Label(body, textvariable=teach_round_preview, wraplength=400, justify="left")
+        preview_copy.grid(row=1, column=0, sticky="ew", pady=(0, 7))
         filters = ttk.Frame(body)
         filters.grid(row=2, column=0, sticky="ew", pady=(0, 5))
-        filters.columnconfigure(0, weight=1)
-        filters.columnconfigure(1, weight=1)
         view_choice = ttk.Combobox(filters, state="readonly", values=(
             "All rows", "Direction changes", "Direct reversals", "Zero starts", "Zero rows",
         ), width=17)
         bind_display_choices(view_choice)
         view_choice.current(0)
-        view_choice.grid(row=0, column=0, sticky="ew", padx=(0, 4))
         source_choice = ttk.Combobox(filters, state="readonly", values=(
             "All sources", "Keyboard", "Pointer", "Game controller", "Mixed sources",
         ), width=17)
         bind_display_choices(source_choice)
         source_choice.current(0)
-        source_choice.grid(row=0, column=1, sticky="ew")
+        review_layout.bind_review_actions(ttk, filters, ((view_choice, source_choice),))
         rows_frame = ttk.Frame(body)
         rows_frame.grid(row=3, column=0, sticky="nsew")
         rows_frame.columnconfigure(0, weight=1)
         rows_frame.rowconfigure(0, weight=1)
         tree = ttk.Treeview(
-            rows_frame, columns=("index", "time", "action", "dx", "dy", "source", "change"),
-            show="headings", height=8, selectmode="browse",
+            rows_frame, name="teach_review_rows", columns=("index", "time", "action", "dx", "dy", "source", "change"),
+            show="headings", height=4, selectmode="browse",
         )
+        review_row_height = max(1, int(ttk.Style(dialog).lookup("Treeview", "rowheight") or 24))
+
+        def fit_review_body(event):
+            viewport.itemconfigure(body_window, width=max(1, event.width))
+            visible_rows = max(1, min(8, event.height // review_row_height - 2))
+            if str(tree.cget("height")) != str(visible_rows):
+                tree.configure(height=visible_rows)
+
+        viewport.bind("<Configure>", fit_review_body)
         for column, title, width in (
             ("index", "Original row", 90), ("time", "Round time (s)", 130),
             ("dx", "X (px)", 90), ("dy", "Y (px)", 90),
@@ -9628,15 +9729,14 @@ def main(argv=None, *, _dpi_context_active=False):
         source_choice.bind("<<ComboboxSelected>>", apply_review_filter)
         tree.bind("<<TreeviewSelect>>", lambda event: table.selection_changed())
         dialog.bind("<Destroy>", lambda event: table.close() if event.widget is dialog else None, add="+")
-        navigation.columnconfigure(0, weight=1)
-        navigation.columnconfigure(1, weight=1)
-        for column, (label, step) in enumerate((("Previous shown row", -1), ("Next shown row", 1))):
-            ttk.Button(navigation, text=label, command=lambda n=step: table.navigate(n)).grid(
-                row=0, column=column, sticky="ew", padx=2, pady=2,
-            )
-        ttk.Button(navigation, text="Show all rows", command=lambda: (
+        previous_row_button = ttk.Button(navigation, text="Previous shown row", command=lambda: table.navigate(-1))
+        next_row_button = ttk.Button(navigation, text="Next shown row", command=lambda: table.navigate(1))
+        all_rows_button = ttk.Button(navigation, text="Show all rows", command=lambda: (
             view_choice.current(0), source_choice.current(0), apply_review_filter(),
-        )).grid(row=1, column=0, columnspan=2, sticky="ew", padx=2, pady=2)
+        ))
+        review_layout.bind_review_actions(
+            ttk, navigation, ((previous_row_button, next_row_button), (all_rows_button,)), translate=language.text,
+        )
         apply_review_filter()
         quality_text = "Round quality metrics are unavailable."
         if outcome.omitted_count:
@@ -9651,15 +9751,16 @@ def main(argv=None, *, _dpi_context_active=False):
                 quality_text = format_quality_summary(dict(outcome.quality))
             except (TypeError, ValueError):
                 pass
-        ttk.Label(body, text=quality_text, wraplength=400,
-                  justify="left").grid(row=7, column=0, sticky="ew", pady=(6, 2))
-        ttk.Label(
+        quality_copy = ttk.Label(body, text=quality_text, wraplength=400, justify="left")
+        quality_copy.grid(row=7, column=0, sticky="ew", pady=(6, 2))
+        direction_copy = ttk.Label(
             body, wraplength=400, justify="left",
             text=("Direction changes use adjacent observations in the original order. "
                   "A direct reversal needs two opposite nonzero directions. "
                   "Zero in older data may include an uncertain interval. "
                   "Time between observations does not measure a held key."),
-        ).grid(row=8, column=0, sticky="ew", pady=(2, 5))
+        )
+        direction_copy.grid(row=8, column=0, sticky="ew", pady=(2, 5))
         review_state = (
             "This round was interrupted and can only be inspected."
             if not outcome.completed else
@@ -9669,30 +9770,31 @@ def main(argv=None, *, _dpi_context_active=False):
             if pending_teach_stale else
             "This completed round is pending your review."
         )
-        ttk.Label(body, text=review_state, wraplength=400, justify="left").grid(
-            row=9, column=0, sticky="ew", pady=(2, 5),
-        )
+        review_state_copy = ttk.Label(body, text=review_state, wraplength=400, justify="left")
+        review_state_copy.grid(row=9, column=0, sticky="ew", pady=(2, 5))
+        review_copy = [status_copy, preview_copy, count_label, detail_label,
+                       quality_copy, direction_copy, review_state_copy]
+        review_layout.bind_review_wrap(viewport, review_copy, inset=16)
         temporal_choice_displayed = run_teach_round_ui_update(
             lambda: teach_round_temporal_choice.set(teach_round_temporal_selected),
         )
+        temporal_row = ttk.Frame(body)
+        temporal_row.grid(row=10, column=0, sticky="ew", pady=(4, 2))
         temporal_checkbox = ttk.Checkbutton(
-            body,
+            temporal_row,
             text="Include a new temporal segment for discrete actions",
             variable=teach_round_temporal_choice,
             command=lambda item=outcome, owner=dialog:
                 refresh_teach_supplement_candidate(item, owner),
         )
-        temporal_checkbox.grid(row=10, column=0, sticky="w", pady=(4, 2))
+        review_layout.bind_review_actions(ttk, temporal_row, ((temporal_checkbox,),), translate=language.text)
         controls = ttk.Frame(shell)
         controls.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(6, 0))
-        controls.columnconfigure(0, weight=1)
-        controls.columnconfigure(1, weight=1)
         teach_round_comparison_button = ttk.Button(
             controls, text="Compare with existing model…",
             command=lambda item=outcome, owner=dialog:
                 compare_pending_teach_round(item, owner), state="disabled",
         )
-        teach_round_comparison_button.grid(row=0, column=0, sticky="ew", padx=2, pady=2)
         teach_round_commit_button = ttk.Button(
             controls,
             text=("Confirm append" if outcome.completed and outcome.rows
@@ -9701,28 +9803,19 @@ def main(argv=None, *, _dpi_context_active=False):
             command=lambda item=outcome, owner=dialog:
                 confirm_teach_supplement_append(item, owner), state="disabled",
         )
-        teach_round_commit_button.grid(row=0, column=1, sticky="ew", padx=2, pady=2)
         discard_button = ttk.Button(
             controls, text="Discard pending round…",
             command=lambda item=outcome, owner=dialog:
                 discard_teach_supplement(item, owner),
         )
-        discard_button.grid(row=1, column=0, sticky="ew", padx=2, pady=2)
         close_button = ttk.Button(
             controls, text="Close",
             command=lambda owner=dialog: close_teach_round_dialog(owner),
         )
-        close_button.grid(row=1, column=1, sticky="ew", padx=2, pady=2)
-        def arrange_review_buttons(event):
-            if event.widget is not controls:
-                return
-            buttons = (teach_round_comparison_button, teach_round_commit_button,
-                       discard_button, close_button)
-            columns = 1 if event.width < 560 else 2
-            for index, button in enumerate(buttons):
-                button.grid_configure(row=index // columns, column=index % columns)
-
-        controls.bind("<Configure>", arrange_review_buttons)
+        review_layout.bind_review_actions(
+            ttk, controls, ((teach_round_comparison_button, teach_round_commit_button),
+                            (discard_button, close_button)), translate=language.text,
+        )
 
         if not outcome.completed or not outcome.rows or pending_teach_stale or not temporal_choice_displayed:
             temporal_checkbox.configure(state="disabled")
@@ -9732,13 +9825,19 @@ def main(argv=None, *, _dpi_context_active=False):
                 teach_round_commit_button.configure(state="normal")
             elif (len(outcome.rows) + current_teach_round_state().play_style.sample_count
                   > PlayStyle.CAPACITY):
-                ttk.Label(
+                capacity_copy = ttk.Label(
                     body, text="The model has insufficient capacity for the whole round. The round can still be inspected or discarded.",
                     wraplength=400, justify="left",
-                ).grid(row=11, column=0, sticky="ew", pady=(4, 2))
+                )
+                capacity_copy.grid(row=11, column=0, sticky="ew", pady=(4, 2))
+                review_copy.append(capacity_copy)
         dialog.protocol(
             "WM_DELETE_WINDOW", lambda owner=dialog: close_teach_round_dialog(owner),
         )
+        dialog.bind(
+            "<Escape>", lambda _event, owner=dialog: (close_teach_round_dialog(owner), "break")[1],
+        )
+        close_button.focus_set()
         update_teach_supplement_controls()
 
     def refresh_teach_supplement_candidate(expected_outcome=None, expected_dialog=None):
@@ -10224,18 +10323,20 @@ def main(argv=None, *, _dpi_context_active=False):
         dialog = tk.Toplevel(root)
         comparison_window = dialog
         dialog.title(title)
-        dialog.geometry("760x560")
-        dialog.minsize(520, 360)
         dialog.transient(root)
+        review_layout.configure_review_dialog(root, dialog, (760, 560), linux_api=linux_api)
         dialog.columnconfigure(0, weight=1)
         dialog.rowconfigure(1, weight=1)
-        ttk.Label(
+        guidance = ttk.Label(
             dialog,
             text=("Offline comparison only. Calculations do not replace the active model or strategy. "
                   "Any required teaching stop or preview pause remains in effect."),
-            wraplength=720, justify="left",
-        ).grid(row=0, column=0, columnspan=2, sticky="ew", padx=10, pady=(10, 6))
-        body = tk.Text(dialog, wrap="word", width=88, height=25)
+            wraplength=400, justify="left",
+        )
+        guidance.grid(row=0, column=0, columnspan=2, sticky="ew", padx=10, pady=(10, 6))
+        review_layout.bind_review_wrap(dialog, (guidance,), inset=20)
+        body = tk.Text(dialog, wrap="word", width=1, height=1, takefocus=True)
+        review_layout.bind_review_text_tab(body)
         scrollbar = ttk.Scrollbar(dialog, orient="vertical", command=body.yview)
         body.configure(yscrollcommand=scrollbar.set)
         body.grid(row=1, column=0, sticky="nsew", padx=(10, 0), pady=4)
@@ -10243,11 +10344,13 @@ def main(argv=None, *, _dpi_context_active=False):
         body.insert("1.0", text)
         body.configure(state="disabled")
         actions = ttk.Frame(dialog)
-        actions.grid(row=2, column=0, columnspan=2, sticky="e", padx=10, pady=(4, 10))
-        ttk.Button(actions, text="Close", command=close_comparison_window).pack(side="right")
+        actions.grid(row=2, column=0, columnspan=2, sticky="ew", padx=10, pady=(4, 10))
+        close_button = ttk.Button(actions, text="Close", command=close_comparison_window)
+        review_layout.bind_review_actions(ttk, actions, ((close_button,),), translate=language.text)
         dialog.protocol("WM_DELETE_WINDOW", close_comparison_window)
-        dialog.bind("<Escape>", lambda _event: close_comparison_window())
+        dialog.bind("<Escape>", lambda _event: (close_comparison_window(), "break")[1])
         dialog.lift()
+        close_button.focus_set()
 
     def update_review_selection_controls(*, invalidate=True):
         if invalidate:
@@ -15446,9 +15549,11 @@ def main(argv=None, *, _dpi_context_active=False):
         record_recent_project(path, 0)
         report(f"Exported the confirmed v6 visual bundle ({plan.size_bytes:,} bytes). Existing files were not overwritten.")
 
-    def load_visual_project(selected_path=None, loaded_candidate=None, *, confirmed=False):
+    @guard_learning_change
+    def load_visual_project(selected_path=None):
         if not prepare_learning_file_dialog():
             return False
+        base = learning_replacement_snapshot()
         path = selected_path or filedialog.askopenfilename(
             parent=root, title="Load visual learning bundle",
             filetypes=[("ShadowPlayer learning ZIP", "*.zip")],
@@ -15460,7 +15565,13 @@ def main(argv=None, *, _dpi_context_active=False):
             )
             return False
         try:
-            candidate = loaded_candidate or load_local_learning_package(path)
+            if learning_replacement_snapshot()[:2] != base[:2]:
+                raise RuntimeError("The visual projects changed while choosing a file")
+            review = _load_local_learning_review(path)
+            if learning_replacement_snapshot()[:2] != base[:2]:
+                raise RuntimeError("The visual projects changed while reading the file")
+            candidate = review.project
+            configured_secrets = current_configured_secrets()
             project_rows = visual_bundle_project_groups(candidate)
             if not project_rows:
                 raise ValueError("This ZIP contains no visual teaching projects")
@@ -15471,46 +15582,44 @@ def main(argv=None, *, _dpi_context_active=False):
                 prepared = _prepare_visual_project_import(project_rows)
                 preview_text = format_learning_candidate_preview(
                     candidate, path, imitation_strategy.get(),
-                    configured_secrets=current_configured_secrets(),
-                )
+                    configured_secrets=configured_secrets,
+                ) + "\nOnly visual projects are imported. The active models are kept."
             else:
                 rows = project_rows[0]
                 if not rows:
                     raise ValueError("This ZIP contains no visual examples")
                 if _contains_configured_secret(
-                        [row.confirmed_label for row in rows], current_configured_secrets()):
+                        [row.confirmed_label for row in rows], configured_secrets):
                     raise ValueError(
                         "A loaded visual label matches a currently configured secret; the bundle was not displayed."
                     )
                 prepared = _prepare_visual_import(rows)
-                labels = sorted({row.confirmed_label for row in rows})
+                labels = _learning_preview_visual_labels(rows)
+                name = _safe_configured_text(Path(path).name, configured_secrets)
                 preview_text = (
+                    f"{name}\n"
                     f"Import {len(rows)} validated visual example(s) into {len(prepared)} review project(s)?\n"
-                    f"Labels: {', '.join(labels[:12])}{' …' if len(labels) > 12 else ''}\n"
+                    f"Labels: {labels}\n"
                     "The visual rows are review data only. No PlayStyle or temporal model is activated by this action. "
                     "No capture, input or AI permission is restored."
                 )
-        except (OSError, ValueError, TypeError, RuntimeError, MemoryError) as error:
+            summary, hashes = learning_zip_import_preview(review, preview_text)
+            title = "Review v7 visual projects" if is_v7 else "Review visual learning bundle"
+            accepted = confirm_scrolled_preview(tk, ttk, root, title, summary, hash_details=hashes)
+        except (OSError, ValueError, TypeError, RuntimeError, MemoryError):
             status.set(
                 "Visual examples were rejected; existing projects were kept. "
-                "Teaching consent was revoked and preview remains paused. " + str(error)
+                "Teaching consent was revoked and preview remains paused."
             )
             return False
-        if not confirmed:
-            # OpenAI-Codex_SourceCode03: default to keeping existing projects in the native dialog.
-            accepted = (
-                confirm_scrolled_preview(tk, ttk, root, "Review v7 visual projects", preview_text)
-                if is_v7 else messagebox.askokcancel(
-                    "Review visual learning bundle", preview_text, parent=root, default="cancel",
-                )
-            )
-        else:
-            accepted = True
-        if not accepted:
+        if accepted is not True:
             status.set(
                 "Visual example import cancelled; existing projects and models were kept. "
                 "Teaching consent was revoked before file access; preview remains paused."
             )
+            return False
+        if learning_replacement_snapshot()[:2] != base[:2]:
+            status.set("The visual projects changed during review. Open the ZIP again.")
             return False
         if _contains_configured_secret(
                 [row.confirmed_label for rows in project_rows for row in rows],
@@ -16961,10 +17070,11 @@ def main(argv=None, *, _dpi_context_active=False):
         else:
             show_page(page)
 
-    def record_recent_project(path, sample_count):
+    def record_recent_project(path, sample_count, *, reviewed_import=False):
         nonlocal recent_learning_projects
         try:
-            resolved = str(Path(path).resolve())
+            # Keep the reviewed path spelling even if its on-disk target changed during review.
+            resolved = str(Path(path).absolute() if reviewed_import else Path(path).resolve())
         except (OSError, RuntimeError):
             home_feedback.set("The learning file was saved or loaded, but its Recent link could not be recorded.")
             return False
@@ -17016,15 +17126,29 @@ def main(argv=None, *, _dpi_context_active=False):
             return False
         return True
 
+    # OpenAI-Codex_SourceCode01
     def revoke_notice_acceptance():
+        page_revision = frame_search_page_revision
+        workspace = workspace_panel
+
+        def is_current():
+            try:
+                return (not frame_search_shutdown and frame_search_page_revision == page_revision
+                        and workspace_panel is workspace and bool(root.winfo_exists()))
+            except tk.TclError:
+                return False
+
+        if not is_current():
+            return
         confirmed = messagebox.askyesno(
             "Withdraw notice acceptance",
             "Invalidate the remembered notice version and close ShadowPlayer? This does not remove projects or preferences. The notice will be shown again next time.",
-            parent=root,
+            parent=root, default="no",
         )
-        if not confirmed or not workspace_panel.confirm_pending_changes():
+        if (confirmed is not True or not is_current()
+                or workspace.confirm_pending_close() is not True or not is_current()):
             return
-        if not linux_storage_disabled and not invalidate_notice_decision(notice_path):
+        if not linux_storage_disabled and invalidate_notice_decision(notice_path) is not True:
             messagebox.showerror(
                 "Notice decision unchanged",
                 "The local decision could not be invalidated safely. ShadowPlayer will stay open.",
@@ -17385,7 +17509,7 @@ def main(argv=None, *, _dpi_context_active=False):
                 if persisted:
                     home_feedback.set(
                         "Home preference saved locally with consent." if consent.get()
-                        else "Storage consent is off; the selected preference applies to this session only."
+                        else "Home and language choices apply only to this session. Recent ZIP links are off. Update checks have a separate preference."
                     )
                 else:
                     home_feedback.set("Settings apply for this session; local preferences storage is unavailable.")
@@ -17454,7 +17578,7 @@ def main(argv=None, *, _dpi_context_active=False):
             category = getattr(candidate, "source_category", "unknown")
         if type(category) is not str or category not in SOURCE_CATEGORIES:
             category = "unknown"
-        source = str(Path(path).resolve()) if replacement_model is not None else None
+        source = str(Path(path).absolute()) if replacement_model is not None else None
         examples = review_examples_for_candidate(candidate) if replacement_model is not None else ()
         install_prepared_learning_state(
             base, replacement_model=replacement_model, replacement_temporal=replacement_temporal,
@@ -17463,9 +17587,12 @@ def main(argv=None, *, _dpi_context_active=False):
         )
 
     @guard_learning_change
-    def apply_learning_candidate(candidate, path):
-        """Confirm and install a validated learning package once."""
-        base = learning_replacement_snapshot()
+    def apply_learning_candidate(review, path, base):
+        """Confirm and install the validated project from one ZIP snapshot."""
+        if learning_replacement_snapshot()[:2] != base[:2]:
+            status.set("The learning data changed before review. Open the ZIP again.")
+            return False
+        candidate = review.project
         is_visual_bundle = (
             hasattr(candidate, "play_style") and hasattr(candidate, "temporal_policy")
             and (hasattr(candidate, "visual_examples") or hasattr(candidate, "visual_projects"))
@@ -17481,32 +17608,20 @@ def main(argv=None, *, _dpi_context_active=False):
             if candidate.play_style is None and not projects:
                 status.set("The bundle contains no learning data to import.")
                 return False
-            preview = format_learning_candidate_preview(
-                candidate, path, imitation_strategy.get(),
-                configured_secrets=current_configured_secrets(),
-            )
-            if hasattr(candidate, "visual_projects"):
-                confirmed = confirm_scrolled_preview(
-                    tk, ttk, root,
-                    "Review validated v8 learning bundle" if getattr(candidate, "review_provenance", None) is not None
-                    else "Review validated v7 learning bundle", preview,
-                )
-            else:
-                confirmed = messagebox.askokcancel(
-                    "Review validated v8 learning bundle"
-                    if getattr(candidate, "review_provenance", None) is not None
-                    else "Review validated v6 learning bundle", preview, parent=root, default="cancel",
-                )
+            title = f"Review validated v{review.version} learning bundle"
         else:
-            confirmed = messagebox.askokcancel(
-                "Replace local learning data",
-                format_learning_candidate_preview(candidate, path, imitation_strategy.get()),
-                parent=root, default="cancel",
-            )
-            if confirmed_learning_candidate(model, candidate, confirmed) is model:
-                confirmed = False
+            title = "Replace local learning data"
+        preview = format_learning_candidate_preview(
+            candidate, path, imitation_strategy.get(),
+            configured_secrets=current_configured_secrets(),
+        )
+        summary, hashes = learning_zip_import_preview(review, preview)
+        confirmed = confirm_scrolled_preview(tk, ttk, root, title, summary, hash_details=hashes)
         if confirmed is not True:
             status.set("Learning ZIP load cancelled. The current learning data was kept.")
+            return False
+        if learning_replacement_snapshot()[:2] != base[:2]:
+            status.set("The learning data changed during review. Open the ZIP again.")
             return False
         if is_visual_bundle and _contains_configured_secret(
                 [row.confirmed_label for rows in project_rows for row in rows],
@@ -17525,7 +17640,7 @@ def main(argv=None, *, _dpi_context_active=False):
         refreshed = refresh_committed_learning_state()
         try:
             row_count = candidate.sample_count
-            record_recent_project(path, row_count)
+            record_recent_project(path, row_count, reviewed_import=True)
             if refreshed:
                 status.set(
                     f"Loaded {row_count} PlayStyle row(s) and {len(projects)} visual project(s). "
@@ -17541,16 +17656,18 @@ def main(argv=None, *, _dpi_context_active=False):
             return
         try:
             base = learning_replacement_snapshot()
-            loaded = load_local_learning_package(entry["path"])
+            path = entry["path"]
+            review = _load_local_learning_review(path)
             now = learning_replacement_snapshot()
             if now[:2] != base[:2]:
                 raise RuntimeError("The learning data changed before the recent project was opened.")
-            applied = apply_learning_candidate(loaded, entry["path"])
+            applied = apply_learning_candidate(review, path, base)
         except (OSError, ValueError, TypeError, MemoryError, RuntimeError):
             home_feedback.set("The recent project could not be loaded. Preview remains paused.")
             return
         if applied:
-            home_feedback.set(f"Loaded {Path(entry['path']).name} from Recent learning projects.")
+            name = _safe_configured_text(Path(path).name, current_configured_secrets())
+            home_feedback.set(f"Loaded {name} from Recent learning projects.")
         else:
             home_feedback.set("The recent project was not loaded. Preview remains paused.")
 
@@ -19624,11 +19741,11 @@ def main(argv=None, *, _dpi_context_active=False):
             if learning_replacement_snapshot()[:2] != base[:2]:
                 status.set("The learning data changed while choosing a file. Open it again.")
                 return
-            candidate = load_local_learning_package(path)
+            review = _load_local_learning_review(path)
             if learning_replacement_snapshot()[:2] != base[:2]:
                 status.set("The learning data changed while reading the file. Open it again.")
                 return
-            apply_learning_candidate(candidate, path)
+            apply_learning_candidate(review, path, base)
         except (OSError, ValueError, TypeError, MemoryError, RuntimeError):
             status.set(
                 "Local learning ZIP was rejected; current models and examples remain unchanged. "
@@ -21755,7 +21872,8 @@ def main(argv=None, *, _dpi_context_active=False):
                 model, review_examples, selected, excluded_ids=excluded,
                 include_review=numeric_selection_review_choice.get(),
             )
-            preview_text = format_numeric_selection_preview(selection)
+            preview_text, _, _ = format_numeric_selection_preview(selection).partition("\nZIP entries\n")
+            preview_text = preview_text.removesuffix(f" · SHA-256 {selection.package.sha256}")
         except (OSError, ValueError, TypeError, RuntimeError, MemoryError) as error:
             status.set("The selected examples cannot be exported. " + str(error))
             return
@@ -21778,9 +21896,11 @@ def main(argv=None, *, _dpi_context_active=False):
             if destination.exists():
                 status.set("That file already exists. Choose a new name.")
                 return
+            summary, hashes = learning_zip_preview_details(
+                selection.package, f"Destination {destination.name}\n\n{preview_text}",
+            )
             confirmed = confirm_scrolled_preview(
-                tk, ttk, root, "Review selected numeric examples",
-                f"Destination {destination.name}\n\n" + preview_text,
+                tk, ttk, root, "Review selected numeric examples", summary, hash_details=hashes,
             )
             if confirmed is not True:
                 status.set("Export cancelled. No copy was saved.")

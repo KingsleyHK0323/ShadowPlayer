@@ -217,6 +217,13 @@ MESSAGES: dict[str, tuple[str, str, str, str]] = {
         "儲存同意已關閉，所選偏好設定只適用於本次工作階段。",
         "存储同意已关闭，所选偏好设置仅适用于本次会话。",
     ),
+    # Keep update consent separate from Home and language storage. OpenAI-Codex_SourceCode02
+    "Home and language choices apply only to this session. Recent ZIP links are off. Update checks have a separate preference.": (
+        "Home and language choices apply only to this session. Recent ZIP links are off. Update checks have a separate preference.",
+        "首頁和顯示語言的選擇只適用於本次工作階段。最近使用的 ZIP 連結已停用。更新檢查有獨立的偏好設定。",
+        "首頁與顯示語言的選擇只適用於本次工作階段。最近使用的 ZIP 連結已停用。更新檢查有獨立的偏好設定。",
+        "首页和显示语言的选择仅适用于本次会话。最近使用的 ZIP 链接已停用。更新检查有独立的偏好设置。",
+    ),
     "Settings apply for this session; local preferences storage is unavailable.": (
         "Settings apply for this session; local preferences storage is unavailable.",
         "設定已於本次工作階段套用，但本機偏好設定儲存功能不可用。",

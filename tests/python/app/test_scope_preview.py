@@ -1227,7 +1227,7 @@ class ScopeTests(unittest.TestCase):
         self.assertIn("install_prepared_learning_state", ast.unparse(replace))
         candidate_apply = nested["apply_learning_candidate"]
         self.assertLess(
-            first_call_line(candidate_apply, "askokcancel"),
+            first_call_line(candidate_apply, "confirm_scrolled_preview"),
             first_call_line(candidate_apply, "replace_learning_model"),
         )
         install = nested["install_prepared_learning_state"]
@@ -3330,7 +3330,7 @@ class ScopeTests(unittest.TestCase):
         for name in ("load_model", "load_recent_project"):
             calls = call_names(nested[name])
             self.assertIn("prepare_learning_file_dialog", calls)
-            self.assertIn("load_local_learning_package", calls)
+            self.assertIn("_load_local_learning_review", calls)
             self.assertIn("apply_learning_candidate", calls)
             self.assertNotIn("askokcancel", calls)
             self.assertNotIn("confirmed_learning_candidate", calls)
@@ -3343,7 +3343,7 @@ class ScopeTests(unittest.TestCase):
             load_line = min(
                 node.lineno for node in ast.walk(nested[name])
                 if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-                and node.func.id == "load_local_learning_package"
+                and node.func.id == "_load_local_learning_review"
             )
             apply_line = min(
                 node.lineno for node in ast.walk(nested[name])
@@ -3353,20 +3353,28 @@ class ScopeTests(unittest.TestCase):
             self.assertLess(preflight_line, load_line)
             self.assertLess(load_line, apply_line)
 
-        apply_candidate = nested["apply_learning_candidate"]
-        apply_calls = [node for node in ast.walk(apply_candidate) if isinstance(node, ast.Call)]
-        confirmations = sorted(
-            node.lineno for node in apply_calls
-            if isinstance(node.func, ast.Attribute) and node.func.attr == "askokcancel"
-        )
-        self.assertEqual(len(confirmations), 2)
-        replacement = next(node.lineno for node in apply_calls
-                           if isinstance(node.func, ast.Name)
-                           and node.func.id == "replace_learning_model")
-        self.assertLess(max(confirmations), replacement)
-        self.assertTrue(any(isinstance(node.func, ast.Name)
-                            and node.func.id == "confirmed_learning_candidate"
-                            for node in apply_calls))
+        for name, install_call in (
+                ("apply_learning_candidate", "replace_learning_model"),
+                ("load_visual_project", "_install_visual_import")):
+            callback = nested[name]
+            names = call_names(callback)
+            self.assertNotIn("askokcancel", names)
+            self.assertNotIn("load_local_learning_package", names)
+            calls = [node for node in ast.walk(callback)
+                     if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)]
+            confirmations = [node for node in calls if node.func.id == "confirm_scrolled_preview"]
+            self.assertEqual(len(confirmations), 1)
+            confirmation = confirmations[0]
+            self.assertEqual([keyword.arg for keyword in confirmation.keywords], ["hash_details"])
+            metadata = next(node for node in calls if node.func.id == "learning_zip_import_preview")
+            replacement = next(node for node in calls if node.func.id == install_call)
+            self.assertLess(metadata.lineno, confirmation.lineno)
+            self.assertLess(confirmation.lineno, replacement.lineno)
+            if name == "load_visual_project":
+                preflight = next(node for node in calls if node.func.id == "prepare_learning_file_dialog")
+                reader = next(node for node in calls if node.func.id == "_load_local_learning_review")
+                self.assertLess(preflight.lineno, reader.lineno)
+                self.assertLess(reader.lineno, metadata.lineno)
         replacement_function = nested["replace_learning_model"]
         self.assertIn("install_prepared_learning_state", ast.unparse(replacement_function))
         install = nested["install_prepared_learning_state"]
@@ -3381,100 +3389,229 @@ class ScopeTests(unittest.TestCase):
         self.assertLess(stop, clear)
         self.assertLess(clear, commit)
 
-    def test_native_zip_review_defaults_to_cancel_and_keeps_current_learning_data(self):
-        # OpenAI-Codex_SourceCode03
+    def test_reviewed_zip_paths_require_confirmation_and_apply_only_the_reviewed_project(self):
+        # OpenAI-Codex_SourceCode05
+        from zipfile import ZipFile
+        from shadowplayer_worker.learning import learning_package as package
+        from shadowplayer_worker.learning.learning_review import examples_from_rows
+
         source = Path(__file__).resolve().parents[3] / "src/python/shadowplayer_worker/app/scope_preview.py"
         module = ast.parse(source.read_text(encoding="utf-8"))
         main = next(node for node in module.body if isinstance(node, ast.FunctionDef) and node.name == "main")
         functions = {node.name: node for node in main.body if isinstance(node, ast.FunctionDef)}
         names = (
             "guard_learning_change", "prepare_learning_file_dialog", "apply_learning_candidate",
-            "load_model", "load_visual_project",
+            "load_model", "load_recent_project", "load_visual_project",
         )
         code = compile(ast.Module(body=[functions[name] for name in names], type_ignores=[]),
                        str(source), "exec")
-        imported_visual_rows = (SimpleNamespace(confirmed_label="Left"),)
-        legacy_bundle = SimpleNamespace(
-            play_style=object(), temporal_policy=None, visual_examples=imported_visual_rows,
-            provenance=SimpleNamespace(package_version=6),
+        model = PlayStyle()
+        for index in range(20):
+            action = -1 if index < 10 else 1
+            model.record(index / 32, action * 50, 5, action)
+        self.assertTrue(model.train())
+        feature = VisualFeature(
+            luma_grid=(100,) * 384, chroma_grid=(60, 60) * 24, aspect_ratio_milli=1000,
+            mean_luminance_q255=100, contrast_q255=20,
         )
-        reviewed_legacy_bundle = SimpleNamespace(**vars(legacy_bundle), review_provenance=object())
+        visual_rows = tuple(
+            VisualExample(example_id=index, feature=feature, label_id=1, confirmed_label="Menu",
+                          relative_time_ms=0, segment_id=index, action=None,
+                          normalized_region=(0.1, 0.2, 0.3, 0.4), input_source="no_action")
+            for index in range(1, 3)
+        )
+        sources = ("manual_keyboard",) * model.sample_count
+        v4 = prepare_package_preview(model, source_category="manual_keyboard",
+                                     consent_scope="this_local_export_only")
+        v5 = prepare_package_preview(model, source_category="manual_keyboard",
+                                     consent_scope="this_local_export_only", sample_sources=sources)
+        v6 = prepare_learning_bundle_preview(
+            model, source_category="manual_keyboard", consent_scope="this_local_export_only",
+            sample_sources=sources, visual_examples=visual_rows,
+        )
+        v7 = prepare_multi_visual_bundle_preview(
+            None, source_category="unknown", consent_scope="this_local_export_only",
+            sample_sources=(), visual_projects=(visual_rows, visual_rows),
+        )
+        examples = list(examples_from_rows(model.trained_samples(), sources))
+        examples[0] = replace(examples[0], round_completed=True)
+        v8 = package.prepare_review_provenance_preview(v6, examples)
         cases = (
-            ("load_model", object(), "Replace local learning data"),
-            ("load_model", legacy_bundle, "Review validated v6 learning bundle"),
-            ("load_model", reviewed_legacy_bundle, "Review validated v8 learning bundle"),
-            ("load_visual_project", legacy_bundle, "Review visual learning bundle"),
+            ("load_model", v4, 4, "Replace local learning data", "cancel"),
+            ("load_model", v4, 4, "Replace local learning data", "replaced-file"),
+            ("load_recent_project", v5, 5, "Replace local learning data", "cancel"),
+            ("load_recent_project", v5, 5, "Replace local learning data", "accept"),
+            ("load_model", v6, 6, "Review validated v6 learning bundle", "cancel"),
+            ("load_model", v8, 8, "Review validated v8 learning bundle", "cancel"),
+            ("load_model", v8, 8, "Review validated v8 learning bundle", "stale-state"),
+            ("load_visual_project", v6, 6, "Review visual learning bundle", "cancel"),
+            ("load_visual_project", v6, 6, "Review visual learning bundle", "secret-changed"),
+            ("load_visual_project", v7, 7, "Review v7 visual projects", "accept"),
+            ("load_visual_project", v4, 4, None, "no-visual-projects"),
         )
-        for entry, loaded, prompt in cases:
-            with self.subTest(prompt=prompt):
-                root = object()
-                current_model = object()
-                current_projects = (object(),)
-                teaching_consent = SimpleNamespace(get=Mock(return_value=True))
-                events = []
-                env = dict(
-                    root=root, model=current_model, preview_running=True,
-                    visual_project=SimpleNamespace(
-                        examples=current_projects, recorder=SimpleNamespace(state="recording"),
-                    ),
-                    visual_teach_consent=teaching_consent,
-                    comparison_busy=False, ai_review_busy=False, teach_round_busy=False,
-                    learning_change_busy=[False], stop_active_teach_supplement=Mock(return_value=True),
-                    invalidate_comparison_view=Mock(), learning_io_preflight_actions=learning_io_preflight_actions,
-                    update_ai_buttons=Mock(), status=SimpleNamespace(set=Mock()),
-                    learning_replacement_snapshot=Mock(return_value=(current_model, current_projects)),
-                    imitation_strategy=SimpleNamespace(get=Mock(return_value="PlayStyle")),
-                    format_learning_candidate_preview=Mock(return_value="Review this local ZIP."),
-                    confirmed_learning_candidate=confirmed_learning_candidate,
-                    current_configured_secrets=lambda: (),
-                    _contains_configured_secret=scope_module._contains_configured_secret,
-                    visual_bundle_project_groups=scope_module.visual_bundle_project_groups,
-                    _prepare_visual_import=Mock(return_value=(object(),)),
-                    _install_visual_import=Mock(), replace_learning_model=Mock(),
-                    clear=Mock(), start_monitoring=Mock(),
-                )
+        for entry, plan, version, prompt, decision in cases:
+            with self.subTest(entry=entry, version=version, decision=decision):
+                with tempfile.TemporaryDirectory() as directory:
+                    path = Path(directory) / "synthetic.zip"
+                    path.write_bytes(plan.data)
+                    root = object()
+                    current_model = object()
+                    current_projects = (object(),)
+                    teaching_consent = SimpleNamespace(get=Mock(return_value=True))
+                    events = []
+                    reviewed = []
+                    env = dict(
+                        root=root, tk=object(), ttk=object(), Path=Path,
+                        model=current_model, preview_running=True,
+                        visual_project=SimpleNamespace(
+                            examples=current_projects, recorder=SimpleNamespace(state="recording"),
+                        ),
+                        visual_teach_consent=teaching_consent,
+                        comparison_busy=False, ai_review_busy=False, teach_round_busy=False,
+                        learning_change_busy=[False], stop_active_teach_supplement=Mock(return_value=True),
+                        invalidate_comparison_view=Mock(), learning_io_preflight_actions=learning_io_preflight_actions,
+                        update_ai_buttons=Mock(), status=SimpleNamespace(set=Mock()),
+                        home_feedback=SimpleNamespace(set=Mock()),
+                        learning_replacement_snapshot=Mock(return_value=(current_model, current_projects)),
+                        imitation_strategy=SimpleNamespace(get=Mock(return_value="PlayStyle")),
+                        format_learning_candidate_preview=format_learning_candidate_preview,
+                        learning_zip_import_preview=scope_module.learning_zip_import_preview,
+                        current_configured_secrets=Mock(return_value=()),
+                        _contains_configured_secret=scope_module._contains_configured_secret,
+                        _safe_configured_text=scope_module._safe_configured_text,
+                        _learning_preview_visual_labels=scope_module._learning_preview_visual_labels,
+                        visual_bundle_project_groups=scope_module.visual_bundle_project_groups,
+                        _prepare_visual_import=Mock(return_value=(object(),)),
+                        _prepare_visual_project_import=Mock(return_value=(object(), object())),
+                        _install_visual_import=Mock(return_value=("Visual project 2", "Visual project 3")),
+                        replace_learning_model=Mock(),
+                        refresh_committed_learning_state=Mock(return_value=True),
+                        record_recent_project=Mock(), invalidate_teach_round_state=Mock(),
+                        clear=Mock(return_value=True), start_monitoring=Mock(),
+                    )
 
-                def stop_teaching(_message):
-                    events.append("stop teaching")
-                    teaching_consent.get.return_value = False
+                    def stop_teaching(_message):
+                        events.append("stop teaching")
+                        teaching_consent.get.return_value = False
 
-                def pause_preview():
-                    events.append("pause preview")
-                    env["preview_running"] = False
+                    def pause_preview():
+                        events.append("pause preview")
+                        env["preview_running"] = False
 
-                def choose_zip(**_kwargs):
-                    events.append("choose ZIP")
-                    return "synthetic.zip"
+                    def choose_zip(**_kwargs):
+                        events.append("choose ZIP")
+                        return str(path)
 
-                def read_zip(_path):
-                    events.append("read ZIP")
-                    return loaded
+                    def read_zip(selected):
+                        events.append("read ZIP")
+                        self.assertEqual(Path(selected), path)
+                        review = package.load_learning_project_review(selected)
+                        reviewed.append(review)
+                        return review
 
-                def cancel_dialog(_title, _summary, *, parent, default):
-                    events.append("cancel")
-                    self.assertIs(parent, root)
-                    self.assertEqual(default, "cancel")
-                    return False  # The native dialog returns False for Cancel and Escape.
+                    def review_dialog(tk, ttk, parent, title, summary, *, hash_details):
+                        events.append("review ZIP")
+                        self.assertIs(tk, env["tk"])
+                        self.assertIs(ttk, env["ttk"])
+                        self.assertIs(parent, root)
+                        self.assertEqual(title, prompt)
+                        self.assertEqual(reviewed[0].version, version)
+                        self.assertIn(path.name, summary)
+                        self.assertIn(f"ZIP format: v{version} · {len(plan.data):,} bytes", summary)
+                        if version in (4, 5):
+                            self.assertIn(f"PlayStyle: {model.sample_count} sample(s).", summary)
+                        self.assertNotIn(str(path.parent), summary)
+                        self.assertNotIn("SHA-256", summary)
+                        self.assertNotIn(plan.sha256, summary)
+                        self.assertEqual(hash_details.splitlines()[0],
+                                         f"Archive: {len(plan.data):,} bytes · SHA-256 {plan.sha256}")
+                        with ZipFile(BytesIO(plan.data)) as archive:
+                            self.assertCountEqual(hash_details.splitlines()[1:], (
+                                f"{name}: {len(archive.read(name)):,} bytes · SHA-256 "
+                                f"{hashlib.sha256(archive.read(name)).hexdigest()}"
+                                for name in archive.namelist()
+                            ))
+                        if decision == "replaced-file":
+                            path.write_bytes(b"replacement is not the reviewed archive")
+                        elif decision == "stale-state":
+                            env["learning_replacement_snapshot"].return_value = (object(), current_projects)
+                        elif decision == "secret-changed":
+                            env["current_configured_secrets"].return_value = ("Menu",)
+                        return decision != "cancel"
 
-                env.update(
-                    stop_visual_teaching=stop_teaching, pause_monitoring=pause_preview,
-                    filedialog=SimpleNamespace(askopenfilename=choose_zip),
-                    load_local_learning_package=read_zip,
-                    messagebox=SimpleNamespace(askokcancel=Mock(side_effect=cancel_dialog)),
-                )
-                exec(code, env)
-                result = env[entry]()
-                self.assertIs(result, False if entry == "load_visual_project" else None)
-                self.assertEqual(events, ["stop teaching", "pause preview", "choose ZIP", "read ZIP", "cancel"])
-                env["messagebox"].askokcancel.assert_called_once()
-                self.assertEqual(env["messagebox"].askokcancel.call_args.args[0], prompt)
-                self.assertIs(env["model"], current_model)
-                self.assertIs(env["visual_project"].examples, current_projects)
-                self.assertFalse(env["preview_running"])
-                self.assertFalse(teaching_consent.get())
-                self.assertFalse(env["learning_change_busy"][0])
-                for name in ("replace_learning_model", "_install_visual_import", "clear", "start_monitoring"):
-                    env[name].assert_not_called()
+                    env.update(
+                        stop_visual_teaching=stop_teaching, pause_monitoring=pause_preview,
+                        filedialog=SimpleNamespace(askopenfilename=choose_zip),
+                        _load_local_learning_review=Mock(side_effect=read_zip),
+                        confirm_scrolled_preview=Mock(side_effect=review_dialog),
+                        messagebox=SimpleNamespace(askokcancel=Mock(side_effect=AssertionError)),
+                    )
+                    exec(code, env)
+                    if entry == "load_recent_project":
+                        result = env[entry]({"path": str(path)})
+                    else:
+                        result = env[entry]()
+                    accepted = decision in ("accept", "replaced-file")
+                    self.assertIs(result, accepted if entry == "load_visual_project" else None)
+                    expected_events = ["stop teaching", "pause preview"]
+                    if entry != "load_recent_project":
+                        expected_events.append("choose ZIP")
+                    expected_events.append("read ZIP")
+                    if prompt is not None:
+                        expected_events.append("review ZIP")
+                    self.assertEqual(events, expected_events)
+                    self.assertEqual(len(reviewed), 1)
+                    env["_load_local_learning_review"].assert_called_once_with(str(path))
+                    env["messagebox"].askokcancel.assert_not_called()
+                    env["start_monitoring"].assert_not_called()
+                    self.assertIs(env["model"], current_model)
+                    self.assertIs(env["visual_project"].examples, current_projects)
+                    self.assertFalse(env["preview_running"])
+                    self.assertFalse(teaching_consent.get())
+                    self.assertFalse(env["learning_change_busy"][0])
+                    if accepted and entry == "load_visual_project":
+                        env["clear"].assert_called_once()
+                        env["_prepare_visual_project_import"].assert_called_once_with(
+                            scope_module.visual_bundle_project_groups(reviewed[0].project),
+                        )
+                        env["_install_visual_import"].assert_called_once_with(
+                            env["_prepare_visual_project_import"].return_value,
+                        )
+                    else:
+                        env["clear"].assert_not_called()
+                        env["_install_visual_import"].assert_not_called()
+                    if accepted and entry != "load_visual_project":
+                        env["replace_learning_model"].assert_called_once()
+                        call = env["replace_learning_model"].call_args
+                        self.assertIs(call.args[0], reviewed[0].project)
+                        self.assertEqual(call.args[1:], (str(path), (current_model, current_projects)))
+                        env["record_recent_project"].assert_called_once_with(
+                            str(path), model.sample_count, reviewed_import=True,
+                        )
+                    else:
+                        env["replace_learning_model"].assert_not_called()
+                        env["record_recent_project"].assert_not_called()
+
+    def test_zip_preview_omits_path_like_labels_and_redacts_the_filename(self):
+        labels = tuple(SimpleNamespace(confirmed_label=label) for label in
+                       ("Menu", "/synthetic/private/file", r"C:\synthetic\private\file"))
+        text = scope_module._learning_preview_visual_labels(labels)
+        self.assertIn("Menu", text)
+        self.assertNotIn("synthetic", text)
+        self.assertEqual(text.count("[path omitted]"), 2)
+        candidate = SimpleNamespace(package_version=4, sample_count=20)
+        summary = format_learning_candidate_preview(
+            candidate, "synthetic-secret-marker.zip", "PlayStyle",
+            configured_secrets=("synthetic-secret-marker",),
+        )
+        self.assertNotIn("synthetic-secret-marker", summary)
+
+    def test_old_and_reviewed_learning_zip_loaders_share_the_local_path_guard(self):
+        for reader in (scope_module.load_local_learning_package, scope_module._load_local_learning_review):
+            with self.subTest(reader=reader.__name__):
+                with self.assertRaisesRegex(ValueError, "local Signal Catch ZIP"):
+                    reader("//synthetic-host/share/project.zip")
+
 
     def test_scope_reading_output_panel_is_scrollable_and_has_no_duplicate_label(self):
         source_path = (
@@ -5248,6 +5385,81 @@ class ScopeTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             scope_module.learning_zip_preview_details(plan, text)
 
+    def test_selected_numeric_zip_folds_details_and_writes_only_the_confirmed_exact_plan(self):
+        # OpenAI-Codex_SourceCode05
+        from shadowplayer_worker.perception.numeric_selection import format_numeric_selection_preview
+
+        source = ast.parse(inspect.getsource(scope_module.main))
+        callback = next(node for node in ast.walk(source)
+                        if isinstance(node, ast.FunctionDef) and node.name == "export_numeric_selection")
+        model = PlayStyle()
+        for index in range(20):
+            action = -1 if index < 10 else 1
+            model.record(index / 32, action * 50, 5, action)
+        self.assertTrue(model.train())
+        plan = prepare_package_preview(model, source_category="manual_keyboard",
+                                       consent_scope="this_local_export_only")
+        selection = SimpleNamespace(
+            package=plan, source_counts=(("manual_keyboard", 20),),
+            reloaded_prediction=(-1, "supported"), review_fields=None,
+            selected_count=20, total_count=20,
+        )
+        for decision in ("cancel", "accept", "destination-changed"):
+            with self.subTest(decision=decision), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "numeric-copy.zip"
+
+                def confirm(_tk, _ttk, _root, title, summary, *, hash_details):
+                    self.assertEqual(title, "Review selected numeric examples")
+                    self.assertFalse(path.exists())
+                    self.assertIn(path.name, summary)
+                    self.assertIn("ZIP v4", summary)
+                    self.assertNotIn("SHA-256", summary)
+                    self.assertIn(f"Archive: {len(plan.data):,} bytes · SHA-256 {plan.sha256}", hash_details)
+                    for member in plan.entries:
+                        self.assertIn(
+                            f"{member.name}: {member.size_bytes:,} bytes · SHA-256 {member.sha256}",
+                            hash_details,
+                        )
+                    if decision == "destination-changed":
+                        path.write_bytes(b"keep existing file")
+                    return decision != "cancel"
+
+                env = dict(
+                    active_page="learning_data", learning_content="numeric",
+                    learning_tabs=SimpleNamespace(select=lambda: "numeric"),
+                    comparison_busy=False, teach_round_busy=False, teach_round_active=False,
+                    learning_change_busy=[False], review_tree=SimpleNamespace(selection=lambda: ("1",)),
+                    model=model, review_examples=(), comparison_holdout_snapshot=(),
+                    capture_export_context=Mock(return_value=object()),
+                    prepare_learning_file_dialog=Mock(return_value=True),
+                    export_context_is_current=Mock(return_value=True),
+                    comparison_holdout_for_selection=Mock(return_value=()),
+                    prepare_numeric_selection=Mock(return_value=selection),
+                    numeric_selection_review_choice=SimpleNamespace(get=lambda: False),
+                    format_numeric_selection_preview=format_numeric_selection_preview,
+                    status=SimpleNamespace(set=Mock()), tk=object(), ttk=object(), root=object(),
+                    filedialog=SimpleNamespace(asksaveasfilename=Mock(return_value=str(path))), Path=Path,
+                    learning_zip_preview_details=scope_module.learning_zip_preview_details,
+                    confirm_scrolled_preview=Mock(side_effect=confirm),
+                    save_package_preview=Mock(wraps=save_package_preview),
+                    verify_exported_bytes=Mock(wraps=verify_exported_bytes),
+                )
+                exec(compile(ast.Module(body=[callback], type_ignores=[]), "<scope callback>", "exec"), env)
+                env["export_numeric_selection"]()
+                env["confirm_scrolled_preview"].assert_called_once()
+                if decision == "accept":
+                    self.assertIs(env["save_package_preview"].call_args.args[0], plan)
+                    env["save_package_preview"].assert_called_once_with(plan, path)
+                    env["verify_exported_bytes"].assert_called_once_with(path, plan.data)
+                    self.assertEqual(path.read_bytes(), plan.data)
+                else:
+                    env["save_package_preview"].assert_not_called()
+                    env["verify_exported_bytes"].assert_not_called()
+                    if decision == "cancel":
+                        self.assertFalse(path.exists())
+                    else:
+                        self.assertEqual(path.read_bytes(), b"keep existing file")
+
     def test_learning_zip_confirmation_defaults_to_cancel_and_preserves_write_gates(self):
         # OpenAI-Codex_SourceCode05
         source_path = (Path(__file__).resolve().parents[3] / "src" / "python"
@@ -5455,7 +5667,7 @@ class ScopeTests(unittest.TestCase):
                 and node.func.id == "prepare_learning_file_dialog"),
             min(node.lineno for node in ast.walk(nested["load_recent_project"])
                 if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-                and node.func.id == "load_local_learning_package"),
+                 and node.func.id == "_load_local_learning_review"),
         )
 
     def test_added_ai_training_row_uses_the_reviewed_request_mode(self):
@@ -7344,6 +7556,228 @@ class ScopeTests(unittest.TestCase):
         self.assertIn("previous_page == 'teach'", show_page)
         self.assertIn("close_teach_round_dialog()", show_page)
         self.assertIn("close_teach_round_dialog()", close_app)
+
+    def test_teach_comparison_returns_focus_only_to_its_current_visible_opener(self):
+        # OpenAI-Codex_SourceCode05
+        module = ast.parse(inspect.getsource(scope_module.main))
+        callbacks = {node.name: node for node in ast.walk(module) if isinstance(node, ast.FunctionDef)}
+        names = ("teach_round_comparison_job_is_current", "return_teach_comparison_focus",
+                 "close_teach_round_comparison")
+        code = compile(ast.Module(body=[callbacks[name] for name in names], type_ignores=[]),
+                       "<Teach comparison close>", "exec")
+
+        def window_area(x, y, width, height, *, master=None):
+            return SimpleNamespace(
+                master=master, winfo_exists=Mock(return_value=1), winfo_viewable=Mock(return_value=1),
+                winfo_rootx=lambda: x, winfo_rooty=lambda: y,
+                winfo_width=lambda: width, winfo_height=lambda: height,
+            )
+
+        cases = (
+            "current", "other-page", "shutdown", "invalidated", "old-generation", "changed-baseline",
+            "closed-parent", "replaced-parent", "replaced-opener", "disabled-opener",
+            "hidden-opener", "clipped-opener", "outside-application", "another-dialog",
+            "another-grab", "old-close-after-reopen", "focus-query-error",
+        )
+        for case in cases:
+            with self.subTest(case=case):
+                events = []
+                parent = window_area(100, 100, 460, 380)
+                footer = window_area(108, 392, 444, 80, master=parent)
+                opener = window_area(116, 404, 236, 42, master=footer)
+                opener.instate = Mock(return_value=False)
+                opener.focus_set = Mock(side_effect=lambda: events.append("focus opener"))
+                comparison = window_area(120, 110, 430, 365, master=parent)
+                focus = SimpleNamespace(winfo_toplevel=lambda: comparison)
+                outcome = object()
+                baseline = object()
+                job = dict(
+                    parent=parent, opener=opener, window=comparison, generation=4,
+                    cancel=Event(), invalidated=False, outcome=outcome, baseline=baseline,
+                )
+                tcl_error = type("SyntheticTclError", (Exception,), {})
+                root = SimpleNamespace(
+                    focus_displayof=Mock(return_value=focus), grab_current=Mock(return_value=None),
+                )
+                env = dict(
+                    root=root, tk=SimpleNamespace(TclError=tcl_error), active_page="teach",
+                    frame_search_shutdown=False, teach_round_dialog=parent,
+                    teach_round_comparison_button=opener, teach_round_comparison_job=job,
+                    teach_round_comparison_window=comparison, teach_round_comparison_generation=4,
+                    teach_round_comparison_baseline_is_current=Mock(return_value=True),
+                    pending_teach_outcome=outcome, pending_teach_stale=False,
+                    teach_round_status=SimpleNamespace(set=Mock()),
+                    run_teach_round_ui_update=lambda update: update(),
+                )
+
+                def invalidate(_reason):
+                    events.append("close comparison")
+                    job["cancel"].set()
+
+                env["invalidate_teach_round_comparison"] = invalidate
+                if case == "other-page":
+                    env["active_page"] = "monitor"
+                elif case == "shutdown":
+                    env["frame_search_shutdown"] = True
+                elif case == "invalidated":
+                    job["invalidated"] = True
+                elif case == "old-generation":
+                    env["teach_round_comparison_generation"] += 1
+                elif case == "changed-baseline":
+                    env["teach_round_comparison_baseline_is_current"].return_value = False
+                elif case == "closed-parent":
+                    parent.winfo_viewable.return_value = 0
+                elif case == "replaced-parent":
+                    env["teach_round_dialog"] = object()
+                elif case == "replaced-opener":
+                    env["teach_round_comparison_button"] = object()
+                elif case == "disabled-opener":
+                    opener.instate.return_value = True
+                elif case == "hidden-opener":
+                    opener.winfo_viewable.return_value = 0
+                elif case == "clipped-opener":
+                    footer.winfo_width = lambda: 100
+                elif case == "outside-application":
+                    root.focus_displayof.return_value = None
+                elif case == "another-dialog":
+                    root.focus_displayof.return_value = SimpleNamespace(winfo_toplevel=object)
+                elif case == "another-grab":
+                    root.grab_current.return_value = object()
+                elif case == "old-close-after-reopen":
+                    env["teach_round_comparison_window"] = object()
+                elif case == "focus-query-error":
+                    root.focus_displayof.side_effect = tcl_error
+
+                exec(code, env)
+                self.assertEqual(env["close_teach_round_comparison"](comparison), "break")
+                self.assertIs(env["pending_teach_outcome"], outcome)
+                self.assertIs(job["baseline"], baseline)
+                if case == "current":
+                    self.assertEqual(events, ["focus opener", "close comparison"])
+                    opener.focus_set.assert_called_once_with()
+                elif case == "old-close-after-reopen":
+                    self.assertEqual(events, [])
+                    self.assertFalse(job["cancel"].is_set())
+                    opener.focus_set.assert_not_called()
+                else:
+                    self.assertEqual(events, ["close comparison"])
+                    opener.focus_set.assert_not_called()
+
+    # OpenAI-Codex_SourceCode01
+    def test_teach_review_dialogs_use_bounded_layout_and_reachable_close(self):
+        module = ast.parse(inspect.getsource(scope_module.main))
+        callbacks = {node.name: node for node in ast.walk(module) if isinstance(node, ast.FunctionDef)}
+        for name, size, close_callback in (
+            ("compare_pending_teach_round", (1180, 760), "close_teach_round_comparison"),
+            ("show_teach_supplement_review", (940, 650), "close_teach_round_dialog"),
+            ("show_learning_comparison", (760, 560), "close_comparison_window"),
+        ):
+            with self.subTest(dialog=name):
+                function = callbacks[name]
+                source = ast.unparse(function)
+                self.assertIn("review_layout.configure_review_dialog(root, ", source)
+                self.assertIn(str(size), source)
+                self.assertIn("linux_api=linux_api", source)
+                self.assertIn("review_layout.bind_review_actions", source)
+                self.assertIn("'<Escape>'", source)
+                self.assertIn("'WM_DELETE_WINDOW'", source)
+                self.assertIn(close_callback, source)
+                self.assertIn("focus_set()", source)
+
+        comparison = callbacks["compare_pending_teach_round"]
+        comparison_source = ast.unparse(comparison)
+        self.assertIn("'opener': teach_round_comparison_button", comparison_source)
+        self.assertIn("command=lambda owner=window: close_teach_round_comparison(owner)", comparison_source)
+        self.assertIn("window.bind('<Escape>', lambda _event, owner=window: close_teach_round_comparison(owner))",
+                      comparison_source)
+        self.assertIn("window.protocol('WM_DELETE_WINDOW', lambda owner=window: close_teach_round_comparison(owner))",
+                      comparison_source)
+        strategy_hook = next(node for node in ast.walk(comparison)
+                             if isinstance(node, ast.FunctionDef) and node.name == "prioritize_strategy")
+        hook = ast.unparse(strategy_hook)
+        self.assertIn("configure(displaycolumns=order)", hook)
+        self.assertIn("tree.xview_moveto(0)", hook)
+        self.assertIn("timing_choice.bind('<<ComboboxSelected>>', prioritize_strategy", ast.unparse(comparison))
+        for name in ("compare_pending_teach_round", "show_teach_supplement_review"):
+            source = ast.unparse(callbacks[name])
+            self.assertIn("xscrollcommand=horizontal.set", source)
+            self.assertIn("yscrollcommand=vertical.set", source)
+
+    def test_notice_withdrawal_keeps_drafts_until_a_current_withdrawal_succeeds(self):
+        module = ast.parse(inspect.getsource(scope_module.main))
+        callback = next(node for node in ast.walk(module)
+                        if isinstance(node, ast.FunctionDef) and node.name == "revoke_notice_acceptance")
+        code = compile(ast.Module(body=[callback], type_ignores=[]), "<notice withdrawal callback>", "exec")
+        for scenario in ("cancel", "truthy", "stale prompt", "workspace cancel", "stale workspace",
+                         "storage failed", "success"):
+            with self.subTest(scenario=scenario):
+                calls = []
+                draft = "unsaved synthetic draft"
+                workspace = Mock()
+                workspace.draft_text = draft
+                root = SimpleNamespace(winfo_exists=lambda: 1)
+                notice_path = object()
+                namespace = {
+                    "frame_search_page_revision": 4,
+                    "frame_search_shutdown": False,
+                    "linux_storage_disabled": False,
+                    "root": root,
+                    "tk": SimpleNamespace(TclError=RuntimeError),
+                    "workspace_panel": workspace,
+                    "notice_path": notice_path,
+                }
+
+                def confirm_notice(*_args, **_kwargs):
+                    calls.append("notice")
+                    if scenario == "stale prompt":
+                        namespace["frame_search_page_revision"] += 1
+                    return {"cancel": False, "truthy": 1}.get(scenario, True)
+
+                def confirm_workspace():
+                    calls.append("workspace")
+                    if scenario == "stale workspace":
+                        namespace["frame_search_page_revision"] += 1
+                    return scenario != "workspace cancel"
+
+                def invalidate(_path):
+                    calls.append("disk")
+                    self.assertEqual(workspace.draft_text, draft)
+                    return scenario != "storage failed"
+
+                workspace.confirm_pending_close.side_effect = confirm_workspace
+                namespace.update(
+                    messagebox=SimpleNamespace(askyesno=Mock(side_effect=confirm_notice), showerror=Mock()),
+                    invalidate_notice_decision=Mock(side_effect=invalidate),
+                    close_app=Mock(side_effect=lambda **_kwargs: calls.append("close")),
+                )
+                exec(code, namespace)
+                namespace["revoke_notice_acceptance"]()
+                self.assertEqual(namespace["messagebox"].askyesno.call_args.kwargs,
+                                 {"parent": root, "default": "no"})
+                workspace.confirm_pending_changes.assert_not_called()
+                self.assertEqual(workspace.draft_text, draft)
+                if scenario in ("cancel", "truthy", "stale prompt"):
+                    self.assertEqual(calls, ["notice"])
+                    workspace.confirm_pending_close.assert_not_called()
+                elif scenario in ("workspace cancel", "stale workspace"):
+                    self.assertEqual(calls, ["notice", "workspace"])
+                else:
+                    expected = ["notice", "workspace", "disk"]
+                    if scenario == "success":
+                        expected.append("close")
+                    self.assertEqual(calls, expected)
+                if scenario == "success":
+                    namespace["invalidate_notice_decision"].assert_called_once_with(notice_path)
+                    namespace["close_app"].assert_called_once_with(skip_unsaved=True)
+                else:
+                    namespace["close_app"].assert_not_called()
+                if scenario == "storage failed":
+                    namespace["invalidate_notice_decision"].assert_called_once_with(notice_path)
+                    namespace["messagebox"].showerror.assert_called_once()
+                else:
+                    namespace["messagebox"].showerror.assert_not_called()
+                if scenario not in ("storage failed", "success"):
+                    namespace["invalidate_notice_decision"].assert_not_called()
 
     def test_ai_request_review_callbacks_fail_closed_and_send_once(self):
         # Exercise the real callback with an in-memory scheduler and transport.

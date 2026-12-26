@@ -330,13 +330,13 @@ class LearningDatabaseEditor:
         dialog.transient(self.owner._parent())
         dialog.columnconfigure(1, weight=1)
         self.owner.ttk.Label(dialog, text="Label").grid(row=0, column=0, sticky="w", padx=8, pady=5)
-        label = self.owner.ttk.Entry(dialog, name="row_label", width=32)
+        label_text = self.owner.tk.StringVar(value=row.label if row else "")
+        label = self.owner.ttk.Entry(dialog, name="row_label", width=32, textvariable=label_text)
         label.grid(row=0, column=1, sticky="ew", padx=8, pady=5)
-        label.insert(0, row.label if row else "")
         self.owner.ttk.Label(dialog, text="Type / category").grid(row=1, column=0, sticky="w", padx=8, pady=5)
-        kind = self.owner.ttk.Entry(dialog, name="row_kind", width=32)
+        kind_text = self.owner.tk.StringVar(value=row.kind if row else "")
+        kind = self.owner.ttk.Entry(dialog, name="row_kind", width=32, textvariable=kind_text)
         kind.grid(row=1, column=1, sticky="ew", padx=8, pady=5)
-        kind.insert(0, row.kind if row else "")
         self.owner.ttk.Label(
             dialog, text="Data (JSON) · structured learning values",
         ).grid(row=2, column=0, sticky="nw", padx=8, pady=5)
@@ -375,6 +375,43 @@ class LearningDatabaseEditor:
             return label.get(), kind.get(), payload.get("1.0", "end-1c")
 
         initial = fields()
+        initial_payload_end = payload.index("end-1c")
+        payload.edit_modified(False)
+        dirty_status = self.owner.ttk.Label(dialog, name="row_dirty_status", text="")
+        dirty_status.grid(row=6, column=0, columnspan=3, sticky="w", padx=8, pady=(0, 4))
+        dirty_check = None
+        dirty = False
+
+        # OpenAI-Codex_SourceCode04: coalesce edits before reading a potentially large payload.
+        def render_dirty(code):
+            dirty_status.configure(text=_workspace_label("Unsaved row changes", code) if dirty else "")
+
+        dirty_status._shadowplayer_refresh_choice_labels = render_dirty
+
+        def refresh_dirty():
+            nonlocal dirty_check, dirty
+            dirty_check = None
+            if self._row_dialog is not dialog:
+                return
+            changed = ((label.get(), kind.get()) != initial[:2]
+                       or payload.index("end-1c") != initial_payload_end
+                       or payload.get("1.0", "end-1c") != initial[2])
+            if changed != dirty:
+                dirty = changed
+                render_dirty(language.current())
+
+        def schedule_dirty_check(*_args):
+            nonlocal dirty_check
+            if self._row_dialog is not dialog:
+                return
+            if dirty_check is not None:
+                dialog.after_cancel(dirty_check)
+            dirty_check = dialog.after(150, refresh_dirty)
+
+        def on_payload_modified(_event):
+            if payload.edit_modified():
+                payload.edit_modified(False)
+                schedule_dirty_check()
 
         def confirm_close():
             nonlocal saving_or_confirming
@@ -509,7 +546,15 @@ class LearningDatabaseEditor:
             return "break"
 
         def on_destroy(event):
-            if event.widget is dialog and self._row_dialog is dialog:
+            nonlocal dirty_check
+            if event.widget is not dialog:
+                return
+            if dirty_check is not None:
+                dialog.after_cancel(dirty_check)
+                dirty_check = None
+            label_text.trace_remove("write", label_trace)
+            kind_text.trace_remove("write", kind_trace)
+            if self._row_dialog is dialog:
                 self._row_dialog = None
                 self._row_close_guard = None
                 self._row_draft_fields = None
@@ -522,6 +567,9 @@ class LearningDatabaseEditor:
         self._row_dialog = dialog
         self._row_close_guard = confirm_close
         self._row_draft_fields = fields
+        label_trace = label_text.trace_add("write", schedule_dirty_check)
+        kind_trace = kind_text.trace_add("write", schedule_dirty_check)
+        payload.bind("<<Modified>>", on_payload_modified, add="+")
         dialog.protocol("WM_DELETE_WINDOW", self.request_close_row_form)
         dialog.bind("<Escape>", on_escape)
         dialog.bind("<Destroy>", on_destroy, add="+")

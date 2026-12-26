@@ -187,6 +187,26 @@ class MultiVisualBundle:
         return self.play_style.sample_count if self.play_style is not None else 0
 
 
+@dataclass(frozen=True, slots=True)
+class LearningProjectReviewEntry:
+    """Integrity metadata for one validated, fixed ZIP member."""
+
+    name: str
+    size_bytes: int
+    sha256: str
+
+
+@dataclass(frozen=True, slots=True)
+class LearningProjectReview:
+    """Reviewed archive metadata paired with the usual loaded learning project."""
+
+    project: PlayStyle | LearningPackage | LearningBundle | MultiVisualBundle
+    version: int
+    size_bytes: int
+    sha256: str
+    entries: tuple[LearningProjectReviewEntry, ...]
+
+
 def _python_version(value=None):
     if value is None:
         value = ".".join(str(part) for part in sys.version_info[:3])
@@ -1395,11 +1415,31 @@ def load_learning_project_bytes(data: bytes) -> PlayStyle | LearningPackage | Le
     return _load_learning_project_bytes(data)
 
 
+def _read_learning_project_file(path: str | Path) -> bytes:
+    with Path(path).open("rb") as stream:
+        return stream.read(LEARNING_BUNDLE_LIMIT + 1)
+
+
 def load_learning_project(path: str | Path) -> PlayStyle | LearningPackage | LearningBundle | MultiVisualBundle:
     """Read a project archive once, then route strictly by ZIP magic and manifest version."""
-    with Path(path).open("rb") as stream:
-        data = stream.read(LEARNING_BUNDLE_LIMIT + 1)
-    return load_learning_project_bytes(data)
+    return load_learning_project_bytes(_read_learning_project_file(path))
+
+
+def load_learning_project_review(path: str | Path) -> LearningProjectReview:
+    """Load an archive and summarize the same validated bytes without retaining their payload."""
+    # OpenAI-Codex_SourceCode05: report the outer archive, including for wrapped v8 projects.
+    data = _read_learning_project_file(path)
+    project = load_learning_project_bytes(data)
+    contents = _read_archive(data, limit=LEARNING_BUNDLE_LIMIT)
+    version = json.loads(contents[0].decode("ascii"))["version"]
+    entries = tuple(
+        LearningProjectReviewEntry(name, len(content), hashlib.sha256(content).hexdigest())
+        for name, content in zip(FILES, contents, strict=True)
+    )
+    return LearningProjectReview(
+        project=project, version=version, size_bytes=len(data),
+        sha256=hashlib.sha256(data).hexdigest(), entries=entries,
+    )
 
 
 def load_learning_bundle(path: str | Path) -> LearningBundle:

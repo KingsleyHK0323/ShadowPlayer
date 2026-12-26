@@ -7,7 +7,9 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
-from dataclasses import replace
+from contextlib import contextmanager
+from dataclasses import FrozenInstanceError, replace
+from types import SimpleNamespace
 from unittest.mock import patch
 from zipfile import ZipFile, ZipInfo
 
@@ -34,6 +36,69 @@ class PackageTests(unittest.TestCase):
             archive.writestr("manifest.json", package._manifest(
                 payload if version_ok else b"changed", len(rows)))
             archive.writestr("samples.json", payload)
+
+    # OpenAI-Codex_SourceCode05
+    def _assert_project_review(self, version, expected_project):
+        data = self.path.read_bytes()
+        review = package.load_learning_project_review(self.path)
+        self.assertIs(type(review.project), type(expected_project))
+        self.assertEqual(review.project.sample_count, expected_project.sample_count)
+        self.assertEqual(review.version, version)
+        self.assertEqual(review.size_bytes, len(data))
+        self.assertEqual(review.sha256, hashlib.sha256(data).hexdigest())
+        self.assertIs(type(review.entries), tuple)
+        with ZipFile(io.BytesIO(data)) as archive:
+            self.assertEqual(archive.namelist(), ["manifest.json", "samples.json"])
+            expected_entries = []
+            for name in archive.namelist():
+                content = archive.read(name)
+                expected_entries.append((name, len(content), hashlib.sha256(content).hexdigest()))
+        self.assertEqual(
+            [(entry.name, entry.size_bytes, entry.sha256) for entry in review.entries],
+            expected_entries,
+        )
+        self.assertEqual(self.path.read_bytes(), data)
+        return review
+
+    def test_project_review_reads_one_bounded_file_and_uses_the_validated_snapshot(self):
+        package.save_package(self.policy, self.path)
+        original_open = Path.open
+        observed_reads = []
+
+        @contextmanager
+        def tracked_open(path, mode):
+            with original_open(path, mode) as stream:
+                def read(size):
+                    data = stream.read(size)
+                    observed_reads.append((size, data))
+                    return data
+
+                yield SimpleNamespace(read=read)
+
+        with (
+            patch.object(Path, "open", autospec=True, side_effect=tracked_open) as opened,
+            patch.object(package, "load_learning_project_bytes",
+                         wraps=package.load_learning_project_bytes) as validate,
+            patch.object(package, "_read_archive", wraps=package._read_archive) as read_members,
+        ):
+            review = package.load_learning_project_review(self.path)
+
+        opened.assert_called_once_with(self.path, "rb")
+        self.assertEqual(len(observed_reads), 1)
+        limit, data = observed_reads[0]
+        self.assertEqual(limit, package.LEARNING_BUNDLE_LIMIT + 1)
+        validate.assert_called_once()
+        self.assertIs(validate.call_args.args[0], data)
+        self.assertIs(read_members.call_args.args[0], data)
+        self.assertEqual(review.sha256, hashlib.sha256(data).hexdigest())
+        self.assertEqual(review.project.trained_samples(), self.policy.trained_samples())
+        self.assertFalse(hasattr(review, "data"))
+        self.assertFalse(hasattr(review, "path"))
+        self.assertFalse(hasattr(review.entries[0], "content_preview"))
+        with self.assertRaises(FrozenInstanceError):
+            review.version = 8
+        with self.assertRaises(FrozenInstanceError):
+            review.entries[0].name = "unexpected"
 
     def test_round_trip_only_frozen_examples(self):
         self.policy.record(978001, 12, 4, 0)
@@ -406,6 +471,9 @@ class PackageTests(unittest.TestCase):
                 self.assertIsInstance(routed, package.PlayStyle)
                 self.assertEqual(routed.trained_samples(), policy.trained_samples())
                 self.assertEqual(restored.teach_quality, policy_quality)
+                reviewed = self._assert_project_review(version, routed)
+                self.assertEqual(reviewed.project.trained_samples(), policy.trained_samples())
+                self.assertEqual(reviewed.project.teach_quality, policy_quality)
                 self.path.unlink()
 
     def test_v4_preview_round_trip_rebuilds_model_and_evaluation(self):
@@ -455,6 +523,8 @@ class PackageTests(unittest.TestCase):
                 routed = package.load_learning_project(self.path)
                 self.assertIsInstance(routed, package.PlayStyle)
                 self.assertEqual(routed.trained_samples(), before_rows)
+                reviewed = self._assert_project_review(package.PACKAGE_V4, routed)
+                self.assertEqual(reviewed.project.trained_samples(), before_rows)
                 with ZipFile(self.path) as archive:
                     self.assertEqual(
                         json.loads(archive.read("manifest.json"))["evaluation"],
@@ -672,6 +742,9 @@ class PackageTests(unittest.TestCase):
         routed = package.load_learning_project(self.path)
         self.assertIsInstance(loaded, package.LearningPackage)
         self.assertIsInstance(routed, package.LearningPackage)
+        reviewed = self._assert_project_review(package.PACKAGE_V5, routed)
+        self.assertEqual(reviewed.project.trained_samples(), policy.trained_samples())
+        self.assertEqual(reviewed.project.sample_sources, sources)
         self.assertEqual(loaded.teach_quality, quality)
         self.assertEqual(loaded.sample_sources, sources)
         self.assertEqual(loaded.temporal_indices, tuple(range(len(rows))))
@@ -805,6 +878,8 @@ class PackageTests(unittest.TestCase):
         self.assertEqual(opened, [self.path])
         self.assertIsInstance(routed, package.LearningBundle)
         self.assertEqual(routed.visual_examples, examples)
+        reviewed = self._assert_project_review(package.PACKAGE_V6, routed)
+        self.assertEqual(reviewed.project.visual_examples, examples)
         routed_from_bytes = package.load_learning_project_bytes(preview.data)
         self.assertIsInstance(routed_from_bytes, package.LearningBundle)
         self.assertEqual(routed_from_bytes.visual_examples, examples)
@@ -1124,6 +1199,8 @@ class PackageTests(unittest.TestCase):
         loaded_from_path = package.load_learning_project(self.path)
         self.assertIsInstance(loaded_from_path, package.MultiVisualBundle)
         self.assertEqual(loaded_from_path.visual_projects, expected_projects)
+        reviewed = self._assert_project_review(package.PACKAGE_V7, loaded_from_path)
+        self.assertEqual(reviewed.project.visual_projects, expected_projects)
         with self.assertRaises(ValueError):
             package.load_learning_bundle(self.path)
         with self.assertRaises(FileExistsError):
@@ -1364,7 +1441,13 @@ class PackageTests(unittest.TestCase):
                 self.path.write_bytes(data)
                 with self.assertRaises(ValueError):
                     package.load_learning_project(self.path)
+                with self.assertRaises(ValueError):
+                    package.load_learning_project_review(self.path)
 
+    def test_project_review_rejects_an_oversized_archive(self):
+        self.path.write_bytes(b"PK\x03\x04" + b"\x00" * package.LEARNING_BUNDLE_LIMIT)
+        with self.assertRaisesRegex(ValueError, "too large"):
+            package.load_learning_project_review(self.path)
 
     def test_v8_review_provenance_round_trip_and_legacy_bytes(self):
         from shadowplayer_worker.learning.learning_review import examples_from_rows
@@ -1401,6 +1484,11 @@ class PackageTests(unittest.TestCase):
         ).data)
         package.save_package_preview(plan, self.path)
         self.assertEqual(self.path.read_bytes(), plan.data)
+        reviewed = self._assert_project_review(package.PACKAGE_V8, loaded)
+        self.assertEqual(reviewed.project.review_base_version, 5)
+        self.assertEqual(reviewed.project.review_provenance, loaded.review_provenance)
+        self.assertEqual(reviewed.sha256, plan.sha256)
+        self.assertNotEqual(reviewed.sha256, base.sha256)
         with self.assertRaises(FileExistsError):
             package.save_package_preview(plan, self.path)
         with self.assertRaises(ValueError):
@@ -1464,6 +1552,10 @@ class PackageTests(unittest.TestCase):
                 else:
                     self.assertEqual(loaded.visual_projects, original.visual_projects)
                 self.assertIsNone(original.review_provenance)
+                self.path.write_bytes(plan.data)
+                reviewed = self._assert_project_review(package.PACKAGE_V8, loaded)
+                self.assertEqual(reviewed.project.review_base_version, version)
+                self.assertEqual(reviewed.sha256, plan.sha256)
 
     def test_v8_rejects_misaligned_or_modified_review_and_noncanonical_archives(self):
         from shadowplayer_worker.learning.learning_review import examples_from_rows
@@ -1514,3 +1606,4 @@ if __name__ == "__main__":
 
 # Signature: OpenAI-Codex_beta_package
 # Layout: OpenAI-Codex_layout_architect
+# Signature: OpenAI-Codex_SourceCode05

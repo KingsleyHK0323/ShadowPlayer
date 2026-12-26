@@ -109,8 +109,12 @@ def _failure_details(kind, frames):
     }
     source, line = "inputs_harness", 1
     while frames is not None:
-        candidate = sources.get(frames.tb_frame.f_globals.get("__name__"))
-        if candidate is not None:
+        frame = frames.tb_frame
+        candidate = sources.get(frame.f_globals.get("__name__"))
+        # OpenAI-Codex_SourceCode03: keep the assertion's call site in the safe diagnostic.
+        if candidate is not None and not (
+            kind is AssertionError and frame.f_code is _require.__code__
+        ):
             source, line = candidate, frames.tb_lineno
         frames = frames.tb_next
     error_kind = error_kinds.get(kind, "unexpected_error")

@@ -380,6 +380,67 @@ def verify_row_draft_close(
     )
 
 
+# OpenAI-Codex_SourceCode04
+def verify_sqlite_pending_app_close(root, panel, database_panel, dialogs, unchanged) -> None:
+    """Check the real row indicator and leave the approved draft open until actual close."""
+    require(
+        all(not panel._is_dirty(state) for state in panel.documents.values())
+        and all(editor._row_dialog is None for editor in panel.database_panels.values()),
+        "sqlite_pending_close_fixture_not_clean",
+    )
+    document = database_panel.document
+    row = document.rows[0]
+    database_panel.tree.selection_set(str(row.id))
+    dialog, entries, payload = open_row_form(root, database_panel, "Edit row…")
+    indicator = dialog.children.get("row_dirty_status")
+    require(indicator is not None and indicator.winfo_class() == "TLabel"
+            and str(indicator.cget("text")) == "",
+            "sqlite_dirty_indicator_not_empty_at_open")
+    original = row_form_values(dialog, entries, payload)
+    require(original == (row.label, row.kind, row.payload), "sqlite_dirty_fixture_row_mismatch")
+
+    def shows_unsaved_row() -> bool:
+        return (
+            indicator.winfo_viewable() == 1
+            and str(indicator.cget("text")) == "Unsaved row changes"
+            and indicator.winfo_width() > 1 and indicator.winfo_height() > 1
+            and 0 <= indicator.winfo_x()
+            and indicator.winfo_x() + indicator.winfo_width() <= dialog.winfo_width()
+            and 0 <= indicator.winfo_y()
+            and indicator.winfo_y() + indicator.winfo_height() <= dialog.winfo_height()
+        )
+
+    fill_row_form(dialog, entries, payload, "Synthetic draft", "draft", '{"temporary":true}')
+    wait_until(root, shows_unsaved_row, "sqlite_dirty_indicator_not_visible_after_edit")
+    fill_row_form(dialog, entries, payload, *original)
+    wait_until(root, lambda: str(indicator.cget("text")) == "",
+               "sqlite_dirty_indicator_not_cleared_after_restore")
+    require(row_form_values(dialog, entries, payload) == original, "sqlite_dirty_restore_changed_fields")
+
+    draft = (row.label, row.kind, '{"pending_close":true}')
+    fill_row_form(dialog, entries, payload, *draft)
+    wait_until(root, shows_unsaved_row, "sqlite_dirty_indicator_not_visible_after_reedit")
+    dialogs.expect_confirmation("Discard unsaved row changes?", True, default="no")
+    require(panel.confirm_pending_close() is True, "sqlite_pending_close_not_approved")
+    require(not dialogs.confirmations and not dialogs.unsaved_answers,
+            "sqlite_pending_close_confirmation_not_consumed")
+    require(
+        root.winfo_exists() and database_panel._row_dialog is dialog
+        and row_form_values(dialog, entries, payload) == draft and shows_unsaved_row()
+        and database_panel.document is document and unchanged(),
+        "sqlite_pending_close_changed_draft_disk_or_steps",
+    )
+
+    # The earlier approval was only for application close. Form Cancel must ask again.
+    dialogs.expect_confirmation("Discard unsaved row changes?", True, default="no")
+    request_row_form_close(root, dialog, payload, "cancel")
+    require(
+        not dialogs.confirmations and not dialog.winfo_exists()
+        and database_panel._row_dialog is None and unchanged(),
+        "sqlite_pending_close_form_cancel_changed_disk_or_steps",
+    )
+
+
 def rows_in_steps_view(view) -> tuple[tuple, ...]:
     return tuple(
         view.tree.item(iid, "values")
@@ -1166,6 +1227,15 @@ def run_hosted_ui_acceptance(runner_temp: str) -> None:
             and reopened_database.document.rows[-1].label == "Imported record 101"
             and reopened_database.document.rows[-1].payload == '{"value":100}',
             "reconnected_sqlite_contents_not_restored",
+        )
+        files_before_pending_close = {
+            path: path.read_bytes() for path in (database_path, file_a, file_json, file_b)
+        }
+        verify_sqlite_pending_app_close(
+            root, panel, reopened_database, dialogs,
+            unchanged=lambda: panel.step_history is None and all(
+                path.read_bytes() == saved for path, saved in files_before_pending_close.items()
+            ),
         )
         click(find_button(reopened_database.frame, "Close tab", stage="sqlite_reconnected_close_tab"), root,
               "sqlite_reconnected_close_tab_button_unreachable")

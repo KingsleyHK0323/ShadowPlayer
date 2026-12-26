@@ -31,3 +31,13 @@ The cited [GitHub-hosted Windows run](https://github.com/KingsleyHK0323/ShadowPl
 [Source and learning-format notes](https://github.com/KingsleyHK0323/ShadowPlayer/blob/4033c7154dd16fd87466d5c55c47f6f58aa04b8a/README.md) · [Snapshot release tag](https://github.com/KingsleyHK0323/ShadowPlayer/releases/tag/Snapshot-v1.0.1)
 
 <!-- OpenAI-Codex_SourceCode03Guide -->
+
+## Unreleased — Snapshot Version 1.0.2
+
+The instructions above apply to the published Windows x64 Snapshot v1.0.1. The following describes the 1.0.2 candidate.
+
+- Use **Load local learning ZIP…** to review a supported ShadowPlayer ZIP in format v1–v8. The candidate validates one bounded read of the archive. The planned review shows the package information and, under **Show SHA-256 details**, the archive and member sizes and hashes from the same bytes as the project to be loaded. A checksum identifies those bytes.
+- **Cancel** is the default. Press Esc or choose **Cancel** to keep current examples and models. Loading does not restore capture, teaching, AI or input permissions, or change the selected imitation strategy. A learning ZIP does not replace a backup of your JSON, JSONL and SQLite workspace files.
+- Save workspace edits separately. If a notice withdrawal cannot be saved, the app stays open with unsaved text and SQLite row drafts. In a narrow supplementary Teach review or human holdout comparison, use Tab to move between controls and Esc to close the review without applying changes.
+
+<!-- OpenAI-Codex_SourceCode04 -->

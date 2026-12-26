@@ -14,6 +14,7 @@ clickability.
 
 Signature: OpenAI-Codex_qa_teach_flow
 Signature: OpenAI-Codex_SourceCode01
+Signature: OpenAI-Codex_SourceCode03
 """
 
 from __future__ import annotations
@@ -598,7 +599,10 @@ def _safe_child_path(parent: Path, candidate: Path) -> bool:
         return False
 
 
-def _run_ui(runner_temp: Path, source_root: Path, *, linux=False) -> int:
+def _run_ui(runner_temp: Path, source_root: Path, *, linux=False, review_fixture=None, review_deadline=None):
+    if review_fixture is not None:
+        _check(review_deadline is not None and time.monotonic() < review_deadline,
+               "TEACH_REVIEW", "NO_REMAINING_HOSTED_BUDGET")
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     source_python = source_root / "src" / "python"
     entry = source_python / "shadowplayer_worker" / "app" / "scope_preview.py"
@@ -637,6 +641,7 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False) -> int:
         "desktop_shells": {},
         "input_sessions": [],
         "pointer_bridge_native_attempts": 0,
+        "pointer_session_attempts": 0,
         "capture_requests": 0,
         "save_dialog_calls": 0,
         "load_dialog_calls": 0,
@@ -644,6 +649,7 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False) -> int:
         "export_preview_seen": False,
         "export_rows": None,
         "export_sha256": None,
+        "export_bytes": None,
         "archive_model": None,
         "model_before_restart": None,
         "rows_before_restart": None,
@@ -660,6 +666,8 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False) -> int:
         "linux_scroll_verified": False,
         "onboarding_started": None,
         "first_imitation_ms": None,
+        "review_case": 0,
+        "review_start_confirmations": 0,
     }
 
     class _SyntheticClock:
@@ -674,7 +682,7 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False) -> int:
 
     class _KeyboardOnlySession:
         def __init__(self):
-            self.enabled_sources = {"Keyboard"}
+            self.enabled_sources = {input_devices.SOURCE_KEYBOARD}
             self.unavailable_sources = frozenset()
             self.active = False
             self.last_control_values = ()
@@ -690,21 +698,33 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False) -> int:
 
         @property
         def keyboard_enabled(self) -> bool:
-            return "Keyboard" in self.enabled_sources
+            return input_devices.SOURCE_KEYBOARD in self.enabled_sources
 
         def poll(self, *, focused, canvas_handle, paddle_x, canvas_width):
             self.poll_count += 1
             if focused is not True:
                 raise RuntimeError("Synthetic input was polled without canvas focus")
+            _check(self.enabled_sources == {input_devices.SOURCE_KEYBOARD},
+                   "ISOLATION", "NON_KEYBOARD_SESSION_POLL")
             return None
 
         def stop(self):
             self.active = False
 
         def configure(self, selected, bindings):
-            self.enabled_sources = set(selected)
+            _check(set(selected) == {input_devices.SOURCE_KEYBOARD},
+                   "ISOLATION", "NON_KEYBOARD_SESSION_SELECTED")
+            self.enabled_sources = {input_devices.SOURCE_KEYBOARD}
             self.bindings = dict(bindings)
             self.selected_sources_are_unavailable = False
+
+        def _reject_pointer(self, *_args, **_kwargs):
+            state["pointer_session_attempts"] += 1
+            _check(False, "ISOLATION", "KEYBOARD_SESSION_POINTER_CALLBACK_ATTEMPTED")
+
+        cancel_shared_pointer = _reject_pointer
+        record_shared_pointer = _reject_pointer
+        receive_pointer = _reject_pointer
 
     class _SyntheticPointerBridge:
         def __init__(self, *_args, **_kwargs):
@@ -933,15 +953,38 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False) -> int:
 
     @wraps(original_embedded_main)
     def _record_embedded_controller(parent=None, policy=None, **kwargs):
+        if review_fixture is not None and kwargs.get("embedded_mode") == "Teach":
+            on_finished = kwargs.get("supplement_finished")
+            _check(callable(on_finished), "TEACH_REVIEW", "SUPPLEMENT_COMPLETION_CALLBACK_MISSING")
+
+            def record_supplement(outcome):
+                try:
+                    accepted = on_finished(outcome)
+                    _check(accepted is True and "review_outcome" not in state,
+                           "TEACH_REVIEW", "SUPPLEMENT_RESULT_NOT_ACCEPTED_ONCE")
+                except _CheckFailure as failure:
+                    _remember_failure(state, failure)
+                    raise
+                except Exception as error:
+                    failure = _CheckFailure(
+                        "TEACH_REVIEW", "SUPPLEMENT_CALLBACK_EXCEPTION",
+                        _last_traceback_line(error.__traceback__),
+                    )
+                    _remember_failure(state, failure)
+                    raise failure from None
+                state["review_outcome"] = outcome
+                return accepted
+
+            kwargs["supplement_finished"] = record_supplement
         result = original_embedded_main(parent, policy=policy, **kwargs)
         state["controllers"][kwargs.get("embedded_mode")] = result
         return result
 
-    def _report_callback_exception(root, exc_type, exc_value, tb):
-        _remember_failure(
-            state,
-            _CheckFailure("CALLBACK", "TK_CALLBACK_EXCEPTION", _last_traceback_line(tb)),
+    def _report_callback_exception(root, _exc_type, exc_value, tb):
+        failure = exc_value if isinstance(exc_value, _CheckFailure) else _CheckFailure(
+            "CALLBACK", "TK_CALLBACK_EXCEPTION", _last_traceback_line(tb),
         )
+        _remember_failure(state, failure)
         _destroy_after_failure(root)
 
     def _notice_driver(root):
@@ -1188,7 +1231,7 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False) -> int:
         state["imitation_actions"].append(final_left)
 
     # OpenAI-Codex_SourceCode01: Test ownership and uniqueness before waiting for X11 child mapping.
-    def _export_preview_controls(dialog):
+    def _zip_preview_controls(dialog, stage):
         controls = {}
         for label, code in (
             ("Cancel", "PREVIEW_CANCEL"),
@@ -1196,81 +1239,126 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False) -> int:
             ("Show SHA-256 details", "PREVIEW_DETAILS"),
         ):
             matches = _buttons(dialog, label, include_unmapped=True)
-            _check(bool(matches), "EXPORT", code + "_MISSING")
-            _check(len(matches) == 1, "EXPORT", code + "_NOT_UNIQUE")
+            _check(bool(matches), stage, code + "_MISSING")
+            _check(len(matches) == 1, stage, code + "_NOT_UNIQUE")
             controls[code] = matches[0]
         return controls
 
-    def _review_export_dialog(dialog, decision: str, controls):
+    def _archive_hash_rows(archive_bytes):
+        with ZipFile(BytesIO(archive_bytes)) as archive:
+            entry_rows = []
+            for entry in archive.infolist():
+                data = archive.read(entry)
+                entry_rows.append(
+                    f"{entry.filename}: {len(data):,} bytes · SHA-256 {hashlib.sha256(data).hexdigest()}"
+                )
+        return (
+            f"Archive: {len(archive_bytes):,} bytes · SHA-256 {hashlib.sha256(archive_bytes).hexdigest()}",
+            *entry_rows,
+        )
+
+    def _read_reload_zip():
+        _check(_safe_child_path(isolated_root, zip_path) and zip_path.is_file(),
+               "RELOAD", "ZIP_SOURCE_OUTSIDE_RUNNER_TEMP")
+        return zip_path.read_bytes()
+
+    def _review_zip_dialog(dialog, decision: str, controls, stage, *, load_archive=None):
         from verify_shell_common import displayed_text
 
         cancel = controls["PREVIEW_CANCEL"]
         confirm = controls["PREVIEW_CONFIRM"]
         toggle = controls["PREVIEW_DETAILS"]
         _check(all(button.winfo_toplevel() is dialog for button in controls.values()),
-               "EXPORT", "PREVIEW_CONTROL_OWNERSHIP")
+               stage, "PREVIEW_CONTROL_OWNERSHIP")
         for code, button in controls.items():
             _check(button.winfo_exists() == 1 and button.winfo_ismapped() == 1
                    and button.winfo_viewable() == 1 and _reachable_in_root(dialog, button),
-                   "EXPORT", code + "_NOT_REACHABLE")
-            _check(str(button.cget("state")) != "disabled", "EXPORT", code + "_DISABLED")
+                   stage, code + "_NOT_REACHABLE")
+            _check(str(button.cget("state")) != "disabled", stage, code + "_DISABLED")
         _check(str(cancel.cget("default")) == "active"
                and str(confirm.cget("default")) != "active"
                and dialog.focus_lastfor() is cancel and dialog.focus_get() is cancel,
-               "EXPORT", "PREVIEW_CANCEL_NOT_DEFAULT")
+               stage, "PREVIEW_CANCEL_NOT_DEFAULT")
 
         texts = [widget for widget in _widgets(dialog)
                  if isinstance(widget, tk.Text) and widget.winfo_toplevel() is dialog]
         visible = [widget for widget in texts if widget.winfo_viewable()]
         _check(len(texts) == 2 and len(visible) == 1
                and all(str(widget.cget("state")) == "disabled" for widget in texts),
-               "EXPORT", "PREVIEW_DETAILS_NOT_COLLAPSED")
+               stage, "PREVIEW_DETAILS_NOT_COLLAPSED")
         summary = visible[0].get("1.0", "end-1c")
         details = next(widget for widget in texts if widget is not visible[0])
-        _check(summary.startswith(f"Destination: {zip_path.name} (.zip)\n")
-               and "manual_keyboard" in summary
-               and "format: v4" in summary.casefold()
-               and "demonstration row" in summary.casefold(),
-               "EXPORT", "EXPORT_PREVIEW_CONTENT_MISMATCH")
-
-        _check(_safe_child_path(isolated_root, zip_path) and not os.path.lexists(zip_path),
-               "EXPORT", "ZIP_WRITTEN_BEFORE_PREVIEW_DECISION")
+        if load_archive is None:
+            _check(summary.startswith(f"Destination: {zip_path.name} (.zip)\n")
+                   and "manual_keyboard" in summary
+                   and "format: v4" in summary.casefold()
+                   and "demonstration row" in summary.casefold(),
+                   "EXPORT", "EXPORT_PREVIEW_CONTENT_MISMATCH")
+            _check(_safe_child_path(isolated_root, zip_path) and not os.path.lexists(zip_path),
+                   "EXPORT", "ZIP_WRITTEN_BEFORE_PREVIEW_DECISION")
+        else:
+            _check(zip_path.name in summary
+                   and f"PlayStyle: {len(state['export_rows'])} sample(s)." in summary,
+                   "RELOAD", "RELOAD_PREVIEW_CONTENT_MISMATCH")
+            parent_paths = (str(zip_path.parent).casefold(), zip_path.parent.as_posix().casefold())
+            _check(all(parent not in summary.casefold() for parent in parent_paths)
+                   and re.search(r"[/\\]" + re.escape(zip_path.name), summary, re.IGNORECASE) is None
+                   and re.search(r"\bsha[- ]?256\b|[0-9a-f]{64}", summary, re.IGNORECASE) is None,
+                   "RELOAD", "RELOAD_SUMMARY_CONTAINS_PATH_OR_HASH")
+            _check(_read_reload_zip() == load_archive, "RELOAD", "ZIP_CHANGED_BEFORE_RELOAD_DECISION")
         if decision == "cancel":
             cancel.invoke()
             return ()
         if decision == "escape":
             _check(dialog.focus_get() is cancel and str(dialog) in cancel.bindtags()
                    and bool(dialog.bind("<Escape>")),
-                   "EXPORT", "PREVIEW_ESCAPE_BINDING_NOT_REACHABLE")
+                   stage, "PREVIEW_ESCAPE_BINDING_NOT_REACHABLE")
             _key(cancel, "Escape", True)
             return ()
-        _check(decision == "confirm", "EXPORT", "UNEXPECTED_PREVIEW_DECISION")
+        _check(decision == "confirm", stage, "UNEXPECTED_PREVIEW_DECISION")
 
         toggle.invoke()
         dialog.update_idletasks()
         _check(details.winfo_viewable() == 1
                and displayed_text(toggle) == "Hide SHA-256 details",
-               "EXPORT", "PREVIEW_DETAILS_NOT_EXPANDED")
+               stage, "PREVIEW_DETAILS_NOT_EXPANDED")
         hash_rows = tuple(details.get("1.0", "end-1c").splitlines())
         _check(len(hash_rows) > 1 and hash_rows[0].startswith("Archive: ")
                and all(re.fullmatch(r".+: [0-9][0-9,]* bytes · SHA-256 [0-9a-f]{64}", row)
                        for row in hash_rows),
-               "EXPORT", "PREVIEW_HASH_ROWS_INVALID")
-        _check(_safe_child_path(isolated_root, zip_path) and not zip_path.exists(),
-               "EXPORT", "ZIP_WRITTEN_BEFORE_CONFIRMATION")
+               stage, "PREVIEW_HASH_ROWS_INVALID")
+        if load_archive is None:
+            _check(_safe_child_path(isolated_root, zip_path) and not zip_path.exists(),
+                   "EXPORT", "ZIP_WRITTEN_BEFORE_CONFIRMATION")
+        else:
+            expected_hashes = _archive_hash_rows(load_archive)
+            _check(hash_rows[0] == expected_hashes[0] and sorted(hash_rows) == sorted(expected_hashes),
+                   "RELOAD", "RELOAD_PREVIEW_HASHES_DIFFER_FROM_ZIP")
+            _check(_reachable_in_root(dialog, toggle), "RELOAD", "PREVIEW_DETAILS_HIDE_NOT_REACHABLE")
+            toggle.invoke()
+            dialog.update_idletasks()
+            _check(details.winfo_viewable() == 0 and visible[0].winfo_viewable() == 1
+                   and displayed_text(toggle) == "Show SHA-256 details",
+                   "RELOAD", "PREVIEW_DETAILS_NOT_RECOLLAPSED")
+            _check(_read_reload_zip() == load_archive, "RELOAD", "ZIP_CHANGED_BEFORE_RELOAD_CONFIRM")
         _check(dialog.grab_current() is dialog and _reachable_in_root(dialog, confirm),
-               "EXPORT", "PREVIEW_CONFIRM_NOT_REACHABLE")
+               stage, "PREVIEW_CONFIRM_NOT_REACHABLE")
         confirm.invoke()
         return hash_rows
 
-    def _run_export_preview(root, export_button, decision):
+    def _run_zip_preview(root, button, decision, *, load_archive=None):
+        if load_archive is None:
+            stage, title, dialog_counter = "EXPORT", "Review local export", "save_dialog_calls"
+        else:
+            stage, title, dialog_counter = "RELOAD", "Replace local learning data", "load_dialog_calls"
         existing_children = set(root.winfo_children())
-        save_dialogs_before = state["save_dialog_calls"]
+        dialogs_before = state[dialog_counter]
         dismissed = False
         review_deadline = min(state["deadline"], state["overall_deadline"], time.monotonic() + 8.0)
         review_timer = None
         reviewed_hashes = ()
-        wait_code = "EXPORT_PREVIEW_TIMEOUT"
+        preview_timeout = f"{stage}_PREVIEW_TIMEOUT"
+        wait_code = preview_timeout
 
         def retry_review(code):
             nonlocal review_timer, wait_code
@@ -1284,21 +1372,21 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False) -> int:
                 if state["failure"] is not None:
                     _destroy_after_failure(root)
                     return
-                _check(state["active_root"] is root, "EXPORT", "EXPORT_PREVIEW_ROOT_CHANGED")
-                _check(time.monotonic() < review_deadline, "EXPORT", wait_code)
+                _check(state["active_root"] is root, stage, f"{stage}_PREVIEW_ROOT_CHANGED")
+                _check(time.monotonic() < review_deadline, stage, wait_code)
                 previews = [
                     widget for widget in root.winfo_children()
                     if widget not in existing_children and isinstance(widget, tk.Toplevel)
-                    and widget.master is root and widget.title() == "Review local export"
+                    and widget.master is root and widget.title() == title
                     and str(widget.transient()) == str(root)
                 ]
-                _check(len(previews) <= 1, "EXPORT", "EXPORT_PREVIEW_NOT_UNIQUE")
+                _check(len(previews) <= 1, stage, f"{stage}_PREVIEW_NOT_UNIQUE")
                 dialog = previews[0] if previews else None
                 if dialog is None or not dialog.winfo_viewable() or root.grab_current() is not dialog:
-                    retry_review("EXPORT_PREVIEW_TIMEOUT")
+                    retry_review(preview_timeout)
                     return
 
-                controls = _export_preview_controls(dialog)
+                controls = _zip_preview_controls(dialog, stage)
                 for code, button in controls.items():
                     if button.winfo_ismapped() != 1 or button.winfo_viewable() != 1:
                         retry_review(code + "_MAP_TIMEOUT")
@@ -1307,46 +1395,48 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False) -> int:
                     retry_review("PREVIEW_CANCEL_FOCUS_TIMEOUT")
                     return
 
-                reviewed_hashes = _review_export_dialog(dialog, decision, controls)
-                _check(dialog.winfo_exists() == 0, "EXPORT", "EXPORT_PREVIEW_NOT_DISMISSED")
+                reviewed_hashes = _review_zip_dialog(
+                    dialog, decision, controls, stage, load_archive=load_archive,
+                )
+                _check(dialog.winfo_exists() == 0, stage, f"{stage}_PREVIEW_NOT_DISMISSED")
                 dismissed = True
-                state["confirmation_titles"].append("Review local export")
-                if decision == "confirm":
+                state["confirmation_titles"].append(title)
+                if stage == "EXPORT" and decision == "confirm":
                     state["export_preview_seen"] = True
             except _CheckFailure as error:
                 _remember_failure(state, error)
                 _destroy_after_failure(root)
             except Exception as error:
                 _remember_failure(state, _CheckFailure(
-                    "EXPORT", "EXPORT_PREVIEW_DRIVER_EXCEPTION", _last_traceback_line(error.__traceback__),
+                    stage, f"{stage}_PREVIEW_DRIVER_EXCEPTION", _last_traceback_line(error.__traceback__),
                 ))
                 _destroy_after_failure(root)
 
         # Tk services this callback inside the product's own wait_window event loop.
         review_timer = root.after(0, review_when_ready)
         try:
-            export_button.invoke()
+            button.invoke()
         finally:
             if review_timer is not None:
                 try:
                     root.after_cancel(review_timer)
                 except tk.TclError:
                     pass
-        _check(state["failure"] is None, "EXPORT", "EXPORT_CALLBACK_FAILED")
-        _check(state["save_dialog_calls"] == save_dialogs_before + 1,
-               "EXPORT", "SAVE_DIALOG_NOT_USED")
+        _check(state["failure"] is None, stage, f"{stage}_CALLBACK_FAILED")
+        _check(state[dialog_counter] == dialogs_before + 1, stage,
+               "SAVE_DIALOG_NOT_USED" if stage == "EXPORT" else "ZIP_LOAD_DIALOG_NOT_USED")
         _check(dismissed and root.winfo_exists() == 1 and root.grab_current() is None,
-               "EXPORT", "EXPORT_PREVIEW_GRAB_NOT_RELEASED")
+               stage, f"{stage}_PREVIEW_GRAB_NOT_RELEASED")
         return reviewed_hashes
 
-    def _reviewed_numeric_rows(page):
+    def _reviewed_numeric_rows(page, stage="EXPORT"):
         columns = ("sample", "source", "ai_mode", "strategy", "time", "dx", "dy", "action")
         tables = [
             widget for widget in _widgets(page)
             if widget.winfo_class() == "Treeview"
             and tuple(widget.tk.splitlist(widget.cget("columns"))) == columns
         ]
-        _check(len(tables) == 1, "EXPORT", "NUMERIC_REVIEW_TABLE_NOT_UNIQUE")
+        _check(len(tables) == 1, stage, "NUMERIC_REVIEW_TABLE_NOT_UNIQUE")
         table = tables[0]
         return tuple((iid, tuple(table.item(iid, "values"))) for iid in table.get_children(""))
 
@@ -1412,7 +1502,7 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False) -> int:
             export_button = _page_button(
                 root, "Learning data", "Export selected…", "EXPORT", "EXPORT_SELECTED",
             )
-            _run_export_preview(root, export_button, decision)
+            _run_zip_preview(root, export_button, decision)
             _check(not os.path.lexists(zip_path) and set(isolated_root.iterdir()) == existing_outputs,
                    "EXPORT", "CANCELLED_EXPORT_CHANGED_OUTPUT_FILES")
             _check(not state["export_preview_seen"]
@@ -1428,7 +1518,7 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False) -> int:
         export_button = _page_button(
             root, "Learning data", "Export selected…", "EXPORT", "EXPORT_SELECTED",
         )
-        reviewed_hashes = _run_export_preview(root, export_button, "confirm")
+        reviewed_hashes = _run_zip_preview(root, export_button, "confirm")
         _check(state["save_dialog_calls"] == 3
                and state["confirmation_titles"].count("Review local export") == 3,
                "EXPORT", "CANCEL_ESCAPE_CONFIRM_SEQUENCE_INCOMPLETE")
@@ -1447,19 +1537,323 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False) -> int:
         archive_bytes = zip_path.read_bytes()
         _check(bool(archive_bytes), "EXPORT", "LEARNING_ZIP_EMPTY")
         state["export_sha256"] = hashlib.sha256(archive_bytes).hexdigest()
-        with ZipFile(BytesIO(archive_bytes)) as archive:
-            written_hashes = {
-                f"{entry.filename}: {entry.file_size:,} bytes · SHA-256 "
-                f"{hashlib.sha256(archive.read(entry)).hexdigest()}"
-                for entry in archive.infolist()
-            }
-        written_hashes.add(
-            f"Archive: {len(archive_bytes):,} bytes · SHA-256 {state['export_sha256']}"
-        )
-        _check(len(reviewed_hashes) == len(written_hashes) and set(reviewed_hashes) == written_hashes,
+        _check(sorted(reviewed_hashes) == sorted(_archive_hash_rows(archive_bytes)),
                "EXPORT", "WRITTEN_ZIP_HASHES_DIFFER_FROM_REVIEW")
         state["archive_model"] = package_model
         state["export_rows"] = package_rows
+        state["export_bytes"] = archive_bytes
+
+    # OpenAI-Codex_SourceCode01
+    review_cases = ((720, 540, 2.0), (1024, 600, 1.25))
+
+    def _review_window(owner, title):
+        matches = [item for item in owner.winfo_children()
+                   if isinstance(item, tk.Toplevel) and item.master is owner
+                   and item.title() == title and str(item.transient()) == str(owner)]
+        _check(len(matches) == 1, "TEACH_REVIEW", "OWNED_DIALOG_NOT_UNIQUE")
+        return matches[0]
+
+    def _review_widget(dialog, name, kind):
+        matches = [item for item in _widgets(dialog) if item.winfo_toplevel() is dialog
+                   and item.winfo_name() == name and item.winfo_class() == kind]
+        _check(len(matches) == 1, "TEACH_REVIEW", "OWNED_CONTROL_NOT_UNIQUE")
+        return matches[0]
+
+    def _review_rows(tree):
+        return tuple((iid, tuple(tree.item(iid, "values"))) for iid in tree.get_children(""))
+
+    def _fit_review_window(dialog, width, height):
+        max_width, max_height = dialog.maxsize()
+        target = (min(width, max_width), min(height, max_height))
+        _check(target[0] >= 420 and target[1] >= 360,
+               "TEACH_REVIEW", "WORK_AREA_TOO_SMALL")
+        dialog.geometry(f"{target[0]}x{target[1]}")
+        deadline = min(state["deadline"], state["overall_deadline"], time.monotonic() + 3)
+        while time.monotonic() < deadline:
+            dialog.update()
+            if (dialog.winfo_viewable() == 1 and dialog.winfo_ismapped() == 1
+                    and (dialog.winfo_width(), dialog.winfo_height()) == target):
+                dialog.update_idletasks()
+                return
+        _check(False, "TEACH_REVIEW", "DIALOG_CLIENT_SIZE_MISMATCH")
+
+    def _tab_in_review(dialog, target):
+        deadline = min(state["deadline"], state["overall_deadline"], time.monotonic() + 3)
+        seen = set()
+        previous = dialog.focus_get()
+        while time.monotonic() < deadline:
+            _check(previous is not None and previous.winfo_toplevel() is dialog,
+                   "TEACH_REVIEW", "TAB_FOCUS_LEFT_DIALOG")
+            previous.event_generate("<KeyPress-Tab>", when="tail")
+            dialog.update()
+            current = dialog.focus_get()
+            _check(current is not None and current is not previous
+                   and current.winfo_toplevel() is dialog and current.winfo_viewable() == 1,
+                   "TEACH_REVIEW", "TAB_FOCUS_DID_NOT_MOVE")
+            if current is target:
+                return
+            _check(current not in seen, "TEACH_REVIEW", "TAB_TARGET_NOT_REACHED")
+            seen.add(current)
+            previous = current
+        _check(False, "TEACH_REVIEW", "TAB_TARGET_TIMEOUT")
+
+    def _review_scroll(tree, axis):
+        bars = [item for item in tree.master.winfo_children() if item.winfo_class() == "TScrollbar"
+                and str(item.cget("orient")) == ("horizontal" if axis == "x" else "vertical")]
+        _check(len(bars) == 1 and _reachable_in_root(tree.winfo_toplevel(), bars[0]),
+               "TEACH_REVIEW", "SCROLLBAR_NOT_REACHABLE")
+        view = tree.xview if axis == "x" else tree.yview
+        before = view()[0]
+        bars[0].tk.call(str(bars[0].cget("command")), "scroll", 2, "units")
+        tree.update_idletasks()
+        _check(view()[0] > before and abs(float(bars[0].get()[0]) - view()[0]) < 1e-6,
+               "TEACH_REVIEW", "SCROLLBAR_DID_NOT_MOVE_TABLE")
+
+    def _check_review_model():
+        teach = state["controllers"]["Teach"]
+        imitate = state["controllers"]["Imitation"]
+        policy = state["review_policy"]
+        _check(teach.policy is policy and imitate.policy is policy and policy.ready is True
+               and scope_preview.learning_model_row_snapshot(policy) == state["review_model_snapshot"]
+               and policy.predict_supported_with_reason(EXPECTED_DX, EXPECTED_DY)
+               == state["review_model_prediction"],
+               "TEACH_REVIEW", "CANCELLATION_CHANGED_LEARNING")
+        _check(_read_reload_zip() == review_fixture[0]
+               and set(isolated_root.iterdir()) == state["review_outputs"],
+               "TEACH_REVIEW", "CANCELLATION_CHANGED_FILES")
+
+    def _check_comparison_layout(review, comparison, tree, case_index):
+        strategy = _review_widget(comparison, "teach_comparison_strategy", "TCombobox")
+        finder = _review_widget(comparison, "teach_comparison_timing", "TButton")
+        cancel = _review_widget(comparison, "teach_comparison_close", "TButton")
+        _check(all(_reachable_in_root(comparison, widget) for widget in (tree, strategy, finder, cancel))
+               and strategy.current() == 0,
+               "TEACH_REVIEW", "COMPARISON_CONTROLS_NOT_REACHABLE")
+        columns = tuple(tree.tk.splitlist(tree.cget("columns")))
+        first_row = tree.get_children("")[0]
+        _review_scroll(tree, "y")
+        tree.yview_moveto(0)
+        for index in (1, 2, 0):
+            _review_scroll(tree, "x")
+            strategy.current(index)
+            strategy.event_generate("<<ComboboxSelected>>", when="now")
+            comparison.update_idletasks()
+            display = tuple(tree.tk.splitlist(tree.cget("displaycolumns")))
+            prefix = ("play", "temporal", "rule")[index]
+            expected = ("row", "demonstrated", f"{prefix}_prediction", f"{prefix}_match")
+            _check(display[:4] == expected and len(display) == len(columns)
+                   and set(display) == set(columns) and tree.xview()[0] < 1e-6,
+                   "TEACH_REVIEW", "STRATEGY_COLUMNS_OR_SCROLL_MISMATCH")
+            for column in expected:
+                box = tree.bbox(first_row, column)
+                _check(bool(box) and box[0] >= 0 and box[1] > 0
+                       and box[0] + box[2] <= tree.winfo_width()
+                       and box[1] + box[3] <= tree.winfo_height()
+                       and bool(tree.set(first_row, column)),
+                       "TEACH_REVIEW", "PRIMARY_CELL_NOT_VISIBLE")
+        _check(int(tree.set(first_row, "row")) == 1, "TEACH_REVIEW", "FIRST_ROW_NUMBER_MISMATCH")
+
+        # The exported fixture contains PlayStyle and no temporal model. Confirm the real
+        # timing command reports that limitation instead of treating it as a scored result.
+        strategy.current(1)
+        strategy.event_generate("<<ComboboxSelected>>", when="now")
+        finder.invoke()
+        statuses = [item for item in _widgets(comparison) if item.winfo_toplevel() is comparison
+                    and item.winfo_class() == "TLabel" and str(item.cget("text")).startswith(
+                        "This strategy is unavailable."
+                    )]
+        _check(len(statuses) == 1 and _reachable_in_root(comparison, statuses[0]),
+               "TEACH_REVIEW", "TIMING_COMMAND_RESULT_NOT_VISIBLE")
+
+        strategy.focus_set()
+        comparison.update_idletasks()
+        _tab_in_review(comparison, cancel)
+        _check(comparison.focus_get() is cancel and _reachable_in_root(comparison, cancel),
+               "TEACH_REVIEW", "CANCEL_NOT_REACHED_BY_TAB")
+        if case_index == 0:
+            cancel.invoke()
+        else:
+            _check(bool(comparison.bind("<Escape>")) and str(comparison) in cancel.bindtags(),
+                   "TEACH_REVIEW", "COMPARISON_ESCAPE_BINDING_MISSING")
+            _key(cancel, "Escape", True)
+        _check(comparison.winfo_exists() == 0 and review.winfo_exists() == 1,
+               "TEACH_REVIEW", "COMPARISON_CANCEL_DID_NOT_KEEP_REVIEW")
+
+    def _drive_review(root) -> bool:
+        from shadowplayer_worker.app import desktop_theme, display_language
+        stage = "TEACH_REVIEW"
+        phase = state["phase"]
+        if phase == "review_load":
+            _button(root, "Learning data", stage, "OPEN_LEARNING").invoke()
+            root.update_idletasks()
+            _require_active_navigation(root, "Learning data", stage, "LEARNING_PAGE")
+            load = _page_button(root, "Learning data", "Load local learning ZIP…", stage, "LOAD_FIXTURE")
+            _run_zip_preview(root, load, "confirm", load_archive=review_fixture[0])
+            policy = state["controllers"]["Teach"].policy
+            _check(policy.ready is True and tuple(policy.trained_samples()) == review_fixture[1]
+                   and state["controllers"]["Imitation"].policy is policy,
+                   stage, "REVIEW_FIXTURE_NOT_LOADED")
+            state["review_policy"] = policy
+            state["review_model_snapshot"] = scope_preview.learning_model_row_snapshot(policy)
+            state["review_model_prediction"] = policy.predict_supported_with_reason(EXPECTED_DX, EXPECTED_DY)
+            state["review_outputs"] = set(isolated_root.iterdir())
+            state["review_base_scaling"] = float(root.tk.call("tk", "scaling"))
+            state["review_locale"] = display_language.current()
+            _button(root, "Teach", stage, "OPEN_TEACH").invoke()
+            root.update_idletasks()
+            _require_active_navigation(root, "Teach", stage, "TEACH_PAGE")
+            start = _page_button(
+                root, "Teach · Signal Catch", "Start supplementary Teach…", stage, "START_SUPPLEMENT",
+            )
+            state["phase"] = "review_start_focus"
+            start.invoke()
+            controller = state["controllers"]["Teach"]
+            state["review_canvas"] = _canvas_for_page(_page(root, "Teach · Signal Catch", stage), controller, stage)
+            _check(state["review_start_confirmations"] == 1 and controller.supplement_active,
+                   stage, "SUPPLEMENT_NOT_STARTED")
+            state["review_focus_deadline"] = time.monotonic() + 3
+        elif phase == "review_start_focus":
+            canvas = state["review_canvas"]
+            _check(state["controllers"]["Teach"].supplement_active, stage, "SUPPLEMENT_NOT_STARTED")
+            if (root.focus_get() is not canvas or not _reachable_in_root(root, canvas)) and (
+                    time.monotonic() < state["review_focus_deadline"]):
+                return False
+            _check_focused_canvas_is_visible(root, canvas, stage)
+            state["review_initial_requests"] = state["capture_requests"]
+            state["phase"] = "review_record"
+            _send_teach_key(root, canvas, "Right", True)
+        elif phase == "review_record":
+            outcome = state.get("review_outcome")
+            if outcome is None:
+                canvas = state["review_canvas"]
+                _check(root.focus_get() is canvas and state["controllers"]["Teach"].supplement_active,
+                       stage, "SUPPLEMENT_LOST_FOCUS")
+                if (not state.get("review_left_sent")
+                        and state["capture_requests"] - state["review_initial_requests"] >= 12):
+                    _send_teach_key(root, canvas, "Right", False)
+                    _send_teach_key(root, canvas, "Left", True)
+                    state["review_left_sent"] = True
+            else:
+                _check(outcome.completed is True and state.get("review_left_sent") is True
+                       and len(outcome.rows) >= 12
+                       and {-1, 1}.issubset({row[3] for row in outcome.rows})
+                       and set(outcome.sample_sources) == {"manual_keyboard"},
+                       stage, "COMPLETED_TWO_DIRECTION_SUPPLEMENT_REQUIRED")
+                _check_review_model()
+                state["phase"] = "review_open"
+        elif phase == "review_open":
+            index = state["review_case"]
+            if index < len(review_cases):
+                scale = state["review_base_scaling"] * review_cases[index][2]
+                root.tk.call("tk", "scaling", scale)
+                applied = float(root.tk.call("tk", "scaling"))
+                _check(abs(applied - scale) <= max(0.02, scale * 0.01),
+                       stage, "REVIEW_DISPLAY_SCALING_MISMATCH")
+                desktop_theme.apply_desktop_theme(root, locale=state["review_locale"])
+                root.update_idletasks()
+            pending = _page_button(root, "Teach · Signal Catch", "Review pending round…", stage, "OPEN_PENDING")
+            pending.invoke()
+            state["review_dialog"] = _review_window(root, "Review supplementary Teach round")
+            state["phase"] = "review_pending"
+        elif phase == "review_pending":
+            review = state["review_dialog"]
+            if not review.winfo_viewable():
+                return False
+            index = state["review_case"]
+            if not state.get("review_fitted"):
+                _fit_review_window(review, *review_cases[min(index, len(review_cases) - 1)][:2])
+                state["review_fitted"] = True
+            table = _review_widget(review, "teach_review_rows", "Treeview")
+            rows = _review_rows(table)
+            if len(rows) < len(state["review_outcome"].rows):
+                return False
+            _check(len(rows) == len(state["review_outcome"].rows), stage, "PENDING_ROW_COUNT_MISMATCH")
+            _check(rows == state.setdefault("review_rows", rows), stage, "PENDING_ROWS_CHANGED")
+            close = _button(review, "Close", stage, "CLOSE_PENDING")
+            focus = review.focus_get()
+            if focus is None or focus.winfo_toplevel() is not review:
+                return False
+            _check(focus is close, stage, "PENDING_CLOSE_NOT_FOCUSED")
+            if index == len(review_cases):
+                close.invoke()
+                _check(review.winfo_exists() == 0, stage, "PENDING_CLOSE_DID_NOT_DISMISS")
+                _check_review_model()
+                root.tk.call("tk", "scaling", state["review_base_scaling"])
+                desktop_theme.apply_desktop_theme(root, locale=state["review_locale"])
+                state["phase"] = "review_close"
+                _close_root(root, "SHUTDOWN")
+                return True
+            compare_button = _button(review, "Compare with existing model…", stage, "OPEN_COMPARISON")
+            _tab_in_review(review, compare_button)
+            _check(_reachable_in_root(review, compare_button),
+                   stage, "COMPARISON_BUTTON_NOT_REACHED_BY_TAB")
+            state["review_compare_opener"] = compare_button
+            compare_button.invoke()
+            state["comparison_dialog"] = _review_window(review, "Compare pending Teach round")
+            state["phase"] = "review_compare"
+        elif phase == "review_compare":
+            review, comparison = state["review_dialog"], state["comparison_dialog"]
+            if not comparison.winfo_viewable():
+                return False
+            focus = comparison.focus_get()
+            if focus is None or focus.winfo_toplevel() is not comparison:
+                return False
+            index = state["review_case"]
+            tree = _review_widget(comparison, "teach_comparison_rows", "Treeview")
+            if len(tree.get_children("")) < len(state["review_outcome"].rows):
+                return False
+            complete = f"Comparison complete: {len(state['review_outcome'].rows)} pending rows."
+            if not any(item.winfo_toplevel() is comparison and item.winfo_class() == "TLabel"
+                       and str(item.cget("text")).startswith(complete) for item in _widgets(comparison)):
+                return False
+            _fit_review_window(comparison, *review_cases[index][:2])
+            _check_comparison_layout(review, comparison, tree, index)
+            state["review_focus_deadline"] = time.monotonic() + 3
+            state["phase"] = "review_dismiss"
+        elif phase == "review_dismiss":
+            review = state["review_dialog"]
+            opener = state["review_compare_opener"]
+            _check(review.winfo_exists() == 1 and opener.winfo_exists() == 1
+                   and opener.winfo_toplevel() is review, stage, "COMPARISON_OPENER_NOT_AVAILABLE")
+            if review.focus_get() is not opener:
+                _check(time.monotonic() < state["review_focus_deadline"],
+                       stage, "COMPARISON_OPENER_FOCUS_NOT_RESTORED")
+                return False
+            _check(_reachable_in_root(review, opener), stage, "COMPARISON_OPENER_NOT_REACHABLE")
+            state["review_close_button"] = _button(review, "Close", stage, "CLOSE_PENDING_AFTER_COMPARISON")
+            state["review_tab_from"] = opener
+            state["review_tab_seen"] = {opener}
+            state["review_focus_deadline"] = time.monotonic() + 3
+            state["phase"] = "review_dismiss_tab"
+            opener.event_generate("<KeyPress-Tab>", when="tail")
+        elif phase == "review_dismiss_tab":
+            review = state["review_dialog"]
+            _check(review.winfo_exists() == 1, stage, "PENDING_CLOSED_BEFORE_ESCAPE")
+            _check(time.monotonic() < state["review_focus_deadline"], stage, "PENDING_CLOSE_TAB_TIMEOUT")
+            focus = review.focus_get()
+            if focus is None or focus is state["review_tab_from"]:
+                return False
+            _check(focus.winfo_toplevel() is review and focus.winfo_viewable() == 1,
+                   stage, "PENDING_TAB_FOCUS_LEFT_DIALOG")
+            close = state["review_close_button"]
+            if focus is not close:
+                _check(focus not in state["review_tab_seen"], stage, "PENDING_CLOSE_NOT_REACHED_BY_TAB")
+                state["review_tab_seen"].add(focus)
+                state["review_tab_from"] = focus
+                focus.event_generate("<KeyPress-Tab>", when="tail")
+                return False
+            _check(_reachable_in_root(review, close), stage, "PENDING_CLOSE_NOT_REACHABLE")
+            _check(review.focus_get() is close and str(review) in close.bindtags()
+                   and bool(review.bind("<Escape>")), stage, "PENDING_ESCAPE_BINDING_MISSING")
+            _key(close, "Escape", True)
+            _check(review.winfo_exists() == 0, stage, "PENDING_ESCAPE_DID_NOT_DISMISS")
+            _check_review_model()
+            state["review_case"] += 1
+            state["review_fitted"] = False
+            state["phase"] = "review_open"
+        else:
+            _check(False, stage, "UNKNOWN_REVIEW_PHASE")
+        return False
 
     def _drive_app(root, launch_number: int) -> None:
         try:
@@ -1495,7 +1889,10 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False) -> int:
                     return
                 state["startup_focus_verified"] = True
 
-            if launch_number == 1:
+            if review_fixture is not None:
+                if _drive_review(root):
+                    return
+            elif launch_number == 1:
                 phase = state["phase"]
                 if phase == "first_start":
                     focused = root.focus_get()
@@ -1665,7 +2062,7 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False) -> int:
             else:
                 phase = state["phase"]
                 if phase == "second_load":
-                    archive_bytes = zip_path.read_bytes()
+                    archive_bytes = _read_reload_zip()
                     _check(hashlib.sha256(archive_bytes).hexdigest() == state["export_sha256"],
                            "RELOAD", "RELOAD_ZIP_DIFFERS_FROM_EXPORTED_BYTES")
                     reloaded_controller = state["controllers"].get("Teach")
@@ -1685,9 +2082,41 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False) -> int:
                     load_button = _page_button(
                         root, "Learning data", "Load local learning ZIP…", "RELOAD", "LOAD_ZIP",
                     )
-                    load_button.invoke()
+                    learning_page = _page(root, "Learning data", "RELOAD")
+                    fresh_teach_policy, fresh_imitate_policy = (
+                        reloaded_controller.policy, imitate_controller.policy,
+                    )
+                    teach_model_before = scope_preview.learning_model_row_snapshot(fresh_teach_policy)
+                    imitate_model_before = scope_preview.learning_model_row_snapshot(fresh_imitate_policy)
+                    reviewed_rows_before = _reviewed_numeric_rows(learning_page, "RELOAD")
+                    existing_outputs = set(isolated_root.iterdir())
+
+                    _run_zip_preview(root, load_button, "cancel", load_archive=archive_bytes)
+                    _require_active_navigation(root, "Learning data", "RELOAD", "LEARNING_DATA_PAGE")
+                    _check(state["controllers"].get("Teach") is reloaded_controller
+                           and state["controllers"].get("Imitation") is imitate_controller
+                           and reloaded_controller.policy is fresh_teach_policy
+                           and imitate_controller.policy is fresh_imitate_policy
+                           and scope_preview.learning_model_row_snapshot(fresh_teach_policy) == teach_model_before
+                           and scope_preview.learning_model_row_snapshot(fresh_imitate_policy) == imitate_model_before
+                           and _reviewed_numeric_rows(learning_page, "RELOAD") == reviewed_rows_before,
+                           "RELOAD", "CANCELLED_RELOAD_CHANGED_LEARNING_STATE")
+                    _check(_read_reload_zip() == archive_bytes
+                           and set(isolated_root.iterdir()) == existing_outputs,
+                           "RELOAD", "CANCELLED_RELOAD_CHANGED_FILES")
+
+                    load_button = _page_button(
+                        root, "Learning data", "Load local learning ZIP…", "RELOAD", "LOAD_ZIP",
+                    )
+                    _run_zip_preview(root, load_button, "confirm", load_archive=archive_bytes)
                     _check(state["failure"] is None,
                            "RELOAD", "LEARNING_ZIP_CONFIRMATION_FAILED")
+                    _check(state["confirmation_titles"].count("Replace local learning data") == 2
+                           and state["load_dialog_calls"] == 2,
+                           "RELOAD", "RELOAD_CANCEL_CONFIRM_SEQUENCE_INCOMPLETE")
+                    _check(_read_reload_zip() == archive_bytes
+                           and set(isolated_root.iterdir()) == existing_outputs,
+                           "RELOAD", "CONFIRMED_RELOAD_CHANGED_FILES")
                     reloaded = reloaded_controller.policy
                     _check(reloaded is not state["model_before_restart"]
                            and reloaded.ready is True,
@@ -1774,7 +2203,10 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False) -> int:
             launch_number = state["launch_number"]
             state["deadline"] = time.monotonic() + UI_TIMEOUT_MS / 1000
             state["phase_steps"] = 0
-            state["phase"] = "first_start" if launch_number == 1 else "second_load"
+            if review_fixture is not None:
+                state["phase"] = "review_load"
+            else:
+                state["phase"] = "first_start" if launch_number == 1 else "second_load"
             state["app_map_wait_attempts"] = 0
             state["app_focus_wait_attempts"] = 0
             state["app_focus_requested"] = False
@@ -1790,12 +2222,16 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False) -> int:
             )
         return original_mainloop(root, n)
 
-    def _askokcancel(title, message, **_kwargs):
-        allowed = {
-            "Replace local learning data",
-            "Replace Signal Catch demonstration",
-        }
-        if title not in allowed:
+    def _askokcancel(title, message, **kwargs):
+        if review_fixture is not None:
+            _check(title == "Start a supplementary Teach round"
+                   and state["phase"] == "review_start_focus"
+                   and kwargs.get("parent") is state["active_root"]
+                   and state["review_start_confirmations"] == 0,
+                   "TEACH_REVIEW", "UNEXPECTED_SUPPLEMENT_CONFIRMATION")
+            state["review_start_confirmations"] += 1
+            return True
+        if title != "Replace Signal Catch demonstration":
             _remember_failure(
                 state, _CheckFailure("CONFIRMATION", "UNEXPECTED_CONFIRMATION", sys._getframe().f_lineno),
             )
@@ -1847,10 +2283,20 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False) -> int:
         state["preferences_path"] = preferences_path
         state["zip_path"] = zip_path
         state["phase"] = "first_start"
-        state["overall_deadline"] = time.monotonic() + TOTAL_TIMEOUT_SECONDS
+        state["overall_deadline"] = (
+            time.monotonic() + TOTAL_TIMEOUT_SECONDS if review_fixture is None else review_deadline
+        )
 
         if notice_path.exists() or preferences_path.exists() or zip_path.exists():
             raise _CheckFailure("ISOLATION", "TEMPORARY_FIXTURE_NOT_EMPTY", sys._getframe().f_lineno)
+        if review_fixture is not None:
+            archive, exported_rows = review_fixture
+            _check(type(archive) is bytes and bool(archive) and bool(exported_rows)
+                   and _safe_child_path(isolated_root, zip_path),
+                   "TEACH_REVIEW", "REVIEW_ARCHIVE_FIXTURE_INVALID")
+            with zip_path.open("xb") as stream:
+                stream.write(archive)
+            state["export_rows"] = exported_rows
 
         def _preference_path(*args, **_kwargs):
             if linux and args:
@@ -1921,6 +2367,39 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False) -> int:
                 _check(initial_preferences.get("storage_consent") is False,
                        "PREFERENCES", "STORAGE_CONSENT_NOT_DISABLED")
 
+                if review_fixture is not None:
+                    state["launch_number"] = 3
+                    try:
+                        with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+                            app_result = scope_preview.main([])
+                    except SystemExit as error:
+                        if state["failure"] is not None:
+                            raise state["failure"] from None
+                        raise _CheckFailure("TEACH_REVIEW", "APP_SYSTEM_EXIT",
+                                            _last_traceback_line(error.__traceback__)) from None
+                    if state["failure"] is not None:
+                        raise state["failure"]
+                    _check(app_result is None and state["phase"] == "review_close"
+                           and state["review_case"] == len(review_cases)
+                           and state["review_start_confirmations"] == 1 and state["load_dialog_calls"] == 1
+                           and state["notice_acceptances"] == [(True, False)]
+                           and state["notice_decisions"] == [(True, False)]
+                           and len(state["desktop_shells"]) == 1
+                           and all(root in state["destroyed_roots"] for root in state["desktop_shells"]),
+                           "TEACH_REVIEW", "REVIEW_SESSION_DID_NOT_FINISH")
+                    _check(state["capture_requests"] >= 12 and state["pointer_session_attempts"] == 0
+                           and state["pointer_bridge_native_attempts"] == 0
+                           and not notice_path.exists() and not preferences_path.exists(),
+                           "TEACH_REVIEW", "REVIEW_SESSION_ISOLATION_FAILED")
+                    if linux:
+                        roots = state["owned_linux_roots"]
+                        _check(len(roots) == 2 and len(state["linux_backends"]) == 1
+                               and set(roots) == set(state["linux_registrations"])
+                               and set(roots) == set(state["destroyed_roots"])
+                               and state["linux_canvas_requests"] == state["capture_requests"],
+                               "TEACH_REVIEW", "LINUX_REVIEW_CANVAS_NOT_OWNED")
+                    return
+
                 state["launch_number"] = 1
                 try:
                     with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
@@ -1957,7 +2436,7 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False) -> int:
                 _check(state["notice_acceptances"] == [(True, False)] * 2
                        and state["notice_decisions"] == [(True, False)] * 2,
                        "NOTICE", "NOTICE_WAS_NOT_RESHOWN_WITHOUT_REMEMBERING")
-                _check(state["load_dialog_calls"] == 1,
+                _check(state["load_dialog_calls"] == 2,
                        "RELOAD", "ZIP_LOAD_DIALOG_NOT_USED")
                 _check(state["capture_requests"] >= 24,
                        "CAPTURE", "SYNTHETIC_FRAMES_NOT_CONSUMED")
@@ -1966,6 +2445,8 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False) -> int:
                        "INPUT", "KEYBOARD_SOURCE_NOT_AVAILABLE")
                 _check(state["pointer_bridge_native_attempts"] == 0,
                        "ISOLATION", "NATIVE_POINTER_BRIDGE_ATTEMPTED")
+                _check(state["pointer_session_attempts"] == 0,
+                       "ISOLATION", "KEYBOARD_SESSION_POINTER_CALLBACK_ATTEMPTED")
                 _check(state["imitation_actions"] and len(state["imitation_actions"]) == 2,
                        "IMITATE", "BOTH_IMITATION_ROUNDS_NOT_OBSERVED")
                 _check(not preferences_path.exists() and not notice_path.exists(),
@@ -1984,7 +2465,8 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False) -> int:
                            "CAPTURE", "LINUX_OWNED_CANVAS_NOT_VERIFIED")
                     _check(type(state["first_imitation_ms"]) is int and state["first_imitation_ms"] > 0,
                            "IMITATE", "LINUX_SYNTHETIC_TIMING_NOT_RECORDED")
-                return state["first_imitation_ms"]
+                return (state["first_imitation_ms"], (state["export_bytes"], state["export_rows"]),
+                        state["overall_deadline"])
         except _CheckFailure:
             raise
         except Exception as error:
@@ -2001,6 +2483,7 @@ def _run_hosted_linux() -> tuple[int, int]:
         raise _LinuxWallTimeout()
 
     previous = signal.signal(signal.SIGALRM, timeout)
+    wall_deadline = time.monotonic() + TOTAL_TIMEOUT_SECONDS
     signal.setitimer(signal.ITIMER_REAL, TOTAL_TIMEOUT_SECONDS)
     try:
         runner_temp, source_root, helpers = _validate_linux_host()
@@ -2008,8 +2491,10 @@ def _run_hosted_linux() -> tuple[int, int]:
             sandbox = Path(directory).resolve(strict=True)
             _install_linux_sandbox(helpers, sandbox, runner_temp)
             started = time.monotonic()
-            first_imitation_ms = _run_ui(runner_temp, source_root, linux=True)
+            first_imitation_ms, fixture, deadline = _run_ui(runner_temp, source_root, linux=True)
             elapsed_ms = round((time.monotonic() - started) * 1000)
+            _run_ui(runner_temp, source_root, linux=True, review_fixture=fixture,
+                    review_deadline=min(deadline, wall_deadline))
             return first_imitation_ms, elapsed_ms
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
@@ -2025,10 +2510,12 @@ def main() -> int:
             runner_temp, source_root = _validate_host()
             # Like the Linux measurement, include both launches and the full ZIP round trip.
             started = time.monotonic()
-            first_imitation_ms = _run_ui(runner_temp, source_root)
+            first_imitation_ms, fixture, deadline = _run_ui(runner_temp, source_root)
             elapsed_ms = round((time.monotonic() - started) * 1000)
             _check(type(first_imitation_ms) is int and 0 < first_imitation_ms <= elapsed_ms < 300_000,
                    "TIMING", "WINDOWS_SYNTHETIC_TIMING_INVALID")
+            _run_ui(runner_temp, source_root, review_fixture=fixture,
+                    review_deadline=min(deadline, started + TOTAL_TIMEOUT_SECONDS))
     except _LinuxWallTimeout:
         return _emit_failure("WALL", "HOSTED_UI_TIMEOUT", 0)
     except _CheckFailure as error:
@@ -2038,6 +2525,7 @@ def main() -> int:
             "HARNESS", "UNEXPECTED_EXCEPTION", _last_traceback_line(error.__traceback__),
         )
 
+    print("TEACH_REVIEW_LAYOUT_OK synthetic=1 cases=2 cancellation_preserved=1")
     if linux:
         print(
             "LINUX_TEACH_UI_OK synthetic=1 owned_canvas=1 zip_roundtrip=1 "

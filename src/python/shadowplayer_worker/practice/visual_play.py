@@ -48,6 +48,14 @@ def _input_settings_window_bounds(screen_width, screen_height):
     )
 
 
+# OpenAI-Codex_SourceCode04
+def _input_settings_vertical_scroll_args(*args):
+    """Keep the scrollbar's line step on the Teach settings pixel canvas."""
+    if len(args) == 3 and args[0] == "scroll" and args[2] == "units":
+        return args[0], int(args[1]) * 24, args[2]
+    return args
+
+
 # Signature: OpenAI-Codex
 
 
@@ -1359,6 +1367,8 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
                 and 0 <= y < min(HEIGHT, canvas.winfo_height()))
 
     def cancel_canvas_shared_pointer(_event=None):
+        if not input_session.active or SOURCE_SHARED_POINTER not in input_session.enabled_sources:
+            return
         previous_revision = input_session.pointer_revision
         input_session.cancel_shared_pointer()
         sync_pointer_change(previous_revision)
@@ -1373,6 +1383,8 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
         sync_pointer_change(previous_revision)
 
     def record_canvas_motion(event):
+        if not input_session.active or SOURCE_SHARED_POINTER not in input_session.enabled_sources:
+            return
         if not shared_pointer_is_inside_canvas(event.x, event.y):
             cancel_canvas_shared_pointer()
             return
@@ -1420,7 +1432,8 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
         settings_canvas = tk.Canvas(scroll_area, bg=training_palette()["panel"], highlightthickness=0, takefocus=False)
         settings_canvas.grid(row=0, column=0, sticky="nsew")
         vertical_scrollbar = ttk.Scrollbar(
-            scroll_area, orient="vertical", command=settings_canvas.yview,
+            scroll_area, orient="vertical",
+            command=lambda *args: settings_canvas.yview(*_input_settings_vertical_scroll_args(*args)),
         )
         vertical_scrollbar.grid(row=0, column=1, sticky="ns")
         horizontal_scrollbar = ttk.Scrollbar(

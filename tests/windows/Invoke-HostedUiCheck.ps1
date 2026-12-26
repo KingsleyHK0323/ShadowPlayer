@@ -302,6 +302,19 @@ try {
             Stop-HostedUiCheck -Stage 'timing' -Code 'invalid_bounds'
         }
         $safeSuccessLines += "WINDOWS_TEACH_TIMING_OK synthetic=1 zip_roundtrip=1 first_imitation_ms=$firstImitationMs roundtrip_ms=$roundtripMs"
+
+        # OpenAI-Codex_SourceCode01: publish only the known supplementary Teach result.
+        $reviewMarker = 'TEACH_REVIEW_LAYOUT_OK synthetic=1 cases=2 cancellation_preserved=1'
+        $reviewLines = @($output | Where-Object {
+            ([string]$_).StartsWith('TEACH_REVIEW_LAYOUT_OK', [StringComparison]::Ordinal)
+        })
+        if ($reviewLines.Count -ne 1) {
+            Stop-HostedUiCheck -Stage 'teach_review' -Code 'unexpected_count'
+        }
+        if (-not [string]::Equals([string]$reviewLines[0], $reviewMarker, [StringComparison]::Ordinal)) {
+            Stop-HostedUiCheck -Stage 'teach_review' -Code 'invalid_format'
+        }
+        $safeSuccessLines += $reviewMarker
     }
     $summaryLines = @($safeSuccessLines | ForEach-Object { "- " + $_ })
     Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value $summaryLines -Encoding utf8 -ErrorAction Stop
