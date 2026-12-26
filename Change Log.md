@@ -1,5 +1,13 @@
 # Change Log
 
+## Unreleased — Narrow-window navigation and Input Settings
+
+- Fix the numeric mapping fields in Teach Input Settings and scroll them into view when focused. Apply validates the mappings and keeps them in memory for the session. Cancel closes the dialog without applying edits.
+- Keep navigation usable across all six desktop pages in narrow windows. Resizing preserves a manual expand or collapse choice, and the toggle caption follows the visible state.
+- On Home, the third step opens the Learning workspace even if another Learning data tab was selected earlier. Export still requires a separate action.
+- Run separate GitHub-hosted checks for Teach, the desktop shell and the Learning workspace on Windows and Linux. Validation of this batch is pending.
+- Give each warning-parser test case a fresh fixture client so request records cannot carry over between cases. <!-- OpenAI-Codex_SourceCode04 -->
+
 ## Unreleased — Desktop navigation and update consent
 
 - Share six desktop pages on Windows and Linux with five display languages. Keep the display-language preference separate from consent to the startup notice.

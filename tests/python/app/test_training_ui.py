@@ -190,6 +190,44 @@ class TrainingLayoutTests(unittest.TestCase):
                     expected_long + "\r\n" + labels[0] + "\r" + unknown + "\n",
                 )
 
+    # OpenAI-Codex_SourceCode01
+    def test_teach_guidance_uses_the_actual_start_and_export_controls(self):
+        from shadowplayer_worker.app import display_language
+        from shadowplayer_worker.practice.visual_play import embedded_learning_guide
+
+        ready_source = "Ready to choose a Teach round on the in-app canvas."
+        guide_source = embedded_learning_guide("Teach")
+        english_ready = "Choose Start Teach to begin a round on the in-app canvas."
+        english_export = (
+            "In Learning data, select Learning data or Model (included in learning ZIP), "
+            "then choose Export selected… before closing the app to keep a local copy."
+        )
+        traditional_ready = "請選擇「開始示範教學」，在 App 內畫布開始一個回合。"
+        traditional_export = (
+            "關閉 App 前，請在學習資料頁面勾選「學習資料」或「模型（包含於學習 ZIP）」，"
+            "然後選擇「匯出已選取項目…」以保留本機副本。"
+        )
+        expected = {
+            "en-US": (english_ready, english_export),
+            "en-GB": (english_ready, english_export),
+            "zh-HK": (traditional_ready, traditional_export),
+            "zh-TW": (traditional_ready, traditional_export),
+            "zh-CN": (
+                "请选择“开始示范教学”，在 App 内画布开始一轮。",
+                "关闭 App 前，请在学习数据页面勾选“学习数据”或“模型（包含于学习 ZIP）”，"
+                "然后选择“导出已选择项…”以保留本地副本。",
+            ),
+        }
+        for code, (ready_text, export_text) in expected.items():
+            with self.subTest(code=code):
+                ready = training_ui.training_text(ready_source, code)
+                self.assertEqual(ready, ready_text)
+                self.assertIn(training_ui.training_text("Start Teach", code), ready)
+                guide = training_ui.training_text(guide_source, code)
+                self.assertTrue(guide.endswith(export_text))
+                for source in ("Learning data", "Model (included in learning ZIP)", "Export selected…"):
+                    self.assertIn(display_language.text(source, code), export_text)
+
     def test_score_labels_translate_without_changing_measured_values(self):
         source = "Human    12/3  •  42 px\nTeach    No completed round\nImitation    1/0  •  7 px"
         expected = {

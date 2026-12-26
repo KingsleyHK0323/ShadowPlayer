@@ -5,6 +5,8 @@ Signatures: OpenAI-Codex_Training49, OpenAI-Codex_SourceCode04, OpenAI-Codex_Sou
 
 import re
 
+from shadowplayer_worker.app.locale_practice import TRAINING_ENGLISH_COPY
+
 # Exact app-owned labels only. Other messages use the shared display dictionary.
 _TRAINING_MESSAGES = {
     "Start Teach": ("Start Teach", "開始示範教學", "開始示範教學", "开始示范教学"),
@@ -32,7 +34,9 @@ def training_text(source, code=None):
     for position in range(0, len(parts), 2):
         line = parts[position]
         translations = _TRAINING_MESSAGES.get(line)
-        if translations is None:
+        if code == "en-US" and line in TRAINING_ENGLISH_COPY:
+            parts[position] = TRAINING_ENGLISH_COPY[line]
+        elif translations is None:
             parts[position] = language.text(line, code)
         elif index is not None:
             parts[position] = translations[index]

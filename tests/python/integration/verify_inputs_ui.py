@@ -80,12 +80,55 @@ def _find_widget(parent, predicate, description: str):
     return matches[0]
 
 
-def _pump(root, callback_errors) -> None:
-    root.update_idletasks()
-    root.update()
+class _InputCheckFailure(Exception):
+    def __init__(self, stage, code, line):
+        self.stage = stage
+        self.code = code
+        self.line = line
+
+
+def _failure_details(kind, frames):
+    # OpenAI-Codex_SourceCode02: Keep source categories and failure kinds allowlisted.
+    sources = {
+        __name__: "inputs_harness",
+        "shadowplayer_worker.practice.visual_play": "visual_play",
+        "shadowplayer_worker.app.training_ui": "training_ui",
+        "shadowplayer_worker.devices.input_devices": "input_devices",
+    }
+    error_kinds = {
+        AssertionError: "assertion",
+        AttributeError: "attribute_error",
+        IndexError: "index_error",
+        KeyError: "key_error",
+        NameError: "name_error",
+        RuntimeError: "runtime_error",
+        TypeError: "type_error",
+        ValueError: "value_error",
+    }
+    source, line = "inputs_harness", 1
+    while frames is not None:
+        candidate = sources.get(frames.tb_frame.f_globals.get("__name__"))
+        if candidate is not None:
+            source, line = candidate, frames.tb_lineno
+        frames = frames.tb_next
+    error_kind = error_kinds.get(kind, "unexpected_error")
+    if kind.__module__ == "_tkinter" and kind.__name__ == "TclError":
+        error_kind = "tcl_error"
+    return f"{source}_{error_kind}", line
+
+
+def _raise_callback_failure(callback_errors, stage):
     if callback_errors:
-        names = ", ".join(callback_errors)
-        raise AssertionError(f"Tk callback error was intercepted: {names}")
+        code, line = callback_errors[0]
+        raise _InputCheckFailure(stage, f"callback_{code}", line)
+
+
+def _pump(root, callback_errors, stage) -> None:
+    _raise_callback_failure(callback_errors, stage)
+    root.update_idletasks()
+    _raise_callback_failure(callback_errors, stage)
+    root.update()
+    _raise_callback_failure(callback_errors, stage)
 
 
 def _require_inside_dialog(widget, dialog, description: str) -> None:
@@ -104,10 +147,10 @@ def _require_inside_dialog(widget, dialog, description: str) -> None:
 def _focus_and_require_inside_viewport(root, dialog, viewport, widget, description: str,
                                        callback_errors) -> None:
     widget.focus_set()
-    _pump(root, callback_errors)
+    _pump(root, callback_errors, "settings_focus")
     if root.focus_get() is not widget:
         widget.focus_force()
-        _pump(root, callback_errors)
+        _pump(root, callback_errors, "settings_focus")
     _require(root.focus_get() is widget, f"The {description} could not receive Tk focus")
     left = widget.winfo_rootx() - viewport.winfo_rootx()
     top = widget.winfo_rooty() - viewport.winfo_rooty()
@@ -236,9 +279,12 @@ def _run_hosted_ui_check() -> tuple[str, str]:
     root_height = max(320, min(1000, screen_height - 80))
     root.geometry(f"{root_width}x{root_height}+0+0")
     callback_errors = []
-    root.report_callback_exception = lambda kind, value, _traceback: callback_errors.append(
-        kind.__name__
-    )
+
+    def report_callback_exception(kind, _value, frames):
+        if not callback_errors:
+            callback_errors.append(_failure_details(kind, frames))
+
+    root.report_callback_exception = report_callback_exception
     python_version = ".".join(str(part) for part in sys.version_info[:3])
     tk_version = str(root.tk.call("info", "patchlevel"))
     host = tk.Frame(root)
@@ -261,7 +307,7 @@ def _run_hosted_ui_check() -> tuple[str, str]:
         ):
             controller = visual_play.main(parent=host, embedded_mode="Teach")
             _require(controller is not None, "Embedded Teach did not return its controller")
-            _pump(root, callback_errors)
+            _pump(root, callback_errors, "embedded_teach")
             _require(len(session_instances) == 1,
                      "Embedded Teach did not create exactly one input session")
             session = session_instances[0]
@@ -289,7 +335,7 @@ def _run_hosted_ui_check() -> tuple[str, str]:
 
             def open_settings():
                 settings_button.invoke()
-                _pump(root, callback_errors)
+                _pump(root, callback_errors, "settings_open")
                 dialog = _find_widget(
                     root,
                     lambda widget: widget.winfo_class() == "Toplevel"
@@ -316,7 +362,7 @@ def _run_hosted_ui_check() -> tuple[str, str]:
                     540, max(min(480, available_height), screen_height - 80),
                 )
                 dialog.geometry(f"{small_width}x{small_height}+0+0")
-                _pump(root, callback_errors)
+                _pump(root, callback_errors, "settings_resize")
                 _require(
                     dialog.winfo_width() == small_width
                     and dialog.winfo_height() == small_height,
@@ -382,6 +428,17 @@ def _run_hosted_ui_check() -> tuple[str, str]:
                 )
                 return axis_widget
 
+            def controller_minimum_field(dialog, axis_widget):
+                row = int(axis_widget.grid_info()["row"])
+                return _find_widget(
+                    dialog,
+                    lambda widget: widget.winfo_class() == "TEntry"
+                    and widget.master is axis_widget.master
+                    and int(widget.grid_info().get("row", -1)) == row
+                    and int(widget.grid_info().get("column", -1)) == 3,
+                    "Game controller minimum calibration field",
+                )
+
             def farthest_mapping_control(dialog):
                 source_label = _find_widget(
                     dialog,
@@ -423,19 +480,29 @@ def _run_hosted_ui_check() -> tuple[str, str]:
             )
             _require("Y" in axis_values, "The axis selector does not offer the Y axis")
             axis_widget.current(axis_values.index("Y"))
+            minimum = controller_minimum_field(first_dialog, axis_widget)
+            _focus_and_require_inside_viewport(
+                root, first_dialog, viewport, minimum,
+                "Game controller minimum calibration field", callback_errors,
+            )
+            _require(minimum.get() == "0", "The initial minimum calibration is incorrect")
+            minimum.delete(0, "end")
+            minimum.insert(0, "100")
             farthest = farthest_mapping_control(first_dialog)
             _focus_and_require_inside_viewport(
                 root, first_dialog, viewport, farthest,
                 "farthest joystick mapping control", callback_errors,
             )
             dialog_button(first_dialog, "Apply").invoke()
-            _pump(root, callback_errors)
+            _pump(root, callback_errors, "settings_apply")
 
             selected_inputs = frozenset(EXPECTED_UI_SOURCES)
             _require(session.enabled_sources == selected_inputs,
                      "Apply did not save all selected input sources for this session")
             _require(session.bindings["Game controller"].axis == "Y",
                      "Apply did not save the chosen Game controller axis")
+            _require(session.bindings["Game controller"].calibration.minimum == 100,
+                     "Apply did not save the edited Game controller minimum")
             applied_bindings = dict(session.bindings)
 
             second_dialog = open_settings()
@@ -456,8 +523,17 @@ def _run_hosted_ui_check() -> tuple[str, str]:
                      "Reopened settings did not show the applied axis mapping")
             set_selected(second_sources[input_devices.SOURCE_SHARED_POINTER], False)
             second_axis.current(axis_values.index("X"))
+            second_minimum = controller_minimum_field(second_dialog, second_axis)
+            _focus_and_require_inside_viewport(
+                root, second_dialog, second_viewport, second_minimum,
+                "reopened minimum calibration field", callback_errors,
+            )
+            _require(second_minimum.get() == "100",
+                     "Reopened settings did not show the applied minimum calibration")
+            second_minimum.delete(0, "end")
+            second_minimum.insert(0, "200")
             dialog_button(second_dialog, "Cancel").invoke()
-            _pump(root, callback_errors)
+            _pump(root, callback_errors, "settings_cancel")
             _require(session.enabled_sources == selected_inputs,
                      "Cancel changed the saved input source selection")
             _require(session.bindings == applied_bindings,
@@ -477,18 +553,20 @@ def _run_hosted_ui_check() -> tuple[str, str]:
             )
             _require(third_axis.get() == "Y",
                      "Cancelled axis edits changed the saved mapping")
+            _require(controller_minimum_field(third_dialog, third_axis).get() == "100",
+                     "Cancelled minimum edits changed the saved calibration")
             third_sources["Steering wheel"].invoke()
             dialog_button(third_dialog, "Apply").invoke()
-            _pump(root, callback_errors)
+            _pump(root, callback_errors, "settings_apply")
             disabled_inputs = selected_inputs - {"Steering wheel"}
             _require(session.enabled_sources == disabled_inputs,
                      "Apply did not disable the deselected steering wheel source")
 
             canvas.focus_set()
-            _pump(root, callback_errors)
+            _pump(root, callback_errors, "canvas_focus")
             if root.focus_get() is not canvas:
                 canvas.focus_force()
-                _pump(root, callback_errors)
+                _pump(root, callback_errors, "canvas_focus")
             _require(root.focus_get() is canvas,
                      "The test could not focus its own embedded Teach canvas")
             session.poll(
@@ -505,15 +583,15 @@ def _run_hosted_ui_check() -> tuple[str, str]:
                      "The disabled steering wheel source was not shown as off")
             set_selected(fourth_sources["Steering wheel"], True)
             dialog_button(fourth_dialog, "Apply").invoke()
-            _pump(root, callback_errors)
+            _pump(root, callback_errors, "settings_apply")
             _require(session.enabled_sources == selected_inputs,
                      "The steering wheel source could not be enabled again")
 
             canvas.focus_set()
-            _pump(root, callback_errors)
+            _pump(root, callback_errors, "canvas_focus")
             if root.focus_get() is not canvas:
                 canvas.focus_force()
-                _pump(root, callback_errors)
+                _pump(root, callback_errors, "canvas_focus")
             _require(root.focus_get() is canvas,
                      "The test could not focus its own embedded Teach canvas")
             session.poll(
@@ -530,12 +608,12 @@ def _run_hosted_ui_check() -> tuple[str, str]:
 
             canvas.event_generate("<KeyPress>", keysym="Right", when="now")
             canvas.event_generate("<KeyRelease>", keysym="Right", when="now")
-            _pump(root, callback_errors)
+            _pump(root, callback_errors, "canvas_keyboard")
             _require(key_events == ["Right", "Right"],
                      "The synthetic keyboard path did not reach the Teach canvas")
 
             canvas.event_generate("<Motion>", x=420, y=200, when="now")
-            _pump(root, callback_errors)
+            _pump(root, callback_errors, "canvas_pointer")
             _require(("mouse", 0) in session.pointers._pointers,
                      "Canvas mouse motion did not reach the shared pointer input path")
 
@@ -565,8 +643,7 @@ def _run_hosted_ui_check() -> tuple[str, str]:
                 },
                 "One or more synthetic input categories were absent from the active snapshot",
             )
-            _pump(root, callback_errors)
-        return python_version, tk_version
+            _pump(root, callback_errors, "canvas_pointer")
     finally:
         for session in session_instances:
             session.stop()
@@ -574,6 +651,8 @@ def _run_hosted_ui_check() -> tuple[str, str]:
             root.destroy()
         except tk.TclError:
             pass
+    _raise_callback_failure(callback_errors, "cleanup")
+    return python_version, tk_version
 
 
 def mock_patch(target, name: str, replacement):
@@ -586,10 +665,23 @@ def _unexpected_messagebox(*_args, **_kwargs):
     raise AssertionError("The hosted input settings flow opened an unexpected dialog")
 
 
-if __name__ == "__main__":
-    python_version, tk_version = _run_hosted_ui_check()
+def _main() -> int:
+    try:
+        python_version, tk_version = _run_hosted_ui_check()
+    except _InputCheckFailure as failure:
+        print(f"INPUTS_UI_FAIL stage={failure.stage} code={failure.code} line={failure.line}", file=sys.stderr)
+        return 1
+    except Exception as error:
+        code, line = _failure_details(type(error), error.__traceback__)
+        print(f"INPUTS_UI_FAIL stage=harness code={code} line={line}", file=sys.stderr)
+        return 1
     print(f"PYTHON_TK={python_version},{tk_version}")
     print("INPUTS_UI_OK")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main())
 
 
 # Signature: OpenAI-Codex_SourceCode02

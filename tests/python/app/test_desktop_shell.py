@@ -120,6 +120,127 @@ class DesktopShellGeometryTests(unittest.TestCase):
                 text=shell_text("Expand navigation", "zh-TW"),
             )
 
+    def test_sidebar_preserves_manual_visibility_across_resizing_and_scaling(self):
+        # OpenAI-Codex_SourceCode03: exercise the same callbacks used by the Tk bindings.
+        root = Mock()
+        root.focus_get.return_value = None
+        root.winfo_fpixels.return_value = 96
+        with (
+            patch.object(desktop_shell.language, "current", return_value="en-US"),
+            patch.multiple(desktop_shell.ttk, Frame=Mock(), Button=Mock(),
+                           Label=Mock(), Scrollbar=Mock()),
+            patch.object(desktop_shell.tk, "Canvas", Mock()),
+        ):
+            shell = desktop_shell.DesktopShell(
+                root, {"monitor": "Game Monitor"}, on_page=Mock(),
+                on_settings=Mock(), on_profile=Mock(),
+            )
+
+        def resize(width):
+            root.winfo_width.return_value = width
+            shell._on_configure(Mock(widget=root, width=width))
+
+        resize(720)
+        self.assertFalse(shell._nav_visible)
+        shell.sidebar.grid_remove.assert_called_once_with()
+        shell._nav_toggle.configure.assert_called_with(text="Expand navigation")
+        resize(1180)
+        self.assertTrue(shell._nav_visible)
+        shell._nav_toggle.configure.assert_called_with(text="Collapse navigation")
+        resize(720)
+        self.assertFalse(shell._nav_visible)
+        shell._toggle_navigation()
+        self.assertTrue(shell._nav_visible)
+        shell.sidebar.grid_remove.reset_mock()
+
+        resize(1180)
+        resize(720)
+        root.winfo_fpixels.return_value = 192
+        with patch.object(shell, "_reflow_children") as reflow:
+            shell._on_navigation_theme(Mock(widget=shell.sidebar))
+        reflow.assert_called_once_with(shell._nav_content, shell._nav_canvas.winfo_width())
+        self.assertTrue(shell._nav_visible)
+        shell.sidebar.grid_remove.assert_not_called()
+        shell.shell.columnconfigure.assert_called_with(0, minsize=360)
+        shell._nav_toggle.configure.assert_called_with(text="Collapse navigation")
+
+        shell._toggle_navigation()
+        resize(1600)
+        root.winfo_fpixels.return_value = 96
+        resize(1600)
+        self.assertFalse(shell._nav_visible)
+        shell.sidebar.grid_remove.assert_called_once_with()
+        shell.shell.columnconfigure.assert_called_with(0, minsize=0)
+        shell._nav_toggle.configure.assert_called_with(text="Expand navigation")
+
+    def test_sidebar_refits_button_text_using_measured_theme_padding(self):
+        class ButtonsFrame:
+            def winfo_children(self):
+                return [button]
+
+        class Button:
+            caption = "Settings"
+            tk = Mock()
+            tk.call.side_effect = lambda *args: len(args[-1]) * 10
+
+            def cget(self, option):
+                return "" if option == "style" else self.caption
+
+            def configure(self, *, text):
+                self.caption = text
+
+            def winfo_reqwidth(self):
+                return 80 + max(len(line) for line in self.caption.split("\n")) * 10
+
+        button = Button()
+        shell = object.__new__(desktop_shell.DesktopShell)
+        shell.root = Mock()
+        shell.root.winfo_fpixels.return_value = 192
+        shell._localized = [(button, "Settings")]
+        shell._language = "en-US"
+        frame = ButtonsFrame()
+        with patch.multiple(desktop_shell.ttk, Frame=ButtonsFrame, Button=Button, Style=Mock()):
+            shell._reflow_children(frame, 110)
+            self.assertEqual(button.caption, "Set\ntin\ngs")
+            self.assertLessEqual(button.winfo_reqwidth(), 110)
+            shell._reflow_children(frame, 220)
+        self.assertEqual(button.caption, "Settings")
+
+    def test_navigation_reveals_current_keyboard_focus_after_content_resizes(self):
+        shell = object.__new__(desktop_shell.DesktopShell)
+        shell.root, shell._nav_canvas, shell._nav_content = Mock(), Mock(), Mock()
+        canvas = shell._nav_canvas
+        canvas.bbox.return_value = (0, 0, 200, 600)
+        canvas.canvasx.return_value = canvas.canvasy.return_value = 0
+        canvas.winfo_width.return_value = 200
+        canvas.winfo_height.return_value = 160
+        canvas.winfo_rootx.return_value = canvas.winfo_rooty.return_value = 0
+        focused = Mock(master=shell._nav_content)
+        focused.winfo_ismapped.return_value = True
+        focused.winfo_rootx.return_value = 0
+        focused.winfo_rooty.return_value = 170
+        focused.winfo_width.return_value = 200
+        focused.winfo_height.return_value = 30
+        shell.root.focus_get.return_value = focused
+
+        shell._sync_navigation_scroll(None)
+        canvas.configure.assert_called_once_with(scrollregion=(0, 0, 200, 600))
+        canvas.yview_moveto.assert_called_once_with(40 / 600)
+        canvas.xview_moveto.assert_not_called()
+        focused.focus_set.assert_not_called()
+
+        shell.root.focus_get.return_value = Mock(master=None)
+        shell._sync_navigation_scroll(None)
+        canvas.yview_moveto.assert_called_once()
+
+    def test_home_onboarding_names_the_actual_teach_button_in_each_language(self):
+        from shadowplayer_worker.app.training_ui import training_text
+
+        source = "Complete a Teach round first. Open Teach, select Start Teach, and finish the round."
+        for code in ("en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN"):
+            with self.subTest(code=code):
+                self.assertIn(training_text("Start Teach", code), shell_text(source, code))
+
     def test_only_active_page_is_mapped_and_switch_resets_keyboard_focus(self):
         focused = [None]
         root = Mock()

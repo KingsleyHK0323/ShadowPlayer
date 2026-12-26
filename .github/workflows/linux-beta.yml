@@ -218,9 +218,10 @@ jobs:
               SHADOWPLAYER_HOSTED_LINUX_INPUTS=1 python -B "$GITHUB_WORKSPACE/tests/python/integration/verify_linux_inputs.py"
             '
 
+      # OpenAI-Codex_GitHubREPOManager02
       - name: Verify Linux shell integration under Xvfb
         if: ${{ !cancelled() && steps.env_ready.outcome == 'success' }}
-        timeout-minutes: 13
+        timeout-minutes: 5
         shell: bash
         run: |
           set -euo pipefail
@@ -231,7 +232,7 @@ jobs:
           export XDG_CONFIG_HOME="$HOME/.config"
           export XDG_CACHE_HOME="$HOME/.cache"
           export XDG_DATA_HOME="$HOME/.local/share"
-          timeout --signal=TERM --kill-after=5s 750s \
+          timeout --signal=TERM --kill-after=5s 270s \
             xvfb-run -a -s '-screen 0 1920x1080x24 -nolisten tcp +extension Composite +extension XTEST' \
             dbus-run-session -- bash -euo pipefail -c '
               openbox >/dev/null 2>&1 &
@@ -246,8 +247,63 @@ jobs:
               export PYTHONPATH="$GITHUB_WORKSPACE/src/python"
               timeout --foreground --signal=TERM --kill-after=5s 240s \
                 python -B "$GITHUB_WORKSPACE/tests/python/integration/verify_linux_shell.py"
-              # OpenAI-Codex_GitHubREPOManager02
+            '
+
+      - name: Verify Linux Teach integration under Xvfb
+        if: ${{ !cancelled() && steps.env_ready.outcome == 'success' }}
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          set -euo pipefail
+          home="$RUNNER_TEMP/shadowplayer-linux-teach-home-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          [[ ! -e "$home" && ! -L "$home" ]]
+          install -d -m 700 "$home"
+          export HOME="$home"
+          export XDG_CONFIG_HOME="$HOME/.config"
+          export XDG_CACHE_HOME="$HOME/.cache"
+          export XDG_DATA_HOME="$HOME/.local/share"
+          timeout --signal=TERM --kill-after=5s 270s \
+            xvfb-run -a -s '-screen 0 1920x1080x24 -nolisten tcp +extension Composite +extension XTEST' \
+            dbus-run-session -- bash -euo pipefail -c '
+              openbox >/dev/null 2>&1 &
+              wm_pid=$!
+              trap "kill $wm_pid 2>/dev/null || true; wait $wm_pid 2>/dev/null || true" EXIT
+              ready=0
+              for attempt in {1..40}; do
+                if xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -Eq "window id"; then ready=1; break; fi
+                sleep 0.1
+              done
+              [[ "$ready" -eq 1 ]]
+              export PYTHONPATH="$GITHUB_WORKSPACE/src/python"
               SHADOWPLAYER_HOSTED_UI=1 python -I -B "$GITHUB_WORKSPACE/tests/python/integration/verify_teach_ui.py"
+            '
+
+      - name: Verify Linux workspace integration under Xvfb
+        if: ${{ !cancelled() && steps.env_ready.outcome == 'success' }}
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          set -euo pipefail
+          home="$RUNNER_TEMP/shadowplayer-linux-workspace-home-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          [[ ! -e "$home" && ! -L "$home" ]]
+          install -d -m 700 "$home"
+          export HOME="$home"
+          export XDG_CONFIG_HOME="$HOME/.config"
+          export XDG_CACHE_HOME="$HOME/.cache"
+          export XDG_DATA_HOME="$HOME/.local/share"
+          timeout --signal=TERM --kill-after=5s 270s \
+            xvfb-run -a -s '-screen 0 1920x1080x24 -nolisten tcp +extension Composite +extension XTEST' \
+            dbus-run-session -- bash -euo pipefail -c '
+              openbox >/dev/null 2>&1 &
+              wm_pid=$!
+              trap "kill $wm_pid 2>/dev/null || true; wait $wm_pid 2>/dev/null || true" EXIT
+              ready=0
+              for attempt in {1..40}; do
+                if xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -Eq "window id"; then ready=1; break; fi
+                sleep 0.1
+              done
+              [[ "$ready" -eq 1 ]]
+              export PYTHONPATH="$GITHUB_WORKSPACE/src/python"
               SHADOWPLAYER_HOSTED_UI=1 timeout --foreground --signal=TERM --kill-after=5s 240s \
                 python -I -B "$GITHUB_WORKSPACE/tests/python/integration/verify_workspace_ui.py"
             '

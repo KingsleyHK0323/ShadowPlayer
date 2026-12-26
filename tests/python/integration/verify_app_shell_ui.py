@@ -13,6 +13,7 @@ OpenAI-Codex_SourceCode01
 from __future__ import annotations
 
 from contextlib import ExitStack
+from enum import Enum
 import os
 from pathlib import Path
 import sys
@@ -73,6 +74,76 @@ class _CheckFailure(RuntimeError):
         self.line = line
 
 
+# OpenAI-Codex_SourceCode05
+class _DriverPhase(Enum):
+    STARTUP = "STARTUP"
+    HOME = "HOME"
+    HOME_STEPS = "HOME_STEPS"
+    SETTINGS_LAYOUT = "SETTINGS_LAYOUT"
+    UPDATE_REFUSAL = "UPDATE_REFUSAL"
+    MONITOR = "MONITOR"
+    TEACH = "TEACH"
+    IMITATE = "IMITATE"
+    AI_ASSIST = "AI_ASSIST"
+    PROVIDER_DIALOG = "PROVIDER_DIALOG"
+    LEARNING_DATA = "LEARNING_DATA"
+    HOME_RETURN = "HOME_RETURN"
+    SHUTDOWN = "SHUTDOWN"
+
+
+_DRIVER_MODULES = {
+    "__main__": "verify_app_shell_ui",
+    "verify_app_shell_ui": "verify_app_shell_ui",
+    "verify_shell_common": "verify_shell_common",
+    "tkinter": "tkinter",
+    "tkinter.ttk": "ttk",
+    "shadowplayer_worker.app.desktop_shell": "desktop_shell",
+    "shadowplayer_worker.app.display_language_ui": "display_language_ui",
+    "shadowplayer_worker.app.learning_workspace_ui": "learning_workspace_ui",
+    "shadowplayer_worker.app.monitor_ui": "monitor_ui",
+    "shadowplayer_worker.app.scope_preview": "scope_preview",
+    "shadowplayer_worker.app.training_ui": "training_ui",
+    "shadowplayer_worker.app.update_ui": "update_ui",
+    "shadowplayer_worker.practice.visual_play": "visual_play",
+}
+_DRIVER_EXCEPTION_KINDS = (
+    (AssertionError, "AssertionError"),
+    (AttributeError, "AttributeError"),
+    (IndexError, "IndexError"),
+    (KeyError, "KeyError"),
+    (NameError, "NameError"),
+    (OSError, "OSError"),
+    (RuntimeError, "RuntimeError"),
+    (TypeError, "TypeError"),
+    (ValueError, "ValueError"),
+)
+
+
+class _DriverFailure(_CheckFailure):
+    def __init__(self, error: Exception, phase: _DriverPhase, tcl_error: type[Exception]) -> None:
+        origin = error.__traceback__
+        leaf = origin
+        while leaf is not None and leaf.tb_next is not None:
+            leaf = leaf.tb_next
+        inner_line = 0 if leaf is None else leaf.tb_lineno
+        module_name = None if leaf is None else leaf.tb_frame.f_globals.get("__name__")
+        super().__init__("DRIVER", "UNEXPECTED_DRIVER_EXCEPTION", inner_line)
+        self.caller_line = 0 if origin is None else origin.tb_lineno
+        self.module = _DRIVER_MODULES.get(module_name, "other") if type(module_name) is str else "other"
+        self.exception_kind = next(
+            (label for kind, label in (*_DRIVER_EXCEPTION_KINDS, (tcl_error, "TclError"))
+             if type(error) is kind),
+            "other",
+        )
+        self.phase = phase.value
+
+    def diagnostic_fields(self) -> str:
+        return (
+            f" module={self.module} exception_kind={self.exception_kind} phase={self.phase}"
+            f" caller_line={self.caller_line} inner_line={self.line}"
+        )
+
+
 def _check(condition: bool, stage: str, code: str) -> None:
     if condition is not True:
         raise _CheckFailure(stage, code, sys._getframe(1).f_lineno)
@@ -86,8 +157,9 @@ def _last_traceback_line(tb) -> int:
     return line
 
 
-def _emit_failure(stage: str, code: str, line: int) -> int:
-    print(f"APP_SHELL_UI_FAILED stage={stage} code={code} line={line}", file=sys.stderr)
+def _emit_failure(stage: str, code: str, line: int, *, driver_failure: _DriverFailure | None = None) -> int:
+    context = "" if driver_failure is None else driver_failure.diagnostic_fields()
+    print(f"APP_SHELL_UI_FAILED stage={stage} code={code} line={line}{context}", file=sys.stderr)
     return 1
 
 
@@ -1634,6 +1706,7 @@ def _run_ui(runner_temp: Path, source_root: Path) -> int:
 
     def drive(root) -> None:
         state["driver_started"] = True
+        phase = _DriverPhase.STARTUP
 
         try:
             root.update_idletasks()
@@ -1641,6 +1714,7 @@ def _run_ui(runner_temp: Path, source_root: Path) -> int:
             _check(tuple(scope_preview.APP_PAGE_LABELS.values()) == EXPECTED_PAGE_LABELS,
                    "NAVIGATION", "PAGE_LABEL_SET_CHANGED")
 
+            phase = _DriverPhase.HOME
             navigation = shell_navigation(root, EXPECTED_PAGE_LABELS)
 
             def selected_pages():
@@ -1651,11 +1725,22 @@ def _run_ui(runner_temp: Path, source_root: Path) -> int:
 
             _check(selected_pages() == ("Home",), "NAVIGATION", "HOME_NOT_SELECTED")
             state["page_trace"].append("Home")
+            phase = _DriverPhase.HOME_STEPS
             check_home_steps(root, EXPECTED_PAGE_LABELS)
+            phase = _DriverPhase.SETTINGS_LAYOUT
             check_shell_layout(root, EXPECTED_PAGE_LABELS, "Settings")
+            phase = _DriverPhase.UPDATE_REFUSAL
             check_update_refusal(root)
 
+            page_phases = {
+                "Game Monitor": _DriverPhase.MONITOR,
+                "Teach": _DriverPhase.TEACH,
+                "Imitate": _DriverPhase.IMITATE,
+                "AI assist": _DriverPhase.AI_ASSIST,
+                "Learning data": _DriverPhase.LEARNING_DATA,
+            }
             for label in EXPECTED_PAGE_LABELS[1:]:
+                phase = page_phases[label]
                 open_navigation(root, navigation[label])
                 reveal(root, navigation[label])
                 navigation[label].invoke()
@@ -1707,6 +1792,7 @@ def _run_ui(runner_temp: Path, source_root: Path) -> int:
                     configure_matches = _buttons(ai_page, "Configure AI…")
                     _check(len(configure_matches) == 1,
                            "PROVIDER_DIALOG", "CONFIGURE_BUTTON_NOT_UNIQUE")
+                    phase = _DriverPhase.PROVIDER_DIALOG
                     configure_matches[0].invoke()
                     root.update_idletasks()
                     _check(state["failure"] is None,
@@ -1715,6 +1801,7 @@ def _run_ui(runner_temp: Path, source_root: Path) -> int:
                         root, state, ai_assist, scope_preview, ollama_local, tk, patch,
                     )
 
+            phase = _DriverPhase.HOME_RETURN
             open_navigation(root, navigation["Home"])
             reveal(root, navigation["Home"])
             navigation["Home"].invoke()
@@ -1733,6 +1820,7 @@ def _run_ui(runner_temp: Path, source_root: Path) -> int:
 
             _check(not state["blocked_calls"], "ISOLATION", "BLOCKED_SIDE_EFFECT_ATTEMPTED")
 
+            phase = _DriverPhase.SHUTDOWN
             close_command = root.protocol("WM_DELETE_WINDOW")
             _check(isinstance(close_command, str) and bool(close_command),
                    "SHUTDOWN", "CLOSE_PROTOCOL_MISSING")
@@ -1744,13 +1832,7 @@ def _run_ui(runner_temp: Path, source_root: Path) -> int:
             _remember_failure(state, error)
             destroy_after_failure(root)
         except Exception as error:
-            _remember_failure(
-                state,
-                _CheckFailure(
-                    "DRIVER", "UNEXPECTED_DRIVER_EXCEPTION",
-                    _last_traceback_line(error.__traceback__),
-                ),
-            )
+            _remember_failure(state, _DriverFailure(error, phase, tk.TclError))
             destroy_after_failure(root)
 
     def timeout(root) -> None:
@@ -1850,7 +1932,8 @@ def main() -> int:
         if result != 0:
             return result
     except _CheckFailure as error:
-        return _emit_failure(error.stage, error.code, error.line)
+        driver_failure = error if isinstance(error, _DriverFailure) else None
+        return _emit_failure(error.stage, error.code, error.line, driver_failure=driver_failure)
     except Exception as error:
         return _emit_failure("HARNESS", "UNEXPECTED_EXCEPTION", _last_traceback_line(error.__traceback__))
 

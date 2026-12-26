@@ -269,7 +269,6 @@ class ParseOutputTests(unittest.TestCase):
 
 class CollectionTests(unittest.TestCase):
     def test_hosted_warning_suite_populates_counts_without_publishing_log_text(self) -> None:
-        client = _fixture_client()
         lines = [
             f"test_case_{number} (tests.python.synthetic.Suite.test_case_{number}) ... "
             + ("skipped 'synthetic'" if number < 31 else "ok")
@@ -294,6 +293,7 @@ class CollectionTests(unittest.TestCase):
         ])
         for invalid in (False, True):
             with self.subTest(invalid=invalid), tempfile.TemporaryDirectory() as directory:
+                client = _fixture_client()
                 hosted_lines = [
                     line.replace(":278:", ":0:") if invalid else line for line in lines
                 ]

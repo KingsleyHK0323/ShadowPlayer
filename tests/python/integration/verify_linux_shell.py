@@ -57,6 +57,7 @@ class _CallbackPhase(Enum):
     STARTUP = "STARTUP"
     NOTICE_XDG = "NOTICE_XDG"
     HOME = "HOME"
+    HOME_STEPS = "HOME_STEPS"
     SETTINGS_LAYOUT = "SETTINGS_LAYOUT"
     UPDATE_REFUSAL = "UPDATE_REFUSAL"
     UPDATE_CHOICES = "UPDATE_CHOICES"
@@ -98,10 +99,15 @@ _CALLBACK_EXCEPTION_KINDS = (
 )
 
 
+def _leaf_traceback(tb):
+    while tb is not None and tb.tb_next is not None:
+        tb = tb.tb_next
+    return tb
+
+
 class _CallbackFailure(_CheckFailure):
     def __init__(self, exc_type, trace, phase: _CallbackPhase) -> None:
-        while trace is not None and trace.tb_next is not None:
-            trace = trace.tb_next
+        trace = _leaf_traceback(trace)
         line = 0 if trace is None else trace.tb_lineno
         module_name = None if trace is None else trace.tb_frame.f_globals.get("__name__")
         super().__init__("CALLBACK", "TK_CALLBACK_EXCEPTION", line)
@@ -110,6 +116,27 @@ class _CallbackFailure(_CheckFailure):
             (label for kind, label in _CALLBACK_EXCEPTION_KINDS if exc_type is kind), "other",
         )
         self.phase = phase.value
+
+
+class _DriverFailure(_CheckFailure):
+    def __init__(self, error: Exception, phase: _CallbackPhase) -> None:
+        origin = error.__traceback__
+        leaf = _leaf_traceback(origin)
+        inner_line = 0 if leaf is None else leaf.tb_lineno
+        module_name = None if leaf is None else leaf.tb_frame.f_globals.get("__name__")
+        super().__init__("DRIVER", "UNEXPECTED_DRIVER_EXCEPTION", inner_line)
+        self.caller_line = 0 if origin is None else origin.tb_lineno
+        self.module = _CALLBACK_MODULES.get(module_name, "other") if type(module_name) is str else "other"
+        self.exception_kind = next(
+            (label for kind, label in _CALLBACK_EXCEPTION_KINDS if type(error) is kind), "other",
+        )
+        self.phase = phase.value
+
+    def diagnostic_fields(self) -> str:
+        return (
+            f" module={self.module} exception_kind={self.exception_kind} phase={self.phase}"
+            f" caller_line={self.caller_line} inner_line={self.line}"
+        )
 
 
 class _WallTimeout(BaseException):
@@ -754,6 +781,7 @@ def _run_ui(source_root: Path, runner_temp: Path, sandbox_root: Path) -> None:
             _require(selected_pages(navigation) == ("Home",),
                      "NAVIGATION", "HOME_NOT_SELECTED")
             state["page_trace"].append("Home")
+            state["callback_phase"] = _CallbackPhase.HOME_STEPS
             check_home_steps(root, EXPECTED_PAGE_LABELS)
             state["callback_phase"] = _CallbackPhase.SETTINGS_LAYOUT
             check_shell_layout(root, EXPECTED_PAGE_LABELS, "Settings")
@@ -976,10 +1004,7 @@ def _run_ui(source_root: Path, runner_temp: Path, sandbox_root: Path) -> None:
             destroy_after_failure()
         except Exception as error:
             if state["failure"] is None:
-                state["failure"] = _CheckFailure(
-                    "DRIVER", "UNEXPECTED_DRIVER_EXCEPTION",
-                    _last_traceback_line(error.__traceback__),
-                )
+                state["failure"] = _DriverFailure(error, state["callback_phase"])
             destroy_after_failure()
 
     def timeout(root) -> None:
@@ -1245,14 +1270,16 @@ def main() -> int:
         print("LINUX_SHELL_UI_FAILED stage=WALL code=WALL_TIMEOUT", file=sys.stderr)
         return 1
     except _CheckFailure as error:
-        callback_context = ""
+        failure_context = ""
         if isinstance(error, _CallbackFailure):
-            callback_context = (
+            failure_context = (
                 f" module={error.module} exception_kind={error.exception_kind} phase={error.phase}"
             )
+        elif isinstance(error, _DriverFailure):
+            failure_context = error.diagnostic_fields()
         print(
             f"LINUX_SHELL_UI_FAILED stage={error.stage} code={error.code} line={error.line}"
-            f"{callback_context}",
+            f"{failure_context}",
             file=sys.stderr,
         )
         return 1

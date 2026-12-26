@@ -12,6 +12,22 @@ SELECTED_STYLE = "SelectedNav.TButton"
 HOME_STEPS = ("1. Teach", "2. Imitate", "3. Review & Export ZIP")
 
 
+# OpenAI-Codex_SourceCode04
+class ShellCheckFailure(AssertionError):
+    """A fixed hosted failure code with numeric, window-relative geometry."""
+
+    def __init__(self, stage, code, root, *, target="CONTROL", geometry=()):
+        super().__init__(code)
+        self.stage = stage
+        self.code = code
+        self.target = target
+        self.layout = (
+            root.winfo_width(), root.winfo_height(),
+            round(float(root.tk.call("tk", "scaling")) * 72 * 100 / 96),
+        )
+        self.geometry = geometry
+
+
 @contextmanager
 def declined_update_checks():
     """Model a prior refusal and reject any unexpected update transport."""
@@ -77,112 +93,171 @@ def navigation(root, labels):
         and str(child.cget("style")) == SELECTED_STYLE
     ]
     if len(selected) != 1:
-        raise AssertionError("The shell must have one selected navigation button")
+        raise ShellCheckFailure("SHELL_NAVIGATION", "SELECTED_NAVIGATION_NOT_UNIQUE", root)
     parent = selected[0].master
-    return {label: button(parent, label, direct=True, allow_wrap=True) for label in labels}
+    try:
+        return {label: button(parent, _shell_caption(label), direct=True, allow_wrap=True)
+                for label in labels}
+    except AssertionError:
+        raise ShellCheckFailure("SHELL_NAVIGATION", "NAVIGATION_BUTTON_NOT_UNIQUE", root) from None
 
 
-def _set_navigation_visibility(root, nav_button, visible):
+def _shell_caption(source):
     from shadowplayer_worker.app import display_language
     from shadowplayer_worker.app.desktop_shell import shell_text
 
-    code = display_language.current()
-    expanded = shell_text("Collapse navigation", code)
-    collapsed = shell_text("Expand navigation", code)
+    return shell_text(source, display_language.current())
+
+
+def _navigation_toggle(root):
+    expanded = _shell_caption("Collapse navigation")
+    collapsed = _shell_caption("Expand navigation")
+    matches = [
+        item for item in widgets(root)
+        if item.winfo_class() in ("Button", "TButton")
+        and any(_caption_matches(displayed_text(item), caption) for caption in (expanded, collapsed))
+    ]
+    if len(matches) != 1:
+        raise ShellCheckFailure("SHELL_NAVIGATION", "TOGGLE_NOT_UNIQUE", root)
+    toggle = matches[0]
+    disabled = (toggle.instate(("disabled",)) if toggle.winfo_class() == "TButton"
+                else str(toggle.cget("state")) == "disabled")
+    if toggle.winfo_viewable() != 1 or disabled:
+        raise ShellCheckFailure("SHELL_NAVIGATION", "TOGGLE_UNAVAILABLE", root)
+    return toggle, expanded, collapsed
+
+
+def _set_navigation_visibility(root, nav_button, visible):
+    # Deliver Configure and Map/Unmap events before reading the paired state.
+    root.update()
+    toggle, expanded, collapsed = _navigation_toggle(root)
     currently_visible = nav_button.winfo_viewable() == 1
-    toggle = button(root, expanded if currently_visible else collapsed)
-    if toggle.winfo_viewable() != 1 or str(toggle.cget("state")) == "disabled":
-        raise AssertionError("Navigation toggle is unavailable")
+    if not _caption_matches(displayed_text(toggle), expanded if currently_visible else collapsed):
+        raise ShellCheckFailure("SHELL_NAVIGATION", "TOGGLE_CAPTION_BEFORE_INVOCATION", root)
     if currently_visible != visible:
-        reveal(root, toggle)
+        reveal(root, toggle, target="NAV_TOGGLE")
         toggle.invoke()
-        root.update_idletasks()
-    if ((nav_button.winfo_viewable() == 1) != visible
-            or displayed_text(toggle) != (expanded if visible else collapsed)):
-        raise AssertionError("Navigation visibility and toggle text disagree")
+        root.update()
+    _check_navigation_result(root, nav_button, toggle, visible, expanded if visible else collapsed)
+
+
+def _check_navigation_result(root, nav_button, toggle, visible, caption):
+    if (nav_button.winfo_viewable() == 1) != visible:
+        raise ShellCheckFailure("SHELL_NAVIGATION", "VISIBILITY_AFTER_INVOCATION", root)
+    if toggle.winfo_viewable() != 1 or not _caption_matches(displayed_text(toggle), caption):
+        raise ShellCheckFailure("SHELL_NAVIGATION", "TOGGLE_CAPTION_AFTER_INVOCATION", root)
 
 
 def open_navigation(root, nav_button):
     _set_navigation_visibility(root, nav_button, True)
 
 
-def _inside(widget, ancestor):
+def _canvas_inset(canvas):
+    return sum(canvas.winfo_pixels(canvas.cget(option))
+               for option in ("highlightthickness", "borderwidth"))
+
+
+def _relative_bounds(widget, ancestor):
+    return (widget.winfo_rootx() - ancestor.winfo_rootx(),
+            widget.winfo_rooty() - ancestor.winfo_rooty(),
+            widget.winfo_width(), widget.winfo_height(),
+            ancestor.winfo_width(), ancestor.winfo_height())
+
+
+def _inside(widget, ancestor, *, inset=0):
+    x, y, width, height, ancestor_width, ancestor_height = _relative_bounds(widget, ancestor)
     return (
-        widget.winfo_viewable() == 1
-        and ancestor.winfo_viewable() == 1
-        and widget.winfo_width() > 0 and widget.winfo_height() > 0
-        and ancestor.winfo_rootx() <= widget.winfo_rootx()
-        and ancestor.winfo_rooty() <= widget.winfo_rooty()
-        and widget.winfo_rootx() + widget.winfo_width()
-        <= ancestor.winfo_rootx() + ancestor.winfo_width()
-        and widget.winfo_rooty() + widget.winfo_height()
-        <= ancestor.winfo_rooty() + ancestor.winfo_height()
+        widget.winfo_viewable() == 1 and ancestor.winfo_viewable() == 1
+        and width > 0 and height > 0
+        and inset <= x and x + width <= ancestor_width - inset
+        and inset <= y and y + height <= ancestor_height - inset
     )
 
 
-def reveal(root, widget, *, focus=False):
+def _scroll_into_view(move, start, size, first, visible, origin, extent):
+    if visible <= 0 or size > visible:
+        return
+    if first <= start and start + size <= first + visible:
+        return
+    desired = start if start < first else start + size - visible
+    move(max(0.0, min(1.0, (desired - origin) / extent)))
+
+
+def reveal(root, widget, *, focus=False, target="CONTROL"):
     """Scroll real canvas ancestors and check the target's client bounds."""
-    top = widget.winfo_toplevel()
-    if top is not root:
-        raise AssertionError("Target is outside the requested window")
+    stage = "SHELL_VISIBILITY"
+    if widget.winfo_toplevel() is not root:
+        raise ShellCheckFailure(stage, "TARGET_WINDOW_MISMATCH", root, target=target)
     ancestors = []
     parent = widget.master
     while parent is not None and parent is not root:
         ancestors.append(parent)
         parent = parent.master
     if parent is not root:
-        raise AssertionError("Target has no window ancestor")
+        raise ShellCheckFailure(stage, "TARGET_ANCESTRY_MISSING", root, target=target)
     if focus:
         widget.focus_set()
+    root.update()
+    if not widget.winfo_viewable():
+        raise ShellCheckFailure(stage, "TARGET_NOT_MAPPED", root, target=target)
     for canvas in (item for item in ancestors if item.winfo_class() == "Canvas"):
         root.update_idletasks()
         if not canvas.winfo_viewable():
-            raise AssertionError("Target canvas is hidden")
+            raise ShellCheckFailure(stage, "CANVAS_NOT_MAPPED", root, target=target)
         region = canvas.tk.splitlist(canvas.cget("scrollregion"))
         if len(region) != 4:
             region = canvas.bbox("all")
         if not region:
-            raise AssertionError("Target canvas has no content bounds")
+            raise ShellCheckFailure(stage, "CANVAS_REGION_MISSING", root, target=target)
         left, top_y, right, bottom = map(float, region)
         if right <= left or bottom <= top_y:
-            raise AssertionError("Target canvas has invalid content bounds")
-        x = canvas.canvasx(widget.winfo_rootx() - canvas.winfo_rootx())
-        y = canvas.canvasy(widget.winfo_rooty() - canvas.winfo_rooty())
-        x0, y0 = canvas.canvasx(0), canvas.canvasy(0)
-        width, height = canvas.winfo_width(), canvas.winfo_height()
-        if x < x0:
-            x0 = x
-        elif x + widget.winfo_width() > x0 + width:
-            x0 = x + widget.winfo_width() - width
-        if y < y0:
-            y0 = y
-        elif y + widget.winfo_height() > y0 + height:
-            y0 = y + widget.winfo_height() - height
-        canvas.xview_moveto(max(0.0, min(1.0, (x0 - left) / (right - left))))
-        canvas.yview_moveto(max(0.0, min(1.0, (y0 - top_y) / (bottom - top_y))))
-    root.update_idletasks()
-    if not all(_inside(widget, ancestor) for ancestor in (*ancestors, root)):
-        raise AssertionError("Target is clipped by an ancestor")
+            raise ShellCheckFailure(stage, "CANVAS_REGION_INVALID", root, target=target)
+        x, y, width, height, outer_width, outer_height = _relative_bounds(widget, canvas)
+        inset = _canvas_inset(canvas)
+        _scroll_into_view(canvas.xview_moveto, canvas.canvasx(x), width, canvas.canvasx(inset),
+                          outer_width - 2 * inset, left, right - left)
+        _scroll_into_view(canvas.yview_moveto, canvas.canvasy(y), height, canvas.canvasy(inset),
+                          outer_height - 2 * inset, top_y, bottom - top_y)
+    root.update()
+    for depth, ancestor in enumerate((*ancestors, root), start=1):
+        is_canvas = ancestor.winfo_class() == "Canvas"
+        inset = _canvas_inset(ancestor) if is_canvas else 0
+        if not _inside(widget, ancestor, inset=inset):
+            bounds = (*_relative_bounds(widget, ancestor), inset, depth)
+            code = "TARGET_CLIPPED_BY_CANVAS" if is_canvas else "TARGET_CLIPPED_BY_ANCESTOR"
+            raise ShellCheckFailure(stage, code, root, target=target, geometry=bounds)
 
 
 def check_home_steps(root, labels, step_labels=HOME_STEPS):
     nav = navigation(root, labels)
     open_navigation(root, nav["Home"])
+    reveal(root, nav["Home"], target="HOME_NAV")
     nav["Home"].invoke()
-    root.update_idletasks()
-    for step, destination in zip(step_labels, ("Teach", "Imitate", "Learning data"), strict=True):
-        target = button(root, step)
-        reveal(root, target)
+    root.update()
+    for step, destination, target_code in zip(
+        step_labels, ("Teach", "Imitate", "Learning data"),
+        ("HOME_TEACH", "HOME_IMITATE", "HOME_LEARNING_DATA"), strict=True,
+    ):
+        try:
+            target = button(root, _shell_caption(step), allow_wrap=True)
+        except AssertionError:
+            raise ShellCheckFailure(
+                "SHELL_NAVIGATION", "HOME_STEP_NOT_UNIQUE", root, target=target_code,
+            ) from None
+        reveal(root, target, target=target_code)
         target.invoke()
-        root.update_idletasks()
+        root.update()
         nav = navigation(root, labels)
         if str(nav[destination].cget("style")) != SELECTED_STYLE:
-            raise AssertionError("Home step did not open its intended page")
+            raise ShellCheckFailure(
+                "SHELL_NAVIGATION", "HOME_STEP_DESTINATION", root, target=target_code,
+            )
         open_navigation(root, nav["Home"])
+        reveal(root, nav["Home"], target="HOME_NAV")
         nav["Home"].invoke()
-        root.update_idletasks()
+        root.update()
     if str(navigation(root, labels)["Home"].cget("style")) != SELECTED_STYLE:
-        raise AssertionError("Home was not restored")
+        raise ShellCheckFailure("SHELL_NAVIGATION", "HOME_NOT_RESTORED", root)
 
 
 def _resize(root, width, height, *, geometry=None):
@@ -244,6 +319,8 @@ def _page_hosts(home_control, teach_control, page_count):
 
 def _check_active_page_tab_order(root, labels, initial):
     """Exercise normal Tab routing before and after activating a different page."""
+    from shadowplayer_worker.app import display_language
+
     nav = navigation(root, labels)
 
     def activate(label):
@@ -254,7 +331,7 @@ def _check_active_page_tab_order(root, labels, initial):
 
     def named_control(label):
         matches = [item for item in widgets(root) if item.winfo_class() in ("TButton", "Button")
-                   and " ".join(displayed_text(item).split()) == label]
+                   and _caption_matches(displayed_text(item), label)]
         if len(matches) != 1:
             raise AssertionError("A page focus witness is missing or ambiguous")
         return matches[0]
@@ -278,8 +355,8 @@ def _check_active_page_tab_order(root, labels, initial):
     try:
         if initial != "Home":
             activate("Home")
-        home_control = named_control("Check for updates…")
-        teach_control = named_control("Start Teach")
+        home_control = named_control(_shell_caption("Check for updates…"))
+        teach_control = named_control(display_language.text("Start Teach", display_language.current()))
         home_page, teach_page, pages = _page_hosts(home_control, teach_control, len(labels))
         root.focus_force()  # Activate only the hosted test's own Tk toplevel.
         root.update()
@@ -297,12 +374,11 @@ def _check_active_page_tab_order(root, labels, initial):
 
 def _exercise_scaled_narrow_navigation(root, nav, initial):
     """Open the collapsed sidebar through its real keyboard focus route."""
-    from shadowplayer_worker.app import display_language
-    from shadowplayer_worker.app.desktop_shell import shell_text
-
-    code = display_language.current()
-    toggle = button(root, shell_text("Expand navigation", code))
-    reveal(root, toggle)
+    root.update()
+    toggle, expanded, collapsed = _navigation_toggle(root)
+    if nav[initial].winfo_viewable() or not _caption_matches(displayed_text(toggle), collapsed):
+        raise ShellCheckFailure("SHELL_NAVIGATION", "NARROW_SIDEBAR_NOT_COLLAPSED", root)
+    reveal(root, toggle, target="NAV_TOGGLE")
     root.focus_force()  # Activate only the hosted test's own Tk toplevel.
     root.update()
     collapsed_order = _tab_traversal(root)
@@ -310,13 +386,11 @@ def _exercise_scaled_narrow_navigation(root, nav, initial):
         raise AssertionError("Collapsed navigation was reachable or its toggle was skipped")
     _tab_traversal(root, stop_at=toggle)
     toggle.invoke()
-    root.update_idletasks()
-    if (not nav[initial].winfo_viewable()
-            or displayed_text(toggle) != shell_text("Collapse navigation", code)):
-        raise AssertionError("Keyboard navigation did not expand the narrow sidebar")
+    root.update()
+    _check_navigation_result(root, nav[initial], toggle, True, expanded)
     if not set(nav.values()).issubset(_tab_traversal(root)):
-        raise AssertionError("Expanded narrow navigation was not reachable by Tab")
-    reveal(root, nav[initial])
+        raise ShellCheckFailure("SHELL_NAVIGATION", "NARROW_NAVIGATION_TAB_UNREACHABLE", root)
+    reveal(root, nav[initial], target="ACTIVE_NAV")
 
 
 def _check_settings_actions(dialog, canvas, top):
@@ -426,7 +500,9 @@ def _check_settings_canvas(root, dialog):
 
 def _check_scaled_narrow_settings(root, active_nav, settings_label):
     """Reach Settings through Tab and open it without saving any preferences."""
-    settings = button(active_nav.master, settings_label, direct=True, allow_wrap=True)
+    settings = button(
+        active_nav.master, _shell_caption(settings_label), direct=True, allow_wrap=True,
+    )
     sidebar = settings.master.master
     if sidebar.winfo_class() != "Canvas" or not sidebar.winfo_viewable():
         raise AssertionError("The Settings button has no visible navigation viewport")
@@ -443,8 +519,15 @@ def _check_scaled_narrow_settings(root, active_nav, settings_label):
         top = sidebar.yview()[0]
         clipped_at_top = not _inside(settings, sidebar)
         _tab_traversal(root, stop_at=settings)
-        if not _inside(settings, sidebar) or not _inside(settings, root):
-            raise AssertionError("Tab focused a clipped Settings button")
+        inset = _canvas_inset(sidebar)
+        inside_sidebar = _inside(settings, sidebar, inset=inset)
+        if not inside_sidebar or not _inside(settings, root):
+            ancestor = root if inside_sidebar else sidebar
+            bounds = (*_relative_bounds(settings, ancestor), inset if ancestor is sidebar else 0)
+            raise ShellCheckFailure(
+                "SHELL_SETTINGS", "TAB_FOCUSED_CLIPPED_SETTINGS", root,
+                target="SETTINGS_NAV", geometry=bounds,
+            )
         if clipped_at_top and sidebar.yview()[0] <= top:
             raise AssertionError("Focusing Settings did not scroll the navigation")
 
@@ -482,7 +565,11 @@ def _check_settings_button_size(settings, style, padding):
     minimum_height = len(lines) * line_height + 2 * padding[1]
     if (settings.winfo_reqwidth() < minimum_width or settings.winfo_width() < minimum_width
             or settings.winfo_reqheight() < minimum_height or settings.winfo_height() < minimum_height):
-        raise AssertionError("The scaled Settings button does not fit its text and padding")
+        raise ShellCheckFailure(
+            "SHELL_SETTINGS", "BUTTON_TEXT_OR_PADDING_CLIPPED", settings.winfo_toplevel(),
+            target="SETTINGS_NAV", geometry=(settings.winfo_width(), settings.winfo_height(),
+                                             minimum_width, minimum_height),
+        )
 
 
 def _theme_dimensions(root, style):
@@ -544,7 +631,9 @@ def check_shell_layout(root, labels, settings_label):
                 _exercise_scaled_narrow_navigation(root, nav, initial)
             else:
                 open_navigation(root, nav[initial])
-            settings = button(nav[initial].master, settings_label, direct=True, allow_wrap=True)
+            settings = button(
+                nav[initial].master, _shell_caption(settings_label), direct=True, allow_wrap=True,
+            )
             _check_settings_button_size(settings, style, padding)
             if width == 720 or (width, factor) in ((1180, 1.5), (1600, 2.0)):
                 _check_active_page_tab_order(root, labels, initial)
@@ -562,7 +651,8 @@ def check_shell_layout(root, labels, settings_label):
                 continue  # Keep the existing navigation geometry cases below.
             root.focus_force()  # Only the hosted test's own Tk window.
             for item in (*nav.values(), settings):
-                reveal(root, item, focus=True)
+                target_code = "SETTINGS_NAV" if item is settings else "NAV_FOCUS"
+                reveal(root, item, focus=True, target=target_code)
                 root.update()
                 if root.focus_get() is not item:
                     raise AssertionError("Navigation focus did not reach the control")

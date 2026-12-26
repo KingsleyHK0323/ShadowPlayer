@@ -1,5 +1,26 @@
 """Practice and embedded Teach and Imitate display messages. OpenAI-Codex."""
 
+# OpenAI-Codex_SourceCode01: Share corrected English guidance without changing source keys.
+_TEACH_GUIDE_SOURCE = (
+    "Start Teach asks before replacing an existing in-memory demonstration. Complete the round to "
+    "train PlayStyle. The score shows catches for the round. Start supplementary Teach… keeps the "
+    "current model until you review and confirm the whole round. Pending examples stay out of the "
+    "model until confirmation. In Learning data, select the learning ZIP and choose Export "
+    "selected… before closing the app to keep a local copy."
+)
+_TEACH_READY_SOURCE = "Ready to choose a Teach round on the in-app canvas."
+TRAINING_ENGLISH_COPY = {
+    _TEACH_GUIDE_SOURCE: (
+        "Start Teach asks before replacing an existing in-memory demonstration. Complete the "
+        "round to train PlayStyle. The score shows catches for the round. Start supplementary "
+        "Teach… keeps the current model until you review and confirm the whole round. Pending "
+        "examples stay out of the model until confirmation. "
+        "In Learning data, select Learning data or Model (included in learning ZIP), then choose "
+        "Export selected… before closing the app to keep a local copy."
+    ),
+    _TEACH_READY_SOURCE: "Choose Start Teach to begin a round on the in-app canvas.",
+}
+
 MESSAGES: dict[str, tuple[str, str, str, str]] = {
     "FIRST-PARTY OFFLINE PRACTICE": (
         "FIRST-PARTY OFFLINE PRACTICE",
@@ -369,11 +390,11 @@ MESSAGES: dict[str, tuple[str, str, str, str]] = {
         "回合分數顯示接住的數量。本機模型就緒狀態見上方。",
         "回合分数显示接住的数量。本地模型就绪状态见上方。",
     ),
-    "Start Teach asks before replacing an existing in-memory demonstration. Complete the round to train PlayStyle. The score shows catches for the round. Start supplementary Teach… keeps the current model until you review and confirm the whole round. Pending examples stay out of the model until confirmation. In Learning data, select the learning ZIP and choose Export selected… before closing the app to keep a local copy.": (
-        "Start Teach asks before replacing an existing in-memory demonstration. Complete the round to train PlayStyle. The score shows catches for the round. Start supplementary Teach… keeps the current model until you review and confirm the whole round. Pending examples stay out of the model until confirmation. In Learning data, select the learning ZIP and choose Export selected… before closing the app to keep a local copy.",
-        "開始示範教學前，系統會先詢問是否取代現有記憶體示範。完成回合後會訓練 PlayStyle。分數顯示本回合接住的數量。開始補充示範教學… 會保留目前模型，直到你覆核並確認整個回合。待確認示例不會進入模型。關閉 App 前，請在學習資料中選擇學習 ZIP，再選擇「匯出已選取項目…」以保留本機副本。",
-        "開始示範教學前，系統會先詢問是否取代現有記憶體示範。完成回合後會訓練 PlayStyle。分數顯示本回合接住的數量。開始補充示範教學… 會保留目前模型，直到你覆核並確認整個回合。待確認示例不會進入模型。關閉 App 前，請在學習資料中選擇學習 ZIP，再選擇「匯出已選取項目…」以保留本機副本。",
-        "开始示范教学前，系统会先询问是否替换现有内存示范。完成回合后会训练 PlayStyle。分数显示本回合接住的数量。开始补充示范教学… 会保留当前模型，直到你复核并确认整个回合。待确认示例不会进入模型。关闭 App 前，请在学习数据中选择学习 ZIP，再选择“导出已选择项…”以保留本地副本。",
+    _TEACH_GUIDE_SOURCE: (
+        TRAINING_ENGLISH_COPY[_TEACH_GUIDE_SOURCE],
+        "開始示範教學前，系統會先詢問是否取代現有記憶體示範。完成回合後會訓練 PlayStyle。分數顯示本回合接住的數量。開始補充示範教學… 會保留目前模型，直到你覆核並確認整個回合。待確認示例不會進入模型。關閉 App 前，請在學習資料頁面勾選「學習資料」或「模型（包含於學習 ZIP）」，然後選擇「匯出已選取項目…」以保留本機副本。",
+        "開始示範教學前，系統會先詢問是否取代現有記憶體示範。完成回合後會訓練 PlayStyle。分數顯示本回合接住的數量。開始補充示範教學… 會保留目前模型，直到你覆核並確認整個回合。待確認示例不會進入模型。關閉 App 前，請在學習資料頁面勾選「學習資料」或「模型（包含於學習 ZIP）」，然後選擇「匯出已選取項目…」以保留本機副本。",
+        "开始示范教学前，系统会先询问是否替换现有内存示范。完成回合后会训练 PlayStyle。分数显示本回合接住的数量。开始补充示范教学… 会保留当前模型，直到你复核并确认整个回合。待确认示例不会进入模型。关闭 App 前，请在学习数据页面勾选“学习数据”或“模型（包含于学习 ZIP）”，然后选择“导出已选择项…”以保留本地副本。",
     ),
     "Imitate uses the selected strategy on the in-app canvas. Pending supplementary examples do not change the model until confirmed. Return to Teach for more examples or open Learning data to load or export a ZIP.": (
         "Imitate uses the selected strategy on the in-app canvas. Pending supplementary examples do not change the model until confirmed. Return to Teach for more examples or open Learning data to load or export a ZIP.",
@@ -799,11 +820,11 @@ MESSAGES: dict[str, tuple[str, str, str, str]] = {
         "接住金色訊號  •  選擇模式",
         "接住金色信号  •  选择模式",
     ),
-    "Ready to choose a Teach round on the in-app canvas.": (
-        "Ready to choose a Teach round on the in-app canvas.",
-        "可以在 App 內畫布選擇示範教學回合。",
-        "可以在 App 內畫布選擇示範教學回合。",
-        "可以在 App 内画布选择示范教学回合。",
+    _TEACH_READY_SOURCE: (
+        TRAINING_ENGLISH_COPY[_TEACH_READY_SOURCE],
+        "請選擇「開始示範教學」，在 App 內畫布開始一個回合。",
+        "請選擇「開始示範教學」，在 App 內畫布開始一個回合。",
+        "请选择“开始示范教学”，在 App 内画布开始一轮。",
     ),
     "Choose Start Imitate when the selected strategy is ready.": (
         "Choose Start Imitate when the selected strategy is ready.",

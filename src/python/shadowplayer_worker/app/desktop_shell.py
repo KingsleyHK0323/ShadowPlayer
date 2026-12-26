@@ -177,8 +177,9 @@ class DesktopShell:
     def __init__(self, root, page_labels, *, on_page, on_settings, on_profile, icon=None):
         self.root = root
         self._active = None
-        self._narrow = None
         self._nav_visible = True
+        self._nav_manually_set = False
+        self._sidebar_width = None
         self._language = language.current()
         self._scroll_pages = {}
         self._hosts = {}
@@ -217,13 +218,14 @@ class DesktopShell:
         self._nav_canvas.configure(yscrollcommand=nav_bar.set)
         self._nav_content = ttk.Frame(self._nav_canvas, style="Panel.TFrame")
         nav_item = self._nav_canvas.create_window(0, 0, anchor="nw", window=self._nav_content)
-        self._nav_content.bind(
-            "<Configure>", lambda _event: self._nav_canvas.configure(scrollregion=self._nav_canvas.bbox("all")),
-            add="+",
-        )
-        self._nav_canvas.bind(
-            "<Configure>", lambda event: self._nav_canvas.itemconfigure(nav_item, width=event.width), add="+",
-        )
+        self._nav_content.bind("<Configure>", self._sync_navigation_scroll, add="+")
+
+        def resize_navigation_viewport(event):
+            self._nav_canvas.itemconfigure(nav_item, width=event.width)
+            self._reflow_children(self._nav_content, event.width)
+
+        self._nav_canvas.bind("<Configure>", resize_navigation_viewport, add="+")
+        self.sidebar.bind("<<ThemeChanged>>", self._on_navigation_theme, add="+")
         for page, label in page_labels.items():
             button = ttk.Button(self._nav_content, text=label, command=lambda key=page: on_page(key))
             button.pack(fill="x", pady=2)
@@ -254,8 +256,41 @@ class DesktopShell:
         return max(0.75, self.root.winfo_fpixels("1i") / 96.0)
 
     def _toggle_navigation(self):
+        # OpenAI-Codex_SourceCode03: resizing must respect an explicit sidebar choice.
+        self._nav_manually_set = True
         self._nav_visible = not self._nav_visible
         self._layout_navigation()
+
+    def _resize_navigation(self, width):
+        if width <= 1:
+            return
+        if not self._nav_manually_set:
+            visible = not navigation_is_narrow(width, self._scale())
+            if visible != self._nav_visible:
+                self._nav_visible = visible
+                self._layout_navigation()
+                return
+        self._resize_sidebar_column()
+
+    def _resize_sidebar_column(self):
+        width = round(180 * self._scale()) if self._nav_visible else 0
+        if width != self._sidebar_width:
+            self._sidebar_width = width
+            self.shell.columnconfigure(0, minsize=width)
+
+    def _on_navigation_theme(self, event):
+        if event.widget is self.sidebar:
+            self._resize_navigation(self.root.winfo_width())
+            self._reflow_children(self._nav_content, self._nav_canvas.winfo_width())
+
+    def _sync_navigation_scroll(self, _event):
+        try:
+            self._nav_canvas.configure(scrollregion=self._nav_canvas.bbox("all"))
+            focused = self.root.focus_get()
+            if focused is not None and _descendant(focused, self._nav_content):
+                _reveal_on_canvas(self._nav_canvas, focused)
+        except (KeyError, tk.TclError):
+            pass
 
     def _layout_navigation(self):
         self._nav_toggle.configure(text=shell_text(
@@ -264,7 +299,6 @@ class DesktopShell:
         if self._nav_visible:
             self.sidebar.grid()
             self.host.grid_configure(column=1, columnspan=1, padx=(0, 8))
-            self.shell.columnconfigure(0, minsize=round(180 * self._scale()))
         else:
             try:
                 focused = self.root.focus_get()
@@ -274,7 +308,7 @@ class DesktopShell:
                 pass
             self.sidebar.grid_remove()
             self.host.grid_configure(column=0, columnspan=2, padx=8)
-            self.shell.columnconfigure(0, minsize=0)
+        self._resize_sidebar_column()
 
     def responsive_pair(self, parent, first, second, *, footer=None):
         """Stack the Home section navigation above its content when space is limited."""
@@ -351,11 +385,7 @@ class DesktopShell:
     def _on_configure(self, event):
         widget = event.widget
         if widget is self.root:
-            narrow = navigation_is_narrow(event.width, self._scale())
-            if narrow != self._narrow:
-                self._narrow = narrow
-                self._nav_visible = not narrow
-                self._layout_navigation()
+            self._resize_navigation(event.width)
             return
         if _descendant(widget, self.shell):
             self._reflow_children(widget, event.width)
@@ -372,11 +402,17 @@ class DesktopShell:
                 source = next((text for item, text in self._localized if item is child), None)
                 if source is not None and isinstance(child, ttk.Button):
                     font = ttk.Style(child).lookup(child.cget("style") or "TButton", "font") or "TkDefaultFont"
-                    available = max(40, width - round(32 * self._scale()))
+
                     def measure(text):
                         return int(child.tk.call("font", "measure", font, text))
-                    label = wrap_display_text(shell_text(source, self._language), available, measure)
-                    if child.cget("text") != label:
+
+                    current = child.cget("text")
+                    caption_width = max(map(measure, current.split("\n")))
+                    padding = max(round(32 * self._scale()), child.winfo_reqwidth() - caption_width)
+                    label = wrap_display_text(
+                        shell_text(source, self._language), max(1, width - padding), measure,
+                    )
+                    if current != label:
                         child.configure(text=label)
                     continue
                 if not isinstance(child, (tk.Label, ttk.Label)):
@@ -415,9 +451,9 @@ _SHELL_TEXT = {
     "3. Review & Export ZIP": ("3. Review & Export ZIP", "3. 審閱並匯出 ZIP", "3. 檢閱並匯出 ZIP", "3. 审阅并导出 ZIP"),
     "Complete a Teach round first. Open Teach, select Start Teach, and finish the round.": (
         "Complete a Teach round first. Open Teach, select Start Teach, and finish the round.",
-        "請先完成一輪示範教學。開啟示範教學，選擇開始教學並完成回合。",
-        "請先完成一輪示範教學。開啟示範教學，選擇開始教學並完成回合。",
-        "请先完成一轮示范教学。打开示范教学，选择开始教学并完成回合。",
+        "請先完成一輪示範教學。開啟示範教學，選擇開始示範教學並完成回合。",
+        "請先完成一輪示範教學。開啟示範教學，選擇開始示範教學並完成回合。",
+        "请先完成一轮示范教学。打开示范教学，选择开始示范教学并完成回合。",
     ),
     "A model is ready. Open Imitate to try it, then review and export in Learning data.": (
         "A model is ready. Open Imitate to try it, then review and export in Learning data.",

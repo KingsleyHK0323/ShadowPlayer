@@ -3143,6 +3143,62 @@ class ScopeTests(unittest.TestCase):
             if isinstance(key, ast.Constant) and key.value == "navigate_to_page"
         ))
 
+    def test_home_review_zip_button_selects_workspace_only_after_navigation(self):
+        # OpenAI-Codex_SourceCode03: exercise the production Home commands and guarded route.
+        source = Path(scope_module.__file__)
+        main = next(node for node in ast.parse(source.read_text(encoding="utf-8")).body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        route = next(node for node in main.body if isinstance(node, ast.FunctionDef)
+                     and node.name == "open_home_learning_workspace")
+        steps = next(node for node in main.body if isinstance(node, ast.For)
+                     and isinstance(node.iter, ast.Tuple)
+                     and any(ast.unparse(item.elts[0]) == "'3. Review & Export ZIP'"
+                             for item in node.iter.elts if isinstance(item, ast.Tuple)))
+        workspace = "workspace-frame"
+        tabs = Mock()
+        current_tab = ["visual-teaching-projects"]
+
+        def select(*args):
+            if args:
+                current_tab[0] = args[0]
+            return current_tab[0]
+
+        tabs.select.side_effect = select
+        navigate = Mock()
+        env = dict(active_page="home", show_page=navigate, learning_tabs=tabs,
+                   learning_content=workspace)
+        exec(compile(ast.Module(body=[route], type_ignores=[]), str(source), "exec"), env)
+        commands = dict(eval(compile(ast.Expression(steps.iter), str(source), "eval"), env))
+        teach, imitate = commands["1. Teach"], commands["2. Imitate"]
+        review = commands["3. Review & Export ZIP"]
+        teach()
+        imitate()
+        self.assertEqual([entry.args for entry in navigate.call_args_list], [("teach",), ("imitate",)])
+        tabs.select.assert_not_called()
+
+        navigate.reset_mock()
+        review()
+        navigate.assert_called_once_with("learning_data")
+        tabs.select.assert_not_called()
+        self.assertEqual(current_tab[0], "visual-teaching-projects")
+
+        def accept_navigation(page):
+            tabs.select.assert_not_called()
+            env["active_page"] = page
+
+        navigate.reset_mock(side_effect=True)
+        navigate.side_effect = accept_navigation
+        review()
+        navigate.assert_called_once_with("learning_data")
+        self.assertEqual([entry.args for entry in tabs.select.call_args_list], [(), (workspace,)])
+        self.assertEqual(current_tab[0], workspace)
+
+        navigate.reset_mock()
+        tabs.select.reset_mock()
+        review()
+        navigate.assert_not_called()
+        tabs.select.assert_not_called()
+
     def test_cancelled_package_replacement_preserves_model_and_package_hash(self):
         current = PlayStyle()
         for index in range(20):

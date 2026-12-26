@@ -5859,10 +5859,12 @@ def main(argv=None, *, _dpi_context_active=False):
              "Use Learning data to export or load a local ZIP. No external window or AI setup is needed.",
         wraplength=650, justify="left",
     ).pack(anchor="w", pady=(4, 6))
-    for label, destination in (
-        ("1. Teach", "teach"), ("2. Imitate", "imitate"), ("3. Review & Export ZIP", "learning_data"),
+    for label, command in (
+        ("1. Teach", lambda: show_page("teach")),
+        ("2. Imitate", lambda: show_page("imitate")),
+        ("3. Review & Export ZIP", lambda: open_home_learning_workspace()),
     ):
-        button = ttk.Button(home_learning_card, command=lambda page=destination: show_page(page))
+        button = ttk.Button(home_learning_card, command=command)
         button.pack(fill="x", pady=2)
         desktop_shell.localize(button, label, language.current())
     home_step_hint = tk.StringVar()
@@ -16432,6 +16434,14 @@ def main(argv=None, *, _dpi_context_active=False):
                 status.set("No AI scope is active. Return to Game Monitor and explicitly allow a window or display region.")
         elif page == "learning_data":
             refresh_learning_summary()
+
+    def open_home_learning_workspace():
+        # OpenAI-Codex_SourceCode03: only the explicit Home action selects the workspace.
+        if active_page != "home":
+            return
+        show_page("learning_data")
+        if active_page == "learning_data" and learning_tabs.select() != str(learning_content):
+            learning_tabs.select(learning_content)
 
     def record_recent_project(path, sample_count):
         nonlocal recent_learning_projects

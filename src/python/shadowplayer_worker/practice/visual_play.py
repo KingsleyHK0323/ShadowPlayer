@@ -1457,6 +1457,11 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
         for column, heading in enumerate(headings):
             settings_label(table, heading).grid(row=0, column=column, sticky="w", padx=2, pady=(0, 4))
         binding_vars = {}
+
+        # OpenAI-Codex_SourceCode02: Numeric mappings use the same focus scrolling as selectors.
+        def entry(parent, variable, width=7):
+            return bind_settings_focus(ttk.Entry(parent, textvariable=variable, width=width))
+
         for row, source in enumerate(JOYSTICK_SOURCES, 1):
             binding = input_session.bindings[source]
             values = {

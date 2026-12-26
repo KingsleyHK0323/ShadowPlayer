@@ -42,6 +42,12 @@ TEACH_COMPLETE_STATUS = (
     "Round complete. The score shows catches for this round. "
     "PlayStyle is ready. Open Imitate to try it."
 )
+SHELL_PAGE_IDS = {
+    "Home": "home", "Game Monitor": "monitor", "Teach · Signal Catch": "teach",
+    "Imitate · Signal Catch": "imitate", "AI assist": "ai_assist",
+    "Learning data": "learning_data",
+}
+SHELL_NAV_LABELS = ("Home", "Game Monitor", "Teach", "Imitate", "AI assist", "Learning data")
 
 
 class _CheckFailure(RuntimeError):
@@ -242,7 +248,10 @@ def _widgets(root):
 
 
 def _buttons(root, label: str, *, include_unmapped: bool = False):
+    from verify_shell_common import _caption_matches, displayed_text
+
     result = []
+    top = root.winfo_toplevel()
     for widget in _widgets(root):
         try:
             visible_or_scoped = (
@@ -250,26 +259,31 @@ def _buttons(root, label: str, *, include_unmapped: bool = False):
                 or (include_unmapped and widget.winfo_exists() == 1)
             )
             if (widget.winfo_class() in ("Button", "TButton")
-                    and str(widget.cget("text")) == label
-                    and visible_or_scoped):
+                    and widget.winfo_toplevel() is top
+                    and visible_or_scoped
+                    and _caption_matches(displayed_text(widget), label)):
                 result.append(widget)
         except Exception:
             continue
     return result
 
 def _button(root, label: str, stage: str, code: str):
-    if root is root.winfo_toplevel() and label in (
-        "Home", "Game Monitor", "Teach", "Imitate", "AI assist", "Learning data",
-    ):
+    from tkinter import TclError
+
+    top_level = root is root.winfo_toplevel()
+    if top_level and label in SHELL_NAV_LABELS:
         from verify_shell_common import navigation, open_navigation
 
-        button = navigation(root, (label,))[label]
-        open_navigation(root, button)
+        try:
+            button = navigation(root, (label,))[label]
+            open_navigation(root, button)
+        except (AssertionError, KeyError, TclError) as error:
+            raise _CheckFailure(
+                stage, code + "_NAVIGATION_UNAVAILABLE", _last_traceback_line(error.__traceback__),
+            ) from None
         matches = [button]
     else:
-        matches = _buttons(root, label)
-    if root is not root.winfo_toplevel():
-        matches = _buttons(root, label, include_unmapped=True)
+        matches = _buttons(root, label, include_unmapped=not top_level)
     _check(len(matches) == 1, stage, code + "_NOT_UNIQUE")
     button = matches[0]
     top = button.winfo_toplevel()
@@ -378,20 +392,54 @@ def _scroll_widget_into_view(root, widget) -> None:
         except Exception:
             continue
 
-def _page_from_title(root, title: str):
-    matches = []
-    for widget in _widgets(root):
-        try:
-            if (widget.winfo_class() == "TLabel"
-                    and str(widget.cget("text")) == title
-                    and str(widget.cget("style")) == "Title.TLabel"
-                    and widget.winfo_ismapped() == 1):
-                matches.append(widget)
-        except Exception:
-            continue
-    _check(len(matches) == 1, "PAGE", "PAGE_TITLE_NOT_UNIQUE")
-    page = matches[0].master.master.master
-    _check(page.winfo_ismapped() == 1, "PAGE", "PAGE_NOT_MAPPED")
+def _page_from_title(root, shell, title: str, stage: str):
+    """Verify the actual shell selection and find the heading inside that page only."""
+    from tkinter import TclError
+
+    from verify_shell_common import SELECTED_STYLE, _caption_matches, displayed_text
+
+    page_id = SHELL_PAGE_IDS[title]
+    _check(shell is not None and shell.root is root, stage, "PAGE_SHELL_OWNERSHIP")
+    expected_pages = set(SHELL_PAGE_IDS.values())
+    _check(set(shell.page_frames) == expected_pages and set(shell.nav_buttons) == expected_pages,
+           stage, "PAGE_REGISTRY_MISMATCH")
+    _check([key for key, button in shell.nav_buttons.items()
+            if str(button.cget("style")) == SELECTED_STYLE] == [page_id],
+           stage, "PAGE_NAV_SELECTION_MISMATCH")
+
+    viewport = shell.host
+    hosts = {}
+    for key, content in shell.page_frames.items():
+        host = content
+        while host is not None and host.master is not viewport:
+            host = host.master
+        _check(host is not None and host.winfo_toplevel() is root
+               and host.winfo_class() == "TFrame", stage, "PAGE_HOST_OWNERSHIP")
+        hosts[key] = host
+    _check(len(set(hosts.values())) == len(expected_pages)
+           and set(hosts.values()) == set(viewport.winfo_children()),
+           stage, "PAGE_HOST_REGISTRY_MISMATCH")
+    _check([key for key, host in hosts.items() if host.winfo_ismapped() == 1] == [page_id],
+           stage, "PAGE_HOST_MAPPING_MISMATCH")
+    _check(_reachable_in_root(root, hosts[page_id]), stage, "PAGE_HOST_NOT_REACHABLE")
+
+    page = shell.page_frames[page_id]
+    _check(page.winfo_ismapped() == 1 and page.winfo_viewable() == 1,
+           stage, "PAGE_CONTENT_NOT_VIEWABLE")
+    try:
+        headings = [
+            widget for widget in _widgets(page)
+            if widget.winfo_class() == "TLabel" and widget.winfo_toplevel() is root
+            and str(widget.cget("style")) == "Title.TLabel"
+            and widget.winfo_ismapped() == 1 and widget.winfo_viewable() == 1
+            and _caption_matches(displayed_text(widget), title)
+        ]
+    except TclError as error:
+        raise _CheckFailure(
+            stage, "PAGE_HEADING_READ_FAILED", _last_traceback_line(error.__traceback__),
+        ) from None
+    _check(bool(headings), stage, "PAGE_HEADING_MISSING")
+    _check(len(headings) == 1, stage, "PAGE_HEADING_AMBIGUOUS")
     return page
 
 
@@ -403,12 +451,6 @@ def _require_active_navigation(root, label: str, stage: str, code: str):
            stage, code + "_NOT_ACTIVE")
     return button
 
-
-def _page_button(root, page_title: str, label: str, stage: str, code: str):
-    page = _page_from_title(root, page_title)
-    button = _button(page, label, stage, code)
-    _check(_reachable_in_root(root, button), stage, code + "_NOT_REACHABLE")
-    return button
 
 
 def _embedded_status_text(root, controller, stage: str) -> str:
@@ -440,23 +482,27 @@ def _embedded_status_text(root, controller, stage: str) -> str:
     _check(bool(status_variable), stage, "EMBEDDED_STATUS_VARIABLE_MISSING")
     return str(root.getvar(status_variable))
 
-def _canvas_for_page(page):
+def _canvas_for_page(page, controller, stage: str):
+    _check(controller is not None and controller.widget in tuple(_widgets(page)),
+           stage, "SIGNAL_CATCH_CONTROLLER_OUTSIDE_PAGE")
     matches = []
     for widget in _widgets(page):
         try:
             if (widget.winfo_class() == "Canvas"
                     and int(widget.cget("width")) == 480
-                    and int(widget.cget("height")) == 300):
+                    and int(widget.cget("height")) == 300
+                    and widget.winfo_toplevel() is page.winfo_toplevel()):
                 matches.append(widget)
         except Exception:
             continue
-    _check(len(matches) == 1, "CANVAS", "SIGNAL_CATCH_CANVAS_NOT_UNIQUE")
+    _check(len(matches) == 1, stage, "SIGNAL_CATCH_CANVAS_NOT_UNIQUE")
     canvas = matches[0]
+    _check(canvas in tuple(_widgets(controller.widget)), stage, "SIGNAL_CATCH_CANVAS_OUTSIDE_CONTROLLER")
     _check(canvas.winfo_ismapped() == 1 and canvas.winfo_width() >= 480
            and canvas.winfo_height() >= 300,
-           "CANVAS", "SIGNAL_CATCH_CANVAS_NOT_REACHABLE")
+           stage, "SIGNAL_CATCH_CANVAS_NOT_REACHABLE")
     _check(bool(canvas.bind("<KeyPress>")) and bool(canvas.bind("<KeyRelease>")),
-           "CANVAS", "KEY_HANDLERS_NOT_BOUND")
+           stage, "KEY_HANDLERS_NOT_BOUND")
     return canvas
 
 
@@ -484,11 +530,9 @@ def _widget_variable_value(root, widget) -> bool:
     return serialized == "1"
 
 
-def _page_has_canvas(root, title: str):
-    page = _page_from_title(root, title)
-    canvas = _canvas_for_page(page)
-    _check(_reachable_in_root(root, canvas), "CANVAS", "SIGNAL_CATCH_CANVAS_CLIPPED")
-    return page, canvas
+def _check_focused_canvas_is_visible(root, canvas, stage: str) -> None:
+    _check(root.focus_get() is canvas, stage, "SIGNAL_CATCH_CANVAS_LOST_FOCUS")
+    _check(_reachable_in_root(root, canvas), stage, "SIGNAL_CATCH_CANVAS_CLIPPED")
 
 
 def _key(canvas, key: str, pressed: bool) -> None:
@@ -532,7 +576,7 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False) -> int | None:
     from unittest.mock import patch
 
     from PIL import Image, ImageDraw
-    from shadowplayer_worker.app import privacy_notice_ui, scope_preview
+    from shadowplayer_worker.app import desktop_shell, privacy_notice_ui, scope_preview
     from shadowplayer_worker.devices import input_devices, window_action_win32
     from shadowplayer_worker.learning import learning_package
     from shadowplayer_worker.practice import visual_play
@@ -556,6 +600,7 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False) -> int | None:
         "temporary_root": None,
         "zip_path": None,
         "controllers": {},
+        "desktop_shells": {},
         "input_sessions": [],
         "pointer_bridge_native_attempts": 0,
         "capture_requests": 0,
@@ -829,7 +874,22 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False) -> int | None:
 
     original_notice_decision = privacy_notice.complete_notice_decision
     original_embedded_main = visual_play.main
+    original_shell_init = desktop_shell.DesktopShell.__init__
     original_mainloop = tk.Tk.mainloop
+
+    @wraps(original_shell_init)
+    def _record_desktop_shell(shell, root, *args, **kwargs):
+        original_shell_init(shell, root, *args, **kwargs)
+        _check(root not in state["desktop_shells"], "STARTUP", "DUPLICATE_ROOT_DESKTOP_SHELL")
+        state["desktop_shells"][root] = shell
+
+    def _page(root, title: str, stage: str):
+        return _page_from_title(root, state["desktop_shells"].get(root), title, stage)
+
+    def _page_button(root, page_title: str, label: str, stage: str, code: str):
+        button = _button(_page(root, page_title, stage), label, stage, code)
+        _check(_reachable_in_root(root, button), stage, code + "_NOT_REACHABLE")
+        return button
 
     def _record_notice_decision(path, accepted, remember, version=privacy_notice.NOTICE_VERSION):
         state["notice_decisions"].append((accepted, remember))
@@ -988,12 +1048,11 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False) -> int | None:
         try_button.invoke()
         root.update_idletasks()
         _require_active_navigation(root, "Teach", stage, "TEACH_PAGE")
-        teach_page = _page_from_title(root, "Teach · Signal Catch")
-        _check(_reachable_in_root(root, teach_page), stage, "TEACH_PAGE_NOT_REACHABLE")
+        teach_page = _page(root, "Teach · Signal Catch", stage)
         focused = root.focus_get()
         _check(focused is not None and focused.winfo_toplevel() is root,
                stage, "APP_ROOT_LOST_FOCUS_BEFORE_START_TEACH")
-        canvas = _canvas_for_page(teach_page)
+        canvas = _canvas_for_page(teach_page, state["controllers"].get("Teach"), stage)
         start_button = _page_button(
             root, "Teach · Signal Catch", "Start Teach", stage, "START_TEACH",
         )
@@ -1053,9 +1112,9 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False) -> int | None:
             open_button.invoke()
             root.update_idletasks()
         _require_active_navigation(root, "Imitate", stage, "IMITATE_PAGE")
-        page = _page_from_title(root, "Imitate · Signal Catch")
-        canvas = _canvas_for_page(page)
+        page = _page(root, "Imitate · Signal Catch", stage)
         imitate_controller = state["controllers"].get("Imitation")
+        canvas = _canvas_for_page(page, imitate_controller, stage)
         _check(imitate_controller is not None and imitate_controller.policy.ready is True,
                stage, "IMITATE_CONTROLLER_MODEL_NOT_READY")
         prediction, reason = imitate_controller.policy.predict_supported_with_reason(
@@ -1234,7 +1293,21 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False) -> int | None:
         open_button.invoke()
         root.update_idletasks()
         _require_active_navigation(root, "Learning data", "EXPORT", "LEARNING_DATA_PAGE")
-        learning_page = _page_from_title(root, "Learning data")
+        learning_page = _page(root, "Learning data", "EXPORT")
+        from verify_shell_common import _caption_matches, displayed_text
+
+        for label, expected in (
+            ("Learning data", True), ("Model (included in learning ZIP)", True),
+            ("AI operation / review log", False),
+        ):
+            choices = [
+                widget for widget in _widgets(learning_page)
+                if widget.winfo_class() == "TCheckbutton" and widget.winfo_toplevel() is root
+                and widget.winfo_ismapped() == 1 and _caption_matches(displayed_text(widget), label)
+            ]
+            _check(len(choices) == 1, "EXPORT", "LEARNING_EXPORT_CHOICE_NOT_UNIQUE")
+            _check(choices[0].instate(("selected",)) is expected,
+                   "EXPORT", "LEARNING_EXPORT_SELECTION_MISMATCH")
         controller = state["controllers"]["Teach"]
         policy = controller.policy
         model_before = scope_preview.learning_model_row_snapshot(policy)
@@ -1344,12 +1417,18 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False) -> int | None:
                             from verify_shell_common import check_home_steps
 
                             state["onboarding_started"] = time.monotonic()
-                            check_home_steps(root, (
-                                "Home", "Game Monitor", "Teach", "Imitate", "AI assist", "Learning data",
-                            ))
+                            try:
+                                check_home_steps(root, SHELL_NAV_LABELS)
+                            except AssertionError as error:
+                                raise _CheckFailure(
+                                    "HOME", "HOME_NAVIGATION_STEPS_FAILED",
+                                    _last_traceback_line(error.__traceback__),
+                                ) from None
                         _start_teach(root, stage="TEACH")
                         state["phase"] = "train_right"
                 elif phase in ("train_right", "train_left", "train_tail"):
+                    if state["phase_steps"] == 1:
+                        _check_focused_canvas_is_visible(root, state["training_canvas"], "TEACH")
                     policy = _teaching_policy()
                     count = policy.sample_count
                     if phase == "train_right" and count >= TRAIN_RIGHT_ROWS:
@@ -1398,6 +1477,8 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False) -> int | None:
                     _begin_imitation(root, "IMITATE")
                     state["phase"] = "first_imitate_wait"
                 elif phase == "first_imitate_wait":
+                    if state["imitation_steps"] == 0:
+                        _check_focused_canvas_is_visible(root, state["imitation_canvas"], "IMITATE")
                     state["imitation_steps"] += 1
                     current_left = _pad_left(state["imitation_canvas"], visual_play)
                     if current_left > state["imitation_initial_pad_left"] + 0.01:
@@ -1413,9 +1494,7 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False) -> int | None:
                         open_teach.invoke()
                         root.update_idletasks()
                         _require_active_navigation(root, "Teach", "CLEAR", "TEACH_PAGE")
-                        teach_page = _page_from_title(root, "Teach · Signal Catch")
-                        _check(_reachable_in_root(root, teach_page),
-                               "CLEAR", "TEACH_PAGE_NOT_REACHABLE_AFTER_IMITATE")
+                        _page(root, "Teach · Signal Catch", "CLEAR")
                         controller = state["controllers"].get("Teach")
                         _check(controller is not None and controller.policy.ready is True
                                and tuple(controller.policy.trained_samples())
@@ -1440,9 +1519,7 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False) -> int | None:
                     nav_button.invoke()
                     root.update_idletasks()
                     _require_active_navigation(root, "Teach", "CLEAR", "TEACH_PAGE")
-                    teach_page = _page_from_title(root, "Teach · Signal Catch")
-                    _check(_reachable_in_root(root, teach_page),
-                           "CLEAR", "TEACH_PAGE_NOT_REACHABLE_BEFORE_CLEAR")
+                    teach_page = _page(root, "Teach · Signal Catch", "CLEAR")
                     controller = state["controllers"].get("Teach")
                     _check(controller is not None and controller.policy.ready is True
                            and tuple(controller.policy.trained_samples()) == state["export_rows"],
@@ -1460,7 +1537,7 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False) -> int | None:
                         "Replace Signal Catch demonstration",
                     ) == prior_replace_prompts + 1,
                            "CLEAR", "REPLACEMENT_CONFIRMATION_NOT_SHOWN")
-                    clear_canvas = _canvas_for_page(teach_page)
+                    clear_canvas = _canvas_for_page(teach_page, controller, "CLEAR")
                     _check(root.focus_get() is clear_canvas,
                            "CLEAR", "NEW_TEACH_ROUND_DID_NOT_FOCUS_CANVAS")
                     _check(controller.policy is state["model_before_restart"]
@@ -1546,6 +1623,10 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False) -> int | None:
                     _begin_imitation(root, "RELOAD_IMITATE", navigate_from_teach=False)
                     state["phase"] = "second_imitate_wait"
                 elif phase == "second_imitate_wait":
+                    if state["imitation_steps"] == 0:
+                        _check_focused_canvas_is_visible(
+                            root, state["imitation_canvas"], "RELOAD_IMITATE",
+                        )
                     state["imitation_steps"] += 1
                     current_left = _pad_left(state["imitation_canvas"], visual_play)
                     if current_left > state["imitation_initial_pad_left"] + 0.01:
@@ -1718,6 +1799,7 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False) -> int | None:
             patch.object(visual_play, "CanvasCaptureWorker", _SyntheticCanvasCaptureWorker),
             patch.object(visual_play, "time", clock),
             patch.object(visual_play, "main", new=_record_embedded_controller),
+            patch.object(desktop_shell.DesktopShell, "__init__", new=_record_desktop_shell),
             patch.object(tk.Tk, "mainloop", _controlled_mainloop),
             patch.object(messagebox, "askokcancel", side_effect=_askokcancel),
             patch.object(filedialog, "asksaveasfilename", side_effect=_save_dialog),
@@ -1798,6 +1880,9 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False) -> int | None:
                        "IMITATE", "BOTH_IMITATION_ROUNDS_NOT_OBSERVED")
                 _check(not preferences_path.exists() and not notice_path.exists(),
                        "CONSENT", "LOCAL_SETTINGS_WERE_PERSISTED_WITHOUT_CONSENT")
+                _check(len(state["desktop_shells"]) == 2
+                       and all(root in state["destroyed_roots"] for root in state["desktop_shells"]),
+                       "SHUTDOWN", "DESKTOP_SHELLS_NOT_CLOSED_AND_REOPENED")
                 if linux:
                     roots = state["owned_linux_roots"]
                     _check(len(roots) == 4 and len(state["linux_backends"]) == 2

@@ -57,6 +57,16 @@ $scriptBase = [string]$spec.ScriptBase
 $allowedMarkers = @($spec.CheckMarkers) + @($spec.FailureMarkers)
 $markerAlternation = (@($allowedMarkers | ForEach-Object { [regex]::Escape([string]$_) }) -join '|')
 $diagnosticPattern = '^(?<marker>' + $markerAlternation + ') stage=(?<stage>[A-Za-z0-9_]{1,64}) code=(?<code>[A-Za-z0-9_]{1,64}) line=(?<line>[1-9][0-9]{0,5})$'
+# OpenAI-Codex_SourceCode05: keep the app shell driver vocabulary aligned with verify_app_shell_ui.py.
+$driverLinePattern = '(?:0|[1-9][0-9]{0,5})'
+$driverDiagnosticPattern = (
+    '\AAPP_SHELL_UI_FAILED stage=DRIVER code=UNEXPECTED_DRIVER_EXCEPTION line=(?<line>' + $driverLinePattern + ')' +
+    ' module=(?<module>verify_app_shell_ui|verify_shell_common|tkinter|ttk|desktop_shell|display_language_ui|learning_workspace_ui|monitor_ui|scope_preview|training_ui|update_ui|visual_play|other)' +
+    ' exception_kind=(?<exception_kind>AssertionError|AttributeError|IndexError|KeyError|NameError|OSError|RuntimeError|TypeError|ValueError|TclError|other)' +
+    ' phase=(?<phase>STARTUP|HOME|HOME_STEPS|SETTINGS_LAYOUT|UPDATE_REFUSAL|MONITOR|TEACH|IMITATE|AI_ASSIST|PROVIDER_DIALOG|LEARNING_DATA|HOME_RETURN|SHUTDOWN)' +
+    ' caller_line=(?<caller_line>' + $driverLinePattern + ') inner_line=\k<line>\z'
+)
+
 $workspaceDiagnosticPattern = '\AWORKSPACE_UI_FAIL:(?<code>[A-Za-z0-9_]{1,64}):line=(?<line>[1-9][0-9]{0,5})\z'
 $captureFramePattern = '(?:baseline|masked)=[1-9][0-9]{0,4}x[1-9][0-9]{0,4}:(?:RGB:all-black=(?:true|false)|other:all-black=not-applicable)'
 $captureVariantResultPattern = '(?:match|black|different|error|skipped):dispatch=(?:ok|failed|error|not-called):flush=(?:ok|failed|error|not-called):calls=(?:none|one|multiple)'
@@ -159,6 +169,21 @@ try {
                 if ($null -eq $safeFailure) {
                     $safeFailure = "$($spec.FailureMarkers[0]) stage=workspace code=$($workspaceMatch.Groups['code'].Value) file=$scriptBase line=$([int]$workspaceMatch.Groups['line'].Value)"
                 }
+                continue
+            }
+        }
+        if ($Kind -ceq 'app_shell' -and $null -eq $safeFailure) {
+            $driverMatch = [regex]::Match([string]$item, $driverDiagnosticPattern)
+            if ($driverMatch.Success) {
+                $lineNumber = [int]$driverMatch.Groups['line'].Value
+                $callerLine = [int]$driverMatch.Groups['caller_line'].Value
+                $module = $driverMatch.Groups['module'].Value
+                $exceptionKind = $driverMatch.Groups['exception_kind'].Value
+                $phase = $driverMatch.Groups['phase'].Value
+                $safeFailure = (
+                    "APP_SHELL_UI_FAILED stage=DRIVER code=UNEXPECTED_DRIVER_EXCEPTION file=$scriptBase line=$lineNumber" +
+                    " module=$module exception_kind=$exceptionKind phase=$phase caller_line=$callerLine inner_line=$lineNumber"
+                )
                 continue
             }
         }
