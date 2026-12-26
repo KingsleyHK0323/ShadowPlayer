@@ -6,7 +6,7 @@ import os
 import sys
 import threading
 
-from .linux_x11 import LinuxX11Client
+from .linux_x11 import LinuxX11Client, LinuxX11Unavailable, REGISTRATION_FAILURES
 
 
 class LinuxWindows:
@@ -19,6 +19,8 @@ class LinuxWindows:
         self._client_factory = LinuxX11Client if _client_factory is None else _client_factory
         self._client = None
         self._connection_failed = False
+        self._connection_failure = "none"
+        self._registration_failure = "none"
         self._closed = False
         self._lock = threading.RLock()
 
@@ -29,10 +31,19 @@ class LinuxWindows:
             if self._client is None:
                 try:
                     self._client = self._client_factory()
-                except Exception:
+                except Exception as error:
                     self._connection_failed = True
+                    self._connection_failure = (
+                        error.code if isinstance(error, LinuxX11Unavailable) else "unavailable"
+                    )
                     raise OSError("The X11 display is unavailable") from None
             return self._client
+
+    def connection_failure(self) -> str:
+        """Return a fixed diagnostic code without display or window data."""
+        with self._lock:
+            return self._connection_failure
+
 
     @staticmethod
     def _target(details):
@@ -87,21 +98,40 @@ class LinuxWindows:
 
     def register_application_window(self, root) -> bool:
         """Register only a live Tk top-level's own client XID and WM identity."""
-        try:
-            if (not callable(getattr(root, "winfo_exists", None))
-                    or root.winfo_exists() != 1
-                    or not callable(getattr(root, "winfo_id", None))):
+        with self._lock:
+            self._registration_failure = "tk"
+            try:
+                if (not callable(getattr(root, "winfo_exists", None))
+                        or root.winfo_exists() != 1
+                        or not callable(getattr(root, "winfo_id", None))):
+                    return False
+                top = root.winfo_toplevel()
+                if top is not root:
+                    return False
+                handle = root.winfo_id()
+                if type(handle) is not int or handle <= 0:
+                    return False
+                client = self._get_client()
+                if client.register_application_window(handle) is True:
+                    self._registration_failure = "none"
+                    return True
+                reason = getattr(client, "_registration_failure", "unavailable")
+                self._registration_failure = (
+                    reason if reason in REGISTRATION_FAILURES else "unavailable"
+                )
                 return False
-            top = root.winfo_toplevel()
-            if top is not root:
+            except Exception:
+                self._registration_failure = (
+                    "connection_" + self._connection_failure
+                    if self._connection_failed else "unavailable"
+                )
                 return False
-            handle = root.winfo_id()
-            if type(handle) is not int or handle <= 0:
-                return False
-            with self._lock:
-                return self._get_client().register_application_window(handle) is True
-        except Exception:
-            return False
+
+    def registration_failure(self) -> str:
+        """Return a fixed diagnostic code without window or process metadata."""
+        with self._lock:
+            return self._registration_failure
+
 
     def render(self, handle, size):
         try:
@@ -248,4 +278,8 @@ class LinuxWindows:
 
 # OpenAI-Codex_LinuxCapture
 # Signature: OpenAI-Codex_LinuxCore
+# Signature: OpenAI-Codex_SC01
+
+# Signature: OpenAI-Codex_SC01
+
 # Signature: OpenAI-Codex_SC01

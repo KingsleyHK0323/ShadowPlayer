@@ -547,7 +547,8 @@ def _run_ui(runner_temp: Path, source_root: Path) -> None:
         return frame
 
     class _SyntheticCanvasCaptureWorker:
-        def __init__(self):
+        def __init__(self, *, capture=None):
+            _check(capture is None, "ISOLATION", "UNEXPECTED_CANVAS_CAPTURE_ADAPTER")
             self._generation = 0
             self._result = None
 
@@ -559,7 +560,8 @@ def _run_ui(runner_temp: Path, source_root: Path) -> None:
         def busy(self):
             return False
 
-        def request(self, window_handle):
+        def request(self, window_handle, expected_size=None):
+            _check(expected_size is None, "ISOLATION", "UNEXPECTED_CAPTURE_SIZE")
             _check(type(window_handle) is int and window_handle > 0,
                    "CAPTURE", "CANVAS_HANDLE_NOT_BOUND")
             if self._result is not None:
@@ -1358,3 +1360,6 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+
+# Signature: OpenAI-Codex_SourceCode02

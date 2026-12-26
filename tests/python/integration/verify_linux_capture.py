@@ -73,6 +73,7 @@ def main(argv=None) -> int:
         root.deiconify()
         root.update()
         if api.register_application_window(root) is not True:
+            print(f"SHADOWPLAYER_LINUX_REGISTRATION_DIAGNOSTIC reason={api.registration_failure()}")
             raise RuntimeError
 
         stage = "canvas_capture"
@@ -176,3 +177,5 @@ if __name__ == "__main__":
 
 # OpenAI-Codex_LinuxCapture
 # Signature: OpenAI-Codex_LinuxCore
+
+# Signature: OpenAI-Codex_SC01

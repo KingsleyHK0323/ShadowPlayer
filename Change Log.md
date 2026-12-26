@@ -1,5 +1,11 @@
 # Change Log
 
+## Unreleased — Windows Practice and Linux diagnostics
+
+- Use client-only capture for the explicitly verified first-party Windows Practice child. General window capture is unchanged.
+- Update the two Windows acceptance substitutes for Practice capture. Add fixed Linux registration counts and Practice failure diagnostics.
+- Hosted verification remains pending. <!-- OpenAI-Codex_SourceCode05 -->
+
 ## Unreleased — Linux capture and platform verification
 
 - Correct X11 touch and pen event source tags without expanding the selected-source allowlist.

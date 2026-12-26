@@ -233,6 +233,7 @@ def _run_ui(source_root: Path, runner_temp: Path, sandbox_root: Path) -> None:
         "page_trace": [],
         "api": None,
         "registration": [],
+        "tk_registration": [],
         "canvas_callbacks": [],
         "allowed_canvas_xids": set(),
         "canvas_results": [],
@@ -336,6 +337,13 @@ def _run_ui(source_root: Path, runner_temp: Path, sandbox_root: Path) -> None:
             raise RuntimeError("Synthetic shell smoke denies provider transport")
 
     original_register = linux_windows.LinuxWindows.register_application_window
+    original_tk_register = scope_preview._RegisteredTkModule.register_tk_window
+
+    def observe_tk_register(adapter, window, expected_title):
+        result = original_tk_register(adapter, window, expected_title)
+        state["tk_registration"].append((result is True, adapter.last_registration_reason))
+        return result
+
     original_capture = linux_windows.LinuxWindows.capture_canvas
     original_identify = linux_windows.LinuxWindows.identify
 
@@ -460,7 +468,27 @@ def _run_ui(source_root: Path, runner_temp: Path, sandbox_root: Path) -> None:
             _require(root.title() == "ShadowPlayer", "STARTUP", "MAIN_WINDOW_TITLE_MISMATCH")
             _require(tuple(scope_preview.APP_PAGE_LABELS.values()) == EXPECTED_PAGE_LABELS,
                      "NAVIGATION", "PAGE_LABEL_SET_CHANGED")
-            _require(len(state["registration"]) == 1, "X11", "WINDOW_REGISTRATION_COUNT")
+            attempts = state["tk_registration"]
+            if len(attempts) != 1 or len(state["registration"]) != 1:
+                print(
+                    f"LINUX_SHELL_REGISTRATION_COUNTS tk={len(attempts)} native={len(state['registration'])}",
+                    file=sys.stderr,
+                )
+            _require(len(attempts) == 1, "X11",
+                     "TK_REGISTRATION_MISSING" if not attempts else "TK_REGISTRATION_MULTIPLE")
+            reason_codes = {
+                "invalid_title": "TK_INVALID_TITLE",
+                "title_mismatch": "TK_TITLE_MISMATCH",
+                "tk_class_mismatch": "TK_CLASS_MISMATCH",
+                "map_timeout": "TK_MAP_TIMEOUT",
+                "native_rejected": "NATIVE_REGISTRATION_REJECTED",
+                "registration_error": "TK_REGISTRATION_ERROR",
+            }
+            _require(attempts[0][0] is True and attempts[0][1] == "registered",
+                     "X11", reason_codes.get(attempts[0][1], "TK_REGISTRATION_UNEXPECTED"))
+            _require(len(state["registration"]) == 1, "X11",
+                     "WINDOW_REGISTRATION_MISSING" if not state["registration"]
+                     else "WINDOW_REGISTRATION_MULTIPLE")
             registration = state["registration"][0]
             _require(
                 registration["title"] == "ShadowPlayer"
@@ -702,6 +730,7 @@ def _run_ui(source_root: Path, runner_temp: Path, sandbox_root: Path) -> None:
         patch.object(privacy_notice, "complete_notice_decision", side_effect=fake_notice_completion),
         patch.object(privacy_notice_ui, "run_startup_notice", side_effect=fake_notice_ui),
         patch.object(scope_preview, "app_preferences_path", side_effect=observe_preferences_path),
+        patch.object(scope_preview._RegisteredTkModule, "register_tk_window", observe_tk_register),
         patch.object(linux_windows.LinuxWindows, "register_application_window", observe_register),
         patch.object(linux_windows.LinuxWindows, "capture_canvas", observe_capture),
         patch.object(linux_windows.LinuxWindows, "targets", deny_targets),

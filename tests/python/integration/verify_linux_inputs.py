@@ -91,6 +91,7 @@ def main(argv=None) -> int:
         root.deiconify()
         root.update()
         if api.register_application_window(root) is not True:
+            print(f"SHADOWPLAYER_LINUX_REGISTRATION_DIAGNOSTIC reason={api.registration_failure()}")
             raise RuntimeError("The synthetic Tk client was not registered")
 
         stage = "owned_canvas_capture_worker"
@@ -213,3 +214,5 @@ if __name__ == "__main__":
 
 # Signature: OpenAI-Codex_LinuxInputs
 # Signature: OpenAI-Codex_LinuxCore
+
+# Signature: OpenAI-Codex_SC01

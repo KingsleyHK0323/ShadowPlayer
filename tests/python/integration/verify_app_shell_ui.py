@@ -1283,8 +1283,9 @@ def _verify_native_practice_capture(tk, scope_preview, practice_host, practice_t
             }
             capture_attempts.append(attempt)
             try:
-                frame = own(scope_preview.capture_masked_monitor_snapshot(
-                    api, target, source, masks,
+                frame = own(scope_preview.capture_owned_practice_frame(
+                    api, host, target, is_current=lambda: host.is_alive() is True,
+                    source_rect=source, masks=masks,
                 ))
                 attempt["status"] = "returned"
                 attempt["image"] = frame
@@ -1411,8 +1412,9 @@ def _verify_native_practice_capture(tk, scope_preview, practice_host, practice_t
         stale_rejected = False
         stale_capture = None
         try:
-            stale_capture = scope_preview.capture_masked_monitor_snapshot(
-                api, target, source_rect, (),
+            stale_capture = scope_preview.capture_owned_practice_frame(
+                api, host, target, is_current=lambda: host.is_alive() is True,
+                source_rect=source_rect,
             )
         except ValueError:
             stale_rejected = True

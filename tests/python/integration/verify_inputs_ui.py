@@ -210,7 +210,8 @@ def _run_hosted_ui_check() -> tuple[str, str]:
             return True
 
     class SyntheticCanvasCaptureWorker:
-        def __init__(self):
+        def __init__(self, *, capture=None):
+            _require(capture is None, "The input UI check must not use a capture adapter")
             self.generation = 0
             self.busy = False
 
@@ -218,7 +219,7 @@ def _run_hosted_ui_check() -> tuple[str, str]:
             self.generation += 1
             self.busy = False
 
-        def request(self, _canvas_handle):
+        def request(self, _canvas_handle, expected_size=None):
             raise AssertionError("The input UI check must not request a screen capture")
 
         def poll(self):
@@ -591,4 +592,4 @@ if __name__ == "__main__":
     print("INPUTS_UI_OK")
 
 
-# Signature: OpenAI-Codex
+# Signature: OpenAI-Codex_SourceCode02

@@ -629,13 +629,21 @@ class PracticeHost:
                 )
             environment = {"DISPLAY": display}
             authority = os.environ.get("XAUTHORITY")
-            if authority:
-                if (type(authority) is not str or len(authority) > 4096
-                        or "\x00" in authority or not os.path.isabs(authority)):
+            if authority is None:
+                home = os.environ.get("HOME")
+                if (type(home) is not str or not home or len(home) > 4096
+                        or "\x00" in home or not os.path.isabs(home)):
                     raise PracticeHostError(
                         "Practice target window could not be verified.", code="identity",
                     )
-                environment["XAUTHORITY"] = authority
+                # Match python-xlib's default without forwarding HOME or opening the file.
+                authority = os.path.join(home, ".Xauthority")
+            if (type(authority) is not str or not authority or len(authority) > 4096
+                    or "\x00" in authority or not os.path.isabs(authority)):
+                raise PracticeHostError(
+                    "Practice target window could not be verified.", code="identity",
+                )
+            environment["XAUTHORITY"] = authority
             return environment
         if sys.platform != "win32":
             raise PracticeHostError("Practice target window could not be verified.", code="identity")
@@ -1025,3 +1033,4 @@ __all__ = ["PracticeHost", "PracticeHostError"]
 
 # OpenAI-Codex_LinuxPractice
 # Signature: OpenAI-Codex_LinuxCore
+# Signature: OpenAI-Codex_SourceCode03

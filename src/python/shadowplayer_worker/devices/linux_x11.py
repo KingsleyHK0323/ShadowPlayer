@@ -11,6 +11,24 @@ MAX_WINDOW_CANDIDATES = 2_048
 MAX_TREE_DEPTH = 12
 MAX_TREE_NODES = 4_096
 X11_PIXEL_DPI = 96
+X11_FAILURE_CODES = frozenset((
+    "none", "platform", "dependency", "display", "extension", "resources",
+    "query", "geometry", "unavailable",
+))
+
+
+class LinuxX11Unavailable(OSError):
+    """An unavailable X11 backend with a fixed, non-identifying reason code."""
+
+    def __init__(self, code):
+        self.code = code if type(code) is str and code in X11_FAILURE_CODES else "unavailable"
+        super().__init__("The X11 display or required geometry extension is unavailable")
+
+
+REGISTRATION_FAILURES = frozenset((
+    "none", "tk", "unavailable", "path", "visibility", "class", "title",
+    "client_list", "ambiguous", "pid", "verification", "exception",
+))
 FORBIDDEN_WINDOW_TYPES = (
     "_NET_WM_WINDOW_TYPE_DESKTOP",
     "_NET_WM_WINDOW_TYPE_DOCK",
@@ -30,32 +48,41 @@ class LinuxX11Client:
 
     def __init__(self, display_name: str | None = None) -> None:
         if sys.platform != "linux":
-            raise OSError("X11 capture is available only on Linux")
+            raise LinuxX11Unavailable("platform")
         name = display_name if display_name is not None else os.environ.get("DISPLAY")
         if not isinstance(name, str) or not name.strip():
-            raise OSError("No X11 display is available")
+            raise LinuxX11Unavailable("display")
         try:
             from Xlib import X, Xatom, display
             from Xlib.ext import composite, randr
+        except Exception:
+            raise LinuxX11Unavailable("dependency") from None
 
+        stage = "display"
+        try:
             self._display = display.Display(name)
             self._X = X
             self._Xatom = Xatom
             self._composite = composite
             self._randr = randr
+            stage = "resources"
             self._root = self._display.screen().root
             self._root_id = int(self._root.id)
             self._registered_application_windows = set()
             self._closed = False
+            stage = "extension"
             if not self._display.has_extension("RANDR"):
-                raise OSError("X11 monitor geometry is unavailable")
+                raise LinuxX11Unavailable("extension")
+            stage = "geometry"
             self._geometry_snapshot()
-        except Exception:
+        except Exception as error:
             try:
                 self._display.close()
             except Exception:
                 pass
-            raise OSError("The X11 display or required geometry extension is unavailable") from None
+            code = error.code if isinstance(error, LinuxX11Unavailable) else stage
+            raise LinuxX11Unavailable(code) from None
+
 
     def close(self) -> None:
         if self._closed:
@@ -78,12 +105,10 @@ class LinuxX11Client:
 
     def _root_request(self, method: str, *args):
         function = getattr(self._root, method, None)
-        if callable(function):
-            return function(*args)
-        function = getattr(self._display, method, None)
-        if callable(function):
-            return function(self._root, *args)
-        raise OSError("The X11 monitor geometry request is unavailable")
+        if not callable(function):
+            raise OSError("The X11 monitor geometry request is unavailable")
+        return function(*args)
+
 
     def _display_request(self, method: str, *args):
         function = getattr(self._display, method, None)
@@ -101,19 +126,26 @@ class LinuxX11Client:
     def _geometry_snapshot(self):
         self._check_open()
         try:
-            resources = self._root_request("xrandr_get_screen_resources_current")
+            try:
+                resources = self._root_request("xrandr_get_screen_resources_current")
+            except Exception:
+                resources = self._root_request("xrandr_get_screen_resources")
         except Exception:
-            resources = self._root_request("xrandr_get_screen_resources")
+            raise LinuxX11Unavailable("resources") from None
         timestamp = getattr(resources, "config_timestamp", None)
         outputs = getattr(resources, "outputs", None)
         if type(timestamp) is not int or not isinstance(outputs, (tuple, list)):
-            raise OSError("X11 monitor geometry could not be verified")
-        primary_reply = self._root_request("xrandr_get_output_primary")
+            raise LinuxX11Unavailable("resources")
+        try:
+            primary_reply = self._root_request("xrandr_get_output_primary")
+        except Exception:
+            raise LinuxX11Unavailable("query") from None
         primary_value = getattr(primary_reply, "output", None)
         primary_id = self._resource_id(primary_value)
         primary_not_set = type(primary_value) is int and primary_value == 0
 
         active = []
+        query_failed = False
         for output_value in outputs[:MAX_WINDOW_CANDIDATES]:
             output_id = self._resource_id(output_value)
             if output_id is None:
@@ -122,11 +154,15 @@ class LinuxX11Client:
                 info = self._display_request(
                     "xrandr_get_output_info", output_id, timestamp,
                 )
+                if getattr(info, "status", 0) != 0:
+                    raise LinuxX11Unavailable("query")
                 if (getattr(info, "connection", None) != getattr(self._randr, "Connected", 0)
                         or not self._resource_id(getattr(info, "crtc", None))):
                     continue
                 crtc_id = self._resource_id(info.crtc)
                 crtc = self._display_request("xrandr_get_crtc_info", crtc_id, timestamp)
+                if getattr(crtc, "status", 0) != 0:
+                    raise LinuxX11Unavailable("query")
                 x, y = getattr(crtc, "x", None), getattr(crtc, "y", None)
                 width, height = getattr(crtc, "width", None), getattr(crtc, "height", None)
                 if (any(type(value) is not int for value in (x, y, width, height))
@@ -138,12 +174,15 @@ class LinuxX11Client:
                     getattr(info, "mm_width", 0), getattr(info, "mm_height", 0),
                 ))
             except Exception:
+                query_failed = True
                 continue
         primary = next((entry for entry in active if entry[0] == primary_id), None)
         if primary is None and primary_not_set and len(active) == 1:
             primary = active[0]
             primary_id = primary[0]
         if primary is None:
+            if query_failed:
+                raise LinuxX11Unavailable("query")
             raise OSError("The X11 primary monitor geometry could not be verified")
         primary_x, primary_y = primary[1], primary[2]
 
@@ -310,33 +349,47 @@ class LinuxX11Client:
 
     def register_application_window(self, handle: int) -> bool:
         """Register a Tk toplevel client after checking its X11 parent chain."""
+        self._registration_failure = "path"
         try:
             path = self._window_path_to_root(handle)
             if path is None:
                 return False
             matches = []
+            viewable_seen = class_seen = False
             for index, candidate_id in enumerate(path[:-1]):
                 candidate = self._window(candidate_id)
                 attributes = candidate.get_attributes()
                 if (getattr(attributes, "map_state", None) != self._X.IsViewable
-                        or getattr(attributes, "override_redirect", False)
-                        or self._window_class(candidate) != "ShadowPlayer"
-                        or self._window_title(candidate) not in APPLICATION_WINDOW_TITLES):
+                        or getattr(attributes, "override_redirect", False)):
+                    continue
+                viewable_seen = True
+                if self._window_class(candidate) != "ShadowPlayer":
+                    continue
+                class_seen = True
+                if self._window_title(candidate) not in APPLICATION_WINDOW_TITLES:
                     continue
                 matches.append((index, candidate_id, candidate))
+            if not matches:
+                self._registration_failure = (
+                    "title" if class_seen else "class" if viewable_seen else "visibility"
+                )
+                return False
             direct = tuple(match for match in matches if match[0] == 0)
             ancestors = tuple(match for match in matches if match[0] > 0)
             if len(direct) > 1:
+                self._registration_failure = "ambiguous"
                 return False
             if direct:
                 _index, client_id, window = direct[0]
             else:
+                self._registration_failure = "client_list"
                 selected = None
                 for attempt in range(3):
                     client_ids = self._net_client_ids()
                     proven = tuple(match for match in ancestors
                                    if client_ids is not None and match[1] in client_ids)
                     if len(proven) > 1:
+                        self._registration_failure = "ambiguous"
                         return False
                     if proven:
                         selected = proven[0]
@@ -346,6 +399,7 @@ class LinuxX11Client:
                 if selected is None:
                     return False
                 _index, client_id, window = selected
+            self._registration_failure = "pid"
             atom = self._display.intern_atom("_NET_WM_PID", only_if_exists=False)
             prop = window.get_full_property(atom, self._X.AnyPropertyType)
             if prop is not None:
@@ -357,12 +411,16 @@ class LinuxX11Client:
             else:
                 window.change_property(atom, self._Xatom.CARDINAL, 32, [os.getpid()])
                 self._display.sync()
+            self._registration_failure = "verification"
             if not self._application_window_is_current(client_id):
                 return False
             self._registered_application_windows.add(client_id)
+            self._registration_failure = "none"
             return True
         except Exception:
+            self._registration_failure = "exception"
             return False
+
 
     def _capture_canvas_under_registered_app(self, handle: int, size: tuple[int, int]):
         if (type(size) is not tuple or size != (480, 300)
@@ -991,3 +1049,7 @@ class LinuxX11Client:
                 return False
         return True
 # Signature: OpenAI-Codex_LinuxCore
+
+# Signature: OpenAI-Codex_SC01
+
+# Signature: OpenAI-Codex_SC01

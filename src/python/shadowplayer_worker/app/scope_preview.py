@@ -146,6 +146,7 @@ class _RegisteredTkModule:
         self._tkinter_module = tkinter_module
         self._window_api = window_api
         self.last_registered = False
+        self.last_registration_reason = "not_attempted"
 
     def __getattr__(self, name):
         return getattr(self._tkinter_module, name)
@@ -158,20 +159,29 @@ class _RegisteredTkModule:
     def register_tk_window(self, window, expected_title):
         """Register a mapped, correctly titled Tk client before it accepts input."""
         self.last_registered = False
+        self.last_registration_reason = "registration_error"
         try:
-            if (type(expected_title) is not str or not expected_title
-                    or window.title() != expected_title
-                    or window.winfo_class() != "ShadowPlayer"):
+            if type(expected_title) is not str or not expected_title:
+                self.last_registration_reason = "invalid_title"
+                return False
+            if window.title() != expected_title:
+                self.last_registration_reason = "title_mismatch"
+                return False
+            if window.winfo_class() != "ShadowPlayer":
+                self.last_registration_reason = "tk_class_mismatch"
                 return False
             window.update_idletasks()
             if window.winfo_ismapped() != 1 and not self._wait_for_mapping(window):
+                self.last_registration_reason = "map_timeout"
                 return False
             self.last_registered = (
                 self._window_api.register_application_window(window) is True
             )
+            self.last_registration_reason = "registered" if self.last_registered else "native_rejected"
             return self.last_registered
         except Exception:
             self.last_registered = False
+            self.last_registration_reason = "registration_error"
             return False
 
     def _wait_for_mapping(self, window):
@@ -4008,7 +4018,28 @@ class Windows:
             raise
         return image
 
-    def _render(self, hwnd, size):
+    def render_owned_practice(self, host, target, *, is_current):
+        """Render only the live, explicitly bound first-party Practice child."""
+        def current():
+            return _bound_practice_is_current(self, host, target, is_current)
+
+        image = None
+        try:
+            if not current():
+                raise ValueError("Practice capture binding is no longer current")
+            with thread_dpi_awareness_context(self.SetThreadDpiAwarenessContext) as active:
+                if not active:
+                    raise OSError("Thread DPI awareness could not be verified")
+                image = self._render(target.handle, target.size, flags=1)
+            if not current() or image.size != target.size:
+                raise ValueError("Practice capture binding changed")
+        except BaseException:
+            if image is not None:
+                image.close()
+            raise
+        return image
+
+    def _render(self, hwnd, size, *, flags=3):
         from PIL import Image
         import struct
 
@@ -4026,8 +4057,9 @@ class Windows:
             old = self.SelectObject(dc, bitmap)
             if not old or old == ct.c_void_p(-1).value:
                 raise OSError("Cannot select bitmap")
-            # PW_CLIENTONLY | PW_RENDERFULLCONTENT. Never fall back to desktop capture.
-            if not self.PrintWindow(hwnd, dc, 3) or not self.GdiFlush():
+            # Default to PW_CLIENTONLY | PW_RENDERFULLCONTENT. The bound Practice
+            # child uses PW_CLIENTONLY to preserve its native GDI client drawing.
+            if not self.PrintWindow(hwnd, dc, flags) or not self.GdiFlush():
                 raise OSError("This window does not support preview")
             return Image.frombytes("RGB", size, ct.string_at(pixels, w * h * 4), "raw", "BGRX")
         finally:
@@ -4109,6 +4141,81 @@ def capture_masked_monitor_snapshot(api, target, source_rect, masks, *, on_captu
         return apply_exclusion_masks(captured, validated_masks)
     finally:
         captured.close()
+
+def _bound_practice_is_current(api, host, target, is_current):
+    from shadowplayer_worker.practice.practice_host import (
+        PracticeHost, PRACTICE_CLIENT_SIZE, PRACTICE_WINDOW_CLASS, PRACTICE_WINDOW_TITLE,
+    )
+
+    try:
+        return (
+            type(host) is PracticeHost and type(target) is Target
+            and callable(is_current) and is_current() is True
+            and host.is_alive() is True
+            and type(host.hwnd) is int and host.hwnd > 0
+            and type(host.pid) is int and host.pid > 0
+            and target.handle == host.hwnd and target.pid == host.pid
+            and target.title == PRACTICE_WINDOW_TITLE
+            and target.kind == PRACTICE_WINDOW_CLASS
+            and target.size == PRACTICE_CLIENT_SIZE
+            and target_identity_matches(api, target, api.identify(target.handle))
+            and host.is_alive() is True and is_current() is True
+        )
+    except Exception:
+        return False
+
+
+class _OwnedPracticeCapture:
+    """Restrict the normal crop and mask pipeline to one live Practice binding."""
+
+    def __init__(self, api, host, target, is_current):
+        self._api, self._host, self._target = api, host, target
+        self._is_current = is_current
+
+    def identify(self, hwnd):
+        if hwnd != self._target.handle:
+            return None
+        return self._api.identify(hwnd)
+
+    def render(self, hwnd, size):
+        if hwnd != self._target.handle or size != self._target.size:
+            raise ValueError("Practice capture target changed")
+        return self._api.render_owned_practice(
+            self._host, self._target, is_current=self._is_current,
+        )
+
+
+def capture_owned_practice_frame(api, host, target, *, is_current, source_rect=None, masks=()):
+    """Capture the bound Practice child through the standard crop and mask checks."""
+    if type(target) is not Target:
+        raise ValueError("Practice capture target is invalid")
+    capture = _OwnedPracticeCapture(api, host, target, is_current)
+    return capture_masked_monitor_snapshot(capture, target, source_rect, masks)
+
+
+def _capture_practice_frame_for_platform(platform_name, api, host, target, *, is_current):
+    """Select one native capture path without falling back after a failure."""
+    if platform_name == "win32" and type(api) is Windows:
+        return capture_owned_practice_frame(api, host, target, is_current=is_current)
+    if platform_name != "linux":
+        raise ValueError("Practice capture backend is unavailable")
+    from shadowplayer_worker.devices.linux_windows import LinuxWindows
+
+    if type(api) is not LinuxWindows or not _bound_practice_is_current(
+            api, host, target, is_current):
+        raise ValueError("Practice capture binding is no longer current")
+    frame = snapshot(api, target)
+    try:
+        if not _bound_practice_is_current(api, host, target, is_current):
+            raise ValueError("Practice capture binding changed")
+    except BaseException:
+        frame.close()
+        raise
+    return frame
+
+
+# OpenAI-Codex_SourceCode04
+
 
 def narrow_retained_scope_frame(frame, source_rect, masks, selected_rect):
     """Crop only a strict half-open child and clip inherited exclusions to it."""
@@ -15458,6 +15565,17 @@ def main(argv=None, *, _dpi_context_active=False):
                 window.set_policy_identity(
                     policy_name, policy_digest, policy_samples,
                 )
+            def capture_practice_frame(selected_target):
+                host = run.host
+                return _capture_practice_frame_for_platform(
+                    sys.platform, api, host, selected_target,
+                    is_current=lambda: (
+                        context.get("run") is run and run.host is host
+                        and run.target is selected_target and run.authorized is True
+                        and practice_scope_is_current(generation, host, selected_target) is True
+                    ),
+                )
+
             run = PracticeRun(
                 practice_session_module,
                 host_launcher=lambda session, selected_group, selected_index: (
@@ -15467,9 +15585,7 @@ def main(argv=None, *, _dpi_context_active=False):
                 ),
                 identify_target=lambda host: api.identify(host.hwnd),
                 validate_target=validate_practice_target,
-                capture_frame=lambda selected_target: api.render(
-                    selected_target.handle, selected_target.size,
-                ),
+                capture_frame=capture_practice_frame,
                 scope_is_current=practice_scope_is_current,
                 on_ready=lambda selected_target: window_holder["window"].target_ready(selected_target),
                 on_frame=lambda image, observation, state: (

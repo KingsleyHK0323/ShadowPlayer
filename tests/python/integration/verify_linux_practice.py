@@ -27,6 +27,13 @@ WINDOW_CLASS = "ShadowPlayerPracticeV1"
 WINDOW_SIZE = (480, 300)
 
 
+# Only fixed host codes may appear in hosted diagnostics.
+_LAUNCH_FAILURE_CODES = frozenset({
+    "spawn", "pipe_io", "pipe_eof", "protocol", "identity", "launch_timeout",
+    "child_protocol_error", "child_window_error", "child_launch_timeout",
+    "child_step_timeout", "child_idle_timeout", "child_target_closed", "unknown",
+})
+
 def _verified_target(api, handle, pid):
     target = api.identify(handle)
     return (
@@ -98,7 +105,7 @@ def main(argv=None) -> int:
     stage = "imports"
     try:
         from shadowplayer_worker.devices.linux_windows import LinuxWindows
-        from shadowplayer_worker.practice.practice_host import PracticeHost
+        from shadowplayer_worker.practice.practice_host import PracticeHost, PracticeHostError
         from shadowplayer_worker.practice.practice_target import (
             FRAME_HEIGHT,
             FRAME_WIDTH,
@@ -107,16 +114,23 @@ def main(argv=None) -> int:
 
         api = LinuxWindows()
         stage = "launch"
-        if bundle_host is None:
-            host = PracticeHost.launch(
-                secrets.token_hex(16), "dry", 0, api=api,
-            )
-        else:
-            with patch.object(sys, "frozen", True, create=True), \
-                    patch.object(sys, "executable", str(bundle_host)):
+        try:
+            if bundle_host is None:
                 host = PracticeHost.launch(
                     secrets.token_hex(16), "dry", 0, api=api,
                 )
+            else:
+                with patch.object(sys, "frozen", True, create=True), \
+                        patch.object(sys, "executable", str(bundle_host)):
+                    host = PracticeHost.launch(
+                        secrets.token_hex(16), "dry", 0, api=api,
+                    )
+        except PracticeHostError as failure:
+            code = failure.code
+            if type(code) is not str or code not in _LAUNCH_FAILURE_CODES:
+                code = "unknown"
+            print(f"SHADOWPLAYER_LINUX_PRACTICE_FAILED stage=launch code={code}")
+            return 1
         handle = host.hwnd
         pid = host.pid
         if (type(handle) is not int or handle <= 0 or type(pid) is not int
@@ -175,4 +189,5 @@ if __name__ == "__main__":
 
 # OpenAI-Codex_LinuxPractice
 # Signature: OpenAI-Codex_LinuxCore
+# Signature: OpenAI-Codex_SourceCode03
 # Signature: OpenAI-Codex_SourceCode03

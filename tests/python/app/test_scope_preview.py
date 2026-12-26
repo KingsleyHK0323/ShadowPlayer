@@ -10144,6 +10144,46 @@ class PlatformRuntimeFactoryTests(unittest.TestCase):
         self.assertFalse(runtime[1]._post_direction(None, None, True))
 
 
+class LinuxTkRegistrationDiagnosticTests(unittest.TestCase):
+    def test_registration_reasons_preserve_native_gate(self):
+        # OpenAI-Codex_SourceCode05
+        window = Mock()
+        window.title.return_value = "ShadowPlayer"
+        window.winfo_class.return_value = "ShadowPlayer"
+        window.winfo_ismapped.return_value = 1
+        api = Mock()
+        api.register_application_window.return_value = True
+        adapter = scope_module._RegisteredTkModule(Mock(), api)
+
+        self.assertTrue(adapter.register_tk_window(window, "ShadowPlayer"))
+        self.assertEqual(adapter.last_registration_reason, "registered")
+        api.register_application_window.assert_called_once_with(window)
+        api.reset_mock()
+
+        self.assertFalse(adapter.register_tk_window(window, ""))
+        self.assertEqual(adapter.last_registration_reason, "invalid_title")
+        self.assertFalse(adapter.register_tk_window(window, "Other"))
+        self.assertEqual(adapter.last_registration_reason, "title_mismatch")
+        window.winfo_class.return_value = "Other"
+        self.assertFalse(adapter.register_tk_window(window, "ShadowPlayer"))
+        self.assertEqual(adapter.last_registration_reason, "tk_class_mismatch")
+        window.winfo_class.return_value = "ShadowPlayer"
+        window.winfo_ismapped.return_value = 0
+        with patch.object(adapter, "_wait_for_mapping", return_value=False):
+            self.assertFalse(adapter.register_tk_window(window, "ShadowPlayer"))
+        self.assertEqual(adapter.last_registration_reason, "map_timeout")
+        api.register_application_window.assert_not_called()
+
+        window.winfo_ismapped.return_value = 1
+        api.register_application_window.return_value = False
+        self.assertFalse(adapter.register_tk_window(window, "ShadowPlayer"))
+        self.assertEqual(adapter.last_registration_reason, "native_rejected")
+        api.register_application_window.assert_called_once_with(window)
+        window.update_idletasks.side_effect = RuntimeError("synthetic")
+        self.assertFalse(adapter.register_tk_window(window, "ShadowPlayer"))
+        self.assertEqual(adapter.last_registration_reason, "registration_error")
+
+
 if __name__ == "__main__":
     unittest.main()
 

@@ -4,8 +4,8 @@ import os
 from pathlib import Path
 import sys
 import unittest
-from types import SimpleNamespace
-from unittest.mock import patch
+from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
 from shadowplayer_worker.devices import linux_windows
@@ -14,7 +14,7 @@ from shadowplayer_worker.devices.window_action import Direction
 from shadowplayer_worker.devices.window_geometry import (
     MonitorGeometry, make_display_geometry, make_window_geometry,
 )
-from shadowplayer_worker.devices.linux_x11 import LinuxX11Client
+from shadowplayer_worker.devices.linux_x11 import LinuxX11Client, LinuxX11Unavailable
 from shadowplayer_worker.app.scope_preview import Target
 
 
@@ -124,6 +124,87 @@ class FakeTkTopLevel:
     def winfo_id(self):
         return self.xid
 
+
+class LinuxX11ConstructorTests(unittest.TestCase):
+    def _modules(self, connection):
+        xlib = ModuleType("Xlib")
+        xlib.__path__ = []
+        xlib.X = SimpleNamespace()
+        xlib.Xatom = SimpleNamespace()
+        xlib.display = SimpleNamespace(Display=Mock(return_value=connection))
+        extension = ModuleType("Xlib.ext")
+        extension.composite = SimpleNamespace()
+        extension.randr = SimpleNamespace()
+        return xlib, {"Xlib": xlib, "Xlib.ext": extension}
+
+    def test_constructor_reports_only_fixed_codes_and_closes_connections(self):
+        for failure in ("dependency", "display", "resources", "extension",
+                        "query", "geometry"):
+            with self.subTest(failure=failure):
+                connection = Mock()
+                connection.screen.return_value = SimpleNamespace(root=SimpleNamespace(id=1))
+                connection.has_extension.return_value = True
+                xlib, modules = self._modules(connection)
+                if failure == "dependency":
+                    modules["Xlib"] = None
+                elif failure == "display":
+                    xlib.display.Display.side_effect = OSError("private detail")
+                elif failure == "resources":
+                    connection.screen.side_effect = OSError("private detail")
+                elif failure == "extension":
+                    connection.has_extension.return_value = False
+                elif failure == "query":
+                    geometry_error = LinuxX11Unavailable("query")
+                else:
+                    geometry_error = OSError("private detail")
+                if failure not in ("query", "geometry", "unavailable"):
+                    geometry_error = OSError("unused")
+                with patch.object(sys, "platform", "linux"), patch.dict(sys.modules, modules), \
+                        patch.object(LinuxX11Client, "_geometry_snapshot", side_effect=geometry_error):
+                    with self.assertRaises(LinuxX11Unavailable) as caught:
+                        LinuxX11Client("synthetic")
+                self.assertEqual(caught.exception.code, failure)
+                self.assertNotIn("private detail", str(caught.exception))
+                if failure not in ("dependency", "display"):
+                    connection.close.assert_called_once_with()
+
+    def test_resource_and_query_failures_are_distinct(self):
+        client = object.__new__(LinuxX11Client)
+        client._closed = False
+        client._randr = SimpleNamespace(Connected=0)
+        with patch.object(client, "_root_request", side_effect=OSError("private detail")):
+            with self.assertRaises(LinuxX11Unavailable) as caught:
+                client._geometry_snapshot()
+        self.assertEqual(caught.exception.code, "resources")
+
+        def root_request(method):
+            if method == "xrandr_get_screen_resources_current":
+                return SimpleNamespace(config_timestamp=7, outputs=[1])
+            raise OSError("private detail")
+
+        with patch.object(client, "_root_request", side_effect=root_request):
+            with self.assertRaises(LinuxX11Unavailable) as caught:
+                client._geometry_snapshot()
+        self.assertEqual(caught.exception.code, "query")
+
+    def test_randr_methods_use_the_registered_receiver(self):
+        client = object.__new__(LinuxX11Client)
+        client._root = SimpleNamespace(xrandr_get_output_primary=Mock(return_value="root"))
+        client._display = SimpleNamespace(xrandr_get_output_info=Mock(return_value="display"))
+        self.assertEqual(client._root_request("xrandr_get_output_primary"), "root")
+        self.assertEqual(client._display_request("xrandr_get_output_info", 1, 7), "display")
+        client._display.xrandr_get_output_info.assert_called_once_with(1, 7)
+        with self.assertRaises(OSError):
+            client._root_request("xrandr_get_output_info", 1, 7)
+
+    def test_facade_retains_only_a_fixed_failure_code_without_reconnecting(self):
+        factory = Mock(side_effect=LinuxX11Unavailable("query"))
+        api = LinuxWindows(_client_factory=factory)
+        self.assertEqual(api.targets(), [])
+        self.assertEqual(api.targets(), [])
+        self.assertEqual(api.connection_failure(), "query")
+        factory.assert_called_once_with()
+        self.assertEqual(LinuxX11Unavailable("private detail").code, "unavailable")
 
 class LinuxWindowsFacadeTests(unittest.TestCase):
     def setUp(self):
@@ -411,6 +492,29 @@ def _x11_client(*, include_ewmh=True, wm_frame_matches=False, existing_pid=None)
 
 
 class LinuxX11IdentityTests(unittest.TestCase):
+    def test_registration_reports_only_fixed_failure_categories(self):
+        x11, _display, _client, _canvas, _other = _x11_client(include_ewmh=False)
+        self.assertFalse(x11.register_application_window(11))
+        self.assertEqual(x11._registration_failure, "client_list")
+        self.assertEqual(x11._registered_application_windows, set())
+
+        x11, _display, _client, _canvas, _other = _x11_client(existing_pid=123456)
+        self.assertFalse(x11.register_application_window(11))
+        self.assertEqual(x11._registration_failure, "pid")
+
+        x11, _display, _client, _canvas, _other = _x11_client()
+        x11._window_class = lambda _window: "Other"
+        self.assertFalse(x11.register_application_window(11))
+        self.assertEqual(x11._registration_failure, "class")
+
+        x11, _display, _client, _canvas, _other = _x11_client()
+        x11._window_title = lambda _window: ""
+        self.assertFalse(x11.register_application_window(11))
+        self.assertEqual(x11._registration_failure, "title")
+
+        x11, _display, _client, _canvas, _other = _x11_client()
+        self.assertTrue(x11.register_application_window(11))
+        self.assertEqual(x11._registration_failure, "none")
     def test_registration_accepts_only_the_owned_screen2_test_client(self):
         x11, display, app_client, _canvas, _other = _x11_client()
         title = "ShadowPlayer UI Test — Screen 2"
@@ -611,4 +715,8 @@ if __name__ == "__main__":
 
 # OpenAI-Codex_LinuxCapture
 # Signature: OpenAI-Codex_LinuxCore
+# Signature: OpenAI-Codex_SC01
+
+# Signature: OpenAI-Codex_SC01
+
 # Signature: OpenAI-Codex_SC01

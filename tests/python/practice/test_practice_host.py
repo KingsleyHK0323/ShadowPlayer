@@ -458,6 +458,52 @@ class PracticeHostTests(SyntheticPracticeEnvironment, unittest.TestCase):
                 PracticeHost._minimal_environment()
         self.assertEqual(raised.exception.code, "identity")
 
+    def test_linux_environment_uses_explicit_authority_before_home(self):
+        root = Path(__file__).absolute().parent / "__synthetic_home__"
+        authority = str(root / "__synthetic_authority__")
+        with patch.object(practice_host.sys, "platform", "linux"), \
+                patch.dict(practice_host.os.environ, {
+                    "DISPLAY": ":77", "XAUTHORITY": authority,
+                    "HOME": "relative", "SHADOWPLAYER_TEST_SECRET": "not-forwarded",
+                }, clear=True):
+            self.assertEqual(PracticeHost._minimal_environment(), {
+                "DISPLAY": ":77", "XAUTHORITY": authority,
+            })
+
+    def test_linux_environment_derives_only_authority_from_absolute_home(self):
+        home = Path(__file__).absolute().parent / "__synthetic_home__"
+        with patch.object(practice_host.sys, "platform", "linux"), \
+                patch.dict(practice_host.os.environ, {
+                    "DISPLAY": ":77", "HOME": str(home),
+                    "SHADOWPLAYER_TEST_SECRET": "not-forwarded",
+                }, clear=True):
+            self.assertEqual(PracticeHost._minimal_environment(), {
+                "DISPLAY": ":77", "XAUTHORITY": str(home / ".Xauthority"),
+            })
+
+    def test_linux_environment_rejects_invalid_authority_or_home(self):
+        home = str(Path(__file__).absolute().parent / "__synthetic_home__")
+        cases = (
+            {},
+            {"HOME": ""},
+            {"HOME": "relative"},
+            {"HOME": home + "\x00"},
+            {"HOME": home + "x" * 4096},
+            {"HOME": home + "x" * (4096 - len(home))},
+            {"HOME": home, "XAUTHORITY": ""},
+            {"HOME": home, "XAUTHORITY": "relative"},
+            {"HOME": home, "XAUTHORITY": home + "\x00"},
+            {"HOME": home, "XAUTHORITY": home + "x" * 4096},
+        )
+        for index, values in enumerate(cases):
+            with self.subTest(case=index), \
+                    patch.object(practice_host.sys, "platform", "linux"), \
+                    patch.dict(practice_host.os.environ, {"DISPLAY": ":77", **values}, clear=True):
+                with self.assertRaises(PracticeHostError) as raised:
+                    PracticeHost._minimal_environment()
+                self.assertEqual(raised.exception.code, "identity")
+
+
     def test_linux_window_api_is_loaded_from_the_platform_adapter_only_when_requested(self):
         expected = object()
         module = ModuleType("shadowplayer_worker.devices.linux_windows")
