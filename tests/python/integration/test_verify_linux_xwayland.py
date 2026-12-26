@@ -3,9 +3,11 @@
 OpenAI-Codex_SourceCode04
 """
 
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
 import os
 import unittest
-from types import SimpleNamespace
+from types import SimpleNamespace, TracebackType
 from unittest.mock import Mock, patch
 
 from tests.python.integration import verify_linux_xwayland as probe
@@ -167,3 +169,65 @@ class TransitionDeadlineTests(unittest.TestCase):
         with patch.object(probe.time, "monotonic", side_effect=(0, 0, 0, 5.1)):
             with self.assertRaisesRegex(probe._Failure, "^XWAYLAND_VIEW_IDENTITY$"):
                 probe._await(lambda: True, "XWAYLAND_VIEW_IDENTITY")
+
+
+class ProbeDiagnosticTests(unittest.TestCase):
+    def test_only_fixed_exception_categories_are_emitted_without_a_local_trace(self):
+        for exception, category in (
+            (ModuleNotFoundError, "IMPORT"), (UnboundLocalError, "NAME"),
+            (AttributeError, "ATTR"), (TypeError, "TYPE"), (UnicodeError, "VALUE"),
+            (KeyError, "KEY"), (IndexError, "INDEX"), (FileNotFoundError, "OS"),
+            (AssertionError, "ASSERT"), (RuntimeError, "OTHER"),
+        ):
+            with self.subTest(category=category):
+                self.assertEqual(probe._unexpected_probe_code(exception("synthetic private text")),
+                                 f"PROBE_{category}_L0")
+
+    def test_tcl_and_x11_categories_use_only_registered_exception_types(self):
+        synthetic_tcl_error = type("SyntheticTclError", (Exception,), {})
+        synthetic_x11_error = type("SyntheticX11Error", (Exception,), {})
+        with patch.dict(probe.sys.modules, {
+            "_tkinter": SimpleNamespace(TclError=synthetic_tcl_error),
+            "Xlib.error": SimpleNamespace(ConnectionClosedError=synthetic_x11_error),
+        }):
+            self.assertEqual(probe._unexpected_probe_code(synthetic_tcl_error()), "PROBE_TCL_L0")
+            self.assertEqual(probe._unexpected_probe_code(synthetic_x11_error()), "PROBE_X11_L0")
+
+    def test_main_reports_only_deepest_probe_line_and_exits_unsuccessfully(self):
+        class Unavailable:
+            def __bool__(self):
+                raise TypeError("synthetic path title and PID")
+
+        def unexpected_host_check():
+            probe._require(Unavailable(), "UNUSED")
+
+        stderr = StringIO()
+        stdout = StringIO()
+        with (
+            patch.object(probe.sys, "argv", ["verify_linux_xwayland.py"]),
+            patch.object(probe, "_check_host", side_effect=unexpected_host_check),
+            redirect_stderr(stderr),
+            redirect_stdout(stdout),
+        ):
+            self.assertEqual(probe.main(), 1)
+        self.assertEqual(stdout.getvalue(), "")
+        line = probe._require.__code__.co_firstlineno + 1
+        self.assertEqual(stderr.getvalue(), f"LINUX_XWAYLAND_UI_FAILED code=PROBE_TYPE_L{line}\n")
+
+    def test_line_number_is_bounded(self):
+        try:
+            probe._require(False, "SYNTHETIC_REJECTION")
+        except probe._Failure as rejection:
+            frame = rejection.__traceback__.tb_next.tb_frame
+        for line, expected in ((0, 0), (9999, 9999), (10000, 0)):
+            with self.subTest(line=line):
+                synthetic_trace = TracebackType(None, frame, frame.f_lasti, line)
+                error = RuntimeError().with_traceback(synthetic_trace)
+                self.assertEqual(probe._unexpected_probe_code(error), f"PROBE_OTHER_L{expected}")
+
+    def test_fixed_rejections_keep_their_original_code(self):
+        stderr = StringIO()
+        with patch.object(probe.sys, "argv", ["verify_linux_xwayland.py", "unexpected"]):
+            with redirect_stderr(stderr):
+                self.assertEqual(probe.main(), 1)
+        self.assertEqual(stderr.getvalue(), "LINUX_XWAYLAND_UI_FAILED code=UNEXPECTED_ARGUMENT\n")

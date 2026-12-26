@@ -508,6 +508,40 @@ def _end_signal(signum, _frame):
     raise _Failure("PROBE_TIMEOUT" if signum == signal.SIGALRM else "PROBE_CANCELLED")
 
 
+def _unexpected_probe_category(error):
+    tcl_error = getattr(sys.modules.get("_tkinter"), "TclError", None)
+    if isinstance(tcl_error, type) and isinstance(error, tcl_error):
+        return "TCL"
+    x11_errors = sys.modules.get("Xlib.error")
+    for name in ("XError", "DisplayError", "ConnectionClosedError", "XauthError",
+                 "XNoAuthError", "ResourceIDError"):
+        error_type = getattr(x11_errors, name, None)
+        if isinstance(error_type, type) and isinstance(error, error_type):
+            return "X11"
+    for error_type, category in (
+        (ImportError, "IMPORT"), (NameError, "NAME"), (AttributeError, "ATTR"),
+        (TypeError, "TYPE"), (ValueError, "VALUE"), (KeyError, "KEY"),
+        (IndexError, "INDEX"), (OSError, "OS"), (AssertionError, "ASSERT"),
+    ):
+        if isinstance(error, error_type):
+            return category
+    return "OTHER"
+
+
+def _unexpected_probe_code(error):
+    """Report a fixed category and only the deepest line in this entry point."""
+    line = 0
+    filename = _unexpected_probe_code.__code__.co_filename
+    trace = error.__traceback__
+    while trace is not None:
+        frame = trace.tb_frame
+        if frame.f_globals is globals() and frame.f_code.co_filename == filename:
+            number = trace.tb_lineno
+            line = number if 1 <= number <= 9999 else 0
+        trace = trace.tb_next
+    return f"PROBE_{_unexpected_probe_category(error)}_L{line}"
+
+
 def main():
     try:
         _require(len(sys.argv) == 1, "UNEXPECTED_ARGUMENT")
@@ -525,8 +559,8 @@ def main():
     except KeyboardInterrupt:
         print("LINUX_XWAYLAND_UI_FAILED code=PROBE_CANCELLED", file=sys.stderr)
         return 1
-    except Exception:
-        print("LINUX_XWAYLAND_UI_FAILED code=PROBE_ERROR", file=sys.stderr)
+    except Exception as error:
+        print(f"LINUX_XWAYLAND_UI_FAILED code={_unexpected_probe_code(error)}", file=sys.stderr)
         return 1
     print("LINUX_XWAYLAND_UI_OK scales=125,150 logical_sizes=1536x864,1280x720 pages=6")
     return 0

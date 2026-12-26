@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 import os
 from pathlib import Path, PurePosixPath
+import re
 import stat
 from collections import deque
 
@@ -78,6 +79,18 @@ _WORKSPACE_LABELS = {
         "請輸入有效且未超過資料庫大小上限的 JSON 資料。草稿仍保持開啟。",
         "请输入有效且不超过数据库大小上限的 JSON 数据。草稿仍处于打开状态。",
     ),
+    "JSON data exceeds the 64-level nesting limit. Your draft is still open.": (
+        "JSON data exceeds the 64-level nesting limit. Your draft is still open.",
+        "JSON 資料超過 64 層的巢狀上限。草稿仍保持開啟。",
+        "JSON 資料超過 64 層的巢狀上限。草稿仍保持開啟。",
+        "JSON 数据超过 64 层的嵌套上限。草稿仍处于打开状态。",
+    ),
+    "JSON data exceeds the 4 MiB database limit. Your draft is still open.": (
+        "JSON data exceeds the 4 MiB database limit. Your draft is still open.",
+        "JSON 資料超過資料庫的 4 MiB 大小上限。草稿仍保持開啟。",
+        "JSON 資料超過資料庫的 4 MiB 大小上限。草稿仍保持開啟。",
+        "JSON 数据超过数据库的 4 MiB 大小上限。草稿仍处于打开状态。",
+    ),
     "Row change confirmation failed. Your draft is still open.": (
         "Row change confirmation failed. Your draft is still open.",
         "無法確認資料列變更。草稿仍保持開啟。",
@@ -134,6 +147,65 @@ def _workspace_label(key, code=None):
     code = language.current() if code is None else code
     index = {"en-GB": 0, "zh-HK": 1, "zh-TW": 2, "zh-CN": 3}.get(code)
     return key if index is None else _WORKSPACE_LABELS[key][index]
+
+
+# OpenAI-Codex_SourceCode01
+class _RenderedWorkspaceDialog(str):
+    """Mark formatted dialog text so the shared proxy skips a second lookup."""
+
+
+def _workspace_dialog_text(template, *values):
+    return _RenderedWorkspaceDialog(language.text(template).format(*values))
+
+
+# Only app-owned diagnostics may be displayed. Exception strings can contain private data.
+_WORKSPACE_ERROR_KEYS = frozenset({
+    "Invalid JSON syntax",
+    "JSON object contains a duplicate key",
+    "Non-finite JSON numbers are not supported",
+    "A JSON number would lose precision during formatting",
+    "A JSON number exceeds the supported limits",
+    "The JSON value exceeds the formatting limits",
+    "Formatted text is not valid UTF-8",
+    "Files larger than 4 MiB cannot be edited",
+    "Files larger than 4 MiB cannot be saved",
+    "Learning data files must use UTF-8 encoding",
+    "The file is not valid UTF-8",
+    "The selected file is not a SQLite database",
+    "The SQLite database is damaged or unsupported",
+    "The SQLite database schema is not supported",
+    "SQLite WAL, shared-memory, and journal sidecars are not supported",
+    "The database changed outside ShadowPlayer. Reload it before editing.",
+    "This database view changed during confirmation. Review the current page and try again.",
+    "The selected database row changed during confirmation",
+    "Select one database row first",
+    "The JSON payload is invalid",
+    "Imported JSON and JSONL files must use UTF-8",
+    "The SQLite database bytes are empty or exceed 4 MiB",
+    "Select a file or folder first",
+    "Open JSON/JSONL text, a validated SQLite database table, or a learning ZIP.",
+})
+_FORMAT_SYNTAX_ERROR = re.compile(r"Invalid JSON syntax at line ([0-9]{1,10}), column ([0-9]{1,10})")
+
+
+def _workspace_error_text(message):
+    if message in _WORKSPACE_ERROR_KEYS:
+        return language.text(message)
+    syntax = _FORMAT_SYNTAX_ERROR.fullmatch(message)
+    if syntax is not None:
+        return language.text("Invalid JSON syntax at line {0}, column {1}").format(*syntax.groups())
+    if message == "JSON nesting exceeds the supported depth":
+        maximum = getattr(workspace, "MAX_DOCUMENT_JSON_DEPTH", None)
+        if maximum is not None:
+            return language.text("JSON nesting exceeds the supported depth of {0} levels.").format(maximum)
+        return language.text(message)
+    if message == "JSON nesting is too deep":
+        return language.text("JSON nesting exceeds the supported depth of {0} levels.").format(64)
+    if message in ("Formatted text exceeds the workspace file size limit",
+                   "A record payload exceeds the database size limit",
+                   "The updated database would exceed 4 MiB"):
+        return language.text("The data exceeds the 4 MiB size limit.")
+    return language.text("The learning-data operation could not be completed.")
 
 
 def _bind_workspace_label(widget, get_key):
@@ -1489,11 +1561,15 @@ class LearningWorkspacePanel:
         self.refresh_tree(select_root=self.active_root)
         self._set_status("The root was closed for this session; no files were removed.")
 
+    def _root_scan_label(self, root_key, code=None):
+        """Localize the root status without translating the name. OpenAI-Codex_SourceCode05."""
+        if root_key in self._unreadable_root_keys:
+            return _workspace_label("Unreadable root", code)
+        return language.text("Selected root", code)
+
     def _refresh_root_scan_labels(self, code=None):
         for root_key, iid in self.root_iid_by_path.items():
-            kind = (_workspace_label("Unreadable root", code) if root_key in self._unreadable_root_keys
-                    else language.text("Selected root", code))
-            self.tree.item(iid, values=("", kind, "", ""))
+            self.tree.item(iid, values=("", self._root_scan_label(root_key, code), "", ""))
 
         detail_key = "This workspace folder could not be read. Refresh to try again."
         selected = self._selected_view()
@@ -1536,7 +1612,7 @@ class LearningWorkspacePanel:
             self.kind_by_iid[root_iid] = "root"
             root_label = self._root_display_label(root)
             self.tree.insert("", "end", iid=root_iid, text=root_label,
-                             values=("", "Selected root", "", ""), open=True)
+                             values=("", self._root_scan_label(root_key), "", ""), open=True)
             if previous_path == root or (select_root == root and selected_iid is None):
                 selected_iid = root_iid
             if root not in roots_to_scan:
@@ -1643,7 +1719,7 @@ class LearningWorkspacePanel:
             self._create_editor(document)
             self._set_status(language.text("Opened {0}; original text was not changed.").format(document.path))
         except (OSError, ValueError, UnicodeError) as error:
-            self._set_status(str(error))
+            self._set_status(_workspace_error_text(str(error)))
 
     def _create_editor(self, document):
         self._remove_empty_editor()
@@ -1801,7 +1877,9 @@ class LearningWorkspacePanel:
                 previous.root, previous, self._editor_text(state),
             )
         except (OSError, ValueError) as error:
-            self._set_status(f"Save failed; your editor text is still open. {error}")
+            self._set_status(language.text("Save failed; your editor text is still open. {0}").format(
+                _workspace_error_text(str(error)),
+            ))
             return False
         state["document"] = saved
         state.pop("validated_text", None)
@@ -1870,7 +1948,10 @@ class LearningWorkspacePanel:
     def _ask_unsaved(self, count, message):
         return self.messagebox.askyesnocancel(
             "Unsaved learning data",
-            f"{message}\n\nYes: save all {count} edited file(s).\nNo: discard unsaved text and continue.\nCancel: keep editing.",
+            _workspace_dialog_text(
+                "{0}\n\nYes: save all {1} edited file(s).\nNo: discard unsaved text and continue.\nCancel: keep editing.",
+                language.text(message), count,
+            ),
             parent=self._parent(), default="cancel",
         )
 
@@ -1919,7 +2000,9 @@ class LearningWorkspacePanel:
         try:
             current = workspace.open_document(state["document"].root, state["document"].path)
         except (OSError, ValueError) as error:
-            self._set_status(f"The file could not be checked; your editor text remains open. {error}")
+            self._set_status(language.text("The file could not be checked; your editor text remains open. {0}").format(
+                _workspace_error_text(str(error)),
+            ))
             return False
         if current.snapshot != state["document"].snapshot:
             self._set_status(f"External change detected for {current.path}; resolve it before replacing or moving the file.")
@@ -1981,7 +2064,9 @@ class LearningWorkspacePanel:
         try:
             reloaded = workspace.open_document(state["document"].root, state["document"].path)
         except (OSError, ValueError) as error:
-            self._set_status(f"Reload failed; the current editor text remains open. {error}")
+            self._set_status(language.text("Reload failed; the current editor text remains open. {0}").format(
+                _workspace_error_text(str(error)),
+            ))
             return
         state["document"] = reloaded
         state.pop("validated_text", None)
@@ -1996,13 +2081,16 @@ class LearningWorkspacePanel:
         text = self._editor_text(state)
         issues = workspace.validate_document_text(text, state["document"].path.suffix)
         if issues:
-            detail = "; ".join(
-                f"line {issue.line}, column {issue.column}: {issue.message}"
+            separator = "；" if language.current().startswith("zh-") else "; "
+            detail = separator.join(
+                language.text("line {0}, column {1}: {2}").format(
+                    issue.line, issue.column, _workspace_error_text(issue.message),
+                )
                 for issue in issues[:10]
             )
             if len(issues) > 10:
-                detail += f"; {len(issues) - 10} more errors"
-            state["validation"].set("Invalid text — " + detail)
+                detail += separator + language.text("{0} more errors").format(len(issues) - 10)
+            state["validation"].set(language.text("Invalid text — {0}").format(detail))
         else:
             state["validation"].set("Valid JSON." if state["document"].path.suffix.casefold() == ".json"
                                      else "Every nonblank JSONL line is valid.")
@@ -2019,7 +2107,9 @@ class LearningWorkspacePanel:
             formatted = workspace.format_document_text(original, state["document"].path.suffix)
             workspace.ensure_formatted_document_fits(state["document"], formatted)
         except (OSError, ValueError) as error:
-            self._set_status(f"Format was not applied; the editor text is unchanged. {error}")
+            self._set_status(language.text("Format was not applied; the editor text is unchanged. {0}").format(
+                _workspace_error_text(str(error)),
+            ))
             return
         self._replace_editor_text(state, formatted)
         if workspace.normalize_newlines(original) != workspace.normalize_newlines(formatted):
@@ -2643,10 +2733,13 @@ class LearningWorkspacePanel:
                 return
             preview = "\n".join(str(path) for path in paths[:8])
             if len(paths) > 8:
-                preview += f"\n…and {len(paths) - 8} more item(s)"
+                preview += "\n" + language.text("…and {0} more item(s)").format(len(paths) - 8)
             if self.messagebox.askyesno(
                 "Move to recoverable workspace trash?",
-                language.text("Move {0} item(s) to the recovery folder? Nothing is permanently deleted.\n\n{1}\n\nA failed batch is rolled back. Use Recycle bin to restore individual items or Undo delete for the latest batch.").format(len(paths), preview),
+                _workspace_dialog_text(
+                    "Move {0} item(s) to the recovery folder? Nothing is permanently deleted.\n\n{1}\n\nA failed batch is rolled back. Use Recycle bin to restore individual items or Undo delete for the latest batch.",
+                    len(paths), preview,
+                ),
                 parent=self._parent(), default="no",
             ) is not True:
                 return
@@ -2682,7 +2775,7 @@ class LearningWorkspacePanel:
                 "Moved {0} item(s) to recoverable workspace trash; no data was permanently deleted."
             ).format(len(trashed)))
         except (OSError, ValueError) as error:
-            self._set_status(str(error))
+            self._set_status(_workspace_error_text(str(error)))
 
     def undo_delete(self):
         if self.active_root is None:

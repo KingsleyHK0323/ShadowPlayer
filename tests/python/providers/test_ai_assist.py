@@ -1116,13 +1116,60 @@ class ProviderTests(unittest.TestCase):
         for provider, endpoint in (
                 ("ollama_local", "http://127.0.0.1:11434/api/chat"),
                 ("custom", "http://127.0.0.1:11434/v1/chat/completions")):
-            for model in ("model:cloud", "model-CLOUD", "  qwen3:8b-cloud  "):
+            for model in (
+                    "cloud:latest", "Cloud:Latest", "model:cloud", "model-CLOUD",
+                    "model-cloud:latest", "ns/model-CLOUD:Latest",
+                    "registry.example:5000/ns/model-cloud:latest",
+                    "  qwen3:8b-cloud  "):
                 with self.subTest(provider=provider, model=model), self.assertRaisesRegex(
                         ProviderError, "(?i)cloud-tagged"):
                     ProviderConfig("local", endpoint, model, provider=provider).validate()
-            for model in ("cloud", "mycloud:local", "cloud.example:5b", "local:cloudy"):
+            for model in (
+                    "cloud", "mycloud:local", "cloud.example:5b", "local:cloudy",
+                    "model-cloud:8b", "team-cloud/model:latest",
+                    "registry-cloud:5000/team-cloud/model:latest"):
                 with self.subTest(provider=provider, model=model):
                     ProviderConfig("local", endpoint, model, provider=provider).validate()
+
+    def test_custom_local_keeps_rejecting_cloud_suffixes_with_multiple_colons(self):
+        endpoint = "http://127.0.0.1:11434/v1/chat/completions"
+        for model in ("model:variant:cloud", "model:variant:8b-cloud"):
+            with self.subTest(model=model), self.assertRaisesRegex(
+                    ProviderError, "(?i)cloud-tagged"):
+                ProviderConfig("local", endpoint, model, provider="custom").validate()
+
+    def test_bare_cloud_alias_is_form_only_on_local_endpoints(self):
+        for provider, endpoint in (
+                ("ollama_local", PROVIDER_DEFAULTS["ollama_local"][1]),
+                ("custom", "http://127.0.0.1:11434/v1/chat/completions")):
+            for model in ("cloud", "Cloud"):
+                with self.subTest(provider=provider, model=model):
+                    config = ProviderConfig("local", endpoint, model, provider=provider)
+                    config.validate()
+                    transport, verifier, authorize = Mock(), Mock(), Mock(return_value=True)
+                    client = _MultimodalClient(config, transport, local_verifier=verifier)
+                    with self.assertRaisesRegex(ProviderError, "(?i)cloud-tagged"):
+                        client.prepare_request(None, {"dx": 0, "dy": 0})
+                    with self.assertRaisesRegex(ProviderError, "(?i)cloud-tagged"):
+                        client.inspect(None, {"dx": 0, "dy": 0}, confirmed=True,
+                                       preflight_is_current=lambda: True, authorize_send=authorize,
+                                       local_expected_identity=LocalModelIdentity(model, "a" * 64, 1024),
+                                       local_expected_endpoint=endpoint)
+                    transport.assert_not_called()
+                    verifier.verify_model.assert_not_called()
+                    authorize.assert_not_called()
+
+    def test_explicit_ollama_cloud_configuration_still_accepts_cloud_names(self):
+        endpoint = PROVIDER_DEFAULTS["ollama_cloud"][1]
+        for model in ("cloud", "cloud:latest", "model-cloud:latest", "qwen3:8b-cloud"):
+            with self.subTest(model=model):
+                config = ProviderConfig("cloud", endpoint, model, "offline-test-key",
+                                        provider="ollama_cloud")
+                config.validate()
+                prepared = _MultimodalClient(config, Mock()).prepare_request(
+                    None, {"dx": 0, "dy": 0},
+                )
+                self.assertEqual(json.loads(prepared.body)["model"], model)
 
     def test_endpoint_url_boundaries_fail_closed_and_keep_valid_prefixes(self):
         invalid = (
@@ -2218,3 +2265,4 @@ if __name__ == "__main__":
     unittest.main()
 # Layout: OpenAI-Codex_layout_architect
 # Signature: OpenAI-Codex_Source_Code_04
+# Signature: OpenAI-Codex_SourceCode03

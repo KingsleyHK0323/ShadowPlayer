@@ -155,17 +155,31 @@ The Windows and Linux development builds share six pages. Use **Home**, **Game M
 
 The six desktop pages use vector navigation icons. Text labels remain available when space is tight, and focus outlines and input field borders have clearer contrast.
 
+Primary buttons distinguish hover from press. Disabled buttons keep their disabled appearance, and keyboard focus remains visible on enabled controls. <!-- OpenAI-Codex_SourceCode04 -->
+
 In **Game Monitor**, starting a mask drag pauses image authorisation immediately. Apply or cancel the mask, review the image, then confirm the next one-time request. Cancelling keeps the masks already applied. Data already sent off the device cannot be recalled. Cancelling a follow-up read-only AI review restores the controls for locating the previous result when the same authorised frame remains paused with unchanged masks. <!-- OpenAI-Codex_SourceCode03 -->
+
+In **AI assist**, use **Open Game Monitor** if no scope is selected or a mask is unfinished. With a mask in progress, this opens the monitor tools and focuses **Cancel mask selection** when available. <!-- OpenAI-Codex_SourceCode04 -->
 
 In **Game Monitor**, review the numeric readings against the current authorised paused image before choosing **Confirm all numeric readings…**. The confirmation applies all eligible readings to the local comparison baseline and defaults to **Cancel**. Cancel keeps the previous baseline for the same scope. Reading and locating a result remain available while its authorised frame is current. A change to the frame, source, masks, authorisation or page, or expiry of the confirmation, invalidates the pending adoption. Confirming makes no additional AI request and writes no learning data. <!-- OpenAI-Codex_SourceCode05 -->
 
 If **Imitate** needs a saved learning file, its link opens the **Learning data workspace**. SQLite row drafts stay open by default when you try to leave, and input errors appear in the form. Editing JSON or JSONL clears its previous validation result. The file tree marks unreadable game folders separately from empty folders. <!-- OpenAI-Codex_SourceCode04 -->
 
+SQLite confirmations identify the game, database and fields changed during a row edit. Invalid JSON keeps the draft open and reports the applicable nesting or size limit. <!-- OpenAI-Codex_SourceCode04 -->
+
+In **Learning data**, use **Open Teach** when there is no ready model. For historical review, use **Configure AI…** in either the review panel or **AI assist** to verify a text-only Ollama local model. This review needs no screen permission or new frame. <!-- OpenAI-Codex_SourceCode04 -->
+
 JSON and JSONL remain editable and saveable as text. Validation and formatting support up to 64 nested objects or arrays, counting the outer container as level one. Validation rejects duplicate keys and non-finite numbers, and formatting refuses to lose numeric precision. JSONL splits records only at CR or LF, so Unicode separators inside strings stay in the same record. Formatting preserves the contents of rows it cannot safely change. <!-- OpenAI-Codex_SourceCode04 --> <!-- OpenAI-Codex_SourceCode03 -->
 
 **Ollama local** accepts valid local model IDs up to 255 characters. Other providers retain the 128-character limit. During verification, the app reports an HTTP refusal when the local server rejects the request. <!-- OpenAI-Codex_SourceCode03 -->
 
+The **Ollama local** form still accepts the legacy `cloud` spelling. When preparing a request, both Ollama local and custom local connections reject that alias and cloud-marked model names such as `model-cloud:latest`. <!-- OpenAI-Codex_SourceCode04 -->
+
 In **Game Monitor**, the controller option uses **WinMM slot 0** on Windows and **Linux index 0** on Linux. The separate **Practice** round uses a fixed controller slot 0. In **Teach → Input device settings…**, use **Joystick slot and control mapping** to select the slot and controls for each device for the current session. <!-- OpenAI-Codex_SourceCode01 -->
+
+Teach ignores values reported for missing WinMM axes. On Linux, losing a bound touch or pen device cancels its contacts without creating a release sample. Other valid contacts stay active. <!-- OpenAI-Codex_SourceCode04 -->
+
+On Windows, loss of pointer capture cancels the tracked contacts together. Invalid or cancelled contacts cannot produce a release sample. <!-- OpenAI-Codex_SourceCode04 -->
 
 Use **Check for updates…** on Home to allow a GitHub release check. Automatic checks at startup are opt-in and can be turned off in Settings. A manual check explains when a newer release lacks a complete package set for your platform and no verified download is available. Review the source, version, unsigned publisher, filename, size and SHA-256 before separately approving a download. The app verifies the size and SHA-256 and preserves existing files. Opening a supported installer requires separate approval. The Windows Setup EXE is rechecked at handoff. Windows MSI requires manual installation. On Linux, opening a verified DEB requires a supported system handler, and a tar.gz archive must be extracted manually. A matching checksum verifies the file contents. The packages are unsigned. <!-- OpenAI-Codex_SourceCode03 -->
 
@@ -180,6 +194,8 @@ On Linux, if the XDG settings location is unsafe or unavailable, you must accept
 On X11, you can authorize a region on an eligible primary display. Wayland screen-region capture is out of scope. Only eligible XWayland windows can be selected with your approval. Native Wayland, external games and physical devices still require acceptance testing. Game compatibility varies.
 
 GitHub-hosted validation plans a separate Sway XWayland check at 125% and 150% scaling, alongside the existing X11 checks. Native GNOME and KDE Wayland sessions and physical hardware remain unverified. <!-- OpenAI-Codex_SourceCode04 -->
+
+The XWayland check compares the Tk client size, its X11 wrapper and the compositor's view at both scales. Unexpected failures report a fixed category and probe line. Hosted and physical-device validation remain pending. <!-- OpenAI-Codex_SourceCode04 -->
 
 </details>
 

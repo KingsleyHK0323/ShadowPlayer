@@ -211,6 +211,32 @@ class OllamaLocalMetadataTests(unittest.TestCase):
                     OllamaLocalClient(transport).verify_model(ENDPOINT, model, "text")
                 self.assertEqual(len(transport.calls), 0 if "cloud" in model else 1)
 
+    def test_cloud_aliases_are_never_discovered_or_verified(self):
+        aliases = (
+            "cloud", "cloud:latest", "Cloud:Latest",
+            "model-cloud", "model-cloud:latest",
+            "ns/model-cloud", "ns/model-CLOUD:Latest",
+            "registry.example:5000/ns/model-cloud:latest",
+        )
+        ordinary_names = (
+            "mycloud:local", "cloud.example:5b", "local:cloudy",
+            "model-cloud:8b", "team-cloud/model:latest",
+            "registry-cloud:5000/team-cloud/model:latest",
+        )
+        listing = OllamaLocalClient(FakeMetadataTransport([
+            tags_payload(*(tag(name) for name in aliases + ordinary_names)),
+        ])).list_models(ENDPOINT)
+        self.assertEqual(tuple(item.name for item in listing.models), ordinary_names)
+        self.assertEqual(listing.omitted_count, len(aliases))
+
+        for name in aliases:
+            with self.subTest(name=name):
+                transport = Mock()
+                with self.assertRaises(OllamaLocalError) as raised:
+                    OllamaLocalClient(transport).verify_model(ENDPOINT, name, "text")
+                self.assertIs(raised.exception.code, OllamaLocalErrorCode.REQUEST_INVALID)
+                transport.assert_not_called()
+
     def test_only_unique_unqualified_to_latest_mapping_is_allowed(self):
         transport = FakeMetadataTransport([
             tags_payload(tag("namespace/model:latest")), show_payload(model="namespace/model:latest"),
@@ -647,3 +673,4 @@ if __name__ == "__main__":
     unittest.main()
 # Layout: OpenAI-Codex_layout_architect
 # OpenAI-Codex_Source_Code_04
+# Signature: OpenAI-Codex_SourceCode03

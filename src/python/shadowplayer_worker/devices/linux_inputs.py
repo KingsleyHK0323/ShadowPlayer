@@ -8,12 +8,14 @@ import stat
 import struct
 import sys
 from threading import Event, Lock, Thread
+from time import monotonic
 
 from .input_devices import (
     JOYSTICK_SOURCES, MAX_WINMM_SLOTS, POV_CENTERED, SOURCE_SHARED_POINTER,
     SOURCE_STYLUS, SOURCE_TOUCHSCREEN, JoystickReading, PointerInput,
     validate_sources,
 )
+from .linux_xi2 import XI2DeviceLost
 
 
 _JSIOCGAXES = 0x80016A11
@@ -26,6 +28,7 @@ _MAX_LINUX_AXES = 64
 _MAX_LINUX_BUTTONS = 256
 _MAX_EVENTS_PER_POLL = 256
 _MAX_POINTER_EVENTS = 256
+_POINTER_READER_STALE_SECONDS = 0.75
 _ABS_AXIS_TO_SLOT = {0x00: 0, 0x01: 1, 0x02: 2, 0x03: 3, 0x04: 4, 0x05: 5}
 _ABS_HAT0X = 0x10
 _ABS_HAT0Y = 0x11
@@ -35,6 +38,10 @@ _POINTER_SOURCE_GROUP = {
     "touch": SOURCE_TOUCHSCREEN,
     "pen": SOURCE_STYLUS,
 }
+
+
+def _xi2_device_key(source, pointer_id):
+    return (source, pointer_id >> 32 if source == "touch" else pointer_id)
 
 
 def _linux_axis_to_winmm(value: int) -> int:
@@ -282,7 +289,7 @@ class LinuxJoystickBackend:
 
 
 class LinuxCanvasPointerBridge:
-    """Read typed XI2 events for one Tk canvas and dispatch them on the Tk thread."""
+    """Dispatch typed XI2 events or an atomic group of cancellations on the Tk thread."""
 
     def __init__(self, on_event, get_focus, get_enabled_sources, api=None) -> None:
         if not callable(on_event) or not callable(get_focus) or not callable(get_enabled_sources):
@@ -296,6 +303,8 @@ class LinuxCanvasPointerBridge:
         self._stop_event = None
         self._events = []
         self._active = set()
+        self._lost_devices = set()
+        self._last_read_at = None
         self._selected = frozenset()
         self._failed = False
 
@@ -330,6 +339,8 @@ class LinuxCanvasPointerBridge:
         with self._lock:
             self._events.clear()
             self._active.clear()
+            self._lost_devices.clear()
+            self._last_read_at = None
             self._selected = frozenset(pointer_sources)
             self._failed = False
             self._stop_event = stop_event
@@ -359,96 +370,152 @@ class LinuxCanvasPointerBridge:
             if not callable(opener):
                 raise OSError("Canvas-scoped XI2 input is unavailable")
             # The adapter must create a separate Xlib connection owned by this reader thread.
+            if stop_event.is_set():
+                return
             stream = opener(canvas_xid, selected)
             if (stream is None or not callable(getattr(stream, "read", None))
                     or not callable(getattr(stream, "close", None))):
                 raise OSError("Canvas-scoped XI2 stream is invalid")
             while not stop_event.is_set():
                 event = stream.read(0.05)
+                with self._lock:
+                    if self._stop_event is not stop_event or stop_event.is_set():
+                        break
+                    self._last_read_at = monotonic()
+                    if type(event) is XI2DeviceLost:
+                        if (event.source not in ("touch", "pen")
+                                or _POINTER_SOURCE_GROUP[event.source] not in selected
+                                or type(event.device_id) is not int or not 1 < event.device_id <= 0xFFFF):
+                            raise ValueError("Canvas-scoped XI2 device loss is invalid")
+                        key = (event.source, event.device_id)
+                        self._lost_devices.add(key)
+                        self._events[:] = [
+                            item for item in self._events
+                            if _xi2_device_key(item.source, item.pointer_id) != key
+                        ]
+                    elif event is not None:
+                        if type(event) is not PointerInput:
+                            raise ValueError("Canvas-scoped XI2 event is invalid")
+                        if (_POINTER_SOURCE_GROUP.get(event.source) not in selected
+                                or _xi2_device_key(event.source, event.pointer_id) in self._lost_devices):
+                            continue
+                        if len(self._events) >= _MAX_POINTER_EVENTS:
+                            self._events.clear()
+                            self._failed = True
+                            break
+                        self._events.append(event)
                 if event is None:
                     stop_event.wait(0.005)
-                    continue
-                if type(event) is not PointerInput:
-                    raise ValueError("Canvas-scoped XI2 event is invalid")
-                if _POINTER_SOURCE_GROUP.get(event.source) not in selected:
-                    continue
-                with self._lock:
-                    if len(self._events) >= _MAX_POINTER_EVENTS:
-                        self._events.clear()
-                        self._failed = True
-                        break
-                    self._events.append(event)
         except Exception:
             with self._lock:
-                self._failed = True
+                if self._stop_event is stop_event:
+                    self._failed = True
         finally:
             if stream is not None:
                 try:
                     stream.close()
                 except Exception:
                     with self._lock:
-                        self._failed = True
+                        if self._stop_event is stop_event:
+                            self._failed = True
+
+    def _cancel_contacts(self, contacts) -> bool:
+        events = tuple(
+            PointerInput(source, pointer_id, 0.0, 0.0, False, phase="cancel")
+            for source, pointer_id in sorted(contacts)
+        )
+        if not events:
+            return True
+        try:
+            # Apply the whole loss before Teach can sample any other retired contact.
+            self.on_event(events[0] if len(events) == 1 else events)
+        except Exception:
+            with self._lock:
+                self._failed = True
+            return False
+        return True
+
+    def _take_cancelled_contacts(self, current_sources):
+        # Called with the bridge lock held, so a drain sees a single loss snapshot.
+        cancelled = tuple(
+            (source, pointer_id) for source, pointer_id in self._active
+            if self._failed or _POINTER_SOURCE_GROUP[source] not in current_sources
+            or _xi2_device_key(source, pointer_id) in self._lost_devices
+        )
+        self._active.difference_update(cancelled)
+        return cancelled
+
+    def _revoke_focus(self) -> None:
+        with self._lock:
+            if self._stop_event is not None:
+                self._stop_event.set()
+            self._events.clear()
+            active = tuple(self._active)
+            self._active.clear()
+        self._cancel_contacts(active)
 
     def drain(self) -> int:
         """Dispatch queued typed events on the caller thread after focus revalidation."""
         try:
             if self.get_focus() is not True:
-                with self._lock:
-                    self._events.clear()
-                    active = tuple(self._active)
-                    self._active.clear()
-                for source, pointer_id in active:
-                    try:
-                        self.on_event(
-                            PointerInput(source, pointer_id, 0.0, 0.0, False,
-                                         phase="cancel"),
-                        )
-                    except Exception:
-                        break
+                self._revoke_focus()
                 return 0
             current_sources = validate_sources(self.get_enabled_sources())
         except Exception:
             with self._lock:
-                self._events.clear()
                 self._failed = True
+            self._revoke_focus()
             return 0
         with self._lock:
-            events = tuple(self._events)
+            stop_event = self._stop_event
+            # A blocked X reply must not let Teach continue from the last position.
+            if ((self._active or self._events) and self._last_read_at is not None
+                    and monotonic() - self._last_read_at >= _POINTER_READER_STALE_SECONDS):
+                self._failed = True
+                if stop_event is not None:
+                    stop_event.set()
+            events = tuple(self._events) if not self._failed else ()
             self._events.clear()
-            failed = self._failed
-            active = tuple(self._active)
-            if failed:
-                self._active.clear()
-        if failed:
-            for source, pointer_id in active:
-                try:
-                    self.on_event(
-                        PointerInput(source, pointer_id, 0.0, 0.0, False, phase="cancel")
-                    )
-                except Exception:
-                    break
+            cancelled = self._take_cancelled_contacts(current_sources)
+        if not self._cancel_contacts(cancelled):
+            return 0
         dispatched = 0
         for event in events:
             try:
                 if self.get_focus() is not True:
-                    with self._lock:
-                        self._events.clear()
+                    self._revoke_focus()
                     break
                 if _POINTER_SOURCE_GROUP.get(event.source) not in current_sources:
                     continue
-                self.on_event(event)
                 key = (event.source, event.pointer_id)
                 with self._lock:
-                    if event.phase in ("up", "leave", "cancel") or not event.contact:
-                        self._active.discard(key)
-                    else:
-                        self._active.add(key)
+                    if (self._failed or stop_event is None or self._stop_event is not stop_event
+                            or stop_event.is_set()):
+                        break
+                    cancelled = self._take_cancelled_contacts(current_sources)
+                    device_lost = _xi2_device_key(*key) in self._lost_devices
+                    if not device_lost:
+                        if event.phase in ("up", "leave", "cancel") or not event.contact:
+                            self._active.discard(key)
+                        else:
+                            self._active.add(key)
+                if not self._cancel_contacts(cancelled):
+                    break
+                if device_lost:
+                    continue
+                self.on_event(event)
                 dispatched += 1
             except Exception:
                 with self._lock:
                     self._failed = True
                     self._events.clear()
                 break
+        with self._lock:
+            cancelled = (
+                self._take_cancelled_contacts(current_sources)
+                if self._stop_event is stop_event else ()
+            )
+        self._cancel_contacts(cancelled)
         return dispatched
 
     def uninstall(self) -> bool:
@@ -463,6 +530,8 @@ class LinuxCanvasPointerBridge:
         with self._lock:
             self._events.clear()
             self._active.clear()
+            self._lost_devices.clear()
+            self._last_read_at = None
             self._selected = frozenset()
             self._stop_event = None
         self._thread = None
@@ -471,3 +540,4 @@ class LinuxCanvasPointerBridge:
 
 # Signature: OpenAI-Codex_LinuxInputs
 # Signature: OpenAI-Codex_LinuxCore
+# Signature: OpenAI-Codex_SourceCode03

@@ -1,6 +1,7 @@
 """Offline input adapter checks with synthetic device responses. OpenAI-Codex_beta_teach_inputs."""
 # OpenAI-Codex_Source_Code_03
 # Signature: OpenAI-Codex_SourceCode05
+# OpenAI-Codex_SourceCode02
 
 import ast
 import ctypes
@@ -11,6 +12,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from zipfile import ZipFile, ZipInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
@@ -83,6 +85,54 @@ class FakeFunction:
         return self.callback(*args)
 
 
+class SyntheticWinMM:
+    def __init__(self):
+        self.calls = []
+        self.capabilities = {}
+        self.positions = {}
+        self.after_read = None
+        self.joyGetNumDevs = FakeFunction(self._get_count)
+        self.joyGetDevCapsW = FakeFunction(self._get_caps)
+        self.joyGetPosEx = FakeFunction(self._get_pos)
+
+    def _get_count(self):
+        self.calls.append(("count",))
+        return 4
+
+    def _get_caps(self, slot, buffer, size):
+        self.calls.append(("caps", slot, size))
+        fields = self.capabilities.get(slot)
+        if fields is None:
+            return 165  # JOYERR_PARMS
+        for field, value in fields.items():
+            setattr(buffer._obj, field, value)
+        return 0
+
+    def _get_pos(self, slot, buffer):
+        info = buffer._obj
+        self.calls.append(("read", slot, info.dwSize, info.dwFlags))
+        fields = self.positions.get(slot)
+        if fields is None:
+            return 167  # JOYERR_UNPLUGGED
+        for field, value in fields.items():
+            setattr(info, field, value)
+        if self.after_read is not None:
+            self.after_read(slot)
+        return 0
+
+    def add_slot(self, slot, **caps):
+        self.capabilities[slot] = {
+            **{f"w{axis}max": 65535 for axis in "XYZRUV"},
+            "wMaxAxes": 6, "wNumAxes": 2, "wMaxButtons": 32, **caps,
+        }
+        self.positions[slot] = {"dwXpos": 32767, "dwYpos": 32767}
+
+    def make_api(self):
+        with (patch.object(devices.sys, "platform", "win32"),
+              patch.object(ctypes, "WinDLL", return_value=self, create=True)):
+            return devices.WinMMJoystickApi()
+
+
 class FakeUser32:
     def __init__(self, ctypes_module):
         self.ctypes = ctypes_module
@@ -92,6 +142,9 @@ class FakeUser32:
         self.raise_after_set = False
         self.events = []
         self.pointer_type = 3
+        self.reported_pointer_type = None
+        self.pointer_id_offset = 0
+        self.pointer_flags = 0x00000004
         self.screen_point = (130, 90)
         self.pressure = 512
         self.register_calls = []
@@ -112,9 +165,9 @@ class FakeUser32:
     def get_pointer_info(self, pointer_id, output):
         point_type, _, info_type, _, _ = devices._win32_pointer_structures(ctypes)
         info = ctypes.cast(output, ctypes.POINTER(info_type)).contents
-        info.pointerType = self.pointer_type
-        info.pointerId = pointer_id
-        info.pointerFlags = 0x00000004
+        info.pointerType = self.pointer_type if self.reported_pointer_type is None else self.reported_pointer_type
+        info.pointerId = pointer_id + self.pointer_id_offset
+        info.pointerFlags = self.pointer_flags
         info.hwndTarget = 99
         info.ptPixelLocation = point_type(*self.screen_point)
         return 1
@@ -675,6 +728,131 @@ class InputDeviceTests(unittest.TestCase):
         accumulator.clear()
         self.assertEqual(accumulator.active_count, 0)
 
+    def test_injected_router_keeps_single_event_delivery_when_multiple_contacts_clear(self):
+        received = []
+        selected = {devices.SOURCE_TOUCHSCREEN, devices.SOURCE_STYLUS}
+        api = FakePointerApi({
+            7: devices.NativePointerEvent("touch", 7, 360, 80, True),
+            8: devices.NativePointerEvent("pen", 8, 120, 80, True),
+        })
+        router = devices.PointerMessageRouter(api, received.append)
+        for pointer_id in api.events:
+            self.assertTrue(router.process(devices.WM_POINTERDOWN, pointer_id,
+                                           focused=True, enabled_sources=selected))
+        self.assertTrue(router.process(devices.WM_POINTERCAPTURECHANGED, 0,
+                                       focused=True, enabled_sources=selected))
+        self.assertEqual(received[2:], [
+            devices.PointerInput("touch", 7, 0, 0, False, phase="cancel"),
+            devices.PointerInput("pen", 8, 0, 0, False, phase="cancel"),
+        ])
+        self.assertEqual(router._active, {})
+
+    def test_win32_bridge_withdraws_multiple_contacts_without_recording_a_partial_state(self):
+        shared, touch, pen = (
+            devices.SOURCE_SHARED_POINTER, devices.SOURCE_TOUCHSCREEN, devices.SOURCE_STYLUS,
+        )
+        selected = {shared, touch, pen}
+        for failure in ("capture-changed", "read-error"):
+            with self.subTest(failure=failure):
+                api = FakeCanvasApi()
+                api.restore_ok = True
+                session = devices.InputDeviceSession()
+                published = []
+
+                def receive(event):
+                    revision = session.pointer_revision
+                    session.receive_pointer(event)
+                    if session.pointer_revision != revision:
+                        published.append(session.last_control_values)
+
+                session.pointer_bridge = devices.Win32CanvasPointerBridge(
+                    receive, lambda: True, lambda: selected, api=api,
+                )
+                self.addCleanup(session.stop)
+                session.configure(selected)
+                api.events.update({
+                    7: devices.NativePointerEvent("touch", 7, 360, 80, True),
+                    8: devices.NativePointerEvent("pen", 8, 120, 80, True),
+                    9: devices.NativePointerEvent("touchpad", 9, 300, 80, True),
+                })
+                with patch.object(devices.time, "monotonic", return_value=10.0) as clock:
+                    session.poll(focused=True, canvas_handle=700, paddle_x=240, canvas_width=480)
+                    for pointer_id in api.events:
+                        self.assertEqual(api.callback(700, devices.WM_POINTERDOWN, pointer_id, 0), 0)
+                    clock.return_value = 10.40
+                    session.record_shared_pointer(480, 80)
+                    self.assertEqual(session.pointers.active_count, 4)
+                    self.assertTrue(session.last_pointer_conflict)
+                    previous_revision = session.pointer_revision
+                    published.clear()
+
+                    clock.return_value = 10.41
+                    if failure == "capture-changed":
+                        self.assertEqual(api.callback(700, devices.WM_POINTERCAPTURECHANGED, 7, 0), 0)
+                    else:
+                        with patch.object(api, "read_pointer", side_effect=OSError("synthetic failure")):
+                            self.assertEqual(api.callback(700, devices.WM_POINTERUPDATE, 7, 0), 99)
+                    self.assertEqual(published, [((shared, 1.0),)])
+                    self.assertEqual(session.pointer_revision, previous_revision + 1)
+                    self.assertEqual(session.pointers.active_count, 1)
+                    self.assertFalse(session.last_pointer_conflict)
+                    self.assertEqual(session.consume_teach_pointer_release_values(), ())
+
+                    # A withdrawn contact cannot emit a late release. Genuine mouse motion still works.
+                    self.assertEqual(api.callback(700, devices.WM_POINTERUP, 7, 0), 99)
+                    self.assertEqual(published, [((shared, 1.0),)])
+                    clock.return_value = 10.42
+                    session.record_shared_pointer(0, 80)
+                    self.assertEqual(session.last_control_values, ((shared, -1.0),))
+                session.stop()
+
+    def test_win32_bridge_cancels_invalid_reads_or_rebound_ids_without_a_release(self):
+        touch, pen = devices.SOURCE_TOUCHSCREEN, devices.SOURCE_STYLUS
+        selected = {touch, pen}
+        invalid_samples = (
+            None,
+            devices.NativePointerEvent("touch", 70, 360, 80, True),
+            devices.NativePointerEvent("pen", 7, 360, 80, True),
+            devices.NativePointerEvent("touch", 7, 360, 80, False),
+            devices.NativePointerEvent("touch", 7, float("nan"), 80, True),
+        )
+        for sample in invalid_samples:
+            with self.subTest(sample=sample):
+                api = FakeCanvasApi()
+                api.restore_ok = True
+                session = devices.InputDeviceSession()
+                session.pointer_bridge = devices.Win32CanvasPointerBridge(
+                    session.receive_pointer, lambda: True, lambda: selected, api=api,
+                )
+                self.addCleanup(session.stop)
+                session.configure(selected)
+                with patch.object(devices.time, "monotonic", return_value=5.0):
+                    session.poll(focused=True, canvas_handle=700, paddle_x=240, canvas_width=480)
+                    api.events[7] = devices.NativePointerEvent("touch", 7, 360, 80, True)
+                    api.events[8] = devices.NativePointerEvent("pen", 8, 120, 80, True)
+                    self.assertEqual(api.callback(700, devices.WM_POINTERDOWN, 7, 0), 0)
+                    self.assertEqual(api.callback(700, devices.WM_POINTERDOWN, 8, 0), 0)
+                    self.assertEqual(dict(session.last_control_values), {touch: 0.5, pen: -0.5})
+                    previous_revision = session.pointer_revision
+
+                    api.events[7] = sample
+                    self.assertEqual(api.callback(700, devices.WM_POINTERUPDATE, 7, 0), 99)
+                    self.assertEqual(session.pointer_revision, previous_revision + 1)
+                    self.assertEqual(session.last_control_values, ((pen, -0.5),))
+                    self.assertEqual(session.consume_teach_pointer_release_values(), ())
+                    self.assertEqual(api.callback(700, devices.WM_POINTERUP, 7, 0), 99)
+                    self.assertEqual(session.pointer_revision, previous_revision + 1)
+                    self.assertEqual(session.consume_teach_pointer_release_values(), ())
+
+                    self.assertEqual(api.callback(700, devices.WM_POINTERUP, 8, 0), 0)
+                    self.assertEqual(session.last_control_values, ())
+                    self.assertEqual(session.consume_teach_pointer_release_values(), ((pen, 0.0),))
+
+                    api.events[7] = devices.NativePointerEvent("pen", 7, 360, 80, True)
+                    self.assertEqual(api.callback(700, devices.WM_POINTERDOWN, 7, 0), 0)
+                    self.assertEqual(session.last_control_values, ((pen, 0.5),))
+                session.stop()
+
     def test_pointer_info_abi_has_four_point_fields_before_time_and_pressure(self):
         point, rect, info, pen, touch = devices._win32_pointer_structures(ctypes)
         pointer_size = ctypes.sizeof(ctypes.c_void_p)
@@ -708,6 +886,18 @@ class InputDeviceTests(unittest.TestCase):
         self.assertEqual((event.x, event.y), (90.0, 80.0))
         self.assertEqual(event.pressure, 0.5)
         self.assertIn(("screen-to-client", 123), user32.events)
+
+    def test_native_pointer_api_rejects_inconsistent_or_cancelled_records(self):
+        ctypes_module = FakeCtypes()
+        user32 = FakeUser32(ctypes_module)
+        api = devices.NativeWin32PointerApi(user32=user32, ctypes_module=ctypes_module)
+        for field, invalid_value in (
+            ("pointer_id_offset", 1), ("reported_pointer_type", 2), ("pointer_flags", 0x8004),
+        ):
+            with self.subTest(field=field), patch.object(user32, field, invalid_value):
+                self.assertIsNone(api.read_pointer(5, hwnd=123))
+                self.assertEqual(user32.events, [])
+        self.assertEqual(api.read_pointer(5, hwnd=123).pointer_id, 5)
 
     def test_subclass_chains_actual_replaced_proc_and_preserves_later_subclass(self):
         ctypes_module = FakeCtypes()
@@ -1116,6 +1306,148 @@ class InputDeviceTests(unittest.TestCase):
                 self.assertEqual(session.consume_teach_pointer_release_values(), ())
                 session.stop()
 
+    def test_native_pointer_cancel_preserves_shared_mouse_and_other_contacts(self):
+        shared, touch, pen = (
+            devices.SOURCE_SHARED_POINTER, devices.SOURCE_TOUCHSCREEN, devices.SOURCE_STYLUS,
+        )
+        session = devices.InputDeviceSession(pointer_bridge=FakeBridge())
+        session.configure({shared, touch, pen})
+        with patch.object(devices.time, "monotonic", return_value=10.0) as clock:
+            session.poll(focused=True, paddle_x=240, canvas_width=480)
+            session.receive_pointer(devices.PointerInput("touch", 7, 360, 80, True, phase="down"))
+            session.receive_pointer(devices.PointerInput("touch", 8, 300, 80, True, phase="down"))
+            session.receive_pointer(devices.PointerInput("pen", 9, 180, 80, True, phase="down"))
+            clock.return_value = 10.20
+            session.record_shared_pointer(480, 80)
+            self.assertNotIn(shared, session.last_control_sources)
+
+            clock.return_value = 10.40
+            session.record_shared_pointer(480, 80)
+            self.assertEqual(dict(session.last_control_values), {shared: 1.0, touch: 0.5, pen: -0.25})
+            previous_revision = session.pointer_revision
+
+            clock.return_value = 10.41
+            session.receive_pointer(devices.PointerInput("touch", 7, 360, 80, False, phase="cancel"))
+            self.assertEqual(session.pointer_revision, previous_revision + 1)
+            self.assertEqual(dict(session.last_control_values), {shared: 1.0, touch: 0.25, pen: -0.25})
+            self.assertEqual(session.consume_teach_pointer_release_values(), ())
+
+            clock.return_value = 10.42
+            session.record_shared_pointer(0, 80)
+            self.assertEqual(dict(session.last_control_values), {shared: -1.0, touch: 0.25, pen: -0.25})
+            self.assertEqual(session.last_control_value, -1.0)
+
+            clock.return_value = 10.43
+            session.receive_pointer(devices.PointerInput("touch", 8, 300, 80, False, phase="up"))
+            self.assertEqual(dict(session.last_control_values), {pen: -0.25})
+            self.assertEqual(session.consume_teach_pointer_release_values(), ((touch, 0.0),))
+            self.assertEqual(session.consume_teach_pointer_release_values(), ())
+
+            clock.return_value = 10.50
+            session.record_shared_pointer(480, 80)
+            self.assertNotIn(shared, session.last_control_sources)
+
+    def test_unmatched_cancel_keeps_other_source_release_and_creates_no_sample(self):
+        touch, pen = devices.SOURCE_TOUCHSCREEN, devices.SOURCE_STYLUS
+        session = devices.InputDeviceSession(pointer_bridge=FakeBridge())
+        session.configure({touch, pen})
+        with patch.object(devices.time, "monotonic", return_value=3.0) as clock:
+            session.poll(focused=True, paddle_x=240, canvas_width=480)
+            session.receive_pointer(devices.PointerInput("pen", 9, 120, 80, True, phase="down"))
+            session.receive_pointer(devices.PointerInput("pen", 9, 120, 80, False, phase="up"))
+            previous_revision = session.pointer_revision
+            clock.return_value = 3.01
+            session.receive_pointer(devices.PointerInput("touch", 9, 360, 80, False, phase="cancel"))
+            self.assertEqual(session.pointer_revision, previous_revision)
+            self.assertEqual(session.last_control_at, 3.0)
+            self.assertEqual(session.last_control_values, ())
+            self.assertEqual(session.consume_teach_pointer_release_values(), ((pen, 0.0),))
+            self.assertEqual(session.consume_teach_pointer_release_values(), ())
+
+    def test_typed_cancel_batch_refreshes_only_after_all_matching_contacts_are_removed(self):
+        shared, touch, pen = (
+            devices.SOURCE_SHARED_POINTER, devices.SOURCE_TOUCHSCREEN, devices.SOURCE_STYLUS,
+        )
+        session = devices.InputDeviceSession(pointer_bridge=FakeBridge())
+        session.configure({shared, touch, pen})
+        with patch.object(devices.time, "monotonic", return_value=10.0) as clock:
+            session.poll(focused=True, paddle_x=240, canvas_width=480)
+            session.receive_pointer(devices.PointerInput("touch", 7, 360, 80, True, phase="down"))
+            session.receive_pointer(devices.PointerInput("touch", 8, 300, 80, True, phase="down"))
+            session.receive_pointer(devices.PointerInput("pen", 7, 180, 80, True, phase="down"))
+            clock.return_value = 10.40
+            session.record_shared_pointer(480, 80)
+            self.assertEqual(dict(session.last_control_values), {shared: 1.0, touch: 0.5, pen: -0.25})
+            self.assertTrue(session.last_pointer_conflict)
+            previous_revision = session.pointer_revision
+
+            clock.return_value = 10.41
+            with patch.object(session, "_refresh_pointer_snapshot",
+                              wraps=session._refresh_pointer_snapshot) as refresh:
+                session.receive_pointer((
+                    devices.PointerInput("touch", 7, 0, 0, False, phase="cancel"),
+                    devices.PointerInput("pen", 7, 0, 0, False, phase="cancel"),
+                    devices.PointerInput("pen", 99, 0, 0, False, phase="cancel"),
+                ))
+                refresh.assert_called_once_with(10.41)
+
+            self.assertEqual(session.pointer_revision, previous_revision + 1)
+            self.assertEqual(session.pointers.active_count, 2)
+            self.assertEqual(dict(session.last_control_values), {shared: 1.0, touch: 0.25})
+            self.assertFalse(session.last_pointer_conflict)
+            self.assertEqual(session.last_control_at, 10.41)
+            self.assertEqual(session.consume_teach_pointer_release_values(), ())
+
+            clock.return_value = 10.42
+            session.record_shared_pointer(0, 80)
+            self.assertEqual(dict(session.last_control_values), {shared: -1.0, touch: 0.25})
+            clock.return_value = 10.43
+            session.receive_pointer(devices.PointerInput("touch", 8, 300, 80, False, phase="up"))
+            self.assertEqual(session.consume_teach_pointer_release_values(), ((touch, 0.0),))
+
+    def test_invalid_typed_cancel_batch_has_no_side_effects_and_valid_limit_is_inclusive(self):
+        touch, pen = devices.SOURCE_TOUCHSCREEN, devices.SOURCE_STYLUS
+        session = devices.InputDeviceSession(pointer_bridge=FakeBridge())
+        session.configure({touch, pen})
+        matching = devices.PointerInput("touch", 7, 0, 0, False, phase="cancel")
+        absent = tuple(
+            devices.PointerInput("touch", pointer_id, 0, 0, False, phase="cancel")
+            for pointer_id in range(100, 612)
+        )
+        invalid_batches = (
+            (), (matching,), (matching, *absent), (matching, matching), (matching, object()),
+            (matching, devices.PointerInput("pen", 8, 0, 0, False, phase="up")),
+            (matching, devices.PointerInput("pen", 8, 0, 0, True, phase="cancel")),
+            (matching, devices.PointerInput("mouse", 8, 0, 0, False, phase="cancel")),
+            (matching, devices.PointerInput("touchpad", 8, 0, 0, False, phase="cancel")),
+        )
+        with patch.object(devices.time, "monotonic", return_value=5.0) as clock:
+            session.poll(focused=True, paddle_x=240, canvas_width=480)
+            session.receive_pointer(devices.PointerInput("touch", 7, 360, 80, True, phase="down"))
+            session.receive_pointer(devices.PointerInput("pen", 8, 180, 80, True, phase="down"))
+            session.receive_pointer(devices.PointerInput("pen", 8, 180, 80, False, phase="up"))
+            previous_revision = session.pointer_revision
+
+            clock.return_value = 5.05
+            for index, batch in enumerate(invalid_batches):
+                with self.subTest(batch=index):
+                    session.receive_pointer(batch)
+                    self.assertEqual(session.pointer_revision, previous_revision)
+                    self.assertEqual(session.last_control_at, 5.0)
+                    self.assertEqual(session.last_control_values, ((touch, 0.5),))
+                    self.assertEqual(session.pointers.active_count, 1)
+            session.receive_pointer(absent)
+            self.assertEqual(session.pointer_revision, previous_revision)
+            self.assertEqual(session.last_control_values, ((touch, 0.5),))
+
+            session.receive_pointer((matching, *absent[:-1]))
+            self.assertEqual(session.pointer_revision, previous_revision + 1)
+            self.assertEqual(session.pointers.active_count, 0)
+            self.assertEqual(session.last_control_values, ())
+            self.assertEqual(session.last_control_sources, frozenset())
+            self.assertEqual(session.consume_teach_pointer_release_values(), ((pen, 0.0),))
+            self.assertEqual(session.consume_teach_pointer_release_values(), ())
+
     def test_controller_change_invalidates_pending_pointer_release(self):
         from unittest.mock import patch
 
@@ -1274,6 +1606,164 @@ class InputDeviceTests(unittest.TestCase):
                  node.func.attr if isinstance(node.func, ast.Attribute) else ""
                  for node in ast.walk(main) if isinstance(node, ast.Call)}
         self.assertFalse(calls.intersection(forbidden))
+
+
+class WinMMCapabilityTests(unittest.TestCase):
+    def setUp(self):
+        self.winmm = SyntheticWinMM()
+        self.winmm.add_slot(2)
+        self.api = self.winmm.make_api()
+        self.backend = devices.WinMMJoystickBackend(api=self.api)
+
+    def _poll_slots(self, *slots):
+        return self.backend.poll(slots, enabled=True, focused=True)
+
+    def _axis_session(self, **axes):
+        session = devices.InputDeviceSession(joystick_backend=self.backend)
+        bindings = {
+            source: devices.JoystickBinding(
+                source, slot=2, axis=axis, left_button=None, right_button=None, use_pov=False,
+            )
+            for source, axis in axes.items()
+        }
+        session.configure(bindings.keys(), bindings)
+        return session
+
+    def test_native_abi_and_probes_are_limited_to_the_focused_selected_slot(self):
+        caps = self.api._caps_type
+        self.assertEqual(self.winmm.joyGetDevCapsW.argtypes, [
+            ctypes.c_size_t, ctypes.POINTER(caps), ctypes.c_uint,
+        ])
+        self.assertIs(self.winmm.joyGetDevCapsW.restype, ctypes.c_uint)
+        self.assertEqual(self.winmm.joyGetPosEx.argtypes, [
+            ctypes.c_uint, ctypes.POINTER(self.api._info_type),
+        ])
+        self.assertEqual(ctypes.sizeof(caps), 728)
+        self.assertEqual(
+            [caps.wXmin.offset, caps.wNumButtons.offset, caps.wRmin.offset,
+             caps.wCaps.offset, caps.wNumAxes.offset, caps.wMaxButtons.offset],
+            [68, 92, 104, 128, 136, 140],
+        )
+
+        backend = devices.WinMMJoystickBackend()
+        with patch.object(devices, "WinMMJoystickApi", return_value=self.api) as create_api:
+            self.assertEqual(backend.poll([2], enabled=False, focused=True), ({}, {}))
+            self.assertEqual(backend.poll([2], enabled=True, focused=False), ({}, {}))
+            self.assertEqual(backend.poll([], enabled=True, focused=True), ({}, {}))
+            create_api.assert_not_called()
+            self.assertEqual(self.winmm.calls, [])
+
+            readings, statuses = backend.poll([2, 2], enabled=True, focused=True)
+            create_api.assert_called_once_with()
+        self.assertEqual(statuses, {2: "connected"})
+        self.assertEqual(readings[2].axis_available, (True, True, False, False, False, False))
+        self.assertEqual(self.winmm.calls, [
+            ("count",), ("caps", 2, 728), ("read", 2, 52, 0xFF), ("caps", 2, 728),
+        ])
+
+    def test_missing_pedal_axis_does_not_label_a_real_wheel_neutral_as_pedal_input(self):
+        wheel, pedal = "Steering wheel", "Accelerator pedal"
+        session = self._axis_session(**{wheel: "X", pedal: "Z"})
+        self.winmm.positions[2].update(dwZpos=0, dwButtons=1, dwPOV=9000)
+
+        self.assertEqual(session.poll(focused=True), 0.0)
+        self.assertEqual(dict(session.last_control_values), {wheel: 0.0})
+        self.assertEqual(session.last_control_sources, frozenset({wheel}))
+        self.assertEqual(session.unavailable_sources, frozenset({pedal}))
+
+        self.winmm.positions[2]["dwXpos"] = 65535
+        self.assertEqual(session.poll(focused=True), 1.0)
+        self.assertEqual(dict(session.last_control_values), {wheel: 1.0})
+        self.assertEqual(session.unavailable_sources, frozenset({pedal}))
+
+        pedal_only = self._axis_session(**{pedal: "Z"})
+        pedal_only.poll(focused=True)
+        self.assertEqual(pedal_only.last_control_values, ())
+        self.assertEqual(pedal_only.last_control_sources, frozenset())
+        self.assertEqual(pedal_only.unavailable_sources, frozenset({pedal}))
+
+    def test_advertised_high_axes_buttons_and_pov_keep_observed_values(self):
+        self.winmm.capabilities[2].update(wNumAxes=5, wCaps=0x001E, wNumButtons=2)
+        self.winmm.positions[2].update(
+            dwZpos=0xFFFFFFFF, dwRpos=65535, dwUpos=32767, dwVpos=0,
+            dwButtons=0x80000001, dwPOV=9000,
+        )
+        readings, _ = self._poll_slots(2)
+        reading = readings[2]
+        self.assertEqual(reading.axis_available, (True, True, False, True, True, True))
+        self.assertEqual(reading.axes, (32767, 32767, 0, 65535, 32767, 0))
+        self.assertEqual(reading.observed_buttons, frozenset({0, 1}))
+        self.assertEqual(reading.buttons, 1)
+        self.assertTrue(reading.pov_available)
+        self.assertEqual(reading.pov, 9000)
+        brake = "Brake pedal"
+        session = self._axis_session(**{brake: "V"})
+        session.poll(focused=True)
+        self.assertEqual(dict(session.last_control_values), {brake: 0.0})
+
+        self.winmm.positions[2].update(dwButtons=0, dwPOV=0xFFFFFFFF)
+        readings, _ = self._poll_slots(2)
+        self.assertEqual(readings[2].buttons, 0)
+        self.assertEqual(readings[2].observed_buttons, frozenset({0, 1}))
+        self.assertTrue(readings[2].pov_available)
+        self.assertEqual(readings[2].pov, devices.POV_CENTERED)
+
+    def test_ambiguous_standard_axis_does_not_hide_known_buttons(self):
+        self.winmm.capabilities[2].update(wNumAxes=1, wNumButtons=1)
+        self.winmm.positions[2].update(dwButtons=5, dwPOV=9000)
+        readings, _ = self._poll_slots(2)
+        self.assertEqual(readings[2].axis_available, (False,) * 6)
+        self.assertEqual(readings[2].observed_buttons, frozenset({0}))
+        self.assertEqual(readings[2].buttons, 1)
+        self.assertFalse(readings[2].pov_available)
+        self.assertEqual(readings[2].pov, devices.POV_CENTERED)
+
+        self.winmm.capabilities[2]["wXmax"] = 0
+        readings, _ = self._poll_slots(2)
+        self.assertEqual(readings[2].axis_available, (False, True, False, False, False, False))
+
+    def test_hotplug_capability_change_rejects_the_sample_then_recovers_without_the_pedal(self):
+        wheel, pedal = "Steering wheel", "Accelerator pedal"
+        session = self._axis_session(**{wheel: "X", pedal: "Z"})
+        self.winmm.capabilities[2].update(wNumAxes=3, wCaps=1)
+        self.winmm.positions[2]["dwZpos"] = 65535
+        session.poll(focused=True)
+        self.assertEqual(dict(session.last_control_values), {wheel: 0.0, pedal: 1.0})
+
+        self.winmm.after_read = lambda slot: self.winmm.capabilities[slot].update(wNumAxes=2, wCaps=0)
+        session.poll(focused=True)
+        self.assertEqual(session.last_control_values, ())
+        self.assertEqual(session.unavailable_sources, frozenset({wheel, pedal}))
+
+        self.winmm.after_read = None
+        session.poll(focused=True)
+        self.assertEqual(dict(session.last_control_values), {wheel: 0.0})
+        self.assertEqual(session.unavailable_sources, frozenset({pedal}))
+
+    def test_bad_capabilities_or_position_disconnect_only_the_affected_slot(self):
+        self.winmm.add_slot(1)
+        cases = (
+            ("capabilities failure", None, {}),
+            ("position failure", {}, None),
+            ("invalid counts", {"wNumAxes": 7}, {}),
+            ("invalid button count", {"wMaxButtons": 1, "wNumButtons": 2}, {}),
+            ("invalid advertised axis", {"wNumAxes": 3, "wCaps": 1, "wZmax": 0}, {}),
+            ("out-of-range position", {"wXmin": 100}, {"dwXpos": 99}),
+            ("invalid advertised hat", {"wCaps": 0x0010}, {"dwPOV": 36000}),
+        )
+        for name, caps, position in cases:
+            with self.subTest(name=name):
+                self.winmm.add_slot(2, **(caps or {}))
+                if caps is None:
+                    self.winmm.capabilities.pop(2)
+                if position is None:
+                    self.winmm.positions.pop(2)
+                else:
+                    self.winmm.positions[2].update(position)
+                readings, statuses = self._poll_slots(1, 2)
+                self.assertEqual(statuses, {1: "connected", 2: "disconnected"})
+                self.assertIsInstance(readings[1], devices.JoystickReading)
+                self.assertIsNone(readings[2])
 
 
 class TeachControlEvidenceTests(unittest.TestCase):

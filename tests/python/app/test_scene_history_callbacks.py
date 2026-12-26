@@ -6,6 +6,7 @@ from pathlib import Path
 from queue import Empty
 from types import SimpleNamespace
 import sys
+import tkinter as tk
 import unittest
 import unittest.mock
 
@@ -299,6 +300,8 @@ def _compile_main_callbacks(callback_names, source_path, globals_map):
 class _UIHarness:
     CALLBACKS = (
         "current_reading_scope_key",
+        "refresh_numeric_confirmation_button",
+        "clear_numeric_confirmation",
         "clear_numeric_reading",
         "clear_scene_history",
         "scene_history_module",
@@ -323,6 +326,7 @@ class _UIHarness:
         self.scene_text = _Variable("")
         self.numeric_text = _Variable("previous numeric text")
         self.numeric_opt_in = _Variable(False)
+        self.numeric_confirmation_button = unittest.mock.Mock()
         self.numeric_session = _MemorySession()
         self.review_session = _ReviewSession()
         self.review_epoch = _Epoch()
@@ -407,6 +411,8 @@ class _UIHarness:
             "source_size": (100, 100),
             "vision_masks": (),
             "root": self.root,
+            "tk": tk,
+            "numeric_confirmation_button": self.numeric_confirmation_button,
             "session": self.review_session,
             "ai_review_epoch": self.review_epoch,
             "ai_send_gate": SimpleNamespace(revoke=lambda *_args: None),
@@ -444,6 +450,9 @@ class _UIHarness:
                 "numeric_reading_ticket": [None],
                 "numeric_reading_session": self.numeric_session,
                 "numeric_reading_opt_in": self.numeric_opt_in,
+                "numeric_confirmation_pending": [None],
+                "numeric_confirmation_expiry": [None],
+                "numeric_confirmation_busy": [False],
                 "numeric_history_text": self.numeric_text,
                 "ai_active_mailbox": None,
                 "ai_worker_busy": False,
@@ -483,6 +492,16 @@ class _UIHarness:
 
     def set_state(self, **values):
         self.callbacks["_set_state"](values)
+
+    def pend_numeric_confirmation(self):
+        """Set up a pending confirmation for invalidation tests. OpenAI-Codex_SourceCode05."""
+        timer = self.root.after(30_000, lambda: None)
+        state = self.state
+        ticket = (43, state["numeric_reading_revision"][0], state["visual_scope_generation"], "monitor")
+        state["numeric_confirmation_pending"][0] = (ticket, 4, 0, "synthetic-location", 30.0)
+        state["numeric_confirmation_expiry"][0] = timer
+        self.callbacks["refresh_numeric_confirmation_button"]()
+        return timer
 
     def request_scope(self):
         state = self.state
@@ -556,6 +575,8 @@ class SceneHistoryCallbackTests(unittest.TestCase):
             self.assertIn("A later confirmed frame is needed", harness.scene_text.get())
 
             previous_frame = harness.state["frame"]
+            numeric_timer = harness.pend_numeric_confirmation()
+            harness.numeric_confirmation_button.configure.assert_called_once_with(state="normal")
             next_frame = _Image("frame-11")
             harness.preview_results.put((
                 12,
@@ -574,6 +595,11 @@ class SceneHistoryCallbackTests(unittest.TestCase):
             self.assertEqual(session.clear_calls, 0)
             self.assertEqual(harness.scene_text.get(), "")
             self.assertIsNone(harness.state["scene_history_ticket"][0])
+            self.assertIsNone(harness.state["numeric_confirmation_pending"][0])
+            self.assertIsNone(harness.state["numeric_confirmation_expiry"][0])
+            self.assertIn(numeric_timer, harness.root.cancelled)
+            harness.numeric_confirmation_button.configure.assert_called_with(state="disabled")
+            self.assertEqual(harness.numeric_session.clear_calls, 0)
             harness.callbacks["pause_monitoring"]()
             self.assertFalse(harness.state["preview_running"])
 
@@ -616,6 +642,8 @@ class SceneHistoryCallbackTests(unittest.TestCase):
             self.assertIsNone(harness.state["scene_history_ticket"][0])
             self.assertEqual(harness.scene_text.get(), "")
             self.assertEqual(session.clear_calls, 1)
+            self.assertIsNone(harness.state["numeric_confirmation_pending"][0])
+            harness.numeric_confirmation_button.configure.assert_called_with(state="disabled")
 
     def test_numeric_opt_in_is_independent_and_scene_opt_out_clears_scene_state(self):
         harness = _UIHarness()
@@ -626,11 +654,17 @@ class SceneHistoryCallbackTests(unittest.TestCase):
             scene_ticket = (62, 0, ("scope", 7, "monitor", id(harness.config)), object())
             harness.state["scene_history_ticket"][0] = scene_ticket
             harness.state["numeric_reading_ticket"][0] = (63, 0, 7, "monitor")
+            numeric_timer = harness.pend_numeric_confirmation()
+            harness.numeric_confirmation_button.configure.assert_called_once_with(state="normal")
 
             harness.callbacks["numeric_opt_in_changed"]()
 
             self.assertEqual(harness.numeric_session.clear_calls, 1)
             self.assertIsNone(harness.state["numeric_reading_ticket"][0])
+            self.assertIsNone(harness.state["numeric_confirmation_pending"][0])
+            self.assertIsNone(harness.state["numeric_confirmation_expiry"][0])
+            self.assertIn(numeric_timer, harness.root.cancelled)
+            harness.numeric_confirmation_button.configure.assert_called_with(state="disabled")
             self.assertEqual(harness.numeric_text.get(), "")
             self.assertIs(harness.state["scene_history_session"][0], session)
             self.assertIs(harness.state["scene_history_ticket"][0], scene_ticket)

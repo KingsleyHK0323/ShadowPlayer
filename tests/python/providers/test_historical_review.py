@@ -647,8 +647,24 @@ class HistoricalReviewTests(unittest.TestCase):
         self.assertIn("Review selected row with local AI…", source)
         self.assertIn("Adopt suggestion for comparison…", source)
         self.assertIn("Preview and export isolated comparison…", source)
-        self.assertIn("First verify a text-only Ollama local model from AI assist with Configure AI…", source)
+        self.assertIn("Choose Configure AI… here to verify a text-only Ollama local model.", source)
         self.assertIn("No screen permission or new frame is needed.", source)
+        # OpenAI-Codex_SourceCode01: the new entry opens configuration only.
+        config_button = next(
+            node.value for node in main.body if isinstance(node, ast.Assign)
+            and any(isinstance(target, ast.Name) and target.id == "historical_config_button"
+                    for target in node.targets)
+        )
+        command = next(keyword.value for keyword in config_button.keywords if keyword.arg == "command")
+        self.assertEqual(ast.unparse(command), "lambda: open_historical_ai_configuration()")
+        open_configuration = next(
+            node for node in main.body if isinstance(node, ast.FunctionDef)
+            and node.name == "open_historical_ai_configuration"
+        )
+        self.assertCountEqual(
+            [ast.unparse(call.func) for call in ast.walk(open_configuration) if isinstance(call, ast.Call)],
+            ["learning_tabs.select", "str", "configure_ai"],
+        )
         controls = next(
             node for node in ast.walk(main)
             if isinstance(node, ast.FunctionDef) and node.name == "update_historical_controls"

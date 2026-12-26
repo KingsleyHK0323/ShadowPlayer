@@ -23,7 +23,8 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 from shadowplayer_worker.perception.scope_reading import SCENE_KINDS
 from shadowplayer_worker.providers.ollama_local import (
     LocalModelIdentity, OllamaLocalClient, OllamaLocalError,
-    OllamaLocalErrorCode, is_local_model_reference, validate_local_endpoint,
+    OllamaLocalErrorCode, has_cloud_model_marker, is_local_model_reference,
+    validate_local_endpoint,
 )
 from shadowplayer_worker.privacy.secret_redaction import redact_configured_secrets
 from shadowplayer_worker.privacy.verified_storage import write_verified_exclusive
@@ -176,13 +177,6 @@ def _reject_configured_secret(values, configured_secrets, message: str) -> None:
         raise ProviderError(message)
 
 
-def _has_cloud_model_marker(model: str) -> bool:
-    if not isinstance(model, str):
-        return False
-    lowered = model.strip().casefold()
-    return lowered.endswith(":cloud") or lowered.endswith("-cloud")
-
-
 def _has_unsafe_display_characters(value: str) -> bool:
     return any(unicodedata.category(character) in UNSAFE_DISPLAY_CATEGORIES
                for character in value)
@@ -262,9 +256,11 @@ class ProviderConfig:
             raise ProviderError("This provider does not support image requests")
         # OpenAI-Codex_SourceCode01: local configuration and metadata share the same name rules.
         if self.provider == "ollama_local":
-            if _has_cloud_model_marker(self.model):
+            if has_cloud_model_marker(self.model, include_bare_alias=False):
                 raise ProviderError("Cloud-tagged models are not allowed through local endpoints")
-            if not is_local_model_reference(self.model):
+            # Keep the legacy form spelling. Request preparation still rejects the alias.
+            bare_cloud_alias = type(self.model) is str and self.model.casefold() == "cloud"
+            if not bare_cloud_alias and not is_local_model_reference(self.model):
                 raise ProviderError("Enter a valid Ollama local model name")
         elif not isinstance(self.model, str) or not self.model.strip() or len(self.model) > 128:
             raise ProviderError("Enter a model name up to 128 characters")
@@ -312,7 +308,8 @@ class ProviderConfig:
                 loopback = False
             if parsed.scheme != "http" or not loopback:
                 raise ProviderError("Local mode accepts HTTP loopback endpoints only")
-            if self.provider == "custom" and _has_cloud_model_marker(self.model):
+            if self.provider == "custom" and has_cloud_model_marker(
+                    self.model, include_bare_alias=False):
                 raise ProviderError("Cloud-tagged models are not allowed through local endpoints")
         else:
             if parsed.scheme != "https":
@@ -996,6 +993,8 @@ class MultimodalClient:
         if purpose == "scope_reading" and self.config.modality != "vision":
             raise ProviderError("General scope reading requires explicitly configured vision mode")
         self.config.validate()
+        if self.config.mode == "local" and has_cloud_model_marker(self.config.model):
+            raise ProviderError("Cloud-tagged models are not allowed through local endpoints")
         if self.config.modality == "vision":
             self._validate_image(
                 image_png, exact_size=None if purpose == "scope_reading" else (480, 300),
@@ -1454,3 +1453,4 @@ def add_accepted_action_label(policy, suggestion: ActionSuggestion, dx, dy,
 # Signature: OpenAI-Codex
 # Signature: OpenAI-Codex_Source_Code_04
 # Signature: OpenAI-Codex_AppReady49_SC01
+# Signature: OpenAI-Codex_SourceCode03

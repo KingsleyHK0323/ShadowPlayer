@@ -6,6 +6,8 @@ import math
 import os
 import select
 import sys
+from dataclasses import dataclass
+from time import monotonic
 
 from .input_devices import SOURCE_STYLUS, SOURCE_TOUCHSCREEN, PointerInput, validate_sources
 from .linux_x11 import APPLICATION_WINDOW_CLASSES
@@ -125,6 +127,17 @@ _GENERIC_EVENT = 35
 _POINTER_EMULATED = 1 << 16
 _TOUCH_PENDING_END = 1 << 16
 _MAX_ACTIVE_TOUCHES = 256
+# Keep a full stream revocation within the bridge's atomic cancellation contract.
+_MAX_ACTIVE_CONTACTS = 512
+_CONTACT_RECHECK_SECONDS = 0.25
+
+
+@dataclass(frozen=True)
+class XI2DeviceLost:
+    """Retire the contacts of one previously bound device in the current stream."""
+
+    source: str
+    device_id: int
 
 
 class NoSelectedXI2Device(OSError):
@@ -208,6 +221,10 @@ def _selected_xi2_devices(devices, selected_sources, xinput):
     return bindings
 
 
+def _device_fingerprint(device):
+    return tuple(getattr(device, field, None) for field in ("name", "use", "attachment"))
+
+
 def _event_coordinates(event, width, height):
     x, y = getattr(event, "event_x", None), getattr(event, "event_y", None)
     if (type(x) not in (int, float) or type(y) not in (int, float)
@@ -257,7 +274,8 @@ def _decode_xi2_pointer_event(envelope, bindings, active_stylus, active_touches,
         if type(flags) is not int:
             raise OSError("XI2 touch flags are invalid")
         if phase == "down":
-            if key in active_touches or len(active_touches) >= _MAX_ACTIVE_TOUCHES:
+            if (key in active_touches or len(active_touches) >= _MAX_ACTIVE_TOUCHES
+                    or len(active_touches) + len(active_stylus) >= _MAX_ACTIVE_CONTACTS):
                 return None
             active_touches.add(key)
         elif key not in active_touches:
@@ -279,7 +297,8 @@ def _decode_xi2_pointer_event(envelope, bindings, active_stylus, active_touches,
     if type(flags) is not int or flags & _POINTER_EMULATED:
         return None
     if event_type == xinput.ButtonPress and detail == 1:
-        if source_id in active_stylus:
+        if (source_id in active_stylus
+                or len(active_touches) + len(active_stylus) >= _MAX_ACTIVE_CONTACTS):
             return None
         active_stylus.add(source_id)
         return PointerInput("pen", source_id, x, y, True, phase="down")
@@ -322,13 +341,16 @@ class _LinuxXI2CanvasStream:
         self._active_stylus = set()
         self._active_touches = set()
         self._bindings = {}
+        self._device_identities = {}
+        self._contact_checks = {}
         self._errors = []
         self._size = _CANVAS_SIZE
         try:
-            from Xlib import X, Xatom, display
+            from Xlib import X, Xatom, display, error
             from Xlib.ext import xinput
 
             self._X, self._Xatom, self._xinput = X, Xatom, xinput
+            self._query_error = error.XError
             self._display = display.Display()
             self._display.set_error_handler(lambda _error, _request: self._errors.append(True))
             self._opcode, _version = _negotiate_xi2(
@@ -343,6 +365,11 @@ class _LinuxXI2CanvasStream:
             if not isinstance(devices, (tuple, list)) or not devices:
                 raise OSError("XI2 device information is unavailable")
             self._bindings = _selected_xi2_devices(devices, selected_sources, xinput)
+            bound_ids = {device_id for _source, allowed in self._bindings.values() for device_id in allowed}
+            self._device_identities = {
+                device.deviceid: _device_fingerprint(device)
+                for device in devices if device.deviceid in bound_ids
+            }
             self._display.sync()
             if self._errors:
                 raise OSError("XI2 canvas discovery failed")
@@ -363,6 +390,46 @@ class _LinuxXI2CanvasStream:
             self.close()
             raise
 
+    def _query_bound_device(self, device_id):
+        try:
+            response = self._display.xinput_query_device(device_id)
+        except self._query_error:
+            if self._errors:
+                raise OSError("XI2 canvas connection failed") from None
+            return None
+        if self._errors:
+            raise OSError("XI2 canvas connection failed")
+        devices = getattr(response, "devices", None)
+        if (not isinstance(devices, (tuple, list)) or len(devices) != 1
+                or getattr(devices[0], "deviceid", None) != device_id
+                or _device_fingerprint(devices[0]) != self._device_identities[device_id]):
+            return None
+        return devices[0]
+
+    def _bound_device_is_current(self, source_id):
+        device = self._query_bound_device(source_id)
+        if device is None:
+            return False
+        binding = self._bindings[source_id]
+        devices = [device]
+        if device.use == self._xinput.SlavePointer:
+            master_id = device.attachment
+            if type(master_id) is not int or master_id == source_id or master_id not in binding[1]:
+                return False
+            master = self._query_bound_device(master_id)
+            if master is None:
+                return False
+            devices.append(master)
+        return _selected_xi2_devices(devices, self._selected_sources, self._xinput).get(source_id) == binding
+
+    def _retire_device(self, source_id):
+        source, _allowed = self._bindings.pop(source_id)
+        self._contact_checks.pop(source_id, None)
+        self._active_stylus.discard(source_id)
+        lost_touches = {key for key in self._active_touches if key[0] == source_id}
+        self._active_touches.difference_update(lost_touches)
+        return XI2DeviceLost("touch" if source == SOURCE_TOUCHSCREEN else "pen", source_id)
+
     def read(self, timeout: float):
         if self._display is None:
             raise OSError("XI2 canvas stream is closed")
@@ -375,9 +442,20 @@ class _LinuxXI2CanvasStream:
         )
         if self._errors:
             raise OSError("XI2 canvas connection failed")
+        # OpenAI-Codex_SourceCode03: at most one idle identity check per read.
+        # Only held, already-bound contacts are eligible, even during a quiet stream.
+        now = monotonic()
+        next_source = min(self._contact_checks, key=self._contact_checks.__getitem__, default=None)
+        if next_source is not None and self._contact_checks[next_source] <= now:
+            if not self._bound_device_is_current(next_source):
+                return self._retire_device(next_source)
+            self._contact_checks[next_source] = monotonic() + _CONTACT_RECHECK_SECONDS
         if self._display.pending_events() == 0:
+            now = monotonic()
+            deadline = min(self._contact_checks.values(), default=now + timeout)
+            wait = min(float(timeout), max(0.0, deadline - now))
             ready, _writable, _exceptional = select.select(
-                [self._display.fileno()], [], [], float(timeout),
+                [self._display.fileno()], [], [], wait,
             )
             if not ready:
                 return None
@@ -391,32 +469,21 @@ class _LinuxXI2CanvasStream:
         if (type(source_id) is not int or source_id not in self._bindings
                 or _resource_id(getattr(data, "event", None)) != self._canvas_xid):
             return None
-        response = self._display.xinput_query_device(source_id)
-        devices = getattr(response, "devices", None)
-        if not isinstance(devices, (tuple, list)) or len(devices) != 1:
-            raise OSError("XI2 selected device identity changed")
-        device = devices[0]
-        if getattr(device, "deviceid", None) != source_id:
-            raise OSError("XI2 selected device identity changed")
-        if getattr(device, "use", None) == self._xinput.SlavePointer:
-            master_id = getattr(device, "attachment", None)
-            if (type(master_id) is not int or master_id not in self._bindings[source_id][1]
-                    or master_id == source_id):
-                raise OSError("XI2 selected device attachment changed")
-            response = self._display.xinput_query_device(master_id)
-            masters = getattr(response, "devices", None)
-            if (not isinstance(masters, (tuple, list)) or len(masters) != 1
-                    or getattr(masters[0], "deviceid", None) != master_id):
-                raise OSError("XI2 selected device attachment changed")
-            devices = [device, masters[0]]
-        current = _selected_xi2_devices(devices, self._selected_sources, self._xinput)
-        if current.get(source_id) != self._bindings[source_id] or self._errors:
-            raise OSError("XI2 selected device identity changed")
-        return _decode_xi2_pointer_event(
+        device_id = getattr(data, "deviceid", None)
+        if type(device_id) is not int or device_id not in self._bindings[source_id][1]:
+            return None
+        if not self._bound_device_is_current(source_id):
+            return self._retire_device(source_id)
+        event = _decode_xi2_pointer_event(
             envelope, self._bindings, self._active_stylus, self._active_touches,
             self._size[0], self._size[1], self._xinput,
             opcode=self._opcode, canvas_xid=self._canvas_xid,
         )
+        if source_id in self._active_stylus or any(key[0] == source_id for key in self._active_touches):
+            self._contact_checks[source_id] = monotonic() + _CONTACT_RECHECK_SECONDS
+        else:
+            self._contact_checks.pop(source_id, None)
+        return event
 
     def close(self) -> None:
         display = self._display
@@ -424,6 +491,8 @@ class _LinuxXI2CanvasStream:
         self._active_stylus.clear()
         self._active_touches.clear()
         self._bindings.clear()
+        self._device_identities.clear()
+        self._contact_checks.clear()
         self._errors.clear()
         if display is not None:
             try:

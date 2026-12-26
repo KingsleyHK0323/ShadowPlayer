@@ -15,8 +15,10 @@ from shadowplayer_worker.devices.input_devices import SOURCE_STYLUS, SOURCE_TOUC
 from shadowplayer_worker.devices.linux_xi2 import (
     LinuxXI2CanvasApi,
     NoSelectedXI2Device,
+    XI2DeviceLost,
     _LinuxXI2CanvasStream,
     _decode_xi2_pointer_event,
+    _device_fingerprint,
     _device_source,
     _negotiate_xi2,
     _register_xi2_events,
@@ -89,6 +91,10 @@ def envelope(event_type, *, source=7, device_id=2, detail=9, x=24.5, y=90.0,
                            flags=flags, mode=mode)
     return SimpleNamespace(type=35, extension=opcode, send_event=synthetic,
                            evtype=event_type, data=data)
+
+
+class FakeXIError(Exception):
+    """A failed targeted query from the synthetic XI2 server."""
 
 
 class DeviceClassificationTests(unittest.TestCase):
@@ -201,6 +207,41 @@ class DeviceClassificationTests(unittest.TestCase):
             decode(envelope(19, x=480))
 
 
+    def test_active_contact_limits_bound_a_full_atomic_cancellation(self):
+        bindings = {
+            7: (SOURCE_TOUCHSCREEN, frozenset((7, 2))),
+            8: (SOURCE_STYLUS, frozenset((8, 2))),
+        }
+        touches = {(7, detail) for detail in range(255)}
+        stylus = set(range(1000, 1256))
+
+        def decode(event):
+            return _decode_xi2_pointer_event(
+                event, bindings, stylus, touches, 480, 300, XI, opcode=131, canvas_xid=300,
+            )
+
+        self.assertEqual(len(touches) + len(stylus), 511)
+        self.assertEqual(decode(envelope(18, detail=900)).phase, "down")
+        self.assertEqual(len(touches) + len(stylus), 512)
+        self.assertIsNone(decode(envelope(4, source=8, detail=1)))
+        self.assertIsNone(decode(envelope(6, source=8, detail=0)))
+        self.assertNotIn(8, stylus)
+
+        self.assertEqual(decode(envelope(20, detail=900)).phase, "up")
+        self.assertEqual(decode(envelope(4, source=8, detail=1)).phase, "down")
+        self.assertEqual(len(touches), 255)
+        self.assertEqual(len(touches) + len(stylus), 512)
+        self.assertIsNone(decode(envelope(18, detail=901)))
+        self.assertNotIn((7, 901), touches)
+
+        # Enough aggregate room for more input does not raise the touch-specific bound.
+        stylus.clear()
+        self.assertEqual(decode(envelope(18, detail=901)).phase, "down")
+        self.assertEqual(len(touches), 256)
+        self.assertIsNone(decode(envelope(18, detail=902)))
+        self.assertEqual(len(touches), 256)
+
+
 class RegisteredCanvasTests(unittest.TestCase):
     def _display(self, *, pid=None, class_name="ShadowPlayer", root_map=2,
                  canvas_map=2, size=(480, 300), depth=0, override=False):
@@ -258,7 +299,8 @@ class RegisteredCanvasTests(unittest.TestCase):
         canvas = Mock()
         modules = {
             "Xlib": SimpleNamespace(X=object(), Xatom=object(),
-                                    display=SimpleNamespace(Display=lambda: display)),
+                                    display=SimpleNamespace(Display=lambda: display),
+                                    error=SimpleNamespace(XError=FakeXIError)),
             "Xlib.ext": SimpleNamespace(xinput=xinput),
         }
         master = device(2, "Virtual master", XI.MasterPointer)
@@ -291,32 +333,121 @@ class RegisteredCanvasTests(unittest.TestCase):
                 _LinuxXI2CanvasStream(101, 300, selected)
             self.assertNotIsInstance(failure.exception, NoSelectedXI2Device)
 
-    def test_read_rechecks_only_the_bound_device_and_its_master(self):
+    def _stream(self, clock):
         stream = _LinuxXI2CanvasStream.__new__(_LinuxXI2CanvasStream)
         stream._display = Mock()
         stream._display.pending_events.return_value = 1
         stream._display.next_event.return_value = envelope(18)
-        touch = device(7, "USB Touchscreen", XI.SlavePointer, 2)
-        master = device(2, "Virtual master", XI.MasterPointer)
-        stream._display.xinput_query_device.side_effect = [
-            SimpleNamespace(devices=[touch]), SimpleNamespace(devices=[master]),
-        ]
+        devices = {
+            2: device(2, "Virtual master", XI.MasterPointer),
+            7: device(7, "USB Touchscreen", XI.SlavePointer, 2),
+            8: device(8, "Wacom Pen", XI.FloatingSlave),
+        }
+
+        def query(device_id):
+            item = devices.get(device_id)
+            if isinstance(item, Exception):
+                raise item
+            return SimpleNamespace(devices=[] if item is None else [item])
+
+        stream._display.xinput_query_device.side_effect = query
         stream._expected_root_xid, stream._canvas_xid = 101, 300
         stream._size, stream._X, stream._Xatom = (480, 300), None, None
         stream._xinput, stream._opcode = XI, 131
-        stream._selected_sources = frozenset((SOURCE_TOUCHSCREEN,))
-        stream._bindings = {7: (SOURCE_TOUCHSCREEN, frozenset((7, 2)))}
+        stream._selected_sources = frozenset((SOURCE_TOUCHSCREEN, SOURCE_STYLUS))
+        stream._bindings = _selected_xi2_devices(tuple(devices.values()), stream._selected_sources, XI)
+        stream._device_identities = {index: _device_fingerprint(item) for index, item in devices.items()}
         stream._active_stylus, stream._active_touches, stream._errors = set(), set(), []
-        with patch("shadowplayer_worker.devices.linux_xi2._validated_canvas_window"):
-            self.assertEqual(stream.read(0.01).phase, "down")
-        self.assertEqual(stream._display.xinput_query_device.call_args_list, [call(7), call(2)])
-        stream._display.xinput_query_device.side_effect = [
-            SimpleNamespace(devices=[device(7, "USB Mouse", XI.SlavePointer, 2)]),
-            SimpleNamespace(devices=[master]),
-        ]
-        with patch("shadowplayer_worker.devices.linux_xi2._validated_canvas_window"):
-            with self.assertRaises(OSError):
-                stream.read(0.01)
+        stream._contact_checks = {}
+        stream._query_error = FakeXIError
+        module = "shadowplayer_worker.devices.linux_xi2"
+        self.enterContext(patch(module + "._validated_canvas_window"))
+        self.enterContext(patch(module + ".monotonic", side_effect=lambda: clock[0]))
+        self.enterContext(patch(module + ".select.select", return_value=([], [], [])))
+        return stream, devices
+
+    def test_read_rechecks_only_the_bound_device_and_its_master(self):
+        stream, devices = self._stream([10.0])
+        self.assertEqual(stream.read(0.01).phase, "down")
+        query = stream._display.xinput_query_device
+        self.assertEqual(query.call_args_list, [call(7), call(2)])
+        query.reset_mock()
+        devices[7] = device(7, "USB Mouse", XI.SlavePointer, 2)
+        self.assertEqual(stream.read(0.01), XI2DeviceLost("touch", 7))
+        query.assert_called_once_with(7)
+        self.assertFalse(stream._active_touches)
+
+    def test_silent_held_device_is_rechecked_without_timing_out_a_valid_contact(self):
+        clock = [10.0]
+        stream, devices = self._stream(clock)
+        query = stream._display.xinput_query_device
+        self.assertEqual(stream.read(0.01).phase, "down")
+        stream._display.pending_events.return_value = 0
+        query.reset_mock()
+        clock[0] = 10.125
+        self.assertIsNone(stream.read(0.05))
+        query.assert_not_called()
+        clock[0] = 10.25
+        self.assertIsNone(stream.read(0.05))
+        self.assertEqual(query.call_args_list, [call(7), call(2)])
+        self.assertEqual(stream._active_touches, {(7, 9)})
+        query.reset_mock()
+        devices[7] = FakeXIError()
+        clock[0] = 10.5
+        self.assertEqual(stream.read(0.05), XI2DeviceLost("touch", 7))
+        query.assert_called_once_with(7)
+        self.assertFalse(stream._active_touches)
+        self.assertFalse(stream._contact_checks)
+        query.reset_mock()
+        clock[0] = 11.0
+        self.assertIsNone(stream.read(0.05))
+        query.assert_not_called()
+
+    def test_replaced_contact_does_not_interrupt_another_bound_device(self):
+        clock = [10.0]
+        stream, devices = self._stream(clock)
+        self.assertEqual(stream.read(0.01).phase, "down")
+        stream._display.next_event.return_value = envelope(4, source=8, device_id=8, detail=1)
+        self.assertEqual(stream.read(0.01).phase, "down")
+        stream._display.pending_events.return_value = 0
+        devices[7] = device(7, "Another Touchscreen", XI.SlavePointer, 2)
+        clock[0] = 10.25
+        query = stream._display.xinput_query_device
+        query.reset_mock()
+        self.assertEqual(stream.read(0.05), XI2DeviceLost("touch", 7))
+        self.assertIsNone(stream.read(0.05))
+        self.assertEqual(query.call_args_list, [call(7), call(8)])
+        self.assertEqual(stream._active_stylus, {8})
+        stream._display.pending_events.return_value = 1
+        stream._display.next_event.return_value = envelope(18, source=7, detail=10)
+        query.reset_mock()
+        self.assertIsNone(stream.read(0.01))
+        query.assert_not_called()
+        stream._display.next_event.return_value = envelope(6, source=8, device_id=8, detail=0)
+        self.assertEqual(stream.read(0.01).phase, "update")
+
+    def test_attachment_change_never_queries_the_unbound_master(self):
+        clock = [10.0]
+        stream, devices = self._stream(clock)
+        self.assertEqual(stream.read(0.01).phase, "down")
+        stream._display.pending_events.return_value = 0
+        devices[7].attachment = 42
+        clock[0] = 10.25
+        query = stream._display.xinput_query_device
+        query.reset_mock()
+        self.assertEqual(stream.read(0.05), XI2DeviceLost("touch", 7))
+        query.assert_called_once_with(7)
+
+    def test_empty_device_reply_retires_only_the_held_contact(self):
+        clock = [10.0]
+        stream, devices = self._stream(clock)
+        self.assertEqual(stream.read(0.01).phase, "down")
+        stream._display.pending_events.return_value = 0
+        del devices[7]
+        clock[0] = 10.25
+        self.assertEqual(stream.read(0.05), XI2DeviceLost("touch", 7))
+        self.assertIn(8, stream._bindings)
+        self.assertFalse(stream._active_touches)
 
 
 if __name__ == "__main__":
@@ -327,3 +458,4 @@ if __name__ == "__main__":
 # Signature: OpenAI-Codex_SourceCode04
 # Signature: OpenAI-Codex_DualFix03_SC01
 # Signature: OpenAI-Codex_DualFix05_SC04XI2
+# Signature: OpenAI-Codex_SourceCode03

@@ -6804,6 +6804,11 @@ def main(argv=None, *, _dpi_context_active=False):
     ttk.Label(ai_content, textvariable=ai_config_label, style="Section.TLabel").pack(anchor="w")
     ttk.Label(ai_content, textvariable=ai_scope_summary, wraplength=1180,
               justify="left").pack(anchor="w", pady=(8, 10))
+    # OpenAI-Codex_SourceCode01: return to the existing scope controls from an empty AI review.
+    ai_scope_monitor_button = ttk.Button(
+        ai_content, name="ai_open_game_monitor", text="Open Game Monitor",
+        command=lambda: open_monitor_from_ai_scope(), takefocus=True,
+    )
     ai_page_toolbar = ttk.Frame(ai_content, style="Panel.TFrame")
     ai_page_toolbar.pack(fill="x", pady=(0, 8))
     ai_page_config_button = ttk.Button(
@@ -7120,9 +7125,15 @@ def main(argv=None, *, _dpi_context_active=False):
                command=lambda: open_about()).pack(anchor="w", pady=(2, 6))
     ttk.Label(learning_content, textvariable=learning_summary, wraplength=1160,
               justify="left").pack(anchor="w", pady=(5, 10))
+    learning_open_teach_button = ttk.Button(
+        learning_content, name="learning_open_teach", text="Open Teach",
+        command=lambda: open_teach_from_learning(), takefocus=True,
+    )
     learning_quality_summary = tk.StringVar(value=format_quality_summary(None))
-    ttk.Label(learning_content, textvariable=learning_quality_summary, wraplength=1160,
-              justify="left").pack(anchor="w", pady=(0, 10))
+    learning_quality_label = ttk.Label(
+        learning_content, textvariable=learning_quality_summary, wraplength=1160, justify="left",
+    )
+    learning_quality_label.pack(anchor="w", pady=(0, 10))
     ttk.Label(
         learning_content,
         text="Teach samples and the nearest-neighbor model share one local ZIP. Loading replaces the in-memory model only after confirmation. Exports create a new file and preserve existing files.",
@@ -7323,8 +7334,8 @@ def main(argv=None, *, _dpi_context_active=False):
     load_comparison_button.pack(side="left", padx=6)
     ttk.Label(
         review_panel,
-        text=("Before this review, open AI assist and choose Configure AI… to verify a text-only Ollama local model. "
-              "No screen permission or new frame is needed. Return here and compare completed manual rows with at "
+        text=("Before this review, choose Configure AI… here to verify a text-only Ollama local model. "
+              "No screen permission or new frame is needed. Then compare completed manual rows with at "
               "least one human holdout. Select one completed, unused manual direction from training. Its dx/dy must "
               "be unique across training, holdout and accepted AI rows. The full and answer-excluded groups each "
               "need at least 12 rows and two directions, so keep at least 13 manual training rows. The request sends "
@@ -7334,7 +7345,7 @@ def main(argv=None, *, _dpi_context_active=False):
     ).pack(anchor="w", pady=(10, 4))
     historical_review_status = tk.StringVar(
         master=root,
-        value=("First verify a text-only Ollama local model from AI assist with Configure AI… "
+        value=("Choose Configure AI… here to verify a text-only Ollama local model. "
                "Then compare completed manual rows with a human holdout here."),
     )
     historical_suggestion_text = tk.StringVar(master=root, value="No local historical suggestion is ready.")
@@ -7370,6 +7381,11 @@ def main(argv=None, *, _dpi_context_active=False):
         state="disabled", command=lambda: export_historical_comparison(),
     )
     historical_export_button.grid(row=1, column=1, sticky="ew", padx=(4, 0), pady=2)
+    historical_config_button = ttk.Button(
+        historical_review_actions, name="historical_configure_ai", text="Configure AI…",
+        command=lambda: open_historical_ai_configuration(), takefocus=True,
+    )
+    historical_config_button.grid(row=2, column=0, columnspan=2, sticky="w", pady=2)
     review_tree.bind(
         "<<TreeviewSelect>>",
         lambda _event: (
@@ -9990,6 +10006,10 @@ def main(argv=None, *, _dpi_context_active=False):
     def refresh_learning_summary():
         sample_count = model.sample_count if model is not None else 0
         ready = model is not None and model.ready
+        if ready:
+            learning_open_teach_button.pack_forget()
+        elif not learning_open_teach_button.winfo_manager():
+            learning_open_teach_button.pack(before=learning_quality_label, anchor="w", pady=(0, 8))
         source = Path(model_source).name if model_source and Path(model_source).name else "in-memory session"
         learning_quality_summary.set(
             format_quality_summary(getattr(model, "teach_quality", None))
@@ -12092,10 +12112,16 @@ def main(argv=None, *, _dpi_context_active=False):
         return examples
 
     def update_ai_scope_summary():
+        needs_scope = frame is None or source_rect is None or source_size is None or source_label is None
+        if mask_mode is not False or needs_scope:
+            if not ai_scope_monitor_button.winfo_manager():
+                ai_scope_monitor_button.pack(before=ai_page_toolbar, anchor="w", pady=(0, 8))
+        else:
+            ai_scope_monitor_button.pack_forget()
         if mask_mode is not False:
             ai_scope_summary.set("Finish or cancel mask selection in Game Monitor before using AI review.")
             return
-        if frame is None or source_rect is None or source_label is None:
+        if needs_scope:
             ai_scope_summary.set("No selected scope. Return to Game Monitor and explicitly allow one window or choose one display region.")
             return
         preview_state = "paused" if not preview_running else "live"
@@ -16684,6 +16710,35 @@ def main(argv=None, *, _dpi_context_active=False):
                 status.set("No AI scope is active. Return to Game Monitor and explicitly allow a window or display region.")
         elif page == "learning_data":
             refresh_learning_summary()
+
+    def open_teach_from_learning():
+        if (active_page == "learning_data" and learning_tabs.select() == str(learning_content)
+                and (model is None or not model.ready)):
+            show_page("teach")
+
+    def open_historical_ai_configuration():
+        if active_page == "learning_data" and learning_tabs.select() == str(learning_content):
+            configure_ai()
+
+    def open_monitor_from_ai_scope():
+        if active_page != "ai_assist":
+            return
+        show_page("monitor")
+        if active_page != "monitor" or mask_mode is not True:
+            return
+        if not monitor_tools.open:
+            monitor_tools.toggle.invoke()
+
+        def focus_mask_cancel():
+            if active_page != "monitor" or mask_mode is not True:
+                return
+            try:
+                if mask_cancel_button.winfo_viewable() and mask_cancel_button.instate(("!disabled",)):
+                    mask_cancel_button.focus_set()
+            except tk.TclError:
+                pass
+
+        root.after_idle(focus_mask_cancel)
 
     def open_home_learning_workspace():
         # OpenAI-Codex_SourceCode03: only the explicit Home action selects the workspace.

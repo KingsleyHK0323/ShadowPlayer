@@ -17,6 +17,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
+from shadowplayer_worker.app import display_language_ui
 from shadowplayer_worker.app import learning_database_ui as database_ui
 from shadowplayer_worker.app import learning_steps_ui as steps_ui
 from shadowplayer_worker.app import learning_workspace_ui as workspace_ui
@@ -333,6 +334,121 @@ class LearningWorkspaceDatabaseUITests(unittest.TestCase):
             self.panel.tree.selection(),
             self.panel.details.value,
         )
+
+    # OpenAI-Codex_SourceCode01
+    def test_database_confirmation_bodies_are_localized_without_reinterpreting_data(self):
+        game = "遊戲 {0} — Cancel"
+        self.owner._root_display_label = lambda _root: game
+        self.owner.messagebox = display_language_ui.localized_dialogs(self.owner.messagebox)
+        label = "Label {1} — 測試"
+        self.panel.document = store.insert_record(
+            self.panel.document, label=label, kind="manual", payload={"value": 0},
+        )
+        self.panel.refresh_rows()
+        row = self.panel.document.rows[0]
+        self.panel.tree.selection_set(str(row.id))
+        source = self.root / "來源{0}.jsonl"
+        source.write_bytes(b'{"value":1}\n')
+        destination = self.base / "匯出{1}.jsonl"
+        self.chosen_source, self.chosen_destination = str(source), str(destination)
+        before = self.database_path.read_bytes()
+        cases = (
+            (
+                "zh-HK", "遊戲", "資料庫", "資料列 ID",
+                "變更欄位：標籤、類型／分類、資料（JSON）。", "變更欄位：資料 (JSON)",
+                "只會變更此遊戲的所選資料庫。",
+                f"要移除資料列 ID {row.id}（{label}）嗎？舊資料庫位元組仍可復原。",
+                f"預覽：從 {source.name} 新增 1 筆資料列\n至 training.sqlite3。來源不會變更。此操作會記作一個步驟。",
+                f"要從 training.sqlite3 匯出 1 筆資料列\n遊戲：{game}\n至以下指定的外部目的地嗎？\n{destination}\n\n不會覆寫現有檔案。",
+                "確認資料庫變更", "確認移除資料列", "確認匯入資料庫", "確認匯出資料庫",
+            ),
+            (
+                "zh-TW", "遊戲", "資料庫", "資料列 ID",
+                "變更欄位：標籤、類型／類別、資料（JSON）。", "變更欄位：資料 (JSON)",
+                "只會變更此遊戲的所選資料庫。",
+                f"要移除資料列 ID {row.id}（{label}）嗎？舊資料庫位元組仍可復原。",
+                f"預覽：從 {source.name} 新增 1 筆資料列\n至 training.sqlite3。來源不會變更。此操作會記為一個步驟。",
+                f"要從 training.sqlite3 匯出 1 筆資料列\n遊戲：{game}\n至以下指定的外部目的地嗎？\n{destination}\n\n不會覆寫現有檔案。",
+                "確認資料庫變更", "確認移除資料列", "確認匯入資料庫", "確認匯出資料庫",
+            ),
+            (
+                "zh-CN", "游戏", "数据库", "数据行 ID",
+                "更改字段：标签、类型／类别、数据（JSON）。", "更改字段：数据 (JSON)",
+                "只会更改此游戏的所选数据库。",
+                f"要移除数据行 ID {row.id}（{label}）吗？旧数据库字节仍可恢复。",
+                f"预览：从 {source.name} 添加 1 行数据\n至 training.sqlite3。来源不会更改。此操作会记录为一个步骤。",
+                f"要从 training.sqlite3 导出 1 行数据\n游戏：{game}\n至以下指定的外部目标位置吗？\n{destination}\n\n不会覆盖现有文件。",
+                "确认数据库更改", "确认移除数据行", "确认导入数据库", "确认导出数据库",
+            ),
+        )
+        for (code, game_caption, database_caption, row_caption, add, edit, scope, remove,
+             import_body, export_body, change_title, remove_title, import_title, export_title) in cases:
+            with self.subTest(code=code), patch.object(workspace_ui.language, "_CURRENT_LANGUAGE", code):
+                calls = []
+
+                def decline(title, message, **options):
+                    calls.append((title, message, options.get("default")))
+                    return False
+
+                self.confirmation = decline
+                for edit_existing in (False, True):
+                    start = len(FakeButton.instances)
+                    (self.panel.edit_row if edit_existing else self.panel.add_row)()
+                    fields = self.panel._row_dialog.children
+                    if not edit_existing:
+                        fields["row_label"].insert(0, "draft")
+                        fields["row_kind"].insert(0, "manual")
+                    payload = fields["row_payload"]
+                    payload.delete("1.0", "end")
+                    payload.insert("1.0", '{"value":1}')
+                    save = next(button for button in FakeButton.instances[start:]
+                                if button.text == "Confirm and save")
+                    save.invoke()
+                    self.assertIsNotNone(self.panel._row_dialog)
+                    self.panel._dismiss_row_form()
+
+                self.panel.delete_row()
+                self.panel.import_json()
+                self.panel.export_jsonl()
+                header = f"{game_caption}：{game}\n{database_caption}：training.sqlite3\n"
+                self.assertEqual(calls, [
+                    (change_title, f"{header}{add}\n\n{scope}", None),
+                    (change_title, f"{header}{row_caption}：{row.id}\n{edit}\n\n{scope}", None),
+                    (remove_title, header + remove, "no"),
+                    (import_title, import_body, None),
+                    (export_title, export_body, None),
+                ])
+                self.assertEqual(self.database_path.read_bytes(), before)
+                self.assertEqual(self.steps, [])
+                self.assertFalse(destination.exists())
+
+    def test_sqlite_draft_reports_known_size_and_depth_limits_before_confirmation(self):
+        with patch.object(workspace_ui.language, "_CURRENT_LANGUAGE", "zh-HK"):
+            self.panel.add_row()
+            dialog = self.panel._row_dialog
+            fields = dialog.children
+            fields["row_label"].insert(0, "draft")
+            fields["row_kind"].insert(0, "manual")
+            payload = fields["row_payload"]
+            confirm = next(button for button in FakeButton.instances if button.text == "Confirm and save")
+            self.confirmation = lambda *_args, **_kwargs: self.fail("Invalid data reached confirmation")
+            deep_payload = "[" * 65 + "0" + "]" * 65
+            payload.delete("1.0", "end")
+            payload.insert("1.0", deep_payload)
+            confirm.invoke()
+            self.assertEqual(fields["row_form_status"].options["text"],
+                             "JSON 資料超過 64 層的巢狀上限。草稿仍保持開啟。")
+            self.assertEqual(payload.get(), deep_payload)
+
+            payload.delete("1.0", "end")
+            payload.insert("1.0", '{"value":0}')
+            with patch.object(store, "MAX_DATABASE_BYTES", 4):
+                confirm.invoke()
+            self.assertEqual(fields["row_form_status"].options["text"],
+                             "JSON 資料超過資料庫的 4 MiB 大小上限。草稿仍保持開啟。")
+            self.assertEqual(payload.get(), '{"value":0}')
+            self.assertFalse(dialog.destroyed)
+            self.assertEqual(self.steps, [])
 
     def test_preview_uses_store_rules_and_keeps_unicode_line_separators_inside_json_values(self):
         source = self.root / "events.jsonl"
@@ -1062,6 +1178,85 @@ class WorkspaceDraftStatusTests(unittest.TestCase):
         panel._current_state = lambda: state
         return panel, state, editor
 
+    def test_unsaved_dialog_localizes_the_complete_decision_in_each_chinese_locale(self):
+        calls = []
+
+        def cancel(title, message, **options):
+            calls.append((title, message, options["default"]))
+            return None
+
+        panel = workspace_ui.LearningWorkspacePanel.__new__(workspace_ui.LearningWorkspacePanel)
+        panel.messagebox = display_language_ui.localized_dialogs(SimpleNamespace(askyesnocancel=cancel))
+        panel._parent = FakeWidget
+        cases = (
+            ("zh-HK", "未儲存的學習資料",
+             "要關閉此編輯器分頁嗎？\n\n是：儲存全部 2 個已編輯檔案。\n否：捨棄未儲存文字並繼續。\n取消：繼續編輯。"),
+            ("zh-TW", "未儲存的學習資料",
+             "要關閉此編輯器分頁嗎？\n\n是：儲存全部 2 個已編輯的檔案。\n否：捨棄未儲存的文字並繼續。\n取消：繼續編輯。"),
+            ("zh-CN", "未保存的学习数据",
+             "要关闭此编辑器标签页吗？\n\n是：保存全部 2 个已编辑文件。\n否：放弃未保存的文本并继续。\n取消：继续编辑。"),
+        )
+        for code, title, body in cases:
+            with self.subTest(code=code), patch.object(workspace_ui.language, "_CURRENT_LANGUAGE", code):
+                self.assertIsNone(panel._ask_unsaved(2, "Close this editor tab?"))
+                self.assertEqual(calls.pop(), (title, body, "cancel"))
+
+    def test_validation_and_format_errors_are_localized_without_exposing_exception_text(self):
+        cases = (
+            ("zh-HK", "文字格式無效 — 第 1 行，第 2 欄：JSON 語法無效",
+             "未套用格式；編輯器文字沒有變更。"),
+            ("zh-TW", "文字格式無效 — 第 1 行，第 2 欄：JSON 語法無效",
+             "未套用格式；編輯器文字沒有變更。"),
+            ("zh-CN", "文本格式无效 — 第 1 行，第 2 列：JSON 语法无效",
+             "未应用格式，编辑器文本未更改。"),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            path = root / "example.json"
+            path.write_bytes(b"{}")
+            document = workspace.open_document(root, path)
+            for code, validation, prefix in cases:
+                with self.subTest(code=code), patch.object(workspace_ui.language, "_CURRENT_LANGUAGE", code):
+                    panel, state, editor = self._text_panel(document, "{")
+                    panel.validate_current()
+                    self.assertEqual(state["validation"].get(), validation)
+                    panel.format_current()
+                    syntax = ("第 1 行第 2 列的 JSON 语法无效" if code == "zh-CN"
+                              else "第 1 行第 2 欄的 JSON 語法無效")
+                    self.assertEqual(panel.status_var.get(), prefix + syntax)
+
+                    failures = (
+                        ("JSON nesting exceeds the supported depth",
+                         "JSON 超过支持的 64 层嵌套深度。" if code == "zh-CN"
+                         else "JSON 超過支援的 64 層巢狀深度。"),
+                        ("Formatted text exceeds the workspace file size limit",
+                         "数据超过 4 MiB 大小上限。" if code == "zh-CN" else "資料超過 4 MiB 大小上限。"),
+                        ("synthetic private path {0}",
+                         "无法完成学习数据操作。" if code == "zh-CN" else "無法完成學習資料操作。"),
+                    )
+                    with patch.object(workspace, "MAX_DOCUMENT_JSON_DEPTH", 64, create=True):
+                        for failure, expected in failures:
+                            with patch.object(workspace, "format_document_text",
+                                              side_effect=workspace.WorkspaceError(failure)):
+                                panel.format_current()
+                            self.assertEqual(panel.status_var.get(), prefix + expected)
+                    self.assertEqual(editor.get(), "{")
+                    self.assertEqual(path.read_bytes(), b"{}")
+
+    def test_open_invalid_sqlite_localizes_the_upstream_rejection(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            path = root / "bad.sqlite3"
+            path.write_bytes(b"not a database")
+            panel = workspace_ui.LearningWorkspacePanel.__new__(workspace_ui.LearningWorkspacePanel)
+            panel._selected_path = lambda: (root, path, False)
+            panel._register_current_root = lambda _root: None
+            panel.status_var = FakeVariable()
+            with patch.object(workspace_ui.language, "_CURRENT_LANGUAGE", "zh-TW"):
+                panel.open_selected()
+            self.assertEqual(panel.status_var.get(), "所選檔案並非 SQLite 資料庫")
+            self.assertEqual(path.read_bytes(), b"not a database")
+
     def test_dirty_json_result_is_invalidated_only_after_a_substantive_change(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
@@ -1118,25 +1313,76 @@ class WorkspaceDraftStatusTests(unittest.TestCase):
             self.assertEqual(recorded, steps_before)
             self.assertIn("Format was not applied; the editor text is unchanged.", panel.status_var.get())
 
+    def _root_tree_panel(self, root):
+        panel = workspace_ui.LearningWorkspacePanel.__new__(workspace_ui.LearningWorkspacePanel)
+        panel.roots = [root]
+        panel.active_root = root
+        panel.tree = FakeTree()
+        panel.root_iid_by_path = {}
+        panel.path_by_iid = {}
+        panel.kind_by_iid = {}
+        panel.checked_paths = set()
+        panel._unreadable_root_keys = set()
+        panel.details_var = FakeVariable()
+        panel.query_var = FakeVariable()
+        panel.filter_var = FakeVariable("All files")
+        panel.sort_var = FakeVariable("Name")
+        panel.scope_var = FakeVariable("Current root")
+        panel.selection_mode_var = FakeVariable(False)
+        panel._update_controls = lambda: None
+        return panel
+
+    def test_selected_root_kind_is_localized_on_insertion_and_language_switch(self):
+        # Keep user names, child rows and selection intact. OpenAI-Codex_SourceCode05.
+        labels = {
+            "en-US": "Selected root",
+            "en-GB": "Selected root",
+            "zh-HK": "所選根目錄",
+            "zh-TW": "所選根目錄",
+            "zh-CN": "所选根目录",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve() / "Selected root"
+            root.mkdir()
+            document = root / "Selected root.json"
+            document.write_text("{}", encoding="utf-8")
+            child_iid = "0|Selected root.json"
+            for code, label in labels.items():
+                with self.subTest(action="insert", code=code):
+                    panel = self._root_tree_panel(root)
+                    with (
+                        patch.object(workspace_ui.language, "_CURRENT_LANGUAGE", code),
+                        patch.object(panel.tree, "insert", wraps=panel.tree.insert) as insert,
+                    ):
+                        panel.refresh_tree(select_root=root)
+                    insert.assert_any_call(
+                        "", "end", iid="root:0", text="Selected root",
+                        values=("", label, "", ""), open=True,
+                    )
+                    self.assertEqual(panel.tree.rows["root:0"], ("", label, "", ""))
+                    self.assertEqual(panel.path_by_iid["root:0"], (root, root, True))
+                    self.assertEqual(panel.path_by_iid[child_iid], (root, document, False))
+
+            panel.tree.selection_set(child_iid)
+            child_row = panel.tree.rows[child_iid]
+            paths = panel.path_by_iid.copy()
+            for code, label in labels.items():
+                with (
+                    self.subTest(action="switch", code=code),
+                    patch.object(panel.tree, "item", wraps=panel.tree.item) as update,
+                ):
+                    panel._refresh_root_scan_labels(code)
+                    update.assert_called_once_with("root:0", values=("", label, "", ""))
+                    self.assertEqual(panel.tree.rows["root:0"], ("", label, "", ""))
+                    self.assertEqual(panel.tree.rows[child_iid], child_row)
+                    self.assertEqual(panel.tree.selection(), (child_iid,))
+                    self.assertEqual(panel.path_by_iid, paths)
+            self.assertEqual(document.read_bytes(), b"{}")
+
     def test_unreadable_root_is_distinct_from_empty_and_clears_after_refresh(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
-            panel = workspace_ui.LearningWorkspacePanel.__new__(workspace_ui.LearningWorkspacePanel)
-            panel.roots = [root]
-            panel.active_root = root
-            panel.tree = FakeTree()
-            panel.root_iid_by_path = {}
-            panel.path_by_iid = {}
-            panel.kind_by_iid = {}
-            panel.checked_paths = set()
-            panel._unreadable_root_keys = set()
-            panel.details_var = FakeVariable()
-            panel.query_var = FakeVariable()
-            panel.filter_var = FakeVariable("All files")
-            panel.sort_var = FakeVariable("Name")
-            panel.scope_var = FakeVariable("Current root")
-            panel.selection_mode_var = FakeVariable(False)
-            panel._update_controls = lambda: None
+            panel = self._root_tree_panel(root)
             with patch.object(workspace, "scan_workspace", side_effect=PermissionError("private root")):
                 panel.refresh_tree(select_root=root)
             self.assertEqual(panel.tree.rows["root:0"][1], "Unreadable root")

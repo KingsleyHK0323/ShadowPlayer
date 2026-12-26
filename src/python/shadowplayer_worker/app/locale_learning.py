@@ -119,6 +119,19 @@ MESSAGES: dict[str, tuple[str, str, str, str]] = {
         "所選已完成資料列會從所有訓練組別中排除，只用作人工保留集答案。",
         "所选已完成数据行会从所有训练组中排除，仅用作人工保留集答案。",
     ),
+    # OpenAI-Codex_SourceCode01: the historical review uses the local configuration entry here.
+    "Before this review, choose Configure AI… here to verify a text-only Ollama local model. No screen permission or new frame is needed. Then compare completed manual rows with at least one human holdout. Select one completed, unused manual direction from training. Its dx/dy must be unique across training, holdout and accepted AI rows. The full and answer-excluded groups each need at least 12 rows and two directions, so keep at least 13 manual training rows. The request sends fixed instructions and only dx and dy. It excludes the original action and does not change the active model. An adopted suggestion affects a separate comparison copy only.": (
+        "Before this review, choose Configure AI… here to verify a text-only Ollama local model. No screen permission or new frame is needed. Then compare completed manual rows with at least one human holdout. Select one completed, unused manual direction from training. Its dx/dy must be unique across training, holdout and accepted AI rows. The full and answer-excluded groups each need at least 12 rows and two directions, so keep at least 13 manual training rows. The request sends fixed instructions and only dx and dy. It excludes the original action and does not change the active model. An adopted suggestion affects a separate comparison copy only.",
+        "檢視前，請在此選擇「設定 AI…」，核實純文字 Ollama local 模型。不需要螢幕權限或新畫面。接著比較已完成的手動資料列，並至少保留一列人工保留資料。從訓練資料選取一個已完成且未使用的手動方向；其 dx/dy 不得與訓練、保留或已接受的 AI 資料列重複。完整組及排除答案組都必須至少有 12 列及兩種方向，因此請保留至少 13 列手動訓練資料。請求只會傳送固定指示及 dx、dy，不包含原始動作，也不會變更目前模型。採納建議只影響獨立比較副本。",
+        "檢視前，請在此選擇「設定 AI…」，核實純文字 Ollama local 模型。不需要螢幕權限或新畫面。接著比較已完成的手動資料列，並至少保留一列人工保留資料。從訓練資料選取一個已完成且未使用的手動方向；其 dx/dy 不得與訓練、保留或已接受的 AI 資料列重複。完整組及排除答案組都必須至少有 12 列及兩種方向，因此請保留至少 13 列手動訓練資料。請求只會傳送固定指示及 dx、dy，不包含原始動作，也不會變更目前模型。採納建議只影響獨立比較副本。",
+        "检查前，请在此选择“配置 AI…”，核实纯文本 Ollama local 模型。不需要屏幕权限或新画面。接着比较已完成的手动行，并至少保留一条人工保留数据。从训练数据选择一个已完成且未使用的手动方向；其 dx/dy 不得与训练、保留或已接受的 AI 数据行重复。完整组及排除答案组都必须至少有 12 行及两种方向，因此请保留至少 13 行手动训练数据。请求只会发送固定指示及 dx、dy，不包含原始动作，也不会更改当前模型。采纳建议只影响独立比较副本。",
+    ),
+    "Choose Configure AI… here to verify a text-only Ollama local model. Then compare completed manual rows with a human holdout here.": (
+        "Choose Configure AI… here to verify a text-only Ollama local model. Then compare completed manual rows with a human holdout here.",
+        "請先在此選擇「設定 AI…」，核實純文字 Ollama local 模型。接著使用人工保留資料比較已完成的手動列。",
+        "請先在此選擇「設定 AI…」，核實純文字 Ollama local 模型。接著使用人工保留資料比較已完成的手動列。",
+        "请先在此选择“配置 AI…”，核实纯文本 Ollama local 模型。接着使用人工保留数据比较已完成的手动行。",
+    ),
     "The comparison did not finish. Run a new comparison before requesting historical review.": (
         "The comparison did not finish. Run a new comparison before requesting historical review.",
         "比較未能完成。請先重新執行比較，再要求歷史檢視。",

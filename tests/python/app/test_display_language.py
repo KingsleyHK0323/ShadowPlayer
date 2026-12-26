@@ -54,6 +54,20 @@ class DisplayLanguageCoreTests(unittest.TestCase):
             with self.subTest(english=english):
                 self.assertEqual(language.MESSAGES[english], translations)
 
+    def test_stale_numeric_reading_uses_the_shared_feedback_translation(self):
+        # Exercise the full merged display catalogue. OpenAI-Codex_SourceCode05.
+        english = "This reading is older than the latest confirmed reading. The newer baseline was kept."
+        expected = {
+            "en-US": english,
+            "en-GB": english,
+            "zh-HK": "此讀數早於最新已確認讀數。已保留較新的基準。",
+            "zh-TW": "此讀數早於最新已確認讀數。已保留較新的基準。",
+            "zh-CN": "此读数早于最新已确认读数。已保留较新的基准。",
+        }
+        for code, translated in expected.items():
+            with self.subTest(code=code):
+                self.assertEqual(language.text(english, code), translated)
+
     def test_local_model_diagnostics_are_registered_and_fixed_for_all_languages(self):
         from shadowplayer_worker.app.locale_models import MESSAGES as model_messages
         from shadowplayer_worker.providers.ollama_local import (

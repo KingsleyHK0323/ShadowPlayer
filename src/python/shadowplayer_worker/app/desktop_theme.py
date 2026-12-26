@@ -21,6 +21,7 @@ COLORS = MappingProxyType({
     "disabled": "#829198",
     "accent": "#93F1F7",
     "accent_active": "#B6F8FB",
+    "accent_pressed": "#67CDD5",
     "accent_ink": "#10272B",
     "focus": "#93F1F7",
     "selection": "#315778",
@@ -130,16 +131,14 @@ def apply_desktop_theme(root, locale="en"):
               foreground=[("disabled", c["disabled"])],
               bordercolor=[("focus", c["focus"])],
               lightcolor=[("focus", c["focus"])], darkcolor=[("focus", c["focus"])])
+    border_states = [("disabled", c["border"]), ("focus", c["text"])]
     for name, base, active, pressed, ink in (
-        ("Primary.TButton", "accent", "accent_active", "accent_active", "accent_ink"),
-        ("Accent.TButton", "accent", "accent_active", "accent_active", "accent_ink"),
+        ("Primary.TButton", "accent", "accent_active", "accent_pressed", "accent_ink"),
+        ("Accent.TButton", "accent", "accent_active", "accent_pressed", "accent_ink"),
         ("Sensitive.TButton", "danger", "danger_active", "danger_pressed", "danger_ink"),
     ):
         style.configure(name, background=c[base], foreground=c[ink],
                         bordercolor=c[base], focuscolor=c[ink], font=section)
-        border_states = [("focus", c["text"])]
-        if name == "Sensitive.TButton":
-            border_states.insert(0, ("disabled", c["border"]))
         style.map(name, background=[("disabled", c["panel"]), ("pressed", c[pressed]),
                                     ("active", c[active])],
                   foreground=[("disabled", c["disabled"]), ("!disabled", c[ink])],
@@ -199,3 +198,4 @@ def apply_desktop_theme(root, locale="en"):
 
 # OpenAI-Codex_VS-Designer01
 # OpenAI-Codex_SourceCode05
+# OpenAI-Codex_SourceCode04

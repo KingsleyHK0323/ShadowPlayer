@@ -98,12 +98,7 @@ MESSAGES: dict[str, tuple[str, str, str, str]] = {
         "數字讀值已確認，可用於本機比較。",
         "数字读数已确认，可用于本地比较。",
     ),
-    "This reading is older than the latest confirmed reading. The newer baseline was kept.": (
-        "This reading is older than the latest confirmed reading. The newer baseline was kept.",
-        "此讀值比最近確認的讀值早，已保留較新的基準。",
-        "此讀值比最近確認的讀值早，已保留較新的基準。",
-        "此读数比最近确认的读数早，已保留较新的基准。",
-    ),
+    # The stale numeric reading message is defined in locale_feedback. OpenAI-Codex_SourceCode05.
     "The numeric comparison could not be updated.": (
         "The numeric comparison could not be updated.",
         "無法更新數字比較。",

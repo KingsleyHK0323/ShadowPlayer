@@ -338,11 +338,17 @@ def _contains_remote_marker(value) -> bool:
     return False
 
 
-def _is_cloud_name(name: str) -> bool:
-    folded = name.casefold()
-    tags = folded.split(":")[1:]
-    return folded == "cloud" or folded.endswith("-cloud") or any(
-        tag == "cloud" or tag.endswith("-cloud") for tag in tags
+def has_cloud_model_marker(name: str, *, include_bare_alias: bool = True) -> bool:
+    """Identify explicit cloud markers and, for requests, the bare cloud alias."""
+    if not isinstance(name, str):
+        return False
+    folded = name.strip().casefold()
+    model, _, tag = folded.rsplit("/", 1)[-1].partition(":")
+    return (
+        (include_bare_alias and folded == "cloud")
+        or folded == "cloud:latest"
+        or folded.endswith((":cloud", "-cloud"))
+        or (tag == "latest" and model.endswith("-cloud"))
     )
 
 
@@ -369,7 +375,7 @@ def _valid_model_reference(name: str) -> bool:
 
 def is_local_model_reference(name: str) -> bool:
     """Apply the same bounded name and cloud exclusions used by discovery."""
-    return _valid_model_reference(name) and not _is_cloud_name(name)
+    return _valid_model_reference(name) and not has_cloud_model_marker(name)
 
 
 def _model_identity(row) -> LocalModelIdentity:
@@ -557,8 +563,10 @@ __all__ = (
     "MAX_METADATA_BYTES", "MAX_SHOW_BYTES", "MAX_TIMEOUT_SECONDS", "MAX_MODEL_COUNT",
     "LocalModelIdentity", "LocalModelList", "OllamaLocalClient",
     "OllamaLocalDiagnosticReason", "OllamaLocalError", "OllamaLocalErrorCode",
-    "VerifiedLocalModel", "is_local_model_reference", "validate_local_endpoint",
+    "VerifiedLocalModel", "has_cloud_model_marker", "is_local_model_reference",
+    "validate_local_endpoint",
 )
 
 # OpenAI-Codex_Source_Code_04
 # Signature: OpenAI-Codex_AppReady49_SC01
+# Signature: OpenAI-Codex_SourceCode03

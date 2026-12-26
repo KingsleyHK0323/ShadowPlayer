@@ -586,6 +586,7 @@ jobs:
           # OpenAI-Codex_GitHubREPOManager01
           emit_probe_failure() {
             local file="$work/test.stderr" size markers record code
+            local exception_code='^PROBE_(IMPORT|NAME|ATTR|TYPE|VALUE|KEY|INDEX|OS|TCL|X11|ASSERT|OTHER)_L(0|[1-9][0-9]{0,3})$'
             [[ -f "$file" && ! -L "$file" ]] || return 1
             size="$(stat -c '%s' -- "$file")" || return 1
             [[ "$size" =~ ^[0-9]+$ && "$size" -le 16384 ]] || return 1
@@ -593,7 +594,8 @@ jobs:
             [[ "$markers" == 1 ]] || return 1
             record="$(LC_ALL=C /usr/bin/grep -axE 'LINUX_XWAYLAND_UI_FAILED code=[A-Z0-9_]+' -- "$file")" || return 1
             code="${record#LINUX_XWAYLAND_UI_FAILED code=}"
-            # Keep in sync with the fixed failure codes in verify_linux_xwayland.py.
+            cmp -s -- "$file" <(printf '%s\n' "$record") || return 1
+            # Keep the fixed codes and bounded exception format in sync with verify_linux_xwayland.py.
             case "$code" in
               CALLBACK_SEQUENCE|CONTROL_CAPTION|CONTROL_FOCUS|CONTROL_NOT_AVAILABLE|\
               CONTROL_OUTSIDE_VIEWPORT|CONTROL_OWNERSHIP|CONTROL_TEXT_CLIPPED|DISPLAY_IDENTITY|\
@@ -607,10 +609,10 @@ jobs:
               UNEXPECTED_ARGUMENT|UNEXPECTED_PROFILE_CALLBACK|VENV_IDENTITY|WAYLAND_SOCKET|\
               WORKSPACE_IDENTITY|XWAYLAND_VIEW_GEOMETRY|XWAYLAND_VIEW_IDENTITY|\
               XWAYLAND_VIEW_NOT_ACTIVE|XWAYLAND_VIEW_OUTPUT|XWAYLAND_VIEW_PID)
-                printf 'LINUX_XWAYLAND_UI_FAILED code=%s\n' "$code"
                 ;;
-              *) return 1 ;;
+              *) [[ "$code" =~ $exception_code ]] || return 1 ;;
             esac
+            printf 'LINUX_XWAYLAND_UI_FAILED code=%s\n' "$code"
           }
 
           if [[ "$session_status" == 124 || "$session_status" == 137 ]]; then

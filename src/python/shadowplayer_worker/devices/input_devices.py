@@ -1,5 +1,6 @@
 """Canvas-scoped input adapters for Signal Catch. OpenAI-Codex_beta_teach_inputs."""
 # OpenAI-Codex_Source_Code_03
+# OpenAI-Codex_SourceCode02
 
 from __future__ import annotations
 
@@ -39,7 +40,11 @@ SUPPORTED_SOURCES = (
 JOYSTICK_AXES = ("X", "Y", "Z", "R", "U", "V")
 MAX_WINMM_SLOTS = 16
 POV_CENTERED = 0xFFFF
+_WINMM_EXTRA_AXIS_FLAGS = (0x0001, 0x0002, 0x0004, 0x0008)  # JOYCAPS_HASZ/HASR/HASU/HASV
+_WINMM_POV_FLAG = 0x0010  # JOYCAPS_HASPOV
 _TEACH_POINTER_RELEASE_MAX_AGE = 0.1
+_MAX_POINTER_CANCEL_BATCH = 512
+_TYPED_POINTER_CANCEL_SOURCES = frozenset(("touch", "pen"))
 
 WM_POINTERUPDATE = 0x0245
 WM_POINTERDOWN = 0x0246
@@ -435,7 +440,7 @@ def map_joystick_reading(binding: JoystickBinding, reading: JoystickReading) -> 
 
 
 class WinMMJoystickApi:
-    """Lazy standard-library WinMM access. No names or hardware IDs are queried."""
+    """Lazy WinMM access retaining only control capabilities for selected slots."""
 
     def __init__(self):
         if sys.platform != "win32":
@@ -453,31 +458,101 @@ class WinMMJoystickApi:
                 ("dwReserved2", ctypes.c_uint32),
             ]
 
+        class JoyCapsW(ctypes.Structure):
+            _fields_ = [
+                # JOYCAPSW starts with two WORDs and 32 UTF-16 units. Do not read them.
+                ("_unused_identity", ctypes.c_uint16 * 34),
+                ("wXmin", ctypes.c_uint), ("wXmax", ctypes.c_uint),
+                ("wYmin", ctypes.c_uint), ("wYmax", ctypes.c_uint),
+                ("wZmin", ctypes.c_uint), ("wZmax", ctypes.c_uint),
+                ("wNumButtons", ctypes.c_uint),
+                ("_unused_period_min", ctypes.c_uint), ("_unused_period_max", ctypes.c_uint),
+                ("wRmin", ctypes.c_uint), ("wRmax", ctypes.c_uint),
+                ("wUmin", ctypes.c_uint), ("wUmax", ctypes.c_uint),
+                ("wVmin", ctypes.c_uint), ("wVmax", ctypes.c_uint),
+                ("wCaps", ctypes.c_uint), ("wMaxAxes", ctypes.c_uint),
+                ("wNumAxes", ctypes.c_uint), ("wMaxButtons", ctypes.c_uint),
+                ("_unused_names", ctypes.c_uint16 * (32 + 260)),
+            ]
+
         self._ctypes = ctypes
         self._info_type = JoyInfoEx
+        self._caps_type = JoyCapsW
         self._library = ctypes.WinDLL("winmm", use_last_error=True)
         self._library.joyGetNumDevs.restype = ctypes.c_uint
         self._library.joyGetNumDevs.argtypes = []
         self._library.joyGetPosEx.restype = ctypes.c_uint
         self._library.joyGetPosEx.argtypes = [ctypes.c_uint, ctypes.POINTER(JoyInfoEx)]
+        self._library.joyGetDevCapsW.restype = ctypes.c_uint
+        self._library.joyGetDevCapsW.argtypes = [
+            ctypes.c_size_t, ctypes.POINTER(JoyCapsW), ctypes.c_uint,
+        ]
 
     def joy_get_num_devs(self) -> int:
         return int(self._library.joyGetNumDevs())
 
+    def _read_capabilities(self, slot):
+        caps = self._caps_type()
+        if self._library.joyGetDevCapsW(
+            slot, self._ctypes.byref(caps), self._ctypes.sizeof(caps),
+        ) != 0:
+            return None
+        if not (0 <= caps.wNumAxes <= caps.wMaxAxes <= len(JOYSTICK_AXES)
+                and 0 <= caps.wNumButtons <= caps.wMaxButtons <= 32):
+            return None
+
+        ranges = (
+            (caps.wXmin, caps.wXmax), (caps.wYmin, caps.wYmax), (caps.wZmin, caps.wZmax),
+            (caps.wRmin, caps.wRmax), (caps.wUmin, caps.wUmax), (caps.wVmin, caps.wVmax),
+        )
+        valid_ranges = tuple(0 <= minimum < maximum <= 65535 for minimum, maximum in ranges)
+        extra = tuple(bool(caps.wCaps & flag) for flag in _WINMM_EXTRA_AXIS_FLAGS)
+        standard_axes = caps.wNumAxes - sum(extra)
+        standard_ranges = valid_ranges[:2]
+        if (not 0 <= standard_axes <= sum(standard_ranges)
+                or any(present and not valid for present, valid in zip(extra, valid_ranges[2:], strict=True))):
+            return None
+
+        # X and Y have no dedicated flags. A single standard axis with two
+        # plausible ranges cannot prove which of those controls is available.
+        standard = standard_ranges if standard_axes == sum(standard_ranges) else (False, False)
+        axis_ranges = tuple(
+            limits if present else None
+            for limits, present in zip(ranges, (*standard, *extra), strict=True)
+        )
+        return axis_ranges, caps.wNumButtons, bool(caps.wCaps & _WINMM_POV_FLAG)
+
     def joy_get_pos_ex(self, slot: int) -> JoystickReading | None:
+        if type(slot) is not int or not 0 <= slot < MAX_WINMM_SLOTS:
+            return None
+        capabilities = self._read_capabilities(slot)
+        if capabilities is None:
+            return None
+
         info = self._info_type()
-        info.dwSize = self._ctypes.sizeof(self._info_type)
+        info.dwSize = self._ctypes.sizeof(info)
         info.dwFlags = 0x000000FF  # JOY_RETURNALL
         result = self._library.joyGetPosEx(slot, self._ctypes.byref(info))
-        if result != 0:  # JOYERR_NOERROR
+        # Poll both sides of the reading so a hot-plug change cannot grant old controls.
+        if result != 0 or self._read_capabilities(slot) != capabilities:
             return None
-        pov = int(info.dwPOV)
-        if pov > 0xFFFF:
+
+        axis_ranges, button_count, pov_available = capabilities
+        raw_axes = (info.dwXpos, info.dwYpos, info.dwZpos, info.dwRpos, info.dwUpos, info.dwVpos)
+        if any(limits is not None and not limits[0] <= value <= limits[1]
+               for value, limits in zip(raw_axes, axis_ranges, strict=True)):
+            return None
+        pov = info.dwPOV if pov_available else POV_CENTERED
+        if pov == 0xFFFFFFFF:  # A sign-extended centered value from a legacy driver.
             pov = POV_CENTERED
+        if not (0 <= pov < 36000 or pov == POV_CENTERED):
+            return None
         return JoystickReading(
-            (int(info.dwXpos), int(info.dwYpos), int(info.dwZpos),
-             int(info.dwRpos), int(info.dwUpos), int(info.dwVpos)),
-            int(info.dwButtons), pov,
+            tuple(value if limits is not None else 0 for value, limits in zip(raw_axes, axis_ranges, strict=True)),
+            info.dwButtons & ((1 << button_count) - 1), pov,
+            axis_available=tuple(limits is not None for limits in axis_ranges),
+            observed_buttons=frozenset(range(button_count)),
+            pov_available=pov_available,
         )
 
 
@@ -629,18 +704,35 @@ class NativePointerEvent:
     pressure: float | None = None
 
 
+@dataclass(frozen=True)
+class _Win32PointerCancellation:
+    """One all-contact withdrawal assembled from the Win32 router's active IDs."""
+
+    contacts: tuple[tuple[str, int], ...]
+
+
 class PointerMessageRouter:
     """Translate injected WM_POINTER messages without requiring a real window."""
 
-    def __init__(self, api, on_event):
+    def __init__(self, api, on_event, *, _batch_cancellations=False):
         self.api = api
         self.on_event = on_event
+        self._batch_cancellations = _batch_cancellations
         self._active: dict[int, str] = {}
 
     def clear(self):
-        for pointer_id, source in tuple(self._active.items()):
-            self.on_event(PointerInput(source, pointer_id, 0.0, 0.0, False, phase="cancel"))
+        contacts = tuple((source, pointer_id) for pointer_id, source in self._active.items())
         self._active.clear()
+        if self._batch_cancellations and len(contacts) > 1:
+            self.on_event(_Win32PointerCancellation(contacts))
+            return
+        for source, pointer_id in contacts:
+            self.on_event(PointerInput(source, pointer_id, 0.0, 0.0, False, phase="cancel"))
+
+    def _cancel_pointer(self, pointer_id):
+        source = self._active.pop(pointer_id, None)
+        if source is not None:
+            self.on_event(PointerInput(source, pointer_id, 0.0, 0.0, False, phase="cancel"))
 
     def process(self, message, wparam, *, focused: bool, enabled_sources):
         selected = validate_sources(enabled_sources)
@@ -655,6 +747,8 @@ class PointerMessageRouter:
         if message not in (WM_POINTERDOWN, WM_POINTERUPDATE, WM_POINTERUP, WM_POINTERLEAVE):
             return False
         pointer_id = int(wparam) & 0xFFFF
+        if pointer_id == 0:  # The application reserves zero for legacy mouse motion.
+            return False
         prior_source = self._active.get(pointer_id)
         if message in (WM_POINTERUP, WM_POINTERLEAVE):
             if prior_source is None:
@@ -664,25 +758,24 @@ class PointerMessageRouter:
                                        False, phase="up" if message == WM_POINTERUP else "leave"))
             return True
         event = self.api.read_pointer(pointer_id)
-        if event is None or not isinstance(event, NativePointerEvent):
+        if (not isinstance(event, NativePointerEvent)
+                or type(event.pointer_id) is not int or event.pointer_id != pointer_id
+                or type(event.source) is not str
+                or _POINTER_SOURCE_NAMES.get(event.source) not in pointer_sources
+                or (prior_source is not None and event.source != prior_source)
+                or event.contact is not True):
+            # A missing, replaced or non-contact read cannot establish a normal release.
+            self._cancel_pointer(pointer_id)
             return False
-        source_option = _POINTER_SOURCE_NAMES.get(event.source)
-        if source_option not in pointer_sources:
-            if prior_source is not None:
-                self._active.pop(pointer_id, None)
-                self.on_event(PointerInput(prior_source, pointer_id, 0.0, 0.0,
-                                           False, phase="cancel"))
-            return False
-        if not event.contact:
-            if prior_source is not None:
-                self._active.pop(pointer_id, None)
-                self.on_event(PointerInput(prior_source, pointer_id, 0.0, 0.0,
-                                           False, phase="up"))
+        try:
+            sample = PointerInput(event.source, pointer_id, event.x, event.y,
+                                  event.contact, event.pressure,
+                                  phase="down" if message == WM_POINTERDOWN else "update")
+        except ValueError:
+            self._cancel_pointer(pointer_id)
             return False
         self._active[pointer_id] = event.source
-        self.on_event(PointerInput(event.source, pointer_id, event.x, event.y,
-                                   event.contact, event.pressure,
-                                   phase="down" if message == WM_POINTERDOWN else "update"))
+        self.on_event(sample)
         return True
 
 
@@ -757,7 +850,8 @@ class _NativeWin32PointerApiBase:
                 or not self._user32.GetPointerInfo(pointer_id, ctypes.byref(info))):
             return None
         kind = WIN32_POINTER_TYPES.get(pointer_type.value)
-        if kind is None:
+        if (kind is None or info.pointerId != pointer_id or info.pointerType != pointer_type.value
+                or info.pointerFlags & 0x00008000):  # POINTER_FLAG_CANCELED
             return None
         point = self._point_type(info.ptPixelLocation.x, info.ptPixelLocation.y)
         target = hwnd if hwnd is not None else info.hwndTarget
@@ -817,7 +911,7 @@ class Win32CanvasPointerBridge:
         self._router = PointerMessageRouter(
             type("CanvasPointerReader", (), {
                 "read_pointer": lambda _self, pointer_id: api.read_pointer(pointer_id, hwnd),
-            })(), self.on_event,
+            })(), self.on_event, _batch_cancellations=True,
         )
         if not hasattr(api, "install_canvas_subclass"):
             raise RuntimeError("Win32 pointer subclass API is unavailable")
@@ -1078,14 +1172,58 @@ class InputDeviceSession:
             self.enabled_sources, self.unavailable_sources,
         )
 
-    def receive_pointer(self, event: PointerInput):
-        if _POINTER_SOURCE_NAMES[event.source] not in self.enabled_sources or not self.active:
+    def _cancel_pointer_contacts(self, contacts: tuple[tuple[str, int], ...]):
+        removed = False
+        for source, pointer_id in contacts:
+            source_name = _POINTER_SOURCE_NAMES[source]
+            if source_name not in self.enabled_sources:
+                continue
+            # Cancellation invalidates pending evidence for this source only.
+            release = self._teach_pointer_release
+            if release is not None and release[0] == source_name:
+                self._teach_pointer_release = None
+            if self.pointers._pointers.pop((source, pointer_id), None) is not None:
+                removed = True
+        if removed:
+            self._refresh_pointer_snapshot(time.monotonic())
+
+    def receive_pointer(self, event: PointerInput | tuple[PointerInput, ...] | _Win32PointerCancellation):
+        """Apply one pointer event or a withdrawal of multiple contacts in one snapshot."""
+        if not self.active:
+            return
+        if type(event) is _Win32PointerCancellation:
+            self._cancel_pointer_contacts(event.contacts)
+            return
+        if type(event) is tuple:
+            if not 2 <= len(event) <= _MAX_POINTER_CANCEL_BATCH:
+                return
+            keys = set()
+            for cancellation in event:
+                if (type(cancellation) is not PointerInput
+                        or type(cancellation.phase) is not str or cancellation.phase != "cancel"
+                        or cancellation.contact is not False
+                        or type(cancellation.source) is not str
+                        or cancellation.source not in _TYPED_POINTER_CANCEL_SOURCES
+                        or type(cancellation.pointer_id) is not int or cancellation.pointer_id < 0):
+                    return
+                key = (cancellation.source, cancellation.pointer_id)
+                if key in keys:
+                    return
+                keys.add(key)
+            self._cancel_pointer_contacts(tuple(keys))
+            return
+
+        if not isinstance(event, PointerInput):
             return
         source_name = _POINTER_SOURCE_NAMES[event.source]
+        if source_name not in self.enabled_sources:
+            return
+        if event.phase == "cancel":
+            self._cancel_pointer_contacts(((event.source, event.pointer_id),))
+            return
+
         previous_pointer = self.pointers._pointers.get((event.source, event.pointer_id))
-        had_matching_contact = bool(
-            previous_pointer is not None and previous_pointer.contact
-        )
+        had_matching_contact = bool(previous_pointer is not None and previous_pointer.contact)
         self._teach_pointer_release = None
         if event.source != "mouse":
             # Do not count a legacy mouse event promoted from the same native pointer twice.

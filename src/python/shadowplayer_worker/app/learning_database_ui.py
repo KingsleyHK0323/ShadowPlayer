@@ -6,7 +6,8 @@ from pathlib import Path
 
 from shadowplayer_worker.app import display_language as language
 from shadowplayer_worker.app.learning_workspace_ui import (
-    _bind_workspace_focus, _confirm_final_removal, _fit_label, _workspace_label, _wrap_controls,
+    _bind_workspace_focus, _confirm_final_removal, _fit_label, _workspace_dialog_text,
+    _workspace_error_text, _workspace_label, _wrap_controls,
 )
 
 # OpenAI-Codex_SourceCode04
@@ -226,7 +227,9 @@ class LearningDatabaseEditor:
             self.owner._register_current_root(self.root)
             fresh = store.open_database(self.root, self.path)
         except (OSError, ValueError) as error:
-            self.status_var.set(f"Reload failed; the current view remains open. {error}")
+            self.status_var.set(language.text("Reload failed; the current view remains open. {0}").format(
+                _workspace_error_text(str(error)),
+            ))
             return False
         changed = fresh.snapshot != self.document.snapshot
         self.document = fresh
@@ -428,37 +431,44 @@ class LearningDatabaseEditor:
             try:
                 value = store._parse_json(raw_payload)
                 store._canonical_json(value)
-            except (TypeError, ValueError):
-                show_status("Enter valid JSON data within the database size limit. Your draft is still open.")
+            except (TypeError, ValueError) as error:
+                if str(error) == "JSON nesting is too deep":
+                    show_status("JSON data exceeds the 64-level nesting limit. Your draft is still open.")
+                elif str(error) == "A record payload exceeds the database size limit":
+                    show_status("JSON data exceeds the 4 MiB database limit. Your draft is still open.")
+                else:
+                    show_status("Enter valid JSON data within the database size limit. Your draft is still open.")
                 return
             if not check_current():
                 return
             try:
+                game = self.owner._root_display_label(self.root)
+                database = self.path.relative_to(self.root).as_posix()
                 if row is None:
-                    preview = (
-                        f"Game: {self.owner._root_display_label(self.root)}\n"
-                        f"Database: {self.path.relative_to(self.root).as_posix()}\n"
-                        f"Fields changed: Label, Type / category, Data (JSON)."
+                    preview = _workspace_dialog_text(
+                        "Game: {0}\nDatabase: {1}\nFields changed: Label, Type / category, Data (JSON).\n\nOnly this selected game database will change.",
+                        game, database,
                     )
                 else:
                     changed_fields = []
                     if raw_label.strip() != row.label:
-                        changed_fields.append("Label")
+                        changed_fields.append(language.text("Label"))
                     if raw_kind.strip() != row.kind:
-                        changed_fields.append("Type / category")
+                        changed_fields.append(language.text("Type / category"))
                     if value != store._parse_json(row.payload):
-                        changed_fields.append("Data (JSON)")
-                    preview = (
-                        f"Game: {self.owner._root_display_label(self.root)}\n"
-                        f"Database: {self.path.relative_to(self.root).as_posix()}\n"
-                        f"Row ID: {row.id}\n"
-                        f"Fields changed: {', '.join(changed_fields) if changed_fields else 'none'}"
+                        changed_fields.append(language.text("Data (JSON)"))
+                    separator = "、" if language.current().startswith("zh-") else ", "
+                    fields_summary = (
+                        language.text("Fields changed: {0}").format(separator.join(changed_fields))
+                        if changed_fields else language.text("Fields changed: none")
+                    )
+                    preview = _workspace_dialog_text(
+                        "Game: {0}\nDatabase: {1}\nRow ID: {2}\n{3}\n\nOnly this selected game database will change.",
+                        game, database, row.id, fields_summary,
                     )
                 try:
                     confirmed = self._ask_confirmation(
-                        "Confirm database change",
-                        preview + "\n\nOnly this selected game database will change.",
-                        parent=dialog,
+                        "Confirm database change", preview, parent=dialog,
                     )
                 except _ConfirmationFailed:
                     show_status("Row change confirmation failed. Your draft is still open.")
@@ -529,7 +539,7 @@ class LearningDatabaseEditor:
             row = self._selection()
             self._row_form(row)
         except (OSError, ValueError, TypeError) as error:
-            self.status_var.set(str(error))
+            self.status_var.set(_workspace_error_text(str(error)))
 
     def delete_row(self):
         try:
@@ -541,9 +551,14 @@ class LearningDatabaseEditor:
             try:
                 confirmed = self._ask_confirmation(
                     "Confirm row removal",
-                    f"Game: {self.owner._root_display_label(self.root)}\n"
-                    f"Database: {self.path.relative_to(self.root).as_posix()}\n"
-                    f"Remove row ID {row.id} ({row.label})? The previous database bytes remain recoverable.",
+                    _workspace_dialog_text(
+                        "Game: {0}\nDatabase: {1}\n{2}",
+                        self.owner._root_display_label(self.root),
+                        self.path.relative_to(self.root).as_posix(),
+                        language.text("Remove row ID {0} ({1})? The previous database bytes remain recoverable.").format(
+                            row.id, row.label,
+                        ),
+                    ),
                     default="no",
                 )
             except _ConfirmationFailed:
@@ -561,7 +576,9 @@ class LearningDatabaseEditor:
             updated = store.delete_record(previous, row.id)
             self._record_row_step("database_row_delete", previous, updated, row, None)
         except (OSError, ValueError, TypeError) as error:
-            self.status_var.set(f"Row removal failed; no Step was added. {error}")
+            self.status_var.set(language.text("Row removal failed; no Step was added. {0}").format(
+                _workspace_error_text(str(error)),
+            ))
 
     def _preview_import_count(self, path):
         source = workspace.open_document(self.root, path)
@@ -595,9 +612,11 @@ class LearningDatabaseEditor:
             try:
                 confirmed = self._ask_confirmation(
                     "Confirm database import",
-                    f"Preview: add {count:,} row(s) from {source.path.relative_to(self.root).as_posix()}\n"
-                    f"into {self.path.relative_to(self.root).as_posix()}. The source stays unchanged; "
-                    "this is one operation and one Step.",
+                    _workspace_dialog_text(
+                        "Preview: add {0} row(s) from {1}\ninto {2}. The source stays unchanged; this is one operation and one Step.",
+                        f"{count:,}", source.path.relative_to(self.root).as_posix(),
+                        self.path.relative_to(self.root).as_posix(),
+                    ),
                 )
             except _ConfirmationFailed:
                 self.status_var.set("Import confirmation failed; the source, database, and Steps were unchanged.")
@@ -629,7 +648,9 @@ class LearningDatabaseEditor:
             )
             self._record_database_step("database_import_json", previous, updated, count=count)
         except (OSError, ValueError, TypeError, UnicodeError) as error:
-            self.status_var.set(f"Import failed; the source and database were preserved. {error}")
+            self.status_var.set(language.text("Import failed; the source and database were preserved. {0}").format(
+                _workspace_error_text(str(error)),
+            ))
 
     def export_jsonl(self):
         if not self.document.rows:
@@ -655,9 +676,11 @@ class LearningDatabaseEditor:
             try:
                 confirmed = self._ask_confirmation(
                     "Confirm database export",
-                    f"Export {len(self.document.rows):,} row(s) from {self.path.relative_to(self.root).as_posix()}\n"
-                    f"Game: {self.owner._root_display_label(self.root)}\n"
-                    f"to this exact external destination?\n{destination}\n\nExisting files are never overwritten.",
+                    _workspace_dialog_text(
+                        "Export {0} row(s) from {1}\nGame: {2}\nto this exact external destination?\n{3}\n\nExisting files are never overwritten.",
+                        f"{len(self.document.rows):,}", self.path.relative_to(self.root).as_posix(),
+                        self.owner._root_display_label(self.root), destination,
+                    ),
                 )
             except _ConfirmationFailed:
                 self.status_var.set("Export confirmation failed; no file or Step was created.")
@@ -682,7 +705,9 @@ class LearningDatabaseEditor:
                 "Database exported as an external JSONL copy. The selected game data was unchanged."
             )
         except (OSError, ValueError, TypeError) as error:
-            self.status_var.set(f"Export failed; the database and existing files were preserved. {error}")
+            self.status_var.set(language.text("Export failed; the database and existing files were preserved. {0}").format(
+                _workspace_error_text(str(error)),
+            ))
 
     def close(self):
         if not self.request_close_row_form():

@@ -1,5 +1,6 @@
 """Headless checks for ttk theme states. OpenAI-Codex_SourceCode05."""
 
+from itertools import product
 from pathlib import Path
 import sys
 import unittest
@@ -87,6 +88,33 @@ class DesktopThemeStateTests(unittest.TestCase):
         for option in ("bordercolor", "lightcolor", "darkcolor"):
             self.assertEqual(self.style.lookup(name, option, states), color, option)
 
+    def test_primary_and_accent_button_state_matrix(self):
+        color_names = ("accent", "accent_active", "accent_pressed")
+        self.assertEqual(len({self.colors[color] for color in color_names}), len(color_names))
+        for name in ("Primary.TButton", "Accent.TButton"):
+            for disabled, focused, active, pressed in product((False, True), repeat=4):
+                states = tuple(state for state, enabled in (
+                    ("disabled", disabled), ("focus", focused), ("active", active), ("pressed", pressed),
+                ) if enabled)
+                with self.subTest(style=name, states=states):
+                    fill = self.style.lookup(name, "background", states)
+                    ink = self.style.lookup(name, "foreground", states)
+                    focus_ink = self.style.lookup(name, "focuscolor", states)
+                    if disabled:
+                        fill_name = "panel"
+                        ink_name = "disabled"
+                        self.assert_border(name, states, self.colors["border"])
+                    else:
+                        fill_name = "accent_pressed" if pressed else "accent_active" if active else "accent"
+                        ink_name = "accent_ink"
+                        if focused:
+                            self.assert_border(name, states, self.colors["text"])
+                            self.assertGreaterEqual(_contrast(focus_ink, fill), 3.0)
+                    self.assertEqual(fill, self.colors[fill_name])
+                    self.assertEqual(ink, self.colors[ink_name])
+                    self.assertEqual(focus_ink, self.colors[ink_name])
+                    self.assertGreaterEqual(_contrast(ink, fill), 4.5)
+
     def test_selected_navigation_hover_press_focus_and_disabled_precedence(self):
         name = "SelectedNav.TButton"
         cases = (
@@ -155,3 +183,6 @@ class DesktopThemeStateTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# OpenAI-Codex_SourceCode04

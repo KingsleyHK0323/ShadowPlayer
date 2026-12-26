@@ -270,6 +270,103 @@ def check_home_steps(root, labels, step_labels=HOME_STEPS):
         root.update()
     if str(_navigation_pages(root, labels)["home"].cget("style")) != SELECTED_STYLE:
         raise ShellCheckFailure("SHELL_NAVIGATION", "HOME_NOT_RESTORED", root)
+    _check_empty_state_actions(root, labels)
+
+
+# OpenAI-Codex_SourceCode01
+def _focus_empty_state_action(root, name, label):
+    matches = [item for item in widgets(root) if item.winfo_name() == name]
+    if len(matches) != 1:
+        raise ShellCheckFailure("SHELL_EMPTY_STATE", "ACTION_NOT_UNIQUE", root, target=name)
+    control = matches[0]
+    if (control.winfo_class() != "TButton" or control.winfo_toplevel() is not root
+            or not _caption_matches(displayed_text(control), _shell_caption(label))
+            or control.winfo_viewable() != 1 or control.instate(("disabled",))):
+        raise ShellCheckFailure("SHELL_EMPTY_STATE", "ACTION_NOT_AVAILABLE", root, target=name)
+    try:
+        _tab_traversal(root, stop_at=control)
+    except AssertionError:
+        raise ShellCheckFailure("SHELL_EMPTY_STATE", "ACTION_NOT_REACHED_BY_TAB", root, target=name) from None
+    if root.focus_get() is not control:
+        raise ShellCheckFailure("SHELL_EMPTY_STATE", "ACTION_FOCUS_MISMATCH", root, target=name)
+
+    # Observe the application's focus scrolling. Do not reposition the page in this check.
+    ancestor = control.master
+    while ancestor is not None:
+        inset = _canvas_inset(ancestor) if ancestor.winfo_class() == "Canvas" else 0
+        if not _inside(control, ancestor, inset=inset):
+            raise ShellCheckFailure(
+                "SHELL_EMPTY_STATE", "ACTION_CLIPPED", root, target=name,
+                geometry=(*_relative_bounds(control, ancestor), inset),
+            )
+        if ancestor is root:
+            break
+        ancestor = ancestor.master
+    return control
+
+
+def _check_empty_state_actions(root, labels):
+    """Use the shared startup route while there is no capture scope or demonstration."""
+    from shadowplayer_worker.app import display_language, monitor_ui
+    from shadowplayer_worker.app.training_ui import training_text
+
+    nav = _navigation_pages(root, labels)
+    code = display_language.current()
+
+    def require_page(page, target):
+        if str(_navigation_pages(root, labels)[page].cget("style")) != SELECTED_STYLE:
+            raise ShellCheckFailure("SHELL_EMPTY_STATE", "DESTINATION_NOT_SELECTED", root, target=target)
+
+    def activate(page):
+        open_navigation(root, nav[page])
+        reveal(root, nav[page], target="NAVIGATION")
+        nav[page].invoke()
+        root.update()
+        require_page(page, "NAVIGATION")
+
+    root.focus_force()  # Only the hosted test's own Tk window.
+    activate("ai_assist")
+    monitor_action = _focus_empty_state_action(root, "ai_open_game_monitor", "Open Game Monitor")
+    monitor_action.invoke()
+    root.update()
+    require_page("monitor", "ai_open_game_monitor")
+
+    try:
+        start_preview = button(root, _shell_caption("Start preview"), allow_wrap=True)
+        pause_preview = button(start_preview.master, _shell_caption("Pause"), direct=True, allow_wrap=True)
+        stop_preview = button(
+            start_preview.master, _shell_caption("Stop and revoke"), direct=True, allow_wrap=True,
+        )
+    except AssertionError:
+        raise ShellCheckFailure("SHELL_EMPTY_STATE", "MONITOR_PREVIEW_CONTROLS_NOT_UNIQUE", root) from None
+    if any(control.winfo_viewable() != 1 or not control.instate(("disabled",))
+           for control in (start_preview, pause_preview, stop_preview)):
+        raise ShellCheckFailure("SHELL_EMPTY_STATE", "UNAUTHORIZED_PREVIEW_CONTROL_ENABLED", root)
+    monitor_center = start_preview.master.master
+    preview = [item for item in monitor_center.winfo_children() if item.winfo_class() == "Canvas"]
+    unauthorized_copy = monitor_ui.text("none", code)
+    if (len(preview) != 1 or any(preview[0].type(item) == "image" for item in preview[0].find_all())
+            or not any(item.winfo_class() in ("Label", "TLabel") and item.winfo_viewable() == 1
+                       and displayed_text(item) == unauthorized_copy for item in widgets(monitor_center))):
+        raise ShellCheckFailure("SHELL_EMPTY_STATE", "MONITOR_SCOPE_NOT_EMPTY", root)
+
+    activate("learning_data")
+    _focus_empty_state_action(root, "historical_configure_ai", "Configure AI…")
+    # Start the next Tab walk from the selected page's navigation button.
+    reveal(root, nav["learning_data"], focus=True, target="LEARNING_NAV")
+    teach_action = _focus_empty_state_action(root, "learning_open_teach", "Open Teach")
+    teach_action.invoke()
+    root.update()
+    require_page("teach", "learning_open_teach")
+
+    idle_caption = training_text("Ready to choose a Teach round on the in-app canvas.", code)
+    idle_labels = [item for item in widgets(root) if item.winfo_class() in ("Label", "TLabel")
+                   and item.winfo_viewable() == 1 and displayed_text(item) == idle_caption]
+    if len(idle_labels) != 1:
+        raise ShellCheckFailure("SHELL_EMPTY_STATE", "TEACH_NOT_IDLE", root, target="learning_open_teach")
+    activate("home")
+    if root.focus_get() is not nav["home"]:
+        raise ShellCheckFailure("SHELL_EMPTY_STATE", "HOME_FOCUS_NOT_RESTORED", root)
 
 
 def _resize(root, width, height, *, geometry=None):
