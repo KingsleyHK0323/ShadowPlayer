@@ -119,6 +119,68 @@ async function checkLocaleNarrow(page) {
   }
 }
 
+async function checkOptionalPreviewNavigation(page) {
+  const locales = ["en", "zh-Hant", "zh-Hans", "ja", "ko", "fr", "de", "es", "pt-BR", "it", "ru", "pl", "tr", "ar", "hi", "id", "th", "vi"];
+  for (const width of [320, 390]) {
+    await page.setViewportSize({ width, height: 844 });
+    for (const screen of ["index", "monitor", "teach", "imitate", "ai-assist", "learning-data"]) {
+      await page.goto(appUrl(screen), { waitUntil: "domcontentloaded" });
+      const toggle = page.locator("[data-mobile-nav-toggle]");
+      const menu = page.locator(screen === "index" ? "#home-menu" : screen === "monitor" ? "#monitor-menu" : "#feature-app-menu");
+      for (const locale of locales) {
+        const picker = page.locator("#locale-select");
+        await picker.waitFor({ state: "visible" });
+        await picker.selectOption(locale);
+        await waitForLocale(page, locale);
+        ensure(await picker.isVisible() && await picker.inputValue() === locale, "Locale picker is unavailable or has the wrong selection.");
+        ensure(await menu.locator("#locale-select").count() === 0, "Locale picker must remain outside the collapsed menu.");
+        ensure(await page.locator("html").getAttribute("dir") === (locale === "ar" ? "rtl" : "ltr"), "Unexpected locale direction.");
+        await toggle.waitFor({ state: "visible" });
+        await activateTouch(page, toggle);
+        await page.waitForFunction(() => document.querySelector("[data-mobile-nav-toggle]")?.getAttribute("aria-expanded") === "true");
+        const ai = menu.locator("a:has(> .nav-optional)");
+        const marker = ai.locator(".nav-optional");
+        const expected = await page.evaluate(() => window.shadowPlayerI18n.t("OPTIONAL"));
+        ensure(await marker.isVisible() && (await marker.textContent())?.trim() === expected
+          && (await marker.innerText()).trim(), "Localized optional marker is missing.");
+        const current = menu.locator('[aria-current="page"]');
+        ensure(await current.count() === 1 && new URL(await current.evaluate(el => el.href)).pathname.endsWith("/app-ui/" + screen + ".html"),
+          "Current page indication does not match the preview.");
+        ensure(await ai.getAttribute("aria-current") === (screen === "ai-assist" ? "page" : null),
+          "Optional AI current-page state differs.");
+        ensure(await picker.isVisible(), "Opening the menu hid the locale picker.");
+        const box = await ai.evaluate(el => {
+          const a = el.getBoundingClientRect(), label = el.querySelector("span:not(.nav-optional)").getBoundingClientRect();
+          const marker = el.querySelector(".nav-optional").getBoundingClientRect();
+          return { left: a.left, right: a.right, height: a.height, markerLeft: marker.left, markerRight: marker.right,
+            overlap: Math.min(label.right, marker.right) - Math.max(label.left, marker.left) > 1
+              && Math.min(label.bottom, marker.bottom) - Math.max(label.top, marker.top) > 1 };
+        });
+        ensure(box.left >= -1 && box.right <= width + 1 && box.height >= 44
+          && box.markerLeft >= box.left - 1 && box.markerRight <= box.right + 1 && !box.overlap,
+          "Optional AI navigation is clipped or overlapping.");
+        await checkNoHorizontalOverflow(page, "Optional navigation " + screen + " " + locale);
+        await checkNoBrokenWords(page, "#" + await menu.getAttribute("id"), "Optional navigation " + screen + " " + locale);
+        for (let i = 0; i < 4; i++) await page.keyboard.press("Tab");
+        ensure(await ai.evaluate(el => el === document.activeElement) && await focusVisible(page), "Optional AI link is not visibly keyboard accessible.");
+        await page.keyboard.press("Escape");
+        await page.waitForFunction(() => document.querySelector("[data-mobile-nav-toggle]")?.getAttribute("aria-expanded") === "false");
+        ensure(await toggle.evaluate(el => el === document.activeElement), "Menu did not return keyboard focus.");
+      }
+      await activateTouch(page, toggle);
+      await page.waitForFunction(() => document.querySelector("[data-mobile-nav-toggle]")?.getAttribute("aria-expanded") === "true");
+      // The AI page also links to itself. Wait for the new document even when the URL is unchanged.
+      const [response] = await Promise.all([
+        page.waitForNavigation({ waitUntil: "domcontentloaded", timeout: 15000 }),
+        activateTouch(page, menu.locator("a:has(> .nav-optional)"))
+      ]);
+      ensure(response && response.ok(), "Optional AI navigation did not load a successful document.");
+      await page.waitForURL(url => url.pathname.endsWith("/app-ui/ai-assist.html") && url.searchParams.get("lang") === "vi");
+      await waitForLocale(page, "vi");
+    }
+  }
+}
+
 async function checkPreviewHomeDisclosure(page, locales) {
   for (const width of [320, 390]) {
     await page.setViewportSize({ width, height: 844 });
@@ -625,6 +687,9 @@ async function runEngine(name, browserType, launchOptions) {
       if (name === "chromium") await checkPreviewNoScript(browser);
     });
 
+    await stage(name, "optional-preview-navigation", async () => {
+      await checkOptionalPreviewNavigation(page);
+    });
     await stage(name, "film-chapter-readability", async () => {
       await checkFilmChapterReadability(page);
     });
@@ -689,3 +754,7 @@ await main();
 
 // OpenAI-Codex_Website03UXQA
 // Modified by: OpenAI-Codex_W03
+
+// Modified by: OpenAI-Codex_Optional47
+
+// Modified by: OpenAI-Codex_UXReady02_W03

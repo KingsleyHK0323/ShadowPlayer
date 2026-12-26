@@ -59,7 +59,7 @@ for (const file of appScreens) {
   if (["app-ui/teach.html", "app-ui/imitate.html", "app-ui/ai-assist.html"].includes(file)) {
     assert.match(html, /feature-pages\.js\?v=20261215-qa-1/, `${file} must load the current feature-page behavior.`);
   }
-  assert.match(html, /mobile-nav\.css\?v=ux47-w03/, `${file} must load the current responsive menu layout.`);
+  assert.match(html, /mobile-nav\.css\?v=ux47-w04/, `${file} must load the current responsive menu layout.`);
   assert.match(html, /class="mobile-nav-toggle"[^>]*data-mobile-nav-toggle[^>]*aria-controls="([^"]+)"[^>]*aria-expanded="false"[^>]*aria-label="Menu"/,
     `${file} must provide an accessible collapsed navigation control.`);
   assertNamedLinks(html, file);
@@ -70,6 +70,10 @@ for (const file of appScreens) {
     .map((link) => localPath(file, link.href))
     .filter((target) => target && appTargets.has(target)));
   assert.equal(screenLinks.size, appScreens.length, `${file} must link to all six app screens.`);
+  if (["app-ui/teach.html", "app-ui/imitate.html", "app-ui/ai-assist.html", "app-ui/learning-data.html"].includes(file)) {
+    assert.match(html, /<a class="nav-ai-optional" href="ai-assist\.html"[^>]*aria-label="AI assist, optional"[^>]*><span>AI assist<\/span><span class="nav-optional">OPTIONAL<\/span><\/a>/,
+      file + " must expose the optional AI marker and accessible name.");
+  }
   const menuControl = html.match(/class="mobile-nav-toggle"[^>]*aria-controls="([^"]+)"/);
   assert.ok(menuControl, `${file} is missing its mobile menu control.`);
   const panelTag = new RegExp(`<[^>]+id="${menuControl[1]}"[^>]*>`, "i").exec(html)?.[0] || "";
@@ -195,12 +199,21 @@ assert.ok(/min-height:\s*56px/.test(mobileCss), "The responsive app header keeps
 assert.ok(/min-height:\s*44px/.test(mobileCss), "Responsive locales and touch controls keep 44px targets.");
 assert.ok(/@media\s*\(orientation:\s*landscape\)[\s\S]*?max-height:\s*480px/.test(mobileCss), "Short landscape screens receive a compact layout.");
 for (const code of localeCodes) {
-  const href = localizedInternalHref("app-ui/monitor.html?tab=scene#view", {
+  const href = localizedInternalHref("monitor.html?tab=scene#view", {
     base: localeBase,
     root: localeRoot,
     locale: code,
   });
+  const rootHref = localizedInternalHref("app-ui/monitor.html?tab=scene#view", {
+    base: localeRoot, root: localeRoot, locale: code,
+  });
+  assert.ok(href, code + " resolves the nested page link.");
+  assert.equal(href, rootHref, code + " resolves root and nested links to the same page.");
+  assert.equal(localizedInternalHref("app-ui/monitor.html?tab=scene#view", {
+    base: localeBase, root: localeRoot, locale: code,
+  }), null, code + " rejects a duplicated app-ui path.");
   const url = new URL(href, localeRoot);
+  assert.equal(url.pathname, "/ShadowPlayer/app-ui/monitor.html", code + " keeps the intended page path.");
   if (code === "en") assert.equal(url.searchParams.has("lang"), false, "English uses the default URL without a language query.");
   else assert.equal(url.searchParams.get("lang"), code, `${code} is preserved in cross-page links.`);
   assert.equal(url.searchParams.get("tab"), "scene");
@@ -384,3 +397,11 @@ for (const catalog of catalogs) {
 // Modified by: OpenAI-Codex_GuideSync47
 
 // Modified by: OpenAI-Codex_W02
+
+const mobileNavCss = read("app-ui/mobile-nav.css");
+assert.match(mobileNavCss, /\.feature-app-menu \.nav-ai-optional\s*\{[^}]*flex-wrap:\s*wrap/s);
+assert.match(mobileNavCss, /\.feature-app-menu \.nav-ai-optional \.nav-optional\s*\{[^}]*display:\s*inline-flex/s);
+assert.match(mobileNavCss, /\.feature-app-menu \.nav-ai-optional\s*\{\s*grid-column:\s*1 \/ -1;/);
+// Modified by: OpenAI-Codex_Optional47
+// Modified by: OpenAI-Codex_UXFix02
+// Modified by: OpenAI-Codex_UXReady02

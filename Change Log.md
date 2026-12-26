@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- 2026-12-26 - Keep the Optional AI label and film chapter text readable in compact layouts. Align regression fixtures with localized nested links and the current catalog revision. <!-- OpenAI-Codex_UXReadyW02 -->
+
 - 2026-12-26 - Align cache references for narrow-screen Optional and profile controls and film chapter typography. Document test-order dependencies while retaining all failure reporting and deployment gates. <!-- OpenAI-Codex_W02 -->
 
 - 2026-12-26 - Align guide and homepage status with Windows test downloads, installation records, limited OpenRouter evidence and the current Linux target. Add conditional original-MSI guidance and refresh the 18 locale catalogs. <!-- OpenAI-Codex_GuideSync47 -->

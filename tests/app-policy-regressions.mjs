@@ -108,7 +108,7 @@ assert.deepEqual([...new Set(policyElements)].sort((left, right) => Number(left.
 assert.equal(policyElements.length, policyKeys.length, "Policy keys are not duplicated in the HTML template.");
 assert.match(html, /This section covers only this website and its browser features, not the Windows application\./);
 assert.match(html, /<script\s+type="module"\s+src="assets\/legal\.js\?v=ux47-1"/);
-assert.ok(read("assets/i18n.js").includes("encodeURIComponent(code)}.json?v=ux47-1"), "Locale catalog requests use the current cache revision.");
+assert.ok(read("assets/i18n.js").includes("encodeURIComponent(code)}.json?v=guide47-1"), "Locale catalog requests use the current cache revision.");
 assert.match(read("assets/legal.js"), /\.policy-index a, \.policy-footer nav a/);
 assert.doesNotMatch(read("assets/legal.js"), /\.policy-footer nav[^\n]*setAttribute\(["']aria-label/);
 assert.match(read("assets/i18n.js"), /const names = \["aria-label", "aria-valuetext", "alt", "placeholder", "title"\]/, "Settings navigation labels are localized through the shared attribute flow.");
@@ -165,3 +165,5 @@ console.log(`App policy regressions passed: ${locales.length} locale catalogs, $
 // Modified by: OpenAI-Codex_UXWeb
 
 // Modified by: OpenAI-Codex_GuideSync47
+
+// Modified by: OpenAI-Codex_PolicyW02

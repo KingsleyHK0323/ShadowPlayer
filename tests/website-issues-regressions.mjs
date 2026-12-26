@@ -284,21 +284,45 @@ function check(condition, message) {
 
 // A missing English catalog must not disable the picker or the requested locale.
 {
-  const keys = ["window", "document", "fetch", "localStorage", "NodeFilter", "CustomEvent", "requestAnimationFrame"];
+  const keys = ["window", "document", "fetch", "localStorage", "NodeFilter", "CustomEvent", "requestAnimationFrame", "URL"];
   const previous = new Map(keys.map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
   const element = () => ({
     attributes: {}, children: [], handlers: {}, dataset: {}, firstChild: { nodeValue: "" },
     setAttribute(key, value) { this.attributes[key] = value; },
     getAttribute(key) { return this.attributes[key] ?? null; },
+    hasAttribute(key) { return Object.hasOwn(this.attributes, key); },
     append(...children) { this.children.push(...children); },
     addEventListener(type, fn) { this.handlers[type] = fn; },
   });
   const host = element(), body = element(), anchor = element();
-  anchor.attributes.href = "guide.html";
+  anchor.attributes.href = "guide.html?section=overview#scope";
+  const untouched = [
+    ["docs/sbom.cdx.json?v=sync45-1#bom", false],
+    ["assets/film-captions/01-tour/en.vtt?v=film39-release1", false],
+    ["README.md#details", false],
+    ["https://example.org/guide.html?lang=fr#external", false],
+    ["guide.html?file=1#download", true],
+  ].map(([href, download]) => {
+    const link = element();
+    link.attributes.href = href;
+    if (download) link.attributes.download = "";
+    return link;
+  });
+  // Model the published origin while keeping module loading on the local filesystem.
+  const NativeURL = globalThis.URL;
+  const siteRoot = "https://kingsleyhk0323.github.io/ShadowPlayer/";
+  const fileRoot = new NativeURL("../", import.meta.url).href;
+  globalThis.URL = class extends NativeURL {
+    constructor(input, base) {
+      const mapped = typeof base === "string" && base.startsWith(fileRoot)
+        ? new NativeURL(base.slice(fileRoot.length), siteRoot).href : base;
+      super(input, mapped);
+    }
+  };
   body.hasAttribute = key => key === "data-locale-flow";
   const text = { nodeValue: "Home", parentElement: { closest: () => null } };
   const main = { querySelector: () => null, querySelectorAll: () => [] };
-  const location = { href: new URL("../index.html?lang=zh-Hant", import.meta.url).href,
+  const location = { href: new URL("index.html?lang=zh-Hant", siteRoot).href,
     get search() { return new URL(this.href).search; }, hash: "" };
   const events = [], stored = new Map(), requests = [];
   globalThis.window = { location, scrollY: 0, scrollTo() {}, setTimeout, clearTimeout,
@@ -307,7 +331,7 @@ function check(condition, message) {
     dispatchEvent(event) { events.push(event); } };
   globalThis.document = { body, documentElement: {}, baseURI: location.href, addEventListener() {},
     querySelector(selector) { return selector === "main" ? main : selector.includes("[data-locale-host]") ? host : null; },
-    querySelectorAll(selector) { return selector === "a[href]" ? [anchor] : []; },
+    querySelectorAll(selector) { return selector === "a[href]" ? [anchor, ...untouched] : []; },
     createElement: element, createTreeWalker() { let done = false; return { nextNode() { if (done) return null; done = true; return text; } }; } };
   globalThis.NodeFilter = { SHOW_TEXT: 4 };
   globalThis.CustomEvent = class { constructor(type, options) { this.type = type; this.detail = options.detail; } };
@@ -337,6 +361,15 @@ function check(condition, message) {
     assert.equal(document.documentElement.lang, "zh-Hant");
     assert.equal(new URL(location.href).searchParams.get("lang"), "zh-Hant");
     assert.match(anchor.attributes.href, /lang=zh-Hant/);
+    assert.equal(anchor.attributes.href, "/ShadowPlayer/guide.html?section=overview&lang=zh-Hant#scope");
+    const originalResources = [
+      "docs/sbom.cdx.json?v=sync45-1#bom",
+      "assets/film-captions/01-tour/en.vtt?v=film39-release1",
+      "README.md#details",
+      "https://example.org/guide.html?lang=fr#external",
+      "guide.html?file=1#download",
+    ];
+    assert.deepEqual(untouched.map(link => link.getAttribute("href")), originalResources);
     assert.equal(events.at(-1).detail.locale, "zh-Hant");
     assert.equal(policies.at(-1), "zh-Hant");
     picker.value = "en"; picker.handlers.change();
@@ -346,6 +379,8 @@ function check(condition, message) {
     assert.equal(new URL(location.href).searchParams.has("lang"), false);
     assert.equal(stored.get("shadowplayer-locale"), "en");
     assert.equal(requests.filter(code => code === "en").length, 1);
+    assert.equal(anchor.attributes.href, "/ShadowPlayer/guide.html?section=overview#scope");
+    assert.deepEqual(untouched.map(link => link.getAttribute("href")), originalResources);
   } finally {
     for (const key of keys) {
       const descriptor = previous.get(key);
@@ -436,3 +471,4 @@ function check(condition, message) {
 console.log("Website issue regressions passed: " + assertions + " checks; model, locale, Help-route, and static safety coverage only.");
 // Modified by: OpenAI-Codex_Website03Routes
 // Modified by: OpenAI-Codex_Website01
+// Modified by: OpenAI-Codex_UXFix02
