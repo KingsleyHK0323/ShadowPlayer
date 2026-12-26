@@ -6,6 +6,7 @@ import hashlib
 import os
 from pathlib import Path
 import stat
+import sys
 import tempfile
 
 
@@ -14,6 +15,13 @@ _READBACK_CHUNK_SIZE = 1024 * 1024
 
 def _file_identity(details: os.stat_result) -> tuple[int, int]:
     return details.st_dev, details.st_ino
+
+
+def _require_local_path(path: str | Path) -> None:
+    if sys.platform.startswith("linux"):
+        from shadowplayer_worker.privacy.linux_storage import require_local_path
+
+        require_local_path(path)
 
 
 def _ensure_stage_identity(stage: Path, expected_identity: tuple[int, int]) -> None:
@@ -50,6 +58,7 @@ def write_verified_exclusive(path: str | Path, data: bytes) -> None:
         raise ValueError("Data must be bytes")
 
     target = Path(path)
+    _require_local_path(target)
     expected_length = len(data)
     expected_digest = hashlib.sha256(data).digest()
     temporary = tempfile.NamedTemporaryFile(dir=target.parent, delete=False)
@@ -129,6 +138,7 @@ def write_verified_stream_exclusive(path, write_stage, verify_stage):
     The destination must be new. Only the identified stage is cleaned up.
     """
     target = Path(path)
+    _require_local_path(target)
     parent = os.lstat(target.parent)
     if (not stat.S_ISDIR(parent.st_mode)
             or not parent.st_ino
@@ -183,3 +193,5 @@ def write_verified_stream_exclusive(path, write_stage, verify_stage):
 
 # Signature: OpenAI-Codex_beta_package
 # Signature: OpenAI-Codex
+# Signature: OpenAI-Codex_LinuxData
+# Signature: OpenAI-Codex_LinuxCore

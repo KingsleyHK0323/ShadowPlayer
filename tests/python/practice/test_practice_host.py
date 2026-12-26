@@ -17,7 +17,7 @@ import time
 import unittest
 from contextlib import nullcontext
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
 from PIL import Image, ImageDraw
@@ -409,12 +409,60 @@ class PracticeHostTests(unittest.TestCase):
                     patch.object(practice_host.sys, "prefix", str(prefix)), \
                     patch.object(practice_host.sys, "base_prefix", str(base_prefix)), \
                     patch.object(practice_host.sys, "executable", expected_python), \
-                    patch.object(practice_host.sys, "_base_executable", "not-used.exe", create=True):
+                    patch.object(practice_host.sys, "_base_executable", "not-used.exe", create=True), \
+                    patch.dict(practice_host.os.environ, {
+                        "DISPLAY": ":77",
+                        "XAUTHORITY": str(root / ".Xauthority"),
+                        "SHADOWPLAYER_TEST_SECRET": "not-forwarded",
+                    }, clear=True):
                 host, _process, _api, captured = self.make_host()
             self.assertEqual(captured["command"][0], expected_python)
-            self.assertEqual(set(captured["kwargs"]["env"]), {"SystemRoot", "WINDIR"})
+            self.assertEqual(captured["kwargs"]["env"], {
+                "DISPLAY": ":77",
+                "XAUTHORITY": str(root / ".Xauthority"),
+            })
+            self.assertNotIn("creationflags", captured["kwargs"])
+            self.assertEqual(captured["command"][1:3], ["-B", "-I"])
+            self.assertEqual(Path(captured["command"][3]).name, "practice_target.py")
+            self.assertEqual(captured["command"][4], "--practice-child")
             self.assertNotIn("__PYVENV_LAUNCHER__", captured["kwargs"]["env"])
             self.assertTrue(host.is_alive())
+
+    def test_linux_practice_requires_an_explicit_display_and_does_not_fallback(self):
+        with patch.object(practice_host.sys, "platform", "linux"), \
+                patch.dict(practice_host.os.environ, {
+                    "SHADOWPLAYER_TEST_SECRET": "not-forwarded",
+                }, clear=True):
+            with self.assertRaises(PracticeHostError) as raised:
+                PracticeHost._minimal_environment()
+        self.assertEqual(raised.exception.code, "identity")
+
+    def test_linux_window_api_is_loaded_from_the_platform_adapter_only_when_requested(self):
+        expected = object()
+        module = ModuleType("shadowplayer_worker.devices.linux_windows")
+        module.LinuxWindows = lambda: expected
+        with patch.object(practice_host.sys, "platform", "linux"), \
+                patch.dict(sys.modules, {
+                    "shadowplayer_worker.devices.linux_windows": module,
+                }):
+            self.assertIs(PracticeHost._default_window_api(), expected)
+
+    def test_frozen_linux_launch_uses_only_parallel_fixed_child_executable(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            bundle = Path(temporary)
+            host_executable = bundle / "ShadowPlayer"
+            child_executable = bundle / "ShadowPlayerPractice"
+            host_executable.write_bytes(b"fake host")
+            child_executable.write_bytes(b"fake child")
+            child_executable.chmod(0o755)
+            with patch.object(practice_host.sys, "platform", "linux"), \
+                    patch.object(practice_host.sys, "frozen", True, create=True), \
+                    patch.object(practice_host.sys, "executable", str(host_executable)), \
+                    patch.object(practice_host.os, "access", return_value=True):
+                command, child_cwd, launcher = PracticeHost._child_launch_target_details()
+            self.assertEqual(command, [str(child_executable), "--practice-child"])
+            self.assertEqual(child_cwd, str(bundle))
+            self.assertIsNone(launcher)
 
     def test_frozen_launch_uses_only_fixed_sibling_child_executable(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -431,7 +479,8 @@ class PracticeHostTests(unittest.TestCase):
                 captured["kwargs"] = kwargs
                 return process
 
-            with patch.object(practice_host.sys, "frozen", True, create=True), \
+            with patch.object(practice_host.sys, "platform", "win32"), \
+                    patch.object(practice_host.sys, "frozen", True, create=True), \
                     patch.object(practice_host.sys, "executable", str(host_executable)):
                 host = PracticeHost.launch(
                     SESSION_ID, "dry", 0, popen_factory=factory,
@@ -455,7 +504,8 @@ class PracticeHostTests(unittest.TestCase):
             host_executable = bundle / "ShadowPlayer.exe"
             host_executable.write_bytes(b"fake host")
             calls = []
-            with patch.object(practice_host.sys, "frozen", True, create=True), \
+            with patch.object(practice_host.sys, "platform", "win32"), \
+                    patch.object(practice_host.sys, "frozen", True, create=True), \
                     patch.object(practice_host.sys, "executable", str(host_executable)):
                 with self.assertRaises(PracticeHostError):
                     PracticeHost.launch(
@@ -469,7 +519,8 @@ class PracticeHostTests(unittest.TestCase):
             child_executable.write_bytes(b"fake child")
             wrong_host = bundle / "Renamed.exe"
             wrong_host.write_bytes(b"wrong host")
-            with patch.object(practice_host.sys, "frozen", True, create=True), \
+            with patch.object(practice_host.sys, "platform", "win32"), \
+                    patch.object(practice_host.sys, "frozen", True, create=True), \
                     patch.object(practice_host.sys, "executable", str(wrong_host)):
                 with self.assertRaises(PracticeHostError):
                     PracticeHost._child_launch_target()
@@ -1254,3 +1305,6 @@ class PracticeHostRunDeadlineIntegrationTests(unittest.TestCase):
 if __name__ == "__main__":
     unittest.main()
 # Layout: OpenAI-Codex_layout_architect
+# OpenAI-Codex_LinuxPractice
+# Signature: OpenAI-Codex_LinuxCore
+# Signature: OpenAI-Codex_SourceCode03

@@ -347,8 +347,14 @@ class NoticeStorageTests(unittest.TestCase):
             path = notice.notice_acceptance_path(str(base))
             self.assertEqual(path, base / "ShadowPlayer" / "notice-acceptance.json")
             self.assertFalse(path.parent.exists())
-        with patch.dict("os.environ", {"LOCALAPPDATA": ""}):
-            self.assertIsNone(notice.notice_acceptance_path(None))
+        with patch.dict("os.environ", {"LOCALAPPDATA": "", "XDG_CONFIG_HOME": ""}):
+            if sys.platform.startswith("linux"):
+                self.assertEqual(
+                    notice.notice_acceptance_path(None),
+                    Path.home() / ".config" / "ShadowPlayer" / "notice-acceptance.json",
+                )
+            else:
+                self.assertIsNone(notice.notice_acceptance_path(None))
         self.assertIsNone(notice.notice_acceptance_path("relative/appdata"))
 
     def test_reads_only_exact_utf8_version_record(self):
@@ -1210,3 +1216,5 @@ if __name__ == "__main__":
 
 # OpenAI-Codex
 # Layout: OpenAI-Codex_layout_architect
+# Signature: OpenAI-Codex_LinuxData
+# Signature: OpenAI-Codex_LinuxCore

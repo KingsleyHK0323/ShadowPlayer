@@ -14,6 +14,7 @@ from zipfile import ZipFile, ZipInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
 from shadowplayer_worker.devices import input_devices as devices
+from shadowplayer_worker.devices import linux_inputs as linux_devices
 from shadowplayer_worker.devices.human_input import HumanInputTimeline
 from shadowplayer_worker.learning.learning_package import load_package, save_package
 from shadowplayer_worker.learning.play_style import PlayStyle
@@ -804,6 +805,52 @@ class InputDeviceTests(unittest.TestCase):
         self.assertNotIn(source, session.last_control_sources)
         session.stop()
 
+    def test_linux_reading_distinguishes_unobserved_controls_from_neutral(self):
+        source = "Game controller"
+        neutral_axes = (32767,) * 6
+        no_controls = devices.JoystickReading(
+            neutral_axes, 0, devices.POV_CENTERED,
+            axis_available=(False,) * 6,
+            observed_buttons=frozenset(), pov_available=False,
+        )
+        axis_binding = devices.JoystickBinding(
+            source, axis="X", left_button=None, right_button=None, use_pov=False,
+        )
+        self.assertFalse(devices._joystick_mapping_available(axis_binding, no_controls))
+        self.assertEqual(devices._joystick_reading_components(axis_binding, no_controls), ())
+
+        observed_neutral_axis = devices.JoystickReading(
+            neutral_axes, 0, devices.POV_CENTERED,
+            axis_available=(True, False, False, False, False, False),
+            observed_buttons=frozenset(), pov_available=False,
+        )
+        self.assertTrue(devices._joystick_mapping_available(axis_binding, observed_neutral_axis))
+        self.assertEqual(
+            devices._joystick_reading_components(axis_binding, observed_neutral_axis),
+            (0.0,),
+        )
+
+        button_binding = devices.JoystickBinding(
+            source, axis=None, left_button=0, right_button=None, use_pov=False,
+        )
+        observed_release = devices.JoystickReading(
+            neutral_axes, 0, devices.POV_CENTERED,
+            axis_available=(False,) * 6,
+            observed_buttons=frozenset((0,)), pov_available=False,
+        )
+        self.assertTrue(devices._joystick_mapping_available(button_binding, observed_release))
+        self.assertEqual(
+            devices._joystick_reading_components(button_binding, observed_release), (),
+        )
+
+    def test_linux_axis_and_hat_conversion_preserve_shared_control_scale(self):
+        self.assertEqual(linux_devices._linux_axis_to_winmm(-32768), 0)
+        self.assertEqual(linux_devices._linux_axis_to_winmm(0), 32767)
+        self.assertEqual(linux_devices._linux_axis_to_winmm(32767), 65535)
+        self.assertEqual(linux_devices._hat_to_pov(0, -1), 0)
+        self.assertEqual(linux_devices._hat_to_pov(1, 0), 9000)
+        self.assertEqual(linux_devices._hat_to_pov(0, 0), devices.POV_CENTERED)
+
     def test_pointer_contact_release_refreshes_sources_at_the_event_time(self):
         from unittest.mock import patch
 
@@ -1196,3 +1243,5 @@ if __name__ == "__main__":
     unittest.main()
 # Layout: OpenAI-Codex_layout_architect
 # Signature: OpenAI-Codex_Observed41
+# Signature: OpenAI-Codex_LinuxInputs
+# Signature: OpenAI-Codex_LinuxCore

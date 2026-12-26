@@ -1,0 +1,863 @@
+# Authored by: OpenAI-Codex_LinuxCI
+# Modified by: OpenAI-Codex_GitHubREPOManager02
+name: Linux beta candidate
+
+on:
+  push:
+    branches:
+      - Source_Code
+    paths:
+      - README.md
+      - Change Log.md
+      - src/**
+      - tests/**
+      - packaging/linux/**
+      - packaging/windows/beta/requirements-build.txt
+      - .github/workflows/linux-beta.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: shadowplayer-linux-beta-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  linux-source-and-exchange-export:
+    name: Linux source tests and exchange export
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - name: Check out the exact source commit
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Verify repository, branch and hosted x64 runner
+        shell: bash
+        env:
+          EXPECTED_REPOSITORY: ${{ github.repository }}
+          EXPECTED_REF: ${{ github.ref }}
+          EXPECTED_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED_REPOSITORY" == 'KingsleyHK0323/ShadowPlayer' ]]
+          [[ "$EXPECTED_REF" == 'refs/heads/Source_Code' ]]
+          [[ "$GITHUB_ACTIONS" == 'true' && "$RUNNER_ENVIRONMENT" == 'github-hosted' ]]
+          [[ "$RUNNER_OS" == 'Linux' && "$RUNNER_ARCH" == 'X64' ]]
+          checkout_sha="$(git rev-parse HEAD)"
+          [[ "$checkout_sha" == "$EXPECTED_SHA" && "$checkout_sha" =~ ^[0-9a-f]{40}$ ]]
+          printf 'Source commit: %s\n' "$checkout_sha"
+
+      - name: Check required Linux and exchange inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          required=(
+            packaging/linux/dependencies.py
+            packaging/linux/build.py
+            packaging/linux/inventory.py
+            packaging/windows/beta/requirements-build.txt
+            tests/python/integration/verify_linux_capture.py
+            tests/python/integration/verify_linux_inputs.py
+            tests/python/integration/verify_linux_shell.py
+            tests/python/integration/verify_linux_practice.py
+            tests/python/integration/verify_linux_exchange.py
+            tests/python/integration/verify_linux_install.py
+          )
+          for path in "${required[@]}"; do
+            [[ -f "$path" && ! -L "$path" ]] || { printf 'Required Linux candidate input is missing or unsafe: %s\n' "$path" >&2; exit 1; }
+          done
+
+      - name: Set up Python 3.14.11 x64
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: 3.14.11
+          architecture: x64
+
+      - name: Install Ubuntu X11, Tk and package tools from official apt
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends --yes \
+            xvfb xauth x11-utils openbox dbus-x11 \
+            libtk8.6 libtcl8.6 \
+            libxcomposite1 libxfixes3 libxrender1 libxext6 libx11-6 \
+            libxft2 libfontconfig1 libfreetype6 libxi6 libxinerama1 \
+            libxcursor1 libxrandr2 libxss1 libxkbcommon0 \
+            file binutils dpkg-dev
+
+      - name: Create and verify the isolated Linux build environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          base_python="$(command -v python)"
+          [[ "$base_python" == /* && -x "$base_python" ]]
+          "$base_python" -B -c 'import _tkinter, tkinter; tkinter.Tcl().eval("info patchlevel")'
+          venv="$RUNNER_TEMP/shadowplayer-linux-venv-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          [[ "$RUNNER_TEMP" == /* && -d "$RUNNER_TEMP" && ! -L "$RUNNER_TEMP" ]]
+          [[ ! -e "$venv" && ! -L "$venv" ]]
+          "$base_python" -B -m venv "$venv"
+          "$venv/bin/python" -B - "$base_python" "$venv" <<'PY'
+          import _tkinter
+          import pathlib
+          import sys
+          import tkinter
+
+          base_python, venv = map(pathlib.Path, sys.argv[1:])
+          if (sys.prefix == sys.base_prefix
+                  or pathlib.Path(sys.prefix).resolve() != venv.resolve()
+                  or pathlib.Path(sys._base_executable).resolve() != base_python.resolve()
+                  or tuple(sys.version_info[:3]) != (3, 14, 11)
+                  or str(tkinter.TclVersion) != str(_tkinter.TCL_VERSION)
+                  or str(tkinter.TkVersion) != str(_tkinter.TK_VERSION)):
+              raise SystemExit("The isolated Python or Tcl/Tk identity is invalid.")
+          tkinter.Tcl().eval("info patchlevel")
+          PY
+          printf '%s\n' "$venv/bin" >> "$GITHUB_PATH"
+
+      - name: Install Linux build, Tk and X11 dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(command -v python)" == "$RUNNER_TEMP/shadowplayer-linux-venv-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT/bin/python" ]]
+          python -B packaging/linux/dependencies.py
+
+      - name: Verify Ubuntu X11 and package tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v xvfb-run >/dev/null
+          command -v dbus-run-session >/dev/null
+          command -v openbox >/dev/null
+          command -v xprop >/dev/null
+          command -v dpkg-shlibdeps >/dev/null
+          command -v dpkg-deb >/dev/null
+          command -v file >/dev/null
+          command -v readelf >/dev/null
+
+      - name: Run the complete Python suite without hiding platform skips
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PYTHONPATH="$GITHUB_WORKSPACE/src/python"
+          python -B -m unittest discover -s tests/python -t . -v
+
+      - name: Verify Linux capture integration under Xvfb
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          set -euo pipefail
+          timeout --signal=TERM --kill-after=5s 240s \
+            xvfb-run -a -s '-screen 0 1440x900x24 -nolisten tcp +extension Composite +extension XTEST' \
+            dbus-run-session -- bash -euo pipefail -c '
+              openbox >/dev/null 2>&1 &
+              wm_pid=$!
+              trap "kill $wm_pid 2>/dev/null || true; wait $wm_pid 2>/dev/null || true" EXIT
+              ready=0
+              for attempt in {1..40}; do
+                if xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -Eq "window id"; then ready=1; break; fi
+                sleep 0.1
+              done
+              [[ "$ready" -eq 1 ]]
+              export PYTHONPATH="$GITHUB_WORKSPACE/src/python"
+              SHADOWPLAYER_HOSTED_LINUX_X11=1 python -B "$GITHUB_WORKSPACE/tests/python/integration/verify_linux_capture.py"
+            '
+
+      - name: Verify Linux Practice integration under Xvfb
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          set -euo pipefail
+          timeout --signal=TERM --kill-after=5s 240s \
+            xvfb-run -a -s '-screen 0 1440x900x24 -nolisten tcp +extension Composite +extension XTEST' \
+            dbus-run-session -- bash -euo pipefail -c '
+              openbox >/dev/null 2>&1 &
+              wm_pid=$!
+              trap "kill $wm_pid 2>/dev/null || true; wait $wm_pid 2>/dev/null || true" EXIT
+              ready=0
+              for attempt in {1..40}; do
+                if xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -Eq "window id"; then ready=1; break; fi
+                sleep 0.1
+              done
+              [[ "$ready" -eq 1 ]]
+              export PYTHONPATH="$GITHUB_WORKSPACE/src/python"
+              python -B "$GITHUB_WORKSPACE/tests/python/integration/verify_linux_practice.py"
+            '
+
+      - name: Verify Linux input integration under Xvfb
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          set -euo pipefail
+          timeout --signal=TERM --kill-after=5s 240s \
+            xvfb-run -a -s '-screen 0 1440x900x24 -nolisten tcp +extension Composite +extension XTEST' \
+            dbus-run-session -- bash -euo pipefail -c '
+              openbox >/dev/null 2>&1 &
+              wm_pid=$!
+              trap "kill $wm_pid 2>/dev/null || true; wait $wm_pid 2>/dev/null || true" EXIT
+              ready=0
+              for attempt in {1..40}; do
+                if xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -Eq "window id"; then ready=1; break; fi
+                sleep 0.1
+              done
+              [[ "$ready" -eq 1 ]]
+              export PYTHONPATH="$GITHUB_WORKSPACE/src/python"
+              SHADOWPLAYER_HOSTED_LINUX_INPUTS=1 python -B "$GITHUB_WORKSPACE/tests/python/integration/verify_linux_inputs.py"
+            '
+
+      - name: Verify Linux shell integration under Xvfb
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          set -euo pipefail
+          home="$RUNNER_TEMP/shadowplayer-linux-shell-home-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          [[ ! -e "$home" && ! -L "$home" ]]
+          install -d -m 700 "$home"
+          export HOME="$home"
+          export XDG_CONFIG_HOME="$HOME/.config"
+          export XDG_CACHE_HOME="$HOME/.cache"
+          export XDG_DATA_HOME="$HOME/.local/share"
+          timeout --signal=TERM --kill-after=5s 240s \
+            xvfb-run -a -s '-screen 0 1440x900x24 -nolisten tcp +extension Composite +extension XTEST' \
+            dbus-run-session -- bash -euo pipefail -c '
+              openbox >/dev/null 2>&1 &
+              wm_pid=$!
+              trap "kill $wm_pid 2>/dev/null || true; wait $wm_pid 2>/dev/null || true" EXIT
+              ready=0
+              for attempt in {1..40}; do
+                if xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -Eq "window id"; then ready=1; break; fi
+                sleep 0.1
+              done
+              [[ "$ready" -eq 1 ]]
+              export PYTHONPATH="$GITHUB_WORKSPACE/src/python"
+              python -B "$GITHUB_WORKSPACE/tests/python/integration/verify_linux_shell.py"
+            '
+
+      - name: Export a synthetic Linux learning ZIP for this run
+        id: linux_exchange
+        shell: bash
+        env:
+          EXCHANGE_DIRECTORY: ${{ runner.temp }}/shadowplayer-linux-exchange-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          [[ ! -e "$EXCHANGE_DIRECTORY" && ! -L "$EXCHANGE_DIRECTORY" ]]
+          export PYTHONPATH="$GITHUB_WORKSPACE/src/python"
+          python -B tests/python/integration/verify_linux_exchange.py export "$EXCHANGE_DIRECTORY"
+          [[ -d "$EXCHANGE_DIRECTORY" && ! -L "$EXCHANGE_DIRECTORY" ]]
+          mapfile -d '' files < <(find "$EXCHANGE_DIRECTORY" -mindepth 1 -maxdepth 1 -print0)
+          expected=(
+            'learning-v6.zip'
+            'learning-v7.zip'
+            'learning-v8.zip'
+            'workspace.json'
+            'workspace.jsonl'
+            'database-logical.json'
+            'receipt.json'
+          )
+          actual=()
+          for path in "${files[@]}"; do
+            [[ -f "$path" && ! -L "$path" && -s "$path" ]]
+            actual+=("${path##*/}")
+          done
+          [[ "${#actual[@]}" -eq "${#expected[@]}" ]]
+          actual_sorted="$(printf '%s\n' "${actual[@]}" | LC_ALL=C sort)"
+          expected_sorted="$(printf '%s\n' "${expected[@]}" | LC_ALL=C sort)"
+          [[ "$actual_sorted" == "$expected_sorted" ]]
+          printf 'exchange_files=%s\n' "${#actual[@]}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload only the seven synthetic Linux exchange files
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: shadowplayer-linux-exchange-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/shadowplayer-linux-exchange-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          retention-days: 1
+
+  windows-exchange:
+    name: Windows learning ZIP exchange
+    needs: linux-source-and-exchange-export
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - name: Check out the same source commit
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Verify repository, branch and hosted x64 runner
+        shell: pwsh
+        env:
+          EXPECTED_REPOSITORY: ${{ github.repository }}
+          EXPECTED_REF: ${{ github.ref }}
+          EXPECTED_SHA: ${{ github.sha }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:EXPECTED_REPOSITORY -cne 'KingsleyHK0323/ShadowPlayer') { throw 'Unexpected repository.' }
+          if ($env:EXPECTED_REF -cne 'refs/heads/Source_Code') { throw 'Unexpected ref.' }
+          if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows') { throw 'A GitHub-hosted Windows runner is required.' }
+          if ($env:PROCESSOR_ARCHITECTURE -cne 'AMD64') { throw 'An x64 Windows runner is required.' }
+          $checkoutSha = (& git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $checkoutSha -cne $env:EXPECTED_SHA) { throw 'The checkout does not match the workflow commit.' }
+
+      - name: Check required Windows exchange inputs
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $required = @(
+            'packaging/windows/beta/requirements-build.txt',
+            'tests/python/integration/verify_linux_exchange.py'
+          )
+          foreach ($path in $required) {
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Required exchange input is missing: $path" }
+            $item = Get-Item -LiteralPath $path -Force
+            if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or $item.Length -le 0) { throw 'The Windows exchange input is not a regular file.' }
+          }
+
+      - name: Set up Python 3.14.11 x64
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: 3.14.11
+          architecture: x64
+
+      - name: Create an isolated hash-locked Windows exchange environment
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $venv = Join-Path $env:RUNNER_TEMP 'shadowplayer-linux-exchange-venv'
+          if (Test-Path -LiteralPath $venv) { throw 'The Windows exchange environment path must be new.' }
+          & python -m venv $venv
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $python = Join-Path $venv 'Scripts/python.exe'
+          if (-not (Test-Path -LiteralPath $python -PathType Leaf)) { throw 'The Windows exchange Python was not created.' }
+          & $python -m pip --isolated install --no-cache-dir --require-hashes --only-binary=:all: --index-url https://pypi.org/simple -r packaging/windows/beta/requirements-build.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $python -m pip check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "SHADOWPLAYER_PYTHON=$python" >> $env:GITHUB_ENV
+
+      - name: Require a fresh Linux exchange download directory
+        shell: pwsh
+        env:
+          EXCHANGE_DIRECTORY: ${{ runner.temp }}/shadowplayer-linux-exchange-input-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (Test-Path -LiteralPath $env:EXCHANGE_DIRECTORY) { throw 'The Linux exchange download path must be new.' }
+
+      - name: Download the Linux exchange files from this exact workflow run
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: shadowplayer-linux-exchange-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/shadowplayer-linux-exchange-input-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Verify the Linux learning files on Windows
+        shell: pwsh
+        env:
+          EXCHANGE_DIRECTORY: ${{ runner.temp }}/shadowplayer-linux-exchange-input-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $python = $env:SHADOWPLAYER_PYTHON
+          $env:PYTHONPATH = Join-Path $env:GITHUB_WORKSPACE 'src/python'
+          $expectedNames = [string[]]@('learning-v6.zip', 'learning-v7.zip', 'learning-v8.zip', 'workspace.json', 'workspace.jsonl', 'database-logical.json', 'receipt.json')
+          $files = @(Get-ChildItem -LiteralPath $env:EXCHANGE_DIRECTORY -Force)
+          $names = [string[]]@($files | ForEach-Object { $_.Name })
+          [Array]::Sort($expectedNames, [StringComparer]::Ordinal)
+          [Array]::Sort($names, [StringComparer]::Ordinal)
+          if ($files.Count -ne 7 -or @($files | Where-Object { $_.PSIsContainer -or $_.Length -le 0 -or ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 }).Count -ne 0 -or ($names -join '|') -cne ($expectedNames -join '|')) { throw 'The Linux exchange artifact does not contain exactly the seven expected regular files.' }
+          & $python -B tests/python/integration/verify_linux_exchange.py verify $env:EXCHANGE_DIRECTORY
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Export a synthetic Windows learning ZIP for this run
+        shell: pwsh
+        env:
+          EXCHANGE_DIRECTORY: ${{ runner.temp }}/shadowplayer-windows-exchange-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (Test-Path -LiteralPath $env:EXCHANGE_DIRECTORY) { throw 'The Windows exchange output path must be new.' }
+          $python = $env:SHADOWPLAYER_PYTHON
+          $env:PYTHONPATH = Join-Path $env:GITHUB_WORKSPACE 'src/python'
+          & $python -B tests/python/integration/verify_linux_exchange.py export $env:EXCHANGE_DIRECTORY
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $root = Get-Item -LiteralPath $env:EXCHANGE_DIRECTORY -Force
+          if (-not $root.PSIsContainer -or ($root.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'The Windows exchange output directory is unsafe.' }
+          $files = @(Get-ChildItem -LiteralPath $env:EXCHANGE_DIRECTORY -Force)
+          $expectedNames = [string[]]@('learning-v6.zip', 'learning-v7.zip', 'learning-v8.zip', 'workspace.json', 'workspace.jsonl', 'database-logical.json', 'receipt.json')
+          $names = [string[]]@($files | ForEach-Object { $_.Name })
+          [Array]::Sort($expectedNames, [StringComparer]::Ordinal)
+          [Array]::Sort($names, [StringComparer]::Ordinal)
+          if ($files.Count -ne 7 -or @($files | Where-Object { $_.PSIsContainer -or $_.Length -le 0 -or ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 }).Count -ne 0 -or ($names -join '|') -cne ($expectedNames -join '|')) { throw 'The Windows exchange must contain exactly the seven expected regular files.' }
+
+      - name: Upload only the seven synthetic Windows exchange files
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: shadowplayer-windows-exchange-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/shadowplayer-windows-exchange-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          retention-days: 1
+
+  linux-exchange-package:
+    name: Verify Windows exchange and package Linux candidate
+    needs:
+      - linux-source-and-exchange-export
+      - windows-exchange
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - name: Check out the same source commit
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Verify repository, branch and hosted x64 runner
+        shell: bash
+        env:
+          EXPECTED_REPOSITORY: ${{ github.repository }}
+          EXPECTED_REF: ${{ github.ref }}
+          EXPECTED_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED_REPOSITORY" == 'KingsleyHK0323/ShadowPlayer' ]]
+          [[ "$EXPECTED_REF" == 'refs/heads/Source_Code' ]]
+          [[ "$GITHUB_ACTIONS" == 'true' && "$RUNNER_ENVIRONMENT" == 'github-hosted' ]]
+          [[ "$RUNNER_OS" == 'Linux' && "$RUNNER_ARCH" == 'X64' ]]
+          checkout_sha="$(git rev-parse HEAD)"
+          [[ "$checkout_sha" == "$EXPECTED_SHA" && "$checkout_sha" =~ ^[0-9a-f]{40}$ ]]
+
+      - name: Check required package and install inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          required=(
+            packaging/linux/dependencies.py
+            packaging/linux/build.py
+            packaging/linux/inventory.py
+            tests/python/integration/verify_linux_exchange.py
+            tests/python/integration/verify_linux_install.py
+          )
+          for path in "${required[@]}"; do
+            [[ -f "$path" && ! -L "$path" ]] || { printf 'Required Linux package input is missing or unsafe: %s\n' "$path" >&2; exit 1; }
+          done
+
+      - name: Set up Python 3.14.11 x64
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: 3.14.11
+          architecture: x64
+
+      - name: Install Ubuntu X11, Tk and package tools from official apt
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends --yes \
+            xvfb xauth x11-utils openbox dbus-x11 \
+            libtk8.6 libtcl8.6 \
+            libxcomposite1 libxfixes3 libxrender1 libxext6 libx11-6 \
+            libxft2 libfontconfig1 libfreetype6 libxi6 libxinerama1 \
+            libxcursor1 libxrandr2 libxss1 libxkbcommon0 \
+            file binutils dpkg-dev
+
+      - name: Create and verify the isolated Linux build environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          base_python="$(command -v python)"
+          [[ "$base_python" == /* && -x "$base_python" ]]
+          "$base_python" -B -c 'import _tkinter, tkinter; tkinter.Tcl().eval("info patchlevel")'
+          venv="$RUNNER_TEMP/shadowplayer-linux-venv-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          [[ "$RUNNER_TEMP" == /* && -d "$RUNNER_TEMP" && ! -L "$RUNNER_TEMP" ]]
+          [[ ! -e "$venv" && ! -L "$venv" ]]
+          "$base_python" -B -m venv "$venv"
+          "$venv/bin/python" -B - "$base_python" "$venv" <<'PY'
+          import _tkinter
+          import pathlib
+          import sys
+          import tkinter
+
+          base_python, venv = map(pathlib.Path, sys.argv[1:])
+          if (sys.prefix == sys.base_prefix
+                  or pathlib.Path(sys.prefix).resolve() != venv.resolve()
+                  or pathlib.Path(sys._base_executable).resolve() != base_python.resolve()
+                  or tuple(sys.version_info[:3]) != (3, 14, 11)
+                  or str(tkinter.TclVersion) != str(_tkinter.TCL_VERSION)
+                  or str(tkinter.TkVersion) != str(_tkinter.TK_VERSION)):
+              raise SystemExit("The isolated Python or Tcl/Tk identity is invalid.")
+          tkinter.Tcl().eval("info patchlevel")
+          PY
+          printf '%s\n' "$venv/bin" >> "$GITHUB_PATH"
+
+      - name: Install Linux build, Tk and X11 dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(command -v python)" == "$RUNNER_TEMP/shadowplayer-linux-venv-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT/bin/python" ]]
+          python -B packaging/linux/dependencies.py
+
+      - name: Verify Ubuntu X11 and package tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v xvfb-run >/dev/null
+          command -v dbus-run-session >/dev/null
+          command -v openbox >/dev/null
+          command -v xprop >/dev/null
+          command -v dpkg-shlibdeps >/dev/null
+          command -v dpkg-deb >/dev/null
+          command -v file >/dev/null
+          command -v readelf >/dev/null
+
+      - name: Require a fresh Windows exchange download directory
+        shell: bash
+        env:
+          EXCHANGE_DIRECTORY: ${{ runner.temp }}/shadowplayer-windows-exchange-input-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          [[ ! -e "$EXCHANGE_DIRECTORY" && ! -L "$EXCHANGE_DIRECTORY" ]]
+
+      - name: Download the Windows ZIP from this exact workflow run
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: shadowplayer-windows-exchange-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/shadowplayer-windows-exchange-input-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Verify the Windows learning ZIP on Linux
+        shell: bash
+        env:
+          EXCHANGE_DIRECTORY: ${{ runner.temp }}/shadowplayer-windows-exchange-input-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          expected=(
+            'learning-v6.zip'
+            'learning-v7.zip'
+            'learning-v8.zip'
+            'workspace.json'
+            'workspace.jsonl'
+            'database-logical.json'
+            'receipt.json'
+          )
+          mapfile -d '' files < <(find "$EXCHANGE_DIRECTORY" -mindepth 1 -maxdepth 1 -print0)
+          actual=()
+          for path in "${files[@]}"; do
+            [[ -f "$path" && ! -L "$path" && -s "$path" ]]
+            actual+=("${path##*/}")
+          done
+          [[ "${#actual[@]}" -eq "${#expected[@]}" ]]
+          actual_sorted="$(printf '%s\n' "${actual[@]}" | LC_ALL=C sort)"
+          expected_sorted="$(printf '%s\n' "${expected[@]}" | LC_ALL=C sort)"
+          [[ "$actual_sorted" == "$expected_sorted" ]]
+          export PYTHONPATH="$GITHUB_WORKSPACE/src/python"
+          python -B tests/python/integration/verify_linux_exchange.py verify "$EXCHANGE_DIRECTORY"
+
+      - name: Build the unsigned Linux 1.0.1 packages
+        id: package
+        shell: bash
+        env:
+          DIST_DIRECTORY: ${{ runner.temp }}/shadowplayer-linux-dist-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          [[ ! -e "$DIST_DIRECTORY" && ! -L "$DIST_DIRECTORY" ]]
+          python -B packaging/linux/build.py --commit "$GITHUB_SHA" --output "$DIST_DIRECTORY"
+          [[ -d "$DIST_DIRECTORY" && ! -L "$DIST_DIRECTORY" ]]
+          expected=(
+            'ShadowPlayer_1.0.1_amd64.deb'
+            'ShadowPlayer_1.0.1_linux-x86_64.tar.gz'
+            'SHA256SUMS-linux-x86_64.txt'
+          )
+          actual=("$DIST_DIRECTORY"/*)
+          [[ "${#actual[@]}" -eq 3 ]]
+          for name in "${expected[@]}"; do
+            [[ -f "$DIST_DIRECTORY/$name" && ! -L "$DIST_DIRECTORY/$name" && -s "$DIST_DIRECTORY/$name" ]]
+          done
+          if find "$DIST_DIRECTORY" -mindepth 1 -maxdepth 1 ! -type f -print -quit | grep -q .; then
+            printf 'The Linux package directory contains a non-file entry.\n' >&2
+            exit 1
+          fi
+          if find "$DIST_DIRECTORY" -mindepth 1 -maxdepth 1 -name '.*' -print -quit | grep -q .; then
+            printf 'The Linux package directory contains an unexpected hidden entry.\n' >&2
+            exit 1
+          fi
+          deb='ShadowPlayer_1.0.1_amd64.deb'
+          archive='ShadowPlayer_1.0.1_linux-x86_64.tar.gz'
+          sums='SHA256SUMS-linux-x86_64.txt'
+          package_name="$(dpkg-deb --field "$DIST_DIRECTORY/$deb" Package)"
+          package_version="$(dpkg-deb --field "$DIST_DIRECTORY/$deb" Version)"
+          [[ "$package_name" == 'shadowplayer' && "$package_version" == '1.0.1' ]]
+          desktop_count="$(dpkg-deb --contents "$DIST_DIRECTORY/$deb" | awk '$NF ~ /\.desktop$/ { count++ } END { print count + 0 }')"
+          [[ "$desktop_count" == '1' ]]
+          tar_listing="$(tar -tzf "$DIST_DIRECTORY/$archive")"
+          grep -Fxq 'ShadowPlayer/ShadowPlayer' <<< "$tar_listing"
+          grep -Fxq 'ShadowPlayer/ShadowPlayerPractice' <<< "$tar_listing"
+          tar_desktop_count="$(awk '$NF ~ /\.desktop$/ { count++ } END { print count + 0 }' <<< "$tar_listing")"
+          [[ "$tar_desktop_count" == '0' ]]
+          expected_sums="$(cd "$DIST_DIRECTORY" && sha256sum -- "$deb" "$archive")"
+          actual_sums="$(cat "$DIST_DIRECTORY/$sums")"
+          [[ "$actual_sums" == "$expected_sums" ]]
+          (cd "$DIST_DIRECTORY" && sha256sum --check --strict "$sums")
+          printf 'dist_directory=%s\n' "$DIST_DIRECTORY" >> "$GITHUB_OUTPUT"
+          printf 'deb_sha256=%s\n' "$(sha256sum -- "$DIST_DIRECTORY/$deb" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+          printf 'tar_sha256=%s\n' "$(sha256sum -- "$DIST_DIRECTORY/$archive" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+
+      - name: Install, launch and remove the Debian package under Xvfb
+        timeout-minutes: 12
+        shell: bash
+        env:
+          DIST_DIRECTORY: ${{ steps.package.outputs.dist_directory }}
+        run: |
+          set -euo pipefail
+          home="$RUNNER_TEMP/shadowplayer-linux-deb-home-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          [[ ! -e "$home" && ! -L "$home" ]]
+          install -d -m 700 "$home"
+          export HOME="$home"
+          export XDG_CONFIG_HOME="$HOME/.config"
+          export XDG_CACHE_HOME="$HOME/.cache"
+          export XDG_DATA_HOME="$HOME/.local/share"
+          workspace="$HOME/Documents/ShadowPlayer"
+          install -d -m 700 "$workspace"
+          fixture="$workspace/fixture.jsonl"
+          [[ ! -e "$fixture" && ! -L "$fixture" ]]
+          printf '{"kind":"synthetic-linux-retention-fixture","version":1}\n' > "$fixture"
+          chmod 600 "$fixture"
+          fixture_sha="$(sha256sum -- "$fixture" | cut -d ' ' -f 1)"
+          deb="$DIST_DIRECTORY/ShadowPlayer_1.0.1_amd64.deb"
+          package_name="$(dpkg-deb --field "$deb" Package)"
+          [[ "$package_name" == 'shadowplayer' ]]
+          deb_payload="$RUNNER_TEMP/shadowplayer-linux-deb-payload-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          [[ ! -e "$deb_payload" && ! -L "$deb_payload" ]]
+          dpkg-deb --extract "$deb" "$deb_payload"
+          desktop="$deb_payload/usr/share/applications/shadowplayer.desktop"
+          icon="$deb_payload/opt/shadowplayer/_internal/shadowplayer_worker/assets/shadowplayer-app-icon.png"
+          [[ -f "$desktop" && ! -L "$desktop" && -s "$desktop" ]]
+          [[ "$(grep -Fxc 'Name=ShadowPlayer' "$desktop")" -eq 1 ]]
+          [[ "$(grep -Fxc 'Exec=/usr/bin/shadowplayer' "$desktop")" -eq 1 ]]
+          [[ "$(grep -Fxc 'Icon=/opt/shadowplayer/_internal/shadowplayer_worker/assets/shadowplayer-app-icon.png' "$desktop")" -eq 1 ]]
+          [[ -f "$icon" && ! -L "$icon" && -s "$icon" ]]
+          payload_app="$deb_payload/opt/shadowplayer/ShadowPlayer"
+          payload_practice="$deb_payload/opt/shadowplayer/ShadowPlayerPractice"
+          [[ -x "$payload_app" && ! -L "$payload_app" && -x "$payload_practice" && ! -L "$payload_practice" ]]
+          payload_app_sha="$(sha256sum -- "$payload_app" | cut -d ' ' -f 1)"
+          payload_practice_sha="$(sha256sum -- "$payload_practice" | cut -d ' ' -f 1)"
+          inventory="$RUNNER_TEMP/shadowplayer-linux-inventory-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          record_inventory() {
+            python -B "$GITHUB_WORKSPACE/packaging/linux/inventory.py" record \
+              --kind deb --stage "$1" --dist "$DIST_DIRECTORY" --work "$inventory"
+          }
+          [[ -f "$fixture" && ! -L "$fixture" ]]
+          PYTHONPATH="$GITHUB_WORKSPACE/src/python" python -B "$GITHUB_WORKSPACE/tests/python/integration/verify_linux_install.py" --fixture-only
+          record_inventory before
+          sudo apt-get install --yes "$deb"
+          [[ -x /opt/shadowplayer/ShadowPlayer && -x /opt/shadowplayer/ShadowPlayerPractice ]]
+          [[ -L /usr/bin/shadowplayer && "$(readlink -f /usr/bin/shadowplayer)" == '/opt/shadowplayer/ShadowPlayer' ]]
+          [[ "$(sha256sum -- /opt/shadowplayer/ShadowPlayer | cut -d ' ' -f 1)" == "$payload_app_sha" ]]
+          [[ "$(sha256sum -- /opt/shadowplayer/ShadowPlayerPractice | cut -d ' ' -f 1)" == "$payload_practice_sha" ]]
+          run_installed_check() {
+            local executable="$1"
+            timeout --signal=TERM --kill-after=5s 300s \
+              xvfb-run -a -s '-screen 0 1440x900x24 -nolisten tcp +extension Composite +extension XTEST' \
+              dbus-run-session -- bash -euo pipefail -c '
+                openbox >/dev/null 2>&1 &
+                wm_pid=$!
+                trap "kill $wm_pid 2>/dev/null || true; wait $wm_pid 2>/dev/null || true" EXIT
+                ready=0
+                for attempt in {1..40}; do
+                  if xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -Eq "window id"; then ready=1; break; fi
+                  sleep 0.1
+                done
+                [[ "$ready" -eq 1 ]]
+                export PYTHONPATH="$GITHUB_WORKSPACE/src/python"
+                python -B "$GITHUB_WORKSPACE/tests/python/integration/verify_linux_install.py" --executable "$1"
+                python -B "$GITHUB_WORKSPACE/tests/python/integration/verify_linux_practice.py" --bundle-root "$(dirname -- "$1")"
+              ' bash "$executable"
+          }
+          record_inventory installed
+          run_installed_check /opt/shadowplayer/ShadowPlayer
+          [[ "$(sha256sum -- "$fixture" | cut -d ' ' -f 1)" == "$fixture_sha" ]]
+          [[ "$(sha256sum -- /opt/shadowplayer/ShadowPlayer | cut -d ' ' -f 1)" == "$payload_app_sha" ]]
+          [[ "$(sha256sum -- /opt/shadowplayer/ShadowPlayerPractice | cut -d ' ' -f 1)" == "$payload_practice_sha" ]]
+          record_inventory launched
+          sudo apt-get remove --yes "$package_name"
+          if dpkg-query --show --showformat='${Status}' "$package_name" 2>/dev/null | grep -q '^install ok installed$'; then
+            printf 'The Debian package remains installed after removal.\n' >&2
+            exit 1
+          fi
+          [[ ! -e /opt/shadowplayer/ShadowPlayer && ! -e /opt/shadowplayer/ShadowPlayerPractice && ! -L /usr/bin/shadowplayer ]]
+          [[ -d "$HOME" && -f "$fixture" && ! -L "$fixture" ]]
+          [[ "$(sha256sum -- "$fixture" | cut -d ' ' -f 1)" == "$fixture_sha" ]]
+          [[ "$deb_payload" == "$RUNNER_TEMP"/* && ! -L "$deb_payload" ]]
+          rm -rf -- "$deb_payload"
+          [[ ! -e "$deb_payload" && ! -L "$deb_payload" ]]
+          [[ -f "$fixture" && ! -L "$fixture" ]]
+          PYTHONPATH="$GITHUB_WORKSPACE/src/python" python -B "$GITHUB_WORKSPACE/tests/python/integration/verify_linux_install.py" --fixture-only
+          record_inventory removed
+
+      - name: Extract, launch and remove the portable archive under Xvfb
+        timeout-minutes: 12
+        shell: bash
+        env:
+          DIST_DIRECTORY: ${{ steps.package.outputs.dist_directory }}
+        run: |
+          set -euo pipefail
+          home="$RUNNER_TEMP/shadowplayer-linux-tar-home-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          [[ ! -e "$home" && ! -L "$home" ]]
+          install -d -m 700 "$home"
+          export HOME="$home"
+          export XDG_CONFIG_HOME="$HOME/.config"
+          export XDG_CACHE_HOME="$HOME/.cache"
+          export XDG_DATA_HOME="$HOME/.local/share"
+          workspace="$HOME/Documents/ShadowPlayer"
+          install -d -m 700 "$workspace"
+          fixture="$workspace/fixture.jsonl"
+          [[ ! -e "$fixture" && ! -L "$fixture" ]]
+          printf '{"kind":"synthetic-linux-retention-fixture","version":1}\n' > "$fixture"
+          chmod 600 "$fixture"
+          fixture_sha="$(sha256sum -- "$fixture" | cut -d ' ' -f 1)"
+          archive="$DIST_DIRECTORY/ShadowPlayer_1.0.1_linux-x86_64.tar.gz"
+          extract_root="$RUNNER_TEMP/shadowplayer-linux-tar-install-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          [[ ! -e "$extract_root" && ! -L "$extract_root" ]]
+          inventory="$RUNNER_TEMP/shadowplayer-linux-inventory-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          record_inventory() {
+            if [[ "$1" == removed ]]; then
+              python -B "$GITHUB_WORKSPACE/packaging/linux/inventory.py" record \
+                --kind tar --stage "$1" --dist "$DIST_DIRECTORY" --work "$inventory" \
+                --extract-root "$extract_root"
+            else
+              python -B "$GITHUB_WORKSPACE/packaging/linux/inventory.py" record \
+                --kind tar --stage "$1" --dist "$DIST_DIRECTORY" --work "$inventory"
+            fi
+          }
+          [[ -f "$fixture" && ! -L "$fixture" ]]
+          PYTHONPATH="$GITHUB_WORKSPACE/src/python" python -B "$GITHUB_WORKSPACE/tests/python/integration/verify_linux_install.py" --fixture-only
+          record_inventory before
+          tar -tzf "$archive" | while IFS= read -r entry; do
+            [[ "$entry" == 'ShadowPlayer/'* ]]
+            [[ "$entry" != /* && "$entry" != *'/../'* && "$entry" != *'/..' && "$entry" != *'\'* ]]
+          done
+          install -d -m 700 "$extract_root"
+          tar --no-same-owner --no-same-permissions -xzf "$archive" -C "$extract_root"
+          app="$extract_root/ShadowPlayer/ShadowPlayer"
+          practice="$extract_root/ShadowPlayer/ShadowPlayerPractice"
+          [[ -x "$app" && ! -L "$app" && -x "$practice" && ! -L "$practice" ]]
+          app_sha="$(sha256sum -- "$app" | cut -d ' ' -f 1)"
+          practice_sha="$(sha256sum -- "$practice" | cut -d ' ' -f 1)"
+          record_inventory installed
+          timeout --signal=TERM --kill-after=5s 300s \
+            xvfb-run -a -s '-screen 0 1440x900x24 -nolisten tcp +extension Composite +extension XTEST' \
+            dbus-run-session -- bash -euo pipefail -c '
+              openbox >/dev/null 2>&1 &
+              wm_pid=$!
+              trap "kill $wm_pid 2>/dev/null || true; wait $wm_pid 2>/dev/null || true" EXIT
+              ready=0
+              for attempt in {1..40}; do
+                if xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -Eq "window id"; then ready=1; break; fi
+                sleep 0.1
+              done
+              [[ "$ready" -eq 1 ]]
+              export PYTHONPATH="$GITHUB_WORKSPACE/src/python"
+              python -B "$GITHUB_WORKSPACE/tests/python/integration/verify_linux_install.py" --executable "$1"
+              python -B "$GITHUB_WORKSPACE/tests/python/integration/verify_linux_practice.py" --bundle-root "$(dirname -- "$1")"
+            ' bash "$app"
+          [[ -x "$practice" && "$(sha256sum -- "$app" | cut -d ' ' -f 1)" == "$app_sha" ]]
+          [[ "$(sha256sum -- "$practice" | cut -d ' ' -f 1)" == "$practice_sha" ]]
+          [[ "$(sha256sum -- "$fixture" | cut -d ' ' -f 1)" == "$fixture_sha" ]]
+          record_inventory launched
+          [[ "$extract_root" == "$RUNNER_TEMP"/* && ! -L "$extract_root" ]]
+          rm -rf -- "$extract_root"
+          [[ ! -e "$extract_root" && ! -L "$extract_root" && -d "$HOME" && -f "$fixture" && ! -L "$fixture" ]]
+          [[ "$(sha256sum -- "$fixture" | cut -d ' ' -f 1)" == "$fixture_sha" ]]
+          [[ -f "$fixture" && ! -L "$fixture" ]]
+          PYTHONPATH="$GITHUB_WORKSPACE/src/python" python -B "$GITHUB_WORKSPACE/tests/python/integration/verify_linux_install.py" --fixture-only
+          record_inventory removed
+
+      - name: Confirm the final candidate contains exactly three verified files
+        id: final_candidate
+        shell: bash
+        env:
+          DIST_DIRECTORY: ${{ steps.package.outputs.dist_directory }}
+          DEB_SHA256: ${{ steps.package.outputs.deb_sha256 }}
+          TAR_SHA256: ${{ steps.package.outputs.tar_sha256 }}
+        run: |
+          set -euo pipefail
+          expected=(
+            'ShadowPlayer_1.0.1_amd64.deb'
+            'ShadowPlayer_1.0.1_linux-x86_64.tar.gz'
+            'SHA256SUMS-linux-x86_64.txt'
+          )
+          [[ -d "$DIST_DIRECTORY" && ! -L "$DIST_DIRECTORY" ]]
+          [[ "$DEB_SHA256" =~ ^[0-9a-f]{64}$ && "$TAR_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          actual=("$DIST_DIRECTORY"/*)
+          [[ "${#actual[@]}" -eq 3 ]]
+          actual_names=()
+          for path in "${actual[@]}"; do
+            [[ -f "$path" && ! -L "$path" && -s "$path" ]]
+            actual_names+=("${path##*/}")
+          done
+          actual_sorted="$(printf '%s\n' "${actual_names[@]}" | LC_ALL=C sort)"
+          expected_sorted="$(printf '%s\n' "${expected[@]}" | LC_ALL=C sort)"
+          [[ "$actual_sorted" == "$expected_sorted" ]]
+          if find "$DIST_DIRECTORY" -mindepth 1 -maxdepth 1 ! -type f -print -quit | grep -q .; then
+            printf 'The final Linux package directory contains a non-file entry.\n' >&2
+            exit 1
+          fi
+          if find "$DIST_DIRECTORY" -mindepth 1 -maxdepth 1 -name '.*' -print -quit | grep -q .; then
+            printf 'The final Linux package directory contains an unexpected hidden entry.\n' >&2
+            exit 1
+          fi
+          deb='ShadowPlayer_1.0.1_amd64.deb'
+          archive='ShadowPlayer_1.0.1_linux-x86_64.tar.gz'
+          sums='SHA256SUMS-linux-x86_64.txt'
+          [[ "$(sha256sum -- "$DIST_DIRECTORY/$deb" | cut -d ' ' -f 1)" == "$DEB_SHA256" ]]
+          [[ "$(sha256sum -- "$DIST_DIRECTORY/$archive" | cut -d ' ' -f 1)" == "$TAR_SHA256" ]]
+          expected_sums="$(cd "$DIST_DIRECTORY" && sha256sum -- "$deb" "$archive")"
+          [[ "$(cat "$DIST_DIRECTORY/$sums")" == "$expected_sums" ]]
+          (cd "$DIST_DIRECTORY" && sha256sum --check --strict "$sums")
+          printf 'run_id=%s\nrun_attempt=%s\nsource_sha=%s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+          {
+            printf '## Linux beta candidate\n\n'
+            printf -- '- Source commit: `%s`\n' "$GITHUB_SHA"
+            printf -- '- Runner: `ubuntu-24.04` x64, GitHub-hosted\n'
+            printf -- '- Python: `3.14.11`\n'
+            printf -- '- Linux tests, capture/input/shell/Practice, both ZIP exchange directions, package launch/self-check/removal: passed\n'
+            printf -- '- Debian SHA-256: `%s`\n' "$DEB_SHA256"
+            printf -- '- Portable archive SHA-256: `%s`\n' "$TAR_SHA256"
+            printf -- '- The release gate still requires the separately verified Windows workflow for this source commit.\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Assemble the public installed-files inventory
+        shell: bash
+        env:
+          DIST_DIRECTORY: ${{ steps.package.outputs.dist_directory }}
+        run: |
+          set -euo pipefail
+          inventory="$RUNNER_TEMP/shadowplayer-linux-inventory-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          python -B packaging/linux/inventory.py assemble \
+            --dist "$DIST_DIRECTORY" --work "$inventory" --output "$inventory/installed-linux.json"
+          [[ -f "$inventory/installed-linux.json" && ! -L "$inventory/installed-linux.json" && -s "$inventory/installed-linux.json" ]]
+
+      - name: Upload only the public installed-files inventory
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: shadowplayer-linux-installed-inventory-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/shadowplayer-linux-inventory-${{ github.run_id }}-${{ github.run_attempt }}/installed-linux.json
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Upload the three-file Linux candidate artifact
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: shadowplayer-linux-candidate-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ steps.package.outputs.dist_directory }}/ShadowPlayer_1.0.1_amd64.deb
+            ${{ steps.package.outputs.dist_directory }}/ShadowPlayer_1.0.1_linux-x86_64.tar.gz
+            ${{ steps.package.outputs.dist_directory }}/SHA256SUMS-linux-x86_64.txt
+          if-no-files-found: error
+          retention-days: 3

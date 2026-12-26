@@ -1282,6 +1282,64 @@ class RoundTests(unittest.TestCase):
 
 
 class CaptureWorkerTests(unittest.TestCase):
+    def test_injected_canvas_capture_receives_the_owned_widget_and_exact_size(self):
+        calls = []
+
+        class Frame:
+            size = (480, 300)
+
+            def close(self):
+                self.closed = True
+
+        frame = Frame()
+        frame.closed = False
+
+        def capture(canvas_xid, expected_size):
+            calls.append((canvas_xid, expected_size))
+            return frame
+
+        worker = play.CanvasCaptureWorker(capture=capture)
+        self.assertTrue(worker.request(919, (480, 300)))
+        deadline = time.monotonic() + 1
+        result = None
+        while result is None and time.monotonic() < deadline:
+            result = worker.poll()
+            if result is None:
+                time.sleep(0.005)
+
+        self.assertIsNotNone(result)
+        self.assertEqual(calls, [(919, (480, 300))])
+        self.assertEqual(result[0], worker.generation)
+        self.assertIs(result[1], frame)
+        self.assertIsNone(result[3])
+        worker._close_frame(result[1])
+        self.assertTrue(frame.closed)
+        worker.invalidate()
+
+    def test_injected_canvas_capture_rejects_and_closes_a_size_mismatch(self):
+        closed = Event()
+
+        class Frame:
+            size = (479, 300)
+
+            def close(self):
+                closed.set()
+
+        worker = play.CanvasCaptureWorker(capture=lambda _xid, _size: Frame())
+        self.assertTrue(worker.request(920, (480, 300)))
+        deadline = time.monotonic() + 1
+        result = None
+        while result is None and time.monotonic() < deadline:
+            result = worker.poll()
+            if result is None:
+                time.sleep(0.005)
+
+        self.assertIsNotNone(result)
+        self.assertIsNone(result[1])
+        self.assertIn("Canvas capture size did not match", result[3])
+        self.assertTrue(closed.wait(1))
+        worker.invalidate()
+
     def test_invalidation_discards_late_frame_and_closes_it(self):
         started = Event()
         release = Event()
@@ -1694,3 +1752,5 @@ if __name__ == "__main__":
     unittest.main()
 # Layout: OpenAI-Codex_layout_architect
 # Signature: OpenAI-Codex_Observed41
+# Signature: OpenAI-Codex_LinuxInputs
+# Signature: OpenAI-Codex_LinuxCore

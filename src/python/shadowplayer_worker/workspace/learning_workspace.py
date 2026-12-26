@@ -12,6 +12,7 @@ from pathlib import Path, PurePosixPath
 import re
 import shutil
 import stat
+import sys
 import time
 import uuid
 
@@ -125,8 +126,15 @@ class WorkspaceExportPlan:
 def normalize_root(path: str | os.PathLike[str]) -> Path:
     """Resolve an explicitly selected existing directory."""
     try:
-        root = Path(path).expanduser().resolve(strict=True)
-    except (OSError, RuntimeError, TypeError) as error:
+        selected = Path(path).expanduser()
+        if sys.platform.startswith("linux"):
+            from shadowplayer_worker.privacy.linux_storage import require_local_path
+
+            if any(part == ".." for part in selected.parts):
+                raise ValueError("Parent traversal is not allowed in a workspace root")
+            require_local_path(Path(os.path.abspath(selected)))
+        root = selected.resolve(strict=True)
+    except (OSError, RuntimeError, TypeError, ValueError) as error:
         raise WorkspaceError("Select an existing local workspace folder") from error
     if not root.is_dir():
         raise WorkspaceError("The selected workspace is not a folder")
@@ -228,6 +236,13 @@ def resolve_in_root(
     relative = _relative_to_selected_root(root_absolute, raw_absolute)
     if relative is None:
         raise WorkspaceError("The path is outside the selected workspace")
+    if sys.platform.startswith("linux"):
+        from shadowplayer_worker.privacy.linux_storage import require_local_path
+
+        try:
+            require_local_path(raw_absolute)
+        except (OSError, TypeError, ValueError) as error:
+            raise WorkspaceError("The workspace path is not on a verified local filesystem") from error
 
     current = root_absolute
     for part in (() if str(relative) == "." else relative.parts):
@@ -1885,3 +1900,7 @@ def summarize_workspace(
             result["invalid_models"] += 1
     result["skipped_files"] += max(0, len(candidates) - result["files_scanned"] - result["skipped_files"])
     return result
+
+
+# Signature: OpenAI-Codex_LinuxData
+# Signature: OpenAI-Codex_LinuxCore

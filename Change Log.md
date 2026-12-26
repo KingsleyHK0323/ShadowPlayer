@@ -1,5 +1,12 @@
 # Change Log
 
+## Unreleased — Linux development and hosted Practice diagnostics
+
+- Document the Linux x86-64 packaging candidates and their X11/XWayland capability boundaries alongside the existing Windows Snapshot.
+- Describe manual learning ZIP interoperability checks and separate workspace and review-log backups. No cross-platform acceptance or Linux release is claimed.
+- Record the hosted Windows Practice black-frame diagnostic as a bounded verification target. Valid dimensions alone do not establish valid pixels. Verify the owned canvas without bypassing capture checks.
+
+<!-- OpenAI-Codex_SourceCode03 -->
 ## Unreleased — Windows Installer source recovery
 
 - Verify the embedded current MSI before staging a no-overwrite, content-addressed source copy for Windows Installer.

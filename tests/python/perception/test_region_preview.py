@@ -52,6 +52,9 @@ class FakeOverlay:
     def geometry(self, value):
         self.geometry_value = value
 
+    def lift(self):
+        return None
+
     def wait_visibility(self):
         if self.wait_error:
             raise self.wait_error
@@ -423,6 +426,102 @@ class RegionTests(unittest.TestCase):
         self.assertNotIn("GetDC", api.calls)
 
 
+class FakeLinuxRegionApi(FakeDisplayApi):
+    is_x11_capture_backend = True
+
+    def __init__(self):
+        super().__init__()
+        self.available = True
+        self.origin = (0, 0)
+        self.region_calls = []
+        self.region_image = FakeImage((70, 50))
+
+    def region_available(self):
+        return self.available
+
+    def primary_root_origin(self):
+        return self.origin
+
+    def capture_region(self, box):
+        self.region_calls.append(box)
+        return self.region_image
+
+
+class LinuxRegionTests(unittest.TestCase):
+    def setUp(self):
+        self.api = FakeLinuxRegionApi()
+        self.tk = FakeTk()
+
+    def test_linux_capture_passes_only_the_exact_primary_local_rectangle(self):
+        result = region_preview.capture(
+            (5, 6, 25, 16), (100, 80), self.api,
+            expected_geometry=self.api.geometry, dpi_window=7001,
+        )
+        self.assertIs(result, self.api.region_image)
+        self.assertEqual(self.api.region_calls, [(5, 6, 25, 16)])
+        self.assertEqual(self.api.flush_calls, 0)
+
+    def test_linux_capture_rejects_unavailable_or_wrong_sized_result(self):
+        self.api.available = False
+        with self.assertRaisesRegex(PermissionError, "unavailable"):
+            region_preview.capture(
+                (5, 6, 25, 16), (100, 80), self.api,
+                expected_geometry=self.api.geometry, dpi_window=7001,
+            )
+        self.assertEqual(self.api.region_calls, [])
+
+        self.api.available = True
+        wrong = FakeImage((19, 10))
+        self.api.capture_region = lambda _box: wrong
+        with self.assertRaisesRegex(ValueError, "changed during capture"):
+            region_preview.capture(
+                (5, 6, 25, 16), (100, 80), self.api,
+                expected_geometry=self.api.geometry, dpi_window=7001,
+            )
+        self.assertEqual(wrong.closed, 1)
+
+    def test_linux_region_selector_uses_primary_origin_and_skips_dwm_flush(self):
+        image = self.api.region_image
+        with patch.dict(sys.modules, {"tkinter": self.tk}):
+            with patch.object(region_preview, "capture", wraps=region_preview.capture) as capture:
+                region_preview.select_region(
+                    FakeRoot(), self.api,
+                    lambda received, area, _token: received is image and area == (10, 10, 80, 60),
+                    SimpleNamespace(set=lambda _value: None),
+                )
+                confirm = self.tk_confirm_for_linux()
+                confirm()
+
+        capture.assert_called_once()
+        self.assertEqual(self.api.region_calls, [(10, 10, 80, 60)])
+        self.assertEqual(self.api.flush_calls, 0)
+
+    def tk_confirm_for_linux(self):
+        overlay = sys.modules["tkinter"].overlay
+        panel = sys.modules["tkinter"].panel
+        panel.bindings["<ButtonPress-1>"](SimpleNamespace(x=80, y=60))
+        panel.bindings["<ButtonRelease-1>"](SimpleNamespace(x=10, y=10))
+        return overlay.bindings["<Return>"]
+
+    def test_linux_selector_fails_before_opening_overlay_when_unavailable(self):
+        self.api.available = False
+        root = FakeRoot()
+        finished = []
+        tk = FakeTk()
+        with patch.dict(sys.modules, {"tkinter": tk}):
+            result = region_preview.select_region(
+                root, self.api, lambda *_args: True, SimpleNamespace(set=lambda _value: None),
+                on_finished=lambda token, success, message: finished.append(
+                    (token, success, message),
+                ),
+            )
+        self.assertIsNone(result)
+        self.assertIsNone(tk.overlay)
+        self.assertEqual(root.deiconify_count, 0)
+        self.assertEqual(len(finished), 1)
+        self.assertFalse(finished[0][1])
+
+
 class _VisibilityFailureOverlay(FakeOverlay):
     def wait_visibility(self):
         raise RuntimeError("synthetic visibility failure")
@@ -431,3 +530,5 @@ class _VisibilityFailureOverlay(FakeOverlay):
 if __name__ == "__main__":
     unittest.main()
 # Layout: OpenAI-Codex_layout_architect
+# OpenAI-Codex_LinuxCapture
+# Signature: OpenAI-Codex_LinuxCore

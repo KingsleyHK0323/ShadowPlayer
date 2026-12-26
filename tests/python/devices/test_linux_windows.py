@@ -1,0 +1,583 @@
+"""Fail-closed Linux window adapter tests. OpenAI-Codex_LinuxCapture."""
+
+import os
+from pathlib import Path
+import sys
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
+from shadowplayer_worker.devices import linux_windows
+from shadowplayer_worker.devices.linux_windows import LinuxWindows
+from shadowplayer_worker.devices.window_action import Direction
+from shadowplayer_worker.devices.window_geometry import (
+    MonitorGeometry, make_display_geometry, make_window_geometry,
+)
+from shadowplayer_worker.devices.linux_x11 import LinuxX11Client
+from shadowplayer_worker.app.scope_preview import Target
+
+
+def _geometry():
+    topology = (MonitorGeometry(1, (0, 0, 800, 600), True),)
+    display = make_display_geometry((800, 600), 96, topology)
+    window = make_window_geometry(
+        (120, 80), (10, 20), (130, 100), 96, 1,
+        (0, 0, 800, 600), topology,
+    )
+    return display, window
+
+
+class FakeImage:
+    def __init__(self, size):
+        self.size = size
+        self.closed = 0
+
+    def close(self):
+        self.closed += 1
+
+
+class FakeClient:
+    def __init__(self):
+        _display, geometry = _geometry()
+        self.details = {
+            "handle": 21,
+            "pid": 9001,
+            "thread": 21,
+            "title": "Synthetic target",
+            "kind": "SyntheticWindow",
+            "size": (120, 80),
+            "geometry": geometry,
+        }
+        self.before_render = None
+        self.image = FakeImage((120, 80))
+        self.foreground = 21
+        self.calls = []
+        self.canvas_result = FakeImage((480, 300))
+        self.primary = _display
+
+    def window_ids(self):
+        self.calls.append("window_ids")
+        return (21,)
+
+    def window_details(self, handle, *, allow_current=False):
+        self.calls.append(("window_details", handle, allow_current))
+        return self.details if handle == self.details["handle"] else None
+
+    def capture_window(self, handle, size):
+        self.calls.append(("capture_window", handle, size))
+        return self.image
+
+    def capture_canvas(self, handle, size):
+        self.calls.append(("capture_canvas", handle, size))
+        return self.canvas_result
+
+    def foreground_window_id(self):
+        self.calls.append("foreground_window_id")
+        return self.foreground
+
+    def set_input_focus(self, handle):
+        self.calls.append(("set_input_focus", handle))
+        self.foreground = handle
+        return True
+
+    def send_key_event(self, handle, direction, pressed):
+        self.calls.append(("send_key_event", handle, direction, pressed))
+        return True
+
+    def register_application_window(self, handle):
+        self.calls.append(("register_application_window", handle))
+        return handle == 44
+
+    def primary_geometry(self):
+        return self.primary
+
+    def primary_root_origin(self):
+        return (0, 0)
+
+    def primary_size(self):
+        return (800, 600)
+
+    def display_geometry(self, _handle):
+        return self.primary
+
+    def scope_uncovered(self, handle, source_rect, masks=()):
+        self.calls.append(("scope_uncovered", handle, source_rect, masks))
+        return True
+
+    def close(self):
+        self.calls.append("close")
+
+
+class FakeTkTopLevel:
+    def __init__(self, xid=44, *, top_level=True, exists=1):
+        self.xid = xid
+        self.exists = exists
+        self.top_level = self if top_level else object()
+
+    def winfo_exists(self):
+        return self.exists
+
+    def winfo_toplevel(self):
+        return self.top_level
+
+    def winfo_id(self):
+        return self.xid
+
+
+class LinuxWindowsFacadeTests(unittest.TestCase):
+    def setUp(self):
+        self.clients = []
+
+        def factory():
+            client = FakeClient()
+            self.clients.append(client)
+            return client
+
+        self.api = LinuxWindows(_client_factory=factory)
+
+    def test_connection_is_lazy_and_missing_display_fails_closed(self):
+        attempts = []
+
+        def unavailable():
+            attempts.append("connect")
+            raise OSError("synthetic display failure")
+
+        api = LinuxWindows(_client_factory=unavailable)
+        self.assertEqual(attempts, [])
+        self.assertEqual(api.targets(), [])
+        self.assertIsNone(api.identify(21))
+        self.assertEqual(attempts, ["connect"])
+
+    def test_tk_registration_accepts_only_a_live_direct_toplevel(self):
+        self.assertTrue(self.api.register_application_window(FakeTkTopLevel()))
+        self.assertEqual(
+            self.clients[0].calls,
+            [("register_application_window", 44)],
+        )
+        self.assertFalse(self.api.register_application_window(
+            FakeTkTopLevel(top_level=False),
+        ))
+        self.assertFalse(self.api.register_application_window(
+            FakeTkTopLevel(exists=0),
+        ))
+        self.assertEqual(len(self.clients[0].calls), 1)
+
+    def test_target_identity_is_rechecked_before_render_and_direction_input(self):
+        target = self.api.identify(21)
+        self.assertIsInstance(target, Target)
+        self.assertTrue(self.api.request_foreground(target))
+        self.assertTrue(self.api.send_direction_event(target, Direction.LEFT, True))
+        self.assertEqual(
+            self.clients[0].calls[-1],
+            ("send_key_event", 21, "left", True),
+        )
+        self.assertFalse(self.api.send_direction_event(target, Direction.RIGHT, 1))
+        self.assertFalse(self.api.send_direction_event(target, "left", False))
+        self.clients[0].foreground = 22
+        self.assertFalse(self.api.send_direction_event(target, Direction.RIGHT, False))
+        self.assertEqual(
+            [call for call in self.clients[0].calls if isinstance(call, tuple)
+             and call[0] == "send_key_event"],
+            [("send_key_event", 21, "left", True)],
+        )
+
+        image = self.api.render(21, (120, 80))
+        self.assertIs(image, self.clients[0].image)
+
+        stale = self.api.identify(21)
+        changed_geometry = make_window_geometry(
+            (120, 80), (11, 20), (131, 100), 96, 1,
+            (0, 0, 800, 600), (MonitorGeometry(1, (0, 0, 800, 600), True),),
+        )
+        self.clients[0].details = dict(self.clients[0].details, geometry=changed_geometry)
+        self.assertFalse(self.api.request_foreground(stale))
+
+    def test_capture_canvas_requires_exact_xid_and_size_and_uses_shared_client(self):
+        image = self.api.capture_canvas(88, (480, 300))
+        self.assertIs(image, self.clients[0].canvas_result)
+        self.assertEqual(self.clients[0].calls[-1], ("capture_canvas", 88, (480, 300)))
+        self.assertIsNone(self.api.capture_canvas(88, (480, 301)))
+        self.assertIsNone(self.api.capture_canvas(True, (480, 300)))
+        self.assertEqual(
+            len([call for call in self.clients[0].calls
+                 if isinstance(call, tuple) and call[0] == "capture_canvas"]),
+            1,
+        )
+
+    def test_wayland_disables_x11_primary_capture_and_unverifiable_uncover(self):
+        with patch.object(linux_windows.sys, "platform", "linux"), patch.dict(
+                linux_windows.os.environ, {"WAYLAND_DISPLAY": "synthetic-wayland"}):
+            self.assertFalse(self.api.region_available())
+            self.assertFalse(self.api.scope_uncovered(
+                SimpleNamespace(handle=21), (0, 0, 20, 20), (),
+            ))
+            with self.assertRaises(PermissionError):
+                self.api.capture_region((0, 0, 20, 20))
+        self.assertEqual(self.clients, [])
+
+    def test_close_prevents_reconnection_or_later_capture(self):
+        self.assertEqual(self.api.targets()[0].handle, 21)
+        self.api.close()
+        self.assertEqual(self.api.targets(), [])
+        self.assertIsNone(self.api.capture_canvas(88, (480, 300)))
+        self.assertEqual(self.clients[0].calls[-1], "close")
+        self.assertEqual(len(self.clients), 1)
+
+
+class FakeProperty:
+    def __init__(self, value, property_type, format=32):
+        self.value = value
+        self.property_type = property_type
+        self.format = format
+
+
+class FakeXWindow:
+    def __init__(self, owner, xid, parent, *, size=(800, 600), title="", wm_class=(),
+                 pid=None, mapped=True, override=False, position=(0, 0)):
+        self.owner = owner
+        self.id = xid
+        self.parent_id = parent
+        self.title = title
+        self.wm_class = wm_class
+        self.properties = {}
+        self.width, self.height = size
+        self.x, self.y = position
+        self.mapped = mapped
+        self.override = override
+        self.image_data = b"synthetic pixels"
+        self.image_calls = 0
+        self.on_get_image = None
+        if pid is not None:
+            self.properties[owner.atoms["_NET_WM_PID"]] = FakeProperty(
+                [pid], owner.xatom.CARDINAL,
+            )
+        if title:
+            self.properties[owner.atoms["_NET_WM_NAME"]] = FakeProperty(
+                title.encode("utf-8"), owner.atoms["UTF8_STRING"], 8,
+            )
+
+    def query_tree(self):
+        parent = self.owner.windows.get(self.parent_id)
+        children = tuple(
+            window for window in self.owner.windows.values()
+            if window.parent_id == self.id
+        )
+        return SimpleNamespace(parent=parent, children=children)
+
+    def get_attributes(self):
+        return SimpleNamespace(
+            map_state=self.owner.x.IsViewable if self.mapped else 0,
+            override_redirect=self.override,
+            visual=1,
+        )
+
+    def get_geometry(self):
+        return SimpleNamespace(
+            x=self.x, y=self.y, width=self.width, height=self.height, depth=24,
+        )
+
+    def get_wm_class(self):
+        return self.wm_class
+
+    def get_wm_name(self):
+        return self.title
+
+    def get_full_property(self, atom, _requested_type):
+        return self.properties.get(atom)
+
+    def change_property(self, atom, property_type, format, value, *_args):
+        self.properties[atom] = FakeProperty(list(value), property_type, format)
+
+    def get_image(self, *_args):
+        self.image_calls += 1
+        if self.on_get_image is not None:
+            self.on_get_image()
+        return SimpleNamespace(data=self.image_data)
+
+
+class FakeXDisplay:
+    def __init__(self):
+        self.x = SimpleNamespace(IsViewable=2, AnyPropertyType=0, ZPixmap=2)
+        self.xatom = SimpleNamespace(CARDINAL=6, WINDOW=33, ATOM=4)
+        self.composite_enabled = False
+        self.atoms = {
+            "_NET_WM_PID": 1,
+            "_NET_WM_NAME": 2,
+            "UTF8_STRING": 3,
+            "_NET_CLIENT_LIST_STACKING": 4,
+            "_NET_WM_WINDOW_TYPE": 5,
+            "_NET_WM_WINDOW_TYPE_DESKTOP": 6,
+            "_NET_WM_WINDOW_TYPE_DOCK": 7,
+            "_NET_WM_WINDOW_TYPE_NORMAL": 8,
+        }
+        self.windows = {}
+        self.sync_count = 0
+
+    def intern_atom(self, name, only_if_exists=False):
+        if name in self.atoms:
+            return self.atoms[name]
+        return None if only_if_exists else 99
+
+    def create_resource_object(self, _kind, xid):
+        if xid not in self.windows:
+            raise OSError("synthetic missing XID")
+        return self.windows[xid]
+
+    def sync(self):
+        self.sync_count += 1
+
+    def has_extension(self, name):
+        return name != "Composite" or self.composite_enabled
+
+
+class FakePixmap:
+    def __init__(self, size):
+        self.width, self.height = size
+        self.freed = 0
+        self.image_data = b"synthetic backing pixels"
+
+    def get_geometry(self):
+        return SimpleNamespace(width=self.width, height=self.height)
+
+    def get_image(self, *_args):
+        return SimpleNamespace(data=self.image_data)
+
+    def free(self):
+        self.freed += 1
+
+
+def _x11_client(*, include_ewmh=True, wm_frame_matches=False, existing_pid=None):
+    display = FakeXDisplay()
+    root = FakeXWindow(display, 1, 0)
+    frame = FakeXWindow(
+        display, 9, 1,
+        title="ShadowPlayer Snapshot v1.0.1 — Terms, privacy and data use"
+        if wm_frame_matches else "",
+        wm_class=("wm", "ShadowPlayer") if wm_frame_matches else (),
+    )
+    client = FakeXWindow(
+        display, 10, 9, size=(700, 500),
+        title="ShadowPlayer Snapshot v1.0.1 — Terms, privacy and data use",
+        wm_class=("shadowplayer", "ShadowPlayer"), pid=existing_pid,
+    )
+    tk_inner = FakeXWindow(display, 11, 10, size=(700, 500))
+    canvas = FakeXWindow(display, 12, 11, size=(480, 300))
+    other = FakeXWindow(display, 13, 9, size=(480, 300), position=(750, 550))
+    display.windows.update({1: root, 9: frame, 10: client, 11: tk_inner, 12: canvas, 13: other})
+    if include_ewmh:
+        root.properties[display.atoms["_NET_CLIENT_LIST_STACKING"]] = FakeProperty(
+            [10], display.xatom.WINDOW,
+        )
+    x11 = object.__new__(LinuxX11Client)
+    x11._display = display
+    x11._X = display.x
+    x11._Xatom = display.xatom
+    x11._root = root
+    x11._root_id = 1
+    x11._closed = False
+    x11._registered_application_windows = set()
+    return x11, display, client, canvas, other
+
+
+class LinuxX11IdentityTests(unittest.TestCase):
+    def test_registration_accepts_only_the_owned_screen2_test_client(self):
+        x11, display, app_client, _canvas, _other = _x11_client()
+        title = "ShadowPlayer UI Test — Screen 2"
+        app_client.properties[display.atoms["_NET_WM_NAME"]] = FakeProperty(
+            title.encode("utf-8"), display.atoms["UTF8_STRING"], 8,
+        )
+        self.assertTrue(x11.register_application_window(11))
+        self.assertEqual(x11._registered_application_windows, {10})
+        self.assertEqual(x11._window_pid(app_client), os.getpid())
+
+        wrong, wrong_display, wrong_client, _canvas, _other = _x11_client(existing_pid=123456)
+        wrong_client.properties[wrong_display.atoms["_NET_WM_NAME"]] = FakeProperty(
+            title.encode("utf-8"), wrong_display.atoms["UTF8_STRING"], 8,
+        )
+        self.assertFalse(wrong.register_application_window(11))
+        self.assertEqual(wrong._registered_application_windows, set())
+
+    def test_registration_walks_from_tk_id_to_its_ewmh_client_not_wm_frame(self):
+        x11, display, app_client, _canvas, _other = _x11_client(wm_frame_matches=True)
+        self.assertTrue(x11.register_application_window(11))
+        self.assertEqual(x11._registered_application_windows, {10})
+        self.assertEqual(x11._window_pid(app_client), os.getpid())
+        self.assertIsNone(x11._window_pid(display.windows[9]))
+        self.assertEqual(display.sync_count, 1)
+
+    def test_registration_rejects_wrong_existing_pid_and_ambiguous_parent(self):
+        wrong, _display, _app_client, _canvas, _other = _x11_client(existing_pid=123456)
+        self.assertFalse(wrong.register_application_window(11))
+        self.assertEqual(wrong._registered_application_windows, set())
+
+        no_ewmh, _display, _app_client, _canvas, _other = _x11_client(include_ewmh=False)
+        self.assertFalse(no_ewmh.register_application_window(11))
+        self.assertEqual(no_ewmh._registered_application_windows, set())
+
+    def test_registration_boundedly_rechecks_a_delayed_wm_client_list(self):
+        x11, display, _app_client, _canvas, _other = _x11_client(include_ewmh=False)
+        replies = iter((None, {10}))
+        x11._net_client_ids = lambda: next(replies)
+        self.assertTrue(x11.register_application_window(11))
+        self.assertEqual(x11._registered_application_windows, {10})
+        self.assertEqual(display.sync_count, 2)
+
+    def test_canvas_capture_requires_registered_client_ancestor_and_exact_size(self):
+        x11, _display, _app_client, canvas, other = _x11_client()
+        self.assertTrue(x11.register_application_window(11))
+        image = FakeImage((480, 300))
+        with patch.object(x11, "_decode_image", return_value=image):
+            result = x11.capture_canvas(12, (480, 300))
+            self.assertIs(result, image)
+            self.assertIsNone(x11.capture_canvas(13, (480, 300)))
+            self.assertIsNone(x11.capture_canvas(12, (480, 301)))
+        self.assertEqual(canvas.get_geometry().width, 480)
+        self.assertEqual(other.get_geometry().height, 300)
+
+    def test_window_direct_capture_rejects_cover_then_accepts_after_removal(self):
+        x11, _display, client, _canvas, other = _x11_client()
+        details = {"size": (700, 500), "depth": 24, "visual": 1}
+        other.x, other.y = 100, 100
+        image = FakeImage((700, 500))
+        with patch.object(x11, "window_details", return_value=details), \
+                patch.object(x11, "_name_window_pixmap", return_value=None), \
+                patch.object(x11, "_decode_image", return_value=image):
+            with self.assertRaisesRegex(OSError, "covered or cannot be verified"):
+                x11.capture_window(10, (700, 500))
+            self.assertEqual(client.image_calls, 0)
+
+            other.x, other.y = 750, 550
+            self.assertIs(x11.capture_window(10, (700, 500)), image)
+        self.assertEqual(client.image_calls, 1)
+        self.assertEqual(image.closed, 0)
+
+    def test_window_direct_capture_closes_pixels_when_postcheck_fails(self):
+        x11, _display, client, _canvas, other = _x11_client()
+        details = {"size": (700, 500), "depth": 24, "visual": 1}
+        image = FakeImage((700, 500))
+        client.on_get_image = lambda: setattr(other, "x", 100)
+        with patch.object(x11, "window_details", return_value=details), \
+                patch.object(x11, "_name_window_pixmap", return_value=None), \
+                patch.object(x11, "_decode_image", return_value=image):
+            with self.assertRaisesRegex(OSError, "could not be captured"):
+                x11.capture_window(10, (700, 500))
+        self.assertEqual(client.image_calls, 1)
+        self.assertEqual(image.closed, 1)
+
+    def test_window_direct_capture_is_rejected_on_wayland_without_pixmap(self):
+        x11, _display, client, _canvas, _other = _x11_client()
+        details = {"size": (700, 500), "depth": 24, "visual": 1}
+        with patch.dict(os.environ, {"WAYLAND_DISPLAY": "synthetic-wayland"}), \
+                patch.object(x11, "window_details", return_value=details), \
+                patch.object(x11, "_name_window_pixmap", return_value=None):
+            with self.assertRaisesRegex(OSError, "could not be captured"):
+                x11.capture_window(10, (700, 500))
+        self.assertEqual(client.image_calls, 0)
+
+    def test_window_capture_uses_exact_composite_pixmap_on_wayland(self):
+        x11, _display, client, _canvas, other = _x11_client()
+        details = {"size": (700, 500), "depth": 24, "visual": 1}
+        image = FakeImage((700, 500))
+        pixmap = FakePixmap((700, 500))
+        other.x, other.y = 100, 100
+        with patch.dict(os.environ, {"WAYLAND_DISPLAY": "synthetic-wayland"}), \
+                patch.object(x11, "window_details", return_value=details), \
+                patch.object(x11, "_name_window_pixmap", return_value=pixmap), \
+                patch.object(x11, "_decode_image", return_value=image):
+            self.assertIs(x11.capture_window(10, (700, 500)), image)
+        self.assertEqual(client.image_calls, 0)
+        self.assertEqual(pixmap.freed, 1)
+
+    def test_canvas_direct_capture_checks_visibility_before_and_after_pixels(self):
+        x11, _display, _app_client, canvas, other = _x11_client()
+        self.assertTrue(x11.register_application_window(11))
+        image = FakeImage((480, 300))
+        with patch.object(x11, "_decode_image", return_value=image):
+            other.x, other.y = 100, 100
+            self.assertIsNone(x11.capture_canvas(12, (480, 300)))
+            self.assertEqual(canvas.image_calls, 0)
+
+            other.x, other.y = 750, 550
+            canvas.on_get_image = lambda: setattr(other, "x", 100)
+            self.assertIsNone(x11.capture_canvas(12, (480, 300)))
+        self.assertEqual(canvas.image_calls, 1)
+        self.assertEqual(image.closed, 1)
+
+    def test_canvas_direct_capture_is_rejected_on_wayland_without_pixmap(self):
+        x11, _display, _app_client, canvas, _other = _x11_client()
+        self.assertTrue(x11.register_application_window(11))
+        with patch.dict(os.environ, {"WAYLAND_DISPLAY": "synthetic-wayland"}):
+            self.assertIsNone(x11.capture_canvas(12, (480, 300)))
+        self.assertEqual(canvas.image_calls, 0)
+
+    def test_window_type_rejects_desktop_and_dock(self):
+        x11, display, app_client, _canvas, _other = _x11_client()
+        type_atom = display.atoms["_NET_WM_WINDOW_TYPE"]
+        for forbidden_name in (
+                "_NET_WM_WINDOW_TYPE_DESKTOP", "_NET_WM_WINDOW_TYPE_DOCK"):
+            app_client.properties[type_atom] = FakeProperty(
+                [display.atoms[forbidden_name]], display.xatom.ATOM,
+            )
+            self.assertTrue(x11._window_is_desktop_or_dock(app_client))
+
+        app_client.properties[type_atom] = FakeProperty(
+            [display.atoms["_NET_WM_WINDOW_TYPE_NORMAL"]], display.xatom.ATOM,
+        )
+        self.assertFalse(x11._window_is_desktop_or_dock(app_client))
+        app_client.properties.pop(type_atom)
+        self.assertFalse(x11._window_is_desktop_or_dock(app_client))
+
+    def test_registration_stops_after_bounded_client_list_rechecks(self):
+        x11, display, _app_client, _canvas, _other = _x11_client(include_ewmh=False)
+        x11._net_client_ids = lambda: None
+        self.assertFalse(x11.register_application_window(11))
+        self.assertEqual(x11._registered_application_windows, set())
+        self.assertEqual(display.sync_count, 2)
+
+    def test_xrandr_missing_primary_uses_only_one_active_output(self):
+        class GeometryClient(LinuxX11Client):
+            def __init__(self, output_ids):
+                self._closed = False
+                self._root_id = 1
+                self._randr = SimpleNamespace(Connected=0)
+                self.output_ids = tuple(output_ids)
+
+            def _root_request(self, method, *_args):
+                if method == "xrandr_get_screen_resources_current":
+                    return SimpleNamespace(config_timestamp=7, outputs=self.output_ids)
+                if method == "xrandr_get_output_primary":
+                    return SimpleNamespace(output=0)
+                raise OSError("unexpected synthetic request")
+
+            def _display_request(self, method, *args):
+                output_id = args[0]
+                if method == "xrandr_get_output_info":
+                    return SimpleNamespace(
+                        connection=0, crtc=output_id + 100,
+                        mm_width=200, mm_height=150,
+                    )
+                if method == "xrandr_get_crtc_info":
+                    index = output_id - 101
+                    return SimpleNamespace(
+                        x=40 + index * 800, y=20, width=800, height=600,
+                    )
+                raise OSError("unexpected synthetic request")
+
+        single = GeometryClient((1,))
+        geometry, origin, active = single._geometry_snapshot()
+        self.assertEqual(origin, (40, 20))
+        self.assertEqual(geometry.primary_size, (800, 600))
+        self.assertEqual(len(active), 1)
+        self.assertTrue(geometry.topology[0].primary)
+
+        multiple = GeometryClient((1, 2))
+        with self.assertRaisesRegex(OSError, "primary monitor"):
+            multiple._geometry_snapshot()
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+# OpenAI-Codex_LinuxCapture
+# Signature: OpenAI-Codex_LinuxCore

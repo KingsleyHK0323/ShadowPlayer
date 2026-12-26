@@ -10054,6 +10054,62 @@ class HistoricalPairedComparisonDisplayCallbackTests(unittest.TestCase):
         self.assertEqual(stale.writes, [])
 
 
+class PlatformRuntimeFactoryTests(unittest.TestCase):
+    def test_windows_runtime_keeps_the_dpi_gate_and_windows_adapter(self):
+        api = object()
+        adapter = object()
+        windows_factory = Mock(return_value=api)
+        action_factory = Mock(return_value=adapter)
+
+        runtime = scope_module._create_platform_runtime(
+            "win32", True,
+            windows_factory=windows_factory,
+            windows_action_factory=action_factory,
+        )
+
+        self.assertEqual(runtime, (api, adapter, True, True))
+        windows_factory.assert_called_once_with()
+        action_factory.assert_called_once_with(api)
+
+    def test_failed_linux_action_adapter_is_fail_closed_and_region_button_remains_visible(self):
+        api = SimpleNamespace(region_available=Mock(return_value=False))
+        action_factory = Mock(side_effect=OSError("synthetic X11 capability unavailable"))
+
+        runtime = scope_module._create_platform_runtime(
+            "linux", False,
+            windows_factory=Mock(side_effect=AssertionError("Windows factory was selected")),
+            windows_action_factory=Mock(),
+            linux_factory=Mock(return_value=api),
+            linux_action_factory=action_factory,
+        )
+
+        self.assertIs(runtime[0], api)
+        self.assertIsInstance(runtime[1], scope_module._UnavailableWindowActionAdapter)
+        self.assertFalse(runtime[2])
+        self.assertFalse(runtime[3])
+        self.assertTrue(scope_module._linux_region_button_visible("linux", False))
+        self.assertFalse(scope_module._linux_region_button_visible("win32", False))
+        self.assertFalse(runtime[1]._application_is_foreground(1))
+        self.assertFalse(runtime[1]._post_direction(None, None, True))
+
+    def test_incomplete_linux_action_adapter_is_replaced_with_fail_closed_adapter(self):
+        api = SimpleNamespace(region_available=Mock(return_value=True))
+        incomplete_adapter = SimpleNamespace(_post_direction=Mock(return_value=True))
+
+        runtime = scope_module._create_platform_runtime(
+            "linux", False,
+            windows_factory=Mock(side_effect=AssertionError("Windows factory was selected")),
+            windows_action_factory=Mock(),
+            linux_factory=Mock(return_value=api),
+            linux_action_factory=Mock(return_value=incomplete_adapter),
+        )
+
+        self.assertIsInstance(runtime[1], scope_module._UnavailableWindowActionAdapter)
+        self.assertTrue(runtime[2])
+        self.assertFalse(runtime[3])
+        self.assertFalse(runtime[1]._post_direction(None, None, True))
+
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -10063,3 +10119,5 @@ if __name__ == "__main__":
 # Layout: OpenAI-Codex_layout_architect
 # Signature: OpenAI-Codex_SourceCode03
 # Signature: OpenAI-Codex_SourceCode01
+# Signature: OpenAI-Codex_AppLinux
+# Signature: OpenAI-Codex_LinuxCore

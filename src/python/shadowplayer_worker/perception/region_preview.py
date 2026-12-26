@@ -22,6 +22,37 @@ def _same_display(api, expected, dpi_window):
         return False
 
 
+def _is_linux_x11_api(api):
+    return getattr(api, "is_x11_capture_backend", None) is True
+
+
+def _capture_linux_region(area, size, api, *, expected_geometry, dpi_window):
+    """Capture only the selected X11 rectangle and reject geometry changes."""
+    available = getattr(api, "region_available", None)
+    capture_region = getattr(api, "capture_region", None)
+    if not callable(available) or available() is not True or not callable(capture_region):
+        raise PermissionError("X11 primary-region capture is unavailable. Select again.")
+    if expected_geometry is None or type(dpi_window) is not int or dpi_window <= 0:
+        raise ValueError("Display authorization is unavailable. Select again.")
+    if (getattr(expected_geometry, "primary_size", None) != tuple(size)
+            or api.primary_size() != tuple(size)
+            or not _same_display(api, expected_geometry, dpi_window)):
+        raise ValueError("Display geometry changed. Select again.")
+    left, top, right, bottom = area
+    image = capture_region((left, top, right, bottom))
+    try:
+        expected_size = (right - left, bottom - top)
+        if (image is None or getattr(image, "size", None) != expected_size
+                or api.primary_size() != tuple(size)
+                or not _same_display(api, expected_geometry, dpi_window)):
+            raise ValueError("Display geometry changed during capture. Select again.")
+        result, image = image, None
+        return result
+    finally:
+        if image is not None:
+            _close_image(image, None)
+
+
 def _close_image(image, callback):
     try:
         if callback is None:
@@ -35,6 +66,12 @@ def _close_image(image, callback):
 def capture(area, size, api, *, expected_geometry=None, dpi_window=None,
             close_image=None):
     """Copy one confirmed primary-display region into a bounded memory buffer."""
+    if _is_linux_x11_api(api):
+        x, y, right, bottom = bounds(area[:2], area[2:], size)
+        return _capture_linux_region(
+            (x, y, right, bottom), size, api, expected_geometry=expected_geometry,
+            dpi_window=dpi_window,
+        )
     from PIL import Image
     import struct
 
@@ -101,19 +138,37 @@ def select_region(root, api, receive, status, *, selection_token=None,
     """Select and deliver one primary-display region under a single-use token."""
     import tkinter as tk
 
+    linux_x11 = _is_linux_x11_api(api)
     token = object() if selection_token is None else selection_token
     is_current = is_current or (lambda _token: True)
+    if linux_x11:
+        available = getattr(api, "region_available", None)
+        if not callable(available) or available() is not True:
+            message = "X11 primary-region capture is unavailable. Select a window instead."
+            if on_finished is not None:
+                try:
+                    on_finished(token, False, message)
+                except Exception:
+                    pass
+            elif callable(getattr(status, "set", None)):
+                try:
+                    status.set(message)
+                except Exception:
+                    pass
+            return None
     phase = ["pending"]
     root_restored = [False]
     finish_notified = [False]
     overlay = panel = None
     expected_geometry = None
     size = None
+    origin = (0, 0)
     start = area = None
 
     def authorized():
         try:
-            return is_current(token) is True
+            return (is_current(token) is True
+                    and (not linux_x11 or api.region_available() is True))
         except Exception:
             return False
 
@@ -158,15 +213,23 @@ def select_region(root, api, receive, status, *, selection_token=None,
         root.withdraw()
         overlay = tk.Toplevel(root)
         overlay.overrideredirect(True)
-        overlay.attributes("-topmost", True)
-        overlay.attributes("-alpha", .38)
+        if not linux_x11:
+            overlay.attributes("-topmost", True)
+            overlay.attributes("-alpha", .38)
         size = api.primary_size()
         if (not isinstance(size, tuple) or len(size) != 2
                 or any(type(value) is not int or value <= 0 for value in size)):
             raise ValueError("Primary display geometry is unavailable.")
         if expected_primary_size is not None and size != expected_primary_size:
             raise ValueError("Primary display dimensions changed. Select again.")
-        overlay.geometry(f"{size[0]}x{size[1]}+0+0")
+        if linux_x11:
+            origin = api.primary_root_origin()
+            if (type(origin) is not tuple or len(origin) != 2
+                    or any(type(value) is not int for value in origin)):
+                raise ValueError("Primary display geometry is unavailable.")
+            overlay.geometry(f"{size[0]}x{size[1]}{origin[0]:+d}{origin[1]:+d}")
+        else:
+            overlay.geometry(f"{size[0]}x{size[1]}+0+0")
         overlay.wait_visibility()
         overlay_id = overlay.winfo_id()
         expected_geometry = api.display_geometry(overlay_id)
@@ -174,6 +237,11 @@ def select_region(root, api, receive, status, *, selection_token=None,
                 or getattr(expected_geometry, "primary_size", None) != size
                 or not _same_display(api, expected_geometry, overlay_id)):
             raise ValueError("Primary display geometry could not be verified.")
+        if linux_x11:
+            overlay.lift()
+        else:
+            overlay.attributes("-topmost", True)
+            overlay.attributes("-alpha", .38)
         panel = tk.Canvas(overlay, bg="#001322", highlightthickness=0, cursor="crosshair")
         panel.pack(fill="both", expand=True)
         panel.create_text(
@@ -215,7 +283,7 @@ def select_region(root, api, receive, status, *, selection_token=None,
                 if not authorized():
                     finish_selection(False, "Region selection expired. Select again.", silent=True)
                     return
-                if ((panel.winfo_rootx(), panel.winfo_rooty()) != (0, 0)
+                if ((panel.winfo_rootx(), panel.winfo_rooty()) != origin
                         or (panel.winfo_width(), panel.winfo_height()) != size
                         or not _same_display(api, expected_geometry, overlay_id)):
                     finish_selection(False, "Display geometry changed. Select again.")
@@ -225,11 +293,12 @@ def select_region(root, api, receive, status, *, selection_token=None,
                 overlay.withdraw()
                 if not authorized() or not _same_display(api, expected_geometry, overlay_id):
                     raise PermissionError("Region selection expired or display geometry changed")
-                flush_result = api.DwmFlush()
-                if type(flush_result) is not int or flush_result != 0:
-                    raise OSError("The display did not finish updating. Select again.")
-                if not authorized() or not _same_display(api, expected_geometry, overlay_id):
-                    raise PermissionError("Region selection expired or display geometry changed")
+                if not linux_x11:
+                    flush_result = api.DwmFlush()
+                    if type(flush_result) is not int or flush_result != 0:
+                        raise OSError("The display did not finish updating. Select again.")
+                    if not authorized() or not _same_display(api, expected_geometry, overlay_id):
+                        raise PermissionError("Region selection expired or display geometry changed")
                 image = capture(
                     area, size, api, expected_geometry=expected_geometry,
                     dpi_window=overlay_id, close_image=close_image,
@@ -269,3 +338,7 @@ def select_region(root, api, receive, status, *, selection_token=None,
         )
         return None
     return cancel
+
+
+# OpenAI-Codex_LinuxCapture
+# Signature: OpenAI-Codex_LinuxCore

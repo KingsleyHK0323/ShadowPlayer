@@ -425,7 +425,7 @@ The 1.0.0 Public Beta target includes learning from player input, understanding 
 
 The normal course repeats for comparison. Matching a score alone cannot establish human-like behavior. No human benchmark has been collected. <!-- OpenAI-Codex -->
 
-**Platform roadmap.** Development currently targets Windows only. Windows 10 and Windows 11 are the initial targets. Each later Windows release will be tested separately before support is announced. Linux support is planned for the future and is currently unavailable. A complete desktop package has yet to be verified on any operating system. <!-- OpenAI-Codex_platform_docs -->
+**Platform roadmap.** Windows remains the published Snapshot target. Linux x86-64 development is in progress; see the platform status and validation boundaries below. <!-- OpenAI-Codex_platform_docs -->
 
 ## Current building blocks
 
@@ -452,6 +452,23 @@ The normal course repeats for comparison. Matching a score alone cannot establis
   </tr>
 </table>
 
+## Windows and Linux development status
+
+The published [Snapshot v1.0.1](https://github.com/KingsleyHK0323/ShadowPlayer/releases/tag/Snapshot-v1.0.1) is a Windows x64 evaluation package. Its assets and tag remain unchanged. The Windows Setup EXE and MSI are unsigned. Verify the full SHA-256 against the release checksum before installing. Back up the learning ZIP and the complete workspace separately before upgrading. An installer can replace the installed application; it must not be used as a backup of user files.
+
+Linux development targets Ubuntu 24.04 x86-64 with a one-folder GUI and sibling Practice executable. The proposed hosted artifacts are ShadowPlayer_1.0.1_amd64.deb, ShadowPlayer_1.0.1_linux-x86_64.tar.gz, and SHA256SUMS-linux-x86_64.txt. See [Linux packaging](packaging/linux/README.md). These artifacts have not been established as released or accepted. The Debian package uses /opt/shadowplayer; a separately extracted archive can be kept in a new directory. Check existing installations and back up data before installing.
+
+Linux window and input support depends on an available X11 or XWayland connection and the selected window's verified identity. Native Wayland capture and control are not established. The app must fail closed when the required capability is unavailable. No desktop-wide capture or automatic permission is implied.
+
+### Check a learning ZIP across platforms
+
+1. On the source system, use **Learning data → Export selected…** with **Learning data** and **Model (included in learning ZIP)**. Review the preview and save to a new file. Keep the original and separately back up workspace JSON, JSONL and SQLite files and any separately exported review log.
+2. Copy the ZIP to the other system. Use **Load local learning ZIP…** and inspect the version, sources and row counts before confirming replacement. Export any current model you need to retain first. Loading does not grant capture, AI or input permissions.
+3. Compare the restored examples, action directions and values, source labels and model behavior against the source. Re-export to a new ZIP and reopen it to check the same information. Retain the original until both directions have been checked. Cross-platform and future-version compatibility require validation with copies.
+
+Hosted checks must verify the actual packaged binaries, self-checks, installation and removal, synthetic ZIP round trips and authorized first-party Practice capture on each platform. A Windows hosted Practice check has reported PRACTICE_CAPTURE_EMPTY with valid image dimensions but black pixels. That observation alone does not identify the cause. Verify a non-empty capture of the owned Practice canvas on hosted Windows without substituting images, capturing the desktop or relaxing checks. These checks do not establish real-game, hardware or full user acceptance.
+
+<!-- OpenAI-Codex_SourceCode03 -->
 ## Quick start
 
 Use Python 3.10 or newer. The mock application uses only the Python standard library. Run commands from the `Source_Code` directory.

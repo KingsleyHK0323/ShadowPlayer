@@ -1,4 +1,4 @@
-"""Retain a bounded Windows preview and inspect Signal Catch pixels locally.
+"""Retain a bounded desktop preview and inspect Signal Catch pixels locally.
 
 Analysis reads only the selected 480x300 preview and an optional local ZIP model.
 OpenAI-Codex
@@ -137,6 +137,172 @@ def _thread_dpi_scoped_main(function):
         with thread_dpi_awareness_context(setter) as active:
             return function(argv, _dpi_context_active=active)
     return run
+
+
+class _RegisteredTkModule:
+    """Register Tk-owned Linux top-level windows with the local X11 backend."""
+
+    def __init__(self, tkinter_module, window_api):
+        self._tkinter_module = tkinter_module
+        self._window_api = window_api
+        self.last_registered = False
+
+    def __getattr__(self, name):
+        return getattr(self._tkinter_module, name)
+
+    def Tk(self, *args, **kwargs):
+        if len(args) < 3:
+            kwargs.setdefault("className", "ShadowPlayer")
+        return self._tkinter_module.Tk(*args, **kwargs)
+
+    def register_tk_window(self, window, expected_title):
+        """Register a mapped, correctly titled Tk client before it accepts input."""
+        self.last_registered = False
+        try:
+            if (type(expected_title) is not str or not expected_title
+                    or window.title() != expected_title
+                    or window.winfo_class() != "ShadowPlayer"):
+                return False
+            window.update_idletasks()
+            if window.winfo_ismapped() != 1 and not self._wait_for_mapping(window):
+                return False
+            self.last_registered = (
+                self._window_api.register_application_window(window) is True
+            )
+            return self.last_registered
+        except Exception:
+            self.last_registered = False
+            return False
+
+    def _wait_for_mapping(self, window):
+        marker = self._tkinter_module.BooleanVar(master=window, value=False)
+        binding_id = window.bind(
+            "<Map>",
+            lambda event: marker.set(True) if event.widget is window else None,
+            add="+",
+        )
+        timeout_id = window.after(1500, lambda: marker.set(True))
+        try:
+            window.wait_variable(marker)
+        finally:
+            if timeout_id is not None:
+                window.after_cancel(timeout_id)
+            if binding_id:
+                window.unbind("<Map>", binding_id)
+        return window.winfo_ismapped() == 1
+
+
+class _UnavailableWindowActionAdapter:
+    """Fail closed when the Linux action backend cannot be initialized."""
+
+    def _application_is_foreground(self, *_args):
+        return False
+
+    def _target_is_current(self, *_args):
+        return False
+
+    def _target_scope_is_uncovered(self, *_args):
+        return False
+
+    def _request_target_foreground(self, *_args):
+        return False
+
+    def _target_is_foreground(self, *_args):
+        return False
+
+    def _post_direction(self, *_args):
+        return False
+
+
+def _create_platform_runtime(
+    platform_name, dpi_context_active, *, windows_factory, windows_action_factory,
+    linux_factory=None, linux_action_factory=None,
+):
+    """Create only the platform adapters allowed for this app process."""
+    if platform_name == "win32":
+        if not callable(windows_factory) or not callable(windows_action_factory):
+            raise RuntimeError("The Windows preview adapters are unavailable")
+        api = windows_factory()
+        return api, windows_action_factory(api), dpi_context_active is True, True
+    if platform_name == "linux":
+        if not callable(linux_factory) or not callable(linux_action_factory):
+            raise RuntimeError("The Linux preview adapters are unavailable")
+        api = linux_factory()
+        try:
+            region_enabled = api.region_available() is True
+        except Exception:
+            region_enabled = False
+        try:
+            action_adapter = linux_action_factory(api)
+            required_methods = (
+                "_application_is_foreground", "_target_is_current",
+                "_target_scope_is_uncovered", "_request_target_foreground",
+                "_target_is_foreground", "_post_direction",
+            )
+            if any(not callable(getattr(action_adapter, name, None))
+                   for name in required_methods):
+                raise RuntimeError("The Linux window action adapter is incomplete")
+            action_adapter_available = True
+        except Exception:
+            action_adapter = _UnavailableWindowActionAdapter()
+            action_adapter_available = False
+        return api, action_adapter, region_enabled, action_adapter_available
+    raise ValueError("Scope preview requires a supported desktop platform")
+
+
+def _register_linux_app_or_disable(registered_tk, root, title, api):
+    """Close the native backend if the app window cannot be verified."""
+    try:
+        registered = registered_tk.register_tk_window(root, title) is True
+    except Exception:
+        registered = False
+    if not registered:
+        api.close()
+    return registered
+
+
+def _linux_region_button_visible(platform_name, region_enabled):
+    """Keep the explicit region action visible when Linux capture is unavailable."""
+    return platform_name == "linux" or region_enabled is True
+
+
+def _embedded_canvas_capture_options(platform_name, api, *, enabled=True):
+    """Pass only the Linux backend's bounded in-app canvas capture callback."""
+    if platform_name != "linux" or enabled is not True:
+        return {}
+    capture = getattr(api, "capture_canvas", None)
+    if not callable(capture):
+        raise RuntimeError("Linux in-app canvas capture is unavailable")
+    return {"canvas_capture": capture}
+
+
+def _platform_local_storage_paths(
+        platform_name, *, notice_path_factory, preferences_path_factory,
+        linux_config_base_factory=None, linux_state_directory_factory=None):
+    """Resolve local config paths without creating directories or changing Windows paths."""
+    if platform_name == "win32":
+        return notice_path_factory(), preferences_path_factory()
+    if platform_name != "linux":
+        raise ValueError("Local storage requires a supported desktop platform")
+    if not callable(linux_config_base_factory) or not callable(linux_state_directory_factory):
+        raise RuntimeError("The Linux local storage adapter is unavailable")
+    config_base = Path(linux_config_base_factory())
+    state_directory = Path(linux_state_directory_factory())
+    if (not config_base.is_absolute()
+            or state_directory != config_base / "ShadowPlayer"):
+        raise ValueError("The Linux local storage paths are inconsistent")
+    config_value = os.fspath(config_base)
+    return notice_path_factory(config_value), preferences_path_factory(config_value)
+
+
+def _ensure_platform_state_directory(
+        platform_name, *, ensure_private_directory, state_directory_factory):
+    """Create private Linux state storage only after the caller has consent."""
+    if platform_name != "linux":
+        return
+    if not callable(ensure_private_directory) or not callable(state_directory_factory):
+        raise RuntimeError("The Linux local storage adapter is unavailable")
+    ensure_private_directory(state_directory_factory())
 
 
 def _window_geometry_module():
@@ -2981,6 +3147,9 @@ def load_local_learning_package(path):
         get_drive_type.restype = wt.UINT
         if get_drive_type(drive + "\\") == 4:  # DRIVE_REMOTE
             raise ValueError("Network locations are not supported")
+    elif sys.platform == "linux":
+        from shadowplayer_worker.privacy.linux_storage import require_local_path
+        require_local_path(candidate)
     from shadowplayer_worker.learning.learning_package import load_learning_project
     return load_learning_project(candidate)
 
@@ -5033,8 +5202,8 @@ def format_teach_comparison_headline(comparison):
 def main(argv=None, *, _dpi_context_active=False):
     startup_options = parse_startup_options(argv)
     ui_test_screen2 = startup_options.ui_test_screen2
-    if sys.platform != "win32":
-        raise SystemExit("Scope preview requires Windows")
+    if sys.platform not in ("win32", "linux"):
+        raise SystemExit("Scope preview requires Windows or Linux")
     import tkinter as tk
     from tkinter import ttk, messagebox, simpledialog, filedialog
     from tkinter import font as tkfont
@@ -5122,7 +5291,6 @@ def main(argv=None, *, _dpi_context_active=False):
     from shadowplayer_worker.app import visual_frame_search_ui as frame_search_ui
     from shadowplayer_worker.app.window_action_ui import OneDirectionActionPanel
     from shadowplayer_worker.devices.window_action import Direction, WindowActionGate
-    from shadowplayer_worker.devices.window_action_win32 import Win32WindowActionAdapter
     from shadowplayer_worker.practice.visual_play import main as create_embedded_play
     from shadowplayer_worker.privacy.privacy_notice import (
         LEGAL_LINKS, NOTICE_LAST_UPDATED, NOTICE_VERSION, complete_notice_decision,
@@ -5133,26 +5301,81 @@ def main(argv=None, *, _dpi_context_active=False):
         build_settings_data_summary, open_about_dialog, run_startup_notice,
     )
 
+    windows_action_factory = None
+    linux_factory = None
+    linux_action_factory = None
+    linux_api = None
+    registered_tk = None
+    linux_canvas_available = True
+    linux_ensure_private_directory = None
+    linux_config_base_factory = None
+    linux_state_directory_factory = None
+    if sys.platform == "win32":
+        from shadowplayer_worker.devices.window_action_win32 import Win32WindowActionAdapter
+        windows_action_factory = Win32WindowActionAdapter
+    else:
+        from shadowplayer_worker.devices.linux_windows import LinuxWindows
+        from shadowplayer_worker.devices.window_action_linux import LinuxWindowActionAdapter
+        from shadowplayer_worker.privacy.linux_storage import (
+            ensure_private_directory as linux_ensure_private_directory,
+            linux_config_base as linux_config_base_factory,
+            linux_state_directory as linux_state_directory_factory,
+        )
+        linux_factory = LinuxWindows
+        linux_action_factory = LinuxWindowActionAdapter
+        linux_api = linux_factory()
+        registered_tk = _RegisteredTkModule(tk, linux_api)
+
     language.select("en-US")
     initial_language_selection_serial = language.selection_serial()
-    notice_path = notice_acceptance_path()
+    notice_path, configured_preferences_file = _platform_local_storage_paths(
+        sys.platform,
+        notice_path_factory=notice_acceptance_path,
+        preferences_path_factory=app_preferences_path,
+        linux_config_base_factory=linux_config_base_factory,
+        linux_state_directory_factory=linux_state_directory_factory,
+    )
+    preferences_file = None if ui_test_screen2 else configured_preferences_file
     notice_storage_warning = False
     if not notice_is_current(notice_path):
-        accepted, remember_notice = run_startup_notice(tk, ttk, webbrowser.open)
+        accepted, remember_notice = run_startup_notice(
+            registered_tk if registered_tk is not None else tk, ttk, webbrowser.open,
+        )
         if not accepted:
             return 0
-        decision = complete_notice_decision(notice_path, True, remember_notice)
-        notice_storage_warning = remember_notice and not decision.persistence_succeeded
+        if remember_notice and sys.platform == "linux":
+            try:
+                _ensure_platform_state_directory(
+                    sys.platform,
+                    ensure_private_directory=linux_ensure_private_directory,
+                    state_directory_factory=linux_state_directory_factory,
+                )
+            except (OSError, TypeError, ValueError, RuntimeError):
+                notice_storage_warning = True
+                decision = None
+            else:
+                decision = complete_notice_decision(notice_path, True, remember_notice)
+        else:
+            decision = complete_notice_decision(notice_path, True, remember_notice)
+        if decision is not None:
+            notice_storage_warning = remember_notice and not decision.persistence_succeeded
 
-    preferences_file = None if ui_test_screen2 else app_preferences_path()
     persisted_language = load_saved_display_language(preferences_file)
     _apply_saved_startup_language(
         language, initial_language_selection_serial, persisted_language,
     )
 
-    region_enabled = _dpi_context_active is True
-    api = Windows()
-    root = tk.Tk()
+    api, window_action_adapter, region_enabled, window_action_adapter_available = (
+        _create_platform_runtime(
+            sys.platform,
+            _dpi_context_active,
+            windows_factory=Windows,
+            windows_action_factory=windows_action_factory,
+            linux_factory=(lambda: linux_api) if linux_api is not None else None,
+            linux_action_factory=linux_action_factory,
+        )
+    )
+    root = registered_tk.Tk() if registered_tk is not None else tk.Tk()
     language_controller = language_ui.install(root)
     messagebox = language_ui.localized_dialogs(messagebox)
     simpledialog = language_ui.localized_dialogs(simpledialog)
@@ -5164,6 +5387,15 @@ def main(argv=None, *, _dpi_context_active=False):
     root.geometry(window_geometry)
     root.minsize(1180, 760)
     root.configure(background="#000000")
+    if ui_test_screen2 and registered_tk is not None:
+        root.deiconify()
+    if registered_tk is not None:
+        if not _register_linux_app_or_disable(registered_tk, root, window_title, api):
+            registered_tk = None
+            linux_canvas_available = False
+            region_enabled = False
+            window_action_adapter = _UnavailableWindowActionAdapter()
+            window_action_adapter_available = False
     style = ttk.Style(root)
     style.theme_use("clam")
     style.configure("Shell.TFrame", background="#000000")
@@ -5947,6 +6179,10 @@ def main(argv=None, *, _dpi_context_active=False):
     offset_y_box = ttk.Spinbox(offsets, from_=0, to=0, width=6, textvariable=offset_y)
     offset_y_box.pack(side="left", padx=2)
     status = tk.StringVar(value="Choose a window, then allow it to capture.")
+    if sys.platform == "linux" and not linux_canvas_available:
+        status.set("The current platform has no verified canvas capture adapter")
+    elif sys.platform == "linux" and window_action_adapter_available is not True:
+        status.set("The one-time action could not be verified. It will not be retried.")
     ttk.Label(center, textvariable=status, wraplength=720, justify="left").pack(anchor="w", pady=(5, 0))
     digit_strip_host = ttk.Frame(center, style="Panel.TFrame")
     digit_strip_host.pack(fill="x", pady=(4, 0))
@@ -15734,6 +15970,11 @@ def main(argv=None, *, _dpi_context_active=False):
         def persist_recent_preferences():
             if not home_storage_consent.get():
                 return None
+            _ensure_platform_state_directory(
+                sys.platform,
+                ensure_private_directory=linux_ensure_private_directory,
+                state_directory_factory=linux_state_directory_factory,
+            )
             return save_app_preferences(
                 preferences_file, home_panel_mode.get(), True, recent_learning_projects,
                 display_language=persisted_language,
@@ -15896,11 +16137,16 @@ def main(argv=None, *, _dpi_context_active=False):
                 return
             if home_storage_consent.get():
                 try:
+                    _ensure_platform_state_directory(
+                        sys.platform,
+                        ensure_private_directory=linux_ensure_private_directory,
+                        state_directory_factory=linux_state_directory_factory,
+                    )
                     saved = save_app_preferences(
                         preferences_file, home_panel_mode.get(), True, [],
                         display_language=persisted_language,
                     )
-                except (OSError, ValueError, TypeError) as error:
+                except (OSError, ValueError, TypeError, RuntimeError) as error:
                     messagebox.showerror("Could not clear recent links", str(error), parent=dialog)
                     return
                 if not saved:
@@ -15935,6 +16181,11 @@ def main(argv=None, *, _dpi_context_active=False):
             home_storage_consent.set(consent.get())
             write_succeeded = False
             try:
+                _ensure_platform_state_directory(
+                    sys.platform,
+                    ensure_private_directory=linux_ensure_private_directory,
+                    state_directory_factory=linux_state_directory_factory,
+                )
                 persisted = save_app_preferences(
                     preferences_file, home_panel_mode.get(), home_storage_consent.get(),
                     recent_learning_projects,
@@ -15943,7 +16194,7 @@ def main(argv=None, *, _dpi_context_active=False):
                     ),
                 )
                 write_succeeded = persisted is True
-            except (OSError, ValueError, TypeError) as error:
+            except (OSError, ValueError, TypeError, RuntimeError) as error:
                 home_feedback.set(f"Settings apply for this session; local save failed: {error}")
             else:
                 if persisted:
@@ -20750,6 +21001,14 @@ def main(argv=None, *, _dpi_context_active=False):
         from shadowplayer_worker.perception.region_preview import select_region
 
         nonlocal region_selection_token, region_selection_cancel
+        if sys.platform == "linux":
+            try:
+                if api.region_available() is not True:
+                    status.set("The primary display region could not be verified. Select again.")
+                    return False
+            except Exception:
+                status.set("The primary display region could not be verified. Select again.")
+                return False
         clear()
         picker.set("")
         try:
@@ -20985,7 +21244,8 @@ def main(argv=None, *, _dpi_context_active=False):
         if region_selection_token is selection_token:
             region_selection_cancel = cancel_selection
 
-    if region_enabled and not ui_test_screen2:
+    if (_linux_region_button_visible(sys.platform, region_enabled)
+            and not ui_test_screen2):
         ttk.Button(toolbar_top, text="Allow one screen region…", command=region).pack(side="left", padx=4)
         ttk.Label(toolbar_top, text="A selected region can contain overlapping windows.").pack(side="left", padx=4)
     for label, command in (("Mask next drag", begin_mask_selection),
@@ -21005,6 +21265,9 @@ def main(argv=None, *, _dpi_context_active=False):
     }
     if callable_accepts_keyword(create_embedded_play, "supplement_finished"):
         teach_options["supplement_finished"] = receive_teach_supplement
+    teach_options.update(_embedded_canvas_capture_options(
+        sys.platform, api, enabled=linux_canvas_available,
+    ))
 
     teach_scroll_host = ttk.Frame(
         feature_page_content["teach"], style="Shell.TFrame",
@@ -21163,11 +21426,16 @@ def main(argv=None, *, _dpi_context_active=False):
     teach_scroll_content.bind("<Configure>", update_teach_scroll_region)
     bind_teach_scroll_focus_widgets(teach_scroll_content)
     update_teach_supplement_controls()
-    imitate_controller = create_embedded_play(
-        imitate_game_host, model, embedded_mode="Imitation",
-        policy_changed=game_policy_changed, navigate_to_page=show_page,
-        round_stopped=source_policy_round_stopped,
-    )
+    imitate_options = {
+        "embedded_mode": "Imitation",
+        "policy_changed": game_policy_changed,
+        "navigate_to_page": show_page,
+        "round_stopped": source_policy_round_stopped,
+    }
+    imitate_options.update(_embedded_canvas_capture_options(
+        sys.platform, api, enabled=linux_canvas_available,
+    ))
+    imitate_controller = create_embedded_play(imitate_game_host, model, **imitate_options)
     bind_imitate_game_focus_widgets(imitate_game_host)
     source_policy_category.bind("<<ComboboxSelected>>", source_policy_category_changed)
     def export_selection_changed(*_args):
@@ -21300,7 +21568,7 @@ def main(argv=None, *, _dpi_context_active=False):
         cancel_selection=cancel_digit_strip_selection,
     )
     one_direction_action_panel = OneDirectionActionPanel(
-        WindowActionGate(clock=monotonic), Win32WindowActionAdapter(api),
+        WindowActionGate(clock=monotonic), window_action_adapter,
         context_provider=current_one_direction_context,
         keyboard_suggestion_provider=current_visual_keyboard_suggestion,
         revoke_capabilities=revoke_one_direction_capabilities,
@@ -21314,7 +21582,8 @@ def main(argv=None, *, _dpi_context_active=False):
     show_page("home")
     if ui_test_screen2:
         root.update_idletasks()
-        root.deiconify()
+        if registered_tk is None:
+            root.deiconify()
     root.mainloop()
 
 
@@ -21326,3 +21595,6 @@ if __name__ == "__main__":
 # Signature: OpenAI-Codex_SourceCode02
 # Signature: OpenAI-Codex_SourceCode03
 # Signature: OpenAI-Codex_SourceCode05
+# Signature: OpenAI-Codex_AppLinux
+# Signature: OpenAI-Codex_LinuxCore
+# Signature: OpenAI-Codex_SourceCode03

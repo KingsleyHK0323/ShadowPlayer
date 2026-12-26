@@ -6,8 +6,10 @@ The module has no import-time window, process, input, or capture side effects.
 from __future__ import annotations
 
 import ctypes as ct
+import importlib.util
 import json
 import math
+import os
 import re
 import sys
 import time
@@ -155,8 +157,15 @@ def practice_child_command() -> tuple[str, ...]:
             executable = Path(sys.executable).resolve(strict=True)
         except (OSError, RuntimeError, ValueError):
             raise RuntimeError("Practice target could not be started.") from None
-        if (not executable.is_file()
-                or executable.name.casefold() != "shadowplayerpractice.exe"):
+        if sys.platform == "win32":
+            name_matches = executable.name.casefold() == "shadowplayerpractice.exe"
+        elif sys.platform.startswith("linux"):
+            name_matches = executable.name == "ShadowPlayerPractice"
+        else:
+            name_matches = False
+        if not executable.is_file() or not name_matches:
+            raise RuntimeError("Practice target could not be started.")
+        if sys.platform.startswith("linux") and not os.access(executable, os.X_OK):
             raise RuntimeError("Practice target could not be started.")
         return (str(executable), "--practice-child")
 
@@ -422,11 +431,41 @@ def _stop_response(session: str, sequence: int, code: str) -> dict:
     }
 
 
-def run_target_process(stdin, stdout, win32_api=None) -> int:
-    """Serve JSONL v1 over the supplied streams and injected/native window API."""
+def _default_window_api():
+    if sys.platform == "win32":
+        return ShadowPlayerPracticeV1()
+    if sys.platform.startswith("linux"):
+        if __package__:
+            from .practice_target_linux import ShadowPlayerPracticeLinuxV1
+        else:
+            script_path = Path(__file__).resolve(strict=True)
+            module_path = script_path.with_name("practice_target_linux.py").resolve(strict=True)
+            if module_path.parent != script_path.parent or not module_path.is_file():
+                raise OSError("The Linux practice backend is unavailable")
+            spec = importlib.util.spec_from_file_location(
+                "_shadowplayer_practice_target_linux_v1", module_path,
+            )
+            if spec is None or spec.loader is None:
+                raise OSError("The Linux practice backend is unavailable")
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            ShadowPlayerPracticeLinuxV1 = module.ShadowPlayerPracticeLinuxV1
+        return ShadowPlayerPracticeLinuxV1(
+            window_title=WINDOW_TITLE,
+            window_class_name=WINDOW_CLASS_NAME,
+        )
+    raise OSError("The practice target platform is unsupported")
 
+
+def run_target_process(stdin, stdout, win32_api=None, *, window_api=None) -> int:
+    """Serve JSONL v1 with a platform window backend or the legacy Win32 injection."""
+
+    if win32_api is not None and window_api is not None:
+        return 2
     try:
-        api = win32_api if win32_api is not None else ShadowPlayerPracticeV1()
+        api = window_api if window_api is not None else (
+            win32_api if win32_api is not None else _default_window_api()
+        )
     except Exception:
         return 2
     started_at = _monotonic(api)
@@ -636,7 +675,7 @@ class ShadowPlayerPracticeV1:
         self._wndproc_type = ct.WINFUNCTYPE(ct.c_ssize_t, ct.c_void_p, ct.c_uint,
                                             ct.c_size_t, ct.c_ssize_t)
         class Point(ct.Structure):
-            _fields_ = [("x", ct.c_long), ("y", ct.c_long)]
+            _fields_ = [("x", ct.c_int32), ("y", ct.c_int32)]
 
         class Message(ct.Structure):
             _fields_ = [
@@ -776,7 +815,7 @@ class ShadowPlayerPracticeV1:
                     _fields_ = [
                         ("hdc", ct.c_void_p),
                         ("fErase", ct.c_int),
-                        ("rcPaint", ct.c_long * 4),
+                        ("rcPaint", ct.c_int32 * 4),
                         ("fRestore", ct.c_int),
                         ("fIncUpdate", ct.c_int),
                         ("rgbReserved", ct.c_byte * 32),
@@ -828,8 +867,8 @@ class ShadowPlayerPracticeV1:
 
         class Rect(ct.Structure):
             _fields_ = [
-                ("left", ct.c_long), ("top", ct.c_long),
-                ("right", ct.c_long), ("bottom", ct.c_long),
+                ("left", ct.c_int32), ("top", ct.c_int32),
+                ("right", ct.c_int32), ("bottom", ct.c_int32),
             ]
 
         class WindowClassEx(ct.Structure):
@@ -965,3 +1004,5 @@ if __name__ == "__main__":
 
 # OpenAI-Codex_beta_practice_target
 # OpenAI-Codex_SourceCode02
+# OpenAI-Codex_LinuxPractice
+# Signature: OpenAI-Codex_LinuxCore

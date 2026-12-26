@@ -1,0 +1,1132 @@
+"""Build the hosted Linux x86-64 one-folder payload, deb, archive, and checksums."""
+
+from __future__ import annotations
+
+import gzip
+import hashlib
+import importlib.metadata
+import os
+from pathlib import Path, PurePosixPath
+import platform
+import re
+import shutil
+import stat
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+from dependencies import PINNED_WHEELS
+
+
+VERSION = "1.0.1"
+ARCHITECTURE = "amd64"
+DEB_FILENAME = "ShadowPlayer_1.0.1_amd64.deb"
+TAR_FILENAME = "ShadowPlayer_1.0.1_linux-x86_64.tar.gz"
+CHECKSUM_FILENAME = "SHA256SUMS-linux-x86_64.txt"
+MAX_NOTICE_FILE_BYTES = 2 * 1024 * 1024
+MAX_NOTICE_TOTAL_BYTES = 8 * 1024 * 1024
+MAX_NOTICE_FILES = 32
+MAX_PAYLOAD_FILES = 100_000
+MAX_PAYLOAD_BYTES = 2 * 1024 * 1024 * 1024
+LICENSE_SUFFIXES = {"", ".txt", ".md", ".rst", ".terms"}
+EXPLICIT_RUNTIME_DEPENDENCIES = ("libxi6",)
+
+
+class LinuxBuildError(RuntimeError):
+    """A fixed fail-closed Linux packaging error."""
+
+
+def _is_reparse(path: Path) -> bool:
+    try:
+        info = path.lstat()
+    except OSError:
+        return True
+    return path.is_symlink() or bool(getattr(info, "st_file_attributes", 0) & 0x400)
+
+
+def _regular_file(path: Path, *, limit: int | None = None) -> bool:
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    return (
+        stat.S_ISREG(info.st_mode)
+        and not _is_reparse(path)
+        and info.st_size > 0
+        and (limit is None or 0 <= info.st_size <= limit)
+    )
+
+
+def _read_regular(path: Path, *, limit: int) -> bytes:
+    if not _regular_file(path, limit=limit):
+        raise LinuxBuildError("A required packaging input is not a bounded regular file.")
+    try:
+        data = path.read_bytes()
+    except OSError:
+        raise LinuxBuildError("A required packaging input could not be read.") from None
+    if len(data) != path.stat().st_size or len(data) > limit:
+        raise LinuxBuildError("A packaging input changed while it was read.")
+    return data
+
+
+def _write_exclusive(path: Path, data: bytes, *, mode: int = 0o644) -> None:
+    try:
+        with path.open("xb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        path.chmod(mode)
+    except FileExistsError:
+        raise LinuxBuildError("A packaging output already exists.") from None
+    except OSError:
+        raise LinuxBuildError("A packaging output could not be written.") from None
+
+
+def _runner_identity():
+    if (os.environ.get("GITHUB_ACTIONS") != "true"
+            or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted"
+            or os.environ.get("RUNNER_OS") != "Linux"
+            or os.environ.get("RUNNER_ARCH") != "X64"):
+        raise LinuxBuildError("A GitHub-hosted Linux x86-64 runner is required.")
+    if (sys.platform != "linux" or platform.machine().casefold() not in ("x86_64", "amd64")
+            or struct.calcsize("P") != 8 or tuple(sys.version_info[:3]) != (3, 14, 11)):
+        raise LinuxBuildError("The Linux build requires CPython 3.14.11 x86-64.")
+    if sys.prefix == sys.base_prefix:
+        raise LinuxBuildError("The Linux build requires an isolated Python environment.")
+    if not hasattr(platform, "freedesktop_os_release"):
+        raise LinuxBuildError("The Ubuntu runner identity is unavailable.")
+    try:
+        release = platform.freedesktop_os_release()
+    except OSError:
+        raise LinuxBuildError("The Ubuntu runner identity is unavailable.") from None
+    if release.get("ID") != "ubuntu" or release.get("VERSION_ID") != "24.04":
+        raise LinuxBuildError("The Linux package target is Ubuntu 24.04 x86-64.")
+    runner_temp_value = os.environ.get("RUNNER_TEMP")
+    if not runner_temp_value:
+        raise LinuxBuildError("The GitHub runner temporary directory is unavailable.")
+    runner_temp = Path(runner_temp_value)
+    if _is_reparse(runner_temp) or not runner_temp.is_dir():
+        raise LinuxBuildError("The GitHub runner temporary directory is unsafe.")
+    try:
+        runner_temp = runner_temp.resolve(strict=True)
+    except (OSError, RuntimeError):
+        raise LinuxBuildError("The GitHub runner temporary directory is unavailable.") from None
+    return runner_temp
+
+
+def _output_path(value: str, runner_temp: Path) -> Path:
+    if not isinstance(value, str) or not value or "\0" in value:
+        raise LinuxBuildError("The output directory is invalid.")
+    raw = Path(value)
+    if any(part == ".." for part in raw.parts):
+        raise LinuxBuildError("The output directory cannot contain parent traversal.")
+    candidate = raw if raw.is_absolute() else runner_temp / raw
+    if re.fullmatch(r"[A-Za-z0-9._-]{1,128}", candidate.name) is None:
+        raise LinuxBuildError("The output directory name is invalid.")
+    try:
+        parent = candidate.parent.resolve(strict=True)
+    except (OSError, RuntimeError, ValueError):
+        raise LinuxBuildError("The output directory parent is unavailable.") from None
+    if parent != runner_temp:
+        raise LinuxBuildError("The output directory must be a new direct child of RUNNER_TEMP.")
+    if candidate.exists() or candidate.is_symlink():
+        raise LinuxBuildError("The output directory must not already exist.")
+    return candidate
+
+
+def _require_build_tools():
+    missing = tuple(name for name in (
+        "dpkg-deb", "dpkg-query", "dpkg-shlibdeps", "ldd", "readelf",
+    )
+                    if shutil.which(name) is None)
+    if missing:
+        raise LinuxBuildError("The Ubuntu runner is missing a required Debian packaging tool.")
+
+
+def _required_inputs(source_root: Path, spec_dir: Path) -> dict[str, Path]:
+    package_root = source_root / "src" / "python" / "shadowplayer_worker"
+    result = {
+        "license": source_root / "LICENSE",
+        "icon": package_root / "assets" / "shadowplayer-app-icon.png",
+        "spec": spec_dir / "ShadowPlayer.spec",
+        "gui_entry": spec_dir / "entry_gui.py",
+        "practice_entry": spec_dir / "entry_practice.py",
+        "xlib_hook": spec_dir / "hook-Xlib.py",
+        "runtime_hook": spec_dir / "rthook_xlib.py",
+        "dependencies": spec_dir / "dependencies.py",
+    }
+    for name, path in result.items():
+        if not _regular_file(path, limit=4 * 1024 * 1024):
+            raise LinuxBuildError(f"A required Linux build input is unavailable: {name}.")
+    return result
+
+
+def _license_candidates(base: Path):
+    for name in ("LICENSE.txt", "LICENSE", "LICENSE.md"):
+        yield base / name
+
+
+def _copy_notice(source: Path, target_dir: Path, name: str) -> tuple[str, int]:
+    if _is_reparse(source) or not source.is_file():
+        raise LinuxBuildError("A required third-party license notice is unavailable.")
+    try:
+        info = source.stat()
+        if not 0 < info.st_size <= MAX_NOTICE_FILE_BYTES:
+            raise LinuxBuildError("A third-party license notice has an invalid size.")
+        data = source.read_bytes()
+    except OSError:
+        raise LinuxBuildError("A required third-party license notice is unavailable.") from None
+    if len(data) != info.st_size:
+        raise LinuxBuildError("A third-party license notice changed while it was read.")
+    if not re.fullmatch(r"[A-Za-z0-9._-]{1,120}", name):
+        raise LinuxBuildError("A third-party license notice name is invalid.")
+    _write_exclusive(target_dir / name, data)
+    return name, len(data)
+
+
+def _distribution_license_files(distribution_name: str):
+    try:
+        distribution = importlib.metadata.distribution(distribution_name)
+        files = distribution.files or ()
+        root = Path(distribution.locate_file("")).resolve(strict=True)
+    except Exception:
+        raise LinuxBuildError("A pinned build distribution license is unavailable.") from None
+    candidates = []
+    for item in files:
+        relative = PurePosixPath(str(item))
+        basename = relative.name.casefold()
+        suffix = Path(relative.name).suffix.casefold()
+        if basename.startswith(("license", "copying", "notice")) and suffix in LICENSE_SUFFIXES:
+            source = Path(distribution.locate_file(item))
+            try:
+                resolved = source.resolve(strict=True)
+                resolved.relative_to(root)
+            except (OSError, RuntimeError, ValueError):
+                raise LinuxBuildError("A package notice points outside its installed distribution.") from None
+            if _is_reparse(source) or not source.is_file():
+                raise LinuxBuildError("A package notice is not an ordinary file.")
+            candidates.append((str(relative).casefold(), relative.name, source))
+    candidates.sort(key=lambda item: item[0])
+    if not candidates or len(candidates) > 8:
+        raise LinuxBuildError("A pinned build distribution notice set is missing or ambiguous.")
+    return distribution, candidates
+
+
+def _python_notice(base_prefix: Path, notices_dir: Path) -> tuple[str, int]:
+    for candidate in _license_candidates(base_prefix):
+        if candidate.is_file() and not _is_reparse(candidate):
+            return _copy_notice(candidate, notices_dir, "Python-LICENSE" + (candidate.suffix or ".txt"))
+    raise LinuxBuildError("The setup-python license notice is unavailable.")
+
+
+def _verify_pinned_distributions() -> None:
+    for _project, distribution_name, version, _filename, _digest in PINNED_WHEELS:
+        try:
+            installed = importlib.metadata.version(distribution_name)
+        except importlib.metadata.PackageNotFoundError:
+            raise LinuxBuildError("A verified Linux build distribution is missing.") from None
+        if installed != version:
+            raise LinuxBuildError("An installed Linux build distribution differs from its fixed pin.")
+
+
+def _ldd_library_path(binary: Path, soname: str) -> Path:
+    ldd = shutil.which("ldd")
+    if ldd is None:
+        raise LinuxBuildError("The Ubuntu runner is missing ldd.")
+    environment = dict(os.environ)
+    environment["LC_ALL"] = "C"
+    try:
+        result = subprocess.run(
+            [ldd, str(binary)], env=environment, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            encoding="utf-8", errors="replace", check=False,
+        )
+    except OSError:
+        raise LinuxBuildError("The setup-python Tcl/Tk runtime could not be resolved.") from None
+    if result.returncode != 0 or result.stderr.strip() or "not found" in result.stdout:
+        raise LinuxBuildError("The setup-python Tcl/Tk runtime has an unresolved library.")
+    pattern = re.compile(
+        rf"^\s*{re.escape(soname)}\s+=>\s+(?P<path>/\S+)\s+"
+        r"\(0x[0-9A-Fa-f]+\)\s*$",
+        re.MULTILINE,
+    )
+    matches = pattern.findall(result.stdout)
+    if len(matches) != 1:
+        raise LinuxBuildError("The setup-python Tcl/Tk runtime source is ambiguous.")
+    try:
+        resolved = Path(matches[0]).resolve(strict=True)
+        info = resolved.lstat()
+    except (OSError, RuntimeError, ValueError):
+        raise LinuxBuildError("The setup-python Tcl/Tk runtime file is unavailable.") from None
+    if not stat.S_ISREG(info.st_mode) or _is_reparse(resolved):
+        raise LinuxBuildError("The setup-python Tcl/Tk runtime file is unsafe.")
+    return resolved
+
+
+def _dpkg_owner_identity(path: Path):
+    dpkg_query = shutil.which("dpkg-query")
+    if dpkg_query is None:
+        raise LinuxBuildError("The Ubuntu runner is missing dpkg-query.")
+    try:
+        owner_result = subprocess.run(
+            [dpkg_query, "--search", str(path)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", errors="replace", check=False,
+        )
+    except OSError:
+        raise LinuxBuildError("The Tcl/Tk runtime package owner could not be checked.") from None
+    if owner_result.returncode != 0 or owner_result.stderr.strip():
+        return None
+    owner_lines = tuple(line.strip() for line in owner_result.stdout.splitlines() if line.strip())
+    if len(owner_lines) != 1 or ": " not in owner_lines[0]:
+        raise LinuxBuildError("The Tcl/Tk runtime package owner is ambiguous.")
+    package_spec, owned_path = owner_lines[0].split(": ", maxsplit=1)
+    if owned_path != str(path) or re.fullmatch(r"[a-z0-9][a-z0-9+.-]*(?::[a-z0-9]+)?", package_spec) is None:
+        raise LinuxBuildError("The Tcl/Tk runtime package owner record is invalid.")
+    try:
+        version_result = subprocess.run(
+            [dpkg_query, "--show", "--showformat=${Version}", package_spec],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", errors="replace", check=False,
+        )
+    except OSError:
+        raise LinuxBuildError("The Tcl/Tk runtime package version could not be checked.") from None
+    version = version_result.stdout.strip()
+    if (version_result.returncode != 0 or version_result.stderr.strip()
+            or not version or "\n" in version or "\r" in version):
+        raise LinuxBuildError("The Tcl/Tk runtime package version is unavailable.")
+    return package_spec.split(":", maxsplit=1)[0], package_spec, version
+
+
+def _package_upstream_version(version: str) -> str | None:
+    match = re.match(r"^(?:[0-9]+:)?(?P<upstream>[0-9]+\.[0-9]+\.[0-9]+)(?:[+~.-].*)?$", version)
+    return None if match is None else match.group("upstream")
+
+
+def _notice_source_identity(path: Path, runtime_path: Path, runtime_owner,
+                            allowed_packages: tuple[str, ...]) -> str | None:
+    try:
+        if _is_reparse(path):
+            return None
+        resolved = path.resolve(strict=True)
+        info = resolved.lstat()
+        if not stat.S_ISREG(info.st_mode) or _is_reparse(resolved):
+            return None
+        base_prefix = Path(sys.base_prefix).resolve(strict=True)
+        relative = resolved.relative_to(base_prefix)
+        runtime_path.resolve(strict=True).relative_to(base_prefix)
+        return f"setup-python CPython 3.14.11 ({relative.as_posix()})"
+    except (OSError, RuntimeError, ValueError):
+        try:
+            resolved = path.resolve(strict=True)
+            info = resolved.lstat()
+        except (OSError, RuntimeError, ValueError):
+            return None
+        if not stat.S_ISREG(info.st_mode) or _is_reparse(resolved):
+            return None
+    if runtime_owner is None:
+        return None
+    owner = _dpkg_owner_identity(resolved)
+    if (owner is None or owner[0] not in allowed_packages
+            or owner[2] != runtime_owner[2]):
+        return None
+    return f"Ubuntu package {owner[1]} version {owner[2]} ({resolved})"
+
+
+def _debian_copyright_notice(runtime_owner, notice_package: str) -> tuple[Path, str] | None:
+    if runtime_owner is None or runtime_owner[0] != notice_package:
+        return None
+    path = Path("/usr/share/doc") / notice_package / "copyright"
+    try:
+        resolved = path.resolve(strict=True)
+    except (OSError, RuntimeError, ValueError):
+        return None
+    owner = _dpkg_owner_identity(resolved)
+    if (owner is None or owner[0] != notice_package
+            or owner[2] != runtime_owner[2]):
+        return None
+    return resolved, f"Ubuntu package {owner[1]} version {owner[2]} ({resolved})"
+
+
+def _select_tcl_tk_notice(paths: tuple[Path, ...], runtime_path: Path,
+                          runtime_owner, allowed_packages: tuple[str, ...],
+                          package_name: str) -> tuple[Path, str]:
+    for source in paths:
+        label = _notice_source_identity(source, runtime_path, runtime_owner, allowed_packages)
+        if label is not None:
+            return source, label
+    fallback = _debian_copyright_notice(runtime_owner, package_name)
+    if fallback is None:
+        raise LinuxBuildError("A version-matched complete Tcl/Tk license notice is unavailable.")
+    return fallback
+
+
+def _tcl_tk_notices(notices_dir: Path) -> tuple[list[tuple[str, int]], tuple[str, str]]:
+    try:
+        import _tkinter
+        import tkinter
+
+        interpreter = tkinter.Tcl()
+        patchlevel = interpreter.eval("info patchlevel")
+        provided_tcl = interpreter.eval("package provide Tcl")
+        tcl_family = str(_tkinter.TCL_VERSION)
+        tk_family = str(_tkinter.TK_VERSION)
+        if (not isinstance(patchlevel, str)
+                or re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", patchlevel) is None
+                or not patchlevel.startswith(tcl_family + ".")
+                or provided_tcl != patchlevel
+                or re.fullmatch(r"[0-9]+\.[0-9]+", tk_family) is None):
+            raise LinuxBuildError("The setup-python Tcl/Tk runtime identity is invalid.")
+        tcl_library = Path(interpreter.eval("info library"))
+        tk_module = Path(_tkinter.__file__).resolve(strict=True)
+        if not _regular_file(tk_module, limit=128 * 1024 * 1024):
+            raise LinuxBuildError("The setup-python Tcl/Tk extension module is unavailable.")
+        tcl_runtime = _ldd_library_path(tk_module, f"libtcl{tcl_family}.so")
+        tk_runtime = _ldd_library_path(tk_module, f"libtk{tk_family}.so")
+    except LinuxBuildError:
+        raise
+    except Exception:
+        raise LinuxBuildError("The setup-python Tcl/Tk runtime could not be inspected.") from None
+    tcl_owner = _dpkg_owner_identity(tcl_runtime)
+    tk_owner = _dpkg_owner_identity(tk_runtime)
+    if (tcl_owner is not None and tcl_owner[0] != f"libtcl{tcl_family}"
+            or tk_owner is not None and tk_owner[0] != f"libtk{tk_family}"):
+        raise LinuxBuildError("The Tcl/Tk runtime package does not match its linked SONAME.")
+    if (tcl_owner is not None
+            and _package_upstream_version(tcl_owner[2]) != patchlevel):
+        raise LinuxBuildError("The Tcl runtime package version differs from its API version.")
+    if (tk_owner is not None
+            and not (_package_upstream_version(tk_owner[2]) or "").startswith(tk_family + ".")):
+        raise LinuxBuildError("The Tk runtime package version differs from its API family.")
+    tcl_script_dirs = (
+        tcl_library,
+        Path(sys.base_prefix) / "lib" / f"tcl{tcl_family}",
+        Path(sys.base_prefix) / "share" / "tcltk" / f"tcl{tcl_family}",
+        Path("/usr/share/tcltk") / f"tcl{tcl_family}",
+        Path("/usr/lib/tcltk") / f"tcl{tcl_family}",
+    )
+    tcl_license_candidates = tuple(
+        directory / "license.terms"
+        for directory in tcl_script_dirs
+        if _regular_file(directory / "init.tcl", limit=2 * 1024 * 1024)
+    )
+    tcl_license, tcl_source = _select_tcl_tk_notice(
+        tcl_license_candidates, tcl_runtime, tcl_owner,
+        (f"tcl{tcl_family}", f"libtcl{tcl_family}"), f"libtcl{tcl_family}",
+    )
+    tk_script_dirs = (
+        Path(sys.base_prefix) / "lib" / f"tk{tk_family}",
+        Path(sys.base_prefix) / "share" / "tcltk" / f"tk{tk_family}",
+        Path("/usr/share/tcltk") / f"tk{tk_family}",
+        Path("/usr/lib/tcltk") / f"tk{tk_family}",
+    )
+    tk_license_candidates = tuple(
+        directory / "license.terms"
+        for directory in tk_script_dirs
+        if _regular_file(directory / "tk.tcl", limit=2 * 1024 * 1024)
+    )
+    tk_license, tk_source = _select_tcl_tk_notice(
+        tk_license_candidates, tk_runtime, tk_owner,
+        (f"tk{tk_family}", f"libtk{tk_family}"), f"libtk{tk_family}",
+    )
+    tcl_name = f"Tcl-{patchlevel}-{tcl_license.name}"
+    tk_name = f"Tk-{tk_family}-{tk_license.name}"
+    notices = [
+        _copy_notice(tcl_license, notices_dir, tcl_name),
+        _copy_notice(tk_license, notices_dir, tk_name),
+    ]
+    return notices, (
+        f"Tcl {patchlevel}: {tcl_source}",
+        f"Tk {tk_family}: {tk_source}",
+    )
+
+
+def _prepare_notices(notices_dir: Path) -> None:
+    notices_dir.mkdir()
+    staged = [_python_notice(Path(sys.base_prefix), notices_dir)]
+    tcl_tk_notices, tcl_tk_sources = _tcl_tk_notices(notices_dir)
+    staged.extend(tcl_tk_notices)
+    for project, distribution_name, version, _filename, _digest in PINNED_WHEELS:
+        distribution, candidates = _distribution_license_files(distribution_name)
+        if distribution.version != version:
+            raise LinuxBuildError("A build distribution version differs from its fixed pin.")
+        for index, (_sort_key, source_name, source) in enumerate(candidates, start=1):
+            safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", source_name)
+            name = f"{project}-Notice-{index:02d}-{safe_name}"
+            staged.append(_copy_notice(source, notices_dir, name))
+    if len(staged) > MAX_NOTICE_FILES or sum(size for _name, size in staged) > MAX_NOTICE_TOTAL_BYTES:
+        raise LinuxBuildError("The third-party notice set exceeds its size limits.")
+    lines = [
+        "ShadowPlayer Snapshot v1.0.1 Linux x86-64 third-party notices.",
+        "Original notice and license file contents are preserved in this directory.",
+        "",
+        "Pinned build distributions:",
+    ]
+    for project, _distribution_name, version, filename, digest in PINNED_WHEELS:
+        lines.append(f"- {project} {version}: https://pypi.org/project/{project}/{version}/")
+        lines.append(f"  Wheel: {filename}")
+        lines.append(f"  Wheel SHA-256: {digest}")
+    lines.extend((
+        "",
+        "Tcl/Tk runtime and notice sources:",
+    ))
+    lines.extend(f"- {source}" for source in tcl_tk_sources)
+    lines.extend((
+        "",
+        "python-xlib 0.33 is distributed under GNU LGPL 2.1 or later. Its Python",
+        "source is kept replaceable at _internal/Xlib; it is not sealed in the PYZ",
+        "archive and is loaded only from the application bundle. The included",
+        "six package retains its MIT notice. No package uses the current directory",
+        "or user PYTHONPATH for this replaceable module.",
+        "",
+        "This notice index is attribution and package provenance information. It",
+        "does not claim a legal compliance certification.",
+        "",
+        "Authored by OpenAI-Codex_linux_packaging",
+    ))
+    readme_data = ("\n".join(lines) + "\n").encode("utf-8")
+    if len(staged) + 1 > MAX_NOTICE_FILES or sum(size for _name, size in staged) + len(readme_data) \
+            > MAX_NOTICE_TOTAL_BYTES:
+        raise LinuxBuildError("The third-party notice index exceeds its size limits.")
+    _write_exclusive(notices_dir / "README.txt", readme_data)
+
+
+def _tree_entries(root: Path):
+    results = []
+    total = 0
+
+    def visit(directory: Path, prefix: PurePosixPath):
+        nonlocal total
+        if _is_reparse(directory) or not directory.is_dir():
+            raise LinuxBuildError("The PyInstaller payload contains an unsafe directory.")
+        try:
+            entries = sorted(os.scandir(directory), key=lambda item: item.name)
+        except OSError:
+            raise LinuxBuildError("The PyInstaller payload could not be enumerated.") from None
+        for entry in entries:
+            name = entry.name
+            if (not name or name in (".", "..") or "/" in name or "\\" in name
+                    or ":" in name or "\0" in name):
+                raise LinuxBuildError("The PyInstaller payload contains an invalid path.")
+            path = Path(entry.path)
+            relative = prefix / name
+            try:
+                info = entry.stat(follow_symlinks=False)
+            except OSError:
+                raise LinuxBuildError("The PyInstaller payload changed while it was enumerated.") from None
+            if _is_reparse(path):
+                if not path.is_symlink():
+                    raise LinuxBuildError("The PyInstaller payload contains a reparse point.")
+                try:
+                    target = os.readlink(path)
+                    resolved = path.resolve(strict=True)
+                    resolved.relative_to(root.resolve(strict=True))
+                except (OSError, RuntimeError, ValueError):
+                    raise LinuxBuildError("The PyInstaller payload contains an external symlink.") from None
+                if Path(target).is_absolute() or not target:
+                    raise LinuxBuildError("The PyInstaller payload contains an absolute symlink.")
+                results.append((relative.as_posix(), path, "symlink", info.st_size))
+            elif entry.is_dir(follow_symlinks=False):
+                results.append((relative.as_posix(), path, "directory", info.st_size))
+                visit(path, relative)
+            elif entry.is_file(follow_symlinks=False):
+                if not stat.S_ISREG(info.st_mode):
+                    raise LinuxBuildError("The PyInstaller payload contains an unsupported file type.")
+                total += info.st_size
+                if total > MAX_PAYLOAD_BYTES or len(results) >= MAX_PAYLOAD_FILES:
+                    raise LinuxBuildError("The PyInstaller payload exceeds its size limits.")
+                results.append((relative.as_posix(), path, "file", info.st_size))
+            else:
+                raise LinuxBuildError("The PyInstaller payload contains an unsupported file type.")
+
+    visit(root, PurePosixPath())
+    if len(results) > MAX_PAYLOAD_FILES:
+        raise LinuxBuildError("The PyInstaller payload contains too many files.")
+    return tuple(sorted(results, key=lambda item: item[0]))
+
+
+def _validate_payload(app_root: Path, commit: str) -> None:
+    entries = _tree_entries(app_root)
+    top_names = {PurePosixPath(name).parts[0] for name, _path, _kind, _size in entries}
+    if top_names != {
+        "ShadowPlayer", "ShadowPlayerPractice", "_internal", "LICENSE", "ThirdPartyNotices",
+    }:
+        raise LinuxBuildError("The PyInstaller payload does not match the one-folder layout.")
+    expected_files = (
+        "ShadowPlayer",
+        "ShadowPlayerPractice",
+        "_internal/shadowplayer_worker/assets/shadowplayer-app-icon.png",
+        "_internal/shadowplayer_worker/assets/build-commit.txt",
+        "_internal/Xlib/__init__.py",
+        "LICENSE",
+        "ThirdPartyNotices/README.txt",
+    )
+    paths = {name for name, _path, kind, _size in entries if kind == "file"}
+    if not set(expected_files).issubset(paths):
+        raise LinuxBuildError("The Linux one-folder payload is missing required files.")
+    internal = app_root / "_internal"
+    python_runtime = any(
+        path.name.startswith("libpython3.14.so")
+        for path in internal.rglob("libpython3.14.so*")
+        if path.is_file() and not path.is_symlink()
+    )
+    if not python_runtime:
+        raise LinuxBuildError("The Python runtime library is not bundled in the payload.")
+    commit_data = _read_regular(
+        internal / "shadowplayer_worker" / "assets" / "build-commit.txt", limit=64,
+    )
+    if commit_data != commit.encode("ascii") + b"\n":
+        raise LinuxBuildError("The payload build identity does not match the requested commit.")
+
+
+def _elf_inventory(app_root: Path):
+    files = []
+    sonames = {}
+    readelf = shutil.which("readelf")
+    if readelf is None:
+        raise LinuxBuildError("The Ubuntu runner is missing readelf.")
+    for _name, path, kind, _size in _tree_entries(app_root):
+        if kind != "file":
+            continue
+        try:
+            with path.open("rb") as stream:
+                signature = stream.read(4)
+        except OSError:
+            raise LinuxBuildError("A payload file could not be inspected.") from None
+        if signature == b"\x7fELF":
+            try:
+                header = subprocess.run(
+                    [readelf, "--file-header", str(path)],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE, text=True, encoding="utf-8",
+                    errors="replace", check=False,
+                )
+                dynamic = subprocess.run(
+                    [readelf, "--dynamic", "--wide", str(path)],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE, text=True, encoding="utf-8",
+                    errors="replace", check=False,
+                )
+            except OSError:
+                raise LinuxBuildError("An ELF inventory command could not be started.") from None
+            header_text = header.stdout
+            if (header.returncode != 0 or header.stderr.strip()
+                    or re.search(r"^\s*Class:\s+ELF64\s*$", header_text, re.MULTILINE) is None
+                    or re.search(r"^\s*Machine:.*X86-64\s*$", header_text,
+                                 re.MULTILINE | re.IGNORECASE) is None
+                    or re.search(r"^\s*Type:\s+(?:DYN|EXEC)\b", header_text,
+                                 re.MULTILINE) is None):
+                raise LinuxBuildError("The payload contains an unknown or non-x86-64 ELF file.")
+            if dynamic.returncode != 0 or dynamic.stderr.strip():
+                raise LinuxBuildError("An ELF dynamic section could not be read.")
+            dynamic_text = dynamic.stdout
+            no_dynamic_section = re.fullmatch(
+                r"\s*There is no dynamic section in this file\.\s*", dynamic_text,
+            ) is not None
+            if not no_dynamic_section:
+                if re.search(
+                        r"^\s*Dynamic section at offset\s+\S+ contains [0-9]+ entries:\s*$",
+                        dynamic_text, re.MULTILINE) is None:
+                    raise LinuxBuildError("An ELF dynamic section has an unknown format.")
+                soname_tags = re.findall(r"\(SONAME\)", dynamic_text)
+                soname_matches = re.findall(
+                    r"\(SONAME\).*?\[([A-Za-z0-9_+.-]+)\]", dynamic_text,
+                )
+                if len(soname_matches) != len(soname_tags) or len(soname_matches) > 1:
+                    raise LinuxBuildError("An ELF SONAME value is malformed or ambiguous.")
+                if soname_matches:
+                    soname = soname_matches[0]
+                    previous = sonames.get(soname)
+                    if previous is not None and previous != path:
+                        raise LinuxBuildError("Bundled ELF files have a duplicate SONAME.")
+                    sonames[soname] = path
+                needed_tags = re.findall(r"\(NEEDED\)", dynamic_text)
+                needed_matches = re.findall(
+                    r"\(NEEDED\).*?\[([A-Za-z0-9_+.-]+)\]", dynamic_text,
+                )
+                if (len(needed_matches) != len(needed_tags)
+                        or len(set(needed_matches)) != len(needed_matches)):
+                    raise LinuxBuildError("An ELF dependency name is malformed or duplicated.")
+            files.append(path)
+    if not files:
+        raise LinuxBuildError("The bundled ELF runtime files are unavailable.")
+    return tuple(files), tuple(sorted(sonames))
+
+
+def _readelf_dynamic_symbols(path: Path, readelf: str):
+    try:
+        result = subprocess.run(
+            [readelf, "--dyn-syms", "--wide", str(path)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True, encoding="utf-8",
+            errors="replace", check=False,
+        )
+    except OSError:
+        raise LinuxBuildError("An ELF symbol inventory command could not be started.") from None
+    if result.returncode != 0 or result.stderr.strip():
+        raise LinuxBuildError("An ELF dynamic symbol table could not be inspected.")
+    if re.fullmatch(
+            r"\s*There is no dynamic symbol table in this file\.\s*", result.stdout,
+    ) is not None:
+        return frozenset(), frozenset()
+    if re.search(
+            r"^\s*Symbol table ['\"]\.dynsym['\"] contains [0-9]+ entries:\s*$",
+            result.stdout, re.MULTILINE) is None:
+        raise LinuxBuildError("An ELF dynamic symbol table has an unknown format.")
+    defined = set()
+    undefined = set()
+    for line in result.stdout.splitlines():
+        if re.match(r"^\s*[0-9]+:", line) is None:
+            continue
+        match = re.match(
+            r"^\s*[0-9]+:\s+[0-9A-Fa-f]+\s+[0-9]+\s+\S+\s+\S+\s+\S+"
+            r"\s+(?P<section>\S+)(?:\s+(?P<name>\S+))?(?:\s+.*)?$",
+            line,
+        )
+        if match is None:
+            raise LinuxBuildError("An ELF dynamic symbol row could not be parsed.")
+        name = match.group("name")
+        if not name:
+            continue
+        canonical_name = re.split(r"@+", name, maxsplit=1)[0]
+        if not canonical_name:
+            raise LinuxBuildError("An ELF dynamic symbol name is invalid.")
+        target = undefined if match.group("section") == "UND" else defined
+        target.add(canonical_name)
+    return frozenset(defined), frozenset(undefined)
+
+
+def _shlibs_local_key(soname: str) -> tuple[str, str]:
+    versioned = re.fullmatch(
+        r"(?P<library>lib[A-Za-z0-9_+.-]+)\.so\.(?P<version>[0-9]+(?:\.[0-9]+)*)",
+        soname,
+    )
+    if versioned is not None:
+        return versioned.group("library"), versioned.group("version")
+    unversioned = re.fullmatch(r"(?P<library>lib[A-Za-z0-9_+.-]+)\.so", soname)
+    if unversioned is not None:
+        return unversioned.group("library"), "0"
+    raise LinuxBuildError("A bundled ELF SONAME has no safe Debian shlibs representation.")
+
+
+def _bundled_python_api_exports(app_root: Path, readelf: str) -> frozenset[str]:
+    entries = _tree_entries(app_root)
+    candidates = [
+        path for _name, path, kind, _size in entries
+        if kind == "file" and path.name.startswith("libpython3.14.so")
+    ]
+    if len(candidates) != 1:
+        raise LinuxBuildError("The bundled CPython dynamic library is missing or ambiguous.")
+    defined, _undefined = _readelf_dynamic_symbols(candidates[0], readelf)
+    exports = frozenset(
+        name for name in defined if name.startswith(("Py", "_Py"))
+    )
+    if not exports:
+        raise LinuxBuildError("The bundled CPython API exports could not be verified.")
+    return exports
+
+
+def _verified_python_api_warning(line: str, app_root: Path, workspace: Path,
+                                 readelf: str, elf_paths: frozenset[Path],
+                                 python_exports: frozenset[str]) -> bool:
+    match = re.fullmatch(
+        r"dpkg-shlibdeps: warning: symbol (?P<symbol>[A-Za-z_][A-Za-z0-9_@.]*)"
+        r" used by (?P<path>.+) found in none of the libraries",
+        line,
+    )
+    if match is None:
+        return False
+    symbol = re.split(r"@+", match.group("symbol"), maxsplit=1)[0]
+    if not symbol.startswith(("Py", "_Py")) or symbol not in python_exports:
+        return False
+    raw_path = Path(match.group("path"))
+    if not raw_path.is_absolute():
+        raw_path = workspace / raw_path
+    try:
+        resolved = raw_path.resolve(strict=True)
+        resolved.relative_to(app_root.resolve(strict=True))
+    except (OSError, RuntimeError, ValueError):
+        return False
+    if resolved not in elf_paths:
+        return False
+    defined, undefined = _readelf_dynamic_symbols(resolved, readelf)
+    return symbol in undefined and any(name.startswith("PyInit_") for name in defined)
+
+
+def _debian_dependencies(app_root: Path, workspace: Path) -> str:
+    control_dir = workspace / "debian"
+    control_dir.mkdir()
+    source_control = (
+        "Source: shadowplayer\n"
+        "Section: games\n"
+        "Priority: optional\n"
+        "Maintainer: KingsleyHK0323 <kingsleygithub@outlook.com>\n"
+        "Standards-Version: 4.6.2\n"
+        "\n"
+        "Package: shadowplayer\n"
+        "Architecture: any\n"
+        "Description: ShadowPlayer Snapshot v1.0.1\n"
+        " Noncommercial desktop game-learning application.\n"
+    )
+    _write_exclusive(control_dir / "control", source_control.encode("utf-8"))
+    elf_files, sonames = _elf_inventory(app_root)
+    library_dirs = sorted({str(path.parent) for path in elf_files})
+    if sonames:
+        local_keys = {}
+        for soname in sonames:
+            key = _shlibs_local_key(soname)
+            previous = local_keys.get(key)
+            if previous is not None and previous != soname:
+                raise LinuxBuildError("Bundled ELF SONAMEs collide in the Debian shlibs table.")
+            local_keys[key] = soname
+        local_shlibs = "".join(
+            f"{library} {version} shadowplayer\n"
+            for library, version in sorted(local_keys)
+        )
+        _write_exclusive(control_dir / "shlibs.local", local_shlibs.encode("utf-8"))
+    command = ["dpkg-shlibdeps", "-O", "-xshadowplayer"]
+    command.extend(f"-e{path}" for path in elf_files)
+    command.extend(f"-l{directory}" for directory in library_dirs)
+    environment = dict(os.environ)
+    environment["LC_ALL"] = "C"
+    try:
+        result = subprocess.run(command, cwd=workspace, env=environment,
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True, encoding="utf-8",
+                                errors="replace", check=False)
+    except OSError:
+        raise LinuxBuildError("The ELF dependency resolver could not be started.") from None
+    stderr_lines = tuple(line.strip() for line in result.stderr.splitlines() if line.strip())
+    unresolved_tokens = (
+        "cannot find library", "can't find library", "couldn't find library",
+        "no dependency information found", "cannot extract symbols",
+        "could not extract symbols", "unknown library", "unresolved",
+    )
+    if result.returncode != 0 or any(
+            any(token in line.casefold() for token in unresolved_tokens)
+            for line in stderr_lines):
+        raise LinuxBuildError("The ELF dependency resolver did not produce a clean result.")
+    readelf = shutil.which("readelf")
+    if readelf is None:
+        raise LinuxBuildError("The Ubuntu runner is missing readelf.")
+    elf_paths = frozenset(path.resolve(strict=True) for path in elf_files)
+    python_exports = None
+    accepted_python_api_warnings = 0
+    redundant_dependency_advisories = 0
+    for line in stderr_lines:
+        folded = line.casefold()
+        if (folded.startswith("dpkg-shlibdeps: warning:")
+                and "package could avoid a useless dependency" in folded):
+            redundant_dependency_advisories += 1
+            continue
+        if "symbol " in folded and " found in none of the libraries" in folded:
+            if python_exports is None:
+                python_exports = _bundled_python_api_exports(app_root, readelf)
+            if not _verified_python_api_warning(
+                    line, app_root, workspace, readelf, elf_paths, python_exports):
+                raise LinuxBuildError("The ELF resolver reported an unproven missing symbol.")
+            accepted_python_api_warnings += 1
+            continue
+        raise LinuxBuildError("The ELF dependency resolver emitted an unclassified warning.")
+    if redundant_dependency_advisories:
+        sys.stderr.write("dpkg-shlibdeps reported a redundant-dependency advisory.\n")
+    if accepted_python_api_warnings:
+        sys.stderr.write(
+            "dpkg-shlibdeps CPython API warnings matched exports from the bundled runtime.\n"
+        )
+    fields = [line[len("shlibs:Depends="):] for line in result.stdout.splitlines()
+              if line.startswith("shlibs:Depends=")]
+    if len(fields) != 1 or not fields[0].strip():
+        raise LinuxBuildError("The ELF runtime dependencies could not be resolved.")
+    dependencies = fields[0].strip()
+    parts = [part.strip() for part in dependencies.split(",")]
+    package_name = r"[a-z0-9][a-z0-9+.-]*"
+    relation = r"(?: \((?:>=|<=|=|>>|<<) [A-Za-z0-9.+:~ -]+\))?"
+    if any(re.fullmatch(package_name + relation, part) is None for part in parts):
+        raise LinuxBuildError("The ELF dependency resolver returned an invalid Debian field.")
+    included_names = {part.split(" ", maxsplit=1)[0] for part in parts}
+    explicit = []
+    for package in EXPLICIT_RUNTIME_DEPENDENCIES:
+        if re.fullmatch(package_name, package) is None:
+            raise LinuxBuildError("An explicit Linux runtime dependency is invalid.")
+        if package not in included_names:
+            explicit.append(package)
+    return ", ".join(parts + explicit)
+
+
+def _desktop_entry() -> bytes:
+    value = (
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        "Name=ShadowPlayer\n"
+        "Comment=ShadowPlayer Snapshot v1.0.1\n"
+        "Exec=/usr/bin/shadowplayer\n"
+        "Icon=/opt/shadowplayer/_internal/shadowplayer_worker/assets/shadowplayer-app-icon.png\n"
+        "Terminal=false\n"
+        "Categories=Game;Utility;\n"
+        "StartupNotify=true\n"
+    )
+    return value.encode("utf-8")
+
+
+def _debian_package(app_root: Path, output_path: Path, work_root: Path) -> None:
+    package_root = work_root / "package-root"
+    installed_root = package_root / "opt" / "shadowplayer"
+    try:
+        shutil.copytree(app_root, installed_root, symlinks=True, copy_function=shutil.copy2)
+    except OSError:
+        raise LinuxBuildError("The Debian runtime payload could not be staged.") from None
+    debian_control = package_root / "DEBIAN" / "control"
+    debian_control.parent.mkdir()
+    dependency_workspace = work_root / "dependency-scan"
+    dependency_workspace.mkdir()
+    dependencies = _debian_dependencies(installed_root, dependency_workspace)
+    license_data = _read_regular(installed_root / "LICENSE", limit=2 * 1024 * 1024)
+    docs = package_root / "usr" / "share" / "doc" / "shadowplayer"
+    docs.mkdir(parents=True)
+    _write_exclusive(docs / "copyright", license_data)
+    launcher = package_root / "usr" / "bin" / "shadowplayer"
+    launcher.parent.mkdir(parents=True)
+    launcher.symlink_to("/opt/shadowplayer/ShadowPlayer")
+    desktop = package_root / "usr" / "share" / "applications" / "shadowplayer.desktop"
+    desktop.parent.mkdir(parents=True)
+    _write_exclusive(desktop, _desktop_entry())
+    installed_size = sum(path.stat().st_size for path in installed_root.rglob("*")
+                         if path.is_file() and not path.is_symlink())
+    control = (
+        "Package: shadowplayer\n"
+        f"Version: {VERSION}\n"
+        f"Architecture: {ARCHITECTURE}\n"
+        "Maintainer: KingsleyHK0323 <kingsleygithub@outlook.com>\n"
+        "Section: games\n"
+        "Priority: optional\n"
+        f"Installed-Size: {(installed_size + 1023) // 1024}\n"
+        f"Depends: {dependencies}\n"
+        "Description: ShadowPlayer Snapshot v1.0.1\n"
+        " Noncommercial desktop game-learning application.\n"
+    )
+    _write_exclusive(debian_control, control.encode("utf-8"))
+    environment = dict(os.environ)
+    environment["SOURCE_DATE_EPOCH"] = "0"
+    try:
+        result = subprocess.run(
+            ["dpkg-deb", "--build", "--root-owner-group", str(package_root), str(output_path)],
+            cwd=work_root, env=environment, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            encoding="utf-8", errors="replace", check=False,
+        )
+    except OSError:
+        raise LinuxBuildError("The Debian archive could not be built.") from None
+    if result.returncode != 0 or result.stderr.strip() or not _regular_file(output_path):
+        raise LinuxBuildError("The Debian archive did not build cleanly.")
+    try:
+        identity = subprocess.run(
+            ["dpkg-deb", "--field", str(output_path), "Package", "Version", "Architecture"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", errors="replace", check=False,
+        )
+        contents = subprocess.run(
+            ["dpkg-deb", "--contents", str(output_path)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", errors="replace", check=False,
+        )
+    except OSError:
+        raise LinuxBuildError("The Debian archive could not be inspected.") from None
+    if (identity.returncode != 0 or identity.stderr.strip()
+            or identity.stdout.splitlines() != [
+                "Package: shadowplayer", f"Version: {VERSION}",
+                f"Architecture: {ARCHITECTURE}",
+            ]
+            or contents.returncode != 0 or contents.stderr.strip()):
+        raise LinuxBuildError("The Debian archive identity or contents are invalid.")
+    required_members = (
+        "./opt/shadowplayer/ShadowPlayer",
+        "./opt/shadowplayer/ShadowPlayerPractice",
+        "./opt/shadowplayer/_internal/",
+        "./usr/bin/shadowplayer -> /opt/shadowplayer/ShadowPlayer",
+        "./usr/share/applications/shadowplayer.desktop",
+    )
+    if any(member not in contents.stdout for member in required_members):
+        raise LinuxBuildError("The Debian archive is missing its required installed paths.")
+
+
+def _safe_archive_name(name: str) -> bool:
+    pure = PurePosixPath(name)
+    return (
+        bool(name)
+        and "\\" not in name
+        and ":" not in name
+        and not pure.is_absolute()
+        and pure.as_posix() == name
+        and all(part not in ("", ".", "..") for part in pure.parts)
+        and pure.parts[0] == "ShadowPlayer"
+    )
+
+
+def _write_tarball(app_root: Path, output_path: Path) -> None:
+    entries = _tree_entries(app_root)
+    try:
+        with output_path.open("xb") as raw_stream:
+            with gzip.GzipFile(fileobj=raw_stream, mode="wb", filename="", mtime=0) as gzip_stream:
+                with tarfile.open(fileobj=gzip_stream, mode="w", format=tarfile.PAX_FORMAT) as archive:
+                    directory_info = tarfile.TarInfo("ShadowPlayer")
+                    directory_info.type = tarfile.DIRTYPE
+                    directory_info.mode = 0o755
+                    directory_info.uid = 0
+                    directory_info.gid = 0
+                    directory_info.uname = "root"
+                    directory_info.gname = "root"
+                    directory_info.mtime = 0
+                    archive.addfile(directory_info)
+                    for relative, path, kind, _size in entries:
+                        member_name = "ShadowPlayer/" + relative
+                        if not _safe_archive_name(member_name):
+                            raise LinuxBuildError("The Linux archive contains an unsafe member path.")
+                        info = archive.gettarinfo(str(path), arcname=member_name)
+                        info.uid = 0
+                        info.gid = 0
+                        info.uname = "root"
+                        info.gname = "root"
+                        info.mtime = 0
+                        if kind == "directory":
+                            info.mode = 0o755
+                            archive.addfile(info)
+                        elif kind == "symlink":
+                            target = os.readlink(path)
+                            if Path(target).is_absolute():
+                                raise LinuxBuildError("The Linux archive contains an absolute symlink.")
+                            info.mode = 0o777
+                            archive.addfile(info)
+                        elif kind == "file":
+                            info.mode = 0o755 if relative in ("ShadowPlayer", "ShadowPlayerPractice") else 0o644
+                            with path.open("rb") as source:
+                                archive.addfile(info, source)
+                        else:
+                            raise LinuxBuildError("The Linux archive contains an unsupported file type.")
+            raw_stream.flush()
+            os.fsync(raw_stream.fileno())
+    except FileExistsError:
+        raise LinuxBuildError("The Linux archive output already exists.") from None
+    except LinuxBuildError:
+        raise
+    except (OSError, tarfile.TarError):
+        raise LinuxBuildError("The Linux archive could not be written.") from None
+    if not _regular_file(output_path):
+        raise LinuxBuildError("The Linux archive output is unavailable.")
+    try:
+        with tarfile.open(output_path, mode="r:gz") as archive:
+            members = archive.getmembers()
+    except (OSError, tarfile.TarError):
+        raise LinuxBuildError("The Linux archive could not be read back.") from None
+    if not members or any(not _safe_archive_name(item.name) for item in members):
+        raise LinuxBuildError("The Linux archive failed path validation.")
+    if any(item.islnk() for item in members):
+        raise LinuxBuildError("The Linux archive contains a hard link.")
+    for item in members:
+        if item.issym():
+            target = PurePosixPath(item.linkname)
+            if target.is_absolute() or ".." in target.parts:
+                raise LinuxBuildError("The Linux archive contains an unsafe link target.")
+
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    try:
+        with path.open("rb") as stream:
+            while True:
+                block = stream.read(1024 * 1024)
+                if not block:
+                    break
+                digest.update(block)
+    except OSError:
+        raise LinuxBuildError("A final Linux package could not be hashed.") from None
+    return digest.hexdigest()
+
+
+def _run_packager(source_root: Path, spec_dir: Path, commit: str,
+                  runner_temp: Path, output_dir: Path) -> None:
+    _require_build_tools()
+    required = _required_inputs(source_root, spec_dir)
+    _verify_pinned_distributions()
+    output_dir.mkdir(mode=0o755)
+    with tempfile.TemporaryDirectory(prefix="shadowplayer-linux-build-", dir=runner_temp) as raw_work:
+        work_root = Path(raw_work)
+        marker = work_root / "build-commit.txt"
+        _write_exclusive(marker, commit.encode("ascii") + b"\n")
+        environment = dict(os.environ)
+        environment.pop("PYTHONPATH", None)
+        environment.pop("PYTHONHOME", None)
+        environment["PYTHONNOUSERSITE"] = "1"
+        environment["PYINSTALLER_CONFIG_DIR"] = str(work_root / "pyinstaller-config")
+        environment["SHADOWPLAYER_BUILD_COMMIT"] = commit
+        environment["SHADOWPLAYER_BUILD_COMMIT_FILE"] = str(marker)
+        try:
+            result = subprocess.run(
+                [
+                    sys.executable, "-m", "PyInstaller", "--noconfirm",
+                    "--distpath", str(work_root / "dist"),
+                    "--workpath", str(work_root / "pyinstaller-work"),
+                    str(required["spec"]),
+                ],
+                cwd=source_root, env=environment, stdin=subprocess.DEVNULL, check=False,
+            )
+        except OSError:
+            raise LinuxBuildError("PyInstaller could not be started.") from None
+        if result.returncode != 0:
+            raise LinuxBuildError("PyInstaller failed to create the Linux one-folder payload.")
+        app_root = work_root / "dist" / "ShadowPlayer"
+        if not app_root.is_dir() or _is_reparse(app_root):
+            raise LinuxBuildError("The PyInstaller one-folder output is unavailable.")
+        license_data = _read_regular(required["license"], limit=2 * 1024 * 1024)
+        _write_exclusive(app_root / "LICENSE", license_data)
+        _prepare_notices(app_root / "ThirdPartyNotices")
+        _validate_payload(app_root, commit)
+        _debian_package(app_root, output_dir / DEB_FILENAME, work_root)
+        _write_tarball(app_root, output_dir / TAR_FILENAME)
+    package_files = (output_dir / DEB_FILENAME, output_dir / TAR_FILENAME)
+    lines = [f"{_sha256(path)}  {path.name}" for path in package_files]
+    _write_exclusive(output_dir / CHECKSUM_FILENAME, ("\n".join(lines) + "\n").encode("ascii"))
+    actual_names = {path.name for path in output_dir.iterdir()}
+    if actual_names != {DEB_FILENAME, TAR_FILENAME, CHECKSUM_FILENAME}:
+        raise LinuxBuildError("The Linux distribution directory contains unexpected files.")
+
+
+def main(argv=None) -> int:
+    arguments = sys.argv[1:] if argv is None else list(argv)
+    if (len(arguments) != 4 or arguments[0] != "--commit" or arguments[2] != "--output"
+            or re.fullmatch(r"[0-9a-f]{40}", arguments[1]) is None):
+        sys.stderr.write(
+            "Usage: python packaging/linux/build.py --commit <40-lowercase-sha> "
+            "--output <new-dist-dir>\n"
+        )
+        return 2
+    commit = arguments[1]
+    try:
+        runner_temp = _runner_identity()
+        expected_commit = os.environ.get("GITHUB_SHA")
+        if expected_commit != commit:
+            raise LinuxBuildError("The requested commit differs from the GitHub runner revision.")
+        output_dir = _output_path(arguments[3], runner_temp)
+        source_root = Path(__file__).resolve().parents[2]
+        spec_dir = Path(__file__).resolve().parent
+        if _is_reparse(source_root) or _is_reparse(spec_dir):
+            raise LinuxBuildError("The checked-out source or Linux packaging path is unsafe.")
+        _run_packager(source_root, spec_dir, commit, runner_temp, output_dir)
+    except LinuxBuildError as error:
+        sys.stderr.write(f"{error}\n")
+        return 2
+    sys.stdout.write(
+        f"Created {DEB_FILENAME}, {TAR_FILENAME}, and {CHECKSUM_FILENAME} "
+        "for the verified GitHub source revision.\n"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+
+
+# OpenAI-Codex_linux_packaging
+# OpenAI-Codex_LinuxPack

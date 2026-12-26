@@ -955,7 +955,9 @@ class CanvasCaptureWorker:
     """Capture only a requested canvas handle without blocking the Tk event loop."""
 
     def __init__(self, capture=None):
-        self._capture = capture or self._capture_window
+        if capture is not None and not callable(capture):
+            raise TypeError("Canvas capture must be callable")
+        self._capture = capture if capture is not None else self._capture_window
         self._requests = Queue(maxsize=1)
         self._results = Queue(maxsize=1)
         self._lock = Lock()
@@ -964,7 +966,7 @@ class CanvasCaptureWorker:
         self._busy = False
 
     @staticmethod
-    def _capture_window(window_handle):
+    def _capture_window(window_handle, _expected_size=None):
         from PIL import ImageGrab
 
         return ImageGrab.grab(window=window_handle)
@@ -975,7 +977,13 @@ class CanvasCaptureWorker:
         if callable(close):
             close()
 
-    def request(self, window_handle):
+    def request(self, window_handle, expected_size=None):
+        if expected_size is not None and (
+                type(expected_size) is not tuple or len(expected_size) != 2
+                or any(type(value) is not int or value <= 0 for value in expected_size)
+                or expected_size[0] > 8192 or expected_size[1] > 8192
+                or expected_size[0] * expected_size[1] > 16_777_216):
+            raise ValueError("Expected canvas size is invalid")
         with self._lock:
             if self._busy:
                 return False
@@ -990,7 +998,7 @@ class CanvasCaptureWorker:
                     self._thread = None
                     raise
             try:
-                self._requests.put_nowait((generation, window_handle))
+                self._requests.put_nowait((generation, window_handle, expected_size))
             except Full:
                 self._busy = False
                 return False
@@ -1024,7 +1032,7 @@ class CanvasCaptureWorker:
 
     def _run(self):
         while True:
-            generation, window_handle = self._requests.get()
+            generation, window_handle, expected_size = self._requests.get()
             with self._lock:
                 current = generation == self._generation
                 if not current:
@@ -1035,7 +1043,14 @@ class CanvasCaptureWorker:
             frame = None
             error = None
             try:
-                frame = self._capture(window_handle)
+                if expected_size is None:
+                    frame = self._capture(window_handle)
+                else:
+                    frame = self._capture(window_handle, expected_size)
+                    if frame is None or getattr(frame, "size", None) != expected_size:
+                        self._close_frame(frame)
+                        frame = None
+                        raise ValueError("Canvas capture size did not match the current widget")
             except Exception as caught:
                 error = f"{type(caught).__name__}: {caught}"
             captured_at = time.monotonic()
@@ -1089,7 +1104,7 @@ class Round:
 
 def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
          quality_changed=None, demonstration_changed=None, supplement_finished=None,
-         navigate_to_page=None, round_stopped=None):
+         navigate_to_page=None, round_stopped=None, canvas_capture=None):
     import tkinter as tk
     from tkinter import messagebox, ttk
     from shadowplayer_worker.learning.play_style import PlayStyle
@@ -1105,6 +1120,8 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
         raise ValueError("An embedded mode requires its parent frame")
     if parent is not None and embedded_mode not in EMBEDDED_MODES:
         raise ValueError("An embedded Teach or Imitation page requires its parent frame")
+    if canvas_capture is not None and not callable(canvas_capture):
+        raise TypeError("canvas_capture must be a callable Linux canvas capture adapter")
     policy = policy if policy is not None else PlayStyle()
     standalone = parent is None
     root = tk.Tk() if standalone else parent.winfo_toplevel()
@@ -1162,7 +1179,7 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
     session = None
     input_timeline = HumanInputTimeline()
     input_session = InputDeviceSession()
-    capture_worker = CanvasCaptureWorker()
+    capture_worker = CanvasCaptureWorker(capture=canvas_capture)
     capture_requested_at = None
     keys = set()
     keyboard_keys = set()
@@ -1246,10 +1263,20 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
             )
 
     if embedded_mode == "Teach":
-        input_session.pointer_bridge = Win32CanvasPointerBridge(
-            receive_supplement_pointer, canvas_has_focus,
-            lambda: input_session.enabled_sources,
-        )
+        if sys.platform == "win32":
+            input_session.pointer_bridge = Win32CanvasPointerBridge(
+                receive_supplement_pointer, canvas_has_focus,
+                lambda: input_session.enabled_sources,
+            )
+        elif sys.platform.startswith("linux"):
+            from shadowplayer_worker.devices.linux_inputs import LinuxCanvasPointerBridge
+            from shadowplayer_worker.devices.linux_xi2 import LinuxXI2CanvasApi
+
+            input_session.pointer_bridge = LinuxCanvasPointerBridge(
+                receive_supplement_pointer, canvas_has_focus,
+                lambda: input_session.enabled_sources,
+                api=LinuxXI2CanvasApi(expected_root_xid=root.winfo_id()),
+            )
 
     def open_input_settings():
         if embedded_mode != "Teach":
@@ -1677,13 +1704,18 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
             try:
                 if session is None or not session.active:
                     raise RuntimeError("Canvas observation is not active")
-                if sys.platform != "win32":
-                    raise RuntimeError("Visual mode requires Windows")
+                if (sys.platform != "win32"
+                        and not (sys.platform.startswith("linux") and callable(canvas_capture))):
+                    raise RuntimeError("The current platform has no verified canvas capture adapter")
                 result = capture_worker.poll()
                 now = time.monotonic()
                 if capture_requested_at is None:
                     capture_requested_at = now
-                    if not capture_worker.request(canvas.winfo_id()):
+                    expected_size = (
+                        (canvas.winfo_width(), canvas.winfo_height())
+                        if canvas_capture is not None else None
+                    )
+                    if not capture_worker.request(canvas.winfo_id(), expected_size):
                         raise RuntimeError("Previous canvas capture has not returned")
                     pending = root.after(5, tick)
                     return
@@ -1848,9 +1880,13 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
         # Import capture dependencies before starting the frame deadline.
         if mode != "Human":
             try:
-                from PIL import ImageChops, ImageGrab
+                from PIL import ImageChops
+                if sys.platform == "win32":
+                    from PIL import ImageGrab
+                elif not (sys.platform.startswith("linux") and callable(canvas_capture)):
+                    raise ImportError("A verified Linux canvas capture adapter is required")
             except ImportError:
-                status.set("Visual modes require Pillow with window capture.")
+                status.set("Visual modes require a verified capture adapter for this platform.")
                 return
         if mode == "Imitation" and not policy.ready:
             status.set(imitation_policy_description(policy))
@@ -1968,13 +2004,16 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
         if not input_session.enabled_sources:
             status.set("Select an available input source before starting the supplement.")
             return False
-        if sys.platform != "win32":
-            status.set("The Signal Catch supplement requires Windows canvas capture.")
+        if (sys.platform != "win32"
+                and not (sys.platform.startswith("linux") and callable(canvas_capture))):
+            status.set("The Signal Catch supplement requires a verified canvas capture adapter.")
             return False
         try:
-            from PIL import ImageChops, ImageGrab
+            from PIL import ImageChops
+            if sys.platform == "win32":
+                from PIL import ImageGrab
         except ImportError:
-            status.set("Visual modes require Pillow with window capture.")
+            status.set("Visual modes require Pillow with canvas capture.")
             return False
 
         try:
@@ -2268,3 +2307,4 @@ if __name__ == "__main__":
     main()
 
 # Signature: OpenAI-Codex_Observed41
+# Signature: OpenAI-Codex_LinuxCore

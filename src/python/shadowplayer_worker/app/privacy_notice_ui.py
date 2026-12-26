@@ -1,7 +1,9 @@
-"""Keyboard-operable Tk dialogs for the Windows app notice and About view.
+"""Keyboard-operable Tk dialogs for the desktop app notice and About view.
 
 OpenAI-Codex
 """
+
+# Signature: OpenAI-Codex_AppLinux
 
 from __future__ import annotations
 
@@ -74,6 +76,19 @@ def _geometry(window, tk, width, height):
     window.resizable(True, True)
 
 
+def _register_startup_window(tk, window):
+    register_window = getattr(tk, "register_tk_window", None)
+    if not callable(register_window):
+        return True
+    try:
+        title = window.title()
+        if type(title) is not str or not title:
+            return False
+        return register_window(window, title) is True
+    except Exception:
+        return False
+
+
 def _text_area(parent, tk, ttk, text, font, *, label="Scrollable disclosure"):
     group = ttk.LabelFrame(parent, text=label, padding=6)
     group.grid(row=1, column=0, sticky="nsew", padx=12, pady=6)
@@ -139,12 +154,22 @@ def run_startup_notice(tk, ttk, link_open):
 
     result = {"accepted": False, "remember": False}
     window = tk.Tk()
-    language_controller = _install_language_ui(window)
     selected_code = language.current()
     window.title(_localized_template(
         "{0} — Terms, privacy and data use", selected_code, PRODUCT_VERSION_LABEL,
     ))
     _geometry(window, tk, window.winfo_screenwidth(), window.winfo_screenheight())
+    if not _register_startup_window(tk, window):
+        try:
+            window.withdraw()
+        except Exception:
+            pass
+        try:
+            window.destroy()
+        except Exception:
+            pass
+        return False, False
+    language_controller = _install_language_ui(window)
     window.configure(background="#0D0D0D")
     window.columnconfigure(0, weight=1)
     window.rowconfigure(1, weight=1)
@@ -368,3 +393,4 @@ def build_settings_data_summary(current_year: int) -> str:
 
 
 # OpenAI-Codex
+# Signature: OpenAI-Codex_LinuxCore

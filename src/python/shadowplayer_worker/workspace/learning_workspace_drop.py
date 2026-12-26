@@ -1,10 +1,12 @@
-"""Windows Explorer file-drop bridge for the learning-data tree. OpenAI-Codex."""
+"""Platform-native local file-drop bridge for the learning-data tree. OpenAI-Codex."""
 
 from __future__ import annotations
 
 import ntpath
 from pathlib import Path
 import sys
+
+from shadowplayer_worker.privacy.linux_storage import require_local_path
 
 
 def _reject_nonlocal_prefix(raw: str) -> None:
@@ -40,6 +42,8 @@ def ensure_local_drop_path(raw, *, platform=None, remote_drive_check=None) -> st
     path = Path(raw_text)
     if not path.is_absolute():
         raise ValueError("Dropped paths must be absolute local paths")
+    if platform.startswith("linux"):
+        require_local_path(path)
     return raw_text
 
 
@@ -56,7 +60,8 @@ def normalize_drop_paths(paths, *, platform=None, remote_drive_check=None) -> tu
             raw, platform=platform, remote_drive_check=remote_drive_check,
         )
         path = Path(raw_text)
-        key = str(path.resolve(strict=False)).casefold()
+        resolved = str(path.resolve(strict=False))
+        key = ntpath.normcase(resolved) if platform == "win32" else resolved
         if key in seen:
             continue
         seen.add(key)
@@ -67,25 +72,43 @@ def normalize_drop_paths(paths, *, platform=None, remote_drive_check=None) -> tu
 
 
 class NativeFileDropTarget:
-    """Attach WM_DROPFILES to a Tk widget without third-party packages."""
+    """Attach the platform's local file-drop bridge to a Tk widget."""
 
-    def __init__(self, widget, on_paths, *, on_error=None, platform=None, api=None):
+    def __init__(self, widget, on_paths, *, on_error=None, platform=None, api=None,
+                 linux_api=None):
         self.widget = widget
         self.on_paths = on_paths
         self.on_error = on_error
         self.platform = platform or sys.platform
         self.api = api
+        self.linux_api = linux_api
+        self._linux_after = None
+        self._linux_disabled = False
         self.hwnd = None
         self.available = False
         self._destroyed = False
         if self.platform == "win32":
             widget.bind("<Map>", self._on_map, add="+")
             widget.bind("<Destroy>", self._on_destroy, add="+")
+        elif self.platform.startswith("linux"):
+            widget.bind("<Map>", self._on_map, add="+")
+            widget.bind("<Configure>", self._on_configure, add="+")
+            widget.bind("<Destroy>", self._on_destroy, add="+")
+            try:
+                if widget.winfo_ismapped():
+                    self._on_map()
+            except Exception:
+                pass
         elif self.on_error is not None:
             self.on_error("Windows Explorer drop is unavailable here; use Import file or Import folder.")
 
     def _on_map(self, _event=None):
-        if self._destroyed or self.hwnd is not None or self.platform != "win32":
+        if self._destroyed:
+            return
+        if self.platform.startswith("linux"):
+            self._start_linux()
+            return
+        if self.hwnd is not None or self.platform != "win32":
             return
         try:
             if self.api is None:
@@ -99,6 +122,63 @@ class NativeFileDropTarget:
             if self.on_error is not None:
                 self.on_error(f"Explorer drop could not be enabled; manual import remains available. {error}")
 
+    def _start_linux(self):
+        if self._destroyed or self._linux_disabled:
+            return
+        if self.linux_api is not None:
+            if self._linux_after is None:
+                self.available = True
+                self._poll_linux()
+            return
+        try:
+            from shadowplayer_worker.workspace.linux_xdnd import LinuxXdndTarget
+
+            self.linux_api = LinuxXdndTarget(self.widget, self.dispatch, self.report_error)
+            self.available = True
+            self._poll_linux()
+        except Exception:
+            self.linux_api = None
+            self.available = False
+            self._linux_disabled = True
+            if self.on_error is not None:
+                self.on_error("Local X11 file drop is unavailable; use Import file or Import folder.")
+
+    def _on_configure(self, _event=None):
+        if self._destroyed or self.linux_api is None:
+            return
+        try:
+            self.linux_api.configure()
+        except Exception:
+            self._disable_linux()
+
+    def _poll_linux(self):
+        if self._destroyed or self.linux_api is None:
+            return
+        self._linux_after = None
+        try:
+            self.linux_api.poll()
+            self._linux_after = self.widget.after(25, self._poll_linux)
+        except Exception:
+            self._disable_linux()
+
+    def _disable_linux(self):
+        api, self.linux_api = self.linux_api, None
+        self._linux_disabled = True
+        self.available = False
+        if self._linux_after is not None:
+            try:
+                self.widget.after_cancel(self._linux_after)
+            except Exception:
+                pass
+            self._linux_after = None
+        if api is not None:
+            try:
+                api.close()
+            except Exception:
+                pass
+        if self.on_error is not None:
+            self.on_error("Local X11 file drop stopped; manual import remains available.")
+
     def _on_destroy(self, event):
         if getattr(event, "widget", None) is self.widget:
             self._destroyed = True
@@ -106,16 +186,36 @@ class NativeFileDropTarget:
 
     def dispatch(self, paths):
         try:
-            self.on_paths(normalize_drop_paths(paths, platform=self.platform))
+            result = self.on_paths(normalize_drop_paths(paths, platform=self.platform))
+            return result is not False
         except Exception as error:
             if self.on_error is not None:
-                self.on_error(f"Drop rejected; no workspace files were changed. {error}")
+                if self.platform.startswith("linux"):
+                    self.on_error("Drop rejected; no workspace files were changed.")
+                else:
+                    self.on_error(f"Drop rejected; no workspace files were changed. {error}")
+            return False
 
     def report_error(self, error):
         if self.on_error is not None:
             self.on_error(f"Drop rejected; no workspace files were changed. {error}")
 
+
+# Signature: OpenAI-Codex_LinuxData
+
     def detach(self):
+        if self._linux_after is not None:
+            try:
+                self.widget.after_cancel(self._linux_after)
+            except Exception:
+                pass
+            self._linux_after = None
+        if self.linux_api is not None:
+            api, self.linux_api = self.linux_api, None
+            try:
+                api.close()
+            except Exception:
+                pass
         if self.hwnd is not None and self.api is not None:
             self.api.unregister(self.hwnd)
         self.hwnd = None
@@ -200,3 +300,4 @@ class _WindowsDropApi:
             return
         self.shell.DragAcceptFiles(hwnd, False)
         self.comctl.RemoveWindowSubclass(hwnd, callback, self.SUBCLASS_ID)
+# Signature: OpenAI-Codex_LinuxCore

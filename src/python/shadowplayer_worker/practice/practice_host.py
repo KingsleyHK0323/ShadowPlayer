@@ -253,16 +253,30 @@ class PracticeHost:
         if getattr(sys, "frozen", False):
             try:
                 host_executable = Path(sys.executable).resolve(strict=True)
-                if (not host_executable.is_file()
-                        or host_executable.name.casefold() != "shadowplayer.exe"):
+                if sys.platform == "win32":
+                    host_name = "ShadowPlayer.exe"
+                    child_name = "ShadowPlayerPractice.exe"
+                elif sys.platform.startswith("linux"):
+                    host_name = "ShadowPlayer"
+                    child_name = "ShadowPlayerPractice"
+                else:
+                    raise OSError("unsupported frozen practice platform")
+                host_name_matches = (
+                    host_executable.name.casefold() == host_name.casefold()
+                    if sys.platform == "win32" else host_executable.name == host_name
+                )
+                if not host_executable.is_file() or not host_name_matches:
                     raise OSError("invalid frozen host executable")
                 bundle_root = host_executable.parent
-                child_executable = (bundle_root / "ShadowPlayerPractice.exe").resolve(
-                    strict=True
+                child_executable = (bundle_root / child_name).resolve(strict=True)
+                child_name_matches = (
+                    child_executable.name.casefold() == child_name.casefold()
+                    if sys.platform == "win32" else child_executable.name == child_name
                 )
-                if (child_executable.parent != bundle_root
-                        or child_executable.name.casefold() != "shadowplayerpractice.exe"
-                        or not child_executable.is_file()):
+                if (child_executable.parent != bundle_root or not child_name_matches
+                        or not child_executable.is_file()
+                        or (sys.platform.startswith("linux")
+                            and not os.access(child_executable, os.X_OK))):
                     raise OSError("invalid frozen practice child")
             except (OSError, RuntimeError, ValueError):
                 raise PracticeHostError(
@@ -330,8 +344,9 @@ class PracticeHost:
             "cwd": child_cwd,
             "env": environment,
             "bufsize": 0,
-            "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0),
         }
+        if sys.platform == "win32":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         if cls._deadline_remaining(deadline, clock) <= 0:
             raise PracticeHostError("Practice target startup timed out.", code="launch_timeout")
 
@@ -588,11 +603,16 @@ class PracticeHost:
 
     @staticmethod
     def _default_window_api():
-        if os.name != "nt":
-            raise PracticeHostError("Practice target requires Windows.", code="identity")
         try:
-            from shadowplayer_worker.app.scope_preview import Windows
-            return Windows()
+            if sys.platform == "win32":
+                from shadowplayer_worker.app.scope_preview import Windows
+                return Windows()
+            if sys.platform.startswith("linux"):
+                from shadowplayer_worker.devices.linux_windows import LinuxWindows
+                return LinuxWindows()
+            raise PracticeHostError("Practice target window could not be verified.", code="identity")
+        except PracticeHostError:
+            raise
         except BaseException:
             raise PracticeHostError(
                 "Practice target window could not be verified.", code="identity",
@@ -600,6 +620,25 @@ class PracticeHost:
 
     @staticmethod
     def _minimal_environment():
+        if sys.platform.startswith("linux"):
+            display = os.environ.get("DISPLAY")
+            if (type(display) is not str or not display or len(display) > 1024
+                    or "\x00" in display):
+                raise PracticeHostError(
+                    "Practice target window could not be verified.", code="identity",
+                )
+            environment = {"DISPLAY": display}
+            authority = os.environ.get("XAUTHORITY")
+            if authority:
+                if (type(authority) is not str or len(authority) > 4096
+                        or "\x00" in authority or not os.path.isabs(authority)):
+                    raise PracticeHostError(
+                        "Practice target window could not be verified.", code="identity",
+                    )
+                environment["XAUTHORITY"] = authority
+            return environment
+        if sys.platform != "win32":
+            raise PracticeHostError("Practice target window could not be verified.", code="identity")
         system_root = os.environ.get("SystemRoot") or os.environ.get("WINDIR")
         if not isinstance(system_root, str) or not system_root or "\x00" in system_root:
             system_root = r"C:\Windows"
@@ -982,3 +1021,7 @@ class PracticeHost:
 
 
 __all__ = ["PracticeHost", "PracticeHostError"]
+
+
+# OpenAI-Codex_LinuxPractice
+# Signature: OpenAI-Codex_LinuxCore

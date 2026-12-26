@@ -349,6 +349,48 @@ class PracticeProtocolTests(unittest.TestCase):
         self.assertEqual(api.update_calls, 0)
         self.assertEqual(source.read_count, 2)
 
+    def test_platform_neutral_window_api_keyword_preserves_legacy_injection(self):
+        api = FakeWindowApi()
+        output = io.BytesIO()
+        self.assertEqual(
+            target.run_target_process(
+                io.BytesIO(line(open_message())), output, window_api=api,
+            ),
+            0,
+        )
+        response = json.loads(output.getvalue().decode("ascii"))
+        self.assertEqual(response["status"], "idle")
+        self.assertEqual(response["hwnd"], 0x1234)
+        self.assertEqual(api.open_calls, 1)
+        self.assertEqual(api.close_calls, 1)
+
+    def test_conflicting_window_api_injections_fail_before_opening(self):
+        api = FakeWindowApi()
+        output = io.BytesIO()
+        self.assertEqual(
+            target.run_target_process(
+                io.BytesIO(line(open_message())), output, api, window_api=api,
+            ),
+            2,
+        )
+        self.assertEqual(output.getvalue(), b"")
+        self.assertEqual(api.open_calls, 0)
+
+    def test_linux_native_backend_is_selected_lazily_without_changing_protocol(self):
+        from shadowplayer_worker.practice import practice_target_linux
+
+        expected = object()
+        with patch.object(target.sys, "platform", "linux"), \
+                patch.object(
+                    practice_target_linux, "ShadowPlayerPracticeLinuxV1",
+                    return_value=expected,
+                ) as factory:
+            self.assertIs(target._default_window_api(), expected)
+        factory.assert_called_once_with(
+            window_title=target.WINDOW_TITLE,
+            window_class_name=target.WINDOW_CLASS_NAME,
+        )
+
     def test_launch_and_idle_timeouts_use_injected_clock(self):
         launch_api = FakeWindowApi(pump_schedule=(5.1,))
         launch_input = MemoryPipe()
@@ -465,7 +507,8 @@ class PracticeProtocolTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             executable = Path(temporary) / "ShadowPlayerPractice.exe"
             executable.write_bytes(b"fake child")
-            with patch.object(target.sys, "frozen", True, create=True), \
+            with patch.object(target.sys, "platform", "win32"), \
+                    patch.object(target.sys, "frozen", True, create=True), \
                     patch.object(target.sys, "executable", str(executable)):
                 command = target.practice_child_command()
             self.assertEqual(command, (str(executable.resolve()), "--practice-child"))
@@ -474,10 +517,25 @@ class PracticeProtocolTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             executable = Path(temporary) / "ShadowPlayer.exe"
             executable.write_bytes(b"fake host")
-            with patch.object(target.sys, "frozen", True, create=True), \
+            with patch.object(target.sys, "platform", "win32"), \
+                    patch.object(target.sys, "frozen", True, create=True), \
                     patch.object(target.sys, "executable", str(executable)):
                 with self.assertRaises(RuntimeError):
                     target.practice_child_command()
+
+    def test_frozen_linux_child_command_uses_parallel_executable(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            executable = Path(temporary) / "ShadowPlayerPractice"
+            executable.write_bytes(b"fake child")
+            executable.chmod(0o755)
+            with patch.object(target.sys, "platform", "linux"), \
+                    patch.object(target.sys, "frozen", True, create=True), \
+                    patch.object(target.sys, "executable", str(executable)), \
+                    patch.object(target.os, "access", return_value=True):
+                self.assertEqual(
+                    target.practice_child_command(),
+                    (str(executable), "--practice-child"),
+                )
 
 
 class FakeCtypesFunction:
@@ -622,6 +680,8 @@ class NativeWindowLifecycleTests(unittest.TestCase):
     def test_real_window_class_lifecycle_uses_fake_win32_and_paints_all_capture_messages(self):
         fake = FakeNativeBindings()
         with patch.object(target.ct, "WinDLL", side_effect=fake.load_library, create=True), \
+                patch.object(target.ct, "WINFUNCTYPE", getattr(
+                    target.ct, "WINFUNCTYPE", target.ct.CFUNCTYPE), create=True), \
                 patch.object(target.sys, "platform", "win32"):
             window = target.ShadowPlayerPracticeV1()
             # Pumping before open must be safe; MSG is initialized in __init__.
@@ -688,6 +748,8 @@ class NativeWindowLifecycleTests(unittest.TestCase):
                 else:
                     fake.end_paint_result = 0
                 with patch.object(target.ct, "WinDLL", side_effect=fake.load_library, create=True), \
+                        patch.object(target.ct, "WINFUNCTYPE", getattr(
+                            target.ct, "WINFUNCTYPE", target.ct.CFUNCTYPE), create=True), \
                         patch.object(target.sys, "platform", "win32"):
                     window = target.ShadowPlayerPracticeV1()
                     initial = target.render_practice_frame(target.PracticeFrameState(signal_x=40))
@@ -707,6 +769,8 @@ class NativeWindowLifecycleTests(unittest.TestCase):
                 with self.subTest(message=message, failure=failure):
                     fake = FakeNativeBindings()
                     with patch.object(target.ct, "WinDLL", side_effect=fake.load_library, create=True), \
+                            patch.object(target.ct, "WINFUNCTYPE", getattr(
+                                target.ct, "WINFUNCTYPE", target.ct.CFUNCTYPE), create=True), \
                             patch.object(target.sys, "platform", "win32"):
                         window = target.ShadowPlayerPracticeV1()
                         initial = target.render_practice_frame(target.PracticeFrameState(signal_x=40))
@@ -725,6 +789,8 @@ class NativeWindowLifecycleTests(unittest.TestCase):
     def test_actual_class_reads_only_peeked_bounded_pipe_bytes_with_fake_bindings(self):
         fake = FakeNativeBindings()
         with patch.object(target.ct, "WinDLL", side_effect=fake.load_library, create=True), \
+                patch.object(target.ct, "WINFUNCTYPE", getattr(
+                    target.ct, "WINFUNCTYPE", target.ct.CFUNCTYPE), create=True), \
                 patch.object(target.sys, "platform", "win32"), \
                 patch.dict(sys.modules, {"msvcrt": type(
                     "FakeMsvcrt", (), {"get_osfhandle": staticmethod(lambda fd: 42)}
@@ -752,3 +818,6 @@ if __name__ == "__main__":
 # Bundle entry integration by OpenAI-Codex
 # Layout: OpenAI-Codex_layout_architect
 # OpenAI-Codex_SourceCode02
+# OpenAI-Codex_LinuxPractice
+# Signature: OpenAI-Codex_LinuxCore
+# Signature: OpenAI-Codex_SourceCode03

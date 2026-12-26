@@ -1,4 +1,4 @@
-"""Canvas-scoped Windows input adapters for Signal Catch. OpenAI-Codex_beta_teach_inputs."""
+"""Canvas-scoped input adapters for Signal Catch. OpenAI-Codex_beta_teach_inputs."""
 # OpenAI-Codex_Source_Code_03
 
 from __future__ import annotations
@@ -343,6 +343,9 @@ class JoystickReading:
     axes: tuple[int, int, int, int, int, int]
     buttons: int
     pov: int = POV_CENTERED
+    axis_available: tuple[bool, bool, bool, bool, bool, bool] | None = None
+    observed_buttons: frozenset[int] | None = None
+    pov_available: bool = True
 
     def __post_init__(self):
         if (not isinstance(self.axes, tuple) or len(self.axes) != 6
@@ -353,6 +356,20 @@ class JoystickReading:
             raise ValueError("WinMM button mask is invalid")
         if type(self.pov) is not int or not (0 <= self.pov < 36000 or self.pov == POV_CENTERED):
             raise ValueError("WinMM POV value is invalid")
+        if self.axis_available is not None and (
+                type(self.axis_available) is not tuple or len(self.axis_available) != 6
+                or any(type(value) is not bool for value in self.axis_available)):
+            raise ValueError("Joystick axis availability is invalid")
+        if self.observed_buttons is not None:
+            try:
+                observed = frozenset(self.observed_buttons)
+            except TypeError as error:
+                raise ValueError("Joystick button observations are invalid") from error
+            if any(type(button) is not int or not 0 <= button < 32 for button in observed):
+                raise ValueError("Joystick button observations are invalid")
+            object.__setattr__(self, "observed_buttons", observed)
+        if type(self.pov_available) is not bool:
+            raise ValueError("Joystick POV availability must be boolean")
 
 
 def _pov_control(pov: int) -> float:
@@ -371,14 +388,38 @@ def _joystick_reading_components(binding: JoystickBinding,
     """Return the calibrated axis, button and POV components from one reading."""
     values = []
     if binding.axis is not None:
-        values.append(binding.calibration.apply(reading.axes[JOYSTICK_AXES.index(binding.axis)]))
-    if binding.left_button is not None and reading.buttons & (1 << binding.left_button):
+        axis_index = JOYSTICK_AXES.index(binding.axis)
+        if reading.axis_available is None or reading.axis_available[axis_index]:
+            values.append(binding.calibration.apply(reading.axes[axis_index]))
+    if (binding.left_button is not None
+            and (reading.observed_buttons is None
+                 or binding.left_button in reading.observed_buttons)
+            and reading.buttons & (1 << binding.left_button)):
         values.append(-1.0)
-    if binding.right_button is not None and reading.buttons & (1 << binding.right_button):
+    if (binding.right_button is not None
+            and (reading.observed_buttons is None
+                 or binding.right_button in reading.observed_buttons)
+            and reading.buttons & (1 << binding.right_button)):
         values.append(1.0)
-    if binding.use_pov:
+    if binding.use_pov and reading.pov_available:
         values.append(_pov_control(reading.pov))
     return tuple(values)
+
+
+def _joystick_mapping_available(binding: JoystickBinding,
+                                reading: JoystickReading) -> bool:
+    """Return whether at least one configured control was actually observed."""
+    if binding.axis is not None:
+        axis_index = JOYSTICK_AXES.index(binding.axis)
+        if reading.axis_available is None or reading.axis_available[axis_index]:
+            return True
+    if reading.observed_buttons is None:
+        if binding.left_button is not None or binding.right_button is not None:
+            return True
+    elif any(button in reading.observed_buttons for button in
+             (binding.left_button, binding.right_button) if button is not None):
+        return True
+    return binding.use_pov and reading.pov_available
 
 
 def _has_opposing_components(values) -> bool:
@@ -974,7 +1015,14 @@ class InputDeviceSession:
     def __init__(self, *, joystick_backend=None, pointer_bridge=None):
         self.enabled_sources = frozenset((SOURCE_KEYBOARD,))
         self.bindings = {source: JoystickBinding(source) for source in JOYSTICK_SOURCES}
-        self.joystick_backend = joystick_backend or WinMMJoystickBackend()
+        if joystick_backend is None:
+            if sys.platform.startswith("linux"):
+                from shadowplayer_worker.devices.linux_inputs import LinuxJoystickBackend
+
+                joystick_backend = LinuxJoystickBackend()
+            else:
+                joystick_backend = WinMMJoystickBackend()
+        self.joystick_backend = joystick_backend
         self.pointer_bridge = pointer_bridge
         self.pointers = PointerAccumulator()
         self._teach_pointer_release: tuple[str, float] | None = None
@@ -1118,6 +1166,41 @@ class InputDeviceSession:
                     )
                     self._pointer_unavailable_sources = frozenset(pointer_sources)
                     self.unavailable_sources = self._pointer_unavailable_sources
+        if self.pointer_bridge is not None:
+            drain = getattr(self.pointer_bridge, "drain", None)
+            if callable(drain):
+                try:
+                    drain()
+                except (OSError, RuntimeError, AttributeError, TypeError, ValueError) as error:
+                    pointer_sources = self.enabled_sources.intersection(
+                        (SOURCE_TOUCHSCREEN, SOURCE_STYLUS),
+                    )
+                    self._pointer_unavailable_sources = frozenset(
+                        set(self._pointer_unavailable_sources) | set(pointer_sources)
+                    )
+                    self.status["pointer"] = (
+                        f"unavailable ({type(error).__name__}); no typed pointer input is active"
+                    )
+            bridge_unavailable = getattr(self.pointer_bridge, "unavailable_sources", None)
+            if bridge_unavailable is not None:
+                try:
+                    pointer_sources = validate_sources(bridge_unavailable).intersection(
+                        (SOURCE_TOUCHSCREEN, SOURCE_STYLUS),
+                    )
+                except (TypeError, ValueError):
+                    pointer_sources = self.enabled_sources.intersection(
+                        (SOURCE_TOUCHSCREEN, SOURCE_STYLUS),
+                    )
+                if pointer_sources:
+                    self._pointer_unavailable_sources = frozenset(
+                        set(self._pointer_unavailable_sources) | set(pointer_sources)
+                    )
+                    self.unavailable_sources = frozenset(
+                        set(self.unavailable_sources) | set(pointer_sources)
+                    )
+                    self.pointers.clear_source("touch")
+                    self.pointers.clear_source("pen")
+                    self._teach_pointer_release = None
         joystick_sources = self.enabled_sources.intersection(JOYSTICK_SOURCES)
         controls = []
         if joystick_sources:
@@ -1129,16 +1212,11 @@ class InputDeviceSession:
             unavailable_sources = set()
             for source, binding in selected.items():
                 slot_state = slot_status.get(binding.slot, "disconnected")
-                self.status[source] = f"{slot_state} · WinMM slot {binding.slot}"
+                slot_label = getattr(self.joystick_backend, "slot_label", "selected slot")
+                self.status[source] = f"{slot_state} · {slot_label} {binding.slot}"
                 slot_labels[binding.slot] = slot_state
                 reading = readings.get(binding.slot)
-                has_mapping = (
-                    binding.axis is not None
-                    or binding.left_button is not None
-                    or binding.right_button is not None
-                    or binding.use_pov
-                )
-                if reading is not None and has_mapping:
+                if reading is not None and _joystick_mapping_available(binding, reading):
                     components = _joystick_reading_components(binding, reading)
                     joystick_components.extend(components)
                     value = combine_controls(components)
@@ -1149,7 +1227,7 @@ class InputDeviceSession:
                     unavailable_sources.add(source)
                     if reading is not None:
                         self.status[source] = (
-                            f"unavailable (no controls mapped) · WinMM slot {binding.slot}"
+                            f"unavailable (no controls mapped) · {slot_label} {binding.slot}"
                         )
             self.unavailable_sources = self.unavailable_sources.union(unavailable_sources)
             for slot, state in slot_labels.items():
@@ -1227,6 +1305,12 @@ class InputDeviceSession:
                 cleanup_pending = self.pointer_bridge.uninstall() is False
             except (OSError, RuntimeError, AttributeError):
                 cleanup_pending = True
+        close_backend = getattr(self.joystick_backend, "close", None)
+        if callable(close_backend):
+            try:
+                close_backend()
+            except (OSError, RuntimeError, AttributeError):
+                cleanup_pending = True
         self.pointers.clear()
         self._teach_pointer_release = None
         self.active = False
@@ -1246,8 +1330,10 @@ class InputDeviceSession:
             if key in self.status:
                 self.status[key] = "stopped"
         if cleanup_pending:
-            self.status["pointer"] = "native window cleanup pending; input is disabled and the original procedure is retained"
+            self.status["pointer"] = "Input cleanup is pending; input is disabled."
 
 
 # Signature: OpenAI-Codex
 # Signature: OpenAI-Codex_Observed41
+# Signature: OpenAI-Codex_LinuxInputs
+# Signature: OpenAI-Codex_LinuxCore

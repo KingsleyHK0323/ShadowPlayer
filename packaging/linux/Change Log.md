@@ -1,0 +1,25 @@
+# Change Log
+
+## 1.0.1 — Linux packaging candidate (unreleased)
+
+- Added a hosted Linux inventory that compares package-owned files with the
+  Debian and portable archives across installation, launch, and removal.
+  Corrected the Debian control-field check. <!-- OpenAI-Codex_LinuxPack -->
+- Added the GitHub-hosted Ubuntu 24.04 x86-64 PyInstaller one-folder build for
+  the ShadowPlayer and ShadowPlayerPractice executables.
+- Added fixed PyPI wheel identities and SHA-256 verification before local
+  --no-deps --no-index installation.
+- Added the Debian package, top-level ShadowPlayer/ archive, and checksum
+  generation path with a strict commit marker.
+- Added offline executable self-checks, Linux Xlib source collection, and
+  bundled license notices. GitHub-hosted build and installation validation
+  remain pending.
+- Tightened static ELF inventory so unknown dynamic-section layouts and
+  malformed or repeated dependency tags fail before Debian dependency resolution.
+- Added version-aware local shlibs entries, proof-based CPython extension symbol
+  handling, and the explicit ctypes-loaded libxi6 runtime dependency.
+- Made wheel preparation a single workflow step; build.py now verifies installed
+  pins without downloading them again. Tcl/Tk notice selection records the exact
+  linked runtime and requires a matching upstream or Debian copyright source.
+
+<!-- OpenAI-Codex_linux_packaging -->

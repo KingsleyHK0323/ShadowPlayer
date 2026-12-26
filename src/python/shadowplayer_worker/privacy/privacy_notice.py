@@ -30,6 +30,7 @@ NOTICE_ACCEPTANCE_RELATIVE_PATH = Path("ShadowPlayer") / "notice-acceptance.json
 NOTICE_ACCEPTANCE_MAX_BYTES = 256
 _NOTICE_VERSION_PATTERN = re.compile(r"\d{4}-\d{2}-\d{2}(?:-r[1-9]\d*)?\Z")
 _BUILD_COMMIT_PATTERN = re.compile(rb"[0-9a-f]{40}\n\Z")
+_DEFAULT_LSTAT = os.lstat
 
 
 def read_packaged_build_commit() -> str | None:
@@ -99,7 +100,7 @@ Signal Catch Teach records elapsed time, relative game positions, the label you 
 Selected-window action is separate from Signal Catch and screen-rectangle review. With a currently selected, authorized window and a current paused window frame, you can choose one of the four visible directions or review a keyboard suggestion backed by at least two supported demonstrations. Each action requires a separate confirmation. The app then revokes existing capture and AI access, asks Windows to give foreground focus to the selected window, checks the same window and its uncovered area again, and tries one fixed key-down/key-up pair. This path is unavailable for a selected screen rectangle and requires an authorized target window. Windows or the game may ignore the messages. The app cannot confirm that a game acted on them, does not retry, and does not restart capture or AI access.
 
 LOCAL FILES AND RETENTION
-Learning Data can read or edit local folders and files you select, including folders outside the app directory. Export destinations are local paths you choose and may also be outside the workspace. Recoverable edit backups and trash are kept inside the selected workspace under .shadowplayer-backups and .shadowplayer-trash. Delete moves items to recoverable trash; it does not permanently delete them. Use the visible restore controls or manage your own files. Exported ZIPs and JSON logs remain at the paths you choose until you remove them. A monitor/review log can include local timestamps, status text, selected-scope coordinates, provider/model names, and user- or AI-authored review reasons. Inspect an export before sharing it. The app does not claim a fixed retention period for user-created files. Recent learning-project metadata (up to ten local ZIP paths, file names, sample counts, and update dates) is saved in %LOCALAPPDATA%/ShadowPlayer/app-preferences.json only when the separate preference-storage setting is enabled. Without that preference, recent metadata is session-only. The startup notice decision is separate and stores only its version in %LOCALAPPDATA%/ShadowPlayer/notice-acceptance.json when you separately opt in to remembering it. The Settings page can clear that decision without deleting your projects or changing app preferences.
+Learning Data can read or edit local folders and files you select, including folders outside the app directory. Export destinations are local paths you choose and may also be outside the workspace. Recoverable edit backups and trash are kept inside the selected workspace under .shadowplayer-backups and .shadowplayer-trash. Delete moves items to recoverable trash; it does not permanently delete them. Use the visible restore controls or manage your own files. Exported ZIPs and JSON logs remain at the paths you choose until you remove them. A monitor/review log can include local timestamps, status text, selected-scope coordinates, provider/model names, and user- or AI-authored review reasons. Inspect an export before sharing it. The app does not claim a fixed retention period for user-created files. Recent learning-project metadata (up to ten local ZIP paths, file names, sample counts, and update dates) is saved at {APP_PREFERENCES_PATH} only when the separate preference-storage setting is enabled. Without that preference, recent metadata is session-only. The startup notice decision is separate and stores only its version at {NOTICE_ACCEPTANCE_PATH} when you separately opt in to remembering it. The Settings page can clear that decision without deleting your projects or changing app preferences.
 
 OPTIONAL AI AND DATA SHARING
 AI is offline and unconfigured by default, and every request requires its own on-screen confirmation. You may configure local Ollama or a cloud provider: DeepSeek, Anthropic, OpenAI, OpenRouter, Kimi (Moonshot), or Ollama Cloud. A custom OpenAI-compatible endpoint is also available and may be remote. A text request sends the displayed numeric dx/dy observation and request instructions only; it does not send an image, OCR text, UI events, or input history. Historical review is limited to an explicitly selected local Ollama text model. It receives the selected row's dx/dy values and review instructions, not the recorded action, sample ID, timestamp, file path, or adoption reason. Its response is a suggestion for manual review and does not operate a game. Signal Catch vision mode sends one selected 480×300 image after applying black masks, plus numeric dx/dy. The separate read-only selected-region mode sends one prepared masked image (up to 8,192 pixels per side, 16 million pixels and 2 MiB PNG) with reading instructions; it does not send Signal Catch offsets, filenames, window titles, app events, or input history, and it requests no action suggestion. The model may miss or misread visible content; this is not a guarantee of complete OCR or interface understanding. A fresh image-review checkbox and explicit confirmation are required for each vision request. Local masked-frame comparisons are not included in the request. A cloud API key is held in memory for the session and sent in the provider’s authentication header only for the request; it is not written to preferences, logs, or learning ZIPs. Changing providers clears the previous key and result. The app does not automatically switch providers or models. Cloud providers and any remote custom endpoint receive the data you confirm, apply their own retention and processing terms, and may process it outside your country. Check their policies and pricing before sending. Local Ollama uses a loopback endpoint; Ollama Cloud is a cloud service.
@@ -121,6 +122,16 @@ class NoticeDecision:
 
 def notice_acceptance_path(local_app_data: str | os.PathLike[str] | None = None) -> Path | None:
     """Return the independent per-user notice path without creating directories."""
+    if sys.platform.startswith("linux"):
+        try:
+            from shadowplayer_worker.privacy.linux_storage import linux_config_base, require_local_path
+
+            base = linux_config_base() if local_app_data is None else Path(local_app_data)
+            target = base / NOTICE_ACCEPTANCE_RELATIVE_PATH
+            require_local_path(target)
+            return target
+        except (OSError, TypeError, ValueError):
+            return None
     base = local_app_data if local_app_data is not None else os.environ.get("LOCALAPPDATA")
     if not isinstance(base, (str, os.PathLike)) or not os.fspath(base).strip():
         return None
@@ -154,8 +165,17 @@ def _has_reparse_point(path: Path, file_info) -> bool:
 
 def _safe_notice_target(target: Path, file_info=os.lstat) -> bool:
     """Reject a reparse point at the app folder or decision file before I/O."""
-    return not (_has_reparse_point(target.parent, file_info)
-                or _has_reparse_point(target, file_info))
+    if (_has_reparse_point(target.parent, file_info)
+            or _has_reparse_point(target, file_info)):
+        return False
+    if sys.platform.startswith("linux") and file_info is _DEFAULT_LSTAT:
+        try:
+            from shadowplayer_worker.privacy.linux_storage import require_local_path
+
+            require_local_path(target)
+        except (OSError, TypeError, ValueError):
+            return False
+    return True
 
 
 def read_notice_version(path: str | os.PathLike[str] | None, *,
@@ -207,7 +227,12 @@ def _atomic_write_notice_payload(target: Path, payload: bytes) -> bool:
             return False
         if not _safe_notice_target(target):
             return False
-        target.parent.mkdir(parents=True, exist_ok=True)
+        if sys.platform.startswith("linux"):
+            from shadowplayer_worker.privacy.linux_storage import ensure_private_directory
+
+            ensure_private_directory(target.parent)
+        else:
+            target.parent.mkdir(parents=True, exist_ok=True)
         if not _safe_notice_target(target):
             return False
         stage = target.with_name(f".notice-acceptance-{uuid.uuid4().hex}.tmp")
@@ -359,4 +384,20 @@ def build_disclosure_text(current_year: int) -> str:
         "{NOTICE_VERSION}", NOTICE_VERSION,
     ).replace("{NOTICE_LAST_UPDATED}", NOTICE_LAST_UPDATED).replace(
         "{BUILD_IDENTITY_LABEL}", build_identity_label(),
+    ).replace("{APP_PREFERENCES_PATH}", _storage_path_disclosure("app-preferences.json")).replace(
+        "{NOTICE_ACCEPTANCE_PATH}", _storage_path_disclosure("notice-acceptance.json"),
     ).replace("© 2026 Kingsley", f"© {current_year} Kingsley")
+
+
+def _storage_path_disclosure(filename: str) -> str:
+    """Describe only the platform path convention, not a user's expanded home path."""
+    if sys.platform.startswith("linux"):
+        return (
+            f"$XDG_CONFIG_HOME/ShadowPlayer/{filename} "
+            f"(or ~/.config/ShadowPlayer/{filename} when unset)"
+        )
+    return f"%LOCALAPPDATA%/ShadowPlayer/{filename}"
+
+
+# Signature: OpenAI-Codex_LinuxData
+# Signature: OpenAI-Codex_LinuxCore
