@@ -5549,7 +5549,7 @@ def main(argv=None, *, _dpi_context_active=False):
     from shadowplayer_worker.practice.visual_play import main as create_embedded_play
     from shadowplayer_worker.privacy.privacy_notice import (
         LEGAL_LINKS, NOTICE_LAST_UPDATED, NOTICE_VERSION, complete_notice_decision,
-        invalidate_notice_decision, notice_acceptance_path, notice_dialog_geometry,
+        invalidate_notice_decision, notice_acceptance_path,
         notice_is_current, scaled_font_size,
     )
     from shadowplayer_worker.app.privacy_notice_ui import (
@@ -6810,7 +6810,10 @@ def main(argv=None, *, _dpi_context_active=False):
     ai_toolbar_top.pack(fill="x")
     ai_toolbar_bottom = ttk.Frame(ai_toolbar, style="Panel.TFrame")
     ai_toolbar_bottom.pack(fill="x")
-    ttk.Button(ai_toolbar_top, text="Configure AI…", command=lambda: configure_ai()).pack(fill="x", pady=2)
+    ttk.Button(
+        ai_toolbar_top, name="monitor_configure_ai", text="Configure AI…",
+        command=lambda: configure_ai(), takefocus=True,
+    ).pack(fill="x", pady=2)
     ai_inspect_button = ttk.Button(ai_toolbar_top, text="AI review selected scope…",
                                    command=lambda: inspect_with_ai())
     ai_inspect_button.pack(fill="x", pady=2)
@@ -16999,13 +17002,13 @@ def main(argv=None, *, _dpi_context_active=False):
             bind_action_row(row, controls)
 
     def open_settings():
+        from shadowplayer_worker.app.window_placement import configure_settings_dialog
+
         dialog = tk.Toplevel(root)
         dialog.title("Settings — About, license and privacy")
         dialog.transient(root)
-        screen_width, screen_height = dialog.winfo_screenwidth(), dialog.winfo_screenheight()
-        width, height, x, y = notice_dialog_geometry(screen_width, screen_height)
-        dialog.geometry(f"{width}x{height}+{x}+{y}")
-        dialog.minsize(min(320, width), min(320, height))
+        # OpenAI-Codex_SourceCode01: settings placement follows the owning root.
+        configure_settings_dialog(root, dialog, linux_api=linux_api)
         dialog.resizable(True, True)
         dialog.columnconfigure(0, weight=1)
         dialog.rowconfigure(0, weight=1)
@@ -22637,8 +22640,11 @@ def main(argv=None, *, _dpi_context_active=False):
     update_ai_buttons()
     update_monitor_buttons()
     picker.bind("<<ComboboxSelected>>", lambda _: clear("Select Allow selected window to preview it."))
+    # OpenAI-Codex_SourceCode01: keep Monitor toolbar focus inside its own viewport.
     for widget in (picker, *monitor_guide.focus_widgets, monitor_tools.toggle,
-                   offset_x_box, offset_y_box, *monitor_tool_buttons):
+                   offset_x_box, offset_y_box, *monitor_tool_buttons,
+                   *preview_toolbar.winfo_children(), *ai_toolbar_top.winfo_children(),
+                   *ai_toolbar_bottom.winfo_children()):
         monitor_ui.bind_reveal(widget, monitor_scroll_canvas)
     canvas.bind("<ButtonPress-1>", begin)
     canvas.bind("<B1-Motion>", drag)

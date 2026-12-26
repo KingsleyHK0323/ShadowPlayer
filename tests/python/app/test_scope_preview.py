@@ -3568,6 +3568,43 @@ class ScopeTests(unittest.TestCase):
             },
         )
 
+    def test_settings_delegates_positioning_after_setting_its_owner(self):
+        # OpenAI-Codex_SourceCode01: execute the real dialog setup without constructing Tk widgets.
+        path = Path(scope_module.__file__)
+        module = ast.parse(path.read_text(encoding="utf-8"))
+        main = next(node for node in module.body if isinstance(node, ast.FunctionDef) and node.name == "main")
+        settings = next(node for node in main.body
+                        if isinstance(node, ast.FunctionDef) and node.name == "open_settings")
+        panel_index = next(
+            index for index, node in enumerate(settings.body) if isinstance(node, ast.Assign)
+            and any(isinstance(target, ast.Name) and target.id == "panel" for target in node.targets)
+        )
+        settings.body = settings.body[:panel_index]
+        setup = compile(ast.Module(body=[settings], type_ignores=[]), str(path), "exec")
+
+        for linux_api in (None, object()):
+            with self.subTest(has_linux_backend=linux_api is not None):
+                root, dialog = object(), Mock()
+                place = Mock()
+                events = Mock()
+                events.attach_mock(dialog.transient, "transient")
+                events.attach_mock(place, "placement")
+                events.attach_mock(dialog.resizable, "resizable")
+                tk = SimpleNamespace(Toplevel=Mock(return_value=dialog))
+                namespace = dict(root=root, linux_api=linux_api, tk=tk)
+                placement_module = SimpleNamespace(configure_settings_dialog=place)
+                with patch.dict(sys.modules, {"shadowplayer_worker.app.window_placement": placement_module}):
+                    exec(setup, namespace)
+                    namespace["open_settings"]()
+                tk.Toplevel.assert_called_once_with(root)
+                dialog.transient.assert_called_once_with(root)
+                place.assert_called_once_with(root, dialog, linux_api=linux_api)
+                dialog.resizable.assert_called_once_with(True, True)
+                self.assertEqual([event[0] for event in events.mock_calls],
+                                 ["transient", "placement", "resizable"])
+                dialog.geometry.assert_not_called()
+                dialog.minsize.assert_not_called()
+
     def test_imitation_layout_stacks_and_restores_from_actual_content_width(self):
         # OpenAI-Codex_SourceCode05
         source = Path(scope_module.__file__)

@@ -161,6 +161,159 @@ class MonitorPresentationTests(unittest.TestCase):
         section.body.pack_forget.assert_called_once()
 
 
+# OpenAI-Codex_SourceCode03
+class _RoundedCanvas:
+    """Model Tk 8.6 moveto, nearest-increment rounding, and confinement."""
+
+    def __init__(self, origin, size, region, increments, inset=0):
+        self.origin = list(origin)
+        self.size = size
+        self.region = region
+        self.increments = increments
+        self.inset = inset
+        self.mapped = True
+        self.moves = []
+        self.options = {
+            "scrollregion": " ".join(map(str, region)),
+            "highlightthickness": str(inset),
+            "borderwidth": "0",
+            "xscrollincrement": str(increments[0]),
+            "yscrollincrement": str(increments[1]),
+        }
+        self.tk = SimpleNamespace(splitlist=str.split)
+
+    def cget(self, option):
+        return self.options[option]
+
+    def winfo_pixels(self, value):
+        return int(value)
+
+    def winfo_ismapped(self):
+        return self.mapped
+
+    def winfo_width(self):
+        return self.size[0]
+
+    def winfo_height(self):
+        return self.size[1]
+
+    def winfo_rootx(self):
+        return -960
+
+    def winfo_rooty(self):
+        return 43
+
+    def canvasx(self, x):
+        return float(self.origin[0] - self.inset + x)
+
+    def canvasy(self, y):
+        return float(self.origin[1] - self.inset + y)
+
+    def _moveto(self, axis, fraction):
+        left, right = self.region[axis], self.region[axis + 2]
+        visible_size = self.size[axis] - 2 * self.inset
+        increment = self.increments[axis]
+        position = left + int(fraction * (right - left) + 0.5)
+        if increment:
+            if position >= self.inset:
+                position = ((position + increment // 2) // increment) * increment
+            else:
+                position = -int((-position + increment // 2) / increment) * increment
+        if position < left and position + visible_size < right:
+            shift = min(left - position, right - position - visible_size)
+            position += shift - shift % max(1, increment)
+        elif position > left and position + visible_size > right:
+            shift = min(position - left, position + visible_size - right)
+            position -= shift - shift % max(1, increment)
+        self.origin[axis] = position
+        self.moves.append(axis)
+
+    def xview_moveto(self, fraction):
+        self._moveto(0, fraction)
+
+    def yview_moveto(self, fraction):
+        self._moveto(1, fraction)
+
+
+class MonitorFocusRevealTests(unittest.TestCase):
+    def _reveal(self, canvas, bounds, *, mapped=True):
+        x, y, width, height = bounds
+        widget = SimpleNamespace(
+            bind=Mock(), winfo_ismapped=lambda: mapped,
+            winfo_width=lambda: width, winfo_height=lambda: height,
+            winfo_rootx=lambda: canvas.winfo_rootx() + x - canvas.canvasx(0),
+            winfo_rooty=lambda: canvas.winfo_rooty() + y - canvas.canvasy(0),
+        )
+        monitor_ui.bind_reveal(widget, canvas)
+        (event, callback), options = widget.bind.call_args
+        self.assertEqual((event, options), ("<FocusIn>", {"add": "+"}))
+        callback(SimpleNamespace(widget=widget))
+
+    def test_reveals_from_both_directions_with_tk_rounding(self):
+        cases = (
+            ((0, 0), (902, 365, 120, 61), (480, 288), [0, 1]),
+            ((1008, 480), (902, 365, 120, 61), (888, 360), [0, 1]),
+            ((888, 360), (902, 365, 120, 61), (888, 360), []),
+            ((0, 0), (0, 0, 560, 160), (0, 0), []),
+        )
+        for origin, bounds, expected, moves in cases:
+            with self.subTest(origin=origin, bounds=bounds):
+                canvas = _RoundedCanvas(origin, (560, 160), (0, 0, 1500, 900), (24, 24))
+                self._reveal(canvas, bounds)
+                self.assertEqual(tuple(canvas.origin), expected)
+                self.assertEqual(canvas.moves, moves)
+                x, y, width, height = bounds
+                self.assertLessEqual(canvas.origin[0], x)
+                self.assertGreaterEqual(canvas.origin[0] + 560, x + width)
+                self.assertLessEqual(canvas.origin[1], y)
+                self.assertGreaterEqual(canvas.origin[1] + 160, y + height)
+
+    def test_maximizes_visibility_when_full_reveal_is_impossible(self):
+        oversized = _RoundedCanvas((0, 0), (560, 160), (0, 0, 1800, 900), (24, 24))
+        bounds = (902, 365, 600, 200)
+        self._reveal(oversized, bounds)
+        self.assertEqual(tuple(oversized.origin), (912, 384))
+        self._reveal(oversized, bounds)
+        self.assertEqual(oversized.moves, [0, 1])
+
+        # A 555-pixel button nominally fits, but neither neighboring origin
+        # fits its full rectangle. Prefer nine clipped pixels over ten.
+        grid_limited = _RoundedCanvas((912, 0), (560, 160), (0, 0, 1500, 900), (24, 24))
+        self._reveal(grid_limited, (902, 30, 555, 20))
+        self.assertEqual(tuple(grid_limited.origin), (888, 0))
+        self.assertEqual(grid_limited.moves, [0])
+
+    def test_reaches_non_aligned_scrollregion_edges(self):
+        canvas = _RoundedCanvas((24, 0), (560, 160), (5, 0, 1500, 900), (24, 24))
+        self._reveal(canvas, (5, 30, 20, 20))
+        self.assertEqual(tuple(canvas.origin), (0, 0))
+        self._reveal(canvas, (1480, 30, 20, 20))
+        self.assertEqual(tuple(canvas.origin), (960, 0))
+        self.assertGreaterEqual(canvas.origin[0] + 560, 1500)
+        self.assertEqual(canvas.moves, [0, 0])
+
+    def test_uses_interior_dimensions_and_the_configured_increment_per_axis(self):
+        canvas = _RoundedCanvas((0, 0), (206, 166), (0, 0, 1500, 900), (24, 0), inset=3)
+        self._reveal(canvas, (208, 177, 50, 22))
+        self.assertEqual(tuple(canvas.origin), (72, 39))
+        self.assertEqual(canvas.moves, [0, 1])
+
+    def test_skips_unmapped_or_invalid_geometry_without_writing_scroll_state(self):
+        for condition in ("widget_unmapped", "canvas_unmapped", "empty_region", "tiny_view", "destroyed"):
+            with self.subTest(condition=condition):
+                canvas = _RoundedCanvas((0, 0), (560, 160), (0, 0, 1500, 900), (24, 24))
+                if condition == "canvas_unmapped":
+                    canvas.mapped = False
+                elif condition == "empty_region":
+                    canvas.options["scrollregion"] = ""
+                elif condition == "tiny_view":
+                    canvas.size = (1, 160)
+                elif condition == "destroyed":
+                    canvas.cget = Mock(side_effect=RuntimeError("stale widget"))
+                self._reveal(canvas, (902, 365, 120, 61), mapped=condition != "widget_unmapped")
+                self.assertEqual(canvas.moves, [])
+
+
 class ScopeConfirmationCallbackTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

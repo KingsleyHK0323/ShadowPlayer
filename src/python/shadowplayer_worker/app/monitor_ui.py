@@ -4,6 +4,9 @@ This module does not capture, authorize, send input, or contact a provider.
 OpenAI-Codex_SourceCode01
 """
 
+from math import ceil, floor
+
+
 _COPY = {
     "badge_live": ("●  Preview live", "●  Preview live", "●  即時預覽", "●  即時預覽", "●  实时预览"),
     "badge_paused": ("●  Preview paused", "●  Preview paused", "●  預覽已暫停", "●  預覽已暫停", "●  预览已暂停"),
@@ -234,28 +237,74 @@ class CollapsibleSection:
 # Signature: OpenAI-Codex_SourceCode05
 
 
+def _focus_scroll_fraction(start, size, view_start, view_size, region_start, region_end, increment):
+    """Choose the nearest reachable origin that shows the most of the control."""
+    if size <= 0 or view_size <= 1 or region_start >= region_end:
+        return None
+    end = start + size
+    # If a control is larger than the viewport, any origin inside this
+    # interval fills the viewport with the control.
+    first, last = sorted((start, end - view_size))
+    if first <= view_start <= last:
+        return None
+    step = max(1, increment)
+    nearest = min(last, max(first, view_start))
+    region_first, region_last = sorted((region_start, region_end - view_size))
+    # Tk confines by whole increments, so one partial increment of
+    # overscroll can remain at either end of a non-aligned scrollregion.
+    minimum = floor(region_first / step) * step
+    maximum = ceil(region_last / step) * step
+    previous = max(minimum, min(maximum, floor(nearest / step) * step))
+    following = max(minimum, min(maximum, ceil(nearest / step) * step))
+
+    def visibility(origin):
+        overlap = max(0, min(end, origin + view_size) - max(start, origin))
+        return overlap, -abs(origin - view_start)
+
+    target = max((view_start, previous, following), key=visibility)
+    if target == view_start:
+        return None
+    offset = target - region_start
+    # Tk adds half a pixel and truncates. Compensate for that truncation when
+    # the first reachable grid position is before the scrollregion.
+    if offset < 0:
+        offset -= 1
+    return offset / (region_end - region_start)
+
+
 def bind_reveal(widget, canvas):
     """Scroll the existing monitor viewport to a focused control."""
     def reveal(_event):
         try:
-            bounds = canvas.bbox("all")
-            if not bounds or not widget.winfo_ismapped() or not canvas.winfo_ismapped():
+            if not widget.winfo_ismapped() or not canvas.winfo_ismapped():
+                return
+            bounds = canvas.tk.splitlist(canvas.cget("scrollregion"))
+            if len(bounds) != 4:
+                return
+            left, top, right, bottom = (canvas.winfo_pixels(value) for value in bounds)
+            inset = sum(canvas.winfo_pixels(canvas.cget(option))
+                        for option in ("highlightthickness", "borderwidth"))
+            width, height = canvas.winfo_width() - 2 * inset, canvas.winfo_height() - 2 * inset
+            if width <= 1 or height <= 1:
                 return
             x = canvas.canvasx(widget.winfo_rootx() - canvas.winfo_rootx())
             y = canvas.canvasy(widget.winfo_rooty() - canvas.winfo_rooty())
-            left, top, right, bottom = bounds
-            vx, vy = canvas.canvasx(0), canvas.canvasy(0)
-            width, height = canvas.winfo_width(), canvas.winfo_height()
-            if width <= 1 or height <= 1:
-                return
-            if x < vx or x + widget.winfo_width() > vx + width:
-                canvas.xview_moveto(max(0, x - left) / max(1, right - left))
-            if y < vy or y + widget.winfo_height() > vy + height:
-                canvas.yview_moveto(max(0, y - top) / max(1, bottom - top))
+            horizontal = _focus_scroll_fraction(
+                x, widget.winfo_width(), canvas.canvasx(inset), width, left, right,
+                canvas.winfo_pixels(canvas.cget("xscrollincrement")),
+            )
+            vertical = _focus_scroll_fraction(
+                y, widget.winfo_height(), canvas.canvasy(inset), height, top, bottom,
+                canvas.winfo_pixels(canvas.cget("yscrollincrement")),
+            )
+            if horizontal is not None:
+                canvas.xview_moveto(horizontal)
+            if vertical is not None:
+                canvas.yview_moveto(vertical)
         except Exception:
             return
 
     widget.bind("<FocusIn>", reveal, add="+")
 
-
 # Signature: OpenAI-Codex_SourceCode01
+# Signature: OpenAI-Codex_SourceCode03

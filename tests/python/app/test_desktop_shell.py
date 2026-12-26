@@ -367,7 +367,8 @@ class DesktopShellGeometryTests(unittest.TestCase):
             return chrome[style] * dpi[0] + (int(image) + 4 * dpi[0] if image else 0)
 
         class TestButton:
-            def __init__(self):
+            def __init__(self, master):
+                self.master = master
                 self.options = {"style": "", "text": source, "image": ""}
                 self.tk = Mock()
                 self.tk.call.side_effect = lambda _cmd, _op, font, text: text_width(font, text)
@@ -384,15 +385,22 @@ class DesktopShellGeometryTests(unittest.TestCase):
                 return max(72, text + padding(style, image[0] if image else ""))
 
         class TestFrame:
+            def __init__(self, master):
+                self.master = master
+                self.children = []
+
             def winfo_children(self):
-                return [button]
+                return self.children
 
             def winfo_width(self):
-                return shell._nav_canvas.winfo_width.return_value
+                return self.master.winfo_width()
 
-        button = TestButton()
-        shell.root, shell._nav_canvas, shell._nav_toggle = Mock(), Mock(), Mock()
-        shell._nav_content = TestFrame()
+        shell.root = Mock(master=None)
+        shell._nav_canvas = Mock(master=shell.root)
+        shell._nav_toggle = Mock()
+        shell._nav_content = TestFrame(shell._nav_canvas)
+        button = TestButton(shell._nav_content)
+        shell._nav_content.children.append(button)
         shell._nav_item = 1
         shell._nav_viewport_width = shell._nav_scroll_geometry = shell._nav_layout_scale = None
         shell._nav_icon_size = None

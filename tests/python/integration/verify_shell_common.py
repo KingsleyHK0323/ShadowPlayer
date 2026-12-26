@@ -374,7 +374,7 @@ def check_home_steps(root, labels, step_labels=HOME_STEPS):
 
 
 # OpenAI-Codex_SourceCode01
-def _focus_empty_state_action(root, name, label):
+def _empty_state_action(root, name, label):
     matches = [item for item in widgets(root) if item.winfo_name() == name]
     if len(matches) != 1:
         raise ShellCheckFailure("SHELL_EMPTY_STATE", "ACTION_NOT_UNIQUE", root, target=name)
@@ -383,10 +383,20 @@ def _focus_empty_state_action(root, name, label):
             or not _caption_matches(displayed_text(control), _shell_caption(label))
             or control.winfo_viewable() != 1 or control.instate(("disabled",))):
         raise ShellCheckFailure("SHELL_EMPTY_STATE", "ACTION_NOT_AVAILABLE", root, target=name)
+    return control
+
+
+def _focus_empty_state_action(root, name, label):
+    control = _empty_state_action(root, name, label)
     try:
         _tab_traversal(root, stop_at=control)
     except AssertionError:
         raise ShellCheckFailure("SHELL_EMPTY_STATE", "ACTION_NOT_REACHED_BY_TAB", root, target=name) from None
+    _require_empty_state_action_focus(root, control, name)
+    return control
+
+
+def _require_empty_state_action_focus(root, control, name):
     if root.focus_get() is not control:
         raise ShellCheckFailure("SHELL_EMPTY_STATE", "ACTION_FOCUS_MISMATCH", root, target=name)
 
@@ -402,7 +412,6 @@ def _focus_empty_state_action(root, name, label):
         if ancestor is root:
             break
         ancestor = ancestor.master
-    return control
 
 
 def _check_empty_state_actions(root, labels):
@@ -450,6 +459,12 @@ def _check_empty_state_actions(root, labels):
                        and displayed_text(item) == unauthorized_copy for item in widgets(monitor_center))):
         raise ShellCheckFailure("SHELL_EMPTY_STATE", "MONITOR_SCOPE_NOT_EMPTY", root)
 
+    _check_narrow_monitor_toolbar(root, preview[0])
+    require_page("monitor", "monitor_configure_ai")
+    if (any(not control.instate(("disabled",)) for control in (start_preview, pause_preview, stop_preview))
+            or any(preview[0].type(item) == "image" for item in preview[0].find_all())):
+        raise ShellCheckFailure("SHELL_EMPTY_STATE", "MONITOR_TAB_CHANGED_CAPTURE_SCOPE", root)
+
     activate("learning_data")
     _focus_empty_state_action(root, "historical_configure_ai", "Configure AI…")
     # Start the next Tab walk from the selected page's navigation button.
@@ -467,6 +482,60 @@ def _check_empty_state_actions(root, labels):
     activate("home")
     if root.focus_get() is not nav["home"]:
         raise ShellCheckFailure("SHELL_EMPTY_STATE", "HOME_FOCUS_NOT_RESTORED", root)
+
+
+# OpenAI-Codex_SourceCode01
+def _check_narrow_monitor_toolbar(root, preview):
+    """Verify native Tab reveals the right-hand Monitor control without activating it."""
+    name, caption = "monitor_configure_ai", "Configure AI…"
+    control = _empty_state_action(root, name, caption)
+    viewport = control.master
+    while viewport is not None and viewport.winfo_class() != "Canvas":
+        viewport = viewport.master
+    if (viewport is None or viewport.winfo_toplevel() is not root
+            or not any(item is preview for item in widgets(viewport))):
+        raise ShellCheckFailure("SHELL_EMPTY_STATE", "MONITOR_TOOLBAR_VIEWPORT_MISMATCH", root, target=name)
+
+    original_size = (root.winfo_width(), root.winfo_height())
+    original_geometry = root.geometry()
+    original_focus = root.focus_get()
+    original_view = (viewport.xview()[0], viewport.yview()[0])
+    original_dialogs = {item for item in root.winfo_children() if item.winfo_toplevel() is item}
+    try:
+        _resize(root, 720, 540)
+        preceding = control.tk_focusPrev()
+        if preceding is None or preceding is control or preceding.winfo_toplevel() is not root:
+            raise ShellCheckFailure("SHELL_EMPTY_STATE", "MONITOR_TOOLBAR_TAB_START_MISSING", root, target=name)
+        preceding.focus_set()
+        _layout_update(root)
+        viewport.xview_moveto(0.0)
+        _layout_update(root)
+        bounds = _relative_bounds(control, viewport)
+        if root.focus_get() is not preceding or viewport.xview()[0] != 0.0 or bounds[0] < bounds[4]:
+            raise ShellCheckFailure(
+                "SHELL_EMPTY_STATE", "MONITOR_TOOLBAR_NOT_OFFSCREEN_AT_LEFT_EDGE",
+                root, target=name, geometry=bounds,
+            )
+        preceding.event_generate("<KeyPress-Tab>", when="tail")
+        _layout_update(root)
+        _require_empty_state_action_focus(root, control, name)
+        if viewport.xview()[0] <= 0.0:
+            raise ShellCheckFailure("SHELL_EMPTY_STATE", "MONITOR_TOOLBAR_DID_NOT_SCROLL", root, target=name)
+        dialogs = {item for item in root.winfo_children() if item.winfo_toplevel() is item}
+        if dialogs != original_dialogs:
+            raise ShellCheckFailure("SHELL_EMPTY_STATE", "MONITOR_TAB_OPENED_DIALOG", root, target=name)
+    finally:
+        _resize(root, *original_size, geometry=original_geometry)
+        if original_focus is not None and original_focus.winfo_viewable():
+            original_focus.focus_set()
+            _layout_update(root)
+        viewport.xview_moveto(original_view[0])
+        viewport.yview_moveto(original_view[1])
+        _layout_update(root)
+    if (root.focus_get() is not original_focus
+            or abs(viewport.xview()[0] - original_view[0]) > 0.01
+            or abs(viewport.yview()[0] - original_view[1]) > 0.01):
+        raise ShellCheckFailure("SHELL_EMPTY_STATE", "MONITOR_TOOLBAR_STATE_NOT_RESTORED", root, target=name)
 
 
 def _resize(root, width, height, *, geometry=None):
