@@ -353,14 +353,72 @@ def _check_button_bounds(root, widget, style):
         _require(_inside(widget, parent, inset=inset), "CONTROL_OUTSIDE_VIEWPORT")
 
 
-def _exercise_pages(root, shell, labels, events, pump):
+def _add_page_content(shell, labels):
+    """Give every fixture page visible content and one keyboard destination."""
+    from tkinter import ttk
+
+    content = {}
+    for page, caption in labels.items():
+        frame = shell.page_frames[page]
+        label = ttk.Label(frame, text=caption, style="Section.TLabel", takefocus=False)
+        label.pack(anchor="w", padx=8, pady=(8, 4))
+        entry = ttk.Entry(frame, width=16, takefocus=True)
+        entry.pack(anchor="w", padx=8, pady=(0, 8))
+        content[page] = (label, entry)
+    return content
+
+
+def _check_page_state(root, shell, content, page, expected_focus, events, expected_events):
+    _require(events == expected_events, "PAGE_EVENT")
+    _require([key for key, item in shell.nav_buttons.items()
+              if str(item.cget("style")) == "SelectedNav.TButton"] == [page], "PAGE_STYLE")
+    _require([key for key, frame in shell.page_frames.items()
+              if frame.winfo_viewable()] == [page], "PAGE_FRAME")
+    _require(all(bool(item.winfo_viewable()) == (key == page)
+                 for key, widgets in content.items() for item in widgets), "PAGE_FRAME")
+    _require(root.focus_get() is expected_focus, "PAGE_FOCUS")
+
+
+def _check_page_content_bounds(root, widgets):
+    from verify_shell_common import _canvas_inset, _inside
+
+    for widget in widgets:
+        _require(widget.winfo_width() >= widget.winfo_reqwidth()
+                 and widget.winfo_height() >= widget.winfo_reqheight(), "PAGE_FRAME")
+        parent = widget
+        while parent is not root:
+            parent = parent.master
+            _require(parent is not None, "PAGE_FRAME")
+            inset = _canvas_inset(parent) if parent.winfo_class() == "Canvas" else 0
+            _require(_inside(widget, parent, inset=inset), "PAGE_FRAME")
+
+
+def _tab_into_page(root, content, page, tab_traversal, pump):
+    entry = content[page][1]
+    inactive_entries = {widgets[1] for key, widgets in content.items() if key != page}
+
+    def check_focus(widget):
+        _require(widget not in inactive_entries, "PAGE_STATE")
+
+    try:
+        tab_traversal(root, stop_at=entry, on_focus=check_focus)
+    except AssertionError:
+        raise _Failure("PAGE_FOCUS") from None
+    pump()
+    _require(root.focus_get() is entry, "PAGE_FOCUS")
+    return entry
+
+
+def _exercise_pages(root, shell, labels, content, events, pump):
     from tkinter import ttk
     from shadowplayer_worker.app.desktop_shell import shell_text
     from verify_shell_common import _tab_traversal, button
 
     code = "en-US"
     nav = shell.nav_buttons
-    _require(tuple(nav) == _PAGE_IDS and tuple(shell.page_frames) == _PAGE_IDS, "PAGE_IDENTITY")
+    _require(tuple(nav) == _PAGE_IDS and tuple(shell.page_frames) == _PAGE_IDS
+             and tuple(content) == _PAGE_IDS, "PAGE_IDENTITY")
+
     def control(parent, caption, *, direct=False):
         try:
             return button(parent, shell_text(caption, code), direct=direct, allow_wrap=True)
@@ -385,19 +443,22 @@ def _exercise_pages(root, shell, labels, events, pump):
         _check_button_bounds(root, widget, style)
 
     events.clear()
-    for page, label in labels.items():
+    for index, (page, label) in enumerate(labels.items(), start=1):
         widget = control(nav["home"].master, label, direct=True)
         _require(widget is nav[page], "PAGE_CONTROL_IDENTITY")
         reach(widget)
         widget.invoke()
         pump()
-        _require([key for key, item in nav.items() if item.cget("style") == "SelectedNav.TButton"] == [page]
-                 and [key for key, frame in shell.page_frames.items() if frame.winfo_viewable()] == [page]
-                 and root.focus_get() is widget, "PAGE_SELECTION")
+        expected_events = list(_PAGE_IDS[:index])
+        _check_page_state(root, shell, content, page, widget, events, expected_events)
+        _check_page_content_bounds(root, content[page])
+        entry = _tab_into_page(root, content, page, _tab_traversal, pump)
+        _check_page_state(root, shell, content, page, entry, events, expected_events)
+
     reach(settings)
     settings.invoke()
     pump()
-    _require(events == [*_PAGE_IDS, "settings"] and root.focus_get() is settings, "CALLBACK_SEQUENCE")
+    _check_page_state(root, shell, content, _PAGE_IDS[-1], settings, events, [*_PAGE_IDS, "settings"])
 
 
 def _run(sway_socket):
@@ -465,6 +526,7 @@ def _run(sway_socket):
             root, APP_PAGE_LABELS, on_page=on_page,
             on_settings=lambda: events.append("settings"), on_profile=forbidden_profile,
         )
+        content = _add_page_content(shell, APP_PAGE_LABELS)
         mapped = False
         for request, scale, logical in _CASES:
             _set_output(sway_socket, f"output HEADLESS-1 scale {request}")
@@ -496,7 +558,7 @@ def _run(sway_socket):
             _await(view_ready, lambda: failure_code, pump=pump)
             shell.raise_page("home")
             pump()
-            _exercise_pages(root, shell, APP_PAGE_LABELS, events, pump)
+            _exercise_pages(root, shell, APP_PAGE_LABELS, content, events, pump)
             _require(output_ready() and root.winfo_viewable(), "OUTPUT_OR_FOCUS_CHANGED")
             _verify_owned_view(sway_socket, read_owned_client, title, logical, expected_xid=owned_xid)
     finally:

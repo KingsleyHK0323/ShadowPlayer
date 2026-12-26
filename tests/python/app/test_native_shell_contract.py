@@ -5,30 +5,35 @@ OpenAI-Codex_SourceCode04
 
 from tkinter import TclError
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 from tests.python.integration.verify_shell_common import _check_native_shell_contract
 
 
 class NativeShellContractTests(unittest.TestCase):
     def setUp(self):
-        self.root = MagicMock()
-        self.root.__str__.return_value = "."
-        self.root.winfo_exists.return_value = 1
-        self.root.winfo_toplevel.return_value = self.root
-        self.root.winfo_parent.return_value = ""
-        self.root.winfo_manager.return_value = "wm"
-        self.root.title.return_value = "ShadowPlayer"
-        self.root.overrideredirect.return_value = None
-        self.root.tk.call.return_value = False
-        self.root.resizable.return_value = (1, 1)
-        self.root.protocol.return_value = "synthetic_close_handler"
-        self.root.wm_attributes.return_value = ("-fullscreen", 0, "-topmost", 0)
-        self.root.state.return_value = "normal"
-        self.root.winfo_ismapped.return_value = 1
-        self.root.winfo_viewable.return_value = 1
-        self.root.tk.splitlist.side_effect = tuple
-        self.root.tk.getboolean.side_effect = self._tcl_boolean
+        self.root = self._valid_root()
+
+    # OpenAI-Codex_SourceCode01: create an independent baseline for each rejection case.
+    def _valid_root(self):
+        root = MagicMock()
+        root.__str__.return_value = "."
+        root.winfo_exists.return_value = 1
+        root.winfo_toplevel.return_value = root
+        root.winfo_parent.return_value = ""
+        root.winfo_manager.return_value = "wm"
+        root.title.return_value = "ShadowPlayer"
+        root.overrideredirect.return_value = None
+        root.tk.call.return_value = False
+        root.resizable.return_value = (1, 1)
+        root.protocol.return_value = "synthetic_close_handler"
+        root.wm_attributes.return_value = ("-fullscreen", 0, "-topmost", 0)
+        root.state.return_value = "normal"
+        root.winfo_ismapped.return_value = 1
+        root.winfo_viewable.return_value = 1
+        root.tk.splitlist.side_effect = tuple
+        root.tk.getboolean.side_effect = self._tcl_boolean
+        return root
 
     @staticmethod
     def _tcl_boolean(value):
@@ -95,8 +100,9 @@ class NativeShellContractTests(unittest.TestCase):
             ("winfo_ismapped", 0, "not normally visible"),
             ("winfo_viewable", 0, "not normally visible"),
         ):
-            with self.subTest(method=method, value=value), patch.object(
-                getattr(self.root, method), "return_value", value,
-            ):
+            with self.subTest(method=method, value=value):
+                root = self._valid_root()
+                _check_native_shell_contract(root)
+                getattr(root, method).return_value = value
                 with self.assertRaisesRegex(AssertionError, message):
-                    _check_native_shell_contract(self.root)
+                    _check_native_shell_contract(root)
