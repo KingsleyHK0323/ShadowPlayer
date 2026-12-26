@@ -7,7 +7,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 import os
 import unittest
-from types import SimpleNamespace, TracebackType
+from types import FunctionType, ModuleType, SimpleNamespace, TracebackType
 from unittest.mock import Mock, patch
 
 from tests.python.integration import verify_linux_xwayland as probe
@@ -410,3 +410,153 @@ class ProbeDiagnosticTests(unittest.TestCase):
             with redirect_stderr(stderr):
                 self.assertEqual(probe.main(), 1)
         self.assertEqual(stderr.getvalue(), "LINUX_XWAYLAND_UI_FAILED code=UNEXPECTED_ARGUMENT\n")
+
+
+def _raise_synthetic_callback_error():
+    raise ValueError("synthetic callback text and path should stay private")
+
+
+def _call_synthetic_callback_leaf():
+    return _fixture_callback_leaf()
+
+
+class TkCallbackDiagnosticTests(unittest.TestCase):
+    def capture(self, recorder, callback):
+        try:
+            callback()
+        except ValueError as error:
+            recorder.record(type(error), error, error.__traceback__)
+        else:
+            self.fail("The synthetic callback did not raise")
+
+    def test_recognizes_each_module_by_live_globals_and_reports_its_line(self):
+        for name, category in (
+            ("shadowplayer_worker.app.desktop_shell", "SHELL"),
+            ("shadowplayer_worker.app.navigation_icons", "ICONS"),
+            ("shadowplayer_worker.app.desktop_theme", "THEME"),
+            ("verify_shell_common", "COMMON"),
+            ("tkinter", "TK"),
+        ):
+            with self.subTest(category=category):
+                module = ModuleType(name)
+                callback = FunctionType(_raise_synthetic_callback_error.__code__, vars(module))
+                recorder = probe._TkCallbackErrors()
+                recorder.phase = probe._TkPhase.MAP
+                with patch.dict(probe.sys.modules, {name: module}):
+                    self.capture(recorder, callback)
+                line = callback.__code__.co_firstlineno + 1
+                with self.assertRaisesRegex(probe._Failure, f"^TKCB_MAP_{category}_VALUE_L{line}$"):
+                    recorder.check()
+
+    def test_ignores_a_foreign_leaf_with_a_spoofed_module_name(self):
+        name = "shadowplayer_worker.app.desktop_shell"
+        known = ModuleType(name)
+        foreign = ModuleType(name)
+        known._fixture_callback_leaf = FunctionType(_raise_synthetic_callback_error.__code__, vars(foreign))
+        owned_callback = FunctionType(_call_synthetic_callback_leaf.__code__, vars(known))
+        with patch.dict(probe.sys.modules, {name: known}):
+            recorder = probe._TkCallbackErrors()
+            recorder.phase = probe._TkPhase.TAB
+            self.capture(recorder, owned_callback)
+            line = owned_callback.__code__.co_firstlineno + 1
+            with self.assertRaisesRegex(probe._Failure, f"^TKCB_TAB_SHELL_VALUE_L{line}$"):
+                recorder.check()
+
+            unrecognized = probe._TkCallbackErrors()
+            unrecognized.phase = "forged phase"
+            self.capture(unrecognized, known._fixture_callback_leaf)
+            with self.assertRaisesRegex(probe._Failure, "^TKCB_INIT_OTHER_VALUE_L0$"):
+                unrecognized.check()
+
+    def test_only_first_callback_produces_one_safe_stderr_record(self):
+        recorder = probe._TkCallbackErrors()
+        recorder.check()
+        recorder.phase = probe._TkPhase.NAV
+        self.capture(recorder, _raise_synthetic_callback_error)
+        recorder.phase = probe._TkPhase.CLOSE
+        recorder.record(TypeError, TypeError("later synthetic callback detail"), None)
+
+        stderr = StringIO()
+        stdout = StringIO()
+        with (
+            patch.object(probe.sys, "argv", ["verify_linux_xwayland.py"]),
+            patch.object(probe, "_check_host", return_value=None),
+            patch.object(probe, "_run", side_effect=lambda _socket, _callbacks: recorder.check()),
+            patch.object(probe.signal, "signal"),
+            patch.object(probe.signal, "alarm"),
+            redirect_stderr(stderr),
+            redirect_stdout(stdout),
+        ):
+            self.assertEqual(probe.main(), 1)
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertEqual(stderr.getvalue(), "LINUX_XWAYLAND_UI_FAILED code=TKCB_NAV_OTHER_VALUE_L0\n")
+
+    def test_known_probe_line_is_bounded(self):
+        try:
+            probe._require(False, "SYNTHETIC_CALLBACK")
+        except probe._Failure as failure:
+            frame = failure.__traceback__.tb_next.tb_frame
+        for line, expected in ((0, 0), (9999, 9999), (10000, 0)):
+            with self.subTest(line=line):
+                recorder = probe._TkCallbackErrors()
+                recorder.phase = probe._TkPhase.VERIFY
+                trace = TracebackType(None, frame, frame.f_lasti, line)
+                recorder.record(TypeError, TypeError("synthetic private details"), trace)
+                with self.assertRaisesRegex(probe._Failure, f"^TKCB_VERIFY_PROBE_TYPE_L{expected}$"):
+                    recorder.check()
+
+
+class ProbeDeadlineDiagnosticsTests(unittest.TestCase):
+    class SyntheticExit(BaseException):
+        pass
+
+    def test_deadline_uses_the_interrupted_frame_without_unwinding_tk(self):
+        recorder = probe._TkCallbackErrors()
+        recorder.phase = probe._TkPhase.TAB
+        module_name = "shadowplayer_worker.app.desktop_shell"
+        module = ModuleType(module_name)
+        callback = FunctionType(_raise_synthetic_callback_error.__code__, vars(module))
+        try:
+            callback()
+        except ValueError as error:
+            frame = error.__traceback__.tb_next.tb_frame
+        line = callback.__code__.co_firstlineno + 1
+        with (
+            patch.dict(probe.sys.modules, {module_name: module}),
+            patch.object(probe.os, "write") as write,
+            patch.object(probe.os, "_exit", side_effect=self.SyntheticExit) as terminate,
+        ):
+            with self.assertRaises(self.SyntheticExit):
+                recorder.stop(probe.signal.SIGALRM, frame)
+        write.assert_called_once_with(2, f"LINUX_XWAYLAND_UI_FAILED code=PROBE_TIMEOUT_TAB_SHELL_L{line}\n".encode("ascii"))
+        terminate.assert_called_once_with(1)
+
+    def test_deadline_retains_an_earlier_callback_and_suppresses_reentry(self):
+        recorder = probe._TkCallbackErrors()
+        recorder.phase = probe._TkPhase.NAV
+        recorder.record(TypeError, TypeError("synthetic earlier detail"), None)
+
+        def reenter(*_args):
+            recorder.stop(probe.signal.SIGTERM, None)
+
+        with (
+            patch.object(probe.os, "write", side_effect=reenter) as write,
+            patch.object(probe.os, "_exit", side_effect=self.SyntheticExit) as terminate,
+        ):
+            with self.assertRaises(self.SyntheticExit):
+                recorder.stop(probe.signal.SIGALRM, None)
+        write.assert_called_once_with(2, b"LINUX_XWAYLAND_UI_FAILED code=TKCB_NAV_OTHER_TYPE_L0\n")
+        terminate.assert_called_once_with(1)
+
+    def test_fallback_timeout_and_cancellation_keep_their_fixed_codes(self):
+        for signum, code in ((probe.signal.SIGALRM, "PROBE_TIMEOUT"), (probe.signal.SIGTERM, "PROBE_CANCELLED")):
+            with self.subTest(code=code):
+                recorder = probe._TkCallbackErrors()
+                with (
+                    patch.object(probe.os, "write") as write,
+                    patch.object(probe.os, "_exit", side_effect=self.SyntheticExit) as terminate,
+                ):
+                    with self.assertRaises(self.SyntheticExit):
+                        recorder.stop(signum, None)
+                write.assert_called_once_with(2, f"LINUX_XWAYLAND_UI_FAILED code={code}\n".encode("ascii"))
+                terminate.assert_called_once_with(1)

@@ -5,12 +5,112 @@ screen capture, network request, or installation is performed here.
 """
 
 from contextlib import contextmanager
+from contextvars import ContextVar
 import sys
 import time
+from typing import NamedTuple
 
 
 SELECTED_STYLE = "SelectedNav.TButton"
 HOME_STEPS = ("1. Teach", "2. Imitate", "3. Review & Export ZIP")
+
+
+# OpenAI-Codex_SourceCode02
+_LAYOUT_TRACE = ContextVar("shell_layout_trace", default=None)
+_LAYOUT_CASES = (
+    (720, 540, 1.0), (850, 540, 1.0), (720, 540, 2.0),
+    (1180, 760, 1.25), (1180, 760, 1.5), (1600, 900, 1.0), (1600, 900, 2.0),
+    (720, 540, 1.0),
+)
+_LAYOUT_LOCALES = {"en-US": "US", "en-GB": "GB", "zh-HK": "HK", "zh-TW": "TW", "zh-CN": "CN"}
+_LAYOUT_STEPS = {
+    "prepare": "PREP", "theme": "THEME", "resize": "SIZE",
+    "navigation": "NAV", "navigation_tab": "NAV_TAB",
+    "settings_tab": "SET_TAB", "settings_open": "SET_OPEN", "settings_resize": "SET_SIZE",
+    "settings_focus": "SET_FOCUS", "settings_scroll": "SET_SCROLL",
+    "settings_actions": "SET_ACTION", "settings_close": "SET_CLOSE",
+    "locale_open": "LOC_OPEN", "locale_save": "LOC_SAVE", "locale_navigation": "LOC_NAV",
+    "locale_restore": "LOC_RESTORE", "home_links": "HOME_LINKS", "restore": "RESTORE",
+}
+_CONFIGURE_COUNT_LIMIT = 255
+_CONFIGURE_SAMPLE_SECONDS = 0.1
+
+
+class _LayoutSnapshot(NamedTuple):
+    step: str
+    case: int
+    locale: str
+    configure_count: int
+    configure_peak: int
+    line: int
+
+
+class ShellLayoutTrace:
+    """Record fixed progress data on the UI thread for the hosted timeout reporter."""
+
+    def __init__(self, check_budget, *, clock=time.monotonic):
+        self.check_budget = check_budget
+        self._clock = clock
+        self._configure_since = clock()
+        self._configure_in_window = 0
+        self.snapshot = _LayoutSnapshot("PREP", 0, "NA", 0, 0, sys._getframe().f_lineno)
+
+    def mark(self, step, line, *, case=None, locale=None):
+        previous = self.snapshot
+        case_number = previous.case if case is None else case
+        if type(case_number) is not int or not 0 <= case_number <= len(_LAYOUT_CASES):
+            case_number = 0
+        locale_code = previous.locale if locale is None else _LAYOUT_LOCALES.get(locale, "NA")
+        source_line = line if type(line) is int and 0 < line <= 1_000_000 else previous.line
+        self.snapshot = _LayoutSnapshot(
+            _LAYOUT_STEPS.get(step, "PREP"), case_number, locale_code, 0, 0, source_line,
+        )
+        self._configure_since = self._clock()
+        self._configure_in_window = 0
+
+    def configured(self):
+        previous = self.snapshot
+        now = self._clock()
+        if now - self._configure_since >= _CONFIGURE_SAMPLE_SECONDS:
+            self._configure_since = now
+            self._configure_in_window = 0
+        self._configure_in_window = min(_CONFIGURE_COUNT_LIMIT, self._configure_in_window + 1)
+        count = min(_CONFIGURE_COUNT_LIMIT, previous.configure_count + 1)
+        peak = max(previous.configure_peak, self._configure_in_window)
+        if count != previous.configure_count or peak != previous.configure_peak:
+            self.snapshot = previous._replace(configure_count=count, configure_peak=peak)
+
+
+def _layout_mark(step, *, case=None, locale=None):
+    trace = _LAYOUT_TRACE.get()
+    if trace is not None:
+        trace.mark(step, sys._getframe(1).f_lineno, case=case, locale=locale)
+
+
+def _drain_tk_events(tkapp, flags, check_budget, *, deadline=None, clock=time.monotonic):
+    """Drain ready events individually and stop at the original phase or local deadline."""
+    while True:
+        check_budget()
+        if deadline is not None and clock() >= deadline:
+            return False
+        if not tkapp.dooneevent(flags):
+            check_budget()
+            return deadline is None or clock() < deadline
+
+
+def _layout_update(root, *, idle_only=False, deadline=None):
+    trace = _LAYOUT_TRACE.get()
+    if trace is None:
+        if idle_only:
+            root.update_idletasks()
+        else:
+            root.update()
+        return True
+
+    from _tkinter import ALL_EVENTS, DONT_WAIT, IDLE_EVENTS
+
+    flags = DONT_WAIT | (IDLE_EVENTS if idle_only else ALL_EVENTS)
+    return _drain_tk_events(root.tk, flags, trace.check_budget, deadline=deadline)
 
 
 # OpenAI-Codex_SourceCode04
@@ -141,7 +241,7 @@ def _navigation_toggle(root):
 
 def _set_navigation_visibility(root, nav_button, visible):
     # Deliver Configure and Map/Unmap events before reading the paired state.
-    root.update()
+    _layout_update(root)
     toggle, expanded, collapsed = _navigation_toggle(root)
     currently_visible = nav_button.winfo_viewable() == 1
     if not _caption_matches(displayed_text(toggle), expanded if currently_visible else collapsed):
@@ -149,7 +249,7 @@ def _set_navigation_visibility(root, nav_button, visible):
     if currently_visible != visible:
         reveal(root, toggle, target="NAV_TOGGLE")
         toggle.invoke()
-        root.update()
+        _layout_update(root)
     _check_navigation_result(root, nav_button, toggle, visible, expanded if visible else collapsed)
 
 
@@ -209,11 +309,11 @@ def reveal(root, widget, *, focus=False, target="CONTROL"):
         raise ShellCheckFailure(stage, "TARGET_ANCESTRY_MISSING", root, target=target)
     if focus:
         widget.focus_set()
-    root.update()
+    _layout_update(root)
     if not widget.winfo_viewable():
         raise ShellCheckFailure(stage, "TARGET_NOT_MAPPED", root, target=target)
     for canvas in (item for item in ancestors if item.winfo_class() == "Canvas"):
-        root.update_idletasks()
+        _layout_update(root, idle_only=True)
         if not canvas.winfo_viewable():
             raise ShellCheckFailure(stage, "CANVAS_NOT_MAPPED", root, target=target)
         region = canvas.tk.splitlist(canvas.cget("scrollregion"))
@@ -230,7 +330,7 @@ def reveal(root, widget, *, focus=False, target="CONTROL"):
                           outer_width - 2 * inset, left, right - left)
         _scroll_into_view(canvas.yview_moveto, canvas.canvasy(y), height, canvas.canvasy(inset),
                           outer_height - 2 * inset, top_y, bottom - top_y)
-    root.update()
+    _layout_update(root)
     for depth, ancestor in enumerate((*ancestors, root), start=1):
         is_canvas = ancestor.winfo_class() == "Canvas"
         inset = _canvas_inset(ancestor) if is_canvas else 0
@@ -372,11 +472,18 @@ def _check_empty_state_actions(root, labels):
 def _resize(root, width, height, *, geometry=None):
     root.geometry(geometry if geometry is not None else f"{width}x{height}")
     deadline = time.monotonic() + 3
+    bounded = _LAYOUT_TRACE.get() is not None
     while time.monotonic() < deadline:
-        root.update()
+        if not _layout_update(root, deadline=deadline):
+            break
         if (root.winfo_width(), root.winfo_height()) == (width, height):
-            root.update_idletasks()
-            return
+            if not _layout_update(root, idle_only=True, deadline=deadline):
+                break
+            if not bounded or (root.winfo_width(), root.winfo_height()) == (width, height):
+                return
+        if bounded:
+            # Windows may deliver Configure after this pass has drained the ready queue.
+            time.sleep(min(0.005, max(0, deadline - time.monotonic())))
     raise AssertionError("Requested shell client size was not applied")
 
 
@@ -389,7 +496,7 @@ def _tab_traversal(root, *, stop_at=None, on_focus=None):
         if previous is None or previous.winfo_toplevel() is not root:
             raise AssertionError("Tab traversal lost focus in the hosted shell")
         previous.event_generate("<KeyPress-Tab>", when="tail")
-        root.update()
+        _layout_update(root)
         current = root.focus_get()
         if (current is None or current is previous or current.winfo_toplevel() is not root
                 or not current.winfo_viewable()):
@@ -434,7 +541,7 @@ def _check_active_page_tab_order(root, labels, initial):
 
     def activate(page):
         nav[page].invoke()
-        root.update()
+        _layout_update(root)
         if str(nav[page].cget("style")) != SELECTED_STYLE:
             raise AssertionError("Page navigation did not select the intended page")
 
@@ -468,7 +575,7 @@ def _check_active_page_tab_order(root, labels, initial):
         teach_control = named_control(display_language.text("Start Teach", display_language.current()))
         home_page, teach_page, pages = _page_hosts(home_control, teach_control, len(labels))
         root.focus_force()  # Activate only the hosted test's own Tk toplevel.
-        root.update()
+        _layout_update(root)
         check_page(home_page, pages, required=home_control)
         _tab_traversal(root, stop_at=nav["teach"])
         activate("teach")
@@ -483,19 +590,19 @@ def _check_active_page_tab_order(root, labels, initial):
 
 def _exercise_scaled_narrow_navigation(root, nav, initial):
     """Open the collapsed sidebar through its real keyboard focus route."""
-    root.update()
+    _layout_update(root)
     toggle, expanded, collapsed = _navigation_toggle(root)
     if nav[initial].winfo_viewable() or not _caption_matches(displayed_text(toggle), collapsed):
         raise ShellCheckFailure("SHELL_NAVIGATION", "NARROW_SIDEBAR_NOT_COLLAPSED", root)
     reveal(root, toggle, target="NAV_TOGGLE")
     root.focus_force()  # Activate only the hosted test's own Tk toplevel.
-    root.update()
+    _layout_update(root)
     collapsed_order = _tab_traversal(root)
     if toggle not in collapsed_order or any(item in collapsed_order for item in nav.values()):
         raise AssertionError("Collapsed navigation was reachable or its toggle was skipped")
     _tab_traversal(root, stop_at=toggle)
     toggle.invoke()
-    root.update()
+    _layout_update(root)
     _check_navigation_result(root, nav[initial], toggle, True, expanded)
     if not set(nav.values()).issubset(_tab_traversal(root)):
         raise ShellCheckFailure("SHELL_NAVIGATION", "NARROW_NAVIGATION_TAB_UNREACHABLE", root)
@@ -639,7 +746,7 @@ def _check_settings_actions(dialog, canvas, top):
         automatic.state(("disabled",))
         try:
             canvas.yview_moveto(top[0])
-            dialog.update_idletasks()
+            _layout_update(dialog, idle_only=True)
             if canvas.yview() != top or dialog.focus_get() is not canvas:
                 raise ShellCheckFailure("SHELL_SETTINGS", "TAB_FIXTURE_SCROLL_RESET", dialog)
             check_cycle("DISABLED_FIXTURE")
@@ -653,12 +760,14 @@ def _check_settings_canvas(root, dialog):
     """Check the real Settings viewport at the same narrow client size."""
     from shadowplayer_worker.app.desktop_theme import COLORS
 
+    _layout_mark("settings_resize")
     _resize(dialog, root.winfo_width(), root.winfo_height())
     viewports = [item for item in widgets(dialog) if item.winfo_class() == "Canvas"
                  and item.winfo_toplevel() is dialog and item.winfo_viewable()]
     if len(viewports) != 1:
         raise AssertionError("The Settings scroll viewport is missing or ambiguous")
     canvas = viewports[0]
+    _layout_mark("settings_focus")
     _wait_for_update_ui(root, lambda: root.focus_get() is canvas,
                         failure="Settings did not focus its scroll viewport")
     if (not _inside(canvas, dialog) or not _inside(canvas, canvas.master)
@@ -671,20 +780,23 @@ def _check_settings_canvas(root, dialog):
             or focus_colour == canvas.winfo_rgb(canvas.cget("background"))):
         raise AssertionError("The Settings focus outline does not contrast with its background")
 
+    _layout_mark("settings_scroll")
     canvas.event_generate("<KeyPress-Prior>", when="tail")
-    root.update()
+    _layout_update(root)
     top = canvas.yview()
     if top[0] != 0.0 or top[1] >= 1.0:
         raise AssertionError("The narrow Settings case did not exercise scrolling")
     canvas.event_generate("<KeyPress-Next>", when="tail")
-    root.update()
+    _layout_update(root)
     if canvas.yview()[0] <= top[0] or root.focus_get() is not canvas:
         raise AssertionError("Page Down did not scroll the focused Settings viewport")
     canvas.event_generate("<KeyPress-Prior>", when="tail")
-    root.update()
+    _layout_update(root)
     if canvas.yview() != top or root.focus_get() is not canvas:
         raise AssertionError("Page Up did not restore the Settings viewport")
+    _layout_mark("settings_actions")
     _check_settings_actions(dialog, canvas, top)
+    _layout_mark("settings_close")
     canvas.event_generate("<KeyPress-Escape>", when="tail")
     _wait_for_update_ui(root, lambda: not dialog.winfo_exists(),
                         failure="Escape did not close the Settings dialog")
@@ -702,12 +814,13 @@ def _check_scaled_narrow_settings(root, active_nav, settings_label):
     original_focus = root.focus_get()
     dialog = None
     try:
+        _layout_mark("settings_tab")
         active_nav.focus_set()
-        root.update()
+        _layout_update(root)
         if root.focus_get() is not active_nav:
             raise AssertionError("The active navigation button could not receive focus")
         sidebar.yview_moveto(0.0)
-        root.update_idletasks()
+        _layout_update(root, idle_only=True)
         top = sidebar.yview()[0]
         clipped_at_top = not _inside(settings, sidebar)
         _tab_traversal(root, stop_at=settings)
@@ -723,9 +836,10 @@ def _check_scaled_narrow_settings(root, active_nav, settings_label):
         if clipped_at_top and sidebar.yview()[0] <= top:
             raise AssertionError("Focusing Settings did not scroll the navigation")
 
+        _layout_mark("settings_open")
         existing = set(root.winfo_children())
         settings.invoke()
-        root.update()
+        _layout_update(root)
         opened = [item for item in root.winfo_children()
                   if item not in existing and item.winfo_toplevel() is item]
         if len(opened) != 1:
@@ -737,9 +851,9 @@ def _check_scaled_narrow_settings(root, active_nav, settings_label):
             dialog.destroy()
         if original_focus is not None and original_focus.winfo_viewable():
             original_focus.focus_set()
-        root.update()
+        _layout_update(root)
         sidebar.yview_moveto(original_scroll)
-        root.update_idletasks()
+        _layout_update(root, idle_only=True)
 
 
 def _button_padding(root, style):
@@ -772,15 +886,16 @@ def _theme_dimensions(root, style):
     )
 
 
-def _change_test_locale(root, nav, settings_label, code):
+def _change_test_locale(root, nav, settings_label, code, *, restoring=False):
     from shadowplayer_worker.app import display_language
 
+    _layout_mark("locale_restore" if restoring else "locale_open", locale=code)
     lang_names = display_language.LANGUAGE_NAMES
     settings = button(nav.master, _shell_caption(settings_label), direct=True, allow_wrap=True)
     reveal(root, settings, target="SETTINGS_NAV")
     existing = set(root.winfo_children())
     settings.invoke()
-    root.update()
+    _layout_update(root)
     dialogs = [item for item in root.winfo_children()
                if item not in existing and item.winfo_toplevel() is item]
     if len(dialogs) != 1:
@@ -794,8 +909,9 @@ def _change_test_locale(root, nav, settings_label, code):
         if combo.get() != lang_names[code] or display_language.current() != prior:
             raise ShellCheckFailure("SHELL_SETTINGS", "LANGUAGE_APPLIED_BEFORE_SAVE", root)
         save = button(dialog, display_language.text("Save", prior), allow_wrap=True)
+        _layout_mark("locale_restore" if restoring else "locale_save", locale=code)
         save.invoke()
-        root.update()
+        _layout_update(root)
         if dialog.winfo_exists() or display_language.current() != code:
             raise ShellCheckFailure("SHELL_SETTINGS", "LANGUAGE_SAVE_NOT_APPLIED", root)
     finally:
@@ -849,6 +965,7 @@ def _check_narrow_locales(root, labels, initial, settings_label, style, padding)
             for code in (original, *(other for other in codes if other != original)):
                 if display_language.current() != code:
                     _change_test_locale(root, nav[initial], settings_label, code)
+                _layout_mark("locale_navigation", locale=code)
                 nav = _navigation_pages(root, labels)
                 if (tuple(page for page, item in nav.items() if str(item.cget("style")) == SELECTED_STYLE)
                         != (initial,) or display_language.current() != code):
@@ -876,26 +993,27 @@ def _check_narrow_locales(root, labels, initial, settings_label, style, padding)
                             geometry=(*_relative_bounds(item, sidebar), _canvas_inset(sidebar)),
                         )
 
-                root.update()
+                _layout_update(root)
                 if not controls.issubset(_tab_traversal(root, on_focus=check_focus)):
                     raise ShellCheckFailure("SHELL_NAVIGATION", "LOCALE_TAB_UNREACHABLE", root)
                 if code != original:
                     # The original locale already ran this Settings Tab cycle at this size and scale.
                     _check_scaled_narrow_settings(root, nav[initial], settings_label)
         finally:
+            _layout_mark("locale_restore", locale=original)
             try:
                 if display_language.current() != original:
                     current_nav = _navigation_pages(root, labels)
                     open_navigation(root, current_nav[initial])
-                    _change_test_locale(root, current_nav[initial], settings_label, original)
+                    _change_test_locale(root, current_nav[initial], settings_label, original, restoring=True)
             finally:
                 root.setvar(feedback_source, feedback)
                 if old_focus is not None and old_focus.winfo_viewable():
                     old_focus.focus_set()
-                root.update()
+                _layout_update(root)
                 sidebar.xview_moveto(old_view[0])
                 sidebar.yview_moveto(old_view[1])
-                root.update_idletasks()
+                _layout_update(root, idle_only=True)
         network.assert_not_called()
         browser.assert_not_called()
 
@@ -1055,7 +1173,39 @@ def _check_native_shell_contract(root):
         raise AssertionError("The native shell is not normally visible")
 
 
-def check_shell_layout(root, labels, settings_label):
+def check_shell_layout(root, labels, settings_label, *, layout_trace=None):
+    """Exercise layout and optionally track the Windows driver's bounded Tk event processing."""
+    if layout_trace is None:
+        return _check_shell_layout(root, labels, settings_label)
+
+    from tkinter import TclError
+
+    def record_configure(event):
+        widget = event.widget
+        for _ in range(64):
+            if widget is root:
+                layout_trace.configured()
+                return
+            widget = getattr(widget, "master", None)
+            if widget is None:
+                return
+
+    token = _LAYOUT_TRACE.set(layout_trace)
+    binding = None
+    try:
+        binding = root.bind_class("all", "<Configure>", record_configure, add="+")
+        return _check_shell_layout(root, labels, settings_label)
+    finally:
+        try:
+            if binding:
+                root._unbind(("bind", "all", "<Configure>"), binding)
+        except TclError:
+            pass  # A failure callback may already have destroyed this Tk interpreter.
+        finally:
+            _LAYOUT_TRACE.reset(token)
+
+
+def _check_shell_layout(root, labels, settings_label):
     """Exercise navigation focus at narrow and wide sizes and larger Tk scale."""
     from tkinter import ttk
     from shadowplayer_worker.app import desktop_theme, display_language
@@ -1077,17 +1227,16 @@ def check_shell_layout(root, labels, settings_label):
     previous_factor, previous_padding = 1.0, original_dimensions[0]
     try:
         root.maxsize(max(maxsize[0], 1600), max(maxsize[1], 900))
-        for width, height, factor in (
-            (720, 540, 1.0), (850, 540, 1.0), (720, 540, 2.0),
-            (1180, 760, 1.25), (1180, 760, 1.5), (1600, 900, 1.0), (1600, 900, 2.0),
-            (720, 540, 1.0),
-        ):
+        for case, (width, height, factor) in enumerate(_LAYOUT_CASES, start=1):
+            _layout_mark("theme", case=case, locale=original_language)
             root.tk.call("tk", "scaling", scaling * factor)
             actual = float(root.tk.call("tk", "scaling"))
             if abs(actual - scaling * factor) > max(0.02, scaling * factor * 0.01):
                 raise AssertionError("Requested Tk scaling was not applied")
             desktop_theme.apply_desktop_theme(root, locale=display_language.current())
+            _layout_mark("resize")
             _resize(root, width, height)
+            _layout_mark("navigation")
             # The 96-DPI design uses 12 by 8 pixels of button padding per edge.
             dpi_factor = max(0.75, root.winfo_fpixels("1i") / 96)
             expected_padding = (round(12 * dpi_factor), round(8 * dpi_factor))
@@ -1105,6 +1254,7 @@ def check_shell_layout(root, labels, settings_label):
             nav = _navigation_pages(root, labels)
             _set_navigation_visibility(root, nav[initial], False)
             if (width, factor) == (720, 2.0):
+                _layout_mark("navigation_tab")
                 _exercise_scaled_narrow_navigation(root, nav, initial)
             else:
                 open_navigation(root, nav[initial])
@@ -1114,6 +1264,7 @@ def check_shell_layout(root, labels, settings_label):
             )
             _check_settings_button_size(settings, style, padding)
             if width == 720 or (width, factor) in ((1180, 1.5), (1600, 2.0)):
+                _layout_mark("navigation_tab")
                 _check_active_page_tab_order(root, labels, initial)
             if (width, factor) == (720, 1.0):
                 pixels = root.winfo_fpixels("1i")
@@ -1127,18 +1278,20 @@ def check_shell_layout(root, labels, settings_label):
                     if str(nav[initial].cget("style")) != SELECTED_STYLE:
                         raise AssertionError("Settings changed the active page")
                     _check_narrow_locales(root, labels, initial, settings_label, style, padding)
+                    _layout_mark("home_links", locale=original_language)
                     _check_home_legal_links(root, labels, initial)
                 continue  # Keep the existing navigation geometry cases below.
             root.focus_force()  # Only the hosted test's own Tk window.
             for item in (*nav.values(), settings):
                 target_code = "SETTINGS_NAV" if item is settings else "NAV_FOCUS"
                 reveal(root, item, focus=True, target=target_code)
-                root.update()
+                _layout_update(root)
                 if root.focus_get() is not item:
                     raise AssertionError("Navigation focus did not reach the control")
             if str(nav[initial].cget("style")) != SELECTED_STYLE:
                 raise AssertionError("Focus or resizing changed the active page")
     finally:
+        _layout_mark("restore", case=0, locale=original_language)
         root.tk.call("tk", "scaling", scaling)
         if display_language.current() != original_language:
             display_language.select(original_language)
@@ -1159,6 +1312,223 @@ def check_shell_layout(root, labels, settings_label):
     if str(_navigation_pages(root, labels)[initial].cget("style")) != SELECTED_STYLE:
         raise AssertionError("Shell page changed during layout checks")
     _check_native_shell_contract(root)
+
+
+# OpenAI-Codex_SourceCode03
+def check_ai_request_review(root, client_type):
+    """Exercise the real review dialog with synthetic pixels and a denied transport."""
+    from hashlib import sha256
+    import tkinter as tk
+
+    from PIL import Image, ImageDraw
+    from shadowplayer_worker.app import display_language
+    from shadowplayer_worker.perception.scope_reading import prepare_masked_png
+    from shadowplayer_worker.providers.ai_assist import ProviderConfig
+    from shadowplayer_worker.providers.ai_request_preview import build_request_review, review_ai_request
+
+    stage = "AI_REQUEST_REVIEW"
+
+    def require(condition, code):
+        if not condition:
+            raise ShellCheckFailure(stage, code, root)
+
+    transport_calls = []
+
+    def deny_transport(*_args, **_kwargs):
+        transport_calls.append(True)
+        raise AssertionError("Hosted review must not contact a provider")
+
+    language = display_language.current()
+    require(language in ("en-US", "en-GB"), "REVIEW_LANGUAGE_UNEXPECTED")
+    left, right = (216, 41, 67), (27, 143, 206)
+    dimensions = (480, 320)
+    source_size = (640, 480)
+    source_rect = (24, 20, 504, 340)
+    masks = ((48, 40, 144, 120), (320, 184, 416, 264))
+    config = ProviderConfig(
+        "local", "http://127.0.0.1:11434/v1/chat/completions", "hosted-review-model",
+        provider="custom", modality="vision",
+    )
+    purpose = "scope_reading"
+    source_label = "Synthetic hosted colour blocks"
+    try:
+        with Image.new("RGB", dimensions, left) as image:
+            draw = ImageDraw.Draw(image)
+            draw.rectangle((240, 0, 479, 319), fill=right)
+            for x0, y0, x1, y1 in masks:
+                draw.rectangle((x0, y0, x1 - 1, y1 - 1), fill=(0, 0, 0))
+            png = prepare_masked_png(image, mask_applied=True, masks=masks).png_bytes
+        client = client_type(config, transport=deny_transport)
+        prepared = client.prepare_request(png, {}, purpose=purpose)
+        review = build_request_review(
+            prepared, png, config=config, context={}, purpose=purpose, source_size=source_size,
+            source_rect=source_rect, source_label=source_label, mask_count=len(masks),
+        )
+    except Exception:
+        require(not transport_calls, "REVIEW_TRANSPORT_ATTEMPTED")
+        raise ShellCheckFailure(stage, "REVIEW_FIXTURE_PREPARATION_FAILED", root) from None
+
+    def label(dialog, expected, code):
+        matches = [item for item in widgets(dialog)
+                   if item.winfo_class() == "TLabel" and displayed_text(item) == expected]
+        require(len(matches) == 1, code)
+        reveal(dialog, matches[0], target="AI_REVIEW_LABEL")
+
+    def photo(picture, item):
+        handle = str(picture.itemcget(item, "image"))
+        require(bool(handle), "REVIEW_PHOTO_MISSING")
+        size = tuple(int(picture.tk.call("image", side, handle)) for side in ("width", "height"))
+        require(tuple(picture.coords(item)) == (0.0, 0.0)
+                and str(picture.itemcget(item, "anchor")) == "nw", "REVIEW_PHOTO_POSITION")
+        return handle, size
+
+    def check_preview(dialog, picture, item):
+        zoom = button(dialog, "View at 1:1")
+        reveal(dialog, zoom, target="AI_REVIEW_ZOOM")
+        _, fit_size = photo(picture, item)
+        width_limit = max(1, picture.winfo_width() - 4)
+        fit_scale = min(width_limit / dimensions[0], 256 / dimensions[1])
+        expected_fit = tuple(max(1, round(side * fit_scale)) for side in dimensions)
+        require(fit_size == expected_fit and fit_size != dimensions, "REVIEW_FIT_SIZE")
+        require(not zoom.instate(("disabled",)), "REVIEW_ZOOM_DISABLED")
+        zoom.invoke()
+        handle, zoom_size = photo(picture, item)
+        require(displayed_text(zoom) == "Fit image" and zoom_size == dimensions, "REVIEW_ONE_TO_ONE")
+        for x, y, expected in (
+                (80, 80, (0, 0, 0)), (368, 220, (0, 0, 0)), (20, 80, left), (450, 220, right)):
+            rgb = picture.tk.splitlist(picture.tk.call(handle, "get", x, y))
+            require(tuple(map(int, rgb)) == expected, "REVIEW_MASK_OR_COLOUR")
+        zoom.invoke()
+        require(displayed_text(zoom) == "View at 1:1"
+                and photo(picture, item)[1] == fit_size, "REVIEW_FIT_NOT_RESTORED")
+
+    def check_details(dialog):
+        label(dialog, f"Provider  Custom OpenAI-compatible endpoint\nEndpoint  {config.endpoint}\n"
+              f"Model  {config.model}\nConnection mode  Local", "REVIEW_RECIPIENT_LABEL")
+        label(dialog, f"Final masked PNG · {dimensions[0]}x{dimensions[1]}", "REVIEW_IMAGE_SIZE_LABEL")
+        label(dialog, f"Local source  {source_label}", "REVIEW_SOURCE_LABEL")
+        label(dialog, f"Request size: {len(prepared.body)} bytes · Image: {len(png)} bytes",
+              "REVIEW_BYTE_COUNT_LABEL")
+        details = button(dialog, "Show technical details")
+        reveal(dialog, details, target="AI_REVIEW_DETAILS")
+        require(not details.instate(("disabled",)), "REVIEW_DETAILS_DISABLED")
+        details.invoke()
+        require(displayed_text(details) == "Hide technical details", "REVIEW_DETAILS_NOT_OPEN")
+        label(dialog,
+              "Protocol  openai-chat\n"
+              f"Request body SHA-256  {sha256(prepared.body).hexdigest()}\n"
+              f"PNG SHA-256  {sha256(png).hexdigest()}\n"
+              f"Source image {source_size[0]} × {source_size[1]}\n"
+              f"Source rectangle {source_rect}\nExclusion masks {len(masks)}\n"
+              "Source location, mask counts, earlier references and comparison summaries stay local.",
+              "REVIEW_TECHNICAL_LABEL")
+
+    for dismiss in ("ESCAPE", "REVOKE"):
+        existing = set(root.winfo_children())
+        timer = None
+        failure = None
+        dialog = None
+        focused_cancel = False
+        resized = False
+        dispatched = False
+        current = True
+        revocation_seen = False
+        checkpoint = "REVIEW_DIALOG_NOT_MAPPED"
+
+        def owned_dialogs():
+            return [child for child in root.winfo_children()
+                    if child not in existing and isinstance(child, tk.Toplevel)]
+
+        def is_current():
+            nonlocal revocation_seen
+            if not current:
+                revocation_seen = True
+            return current
+
+        def close_on_failure(code):
+            nonlocal failure
+            if failure is None:
+                failure = code
+            for child in owned_dialogs():
+                child.destroy()
+
+        def poll():
+            nonlocal timer, dialog, checkpoint, focused_cancel, resized, dispatched, current
+            timer = None
+            if failure is not None:
+                return
+            try:
+                opened = owned_dialogs()
+                require(len(opened) <= 1, "REVIEW_DIALOG_NOT_UNIQUE")
+                if not opened or not opened[0].winfo_viewable():
+                    timer = root.after(15, poll)
+                    return
+                dialog = opened[0]
+                require(dialog.title() == "Review one request before sending", "REVIEW_DIALOG_TITLE")
+                if not focused_cancel:
+                    checkpoint = "REVIEW_INITIAL_CANCEL_FOCUS"
+                    cancel = button(dialog, "Cancel")
+                    focus = root.focus_get()
+                    if focus is None or focus is dialog or focus.winfo_toplevel() is not dialog:
+                        timer = root.after(15, poll)
+                        return
+                    require(focus is cancel and cancel.winfo_viewable()
+                            and cancel.instate(("!disabled",)), checkpoint)
+                    focused_cancel = True
+                if dismiss == "ESCAPE" and not resized:
+                    checkpoint = "REVIEW_NARROW_GEOMETRY"
+                    resized = True
+                    dialog.geometry("440x430")
+                    timer = root.after_idle(poll)
+                    return
+                if dismiss == "ESCAPE" and (dialog.winfo_width(), dialog.winfo_height()) != (440, 430):
+                    timer = root.after(15, poll)
+                    return
+                checkpoint = "REVIEW_IMAGE_NOT_RENDERED"
+                pictures = [(canvas, item) for canvas in widgets(dialog) if isinstance(canvas, tk.Canvas)
+                            for item in canvas.find_all() if canvas.type(item) == "image"]
+                require(len(pictures) <= 1, "REVIEW_IMAGE_NOT_UNIQUE")
+                if not pictures:
+                    timer = root.after(15, poll)
+                    return
+                if dismiss == "ESCAPE":
+                    checkpoint = "REVIEW_PREVIEW_CONTROLS"
+                    check_preview(dialog, *pictures[0])
+                    checkpoint = "REVIEW_DETAILS_CONTROLS"
+                    check_details(dialog)
+                    focus = root.focus_get()
+                    require(focus is not None and focus.winfo_toplevel() is dialog,
+                            "REVIEW_ESCAPE_FOCUS_LOST")
+                    checkpoint = "REVIEW_ESCAPE_TIMEOUT"
+                    focus.event_generate("<Escape>", when="tail")
+                else:
+                    checkpoint = "REVIEW_REVOKE_TIMEOUT"
+                    current = False
+                dispatched = True
+            except ShellCheckFailure as error:
+                close_on_failure(error.code if error.stage == stage else checkpoint)
+            except Exception:
+                close_on_failure(checkpoint)
+
+        timer = root.after_idle(poll)
+        deadline = root.after(3000, lambda: close_on_failure(checkpoint))
+        try:
+            decision = review_ai_request(root, review, is_current=is_current)
+            remaining = owned_dialogs()
+        finally:
+            if timer is not None:
+                root.after_cancel(timer)
+            root.after_cancel(deadline)
+            for child in owned_dialogs():
+                child.destroy()
+        require(not transport_calls, "REVIEW_TRANSPORT_ATTEMPTED")
+        require(failure is None, failure)
+        require(focused_cancel and dispatched and dialog is not None,
+                "REVIEW_DID_NOT_RUN_TO_DISMISSAL")
+        require(decision is False and not remaining and not dialog.winfo_exists(),
+                "REVIEW_DISMISSAL_FAILED")
+        require(dismiss != "REVOKE" or revocation_seen, "REVIEW_REVOCATION_NOT_OBSERVED")
+    require(display_language.current() == language, "REVIEW_LANGUAGE_CHANGED")
 
 
 def check_update_refusal(root, language="en-US"):
@@ -1198,6 +1568,16 @@ def check_update_refusal(root, language="en-US"):
 
 def _wait_for_update_ui(root, ready, *, failure="Hosted update dialog did not consume its synthetic result"):
     """Pump Tk with a bounded timer while the hosted UI reaches the expected state."""
+    if _LAYOUT_TRACE.get() is not None:
+        deadline = time.monotonic() + 2.5
+        while time.monotonic() < deadline:
+            if not _layout_update(root, deadline=deadline):
+                break
+            if ready():
+                return
+            time.sleep(min(0.01, max(0, deadline - time.monotonic())))
+        raise AssertionError(failure)
+
     import tkinter as tk
 
     finished = tk.BooleanVar(master=root, value=False)

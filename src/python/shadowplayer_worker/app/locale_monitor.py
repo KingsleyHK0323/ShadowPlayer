@@ -1307,6 +1307,31 @@ MESSAGES: dict[str, tuple[str, str, str, str]] = {
         "請先保留並選取一個已授權的影像區域。",
         "请先保留并选择一个已授权的图像区域。",
     ),
+    # OpenAI-Codex_SourceCode01: describe repair without extending capture permission.
+    "For Signal Catch, open Game Monitor, expand the advanced crop controls, and choose Select 480x300 crop. If access was cleared, authorize the source again before cropping. Read-only vision can use the current authorized region.": (
+        "For Signal Catch, open Game Monitor, expand the advanced crop controls, and choose Select 480x300 crop. If access was cleared, authorise the source again before cropping. Read-only vision can use the current authorised region.",
+        "如要使用 Signal Catch，請開啟遊戲監察，展開進階裁剪及遮罩，然後選擇「選擇 480×300 裁剪區」。如存取權限已清除，請重新授權來源，再進行裁剪。唯讀視覺分析仍可使用目前已授權的區域。",
+        "如要使用 Signal Catch，請開啟遊戲監控，展開進階裁切與遮罩，然後選擇「選擇 480×300 裁切區」。若存取權限已清除，請重新授權來源，再進行裁切。唯讀視覺分析仍可使用目前已授權的區域。",
+        "如要使用 Signal Catch，请打开游戏监控，展开高级裁剪和遮罩，然后选择“选择 480×300 裁剪区域”。如果访问权限已清除，请重新授权来源，再进行裁剪。只读视觉分析仍可使用当前已授权的区域。",
+    ),
+    "The selected frame is too small for Signal Catch. In Game Monitor, authorize a source at least 480×300, then crop if needed. Read-only vision can use the current authorized region.": (
+        "The selected frame is too small for Signal Catch. In Game Monitor, authorise a source at least 480×300, then crop if needed. Read-only vision can use the current authorised region.",
+        "所選畫格太小，無法用於 Signal Catch。請在遊戲監察授權至少 480×300 的來源，再按需要裁剪。唯讀視覺分析仍可使用目前已授權的區域。",
+        "所選影格太小，無法用於 Signal Catch。請在遊戲監控授權至少 480×300 的來源，再視需要裁切。唯讀視覺分析仍可使用目前已授權的區域。",
+        "所选帧太小，无法用于 Signal Catch。请在游戏监控授权至少 480×300 的来源，再按需裁剪。只读视觉分析仍可使用当前已授权的区域。",
+    ),
+    "The retained frame was cleared. In Game Monitor, authorize a source at least 480×300 again, then crop if needed.": (
+        "The retained frame was cleared. In Game Monitor, authorise a source at least 480×300 again, then crop if needed.",
+        "保留的畫格已清除。請在遊戲監察重新授權至少 480×300 的來源，再按需要裁剪。",
+        "保留的影格已清除。請在遊戲監控重新授權至少 480×300 的來源，再視需要裁切。",
+        "保留的帧已清除。请在游戏监控重新授权至少 480×300 的来源，再按需裁剪。",
+    ),
+    "Select 480x300 crop": (
+        "Select 480x300 crop",
+        "選擇 480×300 裁剪區",
+        "選擇 480×300 裁切區",
+        "选择 480×300 裁剪区域",
+    ),
     "Signal Catch review requires the exact 480×300 selected crop. No request was prepared.": (
         "Signal Catch review requires the exact 480×300 selected crop. No request was prepared.",
         "Signal Catch 檢視必須使用尺寸完全為 480×300 的所選裁切區。沒有準備請求。",

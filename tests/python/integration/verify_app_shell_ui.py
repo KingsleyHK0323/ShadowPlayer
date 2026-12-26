@@ -20,7 +20,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
-from threading import Timer
+from threading import Timer, get_ident
 import time
 import traceback
 
@@ -90,6 +90,7 @@ class _DriverPhase(Enum):
     TEACH = "TEACH"
     IMITATE = "IMITATE"
     AI_ASSIST = "AI_ASSIST"
+    AI_REQUEST_REVIEW = "AI_REQUEST_REVIEW"
     PROVIDER_DIALOG = "PROVIDER_DIALOG"
     LEARNING_DATA = "LEARNING_DATA"
     HOME_RETURN = "HOME_RETURN"
@@ -104,6 +105,8 @@ class _UiBudget:
         now = clock()
         self.total_deadline = now + UI_TOTAL_TIMEOUT_MS / 1000
         self.phase_window = (_DriverPhase.STARTUP, now + UI_PHASE_TIMEOUT_MS / 1000)
+        self.layout_trace = None
+        self._layout_failure = None
 
     @property
     def phase(self):
@@ -133,6 +136,56 @@ class _UiBudget:
         failure = self.expired()
         if failure is not None:
             raise failure
+
+    def describe_timeout(self, failure, frame, *, remember=False):
+        trace = self.layout_trace
+        if (trace is None or failure.stage != _DriverPhase.SETTINGS_LAYOUT.value
+                or failure.code not in ("UI_TOTAL_TIMEOUT", "UI_PHASE_TIMEOUT")):
+            return failure
+        if remember and self._layout_failure is not None:
+            return self._layout_failure
+        detailed = _layout_timeout_failure(failure, trace.snapshot, frame)
+        if remember:
+            self._layout_failure = detailed
+        return detailed
+
+    def check_layout(self):
+        failure = self.expired()
+        if failure is not None:
+            raise self.describe_timeout(failure, sys._getframe(1), remember=True)
+
+
+# OpenAI-Codex_SourceCode02
+_LAYOUT_TIMEOUT_MODULES = {
+    "__main__": "APP",
+    "verify_app_shell_ui": "APP",
+    "verify_shell_common": "COMMON",
+    "shadowplayer_worker.app.scope_preview": "SCOPE",
+    "shadowplayer_worker.app.desktop_shell": "DESKTOP",
+    "shadowplayer_worker.app.desktop_theme": "THEME",
+    "shadowplayer_worker.app.display_language_ui": "LANG_UI",
+    "shadowplayer_worker.app.display_language": "LANG",
+    "shadowplayer_worker.app.navigation_icons": "ICONS",
+}
+
+
+def _layout_timeout_failure(failure, snapshot, frame):
+    """Report only the innermost known source line and fixed layout counters."""
+    module, line = "COMMON", snapshot.line
+    for _ in range(48):
+        if frame is None:
+            break
+        name = frame.f_globals.get("__name__")
+        candidate = _LAYOUT_TIMEOUT_MODULES.get(name) if type(name) is str else None
+        if candidate is not None and type(frame.f_lineno) is int and 0 < frame.f_lineno <= 1_000_000:
+            module, line = candidate, frame.f_lineno
+            break
+        frame = frame.f_back
+    code = (
+        f"{failure.code}_{snapshot.step}_{module}_S{snapshot.case}_{snapshot.locale}"
+        f"_N{snapshot.configure_count:03d}_D{snapshot.configure_peak:03d}"
+    )
+    return _CheckFailure(failure.stage, code, line)
 
 
 _DRIVER_MODULES = {
@@ -1597,7 +1650,8 @@ def _verify_native_practice_capture(tk, scope_preview, practice_host, practice_t
 def _run_ui(runner_temp: Path, source_root: Path, budget: _UiBudget) -> int:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from verify_shell_common import (
-        SELECTED_STYLE, check_home_steps, check_shell_layout, check_update_refusal, declined_update_checks,
+        SELECTED_STYLE, ShellCheckFailure, ShellLayoutTrace, check_ai_request_review, check_home_steps,
+        check_shell_layout, check_update_refusal, declined_update_checks,
         navigation as shell_navigation, open_navigation, reveal,
     )
 
@@ -1617,6 +1671,9 @@ def _run_ui(runner_temp: Path, source_root: Path, budget: _UiBudget) -> int:
         from shadowplayer_worker.practice import practice_host, practice_target
     except Exception as error:
         return _emit_failure("IMPORT", "APP_IMPORT_FAILED", _last_traceback_line(error.__traceback__))
+
+    # OpenAI-Codex_SourceCode03: the synthetic review uses only the real preparer.
+    review_client_type = ai_assist.MultimodalClient
 
     budget.enter(_DriverPhase.NATIVE_CAPTURE)
     _verify_native_practice_capture(tk, scope_preview, practice_host, practice_target)
@@ -1784,6 +1841,7 @@ def _run_ui(runner_temp: Path, source_root: Path, budget: _UiBudget) -> int:
             if failure is None:
                 schedule_phase_timer(root)
                 return
+            failure = budget.describe_timeout(failure, sys._getframe(1), remember=True)
             _remember_failure(state, failure)
             if not state["driver_started"]:
                 destroy_after_failure(root)
@@ -1819,8 +1877,9 @@ def _run_ui(runner_temp: Path, source_root: Path, budget: _UiBudget) -> int:
             state["page_trace"].append("Home")
             enter_phase(root, _DriverPhase.HOME_STEPS)
             check_home_steps(root, EXPECTED_PAGE_LABELS)
+            budget.layout_trace = ShellLayoutTrace(budget.check_layout)
             enter_phase(root, _DriverPhase.SETTINGS_LAYOUT)
-            check_shell_layout(root, EXPECTED_PAGE_LABELS, "Settings")
+            check_shell_layout(root, EXPECTED_PAGE_LABELS, "Settings", layout_trace=budget.layout_trace)
             enter_phase(root, _DriverPhase.UPDATE_REFUSAL)
             check_update_refusal(root)
 
@@ -1881,6 +1940,13 @@ def _run_ui(runner_temp: Path, source_root: Path, budget: _UiBudget) -> int:
                                "UNAUTHORIZED", "ACTION_BUTTON_NOT_UNIQUE")
                         _check(str(action_matches[0].cget("state")) == "disabled",
                                "UNAUTHORIZED", "ACTION_BUTTON_ENABLED_WITHOUT_SCOPE")
+                    enter_phase(root, _DriverPhase.AI_REQUEST_REVIEW)
+                    try:
+                        check_ai_request_review(root, review_client_type)
+                    except ShellCheckFailure as error:
+                        raise _CheckFailure(
+                            error.stage, error.code, _last_traceback_line(error.__traceback__),
+                        ) from None
                     configure_matches = _buttons(ai_page, "Configure AI…")
                     _check(len(configure_matches) == 1,
                            "PROVIDER_DIALOG", "CONFIGURE_BUTTON_NOT_UNIQUE")
@@ -1922,7 +1988,7 @@ def _run_ui(runner_temp: Path, source_root: Path, budget: _UiBudget) -> int:
             budget.check()
             state["driver_finished"] = True
         except _CheckFailure as error:
-            _remember_failure(state, error)
+            _remember_failure(state, budget.describe_timeout(error, sys._getframe(), remember=True))
             destroy_after_failure(root)
         except Exception as error:
             _remember_failure(state, _DriverFailure(error, budget.phase, tk.TclError))
@@ -2024,12 +2090,15 @@ def main() -> int:
         runner_temp = _validate_host()
         source_root = Path(__file__).resolve().parents[3]
         budget = _UiBudget()
+        ui_thread = get_ident()
 
         def hard_timeout():
-            # A blocked native call cannot run Tk's timers. End this hosted verifier
-            # at the total deadline without calling Tk from the watchdog thread.
-            os._exit(_emit_failure(budget.phase.value, "UI_TOTAL_TIMEOUT",
-                                   sys._getframe().f_lineno))
+            # A blocked native call cannot run Tk's timers. Inspect only the known
+            # source location on the UI thread, without making any Tk calls here.
+            failure = _CheckFailure(budget.phase.value, "UI_TOTAL_TIMEOUT", sys._getframe().f_lineno)
+            frame = sys._current_frames().get(ui_thread)
+            failure = budget.describe_timeout(failure, frame)
+            os._exit(_emit_failure(failure.stage, failure.code, failure.line))
 
         watchdog = Timer(max(0.0, budget.total_deadline - time.monotonic()), hard_timeout)
         watchdog.daemon = True

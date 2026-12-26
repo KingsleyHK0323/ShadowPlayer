@@ -587,6 +587,8 @@ jobs:
           emit_probe_failure() {
             local file="$work/test.stderr" size markers record code
             local exception_code='^PROBE_(IMPORT|NAME|ATTR|TYPE|VALUE|KEY|INDEX|OS|TCL|X11|ASSERT|OTHER)_L(0|[1-9][0-9]{0,3})$'
+            local callback_code='^TKCB_(INIT|MAP|RAISE|NAV|TAB|SETTINGS|VERIFY|CLOSE)_(PROBE|SHELL|ICONS|THEME|COMMON|TK|OTHER)_(IMPORT|NAME|ATTR|TYPE|VALUE|KEY|INDEX|OS|TCL|X11|ASSERT|OTHER)_L(0|[1-9][0-9]{0,3})$'
+            local callback_timeout_code='^PROBE_TIMEOUT_(INIT|MAP|RAISE|NAV|TAB|SETTINGS|VERIFY|CLOSE)_(PROBE|SHELL|ICONS|THEME|COMMON|TK|OTHER)_L(0|[1-9][0-9]{0,3})$'
             [[ -f "$file" && ! -L "$file" ]] || return 1
             size="$(stat -c '%s' -- "$file")" || return 1
             [[ "$size" =~ ^[0-9]+$ && "$size" -le 16384 ]] || return 1
@@ -618,7 +620,7 @@ jobs:
               XWAYLAND_VIEW_SWAY_XID|XWAYLAND_VIEW_SWAY_XID_CHANGED|XWAYLAND_VIEW_XID_MISMATCH|\
               XWAYLAND_VIEW_X11_UNPUBLISHED|XWAYLAND_VIEW_SWAY_XID_MISSING|XWAYLAND_VIEW_SWAY_TITLE_MISSING)
                 ;;
-              *) [[ "$code" =~ $exception_code ]] || return 1 ;;
+              *) [[ "$code" =~ $exception_code || "$code" =~ $callback_code || "$code" =~ $callback_timeout_code ]] || return 1 ;;
             esac
             printf 'LINUX_XWAYLAND_UI_FAILED code=%s\n' "$code"
           }

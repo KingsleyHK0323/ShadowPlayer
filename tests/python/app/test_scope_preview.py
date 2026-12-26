@@ -3104,10 +3104,10 @@ class ScopeTests(unittest.TestCase):
                  and isinstance(node.func, ast.Name) and node.func.id == "create_embedded_play"]
         self.assertEqual(len(calls), 2)
         expected = {
-            "teach_options": ("teach_scroll_content", "Teach"),
-            "imitate_options": ("imitate_game_host", "Imitation"),
+            "teach_options": ("teach_scroll_content", "Teach", "teach"),
+            "imitate_options": ("imitate_game_host", "Imitation", "imitate"),
         }
-        for name, (host, mode) in expected.items():
+        for name, (host, mode, page) in expected.items():
             options = next(
                 node.value for node in ast.walk(module)
                 if isinstance(node, ast.Assign)
@@ -3119,8 +3119,8 @@ class ScopeTests(unittest.TestCase):
                       if isinstance(key, ast.Constant)}
             self.assertIsInstance(values["embedded_mode"], ast.Constant)
             self.assertEqual(values["embedded_mode"].value, mode)
-            self.assertIsInstance(values["navigate_to_page"], ast.Name)
-            self.assertEqual(values["navigate_to_page"].id, "show_page")
+            self.assertEqual(ast.unparse(values["navigate_to_page"]),
+                             f"lambda page: navigate_from_training_guide({page!r}, page)")
             matching = [
                 call for call in calls
                 if call.args and isinstance(call.args[0], ast.Name) and call.args[0].id == host
@@ -3130,18 +3130,8 @@ class ScopeTests(unittest.TestCase):
             self.assertEqual(len(matching), 1)
         for call in calls:
             options = {keyword.arg: keyword.value for keyword in call.keywords}
-            if "navigate_to_page" in options:
-                self.assertEqual(ast.unparse(options["navigate_to_page"]), "show_page")
-            else:
-                self.assertIn(ast.unparse(options[None]), expected)
-        options = [node for node in ast.walk(module) if isinstance(node, ast.Dict)
-                   and any(isinstance(key, ast.Constant) and key.value == "navigate_to_page"
-                           for key in node.keys)]
-        self.assertTrue(any(
-            isinstance(value, ast.Name) and value.id == "show_page"
-            for node in options for key, value in zip(node.keys, node.values)
-            if isinstance(key, ast.Constant) and key.value == "navigate_to_page"
-        ))
+            self.assertNotIn("navigate_to_page", options)
+            self.assertIn(ast.unparse(options[None]), expected)
 
     def test_home_review_zip_button_selects_workspace_only_after_navigation(self):
         # OpenAI-Codex_SourceCode03: exercise the production Home commands and guarded route.
@@ -3149,7 +3139,7 @@ class ScopeTests(unittest.TestCase):
         main = next(node for node in ast.parse(source.read_text(encoding="utf-8")).body
                     if isinstance(node, ast.FunctionDef) and node.name == "main")
         route = next(node for node in main.body if isinstance(node, ast.FunctionDef)
-                     and node.name == "open_home_learning_workspace")
+                     and node.name == "open_learning_workspace_from")
         steps = next(node for node in main.body if isinstance(node, ast.For)
                      and isinstance(node.iter, ast.Tuple)
                      and any(ast.unparse(item.elts[0]) == "'3. Review & Export ZIP'"
@@ -3198,6 +3188,39 @@ class ScopeTests(unittest.TestCase):
         review()
         navigate.assert_not_called()
         tabs.select.assert_not_called()
+
+    def test_playstyle_imitation_guidance_distinguishes_empty_partial_and_ready(self):
+        # OpenAI-Codex_SourceCode01
+        from shadowplayer_worker.app import display_language
+        from shadowplayer_worker.app.training_ui import training_text
+
+        empty = scope_module.playstyle_imitation_guidance(SimpleNamespace(sample_count=0, ready=False))
+        ready = scope_module.playstyle_imitation_guidance(SimpleNamespace(sample_count=12, ready=True))
+        for count in range(1, 12):
+            self.assertEqual(
+                scope_module.playstyle_imitation_guidance(SimpleNamespace(sample_count=count, ready=False)),
+                scope_module.playstyle_imitation_guidance(SimpleNamespace(sample_count=11, ready=False)),
+            )
+        partial = scope_module.playstyle_imitation_guidance(SimpleNamespace(sample_count=11, ready=False))
+        self.assertEqual(scope_module.playstyle_imitation_guidance(
+            SimpleNamespace(sample_count=12, ready=False)), partial)
+        self.assertEqual(len({empty, partial, ready}), 3)
+        for code in ("en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN"):
+            with self.subTest(language=code):
+                for message, controls in (
+                    (empty, ("Start Teach",)),
+                    (partial, ("Start supplementary Teach…", "Review pending round…")),
+                    (ready, ("Start Imitate",)),
+                ):
+                    self.assertIn(message, display_language.MESSAGES)
+                    rendered = display_language.text(message, code)
+                    for control in controls:
+                        self.assertIn(training_text(control, code), rendered)
+                    if code.startswith("zh-"):
+                        self.assertNotEqual(rendered, message)
+                self.assertNotIn(
+                    training_text("Start Teach", code), display_language.text(partial, code),
+                )
 
     def test_cancelled_package_replacement_preserves_model_and_package_hash(self):
         current = PlayStyle()
@@ -7825,7 +7848,7 @@ class ScopeTests(unittest.TestCase):
             default_model_selection=default_model_selection,
             model_selection_value=model_selection_value, model_selection_display=model_selection_display,
             provider_supports_vision=provider_supports_vision,
-            invalidate_analysis=Mock(), clear_reading_baseline=Mock(),
+            invalidate_analysis=Mock(), clear_reading_baseline=Mock(), update_ai_buttons=Mock(),
             ai_config_label=FakeVar(), status=FakeVar(),
             messagebox=SimpleNamespace(showerror=Mock()),
             VerifiedLocalModel=VerifiedLocalModel,
@@ -8090,7 +8113,7 @@ class ScopeTests(unittest.TestCase):
             model_selection_display=model_selection_display, model_selection_value=model_selection_value,
             provider_supports_vision=provider_supports_vision,
             ai_config_label=FakeVar(), status=FakeVar(),
-            invalidate_analysis=Mock(), clear_reading_baseline=Mock(),
+            invalidate_analysis=Mock(), clear_reading_baseline=Mock(), update_ai_buttons=Mock(),
             messagebox=SimpleNamespace(showerror=Mock()),
             OllamaLocalClient=lambda: fake_client,
             VerifiedLocalModel=VerifiedLocalModel,

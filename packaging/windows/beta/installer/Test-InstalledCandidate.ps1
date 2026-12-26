@@ -3,6 +3,7 @@
 # OpenAI-Codex_Provider35: Verify Setup-based upgrades and persisted MSI sources without exposing paths.
 # OpenAI-Codex_SourceCode01: Verify both published upgrade baselines for Snapshot v1.0.2.
 # OpenAI-Codex_SourceCode02
+# Verify the installed main window in a separate synthetic profile on fresh installs.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)][string]$ArtifactDirectory,
@@ -622,55 +623,138 @@ function Set-MinimalWindowsChildEnvironment {
     $environment['TMP'] = $TemporaryDirectory
 }
 
+function New-InstalledGuiProfile {
+    param([Parameter(Mandatory = $true)][string]$WorkingDirectory)
+
+    $runnerRoot = Get-CanonicalPath $env:RUNNER_TEMP
+    $profileRoot = Get-CanonicalPath (Join-Path $WorkingDirectory ('ShadowPlayer-UI-' + [Guid]::NewGuid().ToString('N')))
+    if (-not (Test-PathWithin -Parent $runnerRoot -Child $profileRoot) -or (Test-Path -LiteralPath $profileRoot)) {
+        throw 'The isolated GUI profile path is not new.'
+    }
+    Assert-NoReparseAncestors -Path $profileRoot
+    [void](New-Item -ItemType Directory -Path $profileRoot -ErrorAction Stop)
+    Assert-NoReparseAncestors -Path $profileRoot
+
+    # Limit only the newly created test directory to the disposable runner account.
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    try {
+        $security = [Security.AccessControl.DirectorySecurity]::new()
+        $security.SetAccessRuleProtection($true, $false)
+        $inheritance = [Security.AccessControl.InheritanceFlags]::ContainerInherit -bor
+            [Security.AccessControl.InheritanceFlags]::ObjectInherit
+        $rule = [Security.AccessControl.FileSystemAccessRule]::new(
+            $identity.User, [Security.AccessControl.FileSystemRights]::FullControl, $inheritance,
+            [Security.AccessControl.PropagationFlags]::None, [Security.AccessControl.AccessControlType]::Allow
+        )
+        $security.AddAccessRule($rule)
+        Set-Acl -LiteralPath $profileRoot -AclObject $security -ErrorAction Stop
+    }
+    finally { $identity.Dispose() }
+
+    $localAppData = Join-Path $profileRoot 'LocalAppData'
+    $roamingAppData = Join-Path $profileRoot 'RoamingAppData'
+    $temporaryDirectory = Join-Path $profileRoot 'Temp'
+    foreach ($directory in @($localAppData,$roamingAppData,$temporaryDirectory)) {
+        [void](New-Item -ItemType Directory -Path $directory -ErrorAction Stop)
+        Assert-NoReparseAncestors -Path $directory
+    }
+    $appState = Join-Path $localAppData 'ShadowPlayer'
+    return [pscustomobject]@{
+        Root = $profileRoot
+        LocalAppData = $localAppData
+        RoamingAppData = $roamingAppData
+        TemporaryDirectory = $temporaryDirectory
+        AppState = $appState
+        Notice = (Join-Path $appState 'notice-acceptance.json')
+        Preferences = (Join-Path $appState 'app-preferences.json')
+    }
+}
+
+function New-InstalledGuiStartInfo {
+    param(
+        [Parameter(Mandatory = $true)][string]$ExecutablePath,
+        [Parameter(Mandatory = $true)]$isolatedProfile
+    )
+
+    $startInfo = [Diagnostics.ProcessStartInfo]::new()
+    $startInfo.FileName = $ExecutablePath
+    $startInfo.WorkingDirectory = $isolatedProfile.Root
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $false
+    $startInfo.WindowStyle = [Diagnostics.ProcessWindowStyle]::Normal
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+    Set-MinimalWindowsChildEnvironment -StartInfo $startInfo -TemporaryDirectory $isolatedProfile.TemporaryDirectory
+    $driveRoot = [IO.Path]::GetPathRoot($isolatedProfile.Root).TrimEnd([IO.Path]::DirectorySeparatorChar)
+    $startInfo.Environment['USERPROFILE'] = $isolatedProfile.Root
+    $startInfo.Environment['HOMEDRIVE'] = $driveRoot
+    $startInfo.Environment['HOMEPATH'] = $isolatedProfile.Root.Substring($driveRoot.Length)
+    $startInfo.Environment['HOME'] = $isolatedProfile.Root
+    $startInfo.Environment['APPDATA'] = $isolatedProfile.RoamingAppData
+    $startInfo.Environment['LOCALAPPDATA'] = $isolatedProfile.LocalAppData
+    return $startInfo
+}
+
+function Assert-InstalledGuiImage {
+    param(
+        [Parameter(Mandatory = $true)][Diagnostics.Process]$Process,
+        [Parameter(Mandatory = $true)][string]$ExecutablePath
+    )
+
+    $imagePath = [ShadowPlayerFirstRunUi.NativeWindow]::GetProcessImagePath($Process.Handle, [uint32]$Process.Id)
+    if (-not $imagePath -or -not [StringComparer]::OrdinalIgnoreCase.Equals(
+        (Get-CanonicalPath $imagePath), (Get-CanonicalPath $ExecutablePath)
+    )) {
+        throw 'The started GUI does not match the installed executable.'
+    }
+}
+
+function Assert-NoFirstRunSettings {
+    param([Parameter(Mandatory = $true)]$isolatedProfile)
+
+    foreach ($settingsFile in @($isolatedProfile.Notice,$isolatedProfile.Preferences)) {
+        Assert-NoReparseAncestors -Path $settingsFile
+        if (Test-Path -LiteralPath $settingsFile) {
+            throw 'The first-run cancellation unexpectedly persisted local settings.'
+        }
+    }
+}
+
+function Get-FirstRunNoticeWindows {
+    param([Parameter(Mandatory = $true)][uint32]$ProcessId)
+
+    $windows = @([ShadowPlayerFirstRunUi.NativeWindow]::GetVisibleOwnedWindows($ProcessId))
+    if (@($windows | Where-Object { $_.Title -ceq 'ShadowPlayer' }).Count -ne 0) {
+        throw 'The main window appeared before the first-run notice was accepted.'
+    }
+    return $windows
+}
+
 function Test-InstalledFirstRunNotice {
     param(
         [Parameter(Mandatory = $true)][string]$ExecutablePath,
         [Parameter(Mandatory = $true)][string]$WorkingDirectory
     )
 
-    $profileRoot = Get-CanonicalPath (Join-Path $WorkingDirectory ('ShadowPlayer-first-run-' + [Guid]::NewGuid().ToString('N')))
-    if (Test-Path -LiteralPath $profileRoot) { throw 'The isolated first-run profile path is not fresh.' }
-    Assert-NoReparseAncestors -Path $profileRoot
-    [void][IO.Directory]::CreateDirectory($profileRoot)
-    $localAppData = Join-Path $profileRoot 'LocalAppData'
-    $roamingAppData = Join-Path $profileRoot 'RoamingAppData'
-    $temporaryDirectory = Join-Path $profileRoot 'Temp'
-    foreach ($directory in @($localAppData,$roamingAppData,$temporaryDirectory)) {
-        [void][IO.Directory]::CreateDirectory($directory)
-    }
-    $noticeAcceptancePath = Join-Path $localAppData 'ShadowPlayer\notice-acceptance.json'
-    if (Test-Path -LiteralPath $noticeAcceptancePath) { throw 'The isolated first-run profile already contains a notice decision.' }
-
-    $startInfo = [Diagnostics.ProcessStartInfo]::new()
-    $startInfo.FileName = $ExecutablePath
-    $startInfo.WorkingDirectory = $WorkingDirectory
-    $startInfo.UseShellExecute = $false
-    $startInfo.CreateNoWindow = $false
-    $startInfo.WindowStyle = [Diagnostics.ProcessWindowStyle]::Normal
-    Set-MinimalWindowsChildEnvironment -StartInfo $startInfo -TemporaryDirectory $temporaryDirectory
-    $driveRoot = [IO.Path]::GetPathRoot($profileRoot)
-    $startInfo.Environment['USERPROFILE'] = $profileRoot
-    $startInfo.Environment['HOMEDRIVE'] = $driveRoot.TrimEnd([IO.Path]::DirectorySeparatorChar)
-    $startInfo.Environment['HOMEPATH'] = $profileRoot.Substring($driveRoot.TrimEnd([IO.Path]::DirectorySeparatorChar).Length)
-    $startInfo.Environment['HOME'] = $profileRoot
-    $startInfo.Environment['APPDATA'] = $roamingAppData
-    $startInfo.Environment['LOCALAPPDATA'] = $localAppData
-
+    $isolatedProfile = New-InstalledGuiProfile -WorkingDirectory $WorkingDirectory
+    Assert-NoFirstRunSettings -IsolatedProfile $isolatedProfile
     $process = [Diagnostics.Process]::new()
-    $process.StartInfo = $startInfo
+    $process.StartInfo = New-InstalledGuiStartInfo -ExecutablePath $ExecutablePath -IsolatedProfile $isolatedProfile
     $started = $false
     $expectedTitle = 'ShadowPlayer Snapshot v1.0.2 — Terms, privacy and data use'
     $noticeWindow = $null
     try {
         if (-not $process.Start()) { throw 'The installed GUI process did not start.' }
         $started = $true
+        [void]$process.StandardOutput.BaseStream.CopyToAsync([IO.Stream]::Null)
+        [void]$process.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
         $deadline = [Diagnostics.Stopwatch]::StartNew()
         while ($deadline.ElapsedMilliseconds -lt 60000) {
             if ($process.HasExited) {
                 $script:uiExitCode = [int]$process.ExitCode
                 throw 'The installed GUI exited before its first-run notice became visible.'
             }
-            $windows = @([ShadowPlayerFirstRunUi.NativeWindow]::GetVisibleOwnedWindows([uint32]$process.Id))
+            $windows = @(Get-FirstRunNoticeWindows -ProcessId ([uint32]$process.Id))
             $matchingWindows = @($windows | Where-Object {
                 $_.ProcessId -eq [uint32]$process.Id -and $_.Visible -and -not $_.Minimized -and
                 $_.Width -gt 0 -and $_.Height -gt 0 -and $_.Title -ceq $expectedTitle
@@ -678,7 +762,8 @@ function Test-InstalledFirstRunNotice {
             if ($matchingWindows.Count -gt 1) { throw 'The installed GUI exposed an ambiguous first-run notice window.' }
             if ($matchingWindows.Count -eq 1) {
                 $noticeWindow = $matchingWindows[0]
-                if (-not [ShadowPlayerFirstRunUi.NativeWindow]::IsResponsive($noticeWindow.Handle, 3000)) {
+                Assert-InstalledGuiImage -Process $process -ExecutablePath $ExecutablePath
+                if (-not [ShadowPlayerFirstRunUi.NativeWindow]::IsResponsive($noticeWindow.Handle, [uint32]$process.Id, 3000)) {
                     throw 'The first-run notice window did not respond to a bounded window message.'
                 }
                 break
@@ -687,27 +772,30 @@ function Test-InstalledFirstRunNotice {
         }
         if ($null -eq $noticeWindow) { throw 'The visible first-run notice window did not appear before the bounded deadline.' }
 
-        $confirmedWindow = @([ShadowPlayerFirstRunUi.NativeWindow]::GetVisibleOwnedWindows([uint32]$process.Id) | Where-Object {
+        $confirmedWindow = @(Get-FirstRunNoticeWindows -ProcessId ([uint32]$process.Id) | Where-Object {
             $_.Handle -eq $noticeWindow.Handle -and $_.ProcessId -eq [uint32]$process.Id -and $_.Visible -and
             -not $_.Minimized -and $_.Width -gt 0 -and $_.Height -gt 0 -and $_.Title -ceq $expectedTitle
         })
         if ($confirmedWindow.Count -ne 1 -or
-            -not [ShadowPlayerFirstRunUi.NativeWindow]::IsResponsive($noticeWindow.Handle, 3000)) {
+            -not [ShadowPlayerFirstRunUi.NativeWindow]::IsResponsive($noticeWindow.Handle, [uint32]$process.Id, 3000)) {
             throw 'The same visible first-run notice window could not be confirmed as responsive.'
         }
-        if (-not [ShadowPlayerFirstRunUi.NativeWindow]::CloseWithWmClose($noticeWindow.Handle, 5000)) {
+        if (-not [ShadowPlayerFirstRunUi.NativeWindow]::CloseWithWmClose($noticeWindow.Handle, [uint32]$process.Id, $expectedTitle, 5000)) {
             throw 'The first-run notice window did not accept a bounded close message.'
         }
-        if (-not $process.WaitForExit(15000)) {
+        $closeDeadline = [Diagnostics.Stopwatch]::StartNew()
+        while (-not $process.HasExited -and $closeDeadline.ElapsedMilliseconds -lt 15000) {
+            [void](Get-FirstRunNoticeWindows -ProcessId ([uint32]$process.Id))
+            [void]$process.WaitForExit(200)
+        }
+        if (-not $process.HasExited) {
             try { $process.Kill() } catch { }
             [void]$process.WaitForExit(5000)
             throw 'The installed GUI did not exit after the first-run notice close request.'
         }
         $script:uiExitCode = [int]$process.ExitCode
         if ($script:uiExitCode -ne 0) { throw 'The installed GUI did not exit normally after the first-run notice close request.' }
-        if (Test-Path -LiteralPath $noticeAcceptancePath) {
-            throw 'The first-run notice Cancel path unexpectedly persisted a notice decision.'
-        }
+        Assert-NoFirstRunSettings -IsolatedProfile $isolatedProfile
         return $script:uiExitCode
     }
     finally {
@@ -715,6 +803,108 @@ function Test-InstalledFirstRunNotice {
             try { $process.Kill(); [void]$process.WaitForExit(5000) } catch { }
         }
         $process.Dispose()
+    }
+}
+
+function Test-InstalledReturningHome {
+    param(
+        [Parameter(Mandatory = $true)][string]$ExecutablePath,
+        [Parameter(Mandatory = $true)][string]$WorkingDirectory,
+        [Parameter(Mandatory = $true)][ValidatePattern('^[0-9a-f]{64}$')][string]$ExpectedSha256
+    )
+
+    Assert-NoReparseAncestors -Path $ExecutablePath
+    if ((Get-Sha256Hex -Path $ExecutablePath) -cne $ExpectedSha256) {
+        throw 'The installed GUI no longer matches the verified payload.'
+    }
+
+    $isolatedProfile = New-InstalledGuiProfile -WorkingDirectory $WorkingDirectory
+    [void](New-Item -ItemType Directory -Path $isolatedProfile.AppState -ErrorAction Stop)
+    Assert-NoReparseAncestors -Path $isolatedProfile.AppState
+    # These records describe a synthetic returning visitor in this disposable job only.
+    $fixtures = @(
+        @{ Path = $isolatedProfile.Notice; Text = '{"version":"2026-12-16-r1"}' },
+        @{ Path = $isolatedProfile.Preferences; Text = '{"schema":"shadowplayer-app-preferences/1","storage_consent":false,"update_check_permission":false}' }
+    )
+    $encoding = [Text.UTF8Encoding]::new($false, $true)
+    foreach ($fixture in $fixtures) {
+        $bytes = $encoding.GetBytes($fixture.Text)
+        $stream = [IO.File]::Open($fixture.Path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+        try { $stream.Write($bytes, 0, $bytes.Length); $stream.Flush() }
+        finally { $stream.Dispose() }
+        Assert-NoReparseAncestors -Path $fixture.Path
+        $fixture['Sha256'] = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
+        if ((Get-Sha256Hex -Path $fixture.Path) -cne $fixture.Sha256) {
+            throw 'A synthetic returning-visitor record did not match the fixture.'
+        }
+    }
+
+    $process = [Diagnostics.Process]::new()
+    $process.StartInfo = New-InstalledGuiStartInfo -ExecutablePath $ExecutablePath -IsolatedProfile $isolatedProfile
+    $started = $false
+    try {
+        if (-not $process.Start()) { throw 'The installed returning-visitor GUI did not start.' }
+        $started = $true
+        [void]$process.StandardOutput.BaseStream.CopyToAsync([IO.Stream]::Null)
+        [void]$process.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
+        Assert-InstalledGuiImage -Process $process -ExecutablePath $ExecutablePath
+        $processId = [uint32]$process.Id
+        $previousHandle = [IntPtr]::Zero
+        $homeHandle = [IntPtr]::Zero
+        $deadline = [Diagnostics.Stopwatch]::StartNew()
+        # Confirm responsive, mapped content twice on the same native window after warm-up.
+        while ($deadline.ElapsedMilliseconds -lt 60000) {
+            if ($process.HasExited) { throw 'The installed GUI exited before the main window was verified.' }
+            $windows = @([ShadowPlayerFirstRunUi.NativeWindow]::GetVisibleOwnedWindows($processId))
+            $matchingWindows = @($windows | Where-Object { $_.Title -ceq 'ShadowPlayer' })
+            if ($matchingWindows.Count -gt 1) { throw 'The installed main window was ambiguous.' }
+            if ($windows.Count -eq 1 -and $matchingWindows.Count -eq 1 -and
+                -not $matchingWindows[0].Minimized -and $matchingWindows[0].Width -gt 0 -and $matchingWindows[0].Height -gt 0 -and
+                [ShadowPlayerFirstRunUi.NativeWindow]::HasMappedTkContent($matchingWindows[0].Handle, $processId) -and
+                [ShadowPlayerFirstRunUi.NativeWindow]::IsResponsive($matchingWindows[0].Handle, $processId, 3000)) {
+                $observedHandle = $matchingWindows[0].Handle
+                if ($observedHandle -eq $previousHandle) {
+                    $homeHandle = $observedHandle
+                    break
+                }
+                $previousHandle = $observedHandle
+            }
+            else { $previousHandle = [IntPtr]::Zero }
+            Start-Sleep -Milliseconds 250
+        }
+        if ($homeHandle -eq [IntPtr]::Zero) {
+            throw 'No responsive installed main window with mapped Tk content was verified.'
+        }
+        Assert-InstalledGuiImage -Process $process -ExecutablePath $ExecutablePath
+        $confirmedWindows = @([ShadowPlayerFirstRunUi.NativeWindow]::GetVisibleOwnedWindows($processId))
+        if ($confirmedWindows.Count -ne 1 -or $confirmedWindows[0].Handle -ne $homeHandle -or
+            $confirmedWindows[0].Title -cne 'ShadowPlayer' -or $confirmedWindows[0].Minimized -or
+            -not [ShadowPlayerFirstRunUi.NativeWindow]::HasMappedTkContent($homeHandle, $processId) -or
+            -not [ShadowPlayerFirstRunUi.NativeWindow]::CloseWithWmClose($homeHandle, $processId, 'ShadowPlayer', 5000)) {
+            throw 'The verified installed main window did not accept its close request.'
+        }
+        if (-not $process.WaitForExit(15000) -or $process.ExitCode -ne 0 -or
+            [ShadowPlayerFirstRunUi.NativeWindow]::IsOwnedWindow($homeHandle, $processId)) {
+            throw 'The installed main window did not close with normal process exit.'
+        }
+    }
+    finally {
+        if ($started -and -not $process.HasExited) {
+            try { $process.Kill(); [void]$process.WaitForExit(5000) } catch { }
+        }
+        $process.Dispose()
+    }
+
+    Assert-NoReparseAncestors -Path $isolatedProfile.AppState
+    if (@(Get-ChildItem -LiteralPath $isolatedProfile.AppState -Force).Count -ne $fixtures.Count) {
+        throw 'The installed GUI changed the synthetic profile contents.'
+    }
+    foreach ($fixture in $fixtures) {
+        Assert-NoReparseAncestors -Path $fixture.Path
+        $item = Get-Item -LiteralPath $fixture.Path -Force -ErrorAction Stop
+        if ($item.PSIsContainer -or $item.LinkType -or (Get-Sha256Hex -Path $item.FullName) -cne $fixture.Sha256) {
+            throw 'The installed GUI changed a synthetic returning-visitor record.'
+        }
     }
 }
 
@@ -1029,8 +1219,33 @@ namespace ShadowPlayerFirstRunUi {
             public int Bottom;
         }
 
+        [StructLayout(LayoutKind.Sequential)]
+        private struct POINT {
+            public int X;
+            public int Y;
+        }
+
+        [DllImport("kernel32.dll")]
+        private static extern uint GetProcessId(IntPtr process);
+        [DllImport("kernel32.dll", EntryPoint = "QueryFullProcessImageNameW",
+            CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+        private static extern bool QueryFullProcessImageName(IntPtr process, uint flags,
+            StringBuilder path, ref int length);
+
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool EnumWindows(EnumWindowsCallback callback, IntPtr lParam);
+        [DllImport("user32.dll")]
+        private static extern bool EnumChildWindows(IntPtr parent, EnumWindowsCallback callback, IntPtr lParam);
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetParent(IntPtr hWnd);
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetWindow(IntPtr hWnd, uint command);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetClassName(IntPtr hWnd, StringBuilder className, int maxCount);
+        [DllImport("user32.dll")]
+        private static extern bool GetClientRect(IntPtr hWnd, out RECT rect);
+        [DllImport("user32.dll")]
+        private static extern bool ClientToScreen(IntPtr hWnd, ref POINT point);
         [DllImport("user32.dll", SetLastError = true)]
         private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
         [DllImport("user32.dll", SetLastError = true)]
@@ -1081,16 +1296,100 @@ namespace ShadowPlayerFirstRunUi {
             return results.ToArray();
         }
 
-        public static bool IsResponsive(IntPtr hWnd, uint timeoutMilliseconds) {
+        public static string GetProcessImagePath(IntPtr process, uint expectedProcessId) {
+            if (expectedProcessId == 0 || GetProcessId(process) != expectedProcessId) return null;
+            var path = new StringBuilder(32768);
+            int length = path.Capacity;
+            return QueryFullProcessImageName(process, 0, path, ref length) && length > 0
+                ? path.ToString() : null;
+        }
+
+        public static bool IsOwnedWindow(IntPtr hWnd, uint expectedProcessId) {
+            uint actualProcessId;
+            return expectedProcessId != 0 && hWnd != IntPtr.Zero
+                && GetWindowThreadProcessId(hWnd, out actualProcessId) != 0
+                && actualProcessId == expectedProcessId;
+        }
+
+        private static bool TryGetScreenClientRect(IntPtr hWnd, out RECT rect) {
+            if (!GetClientRect(hWnd, out rect) || rect.Right <= rect.Left || rect.Bottom <= rect.Top)
+                return false;
+            var start = new POINT { X = rect.Left, Y = rect.Top };
+            var end = new POINT { X = rect.Right, Y = rect.Bottom };
+            if (!ClientToScreen(hWnd, ref start) || !ClientToScreen(hWnd, ref end)) return false;
+            rect = new RECT { Left = start.X, Top = start.Y, Right = end.X, Bottom = end.Y };
+            return rect.Right > rect.Left && rect.Bottom > rect.Top;
+        }
+
+        private static bool TryGetMappedLeafRect(IntPtr child, IntPtr root, uint processId, out RECT rect) {
+            rect = new RECT();
+            const uint GwChild = 5;
+            if (!IsOwnedWindow(child, processId) || !IsWindowVisible(child)
+                || GetWindow(child, GwChild) != IntPtr.Zero) return false;
+            var className = new StringBuilder(64);
+            if (GetClassName(child, className, className.Capacity) == 0
+                || !String.Equals(className.ToString(), "TkChild", StringComparison.Ordinal)
+                || !GetWindowRect(child, out rect)) return false;
+
+            IntPtr parent = GetParent(child);
+            for (int depth = 0; parent != IntPtr.Zero && depth < 64; depth++, parent = GetParent(parent)) {
+                RECT bounds;
+                if (!IsOwnedWindow(parent, processId) || !TryGetScreenClientRect(parent, out bounds))
+                    return false;
+                rect.Left = Math.Max(rect.Left, bounds.Left);
+                rect.Top = Math.Max(rect.Top, bounds.Top);
+                rect.Right = Math.Min(rect.Right, bounds.Right);
+                rect.Bottom = Math.Min(rect.Bottom, bounds.Bottom);
+                if (rect.Right - rect.Left < 16 || rect.Bottom - rect.Top < 12) return false;
+                if (parent == root)
+                    return rect.Left > bounds.Left || rect.Top > bounds.Top
+                        || rect.Right < bounds.Right || rect.Bottom < bounds.Bottom;
+            }
+            return false;
+        }
+
+        public static bool HasMappedTkContent(IntPtr root, uint processId) {
+            if (!IsOwnedWindow(root, processId) || !IsWindowVisible(root) || IsIconic(root)) return false;
+            var leaves = new List<RECT>();
+            int inspected = 0;
+            bool found = false;
+            EnumWindowsCallback callback = delegate(IntPtr child, IntPtr ignored) {
+                if (++inspected > 4096) return false;
+                RECT rect;
+                if (!TryGetMappedLeafRect(child, root, processId, out rect)) return true;
+                // Distinct, non-overlapping mapped leaves show content beyond the top-level frame.
+                foreach (RECT other in leaves) {
+                    if (rect.Right <= other.Left || other.Right <= rect.Left
+                        || rect.Bottom <= other.Top || other.Bottom <= rect.Top) {
+                        found = true;
+                        return false;
+                    }
+                }
+                leaves.Add(rect);
+                return true;
+            };
+            EnumChildWindows(root, callback, IntPtr.Zero);
+            GC.KeepAlive(callback);
+            return found && IsOwnedWindow(root, processId) && IsWindowVisible(root) && !IsIconic(root);
+        }
+
+        private static bool SendOwnedMessage(IntPtr hWnd, uint processId, uint message, uint timeoutMilliseconds) {
+            if (!IsOwnedWindow(hWnd, processId) || !IsWindowVisible(hWnd) || IsIconic(hWnd)) return false;
             UIntPtr result;
-            return SendMessageTimeout(hWnd, WmNull, UIntPtr.Zero, IntPtr.Zero,
+            return SendMessageTimeout(hWnd, message, UIntPtr.Zero, IntPtr.Zero,
                 SmtoAbortIfHung, timeoutMilliseconds, out result) != IntPtr.Zero;
         }
 
-        public static bool CloseWithWmClose(IntPtr hWnd, uint timeoutMilliseconds) {
-            UIntPtr result;
-            return SendMessageTimeout(hWnd, WmClose, UIntPtr.Zero, IntPtr.Zero,
-                SmtoAbortIfHung, timeoutMilliseconds, out result) != IntPtr.Zero;
+        public static bool IsResponsive(IntPtr hWnd, uint processId, uint timeoutMilliseconds) {
+            return SendOwnedMessage(hWnd, processId, WmNull, timeoutMilliseconds);
+        }
+
+        public static bool CloseWithWmClose(IntPtr hWnd, uint processId, string expectedTitle, uint timeoutMilliseconds) {
+            if (!IsOwnedWindow(hWnd, processId)) return false;
+            var title = new StringBuilder(512);
+            if (GetWindowText(hWnd, title, title.Capacity) == 0
+                || !String.Equals(title.ToString(), expectedTitle, StringComparison.Ordinal)) return false;
+            return SendOwnedMessage(hWnd, processId, WmClose, timeoutMilliseconds);
         }
     }
 }
@@ -1764,6 +2063,15 @@ try {
     $uiExitCode = Test-InstalledFirstRunNotice -ExecutablePath $guiPath -WorkingDirectory $runnerTemp
     $currentStep = 'synthetic learning snapshot after first-run UI check'
     Assert-SyntheticLearningSnapshotPreserved -Records $snapshotFiles
+
+    if ($Scenario -ceq 'fresh') {
+        $currentStep = 'installed returning-visitor main window check'
+        $installedGuiPayload = @($payloadMap | Where-Object { $_.Path -ceq 'ShadowPlayer.exe' })
+        if ($installedGuiPayload.Count -ne 1) { throw 'The verified MSI did not identify exactly one main executable.' }
+        Test-InstalledReturningHome -ExecutablePath $guiPath -WorkingDirectory $runnerTemp -ExpectedSha256 $installedGuiPayload[0].Sha256
+        $currentStep = 'synthetic learning snapshot after returning-visitor UI check'
+        Assert-SyntheticLearningSnapshotPreserved -Records $snapshotFiles
+    }
 }
 catch {
     $failureStage = $currentStep
@@ -1842,6 +2150,7 @@ if ($null -ne $cleanupFailure) {
 }
 Write-Output 'SHADOWPLAYER_SNAPSHOT_FILES_PRESERVED'
 Write-Output 'SHADOWPLAYER_HOSTED_FIRST_RUN_UI_CANCEL_PASS'
+if ($Scenario -ceq 'fresh') { Write-Output 'WINDOWS_INSTALLED_HOME_OK' }
 Write-Output 'SHADOWPLAYER_PRACTICE_STEP_OK'
 if ($Kind -eq 'exe') {
     Write-Output ("SHADOWPLAYER_HOSTED_SETUP_SOURCE_{0}_PASS" -f $expectedSetupSource)

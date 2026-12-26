@@ -16,7 +16,9 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
+from types import FrameType, ModuleType, TracebackType
 
 
 _OUTPUT = "HEADLESS-1"
@@ -35,6 +37,57 @@ _PAGE_IDS = ("home", "monitor", "teach", "imitate", "ai_assist", "learning_data"
 
 class _Failure(Exception):
     pass
+
+
+class _TkPhase(Enum):
+    INIT = "INIT"
+    MAP = "MAP"
+    RAISE = "RAISE"
+    NAV = "NAV"
+    TAB = "TAB"
+    SETTINGS = "SETTINGS"
+    VERIFY = "VERIFY"
+    CLOSE = "CLOSE"
+
+
+# OpenAI-Codex_SourceCode04: hold only the first fixed diagnostic, never its traceback.
+class _TkCallbackErrors:
+    def __init__(self):
+        self.phase = _TkPhase.INIT
+        self._code = None
+        self._exiting = False
+
+    def _phase_name(self):
+        return self.phase.value if isinstance(self.phase, _TkPhase) else "INIT"
+
+    def record(self, _kind, error, trace):
+        if self._code is None:
+            module, line = _tk_callback_origin(trace)
+            self._code = f"TKCB_{self._phase_name()}_{module}_{_unexpected_probe_category(error)}_L{line}"
+
+    def stop(self, signum, frame):
+        """Exit the disposable probe before a Tk callback can swallow the deadline."""
+        if self._exiting:
+            return
+        self._exiting = True
+        code = self._code
+        if code is None:
+            if signum == signal.SIGALRM:
+                if isinstance(frame, FrameType):
+                    module, line = _known_frame_origin(_interrupted_frames(frame))
+                    code = f"PROBE_TIMEOUT_{self._phase_name()}_{module}_L{line}"
+                else:
+                    code = "PROBE_TIMEOUT"
+            else:
+                code = "PROBE_CANCELLED"
+        try:
+            os.write(2, f"LINUX_XWAYLAND_UI_FAILED code={code}\n".encode("ascii"))
+        finally:
+            os._exit(1)
+
+    def check(self):
+        if self._code is not None:
+            raise _Failure(self._code)
 
 
 def _require(condition, code):
@@ -409,7 +462,7 @@ def _tab_into_page(root, content, page, tab_traversal, pump):
     return entry
 
 
-def _exercise_pages(root, shell, labels, content, events, pump):
+def _exercise_pages(root, shell, labels, content, events, pump, callbacks):
     from tkinter import ttk
     from shadowplayer_worker.app.desktop_shell import shell_text
     from verify_shell_common import _tab_traversal, button
@@ -425,6 +478,7 @@ def _exercise_pages(root, shell, labels, content, events, pump):
         except AssertionError:
             raise _Failure("CONTROL_CAPTION") from None
 
+    callbacks.phase = _TkPhase.NAV
     if not nav["home"].winfo_viewable():
         control(root, "Expand navigation").invoke()
         pump()
@@ -434,6 +488,7 @@ def _exercise_pages(root, shell, labels, content, events, pump):
     def reach(widget):
         _require(widget.winfo_viewable() and not widget.instate(("disabled",)), "CONTROL_NOT_AVAILABLE")
         if root.focus_get() is not widget:
+            callbacks.phase = _TkPhase.TAB
             try:
                 _tab_traversal(root, stop_at=widget)
             except AssertionError:
@@ -444,24 +499,32 @@ def _exercise_pages(root, shell, labels, content, events, pump):
 
     events.clear()
     for index, (page, label) in enumerate(labels.items(), start=1):
+        callbacks.phase = _TkPhase.NAV
         widget = control(nav["home"].master, label, direct=True)
         _require(widget is nav[page], "PAGE_CONTROL_IDENTITY")
         reach(widget)
+        callbacks.phase = _TkPhase.NAV
         widget.invoke()
         pump()
+        callbacks.phase = _TkPhase.VERIFY
         expected_events = list(_PAGE_IDS[:index])
         _check_page_state(root, shell, content, page, widget, events, expected_events)
         _check_page_content_bounds(root, content[page])
+        callbacks.phase = _TkPhase.TAB
         entry = _tab_into_page(root, content, page, _tab_traversal, pump)
+        callbacks.phase = _TkPhase.VERIFY
         _check_page_state(root, shell, content, page, entry, events, expected_events)
 
+    callbacks.phase = _TkPhase.SETTINGS
     reach(settings)
+    callbacks.phase = _TkPhase.SETTINGS
     settings.invoke()
     pump()
+    callbacks.phase = _TkPhase.VERIFY
     _check_page_state(root, shell, content, _PAGE_IDS[-1], settings, events, [*_PAGE_IDS, "settings"])
 
 
-def _run(sway_socket):
+def _run(sway_socket, callbacks):
     _only_output(sway_socket)
     _require(not _views(sway_socket), "SWAY_NOT_EMPTY")
     _set_output(sway_socket, "output HEADLESS-1 mode --custom 1920x1080")
@@ -474,13 +537,13 @@ def _run(sway_socket):
 
     _require(tuple(APP_PAGE_LABELS) == _PAGE_IDS, "PAGE_LABEL_CONTRACT")
     title = "ShadowPlayer hosted XWayland " + secrets.token_hex(8)
-    errors = []
     try:
         root = tk.Tk(className=_WINDOW_CLASS)
     except tk.TclError:
         raise _Failure("TK_DISPLAY_UNAVAILABLE") from None
     connection = None
     try:
+        root.report_callback_exception = callbacks.record
         root.withdraw()
         _require(root.winfo_class() == _WINDOW_CLASS, "XWAYLAND_VIEW_TK_CLASS")
         root.title(title)
@@ -505,11 +568,10 @@ def _run(sway_socket):
             return owned_xid, _read_client_geometry(connection, root, inner, wrapper)
 
         root.geometry("1024x640")
-        root.report_callback_exception = lambda *_args: errors.append(True)
 
         def pump():
             root.update()
-            _require(not errors, "TK_CALLBACK_FAILED")
+            callbacks.check()
 
         display_language.select("en-US")
         desktop_theme.apply_desktop_theme(root, locale="en-US")
@@ -527,8 +589,10 @@ def _run(sway_socket):
             on_settings=lambda: events.append("settings"), on_profile=forbidden_profile,
         )
         content = _add_page_content(shell, APP_PAGE_LABELS)
+        callbacks.check()
         mapped = False
         for request, scale, logical in _CASES:
+            callbacks.phase = _TkPhase.MAP
             _set_output(sway_socket, f"output HEADLESS-1 scale {request}")
 
             def output_ready():
@@ -556,21 +620,59 @@ def _run(sway_socket):
                 return output_matches and pending is None and root.winfo_viewable()
 
             _await(view_ready, lambda: failure_code, pump=pump)
+            callbacks.phase = _TkPhase.RAISE
             shell.raise_page("home")
             pump()
-            _exercise_pages(root, shell, APP_PAGE_LABELS, content, events, pump)
+            _exercise_pages(root, shell, APP_PAGE_LABELS, content, events, pump, callbacks)
+            callbacks.phase = _TkPhase.VERIFY
             _require(output_ready() and root.winfo_viewable(), "OUTPUT_OR_FOCUS_CHANGED")
             _verify_owned_view(sway_socket, read_owned_client, title, logical, expected_xid=owned_xid)
     finally:
+        callbacks.phase = _TkPhase.CLOSE
         try:
-            root.destroy()
+            try:
+                root.destroy()
+            finally:
+                if connection is not None:
+                    connection.close()
         finally:
-            if connection is not None:
-                connection.close()
+            # A later focus, geometry or teardown failure must not hide a callback.
+            callbacks.check()
 
 
-def _end_signal(signum, _frame):
-    raise _Failure("PROBE_TIMEOUT" if signum == signal.SIGALRM else "PROBE_CANCELLED")
+def _known_frame_origin(frames):
+    """Use the innermost recognized frame, without reporting unknown sources."""
+    owners = [(globals(), "PROBE")]
+    for name, category in (
+        ("shadowplayer_worker.app.desktop_shell", "SHELL"),
+        ("shadowplayer_worker.app.navigation_icons", "ICONS"),
+        ("shadowplayer_worker.app.desktop_theme", "THEME"),
+        ("verify_shell_common", "COMMON"),
+        ("tkinter", "TK"), ("tkinter.ttk", "TK"), ("tkinter.font", "TK"),
+    ):
+        module = sys.modules.get(name)
+        if isinstance(module, ModuleType):
+            owners.append((vars(module), category))
+
+    for frame, line in frames:
+        for namespace, category in owners:
+            if frame.f_globals is namespace:
+                return category, line if type(line) is int and 1 <= line <= 9999 else 0
+    return "OTHER", 0
+
+
+def _tk_callback_origin(trace):
+    frames = []
+    while isinstance(trace, TracebackType):
+        frames.append((trace.tb_frame, trace.tb_lineno))
+        trace = trace.tb_next
+    return _known_frame_origin(reversed(frames))
+
+
+def _interrupted_frames(frame):
+    while isinstance(frame, FrameType):
+        yield frame, frame.f_lineno
+        frame = frame.f_back
 
 
 def _unexpected_probe_category(error):
@@ -611,13 +713,18 @@ def main():
     try:
         _require(len(sys.argv) == 1, "UNEXPECTED_ARGUMENT")
         sway_socket = _check_host()
-        signal.signal(signal.SIGALRM, _end_signal)
-        signal.signal(signal.SIGTERM, _end_signal)
-        signal.alarm(_TOTAL_SECONDS)
+        callbacks = _TkCallbackErrors()
+        previous_alarm = signal.signal(signal.SIGALRM, callbacks.stop)
         try:
-            _run(sway_socket)
+            previous_term = signal.signal(signal.SIGTERM, callbacks.stop)
+            try:
+                signal.alarm(_TOTAL_SECONDS)
+                _run(sway_socket, callbacks)
+            finally:
+                signal.alarm(0)
+                signal.signal(signal.SIGTERM, previous_term)
         finally:
-            signal.alarm(0)
+            signal.signal(signal.SIGALRM, previous_alarm)
     except _Failure as error:
         print(f"LINUX_XWAYLAND_UI_FAILED code={error}", file=sys.stderr)
         return 1

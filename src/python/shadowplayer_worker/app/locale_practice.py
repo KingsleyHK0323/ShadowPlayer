@@ -857,6 +857,25 @@ MESSAGES: dict[str, tuple[str, str, str, str]] = {
         "已紀錄的遊戲控制器來源策略",
         "已记录的游戏控制器来源策略",
     ),
+    # OpenAI-Codex_SourceCode01: distinguish empty, incomplete and ready PlayStyle guidance.
+    "PlayStyle has no examples. Open Teach and choose Start Teach to record a round with varied actions, or load a learning ZIP.": (
+        "PlayStyle has no examples. Open Teach and choose Start Teach to record a round with varied actions, or load a learning ZIP.",
+        "PlayStyle 尚無示例。請前往示範教學，選擇「開始示範教學」並記錄包含不同動作的回合，或載入學習 ZIP。",
+        "PlayStyle 尚無示例。請前往示範教學，選擇「開始示範教學」並記錄包含不同動作的回合，或載入學習 ZIP。",
+        "PlayStyle 尚无示例。请前往示范教学，选择“开始示范教学”并录制包含不同动作的一轮，或加载学习 ZIP。",
+    ),
+    "PlayStyle is not ready. To keep the current examples, open Teach and choose Start supplementary Teach… to record varied actions. Then choose Review pending round… and confirm the append.": (
+        "PlayStyle is not ready. To keep the current examples, open Teach and choose Start supplementary Teach… to record varied actions. Then choose Review pending round… and confirm the append.",
+        "PlayStyle 尚未就緒。若要保留目前示例，請前往示範教學，選擇「開始補充示範教學…」以記錄不同動作。接着選擇「覆核待處理回合…」，然後確認新增。",
+        "PlayStyle 尚未就緒。若要保留目前示例，請前往示範教學，選擇「開始補充示範教學…」以記錄不同動作。接著選擇「覆核待處理回合…」，然後確認新增。",
+        "PlayStyle 尚未就绪。若要保留现有示例，请前往示范教学，选择“开始补充示范教学…”以记录不同动作。然后选择“复核待处理回合…”，并确认追加。",
+    ),
+    "PlayStyle is ready. Choose Start Imitate to begin an in-app round.": (
+        "PlayStyle is ready. Choose Start Imitate to begin an in-app round.",
+        "PlayStyle 已就緒。請選擇「開始模仿」以開始 App 內的回合。",
+        "PlayStyle 已就緒。請選擇「開始模仿」以開始 App 內的回合。",
+        "PlayStyle 已就绪。请选择“开始模仿”以开始 App 内的一轮。",
+    ),
     "PlayStyle nearest-neighbor": (
         "PlayStyle nearest-neighbour",
         "PlayStyle 最近鄰策略",

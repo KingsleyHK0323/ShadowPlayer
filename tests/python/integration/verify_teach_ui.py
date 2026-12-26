@@ -1351,7 +1351,32 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False) -> int | None:
         return tuple((iid, tuple(table.item(iid, "values"))) for iid in table.get_children(""))
 
     def _export_learning_zip(root):
+        # OpenAI-Codex_SourceCode01: start from the other saved Learning data tab.
+        from verify_shell_common import _caption_matches, displayed_text
+
         _require_active_navigation(root, "Teach", "EXPORT", "TEACH_PAGE")
+        _button(root, "Learning data", "EXPORT", "LEARNING_NAV_SEED").invoke()
+        root.update_idletasks()
+        learning_page = _page(root, "Learning data", "EXPORT")
+        notebook_tabs = []
+        for widget in _widgets(learning_page):
+            if widget.winfo_class() != "TNotebook" or widget.winfo_toplevel() is not root:
+                continue
+            tabs = tuple(widget.tabs())
+            labels = tuple(widget.tab(tab, "text") for tab in tabs)
+            if (len(tabs) == 2 and _caption_matches(labels[0], "Learning data workspace")
+                    and _caption_matches(labels[1], "Visual teaching projects")):
+                notebook_tabs.append((widget, *tabs))
+        _check(len(notebook_tabs) == 1, "EXPORT", "LEARNING_PAGE_TABS_NOT_UNIQUE")
+        notebook, workspace_tab, visual_tab = notebook_tabs[0]
+        notebook.select(visual_tab)
+        root.update_idletasks()
+        _check(notebook.select() == visual_tab, "EXPORT", "VISUAL_TEACHING_TAB_NOT_SELECTED")
+        _button(root, "Teach", "EXPORT", "TEACH_NAV_RETURN").invoke()
+        root.update_idletasks()
+        _require_active_navigation(root, "Teach", "EXPORT", "TEACH_PAGE")
+        _check(notebook.select() == visual_tab, "EXPORT", "VISUAL_TEACHING_TAB_NOT_RETAINED")
+
         open_button = _page_button(
             root, "Teach · Signal Catch", "Open Learning data",
             "EXPORT", "OPEN_LEARNING_DATA",
@@ -1360,7 +1385,7 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False) -> int | None:
         root.update_idletasks()
         _require_active_navigation(root, "Learning data", "EXPORT", "LEARNING_DATA_PAGE")
         learning_page = _page(root, "Learning data", "EXPORT")
-        from verify_shell_common import _caption_matches, displayed_text
+        _check(notebook.select() == workspace_tab, "EXPORT", "LEARNING_WORKSPACE_TAB_NOT_SELECTED")
 
         for label, expected in (
             ("Learning data", True), ("Model (included in learning ZIP)", True),

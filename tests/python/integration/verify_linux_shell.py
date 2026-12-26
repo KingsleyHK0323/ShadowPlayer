@@ -65,6 +65,7 @@ class _CallbackPhase(Enum):
     TEACH = "TEACH"
     IMITATE = "IMITATE"
     AI_ASSIST = "AI_ASSIST"
+    AI_REQUEST_REVIEW = "AI_REQUEST_REVIEW"
     LEARNING_DATA = "LEARNING_DATA"
     HOME_RETURN = "HOME_RETURN"
     SHUTDOWN = "SHUTDOWN"
@@ -485,8 +486,9 @@ def _check_linux_update_choices(root, reveal):
 def _run_ui(source_root: Path, runner_temp: Path, sandbox_root: Path) -> None:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from verify_shell_common import (
-        SELECTED_STYLE, check_home_steps, check_shell_layout, check_update_refusal, declined_update_checks,
-        displayed_text, navigation as shell_navigation, open_navigation, reveal,
+        SELECTED_STYLE, ShellCheckFailure, check_ai_request_review, check_home_steps,
+        check_shell_layout, check_update_refusal, declined_update_checks, displayed_text,
+        navigation as shell_navigation, open_navigation, reveal,
     )
 
     _install_private_environment(sandbox_root, runner_temp)
@@ -496,6 +498,9 @@ def _run_ui(source_root: Path, runner_temp: Path, sandbox_root: Path) -> None:
     from shadowplayer_worker.practice import visual_play
     from shadowplayer_worker.privacy import privacy_notice
     from shadowplayer_worker.providers import ai_assist, ollama_local
+
+    # OpenAI-Codex_SourceCode03: the synthetic review uses only the real preparer.
+    review_client_type = ai_assist.MultimodalClient
 
     state = {
         "root": None,
@@ -839,6 +844,13 @@ def _run_ui(source_root: Path, runner_temp: Path, sandbox_root: Path) -> None:
                     ),
                         "AI_SCOPE", "NO_SCOPE_STATE_NOT_VISIBLE",
                     )
+                    state["callback_phase"] = _CallbackPhase.AI_REQUEST_REVIEW
+                    try:
+                        check_ai_request_review(root, review_client_type)
+                    except ShellCheckFailure as error:
+                        raise _CheckFailure(
+                            error.stage, error.code, _last_traceback_line(error.__traceback__),
+                        ) from None
 
                 if label == "Teach":
                     teach_page = _page_from_title(root, "Teach")
@@ -1054,20 +1066,45 @@ def _run_ui(source_root: Path, runner_temp: Path, sandbox_root: Path) -> None:
             window.bind("<Destroy>", lambda event: destroyed.append(window)
                         if event.widget is window else None, add="+")
 
+        # Match the Windows verifier's ordered visible labels without using the app's translator.
+        language_choices = (
+            ("en-GB", "English (UK)"),
+            ("en-US", "English (US)"),
+            ("zh-HK", "繁體中文（香港）"),
+            ("zh-TW", "繁體中文（台灣）"),
+            ("zh-CN", "简体中文"),
+        )
+        english = (
+            "Display language",
+            "Storage is unavailable. Your choice and display language apply only to this session.",
+            "Remember this decision on this device",
+            "I have read and agree to the linked terms and privacy notice",
+            "Terms of use", "Privacy", "Continue", "Cancel",
+        )
+        expected_controls = {
+            "en-GB": english,
+            "en-US": english,
+            "zh-HK": (
+                "顯示語言", "儲存功能無法使用。你的選擇和顯示語言只適用於本次工作階段。",
+                "在此裝置記住此決定", "我已閱讀並同意連結中的條款及私隱告知",
+                "使用條款", "私隱", "繼續", "取消",
+            ),
+            "zh-TW": (
+                "顯示語言", "儲存功能無法使用。你的選擇和顯示語言只適用於本次工作階段。",
+                "在此裝置記住此決定", "我已閱讀並同意連結中的條款及隱私告知",
+                "使用條款", "隱私", "繼續", "取消",
+            ),
+            "zh-CN": (
+                "显示语言", "存储功能无法使用。你的选择和显示语言仅适用于本次会话。",
+                "在此设备记住此决定", "我已阅读并同意链接中的条款和隐私告知",
+                "使用条款", "隐私", "继续", "取消",
+            ),
+        }
+
         def check_notice_controls(window, language_code):
-            # Keep the disclosure checks independent of the translation implementation.
-            if language_code == "en-US":
-                disclosure = "Storage is unavailable. Your choice and display language apply only to this session."
-                remember_label = "Remember this decision on this device"
-                consent_label = "I have read and agree to the linked terms and privacy notice"
-                continue_label, cancel_label = "Continue", "Cancel"
-                separator = " "
-            else:
-                disclosure = "儲存功能無法使用。你的選擇和顯示語言只適用於本次工作階段。"
-                remember_label = "在此裝置記住此決定"
-                consent_label = "我已閱讀並同意連結中的條款及私隱告知"
-                continue_label, cancel_label = "繼續", "取消"
-                separator = ""
+            (language_label, disclosure, remember_label, consent_label,
+             terms_label, privacy_label, continue_label, cancel_label) = expected_controls[language_code]
+            separator = " " if language_code.startswith("en-") else ""
 
             def find_control(widget_class, label, failure):
                 matches = [
@@ -1080,13 +1117,22 @@ def _run_ui(source_root: Path, runner_temp: Path, sandbox_root: Path) -> None:
                 _require(matches[0].winfo_viewable() == 1, stage, failure)
                 return matches[0]
 
+            find_control("TLabel", language_label, "DISPLAY_LANGUAGE_LABEL_MISSING")
             find_control("TLabel", disclosure, "STORAGE_DISCLOSURE_MISSING")
+            terms = find_control("TButton", terms_label, "TERMS_LINK_NOT_VISIBLE")
+            privacy = find_control("TButton", privacy_label, "PRIVACY_LINK_NOT_VISIBLE")
+            _require(terms is not privacy and terms.instate(("!disabled",))
+                     and privacy.instate(("!disabled",)), stage, "LEGAL_LINKS_NOT_SEPARATE")
             remember = find_control("TCheckbutton", remember_label, "REMEMBER_NOT_VISIBLE")
             consent = find_control("TCheckbutton", consent_label, "SESSION_CONSENT_NOT_VISIBLE")
             proceed = find_control("TButton", continue_label, "CONTINUE_NOT_VISIBLE")
             cancel = find_control("TButton", cancel_label, "CANCEL_NOT_VISIBLE")
             _require(remember.instate(("disabled", "!selected")), stage, "REMEMBER_NOT_DISABLED")
             _require(consent.instate(("!disabled", "!selected")), stage, "SESSION_CONSENT_NOT_AVAILABLE")
+            variables = tuple(str(control.cget("variable")) for control in (consent, remember))
+            _require(all(variables) and len(set(variables)) == 2
+                     and not any(window.tk.getboolean(window.getvar(name)) for name in variables),
+                     stage, "CONSENT_AND_STORAGE_NOT_SEPARATE")
             _require(proceed.instate(("disabled",)), stage, "CONTINUE_WITHOUT_CONSENT")
             _require(cancel.instate(("!disabled",)), stage, "CANCEL_NOT_AVAILABLE")
             return cancel
@@ -1105,17 +1151,24 @@ def _run_ui(source_root: Path, runner_temp: Path, sandbox_root: Path) -> None:
             combo = combos[0]
             _require(display_language.current() == "en-US", stage, "INITIAL_LANGUAGE_CHANGED")
             check_notice_controls(window, "en-US")
-            reveal(window, combo)
-            name = "繁體中文（香港）"
-            choices = tuple(combo.cget("values"))
-            _require(choices.count(name) == 1, stage, "HONG_KONG_LANGUAGE_MISSING")
-            combo.current(choices.index(name))
-            combo.event_generate("<<ComboboxSelected>>")
-            window.update_idletasks()
-            _require(not callback_failures, stage, "NOTICE_LANGUAGE_CALLBACK_FAILED")
-            _require(display_language.current() == "zh-HK", stage, "LANGUAGE_NOT_APPLIED")
-            cancel = check_notice_controls(window, "zh-HK")
-            cancel.invoke()
+            expected_names = tuple(name for _, name in language_choices)
+            _require(tuple(combo.tk.splitlist(combo.cget("values"))) == expected_names,
+                     stage, "NOTICE_LANGUAGE_LABELS_ORDER")
+            _require(combo.instate(("readonly", "!disabled")), stage, "NOTICE_LANGUAGE_NOT_AVAILABLE")
+
+            def select_language(code, name):
+                reveal(window, combo)
+                combo.current(expected_names.index(name))
+                combo.event_generate("<<ComboboxSelected>>")
+                window.update_idletasks()
+                _require(not callback_failures, stage, "NOTICE_LANGUAGE_CALLBACK_FAILED")
+                _require(display_language.current() == code and combo.get() == name,
+                         stage, "LANGUAGE_NOT_APPLIED")
+                return check_notice_controls(window, code)
+
+            for code, name in language_choices:
+                select_language(code, name)
+            select_language("zh-HK", "繁體中文（香港）").invoke()
 
         def report_notice_exception(_window, _exc_type, _exc_value, trace):
             callback_failures.append(_last_traceback_line(trace))

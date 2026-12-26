@@ -4,8 +4,9 @@ Run with:
     python -B tests/python/integration/verify_linux_install.py --executable /absolute/path/ShadowPlayer
 
 This check uses only a fresh synthetic HOME, the bundle's two executables, and
-their own X11 windows. It does not inspect screen pixels, send global input, or
-use a game, network service, or user learning files.
+their own X11 windows. Startup uses separate first-run and returning-user test
+profiles. It does not inspect screen pixels, send global input, or use a game,
+network service, or user learning files.
 """
 
 from __future__ import annotations
@@ -38,7 +39,15 @@ EXPECTED_NOTICE_TITLE_PARTS = (
     "ShadowPlayer Snapshot v1.0.2",
     "Terms, privacy and data use",
 )
+EXPECTED_NOTICE_TITLE = " — ".join(EXPECTED_NOTICE_TITLE_PARTS)
+EXPECTED_HOME_TITLE = "ShadowPlayer"
 PRACTICE_WINDOW_TITLE = "ShadowPlayer Practice"
+APP_WINDOW_CLASSES = frozenset(("Shadowplayer", "ShadowPlayer"))
+PREFERENCE_SCHEMA = "shadowplayer-app-preferences/1"
+PROFILE_FILENAMES = ("notice-acceptance.json", "app-preferences.json")
+MAX_APP_CLIENTS = 64
+MAX_HOME_NODES = 512
+MAX_HOME_DEPTH = 24
 PROTOCOL_VERSION = 1
 SESSION_ID = "0123456789abcdef0123456789abcdef"
 MAX_CAPTURE_BYTES = 4096
@@ -227,7 +236,7 @@ def _preflight(executable_arg: str) -> tuple[Path, Path, Path, str, str, dict[st
     _require(_is_within(home, runner_temp) and home != runner_temp, "isolated_home")
 
     display_name = environment.get("DISPLAY", "")
-    _require(bool(display_name), "x11_display")
+    _require(re.fullmatch(r":[0-9]{1,5}(?:\.0)?", display_name) is not None, "x11_display")
     xauthority_text = environment.get("XAUTHORITY", "")
     _require(bool(xauthority_text), "xauthority_missing")
     xauthority = Path(xauthority_text)
@@ -315,6 +324,129 @@ def _preflight(executable_arg: str) -> tuple[Path, Path, Path, str, str, dict[st
         "PYTHONDONTWRITEBYTECODE": "1",
     }
     return executable, practice, child_home, commit, display_name, child_environment
+
+
+# OpenAI-Codex_SourceCode05
+def _profile_settings(environment: dict[str, str]) -> Path:
+    config_home = Path(environment["XDG_CONFIG_HOME"])
+    home = Path(environment["HOME"])
+    _require(_is_real_path(home) and config_home.parent == home, "profile_config_path")
+    state = config_home / "ShadowPlayer"
+    for directory in (config_home, state):
+        try:
+            details = directory.lstat()
+        except FileNotFoundError:
+            continue
+        _require(stat.S_ISDIR(details.st_mode) and details.st_uid == os.getuid()
+                 and stat.S_IMODE(details.st_mode) & 0o077 == 0, "profile_config_path")
+    return state
+
+
+def _require_no_first_run_settings(environment: dict[str, str]) -> None:
+    state = _profile_settings(environment)
+    for filename in PROFILE_FILENAMES:
+        try:
+            (state / filename).lstat()
+        except FileNotFoundError:
+            continue
+        raise AcceptanceFailure("first_run_settings_written")
+
+
+def _private_profile_directory(path: Path) -> bool:
+    if not _is_real_path(path):
+        return False
+    details = path.lstat()
+    return (stat.S_ISDIR(details.st_mode) and details.st_uid == os.getuid()
+            and stat.S_IMODE(details.st_mode) == 0o700)
+
+
+def _profile_file_identity(details) -> tuple:
+    _require(stat.S_ISREG(details.st_mode) and details.st_nlink == 1
+             and details.st_uid == os.getuid() and stat.S_IMODE(details.st_mode) == 0o600,
+             "returning_settings_identity")
+    return (details.st_dev, details.st_ino, details.st_size,
+            details.st_mtime_ns, details.st_ctime_ns)
+
+
+def _profile_file_signature(path: Path) -> tuple:
+    _require(_is_real_path(path), "returning_settings_identity")
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(path, flags), "rb") as stream:
+        identity = _profile_file_identity(os.fstat(stream.fileno()))
+        payload = stream.read(257)
+        _require(0 < len(payload) <= 256 and identity[2] == len(payload),
+                 "returning_settings_identity")
+        _require(_profile_file_identity(os.fstat(stream.fileno())) == identity
+                 and _profile_file_identity(path.lstat()) == identity,
+                 "returning_settings_identity")
+    return (*identity, hashlib.sha256(payload).digest())
+
+
+def _returning_settings_snapshot(settings: Path, filenames: tuple[str, ...]) -> tuple:
+    _require(_private_profile_directory(settings), "returning_settings_identity")
+    with os.scandir(settings) as files:
+        actual = tuple(entry.name for _, entry in zip(range(len(filenames) + 1), files))
+    _require(len(actual) == len(filenames) and set(actual) == set(filenames),
+             "returning_settings_identity")
+    return tuple(_profile_file_signature(settings / name) for name in filenames)
+
+
+def _seed_returning_settings(settings: Path, documents: dict[str, dict]) -> tuple:
+    _require(tuple(documents) == PROFILE_FILENAMES, "returning_settings_contract")
+    _require(_private_profile_directory(settings), "returning_settings_identity")
+    with os.scandir(settings) as files:
+        _require(next(files, None) is None, "returning_settings_not_empty")
+    for filename, document in documents.items():
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+        with os.fdopen(os.open(settings / filename, flags, 0o600), "wb") as stream:
+            stream.write(json.dumps(document, ensure_ascii=True, separators=(",", ":")).encode("ascii"))
+    return _returning_settings_snapshot(settings, tuple(documents))
+
+
+def _new_returning_profile(runner_temp: Path, environment: dict[str, str]) -> tuple:
+    from shadowplayer_worker.app.desktop_shell import load_update_permission
+    from shadowplayer_worker.privacy.linux_storage import require_local_path
+    from shadowplayer_worker.privacy.privacy_notice import NOTICE_VERSION, notice_is_current
+
+    original_home = Path(environment["HOME"])
+    _require(_is_real_path(runner_temp) and original_home.parent == runner_temp
+             and _private_profile_directory(original_home), "returning_profile_parent")
+    try:
+        require_local_path(runner_temp)
+        home = Path(tempfile.mkdtemp(prefix="shadowplayer-linux-returning-qa-", dir=runner_temp))
+        _require(home.parent == runner_temp and home != original_home
+                 and home.name.startswith("shadowplayer-linux-returning-qa-")
+                 and _private_profile_directory(home),
+                 "returning_profile_path")
+        with os.scandir(home) as entries:
+            _require(next(entries, None) is None, "returning_profile_path")
+        child_environment = dict(environment, HOME=str(home))
+        for key, name in (
+            ("XDG_CONFIG_HOME", "config"), ("XDG_CACHE_HOME", "cache"),
+            ("XDG_DATA_HOME", "data"), ("XDG_STATE_HOME", "state"),
+            ("XDG_RUNTIME_DIR", "runtime"), ("TMPDIR", "tmp"),
+        ):
+            directory = home / name
+            directory.mkdir(mode=0o700)
+            _require(_private_profile_directory(directory), "returning_profile_path")
+            child_environment[key] = str(directory)
+        settings = _profile_settings(child_environment)
+        settings.mkdir(mode=0o700)
+        require_local_path(settings)
+        documents = {
+            "notice-acceptance.json": {"version": NOTICE_VERSION},
+            "app-preferences.json": {
+                "schema": PREFERENCE_SCHEMA, "storage_consent": False, "update_check_permission": False,
+            },
+        }
+        initial = _seed_returning_settings(settings, documents)
+        _require(notice_is_current(settings / "notice-acceptance.json")
+                 and load_update_permission(settings / "app-preferences.json", PREFERENCE_SCHEMA) is False,
+                 "returning_settings_contract")
+    except (OSError, ValueError):
+        raise AcceptanceFailure("returning_profile_path") from None
+    # Hosted teardown owns the profile. This verifier never removes it.
+    return child_environment, settings, tuple(documents), initial
 
 
 def _stop_direct_process(process: subprocess.Popen) -> None:
@@ -517,6 +649,22 @@ def _wait_for_owned_window(connection, root, process: subprocess.Popen, *,
     raise AcceptanceFailure("owned_window_timeout")
 
 
+def _checked_window_request(connection, request, code, *args, **options) -> None:
+    failed = False
+
+    def reject(_error, _request):
+        nonlocal failed
+        failed = True
+        return 1
+
+    try:
+        request(*args, onerror=reject, **options)
+        connection.sync()
+    except Exception:
+        raise AcceptanceFailure(code) from None
+    _require(not failed, code)
+
+
 def _request_close(connection, window, *, X, Xatom, xevent) -> None:
     protocols_atom = connection.intern_atom("WM_PROTOCOLS")
     delete_atom = connection.intern_atom("WM_DELETE_WINDOW")
@@ -532,10 +680,12 @@ def _request_close(connection, window, *, X, Xatom, xevent) -> None:
             client_type=protocols_atom,
             data=(32, [delete_atom, X.CurrentTime, 0, 0, 0]),
         )
-        window.send_event(close_message, event_mask=X.NoEventMask, propagate=False)
-        connection.flush()
     except Exception:
         raise AcceptanceFailure("window_close_send") from None
+    _checked_window_request(
+        connection, window.send_event, "window_close_send",
+        close_message, event_mask=X.NoEventMask, propagate=False,
+    )
 
 
 def _wait_for_exit(process: subprocess.Popen, *, code: str, timeout: float) -> None:
@@ -557,26 +707,212 @@ def _wait_window_removed(root, window_id: int, Xatom, *, client_list_atom: int,
     raise AcceptanceFailure(code)
 
 
-def _check_gui_window(executable: Path, *, environment: dict[str, str],
-                      connection, root, X, Xatom, xevent, client_list_atom: int) -> None:
+def _image_identity(details) -> tuple:
+    _require(stat.S_ISREG(details.st_mode) and details.st_nlink == 1, "gui_image_identity")
+    return (details.st_dev, details.st_ino, details.st_size,
+            details.st_mtime_ns, details.st_ctime_ns)
+
+
+def _require_running_image(process: subprocess.Popen, expected_image: tuple) -> None:
+    _require(type(process.pid) is int and process.pid > 0 and process.poll() is None,
+             "window_process_exited")
     try:
-        process = subprocess.Popen(
+        identity = _image_identity((Path("/proc") / str(process.pid) / "exe").stat())
+    except OSError:
+        raise AcceptanceFailure("gui_image_identity") from None
+    _require(identity == expected_image, "gui_image_identity")
+
+
+def _installed_clients(connection, root, pid: int, *, X, Xatom, client_list_atom: int):
+    clients = _client_window_ids(root, client_list_atom, Xatom)
+    _require(len(clients) <= MAX_APP_CLIENTS, "gui_client_limit")
+    owned = []
+    pid_atom = connection.intern_atom("_NET_WM_PID")
+    for window_id in clients:
+        try:
+            window = connection.create_resource_object("window", window_id)
+            prop = window.get_full_property(pid_atom, Xatom.CARDINAL)
+            if prop is None or tuple(prop.value) != (pid,):
+                continue
+            _require(prop.property_type == Xatom.CARDINAL and prop.format == 32
+                     and prop.bytes_after == 0, "gui_window_pid")
+            if window.get_attributes().map_state == X.IsViewable:
+                owned.append((window_id, window))
+        except AcceptanceFailure:
+            raise
+        except Exception:
+            # A withdrawing client can disappear between the two X11 reads.
+            _require(window_id not in _client_window_ids(root, client_list_atom, Xatom),
+                     "gui_client_read")
+    return owned
+
+
+def _require_app_client(connection, window, title: str, *, Xatom) -> None:
+    _require(_window_title(window, connection, Xatom) == title, "gui_window_title")
+    try:
+        value = window.get_wm_class()
+        class_name = value[1] if isinstance(value, (tuple, list)) and len(value) == 2 else None
+        if isinstance(class_name, bytes):
+            class_name = class_name.decode("utf-8", "strict")
+    except Exception:
+        raise AcceptanceFailure("gui_window_class") from None
+    _require(type(class_name) is str and class_name in APP_WINDOW_CLASSES, "gui_window_class")
+
+
+def _wait_installed_client(process, image, connection, root, *, X, Xatom,
+                           client_list_atom, title):
+    deadline = time.monotonic() + 20.0
+    while time.monotonic() < deadline:
+        _require_running_image(process, image)
+        clients = _installed_clients(
+            connection, root, process.pid, X=X, Xatom=Xatom, client_list_atom=client_list_atom,
+        )
+        _require(len(clients) <= 1, "gui_window_ambiguous")
+        if clients:
+            window_id, window = clients[0]
+            if _window_title(window, connection, Xatom) is not None and window.get_wm_class() is not None:
+                _require_app_client(connection, window, title, Xatom=Xatom)
+                return window_id, window
+        time.sleep(0.1)
+    raise AcceptanceFailure("owned_window_timeout")
+
+
+def _start_installed_app(executable: Path, environment: dict[str, str]) -> subprocess.Popen:
+    try:
+        return subprocess.Popen(
             [str(executable)], cwd=str(executable.parent), env=environment,
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL, shell=False, close_fds=True,
         )
     except OSError:
         raise AcceptanceFailure("gui_launch") from None
+
+
+def _check_gui_window(executable: Path, *, environment: dict[str, str], image: tuple,
+                      connection, root, X, Xatom, xevent, client_list_atom: int) -> None:
+    _require_no_first_run_settings(environment)
+    process = _start_installed_app(executable, environment)
     try:
-        window_id, title, window = _wait_for_owned_window(
-            connection, root, process, X=X, Xatom=Xatom, client_list_atom=client_list_atom,
-            title_parts=EXPECTED_NOTICE_TITLE_PARTS,
+        window_id, window = _wait_installed_client(
+            process, image, connection, root, X=X, Xatom=Xatom,
+            client_list_atom=client_list_atom, title=EXPECTED_NOTICE_TITLE,
         )
-        _require(all(part in title for part in EXPECTED_NOTICE_TITLE_PARTS), "notice_title")
+        _require_running_image(process, image)
         _request_close(connection, window, X=X, Xatom=Xatom, xevent=xevent)
-        _wait_for_exit(process, code="gui_stop", timeout=5.0)
+        deadline = time.monotonic() + 5.0
+        while process.poll() is None and time.monotonic() < deadline:
+            clients = _installed_clients(
+                connection, root, process.pid, X=X, Xatom=Xatom, client_list_atom=client_list_atom,
+            )
+            for candidate_id, candidate in clients:
+                _require(candidate_id == window_id
+                         and _window_title(candidate, connection, Xatom) == EXPECTED_NOTICE_TITLE,
+                         "first_run_unexpected_window")
+            time.sleep(0.05)
+        _require(process.poll() == 0, "gui_stop")
         _wait_window_removed(root, window_id, Xatom, client_list_atom=client_list_atom,
                              code="gui_window_persisted")
+        _require(not _installed_clients(
+            connection, root, process.pid, X=X, Xatom=Xatom, client_list_atom=client_list_atom,
+        ), "first_run_unexpected_window")
+        _require_no_first_run_settings(environment)
+    finally:
+        if process.poll() is None:
+            _stop_direct_process(process)
+
+
+def _home_layout(window, *, X) -> tuple:
+    """Read only visible descendants within this verified client, without pixels."""
+    try:
+        geometry = window.get_geometry()
+        width, height = geometry.width, geometry.height
+        _require(0 < width <= 4096 and 0 < height <= 4096, "home_geometry")
+        pending = [(window, 0, 0, (0, 0, width, height), 0)]
+        controls = {}
+        seen = {window.id}
+        while pending:
+            parent, x, y, clip, depth = pending.pop()
+            children = parent.query_tree().children
+            _require(len(seen) + len(children) <= MAX_HOME_NODES
+                     and (not children or depth < MAX_HOME_DEPTH), "home_tree_limit")
+            if depth and not children and min(clip[2] - clip[0], clip[3] - clip[1]) >= 8:
+                size = parent.get_geometry()
+                controls[parent.id] = (x, y, size.width, size.height)
+            for child in children:
+                _require(child.id not in seen, "home_tree_identity")
+                seen.add(child.id)
+                attrs = child.get_attributes()
+                if attrs.map_state != X.IsViewable or attrs.win_class != X.InputOutput:
+                    continue
+                rect = child.get_geometry()
+                left = x + rect.x + rect.border_width
+                top = y + rect.y + rect.border_width
+                bounds = (max(clip[0], left), max(clip[1], top),
+                          min(clip[2], left + rect.width), min(clip[3], top + rect.height))
+                if bounds[2] > bounds[0] and bounds[3] > bounds[1]:
+                    pending.append((child, left, top, bounds, depth + 1))
+        return width, controls
+    except AcceptanceFailure:
+        raise
+    except Exception:
+        raise AcceptanceFailure("home_tree_read") from None
+
+
+def _read_home(process, image, connection, root, window_id, *, X, Xatom, client_list_atom):
+    _require_running_image(process, image)
+    clients = _installed_clients(
+        connection, root, process.pid, X=X, Xatom=Xatom, client_list_atom=client_list_atom,
+    )
+    _require(len(clients) == 1 and clients[0][0] == window_id, "home_client_changed")
+    window = clients[0][1]
+    _require_app_client(connection, window, EXPECTED_HOME_TITLE, Xatom=Xatom)
+    return window, _home_layout(window, X=X)
+
+
+def _check_installed_home(executable: Path, *, environment: dict[str, str], image: tuple,
+                          connection, root, X, Xatom, xevent, client_list_atom: int) -> None:
+    process = _start_installed_app(executable, environment)
+    try:
+        window_id, _window = _wait_installed_client(
+            process, image, connection, root, X=X, Xatom=Xatom,
+            client_list_atom=client_list_atom, title=EXPECTED_HOME_TITLE,
+        )
+        def read_home():
+            return _read_home(process, image, connection, root, window_id, X=X, Xatom=Xatom,
+                              client_list_atom=client_list_atom)
+
+        ready_deadline = time.monotonic() + 5.0
+        window, (width, controls) = read_home()
+        while len(controls) < 2 and time.monotonic() < ready_deadline:
+            time.sleep(0.1)
+            window, (width, controls) = read_home()
+        _require(len(controls) >= 2, "home_empty_content")
+        original_width = width
+        # Both requests target the verified client only. Mapped leaf widget geometry,
+        # not the outer window geometry alone, must respond in both directions.
+        for requested_width in (width - 160 if width >= 960 else width + 160, original_width):
+            _checked_window_request(
+                connection, window.configure, "home_resize_request", width=requested_width,
+            )
+            deadline = time.monotonic() + 6.0
+            while time.monotonic() < deadline:
+                window, (current_width, current_controls) = read_home()
+                if (current_width == requested_width and len(current_controls) >= 2
+                        and any(current_controls[key] != controls[key]
+                                for key in controls.keys() & current_controls.keys())):
+                    controls = current_controls
+                    break
+                time.sleep(0.1)
+            else:
+                raise AcceptanceFailure("home_resize_no_control_response")
+        window, _layout = read_home()
+        _request_close(connection, window, X=X, Xatom=Xatom, xevent=xevent)
+        _wait_for_exit(process, code="home_stop", timeout=5.0)
+        _wait_window_removed(root, window_id, Xatom, client_list_atom=client_list_atom,
+                             code="home_window_persisted")
+        _require(not _installed_clients(
+            connection, root, process.pid, X=X, Xatom=Xatom, client_list_atom=client_list_atom,
+        ), "home_window_persisted")
     finally:
         if process.poll() is None:
             _stop_direct_process(process)
@@ -731,6 +1067,8 @@ def main(argv=None) -> int:
         executable, practice, _home, commit, _display_name, child_environment = _preflight(
             arguments.executable,
         )
+        image = _image_identity(executable.lstat())
+        _require_no_first_run_settings(child_environment)
         _expect_self_check(
             executable, app="ShadowPlayer", commit=commit,
             environment=child_environment, gui=True,
@@ -742,7 +1080,7 @@ def main(argv=None) -> int:
         connection, root, X, Xatom, xevent, client_list_atom = _x11_connection()
         try:
             _check_gui_window(
-                executable, environment=child_environment,
+                executable, environment=child_environment, image=image,
                 connection=connection, root=root, X=X, Xatom=Xatom, xevent=xevent,
                 client_list_atom=client_list_atom,
             )
@@ -751,15 +1089,28 @@ def main(argv=None) -> int:
                 connection=connection, root=root, X=X, Xatom=Xatom,
                 client_list_atom=client_list_atom,
             )
+            returning_environment, settings, names, original_settings = _new_returning_profile(
+                Path(os.environ["RUNNER_TEMP"]), child_environment,
+            )
+            _check_installed_home(
+                executable, environment=returning_environment, image=image,
+                connection=connection, root=root, X=X, Xatom=Xatom, xevent=xevent,
+                client_list_atom=client_list_atom,
+            )
+            _require(_returning_settings_snapshot(settings, names) == original_settings,
+                     "returning_settings_changed")
         finally:
             connection.close()
+        _require_no_first_run_settings(child_environment)
         _require(_fixture_document() == initial, "fixture_changed")
+        _require(_image_identity(executable.lstat()) == image, "gui_image_identity")
     except AcceptanceFailure as failure:
         print(f"LINUX_INSTALL_QA_FAIL:{failure.code}", file=sys.stderr)
         return 1
     except Exception:
         print("LINUX_INSTALL_QA_FAIL:unexpected", file=sys.stderr)
         return 1
+    print("LINUX_INSTALLED_HOME_OK")
     print("LINUX_INSTALL_QA_OK")
     return 0
 

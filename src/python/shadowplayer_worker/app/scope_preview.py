@@ -59,6 +59,46 @@ HOME_SECTION_LABELS = (
 DISPLAY_LANGUAGE_CODES = frozenset(("en-GB", "en-US", "zh-HK", "zh-TW", "zh-CN"))
 
 
+# OpenAI-Codex_SourceCode01: guide the user without starting Teach or changing capture scope.
+_SIGNAL_REVIEW_CROP_GUIDANCE = {
+    "larger": (
+        "For Signal Catch, open Game Monitor, expand the advanced crop controls, and choose Select 480x300 crop. "
+        "If access was cleared, authorize the source again before cropping. "
+        "Read-only vision can use the current authorized region."
+    ),
+    "small": (
+        "The selected frame is too small for Signal Catch. In Game Monitor, authorize a source "
+        "at least 480×300, then crop if needed. Read-only vision can use the current authorized region."
+    ),
+}
+
+
+def signal_review_frame_fit(frame):
+    if frame is None:
+        return "missing"
+    width, height = frame.width, frame.height
+    if (width, height) == ANALYSIS_SIZE:
+        return "exact"
+    if width < ANALYSIS_SIZE[0] or height < ANALYSIS_SIZE[1]:
+        return "small"
+    return "larger"
+
+
+def playstyle_imitation_guidance(model):
+    if model.ready:
+        return "PlayStyle is ready. Choose Start Imitate to begin an in-app round."
+    if model.sample_count:
+        return (
+            "PlayStyle is not ready. To keep the current examples, open Teach and choose "
+            "Start supplementary Teach… to record varied actions. Then choose Review pending round… "
+            "and confirm the append."
+        )
+    return (
+        "PlayStyle has no examples. Open Teach and choose Start Teach to record a round "
+        "with varied actions, or load a learning ZIP."
+    )
+
+
 def historical_request_wait_remaining(started_at, now, wait_selection=None) -> float:
     """Return a fail-closed, bounded local historical-request wait interval."""
     if type(started_at) not in (int, float) or type(now) not in (int, float):
@@ -5865,7 +5905,7 @@ def main(argv=None, *, _dpi_context_active=False):
     for label, command in (
         ("1. Teach", lambda: show_page("teach")),
         ("2. Imitate", lambda: show_page("imitate")),
-        ("3. Review & Export ZIP", lambda: open_home_learning_workspace()),
+        ("3. Review & Export ZIP", lambda: open_learning_workspace_from("home")),
     ):
         button = ttk.Button(home_learning_card, command=command)
         button.pack(fill="x", pady=2)
@@ -6805,6 +6845,10 @@ def main(argv=None, *, _dpi_context_active=False):
     ttk.Label(ai_content, textvariable=ai_scope_summary, wraplength=1180,
               justify="left").pack(anchor="w", pady=(8, 10))
     # OpenAI-Codex_SourceCode01: return to the existing scope controls from an empty AI review.
+    ai_scope_crop_hint_text = tk.StringVar()
+    ai_scope_crop_hint = ttk.Label(
+        ai_content, textvariable=ai_scope_crop_hint_text, wraplength=1180, justify="left",
+    )
     ai_scope_monitor_button = ttk.Button(
         ai_content, name="ai_open_game_monitor", text="Open Game Monitor",
         command=lambda: open_monitor_from_ai_scope(), takefocus=True,
@@ -7869,7 +7913,7 @@ def main(argv=None, *, _dpi_context_active=False):
     temporal_strategy_button.grid(row=1, column=0, sticky="w", pady=1)
     imitation_strategy_status = tk.StringVar(
         master=root,
-        value="PlayStyle is selected. Temporal imitation is opt-in and needs a compatible discrete Teach set or v5 ZIP.",
+        value=playstyle_imitation_guidance(model),
     )
     imitation_strategy_status_label = ttk.Label(
         imitate_strategy_panel, textvariable=imitation_strategy_status,
@@ -11754,9 +11798,7 @@ def main(argv=None, *, _dpi_context_active=False):
                     "Temporal remains selected but is unavailable. Imitate is disabled until a compatible temporal model is loaded; no PlayStyle fallback is used."
                 )
         else:
-            imitation_strategy_status.set(
-                "PlayStyle is explicitly selected. Temporal models are never activated automatically."
-            )
+            imitation_strategy_status.set(playstyle_imitation_guidance(model))
 
     def apply_selected_imitation_policy():
         if imitate_controller is None:
@@ -12113,11 +12155,21 @@ def main(argv=None, *, _dpi_context_active=False):
 
     def update_ai_scope_summary():
         needs_scope = frame is None or source_rect is None or source_size is None or source_label is None
-        if mask_mode is not False or needs_scope:
+        crop_hint = (
+            _SIGNAL_REVIEW_CROP_GUIDANCE.get(signal_review_frame_fit(frame))
+            if not needs_scope and mask_mode is False else None
+        )
+        if mask_mode is not False or needs_scope or crop_hint:
             if not ai_scope_monitor_button.winfo_manager():
                 ai_scope_monitor_button.pack(before=ai_page_toolbar, anchor="w", pady=(0, 8))
         else:
             ai_scope_monitor_button.pack_forget()
+        if crop_hint:
+            ai_scope_crop_hint_text.set(crop_hint)
+            if not ai_scope_crop_hint.winfo_manager():
+                ai_scope_crop_hint.pack(before=ai_scope_monitor_button, anchor="w", pady=(0, 8))
+        else:
+            ai_scope_crop_hint.pack_forget()
         if mask_mode is not False:
             ai_scope_summary.set("Finish or cancel mask selection in Game Monitor before using AI review.")
             return
@@ -12144,7 +12196,10 @@ def main(argv=None, *, _dpi_context_active=False):
         busy = ai_worker_busy or ai_review_busy or historical_review_busy
         scope_blocked = busy or mask_mode is not False
         can_inspect = frame is not None and not scope_blocked
-        inspect_state = "normal" if can_inspect else "disabled"
+        can_review_signal = (
+            can_inspect and ai_config is not None and signal_review_frame_fit(frame) == "exact"
+        )
+        inspect_state = "normal" if can_review_signal else "disabled"
         ai_inspect_button.configure(state=inspect_state)
         ai_page_inspect_button.configure(state=inspect_state)
         read_state = (
@@ -16710,6 +16765,8 @@ def main(argv=None, *, _dpi_context_active=False):
                 status.set("No AI scope is active. Return to Game Monitor and explicitly allow a window or display region.")
         elif page == "learning_data":
             refresh_learning_summary()
+        elif page == "imitate":
+            update_imitation_strategy_controls()
 
     def open_teach_from_learning():
         if (active_page == "learning_data" and learning_tabs.select() == str(learning_content)
@@ -16723,8 +16780,16 @@ def main(argv=None, *, _dpi_context_active=False):
     def open_monitor_from_ai_scope():
         if active_page != "ai_assist":
             return
+        crop_repair = mask_mode is False and signal_review_frame_fit(frame) in _SIGNAL_REVIEW_CROP_GUIDANCE
         show_page("monitor")
-        if active_page != "monitor" or mask_mode is not True:
+        if active_page != "monitor":
+            return
+        if mask_mode is not True:
+            if crop_repair and frame is None:
+                status.set(
+                    "The retained frame was cleared. In Game Monitor, authorize a source "
+                    "at least 480×300 again, then crop if needed."
+                )
             return
         if not monitor_tools.open:
             monitor_tools.toggle.invoke()
@@ -16740,21 +16805,21 @@ def main(argv=None, *, _dpi_context_active=False):
 
         root.after_idle(focus_mask_cancel)
 
-    def open_home_learning_workspace():
-        # OpenAI-Codex_SourceCode03: only the explicit Home action selects the workspace.
-        if active_page != "home":
+    def open_learning_workspace_from(source_page):
+        # OpenAI-Codex_SourceCode03: only explicit guide actions select the workspace.
+        if active_page != source_page:
             return
         show_page("learning_data")
         if active_page == "learning_data" and learning_tabs.select() != str(learning_content):
             learning_tabs.select(learning_content)
 
-    def navigate_from_imitate_guide(page):
-        if active_page != "imitate":
+    def navigate_from_training_guide(source_page, page):
+        if active_page != source_page:
             return
-        show_page(page)
-        if (page == "learning_data" and active_page == page
-                and learning_tabs.select() != str(learning_content)):
-            learning_tabs.select(learning_content)
+        if page == "learning_data":
+            open_learning_workspace_from(source_page)
+        else:
+            show_page(page)
 
     def record_recent_project(path, sample_count):
         nonlocal recent_learning_projects
@@ -20096,6 +20161,7 @@ def main(argv=None, *, _dpi_context_active=False):
             )
             status.set("AI endpoint configured in memory. No model request has been sent.")
             close_config()
+            update_ai_buttons()
 
         provider.trace_add("write", provider_changed)
         mode.trace_add("write", mode_changed)
@@ -22345,7 +22411,7 @@ def main(argv=None, *, _dpi_context_active=False):
         ttk.Button(toolbar_bottom, text=label, command=command).pack(side="left", padx=4)
     teach_options = {
         "embedded_mode": "Teach",
-        "navigate_to_page": show_page,
+        "navigate_to_page": lambda page: navigate_from_training_guide("teach", page),
         "policy_changed": game_policy_changed,
         "quality_changed": game_quality_changed,
         "demonstration_changed": game_demonstration_changed,
@@ -22525,13 +22591,11 @@ def main(argv=None, *, _dpi_context_active=False):
     imitate_options = {
         "embedded_mode": "Imitation",
         "policy_changed": game_policy_changed,
-        "navigate_to_page": show_page,
+        "navigate_to_page": lambda page: navigate_from_training_guide("imitate", page),
         "round_stopped": source_policy_round_stopped,
     }
-    # Only the explicit Imitate guide opens the workspace tab; the shell keeps its tab history.
     imitate_options.update(
         _embedded_canvas_capture_options(sys.platform, api, enabled=linux_canvas_available),
-        navigate_to_page=navigate_from_imitate_guide,
     )
     imitate_controller = create_embedded_play(imitate_game_host, model, **imitate_options)
     bind_imitate_game_focus_widgets(

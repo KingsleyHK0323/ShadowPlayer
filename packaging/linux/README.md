@@ -126,6 +126,15 @@ direction. The receipt binds the six data files to their hashes and the
 checked-out source revision. Run the exchange only in the hosted workflow
 context. It does not contain a user's learning files.
 
+The pending hosted launch check runs the installed Debian and portable archive
+executables on a dedicated X11 display. It cancels the first-run notice in one
+isolated profile and checks that no decision was saved. A separate synthetic
+returning-user profile starts with automatic update checks disabled. The check
+requires visible Tk content in the owned main window, verifies that the content
+responds to resizing, and requests a normal close. It then verifies that the
+synthetic settings and learning fixture are unchanged. Each successful installed
+launch check prints `LINUX_INSTALLED_HOME_OK`. <!-- OpenAI-Codex_SourceCode04 -->
+
 The Linux package job records only package-owned paths for the Debian
 package and portable archive. It compares installed and launched files with
 the archive contents and checks removal. The inventory contains relative

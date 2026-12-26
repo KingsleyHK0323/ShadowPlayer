@@ -111,6 +111,7 @@ class PendingMaskTests(unittest.TestCase):
             local_change_reference=None,
             Image=Image, canvas=Mock(), root=Mock(), status=Mock(),
             ai_scope_summary=Mock(), ai_text=Mock(), analysis_text=Mock(),
+            ai_scope_crop_hint=Mock(), ai_scope_crop_hint_text=Mock(),
             ai_scope_monitor_button=Mock(), ai_page_toolbar=object(),
             MultimodalClient=Mock(return_value=client),
             prepare_masked_png=Mock(wraps=prepare_masked_png),
@@ -297,6 +298,53 @@ class PendingMaskTests(unittest.TestCase):
         self.assertEqual(authorized, [True, False])
         self.assertFalse(app["vision_scope_reviewed"].get())
 
+    def test_signal_catch_frame_fit_does_not_limit_read_only_vision(self):
+        # OpenAI-Codex_SourceCode01
+        app, client = self.fixture()
+        original_frame = app["frame"]
+        app["vision_masks"] = ()
+        app["ai_scope_monitor_button"].winfo_manager.return_value = ""
+        app["ai_scope_crop_hint"].winfo_manager.return_value = ""
+        for size, expected, fit in (
+            ((640, 480), "disabled", "larger"),
+            ((479, 480), "disabled", "small"),
+            ((640, 299), "disabled", "small"),
+            ((480, 300), "normal", "exact"),
+        ):
+            with self.subTest(size=size), Image.new("RGB", size) as frame:
+                app.update(frame=frame, source_size=size, source_rect=(0, 0, *size))
+                app["ai_scope_monitor_button"].reset_mock()
+                app["ai_scope_crop_hint_text"].reset_mock()
+                app["update_ai_buttons"]()
+                for name in ("ai_inspect_button", "ai_page_inspect_button"):
+                    app[name].configure.assert_called_with(state=expected)
+                for name in ("ai_read_button", "ai_page_read_button"):
+                    app[name].configure.assert_called_with(state="normal")
+                if fit == "exact":
+                    app["ai_scope_monitor_button"].pack_forget.assert_called_once_with()
+                    app["ai_scope_crop_hint_text"].set.assert_not_called()
+                else:
+                    app["ai_scope_monitor_button"].pack.assert_called_once()
+                    guidance = scope_preview._SIGNAL_REVIEW_CROP_GUIDANCE[fit]
+                    app["ai_scope_crop_hint_text"].set.assert_called_once_with(guidance)
+                    for code in ("en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN"):
+                        rendered = display_language.text(guidance, code)
+                        self.assertIn("480", rendered)
+                        if fit == "larger":
+                            self.assertIn(display_language.text("Select 480x300 crop", code), rendered)
+                        if code.startswith("zh-"):
+                            self.assertNotEqual(rendered, guidance)
+                    app["inspect_with_ai"]("signal_review")
+                self.assertTrue(app["vision_scope_reviewed"].get())
+        app["frame"] = original_frame
+        app["ai_config"] = None
+        app["update_ai_buttons"]()
+        for name in _VISION_CONTROLS[:4]:
+            app[name].configure.assert_called_with(state="disabled")
+        app["prepare_masked_png"].assert_not_called()
+        app["Thread"].assert_not_called()
+        client.inspect.assert_not_called()
+
     def test_mask_labels_have_five_language_entries(self):
         # OpenAI-Codex_SourceCode01: the source key uses British spelling.
         cancelled_gb = (
@@ -408,8 +456,9 @@ class EmptyStateActionTests(unittest.TestCase):
 
     def test_ai_monitor_action_navigates_without_capture_and_keeps_zero_mask_scope_available(self):
         app = dict(
-            active_page="ai_assist", ai_content=object(), ai_page_toolbar=object(),
-            ai_scope_summary=Mock(), frame=None, source_rect=None, source_size=None, source_label=None,
+            vars(scope_preview), active_page="ai_assist", ai_content=object(), ai_page_toolbar=object(),
+            ai_scope_summary=Mock(), ai_scope_crop_hint=Mock(), ai_scope_crop_hint_text=Mock(),
+            frame=None, source_rect=None, source_size=None, source_label=None,
             mask_mode=False, vision_masks=(), preview_running=False, frame_timestamp=None,
             monitor_tools=Mock(), root=Mock(),
         )
@@ -431,7 +480,9 @@ class EmptyStateActionTests(unittest.TestCase):
 
     def test_ai_mask_action_reveals_cancel_without_canceling_or_reauthorizing(self):
         app = dict(
-            active_page="ai_assist", ai_content=object(), ai_page_toolbar=object(), ai_scope_summary=Mock(),
+            vars(scope_preview), active_page="ai_assist", ai_content=object(),
+            ai_page_toolbar=object(), ai_scope_summary=Mock(),
+            ai_scope_crop_hint=Mock(), ai_scope_crop_hint_text=Mock(),
             frame=object(), source_rect=(0, 0, 480, 300), source_size=(480, 300),
             source_label="Synthetic local source", mask_mode=True, vision_masks=((1, 1, 2, 2),),
             vision_scope_reviewed=Value(False), root=Mock(), mask_cancel_button=Mock(),
@@ -467,6 +518,25 @@ class EmptyStateActionTests(unittest.TestCase):
         button.invoke()
         tools.toggle.invoke.assert_called_once_with()  # Leave an already expanded section open.
 
+    def test_ai_crop_action_asks_for_fresh_authorization_if_navigation_clears_the_frame(self):
+        app = dict(
+            vars(scope_preview), active_page="ai_assist", ai_content=object(),
+            frame=SimpleNamespace(width=640, height=400), status=Mock(),
+            mask_mode=False, monitor_tools=Mock(), root=Mock(),
+        )
+        app["show_page"] = Mock(side_effect=lambda page: app.update(active_page=page, frame=None))
+        install_callbacks(app, ("open_monitor_from_ai_scope",))
+        button = self.add_button(app, "ai_scope_monitor_button", "ai_open_game_monitor", "Open Game Monitor")
+        button.invoke()
+        app["show_page"].assert_called_once_with("monitor")
+        text = app["status"].set.call_args.args[0]
+        self.assertEqual(text, "The retained frame was cleared. In Game Monitor, authorize a source "
+                               "at least 480×300 again, then crop if needed.")
+        self.assertIn(text, display_language.MESSAGES)
+        app["monitor_tools"].toggle.invoke.assert_not_called()
+        app["root"].after_idle.assert_not_called()
+        self.assertIsNone(app["frame"])
+
     def test_empty_state_action_captions_have_five_language_values(self):
         for caption in ("Configure AI…", "Open Teach", "Open Game Monitor"):
             with self.subTest(caption=caption):
@@ -476,29 +546,29 @@ class EmptyStateActionTests(unittest.TestCase):
                     self.assertNotEqual(display_language.text(caption, code), caption)
 
 
-class ImitateGuideTests(unittest.TestCase):
-    def test_learning_link_uses_workspace_after_successful_navigation_only(self):
+class TrainingGuideTests(unittest.TestCase):
+    def test_learning_links_use_workspace_after_successful_navigation_only(self):
+        for source, other in (("teach", "imitate"), ("imitate", "teach")):
+            with self.subTest(source=source):
+                self.check_learning_link(source, other)
+
+    def check_learning_link(self, source, other):
         workspace = object()
         tabs = Mock()
         tabs.select.return_value = "visual-teaching-projects"
         navigate = Mock()
-        app = dict(active_page="imitate", learning_content=workspace, learning_tabs=tabs,
+        app = dict(active_page=source, learning_content=workspace, learning_tabs=tabs,
                    show_page=navigate, game_policy_changed=Mock(), source_policy_round_stopped=Mock(),
-                   _embedded_canvas_capture_options=Mock(return_value={}), sys=sys, api=object(),
-                   linux_canvas_available=False)
-        install_callbacks(app, ("navigate_from_imitate_guide",))
-        # Read the actual controller options, including the specialised guide callback.
+                   game_quality_changed=Mock(), game_demonstration_changed=Mock())
+        install_callbacks(app, ("open_learning_workspace_from", "navigate_from_training_guide"))
+        # Read the two real controller options rather than substituting a test route.
+        options_name = f"{source}_options"
         options_assignment = next(
             node for node in _MAIN.body if isinstance(node, ast.Assign) and
-            any(isinstance(name, ast.Name) and name.id == "imitate_options" for name in node.targets)
+            any(isinstance(name, ast.Name) and name.id == options_name for name in node.targets)
         )
-        options_update = next(
-            node for node in _MAIN.body if isinstance(node, ast.Expr) and
-            isinstance(node.value, ast.Call) and ast.unparse(node.value.func) == "imitate_options.update"
-        )
-        exec(compile(ast.Module(body=[options_assignment, options_update], type_ignores=[]),
-                     str(_SOURCE), "exec"), app)
-        route = app["imitate_options"]["navigate_to_page"]
+        exec(compile(ast.Module(body=[options_assignment], type_ignores=[]), str(_SOURCE), "exec"), app)
+        route = app[options_name]["navigate_to_page"]
 
         route("learning_data")
         navigate.assert_called_once_with("learning_data")
@@ -511,10 +581,10 @@ class ImitateGuideTests(unittest.TestCase):
         route("learning_data")
         navigate.assert_not_called()
 
-        app["active_page"] = "imitate"
+        app["active_page"] = source
         tabs.select.reset_mock()
-        route("teach")
-        navigate.assert_called_once_with("teach")
+        route(other)
+        navigate.assert_called_once_with(other)
         tabs.select.assert_not_called()
 
 

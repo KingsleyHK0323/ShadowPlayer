@@ -63,7 +63,7 @@ $driverDiagnosticPattern = (
     '\AAPP_SHELL_UI_FAILED stage=DRIVER code=UNEXPECTED_DRIVER_EXCEPTION line=(?<line>' + $driverLinePattern + ')' +
     ' module=(?<module>verify_app_shell_ui|verify_shell_common|tkinter|ttk|desktop_shell|display_language_ui|learning_workspace_ui|monitor_ui|scope_preview|training_ui|update_ui|visual_play|other)' +
     ' exception_kind=(?<exception_kind>AssertionError|AttributeError|IndexError|KeyError|NameError|OSError|RuntimeError|TypeError|ValueError|TclError|other)' +
-    ' phase=(?<phase>STARTUP|HOME|HOME_STEPS|SETTINGS_LAYOUT|UPDATE_REFUSAL|MONITOR|TEACH|IMITATE|AI_ASSIST|PROVIDER_DIALOG|LEARNING_DATA|HOME_RETURN|SHUTDOWN)' +
+    ' phase=(?<phase>STARTUP|NATIVE_CAPTURE|HOME|HOME_STEPS|SETTINGS_LAYOUT|UPDATE_REFUSAL|MONITOR|TEACH|IMITATE|AI_ASSIST|AI_REQUEST_REVIEW|PROVIDER_DIALOG|LEARNING_DATA|HOME_RETURN|SHUTDOWN)' +
     ' caller_line=(?<caller_line>' + $driverLinePattern + ') inner_line=\k<line>\z'
 )
 
@@ -291,3 +291,4 @@ try {
 
 # OpenAI-Codex
 # OpenAI-Codex_SourceCode01
+# OpenAI-Codex_SourceCode03
