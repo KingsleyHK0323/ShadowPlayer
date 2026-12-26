@@ -7,8 +7,9 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import MagicMock, Mock
+from unittest.mock import MagicMock, Mock, patch
 from urllib.error import HTTPError
+from urllib.parse import urlsplit
 
 _REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(_REPOSITORY_ROOT / "src" / "python"))
@@ -2054,6 +2055,120 @@ class ScopeSceneKindParsingTests(unittest.TestCase):
             self.parse(
                 content, "scope_reading", allow_suggestion=False, purpose="scope_reading",
             )
+
+
+# OpenAI-Codex_SourceCode01
+class OllamaLongModelTests(unittest.TestCase):
+    def test_verified_long_name_is_preserved_in_chat_and_review(self):
+        endpoint = PROVIDER_DEFAULTS["ollama_local"][1]
+        registry = "h" * 42 + "." + "r" * 43
+        models = (
+            ("n" * 70 + "/" + "m" * 60 + ":latest", 138),
+            (registry + "/" + "n" * 80 + "/" + "m" * 80 + ":latest", 255),
+        )
+        for model, expected_length in models:
+            with self.subTest(length=expected_length):
+                self.assertEqual(len(model), expected_length)
+                tags = json.dumps({"models": [{
+                    "model": model, "name": model, "digest": "a" * 64, "size": 1024,
+                }]}).encode("utf-8")
+                show = json.dumps({"model": model, "capabilities": ["completion"]}).encode("utf-8")
+                metadata = Mock(side_effect=[tags, show, tags, show])
+                verifier = OllamaLocalClient(metadata)
+                proof = verifier.verify_model(endpoint, model, "text")
+                config = ProviderConfig("local", endpoint, proof.identity.name, provider="ollama_local")
+                reply = {
+                    "model": model, "done": True,
+                    "message": {"role": "assistant", "content": json.dumps({
+                        "suggestion": {"action": "right", "reason": "Synthetic offset.", "confidence": .9},
+                    })},
+                }
+                chat = Mock(return_value=FakeResponse(json.dumps(reply).encode("utf-8")))
+                client = _MultimodalClient(config, chat, local_verifier=verifier)
+                context = {"dx": 4, "dy": 8}
+                prepared = client.prepare_request(None, context)
+                self.assertEqual(prepared.preview()["model"], model)
+                result = client.inspect(
+                    None, context, confirmed=True, prepared_request=prepared,
+                    preflight_is_current=lambda: True, authorize_send=lambda: True,
+                    local_expected_identity=proof.identity, local_expected_endpoint=proof.endpoint,
+                )
+                chat.assert_called_once()
+                request = chat.call_args.args[0]
+                self.assertEqual(request.full_url, endpoint)
+                self.assertEqual(request.data, prepared.body)
+                self.assertEqual(json.loads(request.data)["model"], model)
+                metadata_calls = metadata.call_args_list
+                self.assertEqual([urlsplit(call.args[0]).path for call in metadata_calls],
+                                 ["/api/tags", "/api/show"] * 2)
+                self.assertEqual([json.loads(call.args[1]) for call in metadata_calls[1::2]],
+                                 [{"model": model}] * 2)
+
+                ledger = ReviewLedger()
+                ledger.record(
+                    result.suggestion, True, "Reviewed synthetic suggestion.",
+                    mode=config.mode, model=config.model, provider=config.provider,
+                )
+                self.assertEqual(ledger.records[0].model, model)
+
+    def test_model_limits_do_not_allow_invalid_local_or_long_nonlocal_names(self):
+        endpoint = PROVIDER_DEFAULTS["ollama_local"][1]
+        registry = "h" * 42 + "." + "r" * 43
+        oversized = registry + "/" + "n" * 80 + "/" + "m" * 80 + ":latestx"
+        self.assertEqual(len(oversized), 256)
+        suggestion = ActionSuggestion("right", "Synthetic offset.", .9)
+        for model in (oversized, "cloud:latest", "ns/model:cloud", "ns//model", "ns/model:"):
+            with self.subTest(case=model[:20]):
+                with self.assertRaises(ProviderError):
+                    ProviderConfig("local", endpoint, model, provider="ollama_local").validate()
+                ledger = ReviewLedger()
+                with self.assertRaises(ValueError):
+                    ledger.record(suggestion, False, "", mode="local", model=model, provider="ollama_local")
+                self.assertEqual(ledger.records, ())
+
+        for provider, (mode, endpoint) in PROVIDER_DEFAULTS.items():
+            if provider == "ollama_local":
+                continue
+            with self.subTest(provider=provider):
+                key = "offline-test-key" if mode == "cloud" else ""
+                config = ProviderConfig(mode, endpoint, "m" * 128, key, provider=provider)
+                config.validate()
+                ledger = ReviewLedger()
+                ledger.record(suggestion, False, "", mode=mode, model=config.model, provider=provider)
+                with self.assertRaises(ProviderError):
+                    replace(config, model="m" * 129).validate()
+                with self.assertRaises(ValueError):
+                    ledger.record(suggestion, False, "", mode=mode, model="m" * 129, provider=provider)
+                self.assertEqual(len(ledger.records), 1)
+
+    def test_metadata_http_rejection_stops_before_chat(self):
+        endpoint = PROVIDER_DEFAULTS["ollama_local"][1]
+        model = "model:latest"
+        config = ProviderConfig("local", endpoint, model, provider="ollama_local")
+        response = Mock(status=503)
+        response.read.side_effect = TimeoutError("Synthetic error body stalled")
+        connection = Mock()
+        connection.getresponse.return_value = response
+        chat = Mock()
+        authorize = Mock(return_value=True)
+        with (
+            patch("shadowplayer_worker.providers.ollama_local.http.client.HTTPConnection",
+                  return_value=connection),
+            self.assertRaisesRegex(ProviderError, "non-success HTTP status"),
+        ):
+            _MultimodalClient(config, chat).inspect(
+                None, {"dx": 4, "dy": 8}, confirmed=True, authorize_send=authorize,
+                preflight_is_current=lambda: True,
+                local_expected_identity=LocalModelIdentity(model, "a" * 64, 1024),
+                local_expected_endpoint=endpoint,
+            )
+        connection.request.assert_called_once_with(
+            "GET", "/api/tags", body=None, headers={"Accept": "application/json"},
+        )
+        response.read.assert_not_called()
+        connection.close.assert_called_once()
+        authorize.assert_not_called()
+        chat.assert_not_called()
 
 
 class OllamaEndpointValidationTests(unittest.TestCase):

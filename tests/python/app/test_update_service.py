@@ -188,6 +188,78 @@ class UpdateServiceTests(unittest.TestCase):
                     expected.append(checksum_url)
                 self.assertEqual(transport.calls, expected)
 
+    def test_incomplete_platform_assets_return_a_call_local_reason_and_legacy_none(self):
+        for platform in ("windows", "linux"):
+            for missing in range(3):
+                with self.subTest(platform=platform, missing=missing):
+                    release, files = fixture(platform=platform)
+                    del release["assets"][missing]
+                    transport = Transport([release], files)
+                    service = updates.UpdateService(transport)
+                    options = dict(platform=platform, channel="release", consent=True)
+                    unavailable = service.check_result("1.0.1", **options)
+                    self.assertIsNone(unavailable.offer)
+                    self.assertTrue(unavailable.newer_packages_unavailable)
+                    self.assertIsNone(service.check("1.0.1", **options))
+                    self.assertEqual(transport.calls, [updates.RELEASES_API] * 2)
+
+                    transport.releases = []
+                    self.assertEqual(service.check_result("1.0.1", **options),
+                                     updates.UpdateCheckResult(None))
+                    self.assertTrue(unavailable.newer_packages_unavailable)
+                    self.assertIsNone(service._offer)
+
+    def test_missing_assets_do_not_count_for_ineligible_or_equal_versions(self):
+        for version, snapshot, flags, installed, channel in (
+            ("1.0.2", False, {"draft": True}, "1.0.1", "release"),
+            ("1.0.2", False, {"prerelease": True}, "1.0.1", "release"),
+            ("1.0.2", True, {}, "1.0.1", "release"),
+            ("1.0.2", True, {}, "1.0.2", "snapshot"),
+            ("1.0.2", False, {}, "1.0.2", "snapshot"),
+            ("1.0.2", False, {}, "1.0.3", "release"),
+        ):
+            with self.subTest(version=version, snapshot=snapshot, flags=flags, channel=channel):
+                release, _ = fixture(version, snapshot=snapshot)
+                release.update(flags, assets=[])
+                transport = Transport([release], {})
+                service = updates.UpdateService(transport)
+                result = service.check_result(installed, platform="windows", channel=channel, consent=True)
+                self.assertEqual(result, updates.UpdateCheckResult(None))
+                self.assertEqual(transport.calls, [updates.RELEASES_API])
+
+    def test_verified_fallback_beats_missing_newer_platform_assets(self):
+        newer, _ = fixture("1.0.3", platform="windows")
+        fallback, files = fixture("1.0.2", platform="linux")
+        transport = Transport([fallback, newer], files)
+        service = updates.UpdateService(transport)
+        result = service.check_result("1.0.1", platform="linux", channel="release", consent=True)
+        self.assertIsNotNone(result.offer)
+        self.assertEqual(result.offer.tag, "v1.0.2")
+        self.assertIs(result.offer, service._offer)
+        self.assertFalse(result.newer_packages_unavailable)
+        checksum_url = next(url for url in files if url.endswith("/SHA256SUMS-linux-x86_64.txt"))
+        self.assertEqual(transport.calls, [updates.RELEASES_API, checksum_url])
+
+    def test_missing_assets_reason_does_not_escape_cancelled_or_invalid_checks(self):
+        newer, _ = fixture("1.0.3", platform="windows")
+        invalid, _ = fixture("1.0.2", platform="linux")
+        invalid["assets"][0]["digest"] = "unverified"
+        transport = Transport([newer], {})
+        service = updates.UpdateService(transport)
+        options = dict(platform="linux", channel="release", consent=True)
+        self.assertTrue(service.check_result("1.0.1", **options).newer_packages_unavailable)
+
+        cancelled = updates.UpdateCancellation()
+        cancelled.set()
+        with self.assertRaisesRegex(updates.UpdateError, "Update cancelled"):
+            service.check_result("1.0.1", cancel=cancelled, **options)
+        self.assertEqual(transport.calls, [updates.RELEASES_API])
+        transport.releases.append(invalid)
+        with self.assertRaises(updates.UpdateError):
+            service.check_result("1.0.1", **options)
+        transport.releases = []
+        self.assertEqual(service.check_result("1.0.1", **options), updates.UpdateCheckResult(None))
+
     def test_all_platform_kinds_verify_both_assets_and_sums(self):
         for platform, kinds in (("windows", ("setup", "msi")), ("linux", ("deb", "tar"))):
             for kind in kinds:

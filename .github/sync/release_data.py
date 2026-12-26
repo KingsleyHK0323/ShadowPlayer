@@ -292,8 +292,30 @@ def _release_signature(raw: dict[str, object]) -> str:
     assets = raw.get("assets")
     if not isinstance(assets, list):
         raise ReleaseDataError("A release asset list is missing.")
-    if any(not isinstance(asset, dict) for asset in assets):
-        raise ReleaseDataError("A release asset record is malformed.")
+    asset_ids: set[int] = set()
+    asset_names: set[str] = set()
+    projected_assets: list[dict[str, object]] = []
+    for asset in assets:
+        if not isinstance(asset, dict):
+            raise ReleaseDataError("A release asset record is malformed.")
+        asset_id = asset.get("id")
+        asset_name = asset.get("name")
+        if type(asset_id) is int:
+            if asset_id in asset_ids:
+                raise ReleaseDataError("A release has duplicate asset IDs.")
+            asset_ids.add(asset_id)
+        if isinstance(asset_name, str):
+            if asset_name in asset_names:
+                raise ReleaseDataError("A release has duplicate asset filenames.")
+            asset_names.add(asset_name)
+        projected_assets.append({
+            "id": asset_id,
+            "name": asset_name,
+            "size": asset.get("size"),
+            "browser_download_url": asset.get("browser_download_url"),
+            "digest": asset.get("digest"),
+        })
+
     projected = {
         "id": raw.get("id"),
         "tag_name": raw.get("tag_name"),
@@ -302,18 +324,14 @@ def _release_signature(raw: dict[str, object]) -> str:
         "published_at": raw.get("published_at"),
         "draft": raw.get("draft"),
         "prerelease": raw.get("prerelease"),
-        "assets": [
-            {
-                "id": asset.get("id"),
-                "name": asset.get("name"),
-                "size": asset.get("size"),
-                "browser_download_url": asset.get("browser_download_url"),
-                "digest": asset.get("digest"),
-            }
-            for asset in assets
-        ],
+        "assets": projected_assets,
     }
     try:
+        # Compare complete asset rows independently of API list order.
+        # OpenAI-Codex_GitHubREPOManager02
+        projected_assets.sort(
+            key=lambda asset: json.dumps(asset, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        )
         return json.dumps(projected, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     except (TypeError, ValueError):
         raise ReleaseDataError("Release metadata cannot be compared safely.") from None

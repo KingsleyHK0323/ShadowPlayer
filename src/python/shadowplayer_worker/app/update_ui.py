@@ -7,7 +7,10 @@ from subprocess import TimeoutExpired
 from threading import Thread
 
 from . import display_language
-from .update_service import UpdateCancellation, UpdateService
+from .update_service import UpdateCancellation, UpdateCheckResult, UpdateService
+
+_NATIVE_CHECK = UpdateService.check
+_NATIVE_CHECK_RESULT = UpdateService.check_result
 
 _MSI_MISSING_SOURCE = (
     "If Windows asks for a missing installer from an earlier version, cancel the installation. "
@@ -118,6 +121,12 @@ MESSAGES = {
     "GitHub will receive a request. No account token is sent.": ("GitHub will receive a request. No account token is sent.", "GitHub will receive a request. No account token is sent.", "GitHub 會收到請求。不會傳送帳戶權杖。", "GitHub 會收到請求。不會傳送帳號權杖。", "GitHub 会收到请求。不会发送账户令牌。"),
     "Checking for updates…": ("Checking for updates…", "Checking for updates…", "正在檢查更新…", "正在檢查更新…", "正在检查更新…"),
     "No newer verified release is available.": ("No newer verified release is available.", "No newer verified release is available.", "沒有較新的已核實發行版本。", "沒有較新的已核實發行版本。", "没有更新的已核实发布版本。"),
+    "A newer release exists. Verifiable packages are not yet available for this platform.": (
+        "A newer release exists. Verifiable packages are not yet available for this platform.",
+        "A newer release exists. Verifiable packages are not yet available for this platform.",
+        "有較新的發行版本。此平台暫未有可核實的套件。",
+        "有較新的發行版本。此平台目前尚無可驗證的套件。",
+        "有较新的发行版本。此平台暂未提供可验证的软件包。"),
     "Update verification failed or was cancelled.": ("Update verification failed or was cancelled.", "Update verification failed or was cancelled.", "更新核實失敗或已取消。", "更新核實失敗或已取消。", "更新核实失败或已取消。"),
     "Source: {0}\nVersion: {1}\nPublisher: KingsleyHK0323 (unsigned)\nFile: {2}\nSize: {3} bytes\nSHA-256: {4}": (
         "Source: {0}\nVersion: {1}\nPublisher: KingsleyHK0323 (unsigned)\nFile: {2}\nSize: {3} bytes\nSHA-256: {4}",
@@ -534,13 +543,16 @@ def open_update_dialog(parent, *, current_version, platform, channel, language=N
                 else:
                     launch_failed()
             elif operation == "check":
-                if value is None:
-                    set_status("No newer verified release is available.")
-                elif getattr(value, "kind", None) != state["selection"]:
+                if value.offer is None:
+                    set_status(
+                        "A newer release exists. Verifiable packages are not yet available for this platform."
+                        if value.newer_packages_unavailable else "No newer verified release is available."
+                    )
+                elif getattr(value.offer, "kind", None) != state["selection"]:
                     check_failed()
                 else:
-                    state["offer"] = value
-                    show_offer(value)
+                    state["offer"] = value.offer
+                    show_offer(value.offer)
             elif operation == "download":
                 offer = state["offer"]
                 path = getattr(value, "path", None)
@@ -595,9 +607,20 @@ def open_update_dialog(parent, *, current_version, platform, channel, language=N
         state["offer"] = state["verified"] = state["notice"] = None
         set_details()
         set_status("Checking for updates…")
-        submit("check", lambda: service.check(
-            current_version, platform=platform, channel=channel, kind=chosen,
-            consent=True, cancel=cancelled))
+        def check_selected_package():
+            options = dict(platform=platform, channel=channel, kind=chosen, consent=True, cancel=cancelled)
+            detailed_check = getattr(type(service), "check_result", None)
+            # A legacy override of check() must not be bypassed by an inherited method.
+            legacy_override = (detailed_check is _NATIVE_CHECK_RESULT
+                               and getattr(service.check, "__func__", None) is not _NATIVE_CHECK)
+            if callable(detailed_check) and not legacy_override:
+                result = service.check_result(current_version, **options)
+                if not isinstance(result, UpdateCheckResult):
+                    raise TypeError("Invalid update check result.")
+                return result
+            return UpdateCheckResult(service.check(current_version, **options))
+
+        submit("check", check_selected_package)
 
     action_buttons = []
     if choose or kinds:

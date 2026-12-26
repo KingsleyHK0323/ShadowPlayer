@@ -7189,6 +7189,7 @@ class ScopeTests(unittest.TestCase):
         from shadowplayer_worker.providers.ai_request_preview import (
             REVIEW_ERROR, RequestReviewError, ReviewEpoch, build_request_review,
         )
+        from shadowplayer_worker.perception import observation_locator as locator
         from shadowplayer_worker.perception.scope_reading import prepare_masked_png, summarize_frame_changes
 
         path = Path(__file__).resolve().parents[3] / "src/python/shadowplayer_worker/app/scope_preview.py"
@@ -7214,10 +7215,24 @@ class ScopeTests(unittest.TestCase):
 
         cases = (("text", "signal_review"), ("vision", "signal_review"),
                  ("vision", "scope_reading"))
+        # OpenAI-Codex_SourceCode05
+        cancellation_changes = {
+            "cancel_frame": {"visual_frame_id": 2, "visual_frame_captured_at_ms": 20},
+            "cancel_source": {"source_label": "Different source"},
+            "cancel_generation": {"visual_scope_generation": 2},
+            "cancel_revision": {"visual_scope_revision": 5},
+            "cancel_mask": {"vision_masks": [(5, 5, 12, 12)]},
+            "cancel_page": {"active_page": "home"},
+            "cancel_unpaused": {"preview_running": True},
+            "cancel_late_revocation": {},
+        }
         for modality, purpose in cases:
             if modality == "vision" and Image is None:
                 continue
-            for decision in ("cancel", "stale", "reenter", "late", "send"):
+            decisions = ("cancel", "stale", "reenter", "late", "send")
+            if purpose == "scope_reading":
+                decisions += tuple(cancellation_changes)
+            for decision in decisions:
                 with self.subTest(modality=modality, purpose=purpose, decision=decision):
                     cfg = ProviderConfig(mode="local", provider="custom", modality=modality,
                                          endpoint="http://127.0.0.1:9000/v1/chat/completions",
@@ -7251,6 +7266,7 @@ class ScopeTests(unittest.TestCase):
                         ai_worker_token=None, ai_worker_after=None, ai_worker_scope=None,
                         ai_active_mailbox=None, ai_request_serial=0, ai_result_request_token=None,
                         ai_inspection=None, ai_observation=None, ai_reviewed=False,
+                        ai_location_context=None, visual_scope_revision=4,
                         ai_review_epoch=ReviewEpoch(), ai_send_gate=OneShotSendGate(),
                         ai_transport_slots=BoundedSemaphore(1), session=SimpleNamespace(
                             generation=1, accepts_result=lambda token: token == 1),
@@ -7274,8 +7290,8 @@ class ScopeTests(unittest.TestCase):
                         scene_category_history_opt_in=SimpleNamespace(get=lambda: False),
                         scene_history_ticket=[None], clear_scene_history=Mock(),
                         discard_scene_history_request=Mock(),
-                        clear_numeric_reading=Mock(), discard_numeric_reading_request=Mock(),
-                        consume_vision_review=Mock(),
+                        clear_numeric_reading=Mock(), clear_numeric_confirmation=Mock(),
+                        discard_numeric_reading_request=Mock(), consume_vision_review=Mock(),
                         clear_location_preview=Mock(), refresh_ai_location_choices=Mock(),
                         root=SimpleNamespace(after=lambda *_a: "timer", after_cancel=lambda *_a: None),
                         authorized_source_is_current=lambda *_a: True, clear=Mock(),
@@ -7298,11 +7314,39 @@ class ScopeTests(unittest.TestCase):
                         extra = [standalone("clear_numeric_reading"), standalone("clear_reading_baseline")]
                     else:
                         extra = []
+                    had_location = purpose == "scope_reading" and (
+                        decision in ("cancel", "send") or decision in cancellation_changes
+                    )
+                    if had_location:
+                        location_row = SimpleNamespace(kind="text", index=0)
+                        prior_result = SimpleNamespace(modality="scope_reading")
+                        views = {
+                            key: {"rows": (), "selector": Mock(), "message": Mock()}
+                            for key in ("monitor_ai", "ai")
+                        }
+                        env.update(
+                            ai_inspection=prior_result, ai_result_request_token=17,
+                            ai_visual_verification=SimpleNamespace(observations=(location_row,)),
+                            ai_signal_binding=object(), visual_scope_mode="one_shot_region",
+                            location_views=views, locator=locator,
+                        )
+                        extra += [standalone(name) for name in (
+                            "ai_location_fingerprint", "refresh_ai_location_choices", "current_location_data",
+                        )]
                     module = ast.fix_missing_locations(ast.Module(
                         body=extra + [standalone("finish_ai_request"), standalone("inspect_with_ai")],
                         type_ignores=[],
                     ))
                     exec(compile(module, str(path), "exec"), env)
+                    if had_location:
+                        previous_location = env["ai_location_fingerprint"]()
+                        env["ai_location_context"] = previous_location
+                        env["refresh_ai_location_choices"]()
+                        self.assertEqual(views["monitor_ai"]["rows"], (location_row,))
+                        if decision == "cancel_late_revocation":
+                            def revoke_source(_token):
+                                env["_request_visual_source_is_current"] = lambda *_args: False
+                            env["discard_scene_history_request"] = revoke_source
 
                     def review(_root, facts, *, is_current):
                         self.assertTrue(is_current())
@@ -7313,11 +7357,19 @@ class ScopeTests(unittest.TestCase):
                         else:
                             self.assertEqual(hashlib.sha256(facts.image_png).hexdigest(),
                                              facts.image_sha256)
+                        if had_location:
+                            self.assertIsNone(env["ai_location_context"])
+                            for view in views.values():
+                                self.assertEqual(view["rows"], ())
+                            with self.assertRaises(locator.LocatorError):
+                                env["current_location_data"]("monitor_ai")
+                        if decision in cancellation_changes:
+                            env.update(cancellation_changes[decision])
                         if decision == "stale":
                             env["ai_review_epoch"].invalidate()
                         if decision == "reenter":
                             env["inspect_with_ai"](purpose)
-                        return decision != "cancel"
+                        return decision != "cancel" and decision not in cancellation_changes
 
                     env["review_ai_request"] = review
                     with patch.object(scope_module, "authorized_source_is_current", return_value=True):
@@ -7330,6 +7382,17 @@ class ScopeTests(unittest.TestCase):
                     self.assertEqual(len(sent), int(decision in ("send", "reenter")))
                     if sent:
                         self.assertEqual(hashlib.sha256(sent[0]).hexdigest(), env["reviewed_digest"])
+                    if had_location:
+                        self.assertIsNone(env["ai_signal_binding"])
+                        env["clear_location_preview"].assert_called_once_with()
+                        if decision == "cancel":
+                            self.assertIs(env["ai_inspection"], prior_result)
+                            self.assertIs(env["ai_location_context"], previous_location)
+                            env["ai_text"].set.assert_not_called()
+                        else:
+                            self.assertIsNone(env["ai_location_context"])
+                        for view in views.values():
+                            self.assertEqual(view["rows"], (location_row,) if decision == "cancel" else ())
                     if manual_history:
                         self.assertEqual(history._frame, 1)
                         row.value, row.text = 75, "Health: 75%"
@@ -7443,56 +7506,120 @@ class ScopeTests(unittest.TestCase):
             env["review_ai"](True)
             candidate.assert_called_once()
 
-        # Confirmed scope reads compare locally without accepting a training label.
+        # A visible scope read must be approved separately from sending its one AI request.
+        # OpenAI-Codex_SourceCode05
         from shadowplayer_worker.perception.scope_reading import (
             NumericReadingSession, StaleNumericReading, format_numeric_reading_history,
         )
+        history = NumericReadingSession()
+        clock = [1.0]
+        confirmation = Mock()
         env.update(
             NumericReadingSession=NumericReadingSession, StaleNumericReading=StaleNumericReading,
             format_numeric_reading_history=format_numeric_reading_history,
-            numeric_reading_session=NumericReadingSession(), numeric_reading_revision=[0],
+            numeric_reading_session=history, numeric_reading_revision=[0],
             numeric_reading_ticket=[None], numeric_reading_expiry=[None],
+            numeric_confirmation_pending=[None], numeric_confirmation_expiry=[None],
+            numeric_confirmation_busy=[False], numeric_confirmation_button=Mock(),
             numeric_history_text=SimpleNamespace(set=Mock()), root=SimpleNamespace(
-                after=Mock(return_value="timer"), after_cancel=Mock()),
+                after=Mock(side_effect=lambda *_args: object()), after_cancel=Mock()),
             numeric_reading_opt_in=SimpleNamespace(get=lambda: True),
             current_reading_scope_key=lambda: ("same authorized scope",),
             reading_baseline_revision=0, reading_baseline=None, reading_baseline_scope=None,
             reading_baseline_frame_id=None, reading_baseline_captured_at_ms=None,
-            local_change_reference=object(),
+            local_change_reference=object(), visual_scope_revision=1,
+            canvas=SimpleNamespace(winfo_viewable=lambda: 1), mask_mode=False,
+            preview_running=False, visual_scope_mode="one_shot_region", monotonic=lambda: clock[0],
+            messagebox=SimpleNamespace(askokcancel=confirmation), language=SimpleNamespace(text=lambda value: value),
         )
         helpers = ast.fix_missing_locations(ast.Module(
-            body=[standalone(name) for name in ("clear_numeric_reading", "discard_numeric_reading_request",
-                                                "clear_reading_baseline", "schedule_numeric_reading_expiry")],
+            body=[standalone(name) for name in (
+                "ai_location_fingerprint", "refresh_numeric_confirmation_button",
+                "clear_numeric_confirmation", "clear_numeric_reading", "discard_numeric_reading_request",
+                "clear_reading_baseline", "schedule_numeric_reading_expiry",
+                "numeric_confirmation_is_current", "stage_numeric_confirmation", "confirm_numeric_reading",
+            )],
             type_ignores=[],
         ))
         exec(compile(helpers, str(path), "exec"), env)
+
+        def publish_reading(token, frame_id, value):
+            previous_frame = history._frame
+            env["clear_reading_baseline"](preserve_numeric=True)
+            reading = InspectionResult(
+                (TextObservation("Score", "en", .9, (.1, .1, .2, .2), value),),
+                (), None, "scope_reading",
+            )
+            current_scope = list(scope)
+            current_scope[10] = "scope_reading"
+            current_scope[14:17] = [frame_id, frame_id * 10, env["reading_baseline_revision"]]
+            current_scope[19:21] = [False, None]
+            current_scope[21] = None
+            box = scope_module.AIRequestMailbox(token)
+            self.assertTrue(box.claim_worker())
+            self.assertTrue(box.publish((token, reading, None, None)))
+            env.update(ai_active_mailbox=box, ai_worker_token=token, ai_worker_busy=True,
+                       ai_worker_scope=tuple(current_scope), visual_frame_id=frame_id,
+                       visual_frame_captured_at_ms=frame_id * 10)
+            env["numeric_reading_ticket"][0] = (token, 0, 2, "monitor")
+            env["poll_ai"](box, 1, env["ai_review_epoch"].begin())
+            self.assertIsNone(env["numeric_reading_ticket"][0])
+            self.assertIsNotNone(env["numeric_confirmation_pending"][0])
+            self.assertEqual(history._frame, previous_frame)
+            return reading
+
+        def decide(approved):
+            confirmation.return_value = approved
+            env["confirm_numeric_reading"]()
+            self.assertEqual(confirmation.call_args.kwargs["default"], "cancel")
+            self.assertIsNone(env["numeric_confirmation_pending"][0])
+
         with patch.object(scope_module, "authorized_source_is_current", return_value=True):
-            for token, frame_id, value in ((8, 2, 5), (9, 3, 8)):
-                env["clear_reading_baseline"](preserve_numeric=True)
-                reading = InspectionResult(
-                    (TextObservation("Score", "en", .9, (.1, .1, .2, .2), value),),
-                    (), None, "scope_reading",
-                )
-                current_scope = list(scope)
-                current_scope[10] = "scope_reading"
-                current_scope[14:17] = [frame_id, frame_id * 10, env["reading_baseline_revision"]]
-                current_scope[19:21] = [False, None]
-                current_scope[21] = None
-                box = scope_module.AIRequestMailbox(token)
-                self.assertTrue(box.claim_worker())
-                self.assertTrue(box.publish((token, reading, None, None)))
-                env.update(ai_active_mailbox=box, ai_worker_token=token, ai_worker_busy=True,
-                           ai_worker_scope=tuple(current_scope), visual_frame_id=frame_id,
-                           visual_frame_captured_at_ms=frame_id * 10)
-                env["numeric_reading_ticket"][0] = (token, 0, 2, "monitor")
-                env["poll_ai"](box, 1, env["ai_review_epoch"].begin())
-                self.assertIsNone(env["numeric_reading_ticket"][0])
+            reading = publish_reading(8, 2, 90)
+            old_timeout = env["root"].after.call_args.args[1]
+            decide(False)
+            self.assertIsNone(history._frame)
+            self.assertIs(env["ai_inspection"], reading)
+            self.assertIsNotNone(env["ai_location_context"])
+
+            publish_reading(9, 3, 13)
+            pending = env["numeric_confirmation_pending"][0]
+            old_timeout()
+            self.assertIs(env["numeric_confirmation_pending"][0], pending)
+            decide(True)
+            self.assertNotIn("-77", env["numeric_history_text"].set.call_args.args[0])
+            self.assertEqual(history._frame, 3)
+
+            publish_reading(10, 4, 12)
+            decide(True)
+            publish_reading(11, 5, 90)
+            decide(False)
+            self.assertEqual(history._frame, 4)
+            publish_reading(12, 6, 13)
+            decide(True)
             shown = env["numeric_history_text"].set.call_args.args[0]
-            self.assertIn("5 → 8", shown)
-            self.assertIn("difference +3", shown)
+            self.assertIn("12 → 13", shown)
+            self.assertIn("difference +1", shown)
             self.assertIsNone(env["ai_signal_binding"])
+
+            publish_reading(13, 7, 99)
+            calls = confirmation.call_count
+            clock[0] += 31
+            env["confirm_numeric_reading"]()
+            self.assertEqual(confirmation.call_count, calls)
+            self.assertEqual(history._frame, 6)
+            self.assertIsNone(env["numeric_confirmation_pending"][0])
+
+            publish_reading(14, 8, 100)
+            def replace_scope(*_args, **_kwargs):
+                env["visual_scope_revision"] += 1
+                return True
+            confirmation.side_effect = replace_scope
+            env["confirm_numeric_reading"]()
+            self.assertEqual(history._frame, 6)
+            self.assertIsNone(env["numeric_confirmation_pending"][0])
             env["clear_reading_baseline"]()
-            self.assertIsNone(env["numeric_reading_session"]._frame)
+            self.assertIsNone(history._frame)
 
     def test_numeric_opt_in_and_consumed_vision_consent_are_separate(self):
         # OpenAI-Codex
@@ -7523,7 +7650,8 @@ class ScopeTests(unittest.TestCase):
                    ai_review_epoch=epoch, numeric_reading_session=history,
                    numeric_reading_revision=[0], numeric_reading_ticket=[(7, 0, 1, "monitor")],
                    numeric_reading_expiry=[None], root=SimpleNamespace(after=Mock(side_effect=["a", "b"]),
-                   after_cancel=Mock()), numeric_history_text=SimpleNamespace(set=Mock()))
+                   after_cancel=Mock()), numeric_history_text=SimpleNamespace(set=Mock()),
+                   clear_numeric_confirmation=Mock())
         exec(compile(ast.fix_missing_locations(ast.Module(body=functions, type_ignores=[])),
                      str(path), "exec"), env)
         consent.callback = env["vision_review_changed"]
@@ -7579,6 +7707,7 @@ class ScopeTests(unittest.TestCase):
             reading_baseline_revision=4, numeric_reading_revision=[0],
             numeric_reading_expiry=[None], numeric_reading_ticket=[None],
             numeric_reading_session=Mock(), numeric_history_text=SimpleNamespace(set=Mock()),
+            clear_numeric_confirmation=Mock(),
             ai_config=object(), ai_config_label=SimpleNamespace(set=Mock()),
             invalidate_analysis=Mock(), status=SimpleNamespace(set=Mock()),
             applying_local_model=[False], invalidate_local_lookup=Mock(),

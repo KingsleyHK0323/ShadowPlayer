@@ -70,6 +70,46 @@ MESSAGES: dict[str, tuple[str, str, str, str]] = {
         "在本機比較已確認的數字讀值",
         "在本地比较已确认的数字读数",
     ),
+    # OpenAI-Codex_SourceCode05
+    "Confirm all numeric readings…": (
+        "Confirm all numeric readings…", "確認全部數字讀值…", "確認全部數字讀值…", "确认全部数字读数…",
+    ),
+    "Check the shown numeric readings against this paused image. Use all eligible readings for local comparison? Cancel keeps the previous baseline.": (
+        "Check the shown numeric readings against this paused image. Use all eligible readings for local comparison? Cancel keeps the previous baseline.",
+        "請對照這張暫停影像，核對畫面上的數字讀值。要將所有符合條件的讀值用於本機比較嗎？取消會保留原有基準。",
+        "請對照這張暫停影像，核對畫面上的數字讀值。要將所有符合條件的讀值用於本機比較嗎？取消會保留原有基準。",
+        "请对照这张暂停图像，核对画面上的数字读数。要将所有符合条件的读数用于本地比较吗？取消会保留原有基准。",
+    ),
+    "Numeric readings were not confirmed. The previous comparison baseline was kept.": (
+        "Numeric readings were not confirmed. The previous comparison baseline was kept.",
+        "數字讀值未確認，已保留原有比較基準。",
+        "數字讀值未確認，已保留原有比較基準。",
+        "数字读数未确认，已保留原有比较基准。",
+    ),
+    "No eligible numeric readings were confirmed.": (
+        "No eligible numeric readings were confirmed.",
+        "沒有符合條件的數字讀值獲確認。",
+        "沒有符合條件的數字讀值獲確認。",
+        "没有符合条件的数字读数获确认。",
+    ),
+    "Numeric readings confirmed for local comparison.": (
+        "Numeric readings confirmed for local comparison.",
+        "數字讀值已確認，可用於本機比較。",
+        "數字讀值已確認，可用於本機比較。",
+        "数字读数已确认，可用于本地比较。",
+    ),
+    "This reading is older than the latest confirmed reading. The newer baseline was kept.": (
+        "This reading is older than the latest confirmed reading. The newer baseline was kept.",
+        "此讀值比最近確認的讀值早，已保留較新的基準。",
+        "此讀值比最近確認的讀值早，已保留較新的基準。",
+        "此读数比最近确认的读数早，已保留较新的基准。",
+    ),
+    "The numeric comparison could not be updated.": (
+        "The numeric comparison could not be updated.",
+        "無法更新數字比較。",
+        "無法更新數字比較。",
+        "无法更新数字比较。",
+    ),
     "Compare scene categories locally": (
         "Compare scene categories locally", "在本機比較場景分類", "在本機比較場景分類", "在本地比较场景分类",
     ),

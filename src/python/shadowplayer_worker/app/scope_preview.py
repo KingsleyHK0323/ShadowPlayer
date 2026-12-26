@@ -6783,6 +6783,11 @@ def main(argv=None, *, _dpi_context_active=False):
         ai_toolbar_top, text="Compare confirmed numeric readings locally",
         variable=numeric_reading_opt_in,
     ).pack(anchor="w", pady=2)
+    numeric_confirmation_button = ttk.Button(
+        ai_toolbar_top, text="Confirm all numeric readings…",
+        command=lambda: confirm_numeric_reading(), state="disabled",
+    )
+    numeric_confirmation_button.pack(fill="x", pady=2)
     ttk.Checkbutton(
         ai_toolbar_top, text="Compare scene categories locally",
         variable=scene_category_history_opt_in,
@@ -7975,13 +7980,37 @@ def main(argv=None, *, _dpi_context_active=False):
     numeric_reading_revision = [0]
     numeric_reading_ticket = [None]
     numeric_reading_expiry = [None]
+    numeric_confirmation_pending = [None]
+    numeric_confirmation_expiry = [None]
+    numeric_confirmation_busy = [False]
     scene_history_session = [None]
     scene_history_revision = [0]
     scene_history_ticket = [None]
     scene_history_expiry = [None]
     scene_history_expiry_serial = [0]
 
+    # OpenAI-Codex_SourceCode05
+    def refresh_numeric_confirmation_button():
+        try:
+            numeric_confirmation_button.configure(state=(
+                "normal" if numeric_confirmation_pending[0] is not None
+                and not numeric_confirmation_busy[0] else "disabled"
+            ))
+        except tk.TclError:
+            pass
+
+    def clear_numeric_confirmation():
+        numeric_confirmation_pending[0] = None
+        previous, numeric_confirmation_expiry[0] = numeric_confirmation_expiry[0], None
+        if previous is not None:
+            try:
+                root.after_cancel(previous)
+            except Exception:
+                pass
+        refresh_numeric_confirmation_button()
+
     def clear_numeric_reading():
+        clear_numeric_confirmation()
         numeric_reading_revision[0] += 1
         if numeric_reading_expiry[0] is not None:
             try:
@@ -8002,10 +8031,111 @@ def main(argv=None, *, _dpi_context_active=False):
         def expire():
             if numeric_reading_expiry[0] is not None and numeric_reading_expiry[0][1] == token:
                 numeric_reading_expiry[0] = None
-                clear_numeric_reading()
+                numeric_reading_session.clear()
+                numeric_history_text.set("")
 
         timer = root.after(30_000, expire)
         numeric_reading_expiry[0] = (timer, token)
+
+    def numeric_confirmation_is_current(pending):
+        if pending is None or numeric_confirmation_pending[0] is not pending:
+            return False
+        ticket, generation, revision, location_context, deadline = pending
+        return (
+            numeric_reading_opt_in.get() is True
+            and numeric_reading_revision[0] == ticket[1]
+            and visual_scope_generation == ticket[2] and visual_scope_revision == revision
+            and active_page == ticket[3] == "monitor"
+            and not (ai_worker_busy or ai_review_busy or historical_review_busy or preview_running)
+            and mask_mode is False and frame is not None
+            and visual_scope_mode in ("selected_window", "one_shot_region")
+            and canvas.winfo_viewable() == 1
+            and session.accepts_result(generation)
+            and ai_result_request_token == ticket[0]
+            and getattr(ai_inspection, "modality", None) == "scope_reading"
+            and ai_visual_verification is not None and bool(ai_visual_verification.observations)
+            and _current_visual_source_is_current(target, source_label)
+            and ai_location_context == location_context == ai_location_fingerprint()
+            and numeric_confirmation_pending[0] is pending and monotonic() < deadline
+        )
+
+    def stage_numeric_confirmation(ticket, generation):
+        if ticket[3] != "monitor" or ai_location_context is None:
+            return
+        clear_numeric_confirmation()
+        pending = (ticket, generation, visual_scope_revision, ai_location_context, monotonic() + 30.0)
+        numeric_confirmation_pending[0] = pending
+
+        def expire():
+            if numeric_confirmation_pending[0] is pending:
+                numeric_confirmation_expiry[0] = None
+                clear_numeric_confirmation()
+
+        try:
+            if numeric_confirmation_is_current(pending):
+                numeric_confirmation_expiry[0] = root.after(30_000, expire)
+                refresh_numeric_confirmation_button()
+                numeric_history_text.set("")
+                return
+        except Exception:
+            pass
+        clear_numeric_confirmation()
+
+    def confirm_numeric_reading():
+        pending = numeric_confirmation_pending[0]
+        if pending is None or numeric_confirmation_busy[0]:
+            return
+        numeric_confirmation_busy[0] = True
+        try:
+            refresh_numeric_confirmation_button()
+            if not numeric_confirmation_is_current(pending):
+                raise ValueError("Reading unavailable")
+            confirmed = messagebox.askokcancel(
+                language.text("Confirm all numeric readings…"),
+                language.text(
+                    "Check the shown numeric readings against this paused image. "
+                    "Use all eligible readings for local comparison? Cancel keeps the previous baseline."
+                ),
+                default="cancel", parent=root,
+            )
+            if not numeric_confirmation_is_current(pending):
+                raise ValueError("Reading unavailable")
+            if confirmed is not True:
+                status.set("Numeric readings were not confirmed. The previous comparison baseline was kept.")
+                return
+            ticket, _generation, _revision, location_context, _deadline = pending
+            candidate = numeric_reading_session.preview(
+                tuple(ai_inspection.text), ai_visual_verification,
+                scope=(location_context[0], ticket[2], ticket[3], id(ai_config)),
+                frame_id=location_context[1], captured_at_ms=location_context[2],
+                is_current=lambda: numeric_confirmation_is_current(pending),
+            )
+            if not any(row.current is not None for row in candidate.history.rows):
+                status.set("No eligible numeric readings were confirmed.")
+                return
+            rendered = format_numeric_reading_history(candidate.history)
+            if _contains_configured_secret(rendered, current_configured_secrets()):
+                raise ValueError("Reading unavailable")
+            numeric_reading_session.commit(
+                candidate, is_current=lambda: numeric_confirmation_is_current(pending),
+            )
+            try:
+                schedule_numeric_reading_expiry(ticket[0])
+                numeric_history_text.set(rendered)
+                status.set("Numeric readings confirmed for local comparison.")
+            except Exception:
+                clear_numeric_reading()
+                raise
+        except StaleNumericReading:
+            status.set("This reading is older than the latest confirmed reading. The newer baseline was kept.")
+        except Exception:
+            status.set("The numeric comparison could not be updated.")
+        finally:
+            numeric_confirmation_busy[0] = False
+            if numeric_confirmation_pending[0] is pending:
+                clear_numeric_confirmation()
+            else:
+                refresh_numeric_confirmation_button()
 
     def clear_scene_history():
         """Clear the opt-in category comparison and every callback tied to it. OpenAI-Codex"""
@@ -8079,7 +8209,7 @@ def main(argv=None, *, _dpi_context_active=False):
 
     def discard_numeric_reading_request(token):
         if numeric_reading_ticket[0] is not None and numeric_reading_ticket[0][0] == token:
-            clear_numeric_reading()
+            numeric_reading_ticket[0] = None
         discard_scene_history_request(token)
 
     def numeric_opt_in_changed(*_args):
@@ -12032,6 +12162,8 @@ def main(argv=None, *, _dpi_context_active=False):
         )
         if numeric_reading_ticket[0] is not None:
             clear_numeric_reading()
+        else:
+            clear_numeric_confirmation()
         numeric_history_text.set("")
         nonlocal ai_location_context
         ai_review_epoch.invalidate()
@@ -19949,7 +20081,7 @@ def main(argv=None, *, _dpi_context_active=False):
             discard_scene_history_request(mailbox.request_token)
         if not delivered and numeric_reading_ticket[0] is not None:
             if numeric_reading_ticket[0][0] == mailbox.request_token:
-                clear_numeric_reading()
+                numeric_reading_ticket[0] = None
         ai_review_epoch.invalidate()
         mailbox.cancel()
         ai_active_mailbox = None
@@ -20257,50 +20389,7 @@ def main(argv=None, *, _dpi_context_active=False):
                     scene_category_history_text.set(
                         "Local scene comparison is unavailable. Read a new frame to start again."
                     )
-        ticket = numeric_reading_ticket[0]
-        if ticket is not None and ticket[0] == request_token:
-            def numeric_is_current():
-                return (
-                    numeric_reading_ticket[0] == ticket and numeric_reading_opt_in.get() is True
-                    and numeric_reading_revision[0] == ticket[1]
-                    and visual_scope_generation == ticket[2] and active_page == ticket[3]
-                    and ai_result_request_token == request_token and ai_config is request_config
-                    and visual_frame_id == request_frame_id
-                    and visual_frame_captured_at_ms == request_frame_captured_at_ms
-                    and current_reading_scope_key() == request_numeric_scope
-                    and ai_result_scope_is_current(
-                        session, scope_generation, api, request_target, target,
-                        request_source, source_label, frame, request_frame,
-                        tuple(source_rect) if source_rect is not None else None, request_rect,
-                        tuple(source_size) if source_size is not None else None, request_source_size,
-                        tuple(vision_masks), request_masks, ai_config, request_config,
-                        source_is_current=poll_request_visual_source_is_current,
-                    )
-                )
-
-            request_numeric_scope = current_reading_scope_key()
-            try:
-                if request_purpose != "scope_reading" or verification is None or not numeric_is_current():
-                    raise ValueError("Reading unavailable")
-                history = numeric_reading_session.review(
-                    text_rows, verification,
-                    scope=(request_numeric_scope, ticket[2], ticket[3], id(request_config)),
-                    frame_id=request_frame_id, captured_at_ms=request_frame_captured_at_ms,
-                    is_current=numeric_is_current,
-                )
-                rendered = format_numeric_reading_history(history)
-                if _contains_configured_secret(rendered, configured_secrets) or not numeric_is_current():
-                    raise ValueError("Reading unavailable")
-                schedule_numeric_reading_expiry(request_token)
-                numeric_history_text.set(rendered)
-                numeric_reading_ticket[0] = None
-            except StaleNumericReading:
-                if numeric_reading_ticket[0] == ticket:
-                    numeric_reading_ticket[0] = None
-                numeric_history_text.set("This reading is older than the latest confirmed reading. The newer baseline was kept.")
-            except Exception:
-                discard_numeric_reading_request(request_token)
-                numeric_history_text.set("Local numeric comparison is unavailable. Review a new frame to start again.")
+        # Keep a verified location available independently of numeric confirmation.
         if (verification is not None and active_page == result_page
                 and ai_result_scope_is_current(
                     session, scope_generation, api, request_target, target,
@@ -20316,6 +20405,11 @@ def main(argv=None, *, _dpi_context_active=False):
         else:
             ai_location_context = None
         refresh_ai_location_choices()
+        ticket = numeric_reading_ticket[0]
+        if ticket is not None and ticket[0] == request_token:
+            numeric_reading_ticket[0] = None
+            if request_purpose == "scope_reading":
+                stage_numeric_confirmation(ticket, scope_generation)
         if getattr(result, "modality", None) == "scope_reading":
             try:
                 status.set("Read-only vision response received. Check the text and region descriptions; completeness is not guaranteed. No action was proposed or executed.")
@@ -20385,6 +20479,13 @@ def main(argv=None, *, _dpi_context_active=False):
                     pass
                 status.set("No vision request was prepared because the selected crop has no valid unmasked pixels.")
                 return
+        # Keep only the previous read-only locator context for a declined scope read.
+        # OpenAI-Codex_SourceCode05
+        previous_location = None
+        if (purpose == "scope_reading" and not preview_running
+                and ai_location_context is not None
+                and ai_location_context == ai_location_fingerprint()):
+            previous_location = (ai_location_context, visual_scope_revision)
         clear_location_preview()
         ai_location_context = None
         ai_signal_binding = None
@@ -20439,7 +20540,8 @@ def main(argv=None, *, _dpi_context_active=False):
                 request_baseline_captured_at_ms = reading_baseline_captured_at_ms
         ai_request_serial += 1
         request_token = ai_request_serial
-        if purpose == "scope_reading" and numeric_reading_opt_in.get() is True:
+        if purpose == "scope_reading" and request_page == "monitor" and numeric_reading_opt_in.get() is True:
+            clear_numeric_confirmation()
             numeric_reading_ticket[0] = (
                 request_token, numeric_reading_revision[0], request_scope_generation, request_page,
             )
@@ -20499,12 +20601,10 @@ def main(argv=None, *, _dpi_context_active=False):
                 api, request_target, request_source, None,
             )
 
-        def request_scope_is_current():
+        def request_visual_snapshot_is_current():
             return (
-                ai_review_epoch.current(review_ticket)
-                and active_page == request_page and visual_scope_generation == request_scope_generation
-                and ai_active_mailbox is mailbox and ai_worker_token == request_token
-                and ai_worker_busy and ai_result_scope_is_current(
+                active_page == request_page and visual_scope_generation == request_scope_generation
+                and ai_result_scope_is_current(
                     session, scope_generation, api, request_target, target,
                     request_source, source_label, frame, request_frame,
                     tuple(source_rect) if source_rect is not None else None, request_rect,
@@ -20512,6 +20612,15 @@ def main(argv=None, *, _dpi_context_active=False):
                     tuple(vision_masks), request_masks, ai_config, request_config,
                     source_is_current=request_visual_source_is_current,
                 )
+                and visual_frame_id == request_frame_id
+                and visual_frame_captured_at_ms == request_frame_captured_at_ms
+            )
+
+        def request_scope_is_current():
+            return (
+                ai_review_epoch.current(review_ticket)
+                and ai_active_mailbox is mailbox and ai_worker_token == request_token
+                and ai_worker_busy and request_visual_snapshot_is_current()
                 and (request_config.provider != "ollama_local" or (
                     isinstance(request_local_model_proof, VerifiedLocalModel)
                     and ai_local_model_proof is request_local_model_proof
@@ -20519,8 +20628,6 @@ def main(argv=None, *, _dpi_context_active=False):
                     and request_local_model_proof.identity.name == request_config.model
                     and request_local_model_proof.modality == request_config.modality
                 ))
-                and visual_frame_id == request_frame_id
-                and visual_frame_captured_at_ms == request_frame_captured_at_ms
                 and ai_review_epoch.current(review_ticket)
             )
 
@@ -20649,6 +20756,13 @@ def main(argv=None, *, _dpi_context_active=False):
         if confirmed is not True:
             status.set("AI request cancelled. No model request was sent.")
             if finish_ai_request(mailbox):
+                if (previous_location is not None and request_visual_snapshot_is_current()
+                        and ai_active_mailbox is None and not ai_worker_busy and not preview_running
+                        and ai_location_context is None
+                        and visual_scope_revision == previous_location[1]
+                        and ai_location_fingerprint() == previous_location[0]):
+                    ai_location_context = previous_location[0]
+                    refresh_ai_location_choices()
                 update_ai_buttons()
             return
 

@@ -23,7 +23,7 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 from shadowplayer_worker.perception.scope_reading import SCENE_KINDS
 from shadowplayer_worker.providers.ollama_local import (
     LocalModelIdentity, OllamaLocalClient, OllamaLocalError,
-    OllamaLocalErrorCode, validate_local_endpoint,
+    OllamaLocalErrorCode, is_local_model_reference, validate_local_endpoint,
 )
 from shadowplayer_worker.privacy.secret_redaction import redact_configured_secrets
 from shadowplayer_worker.privacy.verified_storage import write_verified_exclusive
@@ -260,7 +260,13 @@ class ProviderConfig:
         if self.modality == "vision" and not provider_supports_vision(
                 self.provider, self.model if isinstance(self.model, str) else ""):
             raise ProviderError("This provider does not support image requests")
-        if not isinstance(self.model, str) or not self.model.strip() or len(self.model) > 128:
+        # OpenAI-Codex_SourceCode01: local configuration and metadata share the same name rules.
+        if self.provider == "ollama_local":
+            if _has_cloud_model_marker(self.model):
+                raise ProviderError("Cloud-tagged models are not allowed through local endpoints")
+            if not is_local_model_reference(self.model):
+                raise ProviderError("Enter a valid Ollama local model name")
+        elif not isinstance(self.model, str) or not self.model.strip() or len(self.model) > 128:
             raise ProviderError("Enter a model name up to 128 characters")
         if _has_unsafe_display_characters(self.model):
             raise ProviderError("The model name contains characters that cannot be displayed safely")
@@ -306,7 +312,7 @@ class ProviderConfig:
                 loopback = False
             if parsed.scheme != "http" or not loopback:
                 raise ProviderError("Local mode accepts HTTP loopback endpoints only")
-            if self.provider in ("ollama_local", "custom") and _has_cloud_model_marker(self.model):
+            if self.provider == "custom" and _has_cloud_model_marker(self.model):
                 raise ProviderError("Cloud-tagged models are not allowed through local endpoints")
         else:
             if parsed.scheme != "https":
@@ -443,10 +449,14 @@ class ReviewLedger:
         if (type(accepted) is not bool or type(training_label_added) is not bool
                 or (training_label_added and not accepted)
                 or not isinstance(reason, str) or len(reason) > 500
-                or mode not in ("local", "cloud") or not isinstance(model, str)
-                or not model.strip() or len(model) > 128
+                or mode not in ("local", "cloud")
                 or not isinstance(provider, str) or provider not in PROVIDER_DEFAULTS
                 or accepted and not reason.strip()):
+            raise ValueError("Invalid review decision")
+        if provider == "ollama_local":
+            if mode != "local" or not is_local_model_reference(model):
+                raise ValueError("Invalid review decision")
+        elif not isinstance(model, str) or not model.strip() or len(model) > 128:
             raise ValueError("Invalid review decision")
         if _contains_configured_secret(
                 [reason, suggestion.reason, model], configured_secrets):

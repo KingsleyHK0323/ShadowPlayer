@@ -1,4 +1,9 @@
-"""Offline tests for bounded local learning-workspace operations. OpenAI-Codex_beta_workspace; OpenAI-Codex."""
+"""Offline tests for bounded local learning-workspace operations.
+
+OpenAI-Codex_beta_workspace
+OpenAI-Codex
+OpenAI-Codex_SourceCode02
+"""
 
 import hashlib
 import ast
@@ -11,7 +16,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
 from shadowplayer_worker.workspace.learning_workspace import (
@@ -306,7 +311,7 @@ class LearningWorkspaceTests(unittest.TestCase):
 
     def test_json_rejects_duplicate_keys_nonfinite_numbers_and_nesting_limits(self):
         private_key = "private-payload"
-        nesting = sys.getrecursionlimit() + 32
+        nesting = workspace_api.MAX_DOCUMENT_JSON_DEPTH + 1
         cases = (
             (r'{"nested":{"private-payload":1,"private-\u0070ayload":2}}', "duplicate key"),
             ('{"n": NaN}', "Non-finite"),
@@ -325,6 +330,42 @@ class LearningWorkspaceTests(unittest.TestCase):
                     format_document_text(text, ".json")
                 self.assertNotIn(private_key, str(raised.exception))
                 self.assertEqual(format_document_text(text + "\n", ".jsonl"), text + "\n")
+
+    def test_json_container_depth_limit_ignores_delimiters_inside_unicode_strings(self):
+        limit = workspace_api.MAX_DOCUMENT_JSON_DEPTH
+        value = '[{"fake":"]"}]' * (limit + 1) + '界\u2028\u2029\u0085' + '\\ "quoted" \\'
+        leaf = json.dumps(value, ensure_ascii=False)
+
+        def nested(depth):
+            opening = ['{"層":' if index % 2 == 0 else "[" for index in range(depth)]
+            closing = ["}" if token.startswith("{") else "]" for token in reversed(opening)]
+            return "".join(opening) + leaf + "".join(closing)
+
+        exact = nested(limit)
+        too_deep = nested(limit + 1)
+        self.assertEqual(validate_document_text(leaf, ".json"), ())
+        self.assertEqual(validate_document_text(exact, ".json"), ())
+        pretty = format_document_text(exact, ".json")
+        self.assertEqual(json.loads(pretty), json.loads(exact))
+        self.assertEqual(format_document_text(exact + "\n", ".jsonl"), exact + "\n")
+
+        with patch.object(workspace_api.json, "loads", side_effect=AssertionError(
+            "The over-limit value reached the decoder"
+        )) as decode:
+            issue, = validate_document_text(too_deep, ".json")
+            self.assertEqual(issue.message, "JSON nesting exceeds the supported depth")
+            with self.assertRaisesRegex(ValueError, "JSON nesting exceeds the supported depth"):
+                format_document_text(too_deep, ".json")
+            decode.assert_not_called()
+
+        text = '{ "before": 1 }\n' + too_deep + '\n{ "after": 2 }\n'
+        issue, = validate_document_text(text, ".jsonl")
+        self.assertEqual((issue.line, issue.column), (2, 1))
+        self.assertIn("nesting", issue.message)
+        self.assertEqual(
+            format_document_text(text, ".jsonl"),
+            '{"before":1}\n' + too_deep + '\n{"after":2}\n',
+        )
 
     def test_json_large_integer_decoder_error_is_a_safe_validation_issue(self):
         digit_limit = sys.get_int_max_str_digits()
@@ -1172,17 +1213,48 @@ class LearningWorkspaceTests(unittest.TestCase):
             def get(self, _start, _end):
                 return self.text
 
-        first = {"editor": FakeEditor("draft one"), "document": SimpleNamespace(text="saved one")}
-        second = {"editor": FakeEditor("draft two"), "document": SimpleNamespace(text="saved two")}
+        first_path = self.root / "one.json"
+        second_path = self.root / "two.json"
+        first = {"editor": FakeEditor("draft one"), "tab": "tab-one", "draft_step_after_id": 1,
+                 "document": SimpleNamespace(text="saved one", path=first_path, root=self.root)}
+        second = {"editor": FakeEditor("draft two"), "tab": "tab-two", "draft_step_after_id": 2,
+                  "document": SimpleNamespace(text="saved two", path=second_path, root=self.root)}
         panel = object.__new__(LearningWorkspacePanel)
-        panel.documents = {"one": first, "two": second}
+        toplevel = object()
+        panel.tk = SimpleNamespace(TclError=RuntimeError)
+        panel.shell = SimpleNamespace(winfo_exists=lambda: True, winfo_toplevel=lambda: toplevel)
+        panel.editor_tabs = SimpleNamespace(select=lambda: "tab-one")
+        panel._confirming_pending_changes = False
+        panel.active_root = self.root
+        panel.roots = [self.root]
+        panel.selection_mode_var = SimpleNamespace(get=lambda: False)
+        panel.tree = SimpleNamespace(selection=lambda: ("row-one",))
+        panel.path_by_iid = {"row-one": (self.root, first_path, False)}
+        panel.documents = {str(first_path): first, str(second_path): second}
+        panel.states_by_tab = {"tab-one": first, "tab-two": second}
         panel.database_panels = {}
-        panel.messagebox = SimpleNamespace(askyesnocancel=lambda *args, **kwargs: None)
-        panel._parent = lambda: None
+        prompt = Mock(return_value=None)
+        panel.messagebox = SimpleNamespace(askyesnocancel=prompt)
+        panel._save_state = Mock()
+        panel._replace_editor_text = Mock()
+        panel._record_draft_step = Mock()
+        panel._record_step = Mock()
 
         self.assertFalse(panel.confirm_pending_changes())
+        prompt.assert_called_once()
+        self.assertEqual(prompt.call_args.args[0], "Unsaved learning data")
+        self.assertIn("save all 2 edited file(s)", prompt.call_args.args[1])
+        self.assertEqual(prompt.call_args.kwargs, {"parent": toplevel, "default": "cancel"})
         self.assertEqual(first["editor"].text, "draft one")
         self.assertEqual(second["editor"].text, "draft two")
+        self.assertIs(panel.documents[str(first_path)], first)
+        self.assertIs(panel.documents[str(second_path)], second)
+        self.assertEqual((first["draft_step_after_id"], second["draft_step_after_id"]), (1, 2))
+        self.assertFalse(panel._confirming_pending_changes)
+        panel._save_state.assert_not_called()
+        panel._replace_editor_text.assert_not_called()
+        panel._record_draft_step.assert_not_called()
+        panel._record_step.assert_not_called()
 
     def test_visible_undo_and_redo_call_the_current_editor_history(self):
         class FakeEditor:

@@ -262,6 +262,14 @@ class Offer:
 
 
 @dataclass(frozen=True)
+class UpdateCheckResult:
+    """The offer or the absence reason for a single completed release check."""
+
+    offer: Offer | None
+    newer_packages_unavailable: bool = False
+
+
+@dataclass(frozen=True)
 class Verified:
     offer: Offer
     path: Path
@@ -555,6 +563,13 @@ class UpdateService:
 
     def check(self, current_version, *, platform, channel, consent, kind=None,
               cancel=lambda: False):
+        return self.check_result(
+            current_version, platform=platform, channel=channel, consent=consent, kind=kind, cancel=cancel,
+        ).offer
+
+    def check_result(self, current_version, *, platform, channel, consent, kind=None,
+                     cancel=lambda: False) -> UpdateCheckResult:
+        """Verify a release and report whether a newer release lacked this platform's assets."""
         _consent(consent)
         def clear_previous():
             self._offer = None
@@ -596,8 +611,10 @@ class UpdateService:
                         or (snapshot and channel != "snapshot")):
                     continue
                 candidates.append((parsed, not snapshot, tag, version, release))
-            for _, stable, tag, version, release in sorted(candidates, reverse=True,
-                                                           key=lambda x: (x[0], x[1])):
+            newer_packages_unavailable = False
+            for parsed, stable, tag, version, release in sorted(
+                candidates, reverse=True, key=lambda item: (item[0], item[1]),
+            ):
                 name, sums_name = _names(version, platform, kind)
                 kinds = ("setup", "msi") if platform == "windows" else ("deb", "tar")
                 names = tuple(_names(version, platform, k)[0] for k in kinds)
@@ -614,6 +631,7 @@ class UpdateService:
                             _fail()
                         found[n] = _asset(asset, tag, n)
                 if len(found) != 3:
+                    newer_packages_unavailable = newer_packages_unavailable or parsed > current
                     continue
                 sums_size, sums_sha = found[sums_name]
                 if sums_size > SUMS_LIMIT:
@@ -629,11 +647,9 @@ class UpdateService:
                               platform, kind, name, size, digest, _url(tag, name))
                 def publish_offer():
                     self._offer = offer
-                    return offer
+                    return UpdateCheckResult(offer)
                 return _while_active(cancel, publish_offer)
-            if cancel():
-                raise UpdateError("Update cancelled.")
-            return None
+            return _while_active(cancel, lambda: UpdateCheckResult(None, newer_packages_unavailable))
         except UpdateError:
             raise
         except (OSError, ValueError, TypeError, KeyError):

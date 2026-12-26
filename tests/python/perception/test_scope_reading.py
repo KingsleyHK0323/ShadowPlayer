@@ -753,6 +753,39 @@ class NumericReadingHistoryTests(unittest.TestCase):
         self.assertEqual(result.rows[0].previous, 10)
         self.assertEqual(result.rows[0].difference, 1)
 
+    def test_declined_numeric_candidate_leaves_the_confirmed_baseline_alone(self):
+        # OpenAI-Codex_SourceCode05
+        from shadowplayer_worker.perception.scope_reading import StaleNumericReading
+
+        def preview(value, frame):
+            rows = [self.row(value=value)]
+            verification = verify_scope_reading(rows, (), source_size=(100, 100), png_size=(100, 100))
+            return self.session.preview(
+                rows, verification, scope=("scope",), frame_id=frame,
+                captured_at_ms=10 * frame, is_current=lambda: True,
+            )
+
+        rejected = preview(90, 1)
+        self.assertIsNone(self.session._frame)
+        self.assertIsNone(preview(13, 2).history.rows[0].difference)
+
+        accepted = preview(12, 3)
+        self.session.commit(accepted, is_current=lambda: True)
+        self.assertEqual(preview(13, 4).history.rows[0].difference, 1)
+        for stale in (rejected, accepted):
+            with self.assertRaises(StaleNumericReading):
+                self.session.commit(stale, is_current=lambda: True)
+        self.assertEqual(self.session._frame, 3)
+
+        expired = preview(13, 4)
+        with self.assertRaises(ValueError):
+            self.session.commit(expired, is_current=lambda: False)
+        self.assertEqual(self.session._frame, 3)
+        self.session.clear()
+        with self.assertRaises(StaleNumericReading):
+            self.session.commit(expired, is_current=lambda: True)
+        self.assertIsNone(self.session._frame)
+
     def test_units_and_compatibility_numbers_are_not_guessed(self):
         for value in ("10ms%", "5%px", "5%%", "1M", "1MS", "²", "①", "１", "1㎳"):
             with self.subTest(value=value):

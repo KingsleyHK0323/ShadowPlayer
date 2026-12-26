@@ -15,7 +15,7 @@ from pathlib import Path
 from queue import Empty, Queue
 from textwrap import indent
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 
 SOURCE_ROOT = Path(__file__).resolve().parents[3]
@@ -324,6 +324,12 @@ def _make_context(*, selected_ids=("sample-0001",), current_page="learning_data"
     }
     desktop_shell._active = current_page
     desktop_shell._nav_visible = True
+    # OpenAI-Codex_SourceCode01: page switches reflow the visible navigation before focusing it.
+    desktop_shell._nav_canvas = Mock(spec_set=["winfo_viewable", "winfo_width"])
+    desktop_shell._nav_canvas.winfo_viewable.return_value = 1
+    desktop_shell._nav_canvas.winfo_width.return_value = 160
+    desktop_shell._nav_content = object()
+    desktop_shell._reflow_children = Mock(spec_set=desktop_shell._reflow_children)
     namespace = {
         "Empty": Empty,
         "Queue": Queue,
@@ -839,6 +845,10 @@ class SourceImitationIntegrationTests(unittest.TestCase):
             desktop_shell.nav_buttons[page].configure.assert_called_with(style="TButton")
         desktop_shell.nav_buttons["imitate"].focus_set.assert_called_once_with()
         desktop_shell.nav_buttons["learning_data"].focus_set.assert_not_called()
+        self.assertEqual(
+            desktop_shell._reflow_children.call_args_list,
+            [call(desktop_shell._nav_content, 160), call(desktop_shell._nav_content, 160)],
+        )
         context.namespace["show_home_panel"].assert_called_once_with()
         self.assertIs(context.controller.policy, context.model)
         self.assertIs(context.controller.host_policy, context.model)

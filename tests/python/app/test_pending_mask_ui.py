@@ -270,14 +270,24 @@ class PendingMaskTests(unittest.TestCase):
         self.assertFalse(app["vision_scope_reviewed"].get())
 
     def test_mask_labels_have_five_language_entries(self):
+        # OpenAI-Codex_SourceCode01: the source key uses British spelling.
+        cancelled_gb = (
+            "Mask selection cancelled. Applied masks were kept. "
+            "Review the image before giving new vision consent."
+        )
+        cancelled_us = (
+            "Mask selection canceled. Applied masks were kept. "
+            "Review the image before giving new vision consent."
+        )
         for english in (
             "Mask next drag", "Cancel mask selection",
             "Finish or cancel mask selection in Game Monitor before using AI review.",
-            "Mask selection cancelled. Applied masks were kept. Review the image before giving new vision consent.",
+            cancelled_gb,
             "The selected image is not ready for AI review.",
             "The frame changed. Pause the preview and drag again, or cancel mask selection.",
         ):
-            self.assertEqual(display_language.text(english, "en-US"), english)
+            expected_us = cancelled_us if english == cancelled_gb else english
+            self.assertEqual(display_language.text(english, "en-US"), expected_us)
             self.assertEqual(display_language.text(english, "en-GB"), english)
             for language in ("zh-HK", "zh-TW", "zh-CN"):
                 with self.subTest(label=english, language=language):

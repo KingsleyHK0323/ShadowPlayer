@@ -1110,6 +1110,17 @@ class _NumericReadingPoint:
     value: Decimal = field(repr=False)
 
 
+@dataclass(frozen=True, slots=True)
+class _NumericReadingCandidate:
+    # OpenAI-Codex_SourceCode05
+    owner: object = field(repr=False)
+    revision: int
+    digest_key: bytes = field(repr=False)
+    scope_digest: bytes = field(repr=False)
+    points: tuple[_NumericReadingPoint, ...] = field(repr=False)
+    history: NumericReadingHistory = field(repr=False)
+
+
 def _history_unit(value):
     if value in ("HP", "FPS"):
         value = value.lower()
@@ -1198,19 +1209,24 @@ class NumericReadingSession:
     """Compare two explicitly approved readings without retaining recognized text."""
 
     def __init__(self):
+        self._owner = object()
+        self._revision = 0
         self.clear()
 
     def clear(self):
+        self._revision += 1
         self._key = None
         self._scope = None
         self._points = ()
         self._frame = self._time = None
 
-    def _digest(self, domain, value):
-        return hmac.digest(self._key, domain + value.encode("utf-8"), hashlib.sha256)
+    @staticmethod
+    def _digest(key, domain, value):
+        return hmac.digest(key, domain + value.encode("utf-8"), hashlib.sha256)
 
-    def review(self, text_rows, verification, *, scope, frame_id, captured_at_ms, is_current):
-        """Use verified text only. A failed currentness check destroys the baseline."""
+    def preview(self, text_rows, verification, *, scope, frame_id, captured_at_ms, is_current):
+        """Build a bounded comparison candidate without changing the confirmed baseline."""
+        revision = self._revision
         try:
             if (is_current() is not True or not isinstance(verification, ScopeReadingVerification)
                     or type(frame_id) is not int or frame_id < 0
@@ -1218,9 +1234,8 @@ class NumericReadingSession:
                     or type(scope) is not tuple or len(repr(scope)) > 8192
                     or not isinstance(text_rows, (tuple, list)) or len(text_rows) > 32):
                 raise ValueError("The reading is no longer available")
-            if self._key is None:
-                self._key = secrets.token_bytes(32)
-            scope_digest = self._digest(b"scope\0", repr(scope))
+            digest_key = self._key if self._key is not None else secrets.token_bytes(32)
+            scope_digest = self._digest(digest_key, b"scope\0", repr(scope))
             same_scope = self._scope == scope_digest
             if same_scope and self._frame is not None and (
                     frame_id <= self._frame or captured_at_ms <= self._time):
@@ -1242,7 +1257,7 @@ class NumericReadingSession:
                 if obs.index != i:
                     raise ValueError("The reading is no longer available")
                 parsed = _history_field(row)
-                key = self._digest(b"field\0", parsed[0].casefold()) if parsed else None
+                key = self._digest(digest_key, b"field\0", parsed[0].casefold()) if parsed else None
                 value = parsed[1] if parsed else None
                 valid = (obs.adoptable is True and not obs.reasons and not verification.conflicts
                          and obs.confidence >= SCOPE_EVIDENCE_THRESHOLD and value is not None)
@@ -1265,11 +1280,35 @@ class NumericReadingSession:
                 else:
                     results.append(NumericReadingDifference(
                         i, name, value[1], match.value, value[0], value[0] - match.value, "compared"))
-            if is_current() is not True:
+            if is_current() is not True or self._revision != revision:
                 raise ValueError("The reading is no longer available")
-            self._scope, self._points = scope_digest, points
-            self._frame, self._time = frame_id, captured_at_ms
-            return NumericReadingHistory(old_frame, frame_id, old_time, captured_at_ms, tuple(results))
+            history = NumericReadingHistory(old_frame, frame_id, old_time, captured_at_ms, tuple(results))
+            return _NumericReadingCandidate(self._owner, revision, digest_key, scope_digest, points, history)
+        except StaleNumericReading:
+            raise
+        except Exception:
+            raise ValueError("The reading is no longer available") from None
+
+    def commit(self, candidate, *, is_current):
+        """Commit one candidate after its caller explicitly confirms the visible readings."""
+        if (type(candidate) is not _NumericReadingCandidate or candidate.owner is not self._owner
+                or candidate.revision != self._revision):
+            raise StaleNumericReading("The reading candidate is no longer current")
+        if is_current() is not True or candidate.revision != self._revision:
+            raise ValueError("The reading is no longer available")
+        self._revision += 1
+        self._key, self._scope, self._points = candidate.digest_key, candidate.scope_digest, candidate.points
+        self._frame, self._time = candidate.history.current_frame, candidate.history.current_ms
+        return candidate.history
+
+    def review(self, text_rows, verification, *, scope, frame_id, captured_at_ms, is_current):
+        """Apply a reading that the caller has already explicitly approved."""
+        try:
+            candidate = self.preview(
+                text_rows, verification, scope=scope, frame_id=frame_id,
+                captured_at_ms=captured_at_ms, is_current=is_current,
+            )
+            return self.commit(candidate, is_current=is_current)
         except StaleNumericReading:
             raise
         except Exception:

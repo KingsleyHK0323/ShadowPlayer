@@ -1,5 +1,7 @@
 """Synthetic update UI callbacks. OpenAI-Codex_SourceCode02."""
 
+import io
+import json
 import string
 import sys
 import types
@@ -9,7 +11,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
 from shadowplayer_worker.app import update_ui as ui
-from shadowplayer_worker.app.update_service import UpdateError
+from shadowplayer_worker.app.update_service import RELEASES_API, UpdateError, UpdateService
 
 
 class Scheduler:
@@ -936,6 +938,184 @@ class UpdateUITests(unittest.TestCase):
         self.assertEqual(viewport.scrolls, [("y", 1, "pages"), ("x", 1, "units")])
         self.assertEqual(window.bindings["<Escape>"](None), "break")
         self.assertFalse(window.timers)
+
+    def _release_list_service(self, releases):
+        def open_response(url):
+            self.assertEqual(url, RELEASES_API)
+            return io.BytesIO(json.dumps(releases).encode("utf-8"))
+
+        transport = types.SimpleNamespace(open=Mock(side_effect=open_response))
+        return UpdateService(transport, launcher=Mock())
+
+    @staticmethod
+    def _release_missing_assets():
+        return {"tag_name": "v1.0.2", "name": "ShadowPlayer 1.0.2",
+                "draft": False, "prerelease": False, "assets": []}
+
+    def test_manual_check_distinguishes_missing_assets_on_both_platforms_in_all_languages(self):
+        english = "A newer release exists. Verifiable packages are not yet available for this platform."
+        expected_status = {
+            "en-US": english, "en-GB": english,
+            "zh-HK": "有較新的發行版本。此平台暫未有可核實的套件。",
+            "zh-TW": "有較新的發行版本。此平台目前尚無可驗證的套件。",
+            "zh-CN": "有较新的发行版本。此平台暂未提供可验证的软件包。",
+        }
+        for platform, alternative in (("windows", "msi"), ("linux", "tar")):
+            for code, expected in expected_status.items():
+                with self.subTest(platform=platform, language=code):
+                    releases = [self._release_missing_assets()]
+                    service = self._release_list_service(releases)
+                    self.root.widgets.clear()
+                    window = ui.open_update_dialog(
+                        self.root, current_version="1.0.1", platform=platform, channel="release",
+                        language=code, service=service)
+                    window.run_idle()
+                    check = self.button(ui.translate("Check selected package", code))
+                    status, details = [w.options["textvariable"] for w in self.root.widgets
+                                       if "textvariable" in w.options]
+                    check.invoke()
+                    window.tick()
+                    self.assertEqual(status.get(), expected)
+                    self.assertEqual(details.get(), "")
+                    self.assertEqual(self.button(ui.translate("Download", code)).options["state"], "disabled")
+                    self.assertEqual(self.button(ui.translate("Open installer", code)).options["state"], "disabled")
+                    self.assertIsNone(service._offer)
+
+                    releases.clear()
+                    self.radio(alternative).invoke()
+                    check.invoke()
+                    window.tick()
+                    self.assertEqual(status.get(), ui.translate("No newer verified release is available.", code))
+                    self.assertEqual(details.get(), "")
+                    self.assertEqual(self.button(ui.translate("Download", code)).options["state"], "disabled")
+                    self.assertEqual(service.transport.open.call_count, 2)
+                    service.launcher.assert_not_called()
+                    self.button(ui.translate("Cancel", code)).invoke()
+        self.folder.assert_not_called()
+
+    def test_cancel_or_navigation_drops_a_queued_missing_package_result(self):
+        for dismiss in ("cancel", "destroy"):
+            with self.subTest(dismiss=dismiss):
+                releases = [self._release_missing_assets()]
+                service = self._release_list_service(releases)
+                self.root.widgets.clear()
+                window = ui.open_update_dialog(
+                    self.root, current_version="1.0.1", platform="windows", channel="release",
+                    language="en-US", service=service)
+                self.check_manual(window)  # The worker completes before the UI polls its queue.
+                service.transport.open.assert_called_once_with(RELEASES_API)
+                if dismiss == "cancel":
+                    self.button("Cancel").invoke()
+                else:
+                    window.destroy()
+                self.assertFalse(window.timers)
+
+                releases.clear()
+                self.root.widgets.clear()
+                reopened = ui.open_update_dialog(
+                    self.root, current_version="1.0.1", platform="windows", channel="release",
+                    language="en-US", service=service)
+                self.check_manual(reopened)
+                reopened.tick()
+                status, _details = [w.options["textvariable"] for w in self.root.widgets
+                                    if "textvariable" in w.options]
+                self.assertEqual(status.get(), "No newer verified release is available.")
+                self.assertEqual(self.button("Download").options["state"], "disabled")
+                self.assertEqual(service.transport.open.call_count, 2)
+                self.button("Cancel").invoke()
+
+    def test_a_late_missing_package_result_does_not_override_a_new_selection(self):
+        releases = [self._release_missing_assets()]
+        service = self._release_list_service(releases)
+        window = ui.open_update_dialog(
+            self.root, current_version="1.0.1", platform="windows", channel="release",
+            language="en-US", service=service)
+        self.check_manual(window)
+        self.radio("msi").options["variable"].set("msi")
+        window.tick()
+        status, details = [w.options["textvariable"] for w in self.root.widgets
+                           if "textvariable" in w.options]
+        self.assertIn("Install the MSI manually", status.get())
+        self.assertNotIn("A newer release exists.", status.get())
+        self.assertEqual(details.get(), "")
+        releases.clear()
+        self.button("Check selected package").invoke()
+        window.tick()
+        self.assertEqual(status.get(), "No newer verified release is available.")
+        self.assertEqual(service.transport.open.call_count, 2)
+        self.button("Cancel").invoke()
+
+    def test_startup_with_missing_platform_assets_is_quiet(self):
+        self.service = self._release_list_service([self._release_missing_assets()])
+        with patch.object(ui, "open_update_dialog") as show:
+            self.startup(True, Mock(), lambda: True, platform="linux")
+            self.root.run_idle()
+            self.root.tick()
+            show.assert_not_called()
+        self.assertFalse(self.root.timers)
+        self.service.transport.open.assert_called_once_with(RELEASES_API)
+        self.service.launcher.assert_not_called()
+        self.ask.assert_not_called()
+        self.folder.assert_not_called()
+
+    def test_missing_package_status_does_not_follow_an_error_or_retry(self):
+        releases = [self._release_missing_assets()]
+        service = self._release_list_service(releases)
+        window = ui.open_update_dialog(
+            self.root, current_version="1.0.1", platform="windows", channel="release",
+            language="en-US", service=service)
+        self.check_manual(window)
+        window.tick()
+        status, details = [w.options["textvariable"] for w in self.root.widgets
+                           if "textvariable" in w.options]
+        self.assertIn("A newer release exists.", status.get())
+        self.radio("msi").invoke()
+        releases[:] = [None]
+        check = self.button("Check selected package")
+        check.invoke()
+        window.tick()
+        self.assertIn("Update check failed.", status.get())
+        self.assertNotIn("A newer release exists.", status.get())
+        self.assertEqual(details.get(), "")
+        self.assertEqual(self.button("Download").options["state"], "disabled")
+
+        releases.clear()
+        check.invoke()
+        window.tick()
+        self.assertEqual(status.get(), "No newer verified release is available.")
+        self.assertEqual(service.transport.open.call_count, 3)
+        self.button("Cancel").invoke()
+
+    def test_manual_legacy_check_returning_none_remains_supported(self):
+        self.service.check.return_value = None
+        window = ui.open_update_dialog(
+            self.root, current_version="1.0.1", platform="windows", channel="release",
+            language="en-US", service=self.service)
+        self.check_manual(window)
+        window.tick()
+        status, _details = [w.options["textvariable"] for w in self.root.widgets
+                            if "textvariable" in w.options]
+        self.assertEqual(status.get(), "No newer verified release is available.")
+        self.service.check.assert_called_once()
+        self.service.download.assert_not_called()
+        self.service.install.assert_not_called()
+
+    def test_manual_check_respects_an_injected_legacy_subclass_override(self):
+        class LegacyService(UpdateService):
+            check = Mock(return_value=None)
+
+        transport = types.SimpleNamespace(open=Mock())
+        service = LegacyService(transport, launcher=Mock())
+        with patch.object(ui, "UpdateService", return_value=service):
+            window = ui.open_update_dialog(
+                self.root, current_version="1.0.1", platform="windows", channel="release", language="en-US")
+            self.check_manual(window)
+            window.tick()
+        status, _details = [w.options["textvariable"] for w in self.root.widgets
+                            if "textvariable" in w.options]
+        self.assertEqual(status.get(), "No newer verified release is available.")
+        service.check.assert_called_once()
+        transport.open.assert_not_called()
 
     def test_manual_failed_check_retries_only_with_new_consent(self):
         self.service.check.side_effect = [ValueError("synthetic verification failure"), self.offer]

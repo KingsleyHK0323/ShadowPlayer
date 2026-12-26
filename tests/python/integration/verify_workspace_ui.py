@@ -3,6 +3,7 @@
 OpenAI-Codex
 OpenAI-Codex_SourceCode01
 OpenAI-Codex_SourceCode02
+OpenAI-Codex_SourceCode03
 """
 
 from __future__ import annotations
@@ -226,12 +227,16 @@ def walk_widgets(parent):
         yield from walk_widgets(child)
 
 
-def find_button(parent, text: str):
+def find_button(parent, text: str, *, stage: str):
+    toplevel = parent.winfo_toplevel()
     matches = [
         widget for widget in walk_widgets(parent)
         if widget.winfo_class() == "TButton" and widget.cget("text") == text
+        and widget.winfo_toplevel() is toplevel and widget.winfo_viewable()
     ]
-    require(len(matches) == 1, "visible_button_missing_or_ambiguous")
+    if len(matches) != 1:
+        reason = "ambiguous" if matches else "absent"
+        raise VerificationFailure(f"{stage}_button_{reason}", sys._getframe(1).f_lineno)
     return matches[0]
 
 
@@ -310,17 +315,16 @@ def open_row_form(root, panel, action: str):
         str(widget) for widget in root.winfo_children()
         if widget.winfo_class() == "Toplevel"
     }
-    markers = {
-        "Add row…": "sqlite_add_button_unreachable",
-        "Edit row…": "sqlite_edit_button_unreachable",
-    }
-    click(find_button(panel.frame, action), root, markers[action])
+    stage = {"Add row…": "sqlite_add", "Edit row…": "sqlite_edit"}[action]
+    click(find_button(panel.frame, action, stage=stage), root, f"{stage}_button_unreachable")
     tops = [
         widget for widget in root.winfo_children()
         if widget.winfo_class() == "Toplevel" and str(widget) not in existing
     ]
     require(len(tops) == 1, "database_form_window_missing_or_ambiguous")
     dialog = tops[0]
+    require(dialog is panel._row_dialog and dialog.winfo_viewable(),
+            "database_form_window_not_current_or_visible")
     entries = [widget for widget in walk_widgets(dialog) if widget.winfo_class() == "TEntry"]
     texts = [widget for widget in walk_widgets(dialog) if widget.winfo_class() == "Text"]
     require(len(entries) == 2 and len(texts) == 1, "database_form_controls_missing")
@@ -350,7 +354,8 @@ def request_row_form_close(root, dialog, payload, method: str) -> None:
         require(bool(command), "sqlite_draft_close_protocol_missing")
         dialog.tk.call(command)
     elif method == "cancel":
-        click(find_button(dialog, "Cancel"), root, "sqlite_draft_cancel_button_unreachable")
+        click(find_button(dialog, "Cancel", stage="sqlite_draft_cancel"), root,
+              "sqlite_draft_cancel_button_unreachable")
         return
     pump(root)
 
@@ -452,13 +457,15 @@ def run_hosted_ui_acceptance(runner_temp: str) -> None:
         parent_dialog = "Choose a parent folder for the new game-data folder"
         dialogs.expect_directory(parent_dialog, str(parent_a))
         dialogs.expect_string("Create game folder", game_folder_name)
-        click(find_button(panel.shell, "Create game folder…"), root)
+        click(find_button(panel.path_entry.master, "Create game folder…", stage="workspace_create_first_root"),
+              root, "workspace_create_first_root_button_unreachable")
         root_a = panel.active_root
         require(root_a == parent_a / game_folder_name, "first_game_root_not_created")
 
         dialogs.expect_directory(parent_dialog, str(parent_b))
         dialogs.expect_string("Create game folder", game_folder_name)
-        click(find_button(panel.shell, "Create game folder…"), root)
+        click(find_button(panel.path_entry.master, "Create game folder…", stage="workspace_create_second_root"),
+              root, "workspace_create_second_root_button_unreachable")
         root_b = panel.active_root
         require(root_b == parent_b / game_folder_name, "second_game_root_not_created")
         require(root_a != root_b and len(panel.roots) == 2, "game_roots_not_independent")
@@ -657,7 +664,9 @@ def run_hosted_ui_acceptance(runner_temp: str) -> None:
             return real_iterdir(directory)
 
         original_scope = panel.scope_var.get()
-        scope_refresh = find_button(panel.shell, "Refresh")
+        # The open Steps tab has its own Refresh action under the same workspace shell.
+        require(view_a.tab in panel.editor_tabs.tabs(), "workspace_scan_steps_tab_missing")
+        scope_refresh = find_button(panel.path_entry.master, "Refresh", stage="workspace_scan_refresh")
         panel.scope_var.set("All open roots")
         try:
             with patch.object(Path, "iterdir", fail_synthetic_root_listing):
@@ -724,7 +733,7 @@ def run_hosted_ui_acceptance(runner_temp: str) -> None:
         fill_row_form(dialog, entries, payload, "cancelled", "synthetic", '{"value":0}')
         dialogs.expect_confirmation("Confirm database change", False)
         click(
-            find_button(dialog, "Confirm and save"), root,
+            find_button(dialog, "Confirm and save", stage="sqlite_insert_refusal"), root,
             "sqlite_confirm_button_unreachable",
         )
         require(
@@ -746,7 +755,7 @@ def run_hosted_ui_acceptance(runner_temp: str) -> None:
         require(not form_status.cget("text"), "sqlite_form_started_with_a_stale_error")
         database_bytes_before_invalid = database_path.read_bytes()
         click(
-            find_button(dialog, "Confirm and save"), root,
+            find_button(dialog, "Confirm and save", stage="sqlite_invalid_confirm"), root,
             "sqlite_confirm_button_unreachable",
         )
         require(
@@ -766,7 +775,8 @@ def run_hosted_ui_acceptance(runner_temp: str) -> None:
             "invalid_sqlite_form_error_not_visible",
         )
         dialogs.expect_confirmation("Discard unsaved row changes?", True, default="no")
-        click(find_button(dialog, "Cancel"), root)
+        click(find_button(dialog, "Cancel", stage="sqlite_invalid_cancel"), root,
+              "sqlite_invalid_cancel_button_unreachable")
         require(
             not dialogs.confirmations and not dialog.winfo_exists()
             and database_path.read_bytes() == database_bytes_before_invalid
@@ -779,7 +789,7 @@ def run_hosted_ui_acceptance(runner_temp: str) -> None:
         fill_row_form(dialog, entries, payload, "synthetic row", "sample", '{"value":1}')
         dialogs.expect_confirmation("Confirm database change", True)
         click(
-            find_button(dialog, "Confirm and save"), root,
+            find_button(dialog, "Confirm and save", stage="sqlite_insert_acceptance"), root,
             "sqlite_confirm_button_unreachable",
         )
         require(
@@ -799,14 +809,15 @@ def run_hosted_ui_acceptance(runner_temp: str) -> None:
         count_before_noop_edit = len(history.for_game(game_a))
         dialogs.expect_confirmation("Confirm database change", True)
         click(
-            find_button(dialog, "Confirm and save"), root,
+            find_button(dialog, "Confirm and save", stage="sqlite_noop_confirm"), root,
             "sqlite_confirm_button_unreachable",
         )
         require(
             len(history.for_game(game_a)) == count_before_noop_edit,
             "no_op_sqlite_edit_created_step",
         )
-        click(find_button(dialog, "Cancel"), root)
+        click(find_button(dialog, "Cancel", stage="sqlite_noop_cancel"), root,
+              "sqlite_noop_cancel_button_unreachable")
 
         row = database_panel.document.rows[0]
         database_panel.tree.selection_set(str(row.id))
@@ -831,7 +842,7 @@ def run_hosted_ui_acceptance(runner_temp: str) -> None:
         fill_row_form(dialog, entries, payload, row.label, row.kind, '{"value":2}')
         dialogs.expect_confirmation("Confirm database change", True)
         click(
-            find_button(dialog, "Confirm and save"), root,
+            find_button(dialog, "Confirm and save", stage="sqlite_update_confirm"), root,
             "sqlite_confirm_button_unreachable",
         )
         require(
@@ -846,7 +857,7 @@ def run_hosted_ui_acceptance(runner_temp: str) -> None:
         delete_steps_before_cancel = len(history.for_game(game_a))
         dialogs.expect_confirmation("Confirm row removal", False)
         click(
-            find_button(database_panel.frame, "Delete row…"), root,
+            find_button(database_panel.frame, "Delete row…", stage="sqlite_delete_refusal"), root,
             "sqlite_delete_button_unreachable",
         )
         require(
@@ -859,7 +870,7 @@ def run_hosted_ui_acceptance(runner_temp: str) -> None:
         dialogs.expect_confirmation("Confirm row removal", True)
         dialogs.expect_confirmation("Confirm removal again", True)
         click(
-            find_button(database_panel.frame, "Delete row…"), root,
+            find_button(database_panel.frame, "Delete row…", stage="sqlite_delete_acceptance"), root,
             "sqlite_delete_button_unreachable",
         )
         require(
@@ -879,7 +890,7 @@ def run_hosted_ui_acceptance(runner_temp: str) -> None:
         dialogs.expect_open_file(import_title, str(bulk_path))
         dialogs.expect_confirmation("Confirm database import", False)
         click(
-            find_button(database_panel.frame, "Import JSON/JSONL…"), root,
+            find_button(database_panel.frame, "Import JSON/JSONL…", stage="sqlite_import_refusal"), root,
             "sqlite_import_button_unreachable",
         )
         require(
@@ -891,7 +902,7 @@ def run_hosted_ui_acceptance(runner_temp: str) -> None:
         dialogs.expect_open_file(import_title, str(bulk_path))
         dialogs.expect_confirmation("Confirm database import", True)
         click(
-            find_button(database_panel.frame, "Import JSON/JSONL…"), root,
+            find_button(database_panel.frame, "Import JSON/JSONL…", stage="sqlite_import_acceptance"), root,
             "sqlite_import_button_unreachable",
         )
         require(
@@ -919,7 +930,8 @@ def run_hosted_ui_acceptance(runner_temp: str) -> None:
         )
         click(database_panel.previous_button, root)
         require(database_panel.page == 0, "sqlite_previous_page_failed")
-        click(find_button(database_panel.frame, "Reload"), root)
+        click(find_button(database_panel.frame, "Reload", stage="sqlite_reload"), root,
+              "sqlite_reload_button_unreachable")
         first_imported_row = database_panel.document.rows[0]
         first_page_children = database_panel.tree.get_children("")
         require(
@@ -938,7 +950,8 @@ def run_hosted_ui_acceptance(runner_temp: str) -> None:
             "sqlite_reload_failed",
         )
 
-        click(find_button(database_panel.frame, "Close tab"), root)
+        click(find_button(database_panel.frame, "Close tab", stage="sqlite_close_tab"), root,
+              "sqlite_close_tab_button_unreachable")
         require(database_key not in panel.database_panels, "sqlite_tab_did_not_close")
         select_root(panel, root_a, root)
         require(panel.active_root == root_a, "sqlite_reopen_game_root_not_active")
@@ -1017,10 +1030,12 @@ def run_hosted_ui_acceptance(runner_temp: str) -> None:
 
         add_root_title = "Select a local game or learning-data folder"
         dialogs.expect_directory(add_root_title, str(root_a))
-        click(find_button(panel.shell, "Add game folder…"), root)
+        click(find_button(panel.path_entry.master, "Add game folder…", stage="workspace_reconnect_first_root"),
+              root, "workspace_reconnect_first_root_button_unreachable")
         require(panel.active_root == root_a, "unicode_game_root_not_reconnected")
         dialogs.expect_directory(add_root_title, str(root_b))
-        click(find_button(panel.shell, "Add game folder…"), root)
+        click(find_button(panel.path_entry.master, "Add game folder…", stage="workspace_reconnect_second_root"),
+              root, "workspace_reconnect_second_root_button_unreachable")
         require(
             panel.active_root == root_b and len(panel.roots) == 2
             and learning_workspace_store.game_identity(root_a) == game_a
@@ -1068,7 +1083,8 @@ def run_hosted_ui_acceptance(runner_temp: str) -> None:
             and reopened_database.document.rows[-1].payload == '{"value":100}',
             "reconnected_sqlite_contents_not_restored",
         )
-        click(find_button(reopened_database.frame, "Close tab"), root)
+        click(find_button(reopened_database.frame, "Close tab", stage="sqlite_reconnected_close_tab"), root,
+              "sqlite_reconnected_close_tab_button_unreachable")
         require(
             panel.step_history is None,
             "opening_reconnected_workspace_created_a_step",

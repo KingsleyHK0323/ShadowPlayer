@@ -21,6 +21,8 @@ from shadowplayer_worker.privacy.verified_storage import write_verified_exclusiv
 
 
 MAX_DATA_BYTES = 4 * 1024 * 1024
+# OpenAI-Codex_SourceCode02: Count the outer array or object as depth one.
+MAX_DOCUMENT_JSON_DEPTH = 64
 MAX_FOLDER_BYTES = 64 * 1024 * 1024
 MAX_SCAN_ENTRIES = 20_000
 MAX_STATS_FILES = 500
@@ -513,7 +515,33 @@ def _reject_nonfinite_json(_token):
     raise _DocumentJSONError("Non-finite JSON numbers are not supported")
 
 
+def _check_document_json_depth(text: str) -> None:
+    """Bound container nesting before delegating JSON syntax checks to the decoder."""
+    closers: list[str] = []
+    in_string = False
+    escaped = False
+    for char in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+        elif char == '"':
+            in_string = True
+        elif char in "[{":
+            if len(closers) == MAX_DOCUMENT_JSON_DEPTH:
+                raise _DocumentJSONError("JSON nesting exceeds the supported depth")
+            closers.append("]" if char == "[" else "}")
+        elif char in "]}":
+            if not closers or char != closers.pop():
+                return  # The decoder reports the mismatched delimiter as a syntax error.
+
+
 def _load_document_json(text: str, *, for_format: bool = False):
+    _check_document_json_depth(text)
+
     def parse_float(token):
         value = float(token)
         if not isfinite(value):

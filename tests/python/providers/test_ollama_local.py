@@ -337,6 +337,8 @@ class OllamaLocalMetadataTests(unittest.TestCase):
             with self.assertRaises(OllamaLocalError) as invalid_metadata:
                 OllamaLocalClient().list_models(ENDPOINT)
         self.assertIs(invalid_metadata.exception.code, OllamaLocalErrorCode.METADATA_INVALID)
+        self.assertEqual(invalid_content.read_limits, [])
+        self.assertTrue(invalid_connection.closed)
 
         private_detail = "synthetic-private-transport-detail"
         for failure, expected in (
@@ -351,6 +353,23 @@ class OllamaLocalMetadataTests(unittest.TestCase):
             self.assertIs(transport_error.exception.code, expected)
             self.assertNotIn(private_detail, str(transport_error.exception))
             self.assertTrue(failed_connection.closed)
+
+    def test_success_status_still_rejects_oversized_or_ambiguous_json(self):
+        for body in (b" " * (MAX_METADATA_BYTES + 1), b'{"models":[],"models":[]}'):
+            with self.subTest(body_bytes=len(body)):
+                response = FakeHTTPResponse(body, content_type="application/json; charset=utf-8")
+                connection = FakeHTTPConnection("unused", 0, 0)
+                connection.response = response
+                with (
+                    patch("shadowplayer_worker.providers.ollama_local.http.client.HTTPConnection",
+                          return_value=connection),
+                    self.assertRaises(OllamaLocalError) as rejected,
+                ):
+                    OllamaLocalClient().list_models(ENDPOINT)
+                self.assertIs(rejected.exception.code, OllamaLocalErrorCode.METADATA_INVALID)
+                self.assertIs(rejected.exception.diagnostic_reason, OllamaLocalDiagnosticReason.RESPONSE_INVALID)
+                self.assertEqual(response.read_limits, [MAX_METADATA_BYTES + 1])
+                self.assertTrue(connection.closed)
 
     def test_metadata_outcomes_have_stable_codes_without_echoing_private_details(self):
         secret = "synthetic-private-detail"
@@ -452,7 +471,10 @@ class OllamaLocalMetadataTests(unittest.TestCase):
             messages.append(str(error))
         self.assertGreaterEqual(len(set(messages)), 4)
 
+        # OpenAI-Codex_SourceCode01: a slow error body cannot override the HTTP status.
         response = FakeHTTPResponse(b"{}", status=503)
+        response.read = Mock(side_effect=TimeoutError(private_detail))
+        response.getheader = Mock(side_effect=AssertionError("Unexpected error header access"))
         connection = FakeHTTPConnection("unused", 0, 0)
         connection.response = response
         with patch(
@@ -466,7 +488,12 @@ class OllamaLocalMetadataTests(unittest.TestCase):
         self.assertNotIn(ENDPOINT, str(rejected.exception))
         self.assertNotIn(MODEL, str(rejected.exception))
         self.assertNotIn("503", str(rejected.exception))
+        self.assertNotIn(private_detail, str(rejected.exception))
         self.assertEqual(len(connection.requests), 1)
+        self.assertEqual(connection.requests[0][:3], ("GET", "/api/tags", None))
+        self.assertTrue(connection.closed)
+        response.read.assert_not_called()
+        response.getheader.assert_not_called()
         self.assertTrue(connection.closed)
 
     def test_diagnostic_reasons_distinguish_model_identity_locality_and_capability(self):

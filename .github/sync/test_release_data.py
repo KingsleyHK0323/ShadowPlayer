@@ -83,6 +83,31 @@ def _release(tag: str = "v1.0.0", release_id: int = 100, *, include_sums: bool =
     return record, sums
 
 
+# OpenAI-Codex_GitHubREPOManager02
+def _dual_platform_snapshot() -> tuple[dict[str, object], bytes]:
+    tag = "Snapshot-v1.0.2"
+    record, sums = _release(tag, 102)
+    linux_assets = [
+        {
+            "id": asset_id,
+            "name": name,
+            "size": size,
+            "browser_download_url": release_data._asset_url(tag, name),
+            "digest": "sha256:" + _checksum(digest),
+        }
+        for asset_id, name, size, digest in (
+            (1024, "ShadowPlayer_1.0.2_amd64.deb", 4096, "c"),
+            (1025, "ShadowPlayer_1.0.2_linux-x86_64.tar.gz", 8192, "d"),
+            (1026, "SHA256SUMS-linux-x86_64.txt", 213, "e"),
+        )
+    ]
+    return {
+        **record,
+        "name": "Snapshot Version 1.0.2",
+        "assets": [*record["assets"], *linux_assets],
+    }, sums
+
+
 def _encode(value: object) -> bytes:
     return json.dumps(value, separators=(",", ":")).encode("utf-8")
 
@@ -250,6 +275,80 @@ class ReleaseDataTests(unittest.TestCase):
                 self.assertIn(b"<title>Snapshot v1.0.1</title>", atom)
                 self.assertNotIn(b"<title>Snapshot v1.0.2</title>", atom)
         self.assertEqual(outputs_by_title[0], outputs_by_title[1])
+
+    def test_snapshot_102_dual_platform_asset_order_preserves_all_documents(self) -> None:
+        record, sums = _dual_platform_snapshot()
+        tag = record["tag_name"]
+        assets = record["assets"]
+        reordered = {**record, "assets": [assets[index] for index in (5, 2, 0, 4, 1, 3)]}
+        expected = _build(200, record, [record], {tag: sums})
+        for latest, listed in ((reordered, record), (record, reordered)):
+            with self.subTest(latest_reordered=latest is reordered):
+                self.assertEqual(_build(200, latest, [listed], {tag: sums}), expected)
+
+        latest = json.loads(expected["data/latest-release.json"])
+        version = json.loads(expected["version.json"])
+        self.assertTrue(latest["verified"])
+        self.assertEqual(
+            [(asset["name"], asset["sha256"]) for asset in latest["assets"]],
+            [
+                ("ShadowPlayer_1.0.2_x64-setup.exe", _checksum("a")),
+                ("ShadowPlayer_1.0.2_x64_en-US.msi", _checksum("b")),
+                ("SHA256SUMS.txt", hashlib.sha256(sums).hexdigest()),
+            ],
+        )
+        self.assertEqual(version["downloadUrl"], latest["assets"][0]["url"])
+        self.assertEqual(version["sha256"], _checksum("a"))
+        self.assertIn(b"<title>Snapshot Version 1.0.2</title>", expected["releases.atom"])
+
+    def test_snapshot_102_rejects_linux_asset_mismatches_in_either_response(self) -> None:
+        record, sums = _dual_platform_snapshot()
+        tag = record["tag_name"]
+        assets = record["assets"]
+        linux_checksum = assets[-1]
+        changes = {
+            "id": 1099,
+            "name": "different-linux-checksums.txt",
+            "size": linux_checksum["size"] + 1,
+            "browser_download_url": release_data._asset_url(tag, "different-linux-checksums.txt"),
+            "digest": "sha256:" + _checksum("f"),
+        }
+        variants = {
+            field: [*assets[:-1], {**linux_checksum, field: value}]
+            for field, value in changes.items()
+        }
+        variants["missing"] = assets[:-1]
+        variants["extra"] = [
+            *assets,
+            {
+                **linux_checksum,
+                "id": 1100,
+                "name": "extra-linux-checksums.txt",
+                "browser_download_url": release_data._asset_url(tag, "extra-linux-checksums.txt"),
+            },
+        ]
+        for change, changed_assets in variants.items():
+            altered = {**record, "assets": list(reversed(changed_assets))}
+            for latest, listed in ((altered, record), (record, altered)):
+                with self.subTest(change=change, latest_altered=latest is altered):
+                    with self.assertRaisesRegex(release_data.ReleaseDataError, "metadata differs"):
+                        _build(200, latest, [listed], {tag: sums})
+
+    def test_snapshot_102_rejects_duplicate_linux_assets_even_in_both_responses(self) -> None:
+        record, sums = _dual_platform_snapshot()
+        tag = record["tag_name"]
+        assets = record["assets"]
+        linux_checksum = assets[-1]
+        for duplicated in (
+            [*assets, dict(linux_checksum)],
+            [*assets[:-1], {**linux_checksum, "id": assets[-2]["id"]}],
+            [*assets[:-1], {**linux_checksum, "name": assets[-2]["name"]}],
+        ):
+            altered = {**record, "assets": duplicated}
+            for latest, listed in ((altered, record), (record, altered), (altered, altered)):
+                with self.subTest(duplicate=duplicated[-1]["name"], latest_altered=latest is altered):
+                    with self.assertRaisesRegex(release_data.ReleaseDataError, "duplicate asset"):
+                        _build(200, latest, [listed], {tag: sums})
 
     def test_snapshot_102_title_exception_is_exact_and_does_not_cross_tags(self) -> None:
         rejected = (

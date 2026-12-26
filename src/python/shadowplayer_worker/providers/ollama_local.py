@@ -260,21 +260,23 @@ def _http_json_transport(url: str, body: bytes | None, timeout: float, response_
     try:
         connection.request("GET" if body is None else "POST", target, body=body, headers=headers)
         response = connection.getresponse()
-        content_type = response.getheader("Content-Type", "").split(";", 1)[0].strip().casefold()
-        raw = response.read(response_limit + 1)
+        # OpenAI-Codex_SourceCode01: classify HTTP refusal before reading its body.
         if response.status != 200:
             raise OllamaLocalError(
                 "The local model check could not be completed.",
                 code=OllamaLocalErrorCode.METADATA_UNAVAILABLE,
                 diagnostic_reason=OllamaLocalDiagnosticReason.HTTP_REJECTED,
             )
-        if content_type != "application/json" or len(raw) > response_limit:
-            raise OllamaLocalError(
-                "The local model check returned an unusable response.",
-                code=OllamaLocalErrorCode.METADATA_INVALID,
-                diagnostic_reason=OllamaLocalDiagnosticReason.RESPONSE_INVALID,
-            )
-        return raw
+        content_type = response.getheader("Content-Type", "").split(";", 1)[0].strip().casefold()
+        if content_type == "application/json":
+            raw = response.read(response_limit + 1)
+            if len(raw) <= response_limit:
+                return raw
+        raise OllamaLocalError(
+            "The local model check returned an unusable response.",
+            code=OllamaLocalErrorCode.METADATA_INVALID,
+            diagnostic_reason=OllamaLocalDiagnosticReason.RESPONSE_INVALID,
+        )
     except OllamaLocalError:
         raise
     except TimeoutError:
@@ -365,6 +367,11 @@ def _valid_model_reference(name: str) -> bool:
                 and (not separator or re.fullmatch(component, tag)))
 
 
+def is_local_model_reference(name: str) -> bool:
+    """Apply the same bounded name and cloud exclusions used by discovery."""
+    return _valid_model_reference(name) and not _is_cloud_name(name)
+
+
 def _model_identity(row) -> LocalModelIdentity:
     if not isinstance(row, dict) or _contains_remote_marker(row):
         raise ValueError("model row is not a verified local entry")
@@ -372,7 +379,7 @@ def _model_identity(row) -> LocalModelIdentity:
     model = row.get("model")
     digest = row.get("digest")
     size = row.get("size")
-    if (not _valid_model_reference(name) or _is_cloud_name(name)
+    if (not is_local_model_reference(name)
             or model != name or type(model) is not str or not _SHA256.fullmatch(digest or "")
             or type(size) is not int or not 1 <= size <= (1 << 63) - 1):
         raise ValueError("model row is not a verified local entry")
@@ -524,8 +531,7 @@ class OllamaLocalClient:
         self, endpoint: str, model: str, modality: str, *,
         expected_identity: LocalModelIdentity | None = None, is_current=None,
     ) -> VerifiedLocalModel:
-        if (not _valid_model_reference(model) or _is_cloud_name(model)
-                or modality not in ("text", "vision")):
+        if not is_local_model_reference(model) or modality not in ("text", "vision"):
             raise OllamaLocalError("The selected model could not be verified as a local model.", code=OllamaLocalErrorCode.REQUEST_INVALID)
         parsed = _endpoint(endpoint)
         listing = self.list_models(endpoint, is_current=is_current)
@@ -551,7 +557,7 @@ __all__ = (
     "MAX_METADATA_BYTES", "MAX_SHOW_BYTES", "MAX_TIMEOUT_SECONDS", "MAX_MODEL_COUNT",
     "LocalModelIdentity", "LocalModelList", "OllamaLocalClient",
     "OllamaLocalDiagnosticReason", "OllamaLocalError", "OllamaLocalErrorCode",
-    "VerifiedLocalModel", "validate_local_endpoint",
+    "VerifiedLocalModel", "is_local_model_reference", "validate_local_endpoint",
 )
 
 # OpenAI-Codex_Source_Code_04

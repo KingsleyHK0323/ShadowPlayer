@@ -93,6 +93,7 @@ jobs:
             'tests/python/integration/verify_language_ui.py',
             'tests/python/integration/verify_teach_ui.py',
             'tests/python/integration/verify_learning_baseline.py',
+            'tests/python/integration/verify_update_baseline.py',
             'tests/windows/Invoke-HostedUiCheck.ps1'
           )
           foreach ($relativePath in $required) {
@@ -587,6 +588,108 @@ jobs:
             @{ Id = [long]$env:LEGACY_101_MSI_ID; Url = $env:LEGACY_101_MSI_URL; Bytes = [long]$env:LEGACY_101_MSI_BYTES; Sha256 = $env:LEGACY_101_MSI_SHA256 },
             @{ Id = [long]$env:LEGACY_101_SETUP_ID; Url = $env:LEGACY_101_SETUP_URL; Bytes = [long]$env:LEGACY_101_SETUP_BYTES; Sha256 = $env:LEGACY_101_SETUP_SHA256 }
           )
+
+      - name: Verify the published Snapshot updater handoff
+        shell: pwsh
+        timeout-minutes: 4
+        run: |
+          # OpenAI-Codex_GitHubREPOManager01
+          $ErrorActionPreference = 'Stop'
+          function Stop-UpdateBaselineCheck([string]$failureCode) {
+            throw "Hosted updater baseline check failed (code=$failureCode)."
+          }
+
+          $python = $env:SHADOWPLAYER_PYTHON
+          $expectedPython = Join-Path $env:RUNNER_TEMP 'shadowplayer-beta-venv/Scripts/python.exe'
+          if ($python -cne $expectedPython -or -not (Test-Path -LiteralPath $python -PathType Leaf)) {
+            Stop-UpdateBaselineCheck 'PYTHON_UNAVAILABLE'
+          }
+
+          $startInfo = [Diagnostics.ProcessStartInfo]::new()
+          $startInfo.FileName = $python
+          $startInfo.WorkingDirectory = $env:GITHUB_WORKSPACE
+          $startInfo.UseShellExecute = $false
+          $startInfo.RedirectStandardOutput = $true
+          $startInfo.RedirectStandardError = $true
+          # The public probe receives only runtime identity and published pins.
+          $startInfo.Environment.Clear()
+          foreach ($key in @(
+            'SystemRoot', 'WINDIR', 'TEMP', 'TMP', 'PROCESSOR_ARCHITECTURE',
+            'RUNNER_TEMP', 'RUNNER_OS', 'RUNNER_ARCH', 'RUNNER_ENVIRONMENT',
+            'GITHUB_ACTIONS', 'GITHUB_REPOSITORY', 'GITHUB_REF', 'GITHUB_SHA',
+            'GITHUB_WORKSPACE', 'GITHUB_RUN_ID', 'GITHUB_RUN_ATTEMPT',
+            'LEGACY_101_MSI_ID', 'LEGACY_101_MSI_URL', 'LEGACY_101_MSI_BYTES', 'LEGACY_101_MSI_SHA256',
+            'LEGACY_101_SETUP_ID', 'LEGACY_101_SETUP_URL', 'LEGACY_101_SETUP_BYTES', 'LEGACY_101_SETUP_SHA256'
+          )) {
+            $value = [Environment]::GetEnvironmentVariable($key)
+            if ($null -ne $value) { $startInfo.Environment[$key] = $value }
+          }
+          foreach ($argument in @('-I', '-B', 'tests/python/integration/verify_update_baseline.py')) {
+            $startInfo.ArgumentList.Add($argument)
+          }
+
+          $probe = $null
+          $failure = 'PROBE_START'
+          try {
+            $probe = [Diagnostics.Process]::Start($startInfo)
+            $failure = 'PROBE_CAPTURE'
+            $stdout = $probe.StandardOutput.ReadToEndAsync()
+            $stderr = $probe.StandardError.ReadToEndAsync()
+            $failure = 'PROBE_TIMEOUT'
+            if (-not $probe.WaitForExit(180000)) { Stop-UpdateBaselineCheck $failure }
+            $failure = 'PROBE_CAPTURE'
+            if (-not [Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($stdout, $stderr), 10000)) {
+              Stop-UpdateBaselineCheck $failure
+            }
+            $probeExit = $probe.ExitCode
+            $probeOutput = $stdout.GetAwaiter().GetResult()
+            $probeErrors = $stderr.GetAwaiter().GetResult()
+          } catch {
+            Stop-UpdateBaselineCheck $failure
+          } finally {
+            if ($null -ne $probe) {
+              try {
+                if (-not $probe.HasExited) { $probe.Kill($true) }
+              } catch {
+                Stop-UpdateBaselineCheck 'PROBE_CLEANUP'
+              } finally {
+                $probe.Dispose()
+              }
+            }
+          }
+
+          if ($probeExit -ne 0) {
+            # OpenAI-Codex_GitHubREPOManager01
+            # Keep the stage and code pairs in sync with the public updater probe.
+            $allowedFailures = @{
+                HOST = @('WINDOWS_CI_ONLY', 'ISOLATED_PYTHON_REQUIRED', 'RUNNER_IDENTITY_MISMATCH', 'UNSAFE_RUNNER_TEMP')
+                IMPORT = @('UPDATE_SERVICE_UNAVAILABLE')
+                PINS = @('ASSET_PIN_INVALID', 'SOURCE_CONTRACT_CHANGED')
+                TRANSPORT = @('UNEXPECTED_REQUEST')
+                METADATA = @('RELEASE_LIST_INVALID', 'RELEASE_MISSING_OR_AMBIGUOUS', 'RELEASE_IDENTITY_MISMATCH', 'ASSET_LIST_INVALID', 'ASSET_MISSING_OR_AMBIGUOUS', 'ASSET_PIN_MISMATCH', 'RELEASE_READ_FAILED', 'UPDATE_CHECK_REJECTED')
+                CHECKSUMS = @('UPDATE_CHECK_REJECTED')
+                CHECK = @('OFFER_PIN_MISMATCH')
+                TEMP = @('ISOLATED_DIRECTORY_FAILED', 'ISOLATED_DIRECTORY_INVALID')
+                DOWNLOAD = @('FILE_VERIFICATION_FAILED', 'FILE_IDENTITY_MISMATCH', 'FILE_DIGEST_MISMATCH', 'DOWNLOAD_REJECTED', 'CONSENT_NOT_ENFORCED', 'REFUSAL_SIDE_EFFECT', 'VERIFIED_FILE_MISMATCH', 'UPDATE_CHECK_REJECTED')
+                HANDOFF = @('LAUNCHER_REUSED', 'INSTALL_REJECTED', 'CONSENT_NOT_ENFORCED', 'REFUSAL_SIDE_EFFECT', 'LAUNCHER_CONTRACT_MISMATCH', 'VERIFIED_FILE_REUSED', 'REUSE_SIDE_EFFECT')
+                HARNESS = @('UNEXPECTED_FAILURE')
+            }
+            $failureRecord = [regex]::Match($probeErrors, '\AUPDATE_BASELINE_FAILED stage=([A-Z]+) code=([A-Z_]+)\r?\n\z')
+            if ($failureRecord.Success) {
+              $stage = $failureRecord.Groups[1].Value
+              $code = $failureRecord.Groups[2].Value
+              if ($allowedFailures.ContainsKey($stage) -and $allowedFailures[$stage] -ccontains $code) {
+                Write-Output "UPDATE_BASELINE_FAILED stage=$stage code=$code"
+                exit 1
+              }
+            }
+            Stop-UpdateBaselineCheck 'PROBE_EXIT'
+          }
+          $expected = 'UPDATE_BASELINE_OK tag=Snapshot-v1.0.1 metadata=1 checksums=1 setup=1 handoff=spy'
+          if ($probeOutput -cne "$expected`n" -and $probeOutput -cne "$expected`r`n") {
+            Stop-UpdateBaselineCheck 'PROBE_SUCCESS_RECORD'
+          }
+          Write-Output $expected
 
       - name: Download and verify both published MSIs for candidate migration
         id: build_previous_msi
