@@ -98,6 +98,16 @@ The GitHub-hosted production run for source revision `0fa6bbebcd2e335357ff1396c6
 
 The compact navigation and app menu preserve long labels, including German, at narrow widths. The language picker remains available when the menu is collapsed. Hosted checks cover keyboard access, caption synchronization, failed-media retry, and Orca reader behavior. The current revision still needs to pass its hosted gates. <!-- OpenAI-Codex_UXFix04 -->
 
+### Hosted screen reader verification
+
+The GitHub Actions reader check exercises the website and film player in Chrome on hosted Ubuntu. It follows keyboard navigation in English, Traditional Chinese, and Arabic. Chrome's accessibility tree verifies the chosen site language and subtitle language under their respective controls. The check also verifies visible focus, Arabic right-to-left direction, a loaded and showing subtitle track, and focus return after the player closes.
+
+The Orca check looks for eight English speech output markers covering the skip link, language control and option, film entry and title, playback speed, subtitle language, and close control. A separate capture from an isolated audio monitor checks for measurable audio activity while browser audio is muted. These checks establish marker presence and audio activity for the sampled flow. Pronunciation, intelligibility, and per-phrase audio quality require human listening.
+
+Each reader stage has a deadline. The browser check has a six-minute hard limit, and the hosted runner caps the enclosing session separately. Timeout failures identify the stage and locale when available. GitHub-hosted validation of this revision is pending.
+
+<!-- OpenAI-Codex_UXFix07_W02 -->
+
 ## Languages
 
 English is the default source, and the site includes translated catalogs for all 17 additional locales: `zh-Hant`, `zh-Hans`, `ja`, `ko`, `fr`, `de`, `es`, `pt-BR`, `it`, `ru`, `pl`, `tr`, `ar`, `hi`, `id`, `th`, and `vi`. All six app-preview screens and the 17 feature walkthroughs use the same language picker. Internal links receive the selected `?lang=` value as soon as a language is selected and immediately before navigation, so cross-page language retention does not depend on optional preference storage. Persistent locale storage remains opt-in. A locale without an available translated catalog falls back to English and announces that fallback. Arabic uses right-to-left layout while keeping game-scene coordinates left-to-right.

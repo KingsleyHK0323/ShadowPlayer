@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Prepare the hosted reader check for keyboard navigation in English, Traditional Chinese, and Arabic. Verify each selected language in its own accessibility control, require eight English Orca speech markers and independently check audio activity, and report failures with bounded stage and session deadlines. GitHub-hosted validation is pending. <!-- OpenAI-Codex_UXFix07_W02 -->
+
 - 2026-12-26 - Update the narrow-screen Project link check to use the localized destination and verify both the section jump and menu close. Check the full Windows installation result count separately from the rows displayed on each page. Improve wrapping in the German preview sidebar. Add the film player’s M mute shortcut and refine audio calibration and same-origin image checks. Hosted verification is pending. <!-- OpenAI-Codex_UXFix06_W01b -->
 
 - 2026-12-26 - Check the cache versions separately for the homepage film player, film links on other pages, subtitle resources, and media files. <!-- OpenAI-Codex_Website03 -->

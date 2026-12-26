@@ -12,8 +12,18 @@ const LOCALE_VALUES = Object.freeze([
 ]);
 const TAB_LIMIT = 140;
 const failures = [];
-let browserVersion = "unavailable";
-let blockedOtherOrigin = false;
+const SPEECH = Object.freeze({
+  SKIP_LINK: "Skip to content",
+  LOCALE_CONTROL: "Choose language",
+  LOCALE_OPTION: "English",
+  FILM_ENTRY: "Watch films",
+  FILM_TITLE: "Project tour",
+  SPEED_CONTROL: "Playback speed",
+  CAPTION_CONTROL: "Subtitle language",
+  CLOSE_CONTROL: "Close player",
+});
+let currentStage = "STARTUP";
+let currentLocale = "none";
 
 class ReaderCheckError extends Error {
   constructor(code, locale) {
@@ -30,6 +40,27 @@ function recordFailure(code, locale = "none") {
 
 function requireCheck(condition, code, locale) {
   if (!condition) throw new ReaderCheckError(code, locale);
+}
+
+async function stage(code, locale, timeout, operation) {
+  currentStage = code;
+  currentLocale = locale;
+  process.stdout.write("READERQA|STAGE|code=" + code + "|locale=" + locale + "\n");
+  let timer;
+  try {
+    return await Promise.race([
+      Promise.resolve().then(operation),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new ReaderCheckError(code + "_TIMEOUT", locale)), timeout);
+      }),
+    ]);
+  } catch (error) {
+    if (error instanceof ReaderCheckError) throw error;
+    const suffix = error?.name === "TimeoutError" ? "_TIMEOUT" : "_ERROR";
+    throw new ReaderCheckError(code + suffix, locale);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function normalize(value) {
@@ -57,47 +88,68 @@ function findAxNode(nodes, role, name) {
     axRole(node) === role && axName(node) === expected) ?? null;
 }
 
-function selectedAxOption(nodes, label) {
+function selectedAxOption(nodes, combobox, label) {
   const expected = normalize(label);
-  return nodes.some((node) => node?.ignored !== true &&
-    axRole(node) === "option" && axName(node) === expected &&
-    (axProperty(node, "selected") === true || String(axProperty(node, "selected")) === "true"));
+  if (!combobox || !expected) return false;
+  const byId = new Map(nodes.map(node => [node.nodeId, node]));
+  return nodes.some(node => {
+    if (node.ignored === true || axRole(node) !== "option" || axName(node) !== expected
+      || String(axProperty(node, "selected")) !== "true") return false;
+    let parent = node.parentId;
+    for (let depth = 0; parent && depth < nodes.length; depth += 1) {
+      if (parent === combobox.nodeId) return true;
+      parent = byId.get(parent)?.parentId;
+    }
+    return false;
+  });
 }
 
-async function tabTo(page, selector, key = "Tab", limit = TAB_LIMIT) {
-  for (let step = 0; step <= limit; step += 1) {
-    const focused = await page.evaluate((target) => {
-      const active = document.activeElement;
-      return Boolean(active && active.matches(target));
-    }, selector);
-    if (focused) return step;
-    await page.keyboard.press(key);
+async function tabTo(page, selector, key = "Tab") {
+  for (let step = 0; step <= TAB_LIMIT; step += 1) {
+    if (await page.evaluate(target => document.activeElement?.matches(target), selector)) return step;
+    if (step < TAB_LIMIT) await page.keyboard.press(key);
   }
   return -1;
 }
 
+async function requireFocused(page, selector, code, locale) {
+  const focused = await page.evaluate(target => {
+    const active = document.activeElement;
+    if (!active?.matches(target) || !active.matches(":focus-visible")) return false;
+    const box = active.getBoundingClientRect();
+    return box.width > 1 && box.height > 1 && getComputedStyle(active).visibility === "visible";
+  }, selector);
+  requireCheck(focused, code, locale);
+}
+
 async function chooseSelectByKeyboard(page, selector, wanted, locale) {
-  const reached = await tabTo(page, selector);
-  requireCheck(reached >= 0, "KEYBOARD_SELECT_FOCUS", locale);
-  const optionIndex = await page.locator(selector).evaluate((node, value) =>
-    [...node.options].findIndex((option) => option.value === value), wanted);
-  requireCheck(optionIndex >= 0 && optionIndex < LOCALE_VALUES.length, "SELECT_OPTION_MISSING", locale);
+  await requireFocused(page, selector, "KEYBOARD_SELECT_FOCUS", locale);
+  const values = await page.locator(selector).evaluate(node => Array.from(node.options, option => option.value));
+  requireCheck(values.join("|") === LOCALE_VALUES.join("|"), "SELECT_OPTIONS_ORDER", locale);
+  const optionIndex = values.indexOf(wanted);
+  requireCheck(optionIndex >= 0, "SELECT_OPTION_MISSING", locale);
+
+  // Opening the native picker keeps movement through other options from committing those values.
+  await page.keyboard.press("Space");
+  await page.waitForFunction(target => document.activeElement?.matches(target + ":open"),
+    selector, { timeout: 3_000 });
   await page.keyboard.press("Home");
   for (let index = 0; index < optionIndex; index += 1) await page.keyboard.press("ArrowDown");
   await page.keyboard.press("Enter");
   await page.waitForFunction(({ target, value }) => {
     const select = document.querySelector(target);
-    return select?.value === value && document.activeElement === select;
-  }, { target: selector, value: wanted }, { timeout: 8_000 });
+    return select?.value === value && document.activeElement === select && !select.matches(":open");
+  }, { target: selector, value: wanted }, { timeout: 5_000 });
 }
 
 async function readCopy(page, locale) {
   const dictionaries = await page.evaluate(async (requestedLocale) => {
     const filmUrl = new URL("assets/film-strings.json?v=uxfix06-1", location.href);
-    const localeUrl = new URL("assets/locales/" + requestedLocale + ".json?v=ux47-reader", location.href);
+    const localeUrl = new URL("assets/locales/" + requestedLocale + ".json?v=uxjourney03-1", location.href);
+    const signal = AbortSignal.timeout(8_000);
     const [filmResponse, localeResponse] = await Promise.all([
-      fetch(filmUrl, { cache: "no-store" }),
-      fetch(localeUrl, { cache: "no-store" }),
+      fetch(filmUrl, { cache: "no-store", redirect: "error", signal }),
+      fetch(localeUrl, { cache: "no-store", redirect: "error", signal }),
     ]);
     if (!filmResponse.ok || !localeResponse.ok) return null;
     return {
@@ -107,7 +159,7 @@ async function readCopy(page, locale) {
   }, locale);
   const copy = dictionaries?.film?.[locale];
   requireCheck(copy && typeof copy === "object", "FILM_COPY_MISSING", locale);
-  for (const key of ["title01", "playerLabel", "closePlayer", "speedLabel", "captionLanguage"]) {
+  for (const key of ["title01", "watchFilm", "playerLabel", "closePlayer", "speedLabel", "captionLanguage", "mute"]) {
     requireCheck(typeof copy[key] === "string" && copy[key].trim(), "FILM_COPY_KEY_MISSING", locale);
   }
   copy.localeLabel = dictionaries?.locale?.messages?.["Choose language"];
@@ -161,17 +213,18 @@ async function assertAccessibleControls(context, page, locale, copy) {
   requireCheck(selectedFilmState.heading === copy.title01, "PLAYER_HEADING_COPY", locale);
   requireCheck(selectedFilmState.videoLabel === copy.title01, "VIDEO_ARIA_LABEL_COPY", locale);
   requireCheck(selectedFilmState.cardPressed === "true", "FILM_CARD_PRESSED", locale);
-  requireCheck(selectedAxOption(nodes, localeState.label), "AX_LOCALE_SELECTED", locale);
+  requireCheck(selectedAxOption(nodes, localePicker, localeState.label), "AX_LOCALE_SELECTED", locale);
   requireCheck(findAxNode(nodes, "heading", copy.title01), "AX_PLAYER_HEADING", locale);
   requireCheck(nodes.some((node) => node?.ignored !== true && axRole(node).toLowerCase() === "video" &&
     axName(node) === normalize(copy.title01)), "AX_VIDEO_NAME", locale);
   requireCheck(findAxNode(nodes, "button", copy.closePlayer), "AX_CLOSE_NAME", locale);
   requireCheck(findAxNode(nodes, "combobox", copy.speedLabel), "AX_SPEED_NAME", locale);
+  const mute = findAxNode(nodes, "button", copy.mute);
+  requireCheck(mute && String(axProperty(mute, "pressed")) === "false", "AX_MUTE_INITIAL_STATE", locale);
   const caption = findAxNode(nodes, "combobox", copy.captionLanguage);
   requireCheck(caption, "AX_CAPTION_NAME", locale);
 
-  const selectedCard = nodes.find((node) => node?.ignored !== true &&
-    axRole(node) === "button" && axName(node).includes(normalize(copy.title01)));
+  const selectedCard = findAxNode(nodes, "button", copy.watchFilm.replace("{title}", copy.title01));
   requireCheck(selectedCard, "AX_FILM_CARD", locale);
   const pressed = axProperty(selectedCard, "pressed");
   requireCheck(pressed === true || String(pressed) === "true", "AX_FILM_CARD_STATE", locale);
@@ -190,7 +243,7 @@ async function assertAccessibleControls(context, page, locale, copy) {
     };
   });
   const axValue = normalize(caption.value?.value ?? axProperty(caption, "value"));
-  const axOptionSelected = selectedAxOption(nodes, state.label);
+  const axOptionSelected = selectedAxOption(nodes, caption, state.label);
   requireCheck(axValue === locale || axValue === normalize(state.label) || axOptionSelected,
     "AX_CAPTION_VALUE", locale);
   requireCheck(state.value === locale && state.optionLanguage === locale &&
@@ -199,135 +252,286 @@ async function assertAccessibleControls(context, page, locale, copy) {
   requireCheck(state.trackMode === "showing", "CAPTION_TRACK_NOT_SHOWING", locale);
 }
 
-async function runLocale(browser, locale) {
-  const context = await browser.newContext({
-    viewport: { width: 1280, height: 800 },
-    serviceWorkers: "block",
-  });
-  let externalRequestCount = 0;
-  try {
-    await context.route("**/*", async (route) => {
-      let url;
-      try { url = new URL(route.request().url()); } catch {
-        externalRequestCount += 1;
-        await route.abort();
-        return;
-      }
-      const allowed = url.protocol === "https:" &&
-        url.origin === new URL(SITE_URL).origin &&
-        url.pathname.startsWith(new URL(SITE_URL).pathname);
-      if (!allowed) {
-        externalRequestCount += 1;
-        await route.abort();
-        return;
-      }
-      await route.continue();
-    });
+async function captionSnapshot(page, trackLocale, siteLocale) {
+  return page.evaluate(({ trackLocale, siteLocale }) => {
+    const active = document.activeElement;
+    const select = document.querySelector("[data-film-caption-language]");
+    const track = document.querySelector("[data-film-player] > video[data-film-video] > track[data-film-track]");
+    const value = select?.value === trackLocale && select.selectedOptions[0]?.lang === trackLocale;
+    const language = track?.srclang === trackLocale;
+    const mode = track?.track?.mode;
+    const site = document.querySelector("#locale-select")?.value === siteLocale &&
+      document.documentElement.lang === siteLocale &&
+      document.documentElement.dir === (siteLocale === "ar" ? "rtl" : "ltr") &&
+      new URL(location.href).searchParams.get("lang") === (siteLocale === "en" ? null : siteLocale);
+    let focus = "OTHER";
+    if (active === select && select) focus = "CAPTION";
+    else if (active?.matches("[data-film-rate]")) focus = "SPEED";
+    else if (active?.matches("[data-film-mute]")) focus = "MUTE";
+    else if (active?.matches("[data-film-player] > video[data-film-video]")) focus = "VIDEO";
+    else if (active?.matches("[data-film-close]")) focus = "CLOSE";
+    return { focus, value, language, mode: mode === "showing" ? "SHOWING" : mode === "hidden"
+      ? "HIDDEN" : mode === "disabled" ? "DISABLED" : "ABSENT", ready: track?.readyState === 2, site };
+  }, { trackLocale, siteLocale });
+}
 
-    const page = await context.newPage();
-    page.setDefaultTimeout(12_000);
-    let pageErrorCount = 0;
-    page.on("pageerror", () => { pageErrorCount += 1; });
-    await page.goto(SITE_URL, { waitUntil: "domcontentloaded", timeout: 20_000 });
-    await page.locator("#locale-select").waitFor({ state: "visible" });
+function reportCaptionState(state, phase, locale) {
+  const status = value => value ? "OK" : "FAIL";
+  process.stdout.write("READERQA|CAPTION_STATE|phase=" + phase + "|locale=" + locale + "|focus=" + state.focus +
+    "|select=" + status(state.value) + "|srclang=" + status(state.language) +
+    "|mode=" + state.mode + "|ready=" + status(state.ready) + "|site=" + status(state.site) + "\n");
+  return state.value && state.language && state.mode === "SHOWING" && state.ready && state.site;
+}
 
-    await page.keyboard.press("Tab");
-    requireCheck(await page.evaluate(() => document.activeElement?.matches(".skip-link")),
-      "KEYBOARD_SKIP_LINK", locale);
-    await chooseSelectByKeyboard(page, "#locale-select", locale, locale);
-    await page.waitForFunction((expected) =>
-      document.documentElement.lang === expected &&
-      document.documentElement.dir === (expected === "ar" ? "rtl" : "ltr"),
-    locale, { timeout: 8_000 });
+async function waitForCaption(page, trackLocale, phase, siteLocale) {
+  await page.waitForFunction(expected => {
+    const track = document.querySelector("[data-film-player] > video[data-film-video] > track[data-film-track]");
+    return track?.readyState === 3 ||
+      (track?.srclang === expected && track.readyState === 2 && track.track?.mode === "showing");
+  }, trackLocale, { timeout: 15_000 });
+  const state = await captionSnapshot(page, trackLocale, siteLocale);
+  requireCheck(reportCaptionState(state, phase, siteLocale), "CAPTION_TRACK_STATE", siteLocale);
+}
 
-    const direction = await page.evaluate(() => ({
-      document: document.documentElement.dir,
-      caption: getComputedStyle(document.querySelector("[data-film-caption-language]") ?? document.body).direction,
-    }));
-    requireCheck(direction.document === (locale === "ar" ? "rtl" : "ltr") &&
-      direction.caption === (locale === "ar" ? "rtl" : "ltr"), "RTL_DIRECTION", locale);
-
-    const copy = await readCopy(page, locale);
-    const jumpSteps = await tabTo(page, "[data-film-jump]");
-    requireCheck(jumpSteps >= 0, "KEYBOARD_FILM_ENTRY", locale);
-    const localeAfterTab = await page.evaluate((expected) => ({
-      value: document.querySelector("#locale-select")?.value ?? "",
-      language: document.documentElement.lang,
-      direction: document.documentElement.dir,
-    }), locale);
-    requireCheck(localeAfterTab.value === locale && localeAfterTab.language === locale &&
-      localeAfterTab.direction === (locale === "ar" ? "rtl" : "ltr"), "KEYBOARD_LOCALE_TAB_STABILITY", locale);
-    await page.keyboard.press("Enter");
-    await page.waitForFunction(() => {
-      const player = document.querySelector("[data-film-player]");
-      const card = document.querySelector('[data-film-select="01-tour"]');
-      return Boolean(player && !player.hidden && card?.getAttribute("aria-pressed") === "true");
-    }, null, { timeout: 10_000 });
-    if (locale === "en") {
-      await page.evaluate(() => {
-        const video = document.querySelector("[data-film-player] > video[data-film-video]");
-        if (video) {
-          video.pause();
-          video.muted = true;
-        }
-      });
+async function tabFromCaptionToClose(page, locale) {
+  const allowed = new Set(["SPEED", "MUTE", "VIDEO", "CLOSE"]);
+  const logged = new Set();
+  let stable = reportCaptionState(await captionSnapshot(page, locale, locale), "BEFORE_SHIFT_TAB", locale);
+  for (let step = 0; step < TAB_LIMIT; step += 1) {
+    await page.keyboard.press("Shift+Tab");
+    const state = await captionSnapshot(page, locale, locale);
+    const phase = step === 0 ? "FIRST_SHIFT_TAB" : state.focus === "CLOSE" ? "CLOSE_REACHED" : "REVERSE_FOCUS";
+    const signature = JSON.stringify([phase, state]);
+    if (!logged.has(signature)) {
+      logged.add(signature);
+      stable = reportCaptionState(state, phase, locale) && stable;
     }
+    requireCheck(allowed.has(state.focus), "KEYBOARD_CLOSE_FOCUS_PATH", locale);
+    if (state.focus === "CLOSE") return stable;
+  }
+  throw new ReaderCheckError("KEYBOARD_CLOSE_FOCUS", locale);
+}
 
-    const captionFocused = await tabTo(page, "[data-film-caption-language]");
-    requireCheck(captionFocused >= 0, "KEYBOARD_CAPTION_FOCUS", locale);
-    await chooseSelectByKeyboard(page, "[data-film-caption-language]", locale, locale);
-    await page.waitForFunction((expected) => {
-      const select = document.querySelector("[data-film-caption-language]");
-      const track = document.querySelector("[data-film-player] > video[data-film-video] > track[data-film-track]");
-      return select?.value === expected && track?.srclang === expected &&
-        (track.readyState === 2 || track.readyState === 3) && track.track?.mode === "showing";
-    }, locale, { timeout: 15_000 });
-    await assertAccessibleControls(context, page, locale, copy);
-
-    const closeFocused = await tabTo(page, "[data-film-close]", "Shift+Tab", TAB_LIMIT);
-    requireCheck(closeFocused >= 0, "KEYBOARD_CLOSE_FOCUS", locale);
-    const captionAfterTab = await page.evaluate(() => {
-      const select = document.querySelector("[data-film-caption-language]");
-      const track = document.querySelector("[data-film-player] > video[data-film-video] > track[data-film-track]");
-      return { value: select?.value ?? "", language: track?.srclang ?? "", mode: track?.track?.mode ?? "" };
+async function runLocale(browser, locale, speech) {
+  const site = new URL(SITE_URL);
+  const picker = "#locale-select";
+  const disclosure = '.nav--home .nav__toggle[aria-controls="site-nav"]';
+  const captions = "[data-film-caption-language]";
+  let context;
+  let page;
+  let externalRequestCount = 0;
+  let pageErrorCount = 0;
+  let openedNavigation = false;
+  const observe = (...keys) => locale === "en" ? speech.observe(keys) : Promise.resolve();
+  try {
+    await stage("PAGE_START", locale, 25_000, async () => {
+      context = await browser.newContext({ viewport: { width: 1280, height: 800 }, serviceWorkers: "block" });
+      await context.route("**/*", async (route) => {
+        const request = route.request();
+        let url;
+        try { url = new URL(request.url()); } catch {
+          externalRequestCount += 1;
+          await route.abort();
+          return;
+        }
+        if (!["GET", "HEAD"].includes(request.method()) || url.origin !== site.origin ||
+          url.username || url.password || !url.pathname.startsWith(site.pathname)) {
+          externalRequestCount += 1;
+          await route.abort();
+          return;
+        }
+        await route.continue();
+      });
+      page = await context.newPage();
+      page.setDefaultTimeout(8_000);
+      page.on("pageerror", () => { pageErrorCount += 1; });
+      const response = await page.goto(SITE_URL, { waitUntil: "domcontentloaded", timeout: 20_000 });
+      requireCheck(response?.status() === 200 && new URL(page.url()).origin === site.origin,
+        "PAGE_RESPONSE", locale);
+      await page.locator(picker).waitFor({ state: "attached" });
+      await page.bringToFront();
     });
-    requireCheck(captionAfterTab.value === locale && captionAfterTab.language === locale &&
-      captionAfterTab.mode === "showing", "KEYBOARD_CAPTION_TAB_STABILITY", locale);
-    await page.keyboard.press("Enter");
-    await page.waitForFunction(() => {
-      const player = document.querySelector("[data-film-player]");
-      const card = document.querySelector('[data-film-select="01-tour"]');
-      return Boolean(player?.hidden && card?.getAttribute("aria-pressed") === "false");
-    }, null, { timeout: 8_000 });
+
+    await stage("SKIP_LINK", locale, 6_000, async () => {
+      await page.keyboard.press("Tab");
+      await requireFocused(page, ".skip-link", "KEYBOARD_SKIP_LINK", locale);
+      await observe("SKIP_LINK");
+    });
+
+    await stage("SITE_LOCALE_FOCUS", locale, 12_000, async () => {
+      if (!await page.locator(picker).isVisible()) {
+        requireCheck(await tabTo(page, disclosure) >= 0, "KEYBOARD_NAVIGATION_FOCUS", locale);
+        await page.keyboard.press("Enter");
+        await page.waitForFunction(selector => document.querySelector(selector)?.getAttribute("aria-expanded") === "true",
+          disclosure, { timeout: 3_000 });
+        openedNavigation = true;
+      }
+      requireCheck(await tabTo(page, picker) >= 0, "KEYBOARD_LOCALE_FOCUS", locale);
+      await requireFocused(page, picker, "KEYBOARD_LOCALE_FOCUS", locale);
+      await observe("LOCALE_CONTROL");
+    });
+    await stage("SITE_LOCALE_SELECT", locale, 12_000, async () => {
+      await chooseSelectByKeyboard(page, picker, locale, locale);
+      await observe("LOCALE_OPTION");
+    });
+    const direction = locale === "ar" ? "rtl" : "ltr";
+    await stage("SITE_LOCALE_APPLIED", locale, 10_000, async () => {
+      await page.waitForFunction(expected => document.documentElement.lang === expected &&
+        document.documentElement.dir === (expected === "ar" ? "rtl" : "ltr") &&
+        new URL(location.href).searchParams.get("lang") === (expected === "en" ? null : expected),
+      locale, { timeout: 8_000 });
+      if (openedNavigation) {
+        await page.keyboard.press("Escape");
+        await page.waitForFunction(selector => document.querySelector(selector)?.getAttribute("aria-expanded") === "false" &&
+          document.activeElement?.matches(selector), disclosure, { timeout: 3_000 });
+      }
+    });
+    const copy = await stage("COPY", locale, 10_000, () => readCopy(page, locale));
+    await stage("SITE_LOCALE_PLAYER_ISOLATION", locale, 5_000, async () => {
+      requireCheck(await page.evaluate(() => {
+        const player = document.querySelector("[data-film-player]");
+        const track = player?.querySelector("video[data-film-video] > track[data-film-track]");
+        return player?.hidden && track && !track.hasAttribute("src") &&
+          !document.querySelector('[data-film-select][aria-pressed="true"]');
+      }), "SITE_LOCALE_OPENED_PLAYER", locale);
+    });
+
+    await stage("FILM_ENTRY_FOCUS", locale, 10_000, async () => {
+      requireCheck(await tabTo(page, "[data-film-jump]") >= 0, "KEYBOARD_FILM_ENTRY", locale);
+      await requireFocused(page, "[data-film-jump]", "KEYBOARD_FILM_ENTRY", locale);
+      const state = await page.evaluate(() => ({
+        value: document.querySelector("#locale-select")?.value,
+        language: document.documentElement.lang,
+        direction: document.documentElement.dir,
+      }));
+      requireCheck(state.value === locale && state.language === locale && state.direction === direction,
+        "KEYBOARD_LOCALE_TAB_STABILITY", locale);
+      await observe("FILM_ENTRY");
+    });
+    await stage("FILM_OPEN", locale, 12_000, async () => {
+      await page.keyboard.press("Enter");
+      await page.waitForFunction(() => {
+        const player = document.querySelector("[data-film-player]");
+        const video = player?.querySelector(":scope > video[data-film-video]");
+        const card = document.querySelector('[data-film-select="01-tour"]');
+        return Boolean(player && !player.hidden && video?.paused && document.activeElement === video &&
+          card?.getAttribute("aria-pressed") === "true");
+      }, null, { timeout: 10_000 });
+      await observe("FILM_TITLE");
+    });
+
+    await stage("SPEED_FOCUS", locale, 10_000, async () => {
+      requireCheck(await tabTo(page, "[data-film-rate]") >= 0, "KEYBOARD_SPEED_FOCUS", locale);
+      await requireFocused(page, "[data-film-rate]", "KEYBOARD_SPEED_FOCUS", locale);
+      await observe("SPEED_CONTROL");
+    });
+    await stage("CAPTION_FOCUS", locale, 10_000, async () => {
+      requireCheck(await tabTo(page, captions) >= 0, "KEYBOARD_CAPTION_FOCUS", locale);
+      await requireFocused(page, captions, "KEYBOARD_CAPTION_FOCUS", locale);
+      requireCheck(await page.locator(captions).evaluate(select => getComputedStyle(select).direction) === direction,
+        "RTL_DIRECTION", locale);
+      await observe("CAPTION_CONTROL");
+    });
+    const alternate = locale === "en" ? "zh-Hant" : "en";
+    await stage("CAPTION_ALTERNATE_SELECT", locale, 10_000, async () => {
+      await chooseSelectByKeyboard(page, captions, alternate, locale);
+      const state = await captionSnapshot(page, alternate, locale);
+      reportCaptionState(state, "ALTERNATE_COMMITTED", locale);
+      requireCheck(state.value && state.site, "CAPTION_ALTERNATE_SELECTION", locale);
+    });
+    await stage("CAPTION_ALTERNATE_LOAD", locale, 16_000, () =>
+      waitForCaption(page, alternate, "ALTERNATE_LOADED", locale));
+    await stage("CAPTION_SELECT", locale, 10_000, async () => {
+      await chooseSelectByKeyboard(page, captions, locale, locale);
+      const state = await captionSnapshot(page, locale, locale);
+      reportCaptionState(state, "TARGET_COMMITTED", locale);
+      requireCheck(state.value && state.site, "CAPTION_SELECTION", locale);
+    });
+    await stage("CAPTION_LOAD", locale, 16_000, () => waitForCaption(page, locale, "TARGET_LOADED", locale));
+    await stage("ACCESSIBILITY_TREE", locale, 10_000, async () => {
+      await assertAccessibleControls(context, page, locale, copy);
+      process.stdout.write("READERQA|AX_EVIDENCE|code=CHROME_AX_CONTROLS_CONFIRMED|locale=" + locale + "\n");
+    });
+
+    await stage("CLOSE_FOCUS", locale, 10_000, async () => {
+      const stable = await tabFromCaptionToClose(page, locale);
+      await requireFocused(page, "[data-film-close]", "KEYBOARD_CLOSE_FOCUS", locale);
+      await observe("CLOSE_CONTROL");
+      const state = await captionSnapshot(page, locale, locale);
+      const stableAtClose = reportCaptionState(state, "CLOSE_BEFORE_ACTIVATION", locale);
+      requireCheck(stable && stableAtClose, "KEYBOARD_CAPTION_TAB_STABILITY", locale);
+    });
+    await stage("FILM_CLOSE", locale, 10_000, async () => {
+      await page.keyboard.press("Enter");
+      await page.waitForFunction(() => {
+        const player = document.querySelector("[data-film-player]");
+        const card = document.querySelector('[data-film-select="01-tour"]');
+        return Boolean(player?.hidden && card?.getAttribute("aria-pressed") === "false" && document.activeElement === card);
+      }, null, { timeout: 8_000 });
+    });
 
     requireCheck(externalRequestCount === 0, "NON_SITE_REQUEST_BLOCKED", locale);
     requireCheck(pageErrorCount === 0, "PAGE_ERROR", locale);
     process.stdout.write("READERQA|LOCALE_PASS|locale=" + locale + "|checks=ax,keyboard,rtl,captions\n");
   } catch (error) {
-    const code = error instanceof ReaderCheckError ? error.code : "FLOW_ERROR";
-    recordFailure(code, locale);
+    recordFailure(error instanceof ReaderCheckError ? error.code : currentStage + "_ERROR", locale);
   } finally {
-    try { await context.close(); } catch { /* Do not print page or browser diagnostics. */ }
+    if (context) {
+      try { await stage("CONTEXT_CLOSE", locale, 5_000, () => context.close()); }
+      catch (error) { recordFailure(error.code, locale); }
+    }
   }
 }
 
-async function readSpeechOutputEvents(path, offset, requiredPhrases) {
-  let events = [];
-  for (let attempt = 0; attempt < 40; attempt += 1) {
-    const log = await readFile(path);
-    requireCheck(log.length >= offset, "ORCA_DEBUG_LOG_TRUNCATED", "en");
-    events = log.subarray(offset).toString("utf8").split(/\r?\n/)
-      .flatMap((line) => {
-        const match = /\bSPEECH OUTPUT\s*:\s*(.+)/i.exec(line);
-        return match ? [normalize(match[1]).toLowerCase()] : [];
-      });
-    if (requiredPhrases.every(([, phrase]) =>
-      events.some((event) => event.includes(phrase.toLowerCase())))) {
-      break;
-    }
-    if (attempt < 39) await new Promise((resolve) => setTimeout(resolve, 200));
-  }
-  return events;
+function speechMonitor(path, offset) {
+  const found = new Set();
+  const kinds = new Set();
+  const chromeLinks = new Set();
+  let outputSeen = false;
+  return {
+    async observe(keys, timeout = 1_600) {
+      const until = Date.now() + timeout;
+      do {
+        const bytes = await readFile(path, { signal: AbortSignal.timeout(2_000) });
+        requireCheck(bytes.length >= offset, "ORCA_DEBUG_LOG_TRUNCATED", "en");
+        const events = bytes.subarray(offset).toString("utf8").split(/\r?\n/).flatMap(line => {
+          const output = /\bSPEECH OUTPUT\s*:\s*(.*)/i.exec(line);
+          const focus = /\bobject:state-changed:focused\b/i.test(line);
+          const window = /\bwindow:activate\b/i.test(line);
+          const script = /\b(?:active script|activat(?:e|ed|ing) script|script activat(?:ed|ion))\b/i.test(line);
+          const chrome = /\b(?:google[- ]chrome|chrome|chromium)\b/i.test(line);
+          if (focus) kinds.add("FOCUS_EVENT");
+          if (window) kinds.add("WINDOW_EVENT");
+          if (script) kinds.add("SCRIPT_EVENT");
+          if (chrome && (focus || window)) chromeLinks.add("AT_SPI_EVENT");
+          if (chrome && script) chromeLinks.add("ACTIVE_SCRIPT");
+          if (!output) return [];
+          const text = normalize(output[1]);
+          kinds.add(text ? "SPEECH_OUTPUT" : "EMPTY_SPEECH_OUTPUT");
+          return text ? [text.toLowerCase()] : [];
+        });
+        outputSeen ||= events.length > 0;
+        for (const [key, phrase] of Object.entries(SPEECH)) {
+          if (events.some(event => event.includes(phrase.toLowerCase()))) found.add(key);
+        }
+        if (keys.every(key => found.has(key)) || Date.now() >= until) return;
+        await new Promise(resolve => setTimeout(resolve, Math.min(200, Math.max(0, until - Date.now()))));
+      } while (Date.now() < until);
+    },
+    get outputSeen() { return outputSeen; },
+    has: key => found.has(key),
+    report() {
+      process.stdout.write("READERQA|ORCA_EVIDENCE|code=MARKER_KIND_COUNT_" + kinds.size + "\n");
+      process.stdout.write("READERQA|ORCA_EVIDENCE|code=EXPECTED_PHRASE_COUNT_" + found.size + "\n");
+      for (const kind of [...kinds].sort()) {
+        process.stdout.write("READERQA|ORCA_EVIDENCE|code=KIND_" + kind + "\n");
+      }
+      for (const evidence of [...chromeLinks].sort()) {
+        process.stdout.write("READERQA|ORCA_EVIDENCE|code=CHROME_" + evidence + "_OBSERVED\n");
+      }
+      if (!chromeLinks.size) process.stdout.write("READERQA|ORCA_EVIDENCE|code=CHROME_LINK_UNCONFIRMED\n");
+    },
+  };
 }
 
 async function main() {
@@ -344,46 +548,44 @@ async function main() {
     process.exitCode = 1;
     return;
   }
-  const speechOffset = (await readFile(debugPath)).length;
+  const speechOffset = await stage("ORCA_LOG_START", "none", 3_000, async () =>
+    (await readFile(debugPath, { signal: AbortSignal.timeout(2_000) })).length);
+  const speech = speechMonitor(debugPath, speechOffset);
 
   let browser;
   try {
-    browser = await chromium.launch({
+    browser = await stage("BROWSER_START", "none", 20_000, () => chromium.launch({
       channel: "chrome",
       headless: false,
+      timeout: 18_000,
       args: ["--force-renderer-accessibility", "--mute-audio"],
-    });
-    browserVersion = browser.version();
-    process.stdout.write("READERQA|BROWSER|engine=google-chrome|version=" + browserVersion + "\n");
-    for (const locale of LOCALES) await runLocale(browser, locale);
-  } catch {
-    recordFailure("BROWSER_START_OR_AX_FAILURE");
+    }));
+    for (const locale of LOCALES) await runLocale(browser, locale, speech);
+  } catch (error) {
+    recordFailure(error instanceof ReaderCheckError ? error.code : currentStage + "_ERROR");
   } finally {
     if (browser) {
-      try { await browser.close(); } catch { /* Fixed diagnostics only. */ }
+      try { await stage("BROWSER_CLOSE", "none", 6_000, () => browser.close()); }
+      catch (error) { recordFailure(error.code); }
     }
   }
 
-  const requiredPhrases = [
-    ["SPEECH_SKIP_LINK", "Skip to content"],
-    ["SPEECH_LOCALE_CONTROL", "Choose language"],
-    ["SPEECH_LOCALE_OPTION", "English"],
-    ["SPEECH_FILM_ENTRY", "Watch films"],
-    ["SPEECH_FILM_TITLE", "Project tour"],
-    ["SPEECH_SPEED_CONTROL", "Playback speed"],
-    ["SPEECH_CAPTION_CONTROL", "Subtitle language"],
-    ["SPEECH_CLOSE_CONTROL", "Close player"],
-  ];
-  const speechEvents = await readSpeechOutputEvents(debugPath, speechOffset, requiredPhrases);
-  if (!speechEvents.length) {
-    recordFailure("ORCA_SPEECH_OUTPUT_NOT_CONFIRMED", "en");
-  } else {
-    const missingPhrases = requiredPhrases.filter(([, phrase]) =>
-      !speechEvents.some((event) => event.includes(phrase.toLowerCase())));
-    for (const [code] of missingPhrases) recordFailure(code, "en");
-    if (!missingPhrases.length) {
-      process.stdout.write("READERQA|ORCA_SPEECH_PASS|source=orca-speech-output-markers|phrases=8\n");
+  const markers = Object.keys(SPEECH);
+  try {
+    await stage("ORCA_MARKERS", "en", 10_000, () => speech.observe(markers, 8_000));
+    if (!speech.outputSeen) {
+      recordFailure("ORCA_SPEECH_OUTPUT_NOT_CONFIRMED", "en");
+    } else {
+      const missing = markers.filter(key => !speech.has(key));
+      for (const key of missing) recordFailure("SPEECH_" + key, "en");
+      if (!missing.length) {
+        process.stdout.write("READERQA|ORCA_SPEECH_PASS|source=orca-speech-output-markers|phrases=8\n");
+      }
     }
+  } catch (error) {
+    recordFailure(error.code, "en");
+  } finally {
+    speech.report();
   }
 
   if (failures.length) {
@@ -394,9 +596,22 @@ async function main() {
   }
 }
 
-main().catch(() => {
-  recordFailure("UNHANDLED_FAILURE");
+const watchdog = setTimeout(() => {
+  process.stderr.write("READERQA|FAIL|code=" + currentStage + "_HARD_DEADLINE|locale=" + currentLocale + "\n");
+  process.exit(1);
+}, 360_000);
+
+main().catch(error => {
+  recordFailure(error instanceof ReaderCheckError ? error.code : currentStage + "_ERROR",
+    error instanceof ReaderCheckError ? error.locale : currentLocale);
   process.exitCode = 1;
+}).finally(() => {
+  // A pending Chromium connection after cleanup must not outlive the fixed deadline.
+  watchdog.unref();
 });
 
 // OpenAI-Codex_Website03UXQA
+
+// OpenAI-Codex_UXFix07_W03
+
+// OpenAI-Codex_UXFix07_W03b
