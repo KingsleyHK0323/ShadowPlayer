@@ -2,6 +2,7 @@
 
 import ast
 from pathlib import Path
+from queue import Empty
 import sys
 from threading import BoundedSemaphore
 from types import SimpleNamespace
@@ -99,6 +100,10 @@ class PendingMaskTests(unittest.TestCase):
             ai_location_context=None, ai_signal_binding=None, ai_visual_verification=None,
             historical_review_busy=False, vision_scope_reviewed=consent,
             numeric_reading_opt_in=Value(False), numeric_reading_ticket=[None],
+            # OpenAI-Codex_SourceCode01: keep the production numeric revocation callbacks.
+            numeric_reading_session=Mock(), numeric_reading_revision=[0], numeric_reading_expiry=[None],
+            numeric_confirmation_pending=[None], numeric_confirmation_expiry=[None],
+            refresh_numeric_confirmation_button=Mock(),
             numeric_history_text=Mock(), scene_history_ticket=[None],
             scene_category_history_opt_in=Value(False), reading_baseline=None,
             reading_baseline_scope=None, reading_baseline_frame_id=None,
@@ -123,7 +128,7 @@ class PendingMaskTests(unittest.TestCase):
             cancel_bar_measurement_gesture=Mock(), cancel_pending_region_selection=Mock(),
             stop_visual_teaching=Mock(), invalidate_local_change_comparison=Mock(),
             invalidate_screen_review=Mock(), pause_monitoring=Mock(),
-            clear_scene_history=Mock(), clear_numeric_reading=Mock(), clear_reading_baseline=Mock(),
+            clear_scene_history=Mock(), clear_reading_baseline=Mock(),
             clear_location_preview=Mock(), refresh_ai_location_choices=Mock(),
             discard_scene_history_request=Mock(),
             **{name: Mock() for name in (*_VISION_CONTROLS, "mask_cancel_button",
@@ -132,7 +137,8 @@ class PendingMaskTests(unittest.TestCase):
         )
         install_callbacks(namespace, (
             "_request_visual_source_is_current", "update_ai_buttons", "update_ai_scope_summary",
-            "invalidate_analysis", "begin_mask_selection", "cancel_mask_selection",
+            "invalidate_analysis", "clear_numeric_confirmation", "clear_numeric_reading",
+            "begin_mask_selection", "cancel_mask_selection",
             "begin", "finish", "retained_scope_snapshot", "retained_scope_snapshot_is_current",
             "retained_scope_source_is_current", "inspect_with_ai", "finish_ai_request",
         ))
@@ -147,7 +153,15 @@ class PendingMaskTests(unittest.TestCase):
         app, client = self.fixture()
         ticket = app["ai_review_epoch"].begin()
         before = tuple(app["vision_masks"])
+        app["numeric_confirmation_pending"][0] = object()
+        app["numeric_confirmation_expiry"][0] = "numeric-confirmation-timer"
+        self.assertIsNone(app["numeric_reading_ticket"][0])
         app["begin_mask_selection"]()
+        self.assertIsNone(app["numeric_confirmation_pending"][0])
+        self.assertIsNone(app["numeric_confirmation_expiry"][0])
+        app["root"].after_cancel.assert_called_once_with("numeric-confirmation-timer")
+        app["refresh_numeric_confirmation_button"].assert_called_once_with()
+        app["numeric_reading_session"].clear.assert_not_called()
         self.assertFalse(app["ai_review_epoch"].current(ticket))
         self.assertIs(app["mask_mode"], True)
         self.assertFalse(app["vision_scope_reviewed"].get())
@@ -228,22 +242,35 @@ class PendingMaskTests(unittest.TestCase):
     def test_mask_change_during_provider_preflight_cannot_authorize_transport(self):
         app, client = self.fixture()
         checks = []
+        transport = Mock()
 
         def inspect_provider(*_args, preflight_is_current, authorize_send, **_kwargs):
             checks.append(preflight_is_current())
             app["begin_mask_selection"]()
             checks.append(preflight_is_current())
             app["cancel_mask_selection"]()
-            checks.append(authorize_send())
+            authorized = authorize_send()
+            checks.append(authorized)
+            if authorized:
+                return transport()
             raise PermissionError("Synthetic transport kept closed")
 
         client.inspect.side_effect = inspect_provider
         app["inspect_with_ai"]()
         app["Thread"].assert_called_once()
+        mailbox = app["ai_active_mailbox"]
+        self.assertIsInstance(mailbox, scope_preview.AIRequestMailbox)
         worker = app["Thread"].call_args.kwargs["target"]
         worker()
+        client.inspect.assert_called_once()
         self.assertEqual(checks, [True, False, False])
+        transport.assert_not_called()
+        self.assertIs(mailbox.send_authorized, False)
+        with self.assertRaises(Empty):
+            mailbox.take()
         self.assertIsNone(app["ai_active_mailbox"])
+        self.assertFalse(app["ai_worker_busy"])
+        self.assertFalse(app["mask_mode"])
         self.assertFalse(app["vision_scope_reviewed"].get())
 
     def test_fresh_consent_after_cancel_authorizes_one_request(self):

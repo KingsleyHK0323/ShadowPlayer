@@ -186,7 +186,9 @@ class FakeTree(FakeWidget):
     def configure(self, **kwargs):
         super().configure(**kwargs)
 
-    def item(self, iid, **kwargs):
+    def item(self, iid, option=None, **kwargs):
+        if option == "values":
+            return self.rows[iid]
         if "values" in kwargs:
             self.rows[iid] = kwargs["values"]
 
@@ -1203,6 +1205,10 @@ class WorkspaceDraftStatusTests(unittest.TestCase):
 
     def test_validation_and_format_errors_are_localized_without_exposing_exception_text(self):
         cases = (
+            ("en-US", "Invalid text — line 1, column 2: Invalid JSON syntax",
+             "Format was not applied; the editor text is unchanged. "),
+            ("en-GB", "Invalid text — line 1, column 2: Invalid JSON syntax",
+             "Format was not applied; the editor text is unchanged. "),
             ("zh-HK", "文字格式無效 — 第 1 行，第 2 欄：JSON 語法無效",
              "未套用格式；編輯器文字沒有變更。"),
             ("zh-TW", "文字格式無效 — 第 1 行，第 2 欄：JSON 語法無效",
@@ -1221,19 +1227,30 @@ class WorkspaceDraftStatusTests(unittest.TestCase):
                     panel.validate_current()
                     self.assertEqual(state["validation"].get(), validation)
                     panel.format_current()
-                    syntax = ("第 1 行第 2 列的 JSON 语法无效" if code == "zh-CN"
-                              else "第 1 行第 2 欄的 JSON 語法無效")
-                    self.assertEqual(panel.status_var.get(), prefix + syntax)
+                    if code.startswith("en-"):
+                        expected = (
+                            "Invalid JSON syntax at line 1, column 2",
+                            "JSON nesting exceeds the supported depth of 64 levels.",
+                            "The data exceeds the 4 MiB size limit.",
+                            "The learning-data operation could not be completed.",
+                        )
+                    elif code == "zh-CN":
+                        expected = (
+                            "第 1 行第 2 列的 JSON 语法无效", "JSON 超过支持的 64 层嵌套深度。",
+                            "数据超过 4 MiB 大小上限。", "无法完成学习数据操作。",
+                        )
+                    else:
+                        expected = (
+                            "第 1 行第 2 欄的 JSON 語法無效", "JSON 超過支援的 64 層巢狀深度。",
+                            "資料超過 4 MiB 大小上限。", "無法完成學習資料操作。",
+                        )
+                    self.assertEqual(panel.status_var.get(), prefix + expected[0])
 
-                    failures = (
-                        ("JSON nesting exceeds the supported depth",
-                         "JSON 超过支持的 64 层嵌套深度。" if code == "zh-CN"
-                         else "JSON 超過支援的 64 層巢狀深度。"),
-                        ("Formatted text exceeds the workspace file size limit",
-                         "数据超过 4 MiB 大小上限。" if code == "zh-CN" else "資料超過 4 MiB 大小上限。"),
-                        ("synthetic private path {0}",
-                         "无法完成学习数据操作。" if code == "zh-CN" else "無法完成學習資料操作。"),
-                    )
+                    failures = zip((
+                        "JSON nesting exceeds the supported depth",
+                        "Formatted text exceeds the workspace file size limit",
+                        "synthetic private path {0}",
+                    ), expected[1:], strict=True)
                     with patch.object(workspace, "MAX_DOCUMENT_JSON_DEPTH", 64, create=True):
                         for failure, expected in failures:
                             with patch.object(workspace, "format_document_text",
@@ -1321,6 +1338,7 @@ class WorkspaceDraftStatusTests(unittest.TestCase):
         panel.root_iid_by_path = {}
         panel.path_by_iid = {}
         panel.kind_by_iid = {}
+        panel._unavailable_tree_dates = set()
         panel.checked_paths = set()
         panel._unreadable_root_keys = set()
         panel.details_var = FakeVariable()
@@ -1378,6 +1396,168 @@ class WorkspaceDraftStatusTests(unittest.TestCase):
                     self.assertEqual(panel.tree.selection(), (child_iid,))
                     self.assertEqual(panel.path_by_iid, paths)
             self.assertEqual(document.read_bytes(), b"{}")
+
+    def test_child_kinds_switch_without_replacing_rows_or_rescanning(self):
+        # Exercise insertion and the live locale hook. OpenAI-Codex_SourceCode05.
+        cases = (
+            ("en-US", "Folder", "Learning ZIP", "File"),
+            ("en-GB", "Folder", "Learning ZIP", "File"),
+            ("zh-HK", "資料夾", "學習 ZIP", "檔案"),
+            ("zh-TW", "資料夾", "學習 ZIP", "檔案"),
+            ("zh-CN", "文件夹", "学习 ZIP", "文件"),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            (root / "File").mkdir()
+            (root / "Learning ZIP").write_bytes(b"no suffix")
+            archive = root / "Folder.zip"
+            archive.write_bytes(b"synthetic")
+            for code, folder_label, zip_label, file_label in cases:
+                with self.subTest(action="insert", code=code):
+                    panel = self._root_tree_panel(root)
+                    panel.checked_paths.add((panel._key(root), panel._key(archive)))
+                    with patch.object(workspace_ui.language, "_CURRENT_LANGUAGE", code):
+                        panel.refresh_tree(select_root=root)
+                    self.assertEqual(panel.tree.rows["0|File"][1], folder_label)
+                    self.assertEqual(panel.tree.rows["0|Folder.zip"][1], zip_label)
+                    self.assertEqual(panel.tree.rows["0|Learning ZIP"][1], file_label)
+                    self.assertEqual(panel.tree.rows["0|Folder.zip"][0], "[x]")
+
+            panel.tree.selection_set("0|Folder.zip")
+            original_rows = panel.tree.rows.copy()
+            original_paths = panel.path_by_iid.copy()
+            with patch.object(workspace, "scan_workspace") as rescan:
+                for code, folder_label, zip_label, file_label in cases:
+                    with self.subTest(action="switch", code=code):
+                        panel._refresh_workspace_locale(code)
+                        for iid, label in (("0|File", folder_label), ("0|Folder.zip", zip_label),
+                                           ("0|Learning ZIP", file_label)):
+                            check, _kind, size, modified = original_rows[iid]
+                            self.assertEqual(panel.tree.rows[iid], (check, label, size, modified))
+                        self.assertEqual(panel.tree.selection(), ("0|Folder.zip",))
+                        self.assertEqual(panel.path_by_iid, original_paths)
+                rescan.assert_not_called()
+            self.assertEqual(archive.read_bytes(), b"synthetic")
+
+    def test_recycle_bin_relocalizes_existing_items_without_reading_or_restoring(self):
+        cases = (
+            ("en-US", "Folder", "File", "Unavailable", "Recycle bin", "Original path"),
+            ("en-GB", "Folder", "File", "Unavailable", "Recycle bin", "Original path"),
+            ("zh-HK", "資料夾", "檔案", "不可用", "回收區", "原始路徑"),
+            ("zh-TW", "資料夾", "檔案", "不可用", "回收區", "原始路徑"),
+            ("zh-CN", "文件夹", "文件", "不可用", "回收站", "原始路径"),
+        )
+        panel = self._root_tree_panel(Path("Folder"))
+        panel._parent = FakeWidget
+        items = (
+            {"relative_path": "File", "is_directory": True, "deleted_ns": 1_700_000_000_000_000_000},
+            {"relative_path": "Folder", "is_directory": False, "deleted_ns": 10**30},
+        )
+        for code, folder, file, unavailable, title, heading in cases:
+            with self.subTest(action="open", code=code):
+                dialog = FakeDialog()
+                tree = FakeTree()
+                panel.tk = SimpleNamespace(Toplevel=lambda _parent: dialog, StringVar=FakeVariable)
+                panel.ttk = SimpleNamespace(Treeview=lambda *_a, **_k: tree, Scrollbar=FakeWidget,
+                                            Label=FakeWidget, Frame=FakeWidget, Button=FakeButton)
+                with (
+                    patch.object(workspace_ui.language, "_CURRENT_LANGUAGE", code),
+                    patch.object(workspace, "list_recoverable_deletions", return_value=items) as listing,
+                    patch.object(dialog, "title", wraps=dialog.title) as set_title,
+                    patch.object(tree, "heading", wraps=tree.heading) as set_heading,
+                    patch.object(tree, "insert", wraps=tree.insert) as insert,
+                ):
+                    panel.open_recycle_bin()
+                listing.assert_called_once_with(panel.active_root)
+                set_title.assert_called_with(f"{title} — Folder")
+                set_heading.assert_any_call("#0", text=heading)
+                real_date = tree.rows["recovery-0"][1]
+                insert.assert_any_call("", "end", iid="recovery-0", text="File", values=(folder, real_date))
+                insert.assert_any_call("", "end", iid="recovery-1", text="Folder", values=(file, unavailable))
+        tree.selection_set("recovery-1")
+        with (
+            patch.object(workspace, "list_recoverable_deletions") as listing,
+            patch.object(workspace, "restore_recoverable_item") as restore,
+        ):
+            for code, folder, file, unavailable, _title, _heading in cases:
+                with self.subTest(action="switch", code=code):
+                    tree._shadowplayer_refresh_choice_labels(code)
+                    self.assertEqual(tree.rows["recovery-0"], (folder, real_date))
+                    self.assertEqual(tree.rows["recovery-1"], (file, unavailable))
+                    self.assertEqual(tree.selection(), ("recovery-1",))
+            listing.assert_not_called()
+            restore.assert_not_called()
+
+    def test_report_statistics_relocalize_without_reopening_files_or_translating_values(self):
+        root = Path("Folder")
+        document = root / "File.jsonl"
+        panel = self._root_tree_panel(root)
+        panel.status_var = FakeVariable()
+        panel.documents = {}
+        panel._selected_view = lambda: (root, document, False)
+        report = {
+            "format": "JSONL", "size_bytes": 30, "sha256": "a" * 64,
+            "valid": False, "record_count": 2, "model": None, "issues": ("Folder {0}",),
+        }
+        cases = (
+            ("en-US", "Nonblank rows: 2", "Format/schema check: invalid"),
+            ("en-GB", "Nonblank rows: 2", "Format/schema check: invalid"),
+            ("zh-HK", "非空白資料列：2", "格式／結構檢查：無效"),
+            ("zh-TW", "非空白資料列：2", "格式／結構檢查：無效"),
+            ("zh-CN", "非空白数据行：2", "格式／结构检查：无效"),
+        )
+        with (
+            patch.object(workspace_ui.language, "_CURRENT_LANGUAGE", "zh-CN"),
+            patch.object(workspace, "check_file_integrity", return_value=report) as inspect,
+        ):
+            panel.inspect_selected()
+            self.assertIn("非空白数据行：2", panel.details_var.get())
+            for code, rows, verdict in cases:
+                with self.subTest(code=code):
+                    panel._refresh_workspace_locale(code)
+                    self.assertIn(rows, panel.details_var.get())
+                    self.assertIn(verdict, panel.details_var.get())
+                    self.assertIn("Folder {0}", panel.details_var.get())
+                    self.assertIn(report["sha256"], panel.details_var.get())
+                    self.assertEqual(panel._selected_view(), (root, document, False))
+            inspect.assert_called_once_with(root, document)
+
+    def test_workspace_summary_switches_locale_without_rescanning(self):
+        panel = self._root_tree_panel(Path("Folder"))
+        panel.status_var = FakeVariable()
+        panel.get_model = None
+        summary = {
+            "files_scanned": 6, "bytes_scanned": 512, "valid_json_files": 1, "invalid_json_files": 0,
+            "jsonl_records": 3, "jsonl_invalid_lines": 1, "valid_models": 0, "invalid_models": 1,
+            "model_samples": 0, "valid_sqlite_databases": 1, "invalid_sqlite_databases": 0,
+            "sqlite_rows": 12, "model_action_counts": {-1: 4, 0: 5, 1: 6},
+            "visual_examples": 0, "visual_labels": 0, "visual_datasets": 0, "visual_projects": 0,
+            "skipped_files": 2, "skipped_sensitive": 1, "skipped_links": 0,
+            "model_continuous_action_min": -0.25, "model_continuous_action_max": 0.5,
+            "truncated": True,
+        }
+        cases = (
+            ("en-US", "JSONL: 3 nonblank rows / 1 invalid rows", "1 valid / 0 invalid · 12 rows"),
+            ("en-GB", "JSONL: 3 nonblank rows / 1 invalid rows", "1 valid / 0 invalid · 12 rows"),
+            ("zh-HK", "JSONL：3 筆非空白列／1 筆無效列", "1 個有效／0 個無效 · 12 筆資料列"),
+            ("zh-TW", "JSONL：3 筆非空白列／1 筆無效列", "1 個有效／0 個無效 · 12 筆資料列"),
+            ("zh-CN", "JSONL：3 条非空行／1 条无效行", "1 个有效／0 个无效 · 12 条数据行"),
+        )
+        with (
+            patch.object(workspace_ui.language, "_CURRENT_LANGUAGE", "zh-HK"),
+            patch.object(workspace, "summarize_workspace", return_value=summary) as summarize,
+        ):
+            panel.analyze_workspace()
+            self.assertIn(cases[2][1], panel.details_var.get())
+            for code, jsonl, sqlite in cases:
+                with self.subTest(code=code):
+                    panel._refresh_workspace_locale(code)
+                    self.assertIn(jsonl, panel.details_var.get())
+                    self.assertIn(sqlite, panel.details_var.get())
+                    self.assertIn("4/5/6", panel.details_var.get())
+                    self.assertIn("-0.250", panel.details_var.get())
+                    self.assertIn("+0.500", panel.details_var.get())
+            summarize.assert_called_once_with(panel.active_root)
 
     def test_unreadable_root_is_distinct_from_empty_and_clears_after_refresh(self):
         with tempfile.TemporaryDirectory() as directory:

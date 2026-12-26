@@ -208,6 +208,23 @@ def _workspace_error_text(message):
     return language.text("The learning-data operation could not be completed.")
 
 
+def _workspace_message(message, code=None):
+    """Translate app-owned templates before inserting display data. OpenAI-Codex_SourceCode05."""
+    if isinstance(message, str):
+        return message
+    template, *values = message
+    return language.text(template, code).format(*(
+        _workspace_message(value, code) if isinstance(value, tuple) else value
+        for value in values
+    ))
+
+
+def _workspace_item_kind(kind, code=None):
+    if kind in ("Folder", "File", "Learning ZIP"):
+        return language.text(kind, code)
+    return kind
+
+
 def _bind_workspace_label(widget, get_key):
     """Refresh fixed labels through the existing root language controller."""
     def refresh(code):
@@ -549,6 +566,7 @@ class LearningWorkspacePanel:
         self.states_by_tab = {}
         self.path_by_iid = {}
         self.kind_by_iid = {}
+        self._unavailable_tree_dates = set()
         self.root_iid_by_path = {}
         self._unreadable_root_keys = set()
         self._validation_status_state = None
@@ -570,7 +588,7 @@ class LearningWorkspacePanel:
         self.selection_mode_var = tk.BooleanVar(value=False)
         self.action_hint_var = tk.StringVar(value="Add a root or select a file or folder to enable workspace actions.")
         self._build(parent)
-        self.tree._shadowplayer_refresh_choice_labels = self._refresh_root_scan_labels
+        self.tree._shadowplayer_refresh_choice_labels = self._refresh_workspace_locale
         self.file_drop_target = NativeFileDropTarget(
             self.tree, self.handle_drop, on_error=self._set_status,
         )
@@ -906,13 +924,35 @@ class LearningWorkspacePanel:
 
     def _set_details(self, text):
         """Update the bounded read-only details view without changing workspace data."""
+        self._localized_details = ()
+        self._write_details(text)
+
+    def _set_localized_details(self, *messages):
+        self._localized_details = messages
+        self._write_details("\n".join(_workspace_message(message) for message in messages))
+
+    def _refresh_localized_details(self, code):
+        messages = getattr(self, "_localized_details", ())
+        if messages:
+            text = "\n".join(_workspace_message(message, code) for message in messages)
+            if self.details_var.get() != text:
+                self._write_details(text, preserve_position=True)
+
+    def _write_details(self, text, *, preserve_position=False):
         self.details_var.set(text)
         view = getattr(self, "details_text", None)
         if view is not None:
+            if preserve_position:
+                top = view.yview()[0]
+                selection = view.tag_ranges("sel")
             view.configure(state="normal")
             view.delete("1.0", "end")
             view.insert("1.0", text)
             view.configure(state="disabled")
+            if preserve_position:
+                view.yview_moveto(top)
+                if selection:
+                    view.tag_add("sel", *selection)
 
     def _details_scroll(self, units):
         """Scroll the read-only details view by one line or page."""
@@ -1259,13 +1299,19 @@ class LearningWorkspacePanel:
             else:
                 self._set_details("Workspace root selected. Choose Analyze data for bounded read-only statistics.")
         elif selected[2]:
-            self._set_details(f"Folder selected: {selected[1].name}. Folder transfers validate every nested path and refuse links, secrets, unsupported files, and overwrites.")
+            self._set_localized_details((
+                "Folder selected: {0}. Folder transfers validate every nested path and refuse links, secrets, unsupported files, and overwrites.",
+                selected[1].name,
+            ))
         elif selected[1].suffix.casefold() == ".zip":
             self._set_details("Learning ZIP selected. Choose Inspect / verify to validate its contents and view the model metadata without loading it.")
         elif selected[1].suffix.casefold() == ".sqlite3":
             self._set_details("SQLite learning database selected. Open it for a validated paginated table, or Inspect / verify for a read-only integrity summary.")
         else:
-            self._set_details(f"{selected[1].suffix.lstrip('.').upper()} selected. Choose Inspect / verify to check its current bytes and syntax.")
+            self._set_localized_details((
+                "{0} selected. Choose Inspect / verify to check its current bytes and syntax.",
+                selected[1].suffix.lstrip(".").upper(),
+            ))
 
     def _show_context_menu(self, event):
         if self.selection_mode_var.get():
@@ -1581,6 +1627,18 @@ class LearningWorkspacePanel:
                       "Select Analyze data to summarize this root, or Inspect / verify to check a selected file or model ZIP.")
             self._set_details(language.text(detail, code))
 
+    def _refresh_workspace_locale(self, code):
+        self._refresh_root_scan_labels(code)
+        unavailable = language.text("Unavailable", code)
+        for iid, kind in self.kind_by_iid.items():
+            if kind not in ("Folder", "File", "Learning ZIP") and iid not in self._unavailable_tree_dates:
+                continue
+            checked, _kind, size, modified = self.tree.item(iid, "values")
+            if iid in self._unavailable_tree_dates:
+                modified = unavailable
+            self.tree.item(iid, values=(checked, _workspace_item_kind(kind, code), size, modified))
+        self._refresh_localized_details(code)
+
     def refresh_tree(self, select_root=None):
         previous = self._selected_view()
         previous_path = previous[1] if previous else None
@@ -1589,6 +1647,7 @@ class LearningWorkspacePanel:
         self.tree.delete(*self.tree.get_children(""))
         self.path_by_iid.clear()
         self.kind_by_iid.clear()
+        self._unavailable_tree_dates.clear()
         self.root_iid_by_path.clear()
         self._unreadable_root_keys.intersection_update(self._key(root) for root in self.roots)
         query = self.query_var.get()
@@ -1649,11 +1708,12 @@ class LearningWorkspacePanel:
                     try:
                         modified = datetime.fromtimestamp(entry.modified_ns / 1_000_000_000).astimezone().strftime("%Y-%m-%d %H:%M")
                     except (OSError, OverflowError, ValueError):
-                        modified = "Unavailable"
+                        self._unavailable_tree_dates.add(iid)
+                        modified = language.text("Unavailable")
                     checked_key = (os.path.normcase(str(root)), os.path.normcase(str(entry.path)))
                     checked = "[x]" if checked_key in self.checked_paths else "[ ]"
                     self.tree.insert(parent_iid, "end", iid=iid, text=entry.path.name,
-                                     values=(checked, kind, size, modified))
+                                     values=(checked, _workspace_item_kind(kind), size, modified))
                     self.path_by_iid[iid] = (root, entry.path, entry.is_directory)
                     self.kind_by_iid[iid] = kind
                     if entry.is_directory:
@@ -1680,7 +1740,7 @@ class LearningWorkspacePanel:
                     "Skipped {0} protected secret or credential paths"
                 ).format(skipped_sensitive))
             if truncated_roots:
-                details.append("Scan limit reached for " + ", ".join(truncated_roots))
+                details.append(language.text("Scan limit reached for {0}").format(", ".join(truncated_roots)))
             self._set_status("; ".join(details) + ".")
         if hasattr(self, "toggle_row_button"):
             state = "normal" if self.selection_mode_var.get() and self.tree.selection() else "disabled"
@@ -2175,14 +2235,13 @@ class LearningWorkspacePanel:
             try:
                 self._register_current_root(root)
                 database = self._workspace_store().open_database(root, path)
-                lines = [
-                    f"SQLite learning database · {database.snapshot.size:,} bytes",
-                    f"SHA-256: {database.snapshot.sha256}",
-                    f"Validated rows: {len(database.rows):,}",
-                    "Schema, application identity, sidecars, file type, and stable bytes were checked.",
-                    "Row payloads were not displayed or changed by this integrity inspection.",
-                ]
-                self._set_details("\n".join(lines))
+                self._set_localized_details(
+                    ("SQLite learning database · {0} bytes", f"{database.snapshot.size:,}"),
+                    ("SHA-256: {0}", database.snapshot.sha256),
+                    ("Validated rows: {0}", f"{len(database.rows):,}"),
+                    ("Schema, application identity, sidecars, file type, and stable bytes were checked.",),
+                    ("Row payloads were not displayed or changed by this integrity inspection.",),
+                )
                 self._set_status(language.text("Inspected {0} without changing it.").format(path.name))
             except (OSError, ValueError) as error:
                 self._set_status(f"Database integrity inspection failed without changing the file. {error}")
@@ -2196,24 +2255,27 @@ class LearningWorkspacePanel:
         external_change = bool(
             state and state["document"].snapshot.sha256 != report["sha256"]
         )
+        verdict = "Format/schema check: valid" if report["valid"] else "Format/schema check: invalid"
         lines = [
-            f"{report['format']} · {report['size_bytes']:,} bytes",
-            f"SHA-256: {report['sha256']}",
-            "Format/schema check: " + ("valid" if report["valid"] else "invalid"),
+            ("{0} · {1} bytes", report["format"], f"{report['size_bytes']:,}"),
+            ("SHA-256: {0}", report["sha256"]),
+            (verdict,),
         ]
         if report["format"] == "JSONL":
-            lines.append(f"Nonblank rows: {report['record_count']:,}")
+            lines.append(("Nonblank rows: {0}", f"{report['record_count']:,}"))
         elif report["format"] == "JSON":
-            lines.append(f"JSON values/array records: {report['record_count']:,}")
+            lines.append(("JSON values/array records: {0}", f"{report['record_count']:,}"))
         if report["model"]:
             model = report["model"]
             actions = model["action_counts"]
             lines.extend((
-                f"Model data: {model['algorithm']} · v{model['package_version']} package · "
-                f"{model['sample_count']:,} Signal Catch sample(s) · "
-                f"actions left/neutral/right: {actions[-1]}/{actions[0]}/{actions[1]}",
-                "Teach quality: " + workspace.format_quality_summary(model.get("teach_quality")),
-                "The ZIP was inspected without replacing the active in-memory model.",
+                (
+                    "Model data: {0} · v{1} package · {2} Signal Catch sample(s) · actions left/neutral/right: {3}/{4}/{5}",
+                    model["algorithm"], model["package_version"], f"{model['sample_count']:,}",
+                    actions[-1], actions[0], actions[1],
+                ),
+                ("Teach quality: {0}", workspace.format_quality_summary(model.get("teach_quality"))),
+                ("The ZIP was inspected without replacing the active in-memory model.",),
             ))
             version = model.get("package_version")
             if model.get("visual_example_count", 0):
@@ -2222,76 +2284,69 @@ class LearningWorkspacePanel:
                     visual_unit_name = "independent visual project(s)"
                 else:
                     visual_unit_name = "packaged visual dataset(s)"
-                lines.append(
-                    "Visual teaching data only: "
-                    f"{model['visual_example_count']:,} example(s) across "
-                    f"{model['visual_project_count']:,} {visual_unit_name}, "
-                    f"{model['visual_label_count']:,} confirmed label(s); actions "
-                    f"left/neutral/right/unlabeled: "
-                    f"{visual_actions['left']}/{visual_actions['neutral']}/"
-                    f"{visual_actions['right']}/{visual_actions['unlabeled']}. "
-                    "Inspection did not fit or activate a visual model."
-                )
+                lines.append((
+                    "Visual teaching data only: {0} example(s) across {1} {2}, {3} confirmed label(s); actions left/neutral/right/unlabeled: {4}/{5}/{6}/{7}. Inspection did not fit or activate a visual model.",
+                    f"{model['visual_example_count']:,}", f"{model['visual_project_count']:,}",
+                    (visual_unit_name,), f"{model['visual_label_count']:,}",
+                    visual_actions["left"], visual_actions["neutral"],
+                    visual_actions["right"], visual_actions["unlabeled"],
+                ))
                 for project_index, project in enumerate(
                         model.get("visual_project_counts", ()), start=1):
                     unit_name = "Visual project" if version == 7 else "Packaged visual dataset"
-                    lines.append(
-                        f"{unit_name} {project_index}: "
-                        f"{project['examples']:,} example(s), "
-                        f"{project['labels']:,} confirmed label(s)."
-                    )
+                    lines.append((
+                        "{0} {1}: {2} example(s), {3} confirmed label(s).",
+                        (unit_name,), project_index, f"{project['examples']:,}", f"{project['labels']:,}",
+                    ))
                 if version == 6:
-                    lines.append(
-                        "Import may separate a v6 dataset into region projects by normalized region."
-                    )
+                    lines.append(("Import may separate a v6 dataset into region projects by normalized region.",))
             if model.get("continuous_action_min") is not None:
-                lines.append(
-                    "Continuous action range retained: "
-                    f"{model['continuous_action_min']:+.3f} to {model['continuous_action_max']:+.3f}."
-                )
-            lines.append(
-                f"Temporal policy: {model['temporal_status']} · "
-                f"{model['temporal_sample_count']:,} mapped demonstration row(s)."
-            )
+                lines.append((
+                    "Continuous action range retained: {0} to {1}.",
+                    f"{model['continuous_action_min']:+.3f}", f"{model['continuous_action_max']:+.3f}",
+                ))
+            lines.append((
+                "Temporal policy: {0} · {1} mapped demonstration row(s).",
+                model["temporal_status"], f"{model['temporal_sample_count']:,}",
+            ))
             visual_count = model.get("visual_example_count", 0)
             if version in (6, 7):
                 source_counts = model.get("sample_source_counts") or {}
                 if model.get("sample_count", 0) and source_counts:
                     ai_rows = source_counts.get("reviewed_ai_annotation", 0)
-                    lines.append(
-                        f"PlayStyle row provenance is present; {ai_rows:,} explicitly reviewed AI label(s)."
-                    )
+                    lines.append((
+                        "PlayStyle row provenance is present; {0} explicitly reviewed AI label(s).",
+                        f"{ai_rows:,}",
+                    ))
                 elif visual_count:
-                    lines.append(
-                        "Visual example rows carry their own input-source labels; "
-                        "the PlayStyle source category does not describe those rows."
-                    )
+                    lines.append(("Visual example rows carry their own input-source labels; "
+                                  "the PlayStyle source category does not describe those rows.",))
                 elif model.get("sample_count", 0):
-                    lines.append("PlayStyle per-row provenance is unavailable.")
+                    lines.append(("PlayStyle per-row provenance is unavailable.",))
                 if model.get("sample_count", 0):
-                    lines.append(f"PlayStyle source category: {model['source_category']}.")
-                lines.append(
-                    f"Export scope: {model['consent_scope']}. "
-                    "PlayStyle sample times are relative seconds; visual times are relative milliseconds within each segment. "
-                    "Neither stores wall-clock timestamps."
-                )
+                    lines.append(("PlayStyle source category: {0}.", model["source_category"]))
+                lines.append((
+                    "Export scope: {0}. PlayStyle sample times are relative seconds; visual times are relative milliseconds within each segment. Neither stores wall-clock timestamps.",
+                    model["consent_scope"],
+                ))
             else:
                 if model.get("sample_source_counts") is not None:
                     ai_rows = model["sample_source_counts"].get("reviewed_ai_annotation", 0)
-                    lines.append(
-                        f"Per-row provenance is present; {ai_rows:,} explicitly reviewed AI label(s)."
-                    )
-                lines.append(
-                    f"Source category: {model['source_category']} · export scope: {model['consent_scope']} · "
-                    "sample times are relative elapsed seconds, not wall-clock timestamps."
-                )
+                    lines.append((
+                        "Per-row provenance is present; {0} explicitly reviewed AI label(s).",
+                        f"{ai_rows:,}",
+                    ))
+                lines.append((
+                    "Source category: {0} · export scope: {1} · sample times are relative elapsed seconds, not wall-clock timestamps.",
+                    model["source_category"], model["consent_scope"],
+                ))
         if external_change:
-            lines.append("Disk SHA-256 differs from the open editor snapshot; reload or compare before saving.")
+            lines.append(("Disk SHA-256 differs from the open editor snapshot; reload or compare before saving.",))
         if report["issues"]:
-            lines.append("Issues: " + "; ".join(report["issues"][:8]))
+            lines.append(("Issues: {0}", "; ".join(report["issues"][:8])))
         else:
-            lines.append("Content hash and supported data format checks completed; SHA-256 does not prove authorship.")
-        self._set_details("\n".join(lines))
+            lines.append(("Content hash and supported data format checks completed; SHA-256 does not prove authorship.",))
+        self._set_localized_details(*lines)
         self._set_status(language.text("Inspected {0} without changing it.").format(path.name))
 
     def analyze_workspace(self):
@@ -2305,34 +2360,46 @@ class LearningWorkspacePanel:
             return
         counts = summary["model_action_counts"]
         lines = [
-            f"Learning data: {summary['files_scanned']} files · {summary['bytes_scanned']:,} bytes scanned",
-            f"JSON: {summary['valid_json_files']} valid / {summary['invalid_json_files']} invalid",
-            f"JSONL: {summary['jsonl_records']} nonblank rows / {summary['jsonl_invalid_lines']} invalid rows",
-            f"Learning ZIPs: {summary['valid_models']} valid / {summary['invalid_models']} invalid · {summary['model_samples']} model samples",
-            f"SQLite databases: {summary['valid_sqlite_databases']} valid / {summary['invalid_sqlite_databases']} invalid · {summary['sqlite_rows']:,} rows",
-            f"ZIP action rows left/neutral/right: {counts[-1]}/{counts[0]}/{counts[1]}",
-            f"Visual teaching data: {summary['visual_examples']} example(s), {summary['visual_labels']} dataset/project-scoped confirmed label entries across {summary['visual_datasets']} packaged v6 dataset(s) and {summary['visual_projects']} v7 project(s); counted separately from Signal Catch samples.",
-            f"Skipped: {summary['skipped_files']} by analysis bounds · {summary['skipped_sensitive']} sensitive paths · {summary['skipped_links']} links",
+            ("Learning data: {0} files · {1} bytes scanned",
+             summary["files_scanned"], f"{summary['bytes_scanned']:,}"),
+            ("JSON: {0} valid / {1} invalid", summary["valid_json_files"], summary["invalid_json_files"]),
+            ("JSONL: {0} nonblank rows / {1} invalid rows",
+             summary["jsonl_records"], summary["jsonl_invalid_lines"]),
+            ("Learning ZIPs: {0} valid / {1} invalid · {2} model samples",
+             summary["valid_models"], summary["invalid_models"], summary["model_samples"]),
+            ("SQLite databases: {0} valid / {1} invalid · {2} rows",
+             summary["valid_sqlite_databases"], summary["invalid_sqlite_databases"], f"{summary['sqlite_rows']:,}"),
+            ("ZIP action rows left/neutral/right: {0}/{1}/{2}", counts[-1], counts[0], counts[1]),
+            (
+                "Visual teaching data: {0} example(s), {1} dataset/project-scoped confirmed label entries across {2} packaged v6 dataset(s) and {3} v7 project(s); counted separately from Signal Catch samples.",
+                summary["visual_examples"], summary["visual_labels"],
+                summary["visual_datasets"], summary["visual_projects"],
+            ),
+            ("Skipped: {0} by analysis bounds · {1} sensitive paths · {2} links",
+             summary["skipped_files"], summary["skipped_sensitive"], summary["skipped_links"]),
         ]
         if summary["model_continuous_action_min"] is not None:
-            lines.append(
-                "Continuous action range across scanned ZIPs: "
-                f"{summary['model_continuous_action_min']:+.3f} to "
-                f"{summary['model_continuous_action_max']:+.3f}."
-            )
+            lines.append((
+                "Continuous action range across scanned ZIPs: {0} to {1}.",
+                f"{summary['model_continuous_action_min']:+.3f}",
+                f"{summary['model_continuous_action_max']:+.3f}",
+            ))
         if summary["truncated"]:
-            lines.append("Statistics reached a file, byte, or tree-scan limit; displayed totals are partial.")
-        lines.append(self._active_model_description())
-        self._set_details("\n".join(lines))
+            lines.append(("Statistics reached a file, byte, or tree-scan limit; displayed totals are partial.",))
+        lines.append(self._active_model_message())
+        self._set_localized_details(*lines)
         self._set_status("Read-only workspace statistics calculated; files and model state were not changed.")
 
     def _active_model_description(self):
+        return _workspace_message(self._active_model_message())
+
+    def _active_model_message(self):
         model = self.get_model() if self.get_model is not None else None
         if model is None or not getattr(model, "sample_count", 0):
-            return "Active model: none · Train a varied in-app Teach sample set or load a validated learning ZIP."
+            return ("Active model: none · Train a varied in-app Teach sample set or load a validated learning ZIP.",)
         readiness = "ready" if getattr(model, "ready", False) else "not trained / insufficient action diversity"
         source = self.get_model_source() if self.get_model_source is not None else None
-        source_label = Path(source).name if source else "in-memory Teach session"
+        source_label = Path(source).name if source else ("in-memory Teach session",)
         samples = (
             model.trained_samples() if getattr(model, "ready", False)
             else model.recorded_samples()
@@ -2342,7 +2409,7 @@ class LearningWorkspacePanel:
         temporal_model = self.get_temporal_model() if self.get_temporal_model is not None else None
         strategy = self.get_active_strategy() if self.get_active_strategy is not None else "PlayStyle"
         if strategy == "Temporal" and temporal_model is None:
-            algorithm = "unavailable (Temporal is selected; no fallback is used)"
+            algorithm = ("unavailable (Temporal is selected; no fallback is used)",)
         else:
             algorithm = workspace.model_algorithm(
                 model, samples, temporal_model if strategy == "Temporal" else None,
@@ -2350,18 +2417,19 @@ class LearningWorkspacePanel:
         optional_temporal = ""
         if temporal_model is not None and strategy != "Temporal":
             temporal_name = temporal_model.to_dict().get("algorithm", "unknown")
-            optional_temporal = f" · opt-in Temporal {temporal_name} is loaded but not selected"
+            optional_temporal = (" · opt-in Temporal {0} is loaded but not selected", temporal_name)
         continuous = ""
         if action_summary["continuous_action_min"] is not None:
             continuous = (
-                f" · continuous action range {action_summary['continuous_action_min']:+.3f}"
-                f" to {action_summary['continuous_action_max']:+.3f}"
+                " · continuous action range {0} to {1}",
+                f"{action_summary['continuous_action_min']:+.3f}",
+                f"{action_summary['continuous_action_max']:+.3f}",
             )
         return (
-            f"Active strategy: {strategy} · algorithm {algorithm} · {model.sample_count} samples · "
-            f"{readiness} · source {source_label} · left/neutral/right "
-            f"{actions[-1]}/{actions[0]}/{actions[1]}{continuous}{optional_temporal} · "
-            "sample times are relative elapsed seconds; no wall-clock timestamp is stored."
+            "Active strategy: {0} · algorithm {1} · {2} samples · {3} · source {4} · left/neutral/right "
+            "{5}/{6}/{7}{8}{9} · sample times are relative elapsed seconds; no wall-clock timestamp is stored.",
+            strategy, algorithm, model.sample_count, (readiness,), source_label,
+            actions[-1], actions[0], actions[1], continuous, optional_temporal,
         )
 
     def update_active_model(self):
@@ -2815,16 +2883,15 @@ class LearningWorkspacePanel:
             return
         root = self.active_root
         dialog = self.tk.Toplevel(self._parent())
-        dialog.title(f"Recycle bin — {root.name}")
+        title = ("Recycle bin — {0}", root.name)
+        dialog.title(_workspace_message(title))
         dialog.transient(self._parent())
         dialog.geometry("760x420")
         dialog.columnconfigure(0, weight=1)
         dialog.rowconfigure(0, weight=1)
         columns = ("kind", "deleted")
         tree = self.ttk.Treeview(dialog, columns=columns, show=("tree", "headings"), selectmode="browse")
-        tree.heading("#0", text="Original path")
-        tree.heading("kind", text="Item")
-        tree.heading("deleted", text="Moved to recovery")
+        headings = (("#0", "Original path"), ("kind", "Item"), ("deleted", "Moved to recovery"))
         tree.column("#0", width=390, stretch=True)
         tree.column("kind", width=100, stretch=False)
         tree.column("deleted", width=190, stretch=False)
@@ -2832,37 +2899,57 @@ class LearningWorkspacePanel:
         scroll = self.ttk.Scrollbar(dialog, orient="vertical", command=tree.yview)
         tree.configure(yscrollcommand=scroll.set)
         scroll.grid(row=0, column=1, sticky="ns", pady=8)
-        feedback = self.tk.StringVar(value="Items are recoverable. This view has no permanent-delete action.")
+        feedback_message = ("Items are recoverable. This view has no permanent-delete action.",)
+        feedback = self.tk.StringVar()
         self.ttk.Label(dialog, textvariable=feedback, wraplength=700, justify="left").grid(
             row=1, column=0, columnspan=2, sticky="ew", padx=8,
         )
         items_by_id = {}
+        dates_by_id = {}
+
+        def row_values(item, moved_at, code):
+            kind = "Folder" if item["is_directory"] else "File"
+            date = language.text("Unavailable", code) if moved_at is None else moved_at
+            return _workspace_item_kind(kind, code), date
+
+        def refresh_locale(code):
+            dialog.title(_workspace_message(title, code))
+            for column, heading in headings:
+                tree.heading(column, text=language.text(heading, code))
+            for iid, item in items_by_id.items():
+                tree.item(iid, values=row_values(item, dates_by_id[iid], code))
+            feedback.set(_workspace_message(feedback_message, code))
+
+        def set_feedback(message, *values):
+            nonlocal feedback_message
+            feedback_message = (message, *values)
+            feedback.set(_workspace_message(feedback_message))
 
         def refresh_items():
             tree.delete(*tree.get_children(""))
             items_by_id.clear()
+            dates_by_id.clear()
             try:
                 items = workspace.list_recoverable_deletions(root)
             except (OSError, ValueError) as error:
-                feedback.set(f"Could not read recovery metadata. {error}")
+                set_feedback("Could not read recovery metadata. {0}", str(error))
                 return
             for index, item in enumerate(items):
                 iid = f"recovery-{index}"
                 try:
                     moved_at = datetime.fromtimestamp(item["deleted_ns"] / 1_000_000_000).astimezone().strftime("%Y-%m-%d %H:%M:%S")
                 except (OSError, OverflowError, ValueError):
-                    moved_at = "Unavailable"
+                    moved_at = None
                 tree.insert("", "end", iid=iid, text=item["relative_path"],
-                            values=("Folder" if item["is_directory"] else "File", moved_at))
+                            values=row_values(item, moved_at, language.current()))
                 items_by_id[iid] = item
-            feedback.set(language.text(
-                "{0} recoverable item(s). Restore is explicit; files are never overwritten."
-            ).format(len(items)))
+                dates_by_id[iid] = moved_at
+            set_feedback("{0} recoverable item(s). Restore is explicit; files are never overwritten.", len(items))
 
         def restore_selected():
             selected = tree.selection()
             if not selected or selected[0] not in items_by_id:
-                feedback.set("Select a recovery item to restore.")
+                set_feedback("Select a recovery item to restore.")
                 return
             item = items_by_id[selected[0]]
             try:
@@ -2871,7 +2958,7 @@ class LearningWorkspacePanel:
                     root, item["bucket_id"], item["relative_path"],
                 )
             except (OSError, ValueError) as error:
-                feedback.set(f"Restore stopped; the recovery item remains available. {error}")
+                set_feedback("Restore stopped; the recovery item remains available. {0}", str(error))
                 return
             refresh_items()
             self.refresh_tree(select_root=root)
@@ -2880,15 +2967,15 @@ class LearningWorkspacePanel:
                 ((None, Path(before_relative).as_posix()),),
                 target=Path(before_relative).as_posix(), count=1,
             )
-            feedback.set(language.text(
-                "Restored {0}; no existing path was overwritten."
-            ).format(restored))
+            set_feedback("Restored {0}; no existing path was overwritten.", restored)
 
         actions = self.ttk.Frame(dialog, style="Panel.TFrame")
         actions.grid(row=2, column=0, columnspan=2, sticky="ew", padx=8, pady=8)
         self.ttk.Button(actions, text="Restore selected", command=restore_selected).pack(side="left")
         self.ttk.Button(actions, text="Close", command=dialog.destroy).pack(side="right")
+        tree._shadowplayer_refresh_choice_labels = refresh_locale
         refresh_items()
+        refresh_locale(language.current())
 
     def export_selected(self):
         try:

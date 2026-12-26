@@ -1019,10 +1019,48 @@ def _check_navigation_icon_sizes(root, nav, dpi_factor, style, padding):
             )
 
 
+# OpenAI-Codex_SourceCode04
+def _check_native_shell_contract(root):
+    """Read the owned application root's public Tk window manager state."""
+    from tkinter import TclError
+
+    if (root.winfo_exists() != 1 or root.winfo_toplevel() is not root
+            or root.winfo_parent() != "" or root.winfo_manager() != "wm"):
+        raise AssertionError("The application root is not a managed Tk top-level")
+    if root.title() != "ShadowPlayer":
+        raise AssertionError("The native shell title does not match the application")
+    # Read the Tcl value directly: Tkinter's wrapper can turn a false value into None.
+    override_value = root.tk.call("wm", "overrideredirect", str(root))
+    try:
+        override_redirect = root.tk.getboolean(override_value)
+    except (TclError, TypeError, ValueError):
+        raise AssertionError("The native shell override-redirect state is invalid") from None
+    if override_redirect:
+        raise AssertionError("The native shell bypasses its window manager")
+    resize_axes = root.tk.splitlist(root.resizable())
+    if len(resize_axes) != 2 or not all(root.tk.getboolean(value) for value in resize_axes):
+        raise AssertionError("The native shell must be resizable on both axes")
+
+    close_handler = root.protocol("WM_DELETE_WINDOW")
+    if not isinstance(close_handler, str) or not close_handler.strip():
+        raise AssertionError("The native shell close handler is missing")
+
+    attributes = root.tk.splitlist(root.wm_attributes())
+    if len(attributes) % 2:
+        raise AssertionError("The native shell window attributes are malformed")
+    values = dict(zip(attributes[::2], attributes[1::2], strict=True))
+    if "-fullscreen" in values and root.tk.getboolean(values["-fullscreen"]):
+        raise AssertionError("The native shell is fullscreen")
+    if root.state() != "normal" or root.winfo_ismapped() != 1 or root.winfo_viewable() != 1:
+        raise AssertionError("The native shell is not normally visible")
+
+
 def check_shell_layout(root, labels, settings_label):
     """Exercise navigation focus at narrow and wide sizes and larger Tk scale."""
     from tkinter import ttk
     from shadowplayer_worker.app import desktop_theme, display_language
+
+    _check_native_shell_contract(root)
 
     geometry, maxsize = root.geometry(), root.maxsize()
     original_size = (root.winfo_width(), root.winfo_height())
@@ -1120,6 +1158,7 @@ def check_shell_layout(root, labels, settings_label):
             raise AssertionError("Shell client size or maximum was not restored")
     if str(_navigation_pages(root, labels)[initial].cget("style")) != SELECTED_STYLE:
         raise AssertionError("Shell page changed during layout checks")
+    _check_native_shell_contract(root)
 
 
 def check_update_refusal(root, language="en-US"):

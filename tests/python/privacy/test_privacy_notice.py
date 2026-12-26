@@ -1145,15 +1145,44 @@ class AppWiringTests(unittest.TestCase):
         self.assertTrue(expression(returns[0].value,
             'request_scope_is_current() and request_reading_reference_is_current() and '
             '(request_config.modality != "vision" or vision_scope_reviewed.get() is True)'))
-        scope_check = next(n for n in inspect.body
-                           if isinstance(n, ast.FunctionDef) and n.name == "request_scope_is_current")
-        self.assertTrue(call_named(scope_check, "ai_review_epoch.current"))
-        self.assertTrue(call_named(scope_check, "ai_result_scope_is_current"))
-        scope_result_calls = call_named(scope_check, "ai_result_scope_is_current")
-        self.assertEqual(len(scope_result_calls), 1)
-        self.assertTrue(any(k.arg == "source_is_current"
-                            and expression(k.value, "request_visual_source_is_current")
-                            for k in scope_result_calls[0].keywords))
+        def returned_checks(function_name):
+            matches = [n for n in inspect.body
+                       if isinstance(n, ast.FunctionDef) and n.name == function_name]
+            self.assertEqual(len(matches), 1, function_name)
+            function = matches[0]
+            self.assertEqual(len(function.body), 1, function_name)
+            self.assertIsInstance(function.body[0], ast.Return)
+            condition = function.body[0].value
+            self.assertIsInstance(condition, ast.BoolOp)
+            self.assertIsInstance(condition.op, ast.And)
+            return condition.values
+
+        scope_checks = returned_checks("request_scope_is_current")
+        epoch_check = "ai_review_epoch.current(review_ticket)"
+        self.assertTrue(expression(scope_checks[0], epoch_check))
+        self.assertTrue(expression(scope_checks[-1], epoch_check))
+        self.assertEqual(sum(expression(n, "request_visual_snapshot_is_current()")
+                             for n in scope_checks[1:-1]), 1)
+
+        snapshot_checks = returned_checks("request_visual_snapshot_is_current")
+        self.assertEqual(len(snapshot_checks), 5)
+        self.assertTrue(expression(snapshot_checks[0], "active_page == request_page"))
+        self.assertTrue(expression(
+            snapshot_checks[1], "visual_scope_generation == request_scope_generation",
+        ))
+        self.assertTrue(expression(
+            snapshot_checks[2],
+            "ai_result_scope_is_current(session, scope_generation, api, request_target, target, "
+            "request_source, source_label, frame, request_frame, "
+            "tuple(source_rect) if source_rect is not None else None, request_rect, "
+            "tuple(source_size) if source_size is not None else None, request_source_size, "
+            "tuple(vision_masks), request_masks, ai_config, request_config, "
+            "source_is_current=request_visual_source_is_current)",
+        ))
+        self.assertTrue(expression(snapshot_checks[3], "visual_frame_id == request_frame_id"))
+        self.assertTrue(expression(
+            snapshot_checks[4], "visual_frame_captured_at_ms == request_frame_captured_at_ms",
+        ))
         result_scope = next(n for n in module.body
                             if isinstance(n, ast.FunctionDef)
                             and n.name == "ai_result_scope_is_current")
@@ -1299,6 +1328,7 @@ class AppWiringTests(unittest.TestCase):
         for mutation in (
                 "truthy_confirmation", "always_current", "source_guard_removed",
                 "source_authorization_bypassed", "source_callback_removed",
+                "snapshot_call_bypassed", "snapshot_checks_are_alternatives",
                 "preflight_callback_removed", "source_callback_authorization_bypassed",
                 "transport_first_check_bypassed", "transport_second_check_bypassed",
                 "transport_revoke_removed", "window_confirmation_bypassed",
@@ -1328,16 +1358,28 @@ class AppWiringTests(unittest.TestCase):
                                      and ast.unparse(n.test) == "check_target is not None")
                 window_return = next(n for n in window_branch.body if isinstance(n, ast.Return))
                 window_return.value = ast.Constant(value=True)
-            elif mutation == "source_callback_removed":
+            elif mutation == "snapshot_call_bypassed":
                 scope_check = next(n for n in inspect.body
                                    if isinstance(n, ast.FunctionDef)
                                    and n.name == "request_scope_is_current")
-                result_call = next(n for n in ast.walk(scope_check)
-                                   if isinstance(n, ast.Call)
-                                   and isinstance(n.func, ast.Name)
-                                   and n.func.id == "ai_result_scope_is_current")
-                source_keyword = next(k for k in result_call.keywords if k.arg == "source_is_current")
-                source_keyword.value = ast.Constant(value=None)
+                checks = scope_check.body[0].value.values
+                snapshot_index = next(i for i, condition in enumerate(checks)
+                                      if ast.unparse(condition) == "request_visual_snapshot_is_current()")
+                checks[snapshot_index] = ast.Constant(value=True)
+            elif mutation in ("source_callback_removed", "snapshot_checks_are_alternatives"):
+                snapshot_check = next(n for n in inspect.body
+                                      if isinstance(n, ast.FunctionDef)
+                                      and n.name == "request_visual_snapshot_is_current")
+                condition = snapshot_check.body[0].value
+                if mutation == "snapshot_checks_are_alternatives":
+                    condition.op = ast.Or()
+                else:
+                    result_call = next(n for n in condition.values
+                                       if isinstance(n, ast.Call)
+                                       and isinstance(n.func, ast.Name)
+                                       and n.func.id == "ai_result_scope_is_current")
+                    source_keyword = next(k for k in result_call.keywords if k.arg == "source_is_current")
+                    source_keyword.value = ast.Constant(value=None)
             elif mutation == "preflight_callback_removed":
                 request_once = next(n for n in ast.walk(inspect)
                                     if isinstance(n, ast.FunctionDef) and n.name == "request_once")
@@ -1492,3 +1534,4 @@ if __name__ == "__main__":
 # Signature: OpenAI-Codex_LinuxData
 # Signature: OpenAI-Codex_LinuxCore
 # Signature: OpenAI-Codex_SourceCode04
+# Signature: OpenAI-Codex_SourceCode03

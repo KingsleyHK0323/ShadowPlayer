@@ -20,7 +20,8 @@ from pathlib import Path
 
 
 _OUTPUT = "HEADLESS-1"
-_WINDOW_CLASS = "ShadowPlayerHostedXWayland"
+# Tk title-cases the app name before publishing WM_CLASS. Use that exact class.
+_WINDOW_CLASS = "Shadowplayerhostedxwayland"
 _MODE = (1920, 1080)
 _CASES = (("1.25", 1.25, (1536, 864)), ("1.5", 1.5, (1280, 720)))
 _WORKSPACE = Path(__file__).resolve().parents[3]
@@ -176,22 +177,23 @@ def _tk_wrapper(connection, root, title, *, viewable_state, expected_xid=None):
     screen_root = connection.screen().root.id
     inner = connection.create_resource_object("window", root.winfo_id())
     tree = inner.query_tree()
-    _require(tree.root.id == screen_root, "XWAYLAND_VIEW_IDENTITY")
+    _require(tree.root.id == screen_root, "XWAYLAND_VIEW_X11_ROOT")
     wrapper = tree.parent
     if not wrapper or wrapper.id == screen_root:
         return None
-    _require(0 < wrapper.id < 2**32 and wrapper.id != inner.id
-             and (expected_xid is None or wrapper.id == expected_xid), "XWAYLAND_VIEW_IDENTITY")
+    _require(0 < wrapper.id < 2**32 and wrapper.id != inner.id, "XWAYLAND_VIEW_WRAPPER_XID")
+    _require(expected_xid is None or wrapper.id == expected_xid, "XWAYLAND_VIEW_WRAPPER_CHANGED")
     attributes = wrapper.get_attributes()
-    _require(not attributes.override_redirect, "XWAYLAND_VIEW_IDENTITY")
+    _require(not attributes.override_redirect, "XWAYLAND_VIEW_OVERRIDE_REDIRECT")
     wm_class = wrapper.get_wm_class()
     wm_title = wrapper.get_wm_name()
     if wm_class is not None:
         _require(isinstance(wm_class, tuple) and len(wm_class) == 2
-                 and bool(wm_class[0]) and wm_class[1] == _WINDOW_CLASS,
-                 "XWAYLAND_VIEW_IDENTITY")
+                 and isinstance(wm_class[0], str) and bool(wm_class[0])
+                 and wm_class[1] == _WINDOW_CLASS,
+                 "XWAYLAND_VIEW_WM_CLASS")
     if wm_title not in (None, ""):
-        _require(wm_title == title, "XWAYLAND_VIEW_IDENTITY")
+        _require(wm_title == title, "XWAYLAND_VIEW_WM_TITLE")
     ready = attributes.map_state == viewable_state and wm_class is not None and wm_title == title
     return inner, wrapper, ready
 
@@ -210,19 +212,17 @@ def _owned_x11_windows(connection, root, title, expected_xid):
         prop = wrapper.get_full_property(atom, X.AnyPropertyType) if atom else None
         if prop is not None:
             _require(prop.property_type == Xatom.CARDINAL and prop.format == 32
-                     and tuple(prop.value) == (os.getpid(),), "XWAYLAND_VIEW_PID")
+                     and tuple(prop.value) == (os.getpid(),), "XWAYLAND_VIEW_WM_PID")
         # WM hints can be absent. Ask X-Resource only for the owner of this
         # exact wrapper, never for a list of clients or their metadata.
-        _require(connection.has_extension(res.extname), "XWAYLAND_VIEW_PID")
+        _require(connection.has_extension(res.extname), "XWAYLAND_VIEW_XRES_UNAVAILABLE")
         mask = res.LocalClientPIDMask
         reply = connection.res_query_client_ids([{"client": wrapper.id, "mask": mask}])
         _require(len(reply.ids) == 1 and reply.ids[0].spec.mask == mask
-                 and tuple(reply.ids[0].value) == (os.getpid(),), "XWAYLAND_VIEW_PID")
+                 and tuple(reply.ids[0].value) == (os.getpid(),), "XWAYLAND_VIEW_XRES_PID")
         return (inner, wrapper) if ready else None
     except error.BadWindow:
         return None
-    except (error.XError, error.DisplayError, OSError, AttributeError, TypeError, ValueError):
-        raise _Failure("XWAYLAND_VIEW_IDENTITY") from None
 
 
 @dataclass(frozen=True)
@@ -243,8 +243,8 @@ def _read_client_geometry(connection, root, inner, wrapper):
         for owned in (wrapper, inner):
             geometry = owned.get_geometry()
             origin = screen_root.translate_coords(owned, 0, 0)
-            _require(geometry.root.id == screen_root.id and origin.same_screen,
-                     "XWAYLAND_VIEW_IDENTITY")
+            _require(geometry.root.id == screen_root.id, "XWAYLAND_VIEW_DRAWABLE_ROOT")
+            _require(origin.same_screen, "XWAYLAND_VIEW_TRANSLATE_SCREEN")
             rects.append((origin.x, origin.y, geometry.width, geometry.height))
         return _ClientGeometry(
             (screen_geometry.width, screen_geometry.height),
@@ -252,8 +252,6 @@ def _read_client_geometry(connection, root, inner, wrapper):
         )
     except error.BadWindow:
         return None
-    except (error.XError, error.DisplayError, OSError, AttributeError, TypeError, ValueError):
-        raise _Failure("XWAYLAND_VIEW_GEOMETRY") from None
 
 
 def _rect_inside(rect, bounds):
@@ -276,21 +274,25 @@ def _verify_owned_view(sway_socket, read_owned_client, title, logical, *,
         return _settling_or_fail("XWAYLAND_VIEW_NOT_ACTIVE", settling)
     _require(len(views) == 1, "SWAY_FOREIGN_VIEW")
     output, view = views[0]
-    _require(view.get("shell") == "xwayland", "XWAYLAND_VIEW_IDENTITY")
+    _require(view.get("shell") == "xwayland", "XWAYLAND_VIEW_SWAY_SHELL")
     xid = view.get("window")
     name = view.get("name")
-    _require(name in (None, "", title), "XWAYLAND_VIEW_IDENTITY")
+    _require(name in (None, "", title), "XWAYLAND_VIEW_SWAY_TITLE")
     pid = view.get("pid")
-    _require(pid is None or (type(pid) is int and pid in (0, os.getpid())), "XWAYLAND_VIEW_PID")
+    _require(pid is None or (type(pid) is int and pid in (0, os.getpid())), "XWAYLAND_VIEW_SWAY_PID")
     xid_published = xid is not None and not (type(xid) is int and xid == 0)
     if xid_published:
-        _require(type(xid) is int and 0 < xid < 2**32
-                 and (expected_xid is None or xid == expected_xid), "XWAYLAND_VIEW_IDENTITY")
+        _require(type(xid) is int and 0 < xid < 2**32, "XWAYLAND_VIEW_SWAY_XID")
+        _require(expected_xid is None or xid == expected_xid, "XWAYLAND_VIEW_SWAY_XID_CHANGED")
     owned_xid, client = read_owned_client()
     if xid_published and owned_xid is not None:
-        _require(xid == owned_xid, "XWAYLAND_VIEW_IDENTITY")
-    if owned_xid is None or not xid_published or name != title:
-        return _settling_or_fail("XWAYLAND_VIEW_IDENTITY", settling)
+        _require(xid == owned_xid, "XWAYLAND_VIEW_XID_MISMATCH")
+    if owned_xid is None:
+        return _settling_or_fail("XWAYLAND_VIEW_X11_UNPUBLISHED", settling)
+    if not xid_published:
+        return _settling_or_fail("XWAYLAND_VIEW_SWAY_XID_MISSING", settling)
+    if name != title:
+        return _settling_or_fail("XWAYLAND_VIEW_SWAY_TITLE_MISSING", settling)
 
     _require(output is not None and output[0] == _OUTPUT, "XWAYLAND_VIEW_OUTPUT")
     rect = view.get("rect")
@@ -419,6 +421,7 @@ def _run(sway_socket):
     connection = None
     try:
         root.withdraw()
+        _require(root.winfo_class() == _WINDOW_CLASS, "XWAYLAND_VIEW_TK_CLASS")
         root.title(title)
         expected_display = os.environ["DISPLAY"]
         try:

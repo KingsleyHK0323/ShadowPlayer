@@ -1,10 +1,12 @@
 """Offline synthetic coverage for the fifteen requested input types. OpenAI-Codex."""
+# OpenAI-Codex_SourceCode02
 
 from pathlib import Path
 import ctypes
 import sys
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
 
@@ -54,6 +56,7 @@ class FakePointerUser32:
         self.pointer_type = pointer_type
         self.x = 75
         self.y = 40
+        self.info_requests = []
         self._pointer_info_type = devices._win32_pointer_structures(ctypes)[2]
         self.GetPointerType = FakeFunction(self._get_pointer_type)
         self.GetPointerInfo = FakeFunction(self._get_pointer_info)
@@ -65,10 +68,13 @@ class FakePointerUser32:
         ctypes.cast(output, ctypes.POINTER(ctypes.c_uint32)).contents.value = self.pointer_type
         return 1
 
-    def _get_pointer_info(self, _pointer_id, output):
+    def _get_pointer_info(self, pointer_id, output):
+        self.info_requests.append(pointer_id)
         info = ctypes.cast(
             output, ctypes.POINTER(self._pointer_info_type),
         ).contents
+        info.pointerType = self.pointer_type
+        info.pointerId = pointer_id
         info.pointerFlags = 0x00000004
         info.hwndTarget = 123
         info.ptPixelLocation.x = self.x
@@ -132,6 +138,26 @@ class InputAcceptanceMatrixTests(unittest.TestCase):
         session.configure((selected_source,))
         session.poll(focused=True, paddle_x=50.0, canvas_width=100.0)
         router = devices.PointerMessageRouter(reader, session.receive_pointer)
+        teach_history = devices.TimedControlHistory()
+
+        def assert_teach_label(expected):
+            timestamp = session.last_control_at
+            sources, active_sources = visual_play._control_contributor_sources(session.last_control_values)
+            directions, present = visual_play._record_teach_input_evidence(
+                teach_history, session, timestamp, session.last_control_value,
+                sources, active_sources, has_control=session.last_control_value is not None,
+            )
+            self.assertIs(present, expected is not None)
+            control, observed_sources, observed_active = teach_history.at_snapshot(timestamp)
+            self.assertEqual(observed_sources, frozenset({selected_source}) if present else frozenset())
+            label = visual_play._teach_sample_label(
+                SimpleNamespace(action=0, ambiguous_short_press_interval_skipped=False),
+                control, observed_sources, observed_active, directions, present, directions,
+            )
+            self.assertEqual(label, expected)
+            if label is not None:
+                self.assertIs(type(label[0]), float)
+
         self.assertTrue(router.process(
             devices.WM_POINTERDOWN, pointer_id, focused=True,
             enabled_sources=(selected_source,),
@@ -143,6 +169,14 @@ class InputAcceptanceMatrixTests(unittest.TestCase):
             session.last_control_at, session.last_control_value,
             session.last_control_values, selected_source, "manual_pointer", float,
         )
+        assert_teach_label((0.5, "manual_pointer"))
+
+        if pointer_type is not None:
+            revision = session.pointer_revision
+            with patch.object(devices.time, "monotonic", return_value=session.last_control_at):
+                session.record_shared_pointer(0.0, 40.0)
+            self.assertEqual(session.pointer_revision, revision)
+            self.assertEqual(session.last_control_values, ((selected_source, 0.5),))
 
         if pointer_type is None:
             reader.event = devices.NativePointerEvent(
@@ -160,21 +194,32 @@ class InputAcceptanceMatrixTests(unittest.TestCase):
         self._record_neutral(
             session.last_control_at, session.last_control_values, selected_source,
         )
+        assert_teach_label((0.0, "manual_pointer"))
 
-        self.assertTrue(router.process(
-            devices.WM_POINTERUP, pointer_id, focused=True,
-            enabled_sources=(selected_source,),
-        ))
+        release_at = session.last_control_at + 0.01
+        with patch.object(devices.time, "monotonic", return_value=release_at):
+            self.assertTrue(router.process(
+                devices.WM_POINTERUP, pointer_id, focused=True,
+                enabled_sources=(selected_source,),
+            ))
+            self.assertEqual(session.last_control_values, ())
+            assert_teach_label((0.0, "manual_pointer"))
+            self.assertEqual(session.consume_teach_pointer_release_values(), ())
         self.assertEqual(session.last_control_sources, frozenset())
-        self.assertTrue(router.process(
-            devices.WM_POINTERDOWN, pointer_id, focused=True,
-            enabled_sources=(selected_source,),
-        ))
-        self.assertFalse(router.process(
-            devices.WM_POINTERUPDATE, pointer_id, focused=False,
-            enabled_sources=(selected_source,),
-        ))
-        self.assertEqual(session.last_control_sources, frozenset())
+        with patch.object(devices.time, "monotonic", return_value=release_at + 0.01):
+            self.assertTrue(router.process(
+                devices.WM_POINTERDOWN, pointer_id, focused=True,
+                enabled_sources=(selected_source,),
+            ))
+        with patch.object(devices.time, "monotonic", return_value=release_at + 0.02):
+            self.assertFalse(router.process(
+                devices.WM_POINTERUPDATE, pointer_id, focused=False,
+                enabled_sources=(selected_source,),
+            ))
+            self.assertEqual(session.last_control_sources, frozenset())
+            assert_teach_label(None)
+        if pointer_type is not None:
+            self.assertEqual(reader.user32.info_requests, [pointer_id] * 3)
         self.assertIsNone(session.poll(focused=False))
         self.assertIsNone(session.last_control_value)
 

@@ -28,7 +28,8 @@ class TkWrapperTests(unittest.TestCase):
         self.wrapper.get_attributes.return_value = SimpleNamespace(
             override_redirect=False, map_state=_VIEWABLE,
         )
-        self.wrapper.get_wm_class.return_value = ("synthetic", probe._WINDOW_CLASS)
+        # Tk 8.6 publishes a title-cased class, independently of the Python spelling.
+        self.wrapper.get_wm_class.return_value = ("shadowplayerhostedxwayland", "Shadowplayerhostedxwayland")
         self.wrapper.get_wm_name.return_value = _TITLE
         self.inner = Mock(id=_INNER_ID)
         self.inner.query_tree.return_value = SimpleNamespace(root=self.screen, parent=self.wrapper)
@@ -61,24 +62,68 @@ class TkWrapperTests(unittest.TestCase):
     def test_changed_xid_is_rejected_before_reading_incomplete_metadata(self):
         self.wrapper.id += 1
         self.wrapper.get_wm_name.return_value = None
-        with self.assertRaisesRegex(probe._Failure, "^XWAYLAND_VIEW_IDENTITY$"):
+        with self.assertRaisesRegex(probe._Failure, "^XWAYLAND_VIEW_WRAPPER_CHANGED$"):
             self.read_wrapper(expected_xid=_WRAPPER_ID)
         self.wrapper.get_wm_name.assert_not_called()
 
     def test_class_title_override_and_screen_must_match(self):
         cases = (
-            ("class", self.wrapper.get_wm_class, ("synthetic", "OtherClass")),
-            ("title", self.wrapper.get_wm_name, "Other window"),
+            ("class", self.wrapper.get_wm_class, ("synthetic", "ShadowPlayerHostedXWayland"),
+             "XWAYLAND_VIEW_WM_CLASS"),
+            ("instance", self.wrapper.get_wm_class, ("", "Shadowplayerhostedxwayland"),
+             "XWAYLAND_VIEW_WM_CLASS"),
+            ("title", self.wrapper.get_wm_name, "Other window", "XWAYLAND_VIEW_WM_TITLE"),
             ("override", self.wrapper.get_attributes,
-             SimpleNamespace(override_redirect=True, map_state=_VIEWABLE)),
+             SimpleNamespace(override_redirect=True, map_state=_VIEWABLE), "XWAYLAND_VIEW_OVERRIDE_REDIRECT"),
             ("screen", self.inner.query_tree,
-             SimpleNamespace(root=SimpleNamespace(id=9), parent=self.wrapper)),
+             SimpleNamespace(root=SimpleNamespace(id=9), parent=self.wrapper), "XWAYLAND_VIEW_X11_ROOT"),
+            ("wrapper", self.inner.query_tree,
+             SimpleNamespace(root=self.screen, parent=self.inner), "XWAYLAND_VIEW_WRAPPER_XID"),
         )
-        for field, method, value in cases:
-            with self.subTest(field=field):
-                with patch.object(method, "return_value", value):
-                    with self.assertRaisesRegex(probe._Failure, "^XWAYLAND_VIEW_IDENTITY$"):
-                        self.read_wrapper()
+        for field, method, value, code in cases:
+            with self.subTest(field=field), patch.object(method, "return_value", value):
+                with self.assertRaisesRegex(probe._Failure, f"^{code}$"):
+                    self.read_wrapper()
+
+    def test_native_pid_evidence_and_api_exceptions_keep_separate_diagnostics(self):
+        bad_window = type("BadWindow", (Exception,), {})
+        modules = {
+            "Xlib": SimpleNamespace(
+                X=SimpleNamespace(IsViewable=_VIEWABLE, AnyPropertyType=0),
+                Xatom=SimpleNamespace(CARDINAL=6),
+                error=SimpleNamespace(BadWindow=bad_window),
+            ),
+            "Xlib.ext": SimpleNamespace(res=SimpleNamespace(extname="X-Resource", LocalClientPIDMask=2)),
+        }
+        self.connection.intern_atom.return_value = 1
+        self.connection.has_extension.return_value = True
+        self.wrapper.get_full_property.return_value = None
+        self.connection.res_query_client_ids.return_value = SimpleNamespace(ids=[
+            SimpleNamespace(spec=SimpleNamespace(mask=2), value=[os.getpid()]),
+        ])
+        with patch.dict(probe.sys.modules, modules):
+            self.assertEqual(probe._owned_x11_windows(self.connection, self.root, _TITLE, _WRAPPER_ID),
+                             (self.inner, self.wrapper))
+            self.connection.res_query_client_ids.assert_called_once_with([{"client": _WRAPPER_ID, "mask": 2}])
+            cases = (
+                (self.wrapper.get_full_property, SimpleNamespace(property_type=6, format=32, value=[0]),
+                 "XWAYLAND_VIEW_WM_PID"),
+                (self.connection.has_extension, False, "XWAYLAND_VIEW_XRES_UNAVAILABLE"),
+                (self.connection.res_query_client_ids, SimpleNamespace(ids=[]), "XWAYLAND_VIEW_XRES_PID"),
+            )
+            for method, value, code in cases:
+                with self.subTest(code=code), patch.object(method, "return_value", value):
+                    with self.assertRaisesRegex(probe._Failure, f"^{code}$"):
+                        probe._owned_x11_windows(self.connection, self.root, _TITLE, _WRAPPER_ID)
+            fault = AttributeError("synthetic API detail")
+            self.connection.res_query_client_ids.side_effect = fault
+            try:
+                probe._owned_x11_windows(self.connection, self.root, _TITLE, _WRAPPER_ID)
+            except AttributeError as raised:
+                self.assertIs(raised, fault)
+                self.assertRegex(probe._unexpected_probe_code(raised), r"^PROBE_ATTR_L[1-9][0-9]{0,3}$")
+            else:
+                self.fail("The X11 API error did not reach the safe diagnostic handler")
 
 
 class SwayViewIdentityTests(unittest.TestCase):
@@ -107,26 +152,32 @@ class SwayViewIdentityTests(unittest.TestCase):
     def test_joins_sway_only_to_the_verified_wrapper_not_the_inner_window(self):
         self.assertIsNone(self.verify())
         self.view["window"] = _INNER_ID
-        with self.assertRaisesRegex(probe._Failure, "^XWAYLAND_VIEW_IDENTITY$"):
+        with self.assertRaisesRegex(probe._Failure, "^XWAYLAND_VIEW_XID_MISMATCH$"):
             self.verify(settling=True)
 
     def test_missing_publication_can_wait_at_both_scales_but_final_check_refuses(self):
         for logical in (_LOGICAL, (1280, 720)):
             with self.subTest(logical=logical):
                 self.output[1].update(width=logical[0], height=logical[1])
-                with patch.dict(self.view, {"name": None, "window": 0}):
-                    self.read_owned_client.return_value = (None, None)
-                    self.assertEqual(self.verify(settling=True, logical=logical,
-                                                 expected_xid=_WRAPPER_ID), "XWAYLAND_VIEW_IDENTITY")
-                    with self.assertRaisesRegex(probe._Failure, "^XWAYLAND_VIEW_IDENTITY$"):
-                        self.verify(logical=logical, expected_xid=_WRAPPER_ID)
+                cases = (
+                    ({}, (None, None), "XWAYLAND_VIEW_X11_UNPUBLISHED"),
+                    ({"window": 0}, (_WRAPPER_ID, self.geometry), "XWAYLAND_VIEW_SWAY_XID_MISSING"),
+                    ({"name": None}, (_WRAPPER_ID, self.geometry), "XWAYLAND_VIEW_SWAY_TITLE_MISSING"),
+                )
+                for changes, readback, code in cases:
+                    with self.subTest(code=code), patch.dict(self.view, changes):
+                        self.read_owned_client.return_value = readback
+                        self.assertEqual(self.verify(settling=True, logical=logical,
+                                                     expected_xid=_WRAPPER_ID), code)
+                        with self.assertRaisesRegex(probe._Failure, f"^{code}$"):
+                            self.verify(logical=logical, expected_xid=_WRAPPER_ID)
                 self.read_owned_client.return_value = (_WRAPPER_ID, self.geometry)
                 self.assertIsNone(self.verify(logical=logical, expected_xid=_WRAPPER_ID))
 
     def test_pinned_sway_xid_mismatch_is_rejected_even_if_x11_has_not_reappeared(self):
         self.view["window"] = _WRAPPER_ID + 1
         self.read_owned_client.return_value = (None, None)
-        with self.assertRaisesRegex(probe._Failure, "^XWAYLAND_VIEW_IDENTITY$"):
+        with self.assertRaisesRegex(probe._Failure, "^XWAYLAND_VIEW_SWAY_XID_CHANGED$"):
             self.verify(settling=True, expected_xid=_WRAPPER_ID)
         self.read_owned_client.assert_not_called()
 
@@ -155,9 +206,10 @@ class SwayViewIdentityTests(unittest.TestCase):
         with self.assertRaisesRegex(probe._Failure, "^SWAY_FOREIGN_VIEW$"):
             self.verify(views=[(self.output, self.view), (self.output, dict(self.view))])
         for field, value, code in (
-            ("shell", "xdg_shell", "XWAYLAND_VIEW_IDENTITY"),
-            ("name", "Other window", "XWAYLAND_VIEW_IDENTITY"),
-            ("pid", os.getpid() + 1, "XWAYLAND_VIEW_PID"),
+            ("shell", "xdg_shell", "XWAYLAND_VIEW_SWAY_SHELL"),
+            ("name", "Other window", "XWAYLAND_VIEW_SWAY_TITLE"),
+            ("pid", os.getpid() + 1, "XWAYLAND_VIEW_SWAY_PID"),
+            ("window", True, "XWAYLAND_VIEW_SWAY_XID"),
         ):
             with self.subTest(field=field), patch.dict(self.view, {field: value}):
                 with self.assertRaisesRegex(probe._Failure, f"^{code}$"):
@@ -167,8 +219,8 @@ class SwayViewIdentityTests(unittest.TestCase):
 class TransitionDeadlineTests(unittest.TestCase):
     def test_metadata_arriving_after_deadline_does_not_pass(self):
         with patch.object(probe.time, "monotonic", side_effect=(0, 0, 0, 5.1)):
-            with self.assertRaisesRegex(probe._Failure, "^XWAYLAND_VIEW_IDENTITY$"):
-                probe._await(lambda: True, "XWAYLAND_VIEW_IDENTITY")
+            with self.assertRaisesRegex(probe._Failure, "^XWAYLAND_VIEW_X11_UNPUBLISHED$"):
+                probe._await(lambda: True, "XWAYLAND_VIEW_X11_UNPUBLISHED")
 
 
 class ProbeDiagnosticTests(unittest.TestCase):
