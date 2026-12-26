@@ -102,6 +102,17 @@ def navigation(root, labels):
         raise ShellCheckFailure("SHELL_NAVIGATION", "NAVIGATION_BUTTON_NOT_UNIQUE", root) from None
 
 
+# OpenAI-Codex_SourceCode04
+def _navigation_pages(root, labels):
+    """Map the visible, translated controls to the app's stable page IDs."""
+    from shadowplayer_worker.app.scope_preview import APP_PAGE_IDS, APP_PAGE_LABELS
+
+    if tuple(labels) != tuple(APP_PAGE_LABELS[page] for page in APP_PAGE_IDS):
+        raise ShellCheckFailure("SHELL_NAVIGATION", "PAGE_ID_CONTRACT", root)
+    controls = navigation(root, labels)
+    return {page: controls[APP_PAGE_LABELS[page]] for page in APP_PAGE_IDS}
+
+
 def _shell_caption(source):
     from shadowplayer_worker.app import display_language
     from shadowplayer_worker.app.desktop_shell import shell_text
@@ -229,13 +240,13 @@ def reveal(root, widget, *, focus=False, target="CONTROL"):
 
 
 def check_home_steps(root, labels, step_labels=HOME_STEPS):
-    nav = navigation(root, labels)
-    open_navigation(root, nav["Home"])
-    reveal(root, nav["Home"], target="HOME_NAV")
-    nav["Home"].invoke()
+    nav = _navigation_pages(root, labels)
+    open_navigation(root, nav["home"])
+    reveal(root, nav["home"], target="HOME_NAV")
+    nav["home"].invoke()
     root.update()
     for step, destination, target_code in zip(
-        step_labels, ("Teach", "Imitate", "Learning data"),
+        step_labels, ("teach", "imitate", "learning_data"),
         ("HOME_TEACH", "HOME_IMITATE", "HOME_LEARNING_DATA"), strict=True,
     ):
         try:
@@ -247,16 +258,16 @@ def check_home_steps(root, labels, step_labels=HOME_STEPS):
         reveal(root, target, target=target_code)
         target.invoke()
         root.update()
-        nav = navigation(root, labels)
+        nav = _navigation_pages(root, labels)
         if str(nav[destination].cget("style")) != SELECTED_STYLE:
             raise ShellCheckFailure(
                 "SHELL_NAVIGATION", "HOME_STEP_DESTINATION", root, target=target_code,
             )
-        open_navigation(root, nav["Home"])
-        reveal(root, nav["Home"], target="HOME_NAV")
-        nav["Home"].invoke()
+        open_navigation(root, nav["home"])
+        reveal(root, nav["home"], target="HOME_NAV")
+        nav["home"].invoke()
         root.update()
-    if str(navigation(root, labels)["Home"].cget("style")) != SELECTED_STYLE:
+    if str(_navigation_pages(root, labels)["home"].cget("style")) != SELECTED_STYLE:
         raise ShellCheckFailure("SHELL_NAVIGATION", "HOME_NOT_RESTORED", root)
 
 
@@ -321,12 +332,12 @@ def _check_active_page_tab_order(root, labels, initial):
     """Exercise normal Tab routing before and after activating a different page."""
     from shadowplayer_worker.app import display_language
 
-    nav = navigation(root, labels)
+    nav = _navigation_pages(root, labels)
 
-    def activate(label):
-        nav[label].invoke()
+    def activate(page):
+        nav[page].invoke()
         root.update()
-        if str(nav[label].cget("style")) != SELECTED_STYLE:
+        if str(nav[page].cget("style")) != SELECTED_STYLE:
             raise AssertionError("Page navigation did not select the intended page")
 
     def named_control(label):
@@ -353,19 +364,19 @@ def _check_active_page_tab_order(root, labels, initial):
             raise AssertionError("Tab entered a background shell page")
 
     try:
-        if initial != "Home":
-            activate("Home")
+        if initial != "home":
+            activate("home")
         home_control = named_control(_shell_caption("Check for updates…"))
         teach_control = named_control(display_language.text("Start Teach", display_language.current()))
         home_page, teach_page, pages = _page_hosts(home_control, teach_control, len(labels))
         root.focus_force()  # Activate only the hosted test's own Tk toplevel.
         root.update()
         check_page(home_page, pages, required=home_control)
-        _tab_traversal(root, stop_at=nav["Teach"])
-        activate("Teach")
+        _tab_traversal(root, stop_at=nav["teach"])
+        activate("teach")
         check_page(teach_page, pages)
-        _tab_traversal(root, stop_at=nav["Home"])
-        activate("Home")
+        _tab_traversal(root, stop_at=nav["home"])
+        activate("home")
         check_page(home_page, pages, required=home_control)
     finally:
         if str(nav[initial].cget("style")) != SELECTED_STYLE:
@@ -393,6 +404,16 @@ def _exercise_scaled_narrow_navigation(root, nav, initial):
     reveal(root, nav[initial], target="ACTIVE_NAV")
 
 
+def _display_language_combo(dialog):
+    matches = [
+        item for item in widgets(dialog)
+        if item.winfo_class() == "TCombobox" and item.winfo_name() == "display_language"
+    ]
+    if len(matches) != 1:
+        raise ShellCheckFailure("SHELL_SETTINGS", "LANGUAGE_COMBO_NOT_UNIQUE", dialog)
+    return matches[0]
+
+
 def _check_settings_actions(dialog, canvas, top):
     """Verify real keyboard reachability without activating any Settings action."""
     from shadowplayer_worker.app import display_language
@@ -405,10 +426,26 @@ def _check_settings_actions(dialog, canvas, top):
         dialog, update_text("Check for updates and manage automatic checks…", language),
         allow_wrap=True,
     )
-    actions = (save, close, manual)
+    combo = _display_language_combo(dialog)
+    automatic_caption = update_text("Allow automatic update checks", language)
+    automatic_checks = [
+        item for item in combo.master.winfo_children()
+        if item.winfo_class() == "TCheckbutton"
+        and _caption_matches(displayed_text(item), automatic_caption)
+    ]
+    if len(automatic_checks) != 1:
+        raise ShellCheckFailure("SHELL_SETTINGS", "AUTOMATIC_CHECKS_NOT_UNIQUE", dialog)
+    automatic = automatic_checks[0]
+    names = display_language.LANGUAGE_NAMES
+    if (not combo.instate(("readonly", "!disabled")) or combo.get() != names[language]
+            or tuple(combo.tk.splitlist(combo.cget("values"))) != tuple(names.values())):
+        raise ShellCheckFailure("SHELL_SETTINGS", "LANGUAGE_COMBO_STATE", dialog)
+
+    actions = (save, close, manual, combo, automatic)
     ancestors = {}
     for action in actions:
-        if action.winfo_class() != "TButton" or action.winfo_toplevel() is not dialog:
+        if action.winfo_toplevel() is not dialog or (action in (save, close, manual)
+                                                    and action.winfo_class() != "TButton"):
             raise AssertionError("Settings action does not belong to the owned dialog")
         parents = []
         parent = action.master
@@ -419,9 +456,9 @@ def _check_settings_actions(dialog, canvas, top):
             raise AssertionError("Settings action has no owned ancestor chain")
         ancestors[action] = (*parents, dialog)
 
-    if (len(ancestors) != 3 or save.master is not close.master
+    if (len(ancestors) != 5 or save.master is not close.master
             or canvas in ancestors[save] or canvas in ancestors[close]
-            or canvas not in ancestors[manual]):
+            or any(canvas not in ancestors[item] for item in (manual, combo, automatic))):
         raise AssertionError("Settings actions are not in their expected footer and viewport")
     inset = sum(canvas.winfo_pixels(canvas.cget(option))
                 for option in ("highlightthickness", "borderwidth"))
@@ -435,26 +472,49 @@ def _check_settings_actions(dialog, canvas, top):
             and inset <= upper <= canvas.winfo_height() - inset - manual.winfo_height()
         )
 
-    clipped_at_top = not manual_visible()
-    reached = set()
+    def check_cycle():
+        clipped_at_top = {item for item in (manual, combo, automatic)
+                          if not _inside(item, canvas, inset=inset)}
+        required = set(actions)
+        if automatic.instate(("disabled",)):
+            required.remove(automatic)
+        reached = set()
 
-    def observe_focus(action):
-        if action not in ancestors:
-            return
-        if action.instate(("disabled",)) or not all(
-            _inside(action, parent) for parent in ancestors[action]
-        ):
-            raise AssertionError("Tab reached a disabled or clipped Settings action")
-        if action is manual:
-            if not manual_visible():
-                raise AssertionError("Tab did not reveal the manual update action in the viewport")
-            if clipped_at_top and canvas.yview()[0] <= top[0]:
-                raise AssertionError("Settings keyboard navigation did not scroll to the update action")
-        reached.add(action)
+        def observe_focus(action):
+            if action not in ancestors:
+                return
+            if action.instate(("disabled",)) or not all(
+                _inside(action, parent, inset=inset if parent is canvas else 0)
+                for parent in ancestors[action]
+            ):
+                raise ShellCheckFailure("SHELL_SETTINGS", "TAB_FOCUSED_DISABLED_OR_CLIPPED", dialog)
+            if action is manual and not manual_visible():
+                raise ShellCheckFailure("SHELL_SETTINGS", "TAB_MANUAL_UPDATE_CLIPPED", dialog)
+            if action in clipped_at_top and canvas.yview()[0] <= top[0]:
+                raise ShellCheckFailure("SHELL_SETTINGS", "TAB_DID_NOT_SCROLL_TO_CONTROL", dialog)
+            reached.add(action)
 
-    _tab_traversal(dialog, stop_at=canvas, on_focus=observe_focus)
-    if reached != set(actions) or dialog.focus_get() is not canvas:
-        raise AssertionError("Tab did not reach Save, Close and manual update and return to Settings")
+        _tab_traversal(dialog, stop_at=canvas, on_focus=observe_focus)
+        if reached != required or dialog.focus_get() is not canvas:
+            raise ShellCheckFailure("SHELL_SETTINGS", "TAB_SETTINGS_CONTROL_SET", dialog)
+
+    setting_var = str(automatic.cget("variable"))
+    automatic_value = dialog.getvar(setting_var)
+    check_cycle()
+    if not automatic.instate(("disabled",)):
+        # Exercise the explicitly disabled Tk state after checking the unmodified control.
+        # This fixture never invokes the checkbox or changes its preference variable.
+        automatic.state(("disabled",))
+        try:
+            canvas.yview_moveto(top[0])
+            dialog.update_idletasks()
+            if canvas.yview() != top or dialog.focus_get() is not canvas:
+                raise ShellCheckFailure("SHELL_SETTINGS", "TAB_FIXTURE_SCROLL_RESET", dialog)
+            check_cycle()
+        finally:
+            automatic.state(("!disabled",))
+    if dialog.getvar(setting_var) != automatic_value or combo.get() != names[language]:
+        raise ShellCheckFailure("SHELL_SETTINGS", "TAB_CHANGED_PREFERENCE", dialog)
 
 
 def _check_settings_canvas(root, dialog):
@@ -580,6 +640,217 @@ def _theme_dimensions(root, style):
     )
 
 
+def _change_test_locale(root, nav, settings_label, code):
+    from shadowplayer_worker.app import display_language
+
+    lang_names = display_language.LANGUAGE_NAMES
+    settings = button(nav.master, _shell_caption(settings_label), direct=True, allow_wrap=True)
+    reveal(root, settings, target="SETTINGS_NAV")
+    existing = set(root.winfo_children())
+    settings.invoke()
+    root.update()
+    dialogs = [item for item in root.winfo_children()
+               if item not in existing and item.winfo_toplevel() is item]
+    if len(dialogs) != 1:
+        raise ShellCheckFailure("SHELL_SETTINGS", "LANGUAGE_DIALOG_NOT_UNIQUE", root)
+    dialog = dialogs[0]
+    try:
+        combo = _display_language_combo(dialog)
+        prior = display_language.current()
+        combo.current(tuple(lang_names).index(code))
+        combo.event_generate("<<ComboboxSelected>>", when="now")
+        if combo.get() != lang_names[code] or display_language.current() != prior:
+            raise ShellCheckFailure("SHELL_SETTINGS", "LANGUAGE_APPLIED_BEFORE_SAVE", root)
+        save = button(dialog, display_language.text("Save", prior), allow_wrap=True)
+        save.invoke()
+        root.update()
+        if dialog.winfo_exists() or display_language.current() != code:
+            raise ShellCheckFailure("SHELL_SETTINGS", "LANGUAGE_SAVE_NOT_APPLIED", root)
+    finally:
+        if dialog.winfo_exists():
+            dialog.destroy()
+
+
+def _home_feedback_source(root):
+    """Find the source of the Home status label for cleanup after the dry save."""
+    from shadowplayer_worker.app import display_language_ui
+
+    update = button(root, _shell_caption("Check for updates…"), allow_wrap=True)
+    labels = [
+        item for section in update.master.master.winfo_children()
+        for item in section.winfo_children()
+        if item.winfo_class() == "TLabel" and item.winfo_manager() == "grid"
+        and item.cget("textvariable")
+    ]
+    if len(labels) != 1:
+        raise ShellCheckFailure("SHELL_NAVIGATION", "HOME_FEEDBACK_NOT_UNIQUE", root)
+    label = labels[0]
+    controller = display_language_ui.install(root)
+    binding = controller._variable_text.get(label)
+    return binding.source_name if binding is not None else str(label.cget("textvariable"))
+
+
+def _check_narrow_locales(root, labels, initial, settings_label, style, padding):
+    """Check each locale at the existing 720 by 540, 200 percent fixture."""
+    from unittest.mock import patch
+    from shadowplayer_worker.app import display_language, scope_preview, update_service
+
+    original = display_language.current()
+    codes = ("en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN")
+    nav = _navigation_pages(root, labels)
+    sidebar = nav[initial].master.master
+    old_view = sidebar.xview()[0], sidebar.yview()[0]
+    old_focus = root.focus_get()
+    feedback_source = _home_feedback_source(root)
+    feedback = root.getvar(feedback_source)
+    scale = float(root.tk.call("tk", "scaling"))
+    # Keep real Settings UI callbacks and translation. Replace only storage I/O.
+    with (
+        patch.object(scope_preview, "save_app_preferences", return_value=False),
+        patch.object(scope_preview, "_ensure_platform_state_directory", return_value=None),
+        patch.object(update_service.HttpTransport, "open",
+                     side_effect=AssertionError("Unexpected locale matrix network request")) as network,
+        patch.object(scope_preview.webbrowser, "open",
+                     side_effect=AssertionError("Unexpected locale matrix browser request")) as browser,
+    ):
+        try:
+            for code in (original, *(other for other in codes if other != original)):
+                if display_language.current() != code:
+                    _change_test_locale(root, nav[initial], settings_label, code)
+                nav = _navigation_pages(root, labels)
+                if (tuple(page for page, item in nav.items() if str(item.cget("style")) == SELECTED_STYLE)
+                        != (initial,) or display_language.current() != code):
+                    raise ShellCheckFailure("SHELL_NAVIGATION", "LOCALE_SELECTION_CHANGED", root)
+                if ((root.winfo_width(), root.winfo_height()) != (720, 540)
+                        or float(root.tk.call("tk", "scaling")) != scale
+                        or _button_padding(root, style) != padding):
+                    raise ShellCheckFailure("SHELL_NAVIGATION", "LOCALE_SCALE_CHANGED", root)
+
+                _set_navigation_visibility(root, nav[initial], False)
+                _set_navigation_visibility(root, nav[initial], True)
+                settings = button(nav[initial].master, _shell_caption(settings_label),
+                                  direct=True, allow_wrap=True)
+                _check_settings_button_size(settings, style, padding)
+                controls = {*nav.values(), settings}
+                root.focus_force()  # Activate only the hosted toplevel.
+
+                def check_focus(item):
+                    if item in controls and (
+                        not _inside(item, sidebar, inset=_canvas_inset(sidebar))
+                        or not _inside(item, root)
+                    ):
+                        raise ShellCheckFailure(
+                            "SHELL_NAVIGATION", "LOCALE_TAB_CLIPPED", root,
+                            geometry=(*_relative_bounds(item, sidebar), _canvas_inset(sidebar)),
+                        )
+
+                root.update()
+                if not controls.issubset(_tab_traversal(root, on_focus=check_focus)):
+                    raise ShellCheckFailure("SHELL_NAVIGATION", "LOCALE_TAB_UNREACHABLE", root)
+        finally:
+            try:
+                if display_language.current() != original:
+                    current_nav = _navigation_pages(root, labels)
+                    open_navigation(root, current_nav[initial])
+                    _change_test_locale(root, current_nav[initial], settings_label, original)
+            finally:
+                root.setvar(feedback_source, feedback)
+                if old_focus is not None and old_focus.winfo_viewable():
+                    old_focus.focus_set()
+                root.update()
+                sidebar.xview_moveto(old_view[0])
+                sidebar.yview_moveto(old_view[1])
+                root.update_idletasks()
+        network.assert_not_called()
+        browser.assert_not_called()
+
+    if display_language.current() != original:
+        raise ShellCheckFailure("SHELL_NAVIGATION", "LOCALE_NOT_RESTORED", root)
+
+
+def _check_home_legal_links(root, labels, initial):
+    """Follow Tab to each owned Home policy button without invoking any link."""
+    from unittest.mock import patch
+    from shadowplayer_worker.app import display_language, scope_preview
+    from shadowplayer_worker.privacy.privacy_notice import LEGAL_LINKS
+
+    nav = _navigation_pages(root, labels)
+    old_focus = root.focus_get()
+    viewport = None
+    old_view = None
+    try:
+        if initial != "home":
+            reveal(root, nav["home"], target="HOME_NAV")
+            nav["home"].invoke()
+            root.update()
+        if str(nav["home"].cget("style")) != SELECTED_STYLE:
+            raise ShellCheckFailure("SHELL_NAVIGATION", "LEGAL_HOME_NOT_ACTIVE", root)
+        heading_text = display_language.text("Terms and policies")
+        headings = [
+            item for item in widgets(root) if item.winfo_class() in ("Label", "TLabel")
+            and item.winfo_viewable() and _caption_matches(displayed_text(item), heading_text)
+        ]
+        if len(headings) != 1:
+            raise ShellCheckFailure("SHELL_NAVIGATION", "LEGAL_HEADING_NOT_UNIQUE", root)
+        footer = headings[0].master
+        try:
+            links = {button(footer, display_language.text(label), allow_wrap=True)
+                     for label, _url in LEGAL_LINKS}
+        except AssertionError:
+            raise ShellCheckFailure("SHELL_NAVIGATION", "LEGAL_BUTTON_NOT_UNIQUE", root) from None
+        if len(links) != len(LEGAL_LINKS):
+            raise ShellCheckFailure("SHELL_NAVIGATION", "LEGAL_BUTTON_SET_MISMATCH", root)
+
+        viewport = footer.master
+        while viewport is not None and viewport.winfo_class() != "Canvas":
+            viewport = viewport.master
+        if viewport is None or viewport.winfo_toplevel() is not root:
+            raise ShellCheckFailure("SHELL_VISIBILITY", "LEGAL_VIEWPORT_MISSING", root)
+        old_view = viewport.xview()[0], viewport.yview()[0]
+        root.focus_force()  # Activate only the hosted toplevel.
+        root.update()
+        viewport.yview_moveto(0.0)
+        root.update_idletasks()
+        initial_scroll = viewport.yview()[0]
+        inset = _canvas_inset(viewport)
+        clipped = {item for item in links if not _inside(item, viewport, inset=inset)}
+        if not clipped:
+            raise ShellCheckFailure("SHELL_VISIBILITY", "LEGAL_SCROLL_NOT_EXERCISED", root)
+
+        def observe_focus(item):
+            if item not in links:
+                return
+            ancestor = item.master
+            while ancestor is not None:
+                padding = _canvas_inset(ancestor) if ancestor.winfo_class() == "Canvas" else 0
+                if not _inside(item, ancestor, inset=padding):
+                    raise ShellCheckFailure(
+                        "SHELL_VISIBILITY", "LEGAL_TAB_CLIPPED", root,
+                        geometry=(*_relative_bounds(item, ancestor), padding),
+                    )
+                if ancestor is root:
+                    break
+                ancestor = ancestor.master
+            if item in clipped and viewport.yview()[0] <= initial_scroll:
+                raise ShellCheckFailure("SHELL_VISIBILITY", "LEGAL_TAB_DID_NOT_SCROLL", root)
+
+        with patch.object(scope_preview.webbrowser, "open",
+                          side_effect=AssertionError("Unexpected policy browser request")) as browser:
+            if not links.issubset(_tab_traversal(root, on_focus=observe_focus)):
+                raise ShellCheckFailure("SHELL_NAVIGATION", "LEGAL_TAB_UNREACHABLE", root)
+            browser.assert_not_called()
+    finally:
+        if viewport is not None and old_view is not None:
+            viewport.xview_moveto(old_view[0])
+            viewport.yview_moveto(old_view[1])
+        if initial != "home" and str(nav["home"].cget("style")) == SELECTED_STYLE:
+            reveal(root, nav[initial], target="ACTIVE_NAV")
+            nav[initial].invoke()
+        if old_focus is not None and old_focus.winfo_viewable():
+            old_focus.focus_set()
+        root.update()
+
+
 def check_shell_layout(root, labels, settings_label):
     """Exercise navigation focus at narrow and wide sizes and larger Tk scale."""
     from tkinter import ttk
@@ -592,7 +863,7 @@ def check_shell_layout(root, labels, settings_label):
     style = ttk.Style(root)
     original_theme = style.theme_use()
     original_dimensions = _theme_dimensions(root, style)
-    initial_nav = navigation(root, labels)
+    initial_nav = _navigation_pages(root, labels)
     initial = next(label for label, item in initial_nav.items()
                    if str(item.cget("style")) == SELECTED_STYLE)
     initial_visibility = initial_nav[initial].winfo_viewable() == 1
@@ -625,7 +896,7 @@ def check_shell_layout(root, labels, settings_label):
             previous_factor, previous_padding = factor, padding
             if display_language.current() != original_language:
                 raise AssertionError("Scaling changed the display language")
-            nav = navigation(root, labels)
+            nav = _navigation_pages(root, labels)
             _set_navigation_visibility(root, nav[initial], False)
             if (width, factor) == (720, 2.0):
                 _exercise_scaled_narrow_navigation(root, nav, initial)
@@ -648,6 +919,8 @@ def check_shell_layout(root, labels, settings_label):
                     _check_scaled_narrow_settings(root, nav[initial], settings_label)
                     if str(nav[initial].cget("style")) != SELECTED_STYLE:
                         raise AssertionError("Settings changed the active page")
+                    _check_narrow_locales(root, labels, initial, settings_label, style, padding)
+                    _check_home_legal_links(root, labels, initial)
                 continue  # Keep the existing navigation geometry cases below.
             root.focus_force()  # Only the hosted test's own Tk window.
             for item in (*nav.values(), settings):
@@ -676,7 +949,7 @@ def check_shell_layout(root, labels, settings_label):
             raise AssertionError("The shell theme dimensions or display language were not restored")
         if (root.winfo_width(), root.winfo_height()) != original_size or root.maxsize() != maxsize:
             raise AssertionError("Shell client size or maximum was not restored")
-    if str(navigation(root, labels)[initial].cget("style")) != SELECTED_STYLE:
+    if str(_navigation_pages(root, labels)[initial].cget("style")) != SELECTED_STYLE:
         raise AssertionError("Shell page changed during layout checks")
 
 
@@ -764,6 +1037,37 @@ def _discard_update_timers(root, tokens):
         root.after_cancel(token)
 
 
+def _wait_for_verified_startup_summary(root, dialog, offer, translate):
+    template = translate(
+        "Source: {0}\nVersion: {1}\nPublisher: KingsleyHK0323 (unsigned)\n"
+        "File: {2}\nSize: {3} bytes\nSHA-256: {4}",
+    )
+    expected = template.format(
+        f"https://github.com/KingsleyHK0323/ShadowPlayer/releases/tag/{offer.tag}",
+        offer.version, offer.name, offer.size, offer.sha256,
+    )
+
+    def exact_labels():
+        if not dialog.winfo_exists():
+            return []
+        return [item for item in widgets(dialog) if item.winfo_class() == "TLabel"
+                and item.winfo_toplevel() is dialog and displayed_text(item) == expected]
+
+    def ready():
+        return sum(item.winfo_viewable() == 1 for item in exact_labels()) == 1
+
+    try:
+        _wait_for_update_ui(root, ready)
+    except AssertionError:
+        if not dialog.winfo_exists():
+            code = "OFFER_CLOSED_BEFORE_SUMMARY"
+        else:
+            visible = sum(item.winfo_viewable() == 1 for item in exact_labels())
+            code = ("OFFER_SUMMARY_AMBIGUOUS" if visible > 1 else
+                    "OFFER_SUMMARY_HIDDEN" if exact_labels() else "OFFER_SUMMARY_METADATA_MISMATCH")
+        raise ShellCheckFailure("SHELL_UPDATE", code, root, target="STARTUP_OFFER") from None
+
+
 def _check_deferred_startup_update(root, language):
     """Exercise the real startup scheduler while ordinary Tk navigation owns focus."""
     import sys
@@ -773,13 +1077,13 @@ def _check_deferred_startup_update(root, language):
     from shadowplayer_worker.app import update_service, update_ui
 
     platform, kind, filename = {
-        "win32": ("windows", "setup", "ShadowPlayer_9.8.7_x64-setup.exe"),
-        "linux": ("linux", "deb", "ShadowPlayer_9.8.7_amd64.deb"),
+        "win32": ("windows", "setup", "ShadowPlayer_9.8.6_x64-setup.exe"),
+        "linux": ("linux", "deb", "ShadowPlayer_9.8.6_amd64.deb"),
     }[sys.platform]
     offer = update_service.Offer(
-        tag="Snapshot-v9.8.7", version="9.8.7", channel="snapshot", platform=platform, kind=kind,
-        name=filename, size=2468, sha256="abcd" * 16,
-        url=f"https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/Snapshot-v9.8.7/{filename}",
+        tag="Snapshot-v9.8.6", version="9.8.6", channel="snapshot", platform=platform, kind=kind,
+        name=filename, size=1357, sha256="fedcba98" * 8,
+        url=f"https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/Snapshot-v9.8.6/{filename}",
     )
     actions = navigation(root, ("Home", "Teach"))
     translate = lambda key: update_ui.translate(key, language)
@@ -934,13 +1238,7 @@ def _check_deferred_startup_update(root, language):
             if (dialog.title() != title or download.instate(("disabled",))
                     or not install.instate(("disabled",))):
                 raise AssertionError("Deferred startup offer exposed the wrong actions")
-            if not any(
-                item.winfo_class() == "TLabel" and item.winfo_viewable()
-                and f"Version: {offer.version}\n" in displayed_text(item)
-                and f"SHA-256: {offer.sha256}" in displayed_text(item)
-                for item in widgets(dialog)
-            ):
-                raise AssertionError("Deferred startup offer lost its verified summary")
+            _wait_for_verified_startup_summary(root, dialog, offer, translate)
             button(dialog, translate("Cancel")).invoke()
             if dialog.winfo_exists():
                 raise AssertionError("Deferred startup offer did not close")

@@ -5779,19 +5779,20 @@ def main(argv=None, *, _dpi_context_active=False):
     learning_page = page_frames["learning_data"]
 
     feature_page_content = {}
+    feature_shell_padding, feature_content_padding = 18, 14
     for page, title, subtitle in (
         ("teach", "Teach · Signal Catch", "Learn only from actions delivered to the in-app practice canvas."),
         ("imitate", "Imitate · Signal Catch", "Use the local demonstration model in the in-app practice canvas."),
         ("ai_assist", "AI assist", "Review one explicitly authorized scope; suggestions never control a game."),
         ("learning_data", "Learning data", "Manage the local Signal Catch demonstration and combined model ZIP."),
     ):
-        shell = ttk.Frame(page_frames[page], style="Shell.TFrame", padding=18)
+        shell = ttk.Frame(page_frames[page], style="Shell.TFrame", padding=feature_shell_padding)
         shell.pack(fill="both", expand=True)
         header = ttk.Frame(shell, style="Panel.TFrame", padding=12)
         header.pack(fill="x", pady=(0, 8))
         ttk.Label(header, text=title, style="Title.TLabel").pack(anchor="w")
         ttk.Label(header, text=subtitle, style="Muted.TLabel").pack(anchor="w", pady=(3, 0))
-        content = ttk.Frame(shell, style="Panel.TFrame", padding=14)
+        content = ttk.Frame(shell, style="Panel.TFrame", padding=feature_content_padding)
         content.pack(fill="both", expand=True)
         feature_page_content[page] = content
 
@@ -5809,9 +5810,11 @@ def main(argv=None, *, _dpi_context_active=False):
     home_center.rowconfigure(1, weight=1)
     home_header = ttk.Frame(home_center, style="Panel.TFrame")
     home_header.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 10))
-    ttk.Label(home_header, text="Home", style="Title.TLabel").pack(side="left", anchor="w")
-    ttk.Label(home_header, text="Project overview and local previews",
-              style="Muted.TLabel").pack(side="left", padx=(12, 0), anchor="center")
+    ttk.Label(home_header, text="Home", style="Title.TLabel").pack(anchor="w")
+    ttk.Label(
+        home_header, text="Project overview and local previews", style="Muted.TLabel",
+        wraplength=680, justify="left",
+    ).pack(fill="x", pady=(3, 0))
     home_subnav = ttk.Frame(home_center, style="Raised.TFrame", padding=8)
     home_subnav.grid(row=1, column=0, sticky="nsew", padx=(0, 8))
     ttk.Label(home_subnav, text="Home", style="Section.TLabel").pack(anchor="w", pady=(0, 6))
@@ -5932,12 +5935,19 @@ def main(argv=None, *, _dpi_context_active=False):
 
     home_footer = ttk.Frame(home_shell, style="Panel.TFrame", padding=(12, 8))
     home_footer.grid(row=2, column=0, sticky="ew")
-    ttk.Label(home_footer, text="Terms and policies", style="Section.TLabel").pack(side="left", padx=(0, 10))
-    for label, url in LEGAL_LINKS:
+    ttk.Label(
+        home_footer, text="Terms and policies", style="Section.TLabel",
+        wraplength=680, justify="left",
+    ).pack(fill="x", pady=(0, 4))
+    home_legal_actions = ttk.Frame(home_footer, style="Panel.TFrame")
+    home_legal_actions.pack(fill="x")
+    home_legal_buttons = tuple(
         ttk.Button(
-            home_footer, text=label,
+            home_legal_actions, text=label, takefocus=True,
             command=lambda address=url: open_external(address),
-        ).pack(side="left", padx=2)
+        )
+        for label, url in LEGAL_LINKS
+    )
 
     monitor_scroll_shell = ttk.Frame(monitor_page, style="Shell.TFrame")
     monitor_scroll_shell.pack(fill="both", expand=True)
@@ -22017,14 +22027,24 @@ def main(argv=None, *, _dpi_context_active=False):
     teach_scroll_host.pack(fill="both", expand=True)
     teach_scroll_host.columnconfigure(0, weight=1)
     teach_scroll_host.rowconfigure(0, weight=1)
+    # OpenAI-Codex_SourceCode03: fit the 480 × 300 board and its outer focus frame.
+    teach_viewport_width = 540
     teach_scroll_canvas = tk.Canvas(
-        teach_scroll_host, highlightthickness=0, bd=0, takefocus=False,
+        teach_scroll_host, width=teach_viewport_width, height=360,
+        highlightthickness=0, bd=0, takefocus=False,
     )
     teach_scroll_canvas.grid(row=0, column=0, sticky="nsew")
     teach_scroll_vertical = ttk.Scrollbar(
         teach_scroll_host, orient="vertical", command=teach_scroll_canvas.yview,
     )
     teach_scroll_vertical.grid(row=0, column=1, sticky="ns")
+    teach_page_viewport = desktop_shell._scroll_pages["teach"]
+    # A narrow app keeps its outer scrollbar instead of squeezing the inner viewport.
+    teach_page_viewport.minimum_width = max(
+        teach_page_viewport.minimum_width,
+        teach_viewport_width + max(24, teach_scroll_vertical.winfo_reqwidth())
+        + 2 * (feature_shell_padding + feature_content_padding),
+    )
     teach_scroll_horizontal = ttk.Scrollbar(
         teach_scroll_host, orient="horizontal", command=teach_scroll_canvas.xview,
     )
@@ -22084,31 +22104,30 @@ def main(argv=None, *, _dpi_context_active=False):
 
     def reveal_teach_scroll_focus(event):
         try:
-            canvas_left = teach_scroll_canvas.winfo_rootx()
-            canvas_top = teach_scroll_canvas.winfo_rooty()
-            canvas_right = canvas_left + teach_scroll_canvas.winfo_width()
-            canvas_bottom = canvas_top + teach_scroll_canvas.winfo_height()
-            focused_left = event.widget.winfo_rootx()
-            focused_top = event.widget.winfo_rooty()
-            focused_right = focused_left + max(1, event.widget.winfo_width())
-            focused_bottom = focused_top + max(1, event.widget.winfo_height())
+            focused = event.widget
+            if focused.winfo_class() == "Canvas":
+                # The Teach canvas is inside a separate frame that draws the focus ring.
+                focused = focused.master
             bounds = teach_scroll_canvas.bbox("all")
-            if bounds is None:
+            if bounds is None or not focused.winfo_ismapped():
                 return
-            total_width = max(1, bounds[2] - bounds[0])
-            total_height = max(1, bounds[3] - bounds[1])
-            current_x = teach_scroll_canvas.xview()[0]
-            current_y = teach_scroll_canvas.yview()[0]
-            if focused_left < canvas_left:
-                current_x -= (canvas_left - focused_left) / total_width
-            elif focused_right > canvas_right:
-                current_x += (focused_right - canvas_right) / total_width
-            if focused_top < canvas_top:
-                current_y -= (canvas_top - focused_top) / total_height
-            elif focused_bottom > canvas_bottom:
-                current_y += (focused_bottom - canvas_bottom) / total_height
-            teach_scroll_canvas.xview_moveto(min(1.0, max(0.0, current_x)))
-            teach_scroll_canvas.yview_moveto(min(1.0, max(0.0, current_y)))
+            left, top = teach_scroll_canvas.canvasx(0), teach_scroll_canvas.canvasy(0)
+            x = teach_scroll_canvas.canvasx(focused.winfo_rootx() - teach_scroll_canvas.winfo_rootx())
+            y = teach_scroll_canvas.canvasy(focused.winfo_rooty() - teach_scroll_canvas.winfo_rooty())
+            horizontal = reveal_fraction(
+                x, x + focused.winfo_width(), left, left + teach_scroll_canvas.winfo_width(), bounds[2],
+            )
+            vertical = reveal_fraction(
+                y, y + focused.winfo_height(), top, top + teach_scroll_canvas.winfo_height(), bounds[3],
+            )
+            if horizontal is not None:
+                teach_scroll_canvas.xview_moveto(horizontal)
+            if vertical is not None:
+                teach_scroll_canvas.yview_moveto(vertical)
+            if horizontal is not None or vertical is not None:
+                # Settle the inner window's coordinates before measuring it in the outer page.
+                teach_scroll_canvas.update_idletasks()
+            teach_page_viewport.reveal(focused)
         except (AttributeError, tk.TclError, TypeError, ValueError):
             return
 
@@ -22347,6 +22366,8 @@ def main(argv=None, *, _dpi_context_active=False):
     update_one_direction_controls()
     learning_tabs.bind("<<NotebookTabChanged>>", learning_tab_changed)
     root.protocol("WM_DELETE_WINDOW", close_app)
+    # OpenAI-Codex_SourceCode03: reflow within the Home viewport and use its Tab focus reveal.
+    bind_learning_export_row(home_legal_actions, home_legal_buttons)
     show_home_section("overview")
     show_home_panel()
     show_page("home")

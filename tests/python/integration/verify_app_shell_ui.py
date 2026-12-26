@@ -559,30 +559,23 @@ def _check_monitor_mouse_click_button(root, selected_pages) -> None:
             )
             target_right = target_left + button.winfo_width()
             target_bottom = target_top + button.winfo_height()
-            visible_left = viewport.canvasx(0)
-            visible_top = viewport.canvasy(0)
-            desired_left = visible_left
-            desired_top = visible_top
-            if target_left < visible_left:
-                desired_left = target_left
-            elif target_right > visible_left + viewport_width:
-                desired_left = target_right - viewport_width
-            if target_top < visible_top:
-                desired_top = target_top
-            elif target_bottom > visible_top + viewport_height:
-                desired_top = target_bottom - viewport_height
-            content_width = bounds[2] - bounds[0]
-            content_height = bounds[3] - bounds[1]
-            if content_width > viewport_width + 1:
-                maximum_left = max(bounds[0], bounds[2] - viewport_width)
-                desired_left = max(bounds[0], min(maximum_left, desired_left))
-                fraction = (desired_left - bounds[0]) / max(1, content_width)
-                viewport.xview_moveto(min(1.0, max(0.0, fraction)))
-            if content_height > viewport_height + 1:
-                maximum_top = max(bounds[1], bounds[3] - viewport_height)
-                desired_top = max(bounds[1], min(maximum_top, desired_top))
-                fraction = (desired_top - bounds[1]) / max(1, content_height)
-                viewport.yview_moveto(min(1.0, max(0.0, fraction)))
+            axes = (
+                (target_left, target_right, viewport.canvasx(0), viewport_width,
+                 bounds[0], bounds[2], viewport.xview_moveto),
+                (target_top, target_bottom, viewport.canvasy(0), viewport_height,
+                 bounds[1], bounds[3], viewport.yview_moveto),
+            )
+            for start, end, visible_start, visible_size, region_start, region_end, move in axes:
+                if visible_start <= start and end <= visible_start + visible_size:
+                    continue
+                first_fit = max(region_start, end - visible_size)
+                last_fit = min(start, region_end - visible_size)
+                if first_fit > last_fit or region_end <= region_start:
+                    continue
+                # Leave room on both sides for Monitor's 24-pixel scroll snapping.
+                # OpenAI-Codex_SourceCode05
+                desired = (first_fit + last_fit) / 2
+                move((desired - region_start) / (region_end - region_start))
             root.update_idletasks()
         _check(button.winfo_viewable() == 1
                and _widget_fully_visible(button, viewport),

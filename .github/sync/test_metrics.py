@@ -9,6 +9,8 @@ OpenAI-Codex_SourceCode04
 
 from __future__ import annotations
 
+from contextlib import redirect_stderr
+import io
 import json
 import tempfile
 import unittest
@@ -208,6 +210,24 @@ class ParseOutputTests(unittest.TestCase):
         self.assertIsNone(metrics.parse_unittest_output(noisy_suffix))
         self.assertIsNone(metrics.parse_unittest_output(contradictory))
 
+    def test_another_header_cannot_finish_an_unterminated_docstring_row(self) -> None:
+        lines = [
+            "test_first (tests.python.synthetic.Suite.test_first)",
+            "test_second (tests.python.synthetic.Suite.test_second) ... ok",
+            "Ran 1 test in 0.010s",
+            "OK",
+        ]
+        self.assertIsNone(metrics.parse_unittest_output(lines))
+
+    def test_verdict_must_agree_with_failure_counts(self) -> None:
+        for summary in ("OK (failures=1)", "OK (errors=1)", "FAILED (skipped=0)"):
+            with self.subTest(summary=summary):
+                self.assertIsNone(metrics.parse_unittest_output([
+                    "test_ok (tests.python.synthetic.Suite.test_ok) ... ok",
+                    "Ran 1 test in 0.010s",
+                    summary,
+                ]))
+
     def test_1692_unique_ids_reconcile_to_suite_summary(self) -> None:
         lines = [
             f"test_case_{number} (tests.python.synthetic.test_metrics.Suite.test_case_{number}) ... ok"
@@ -268,6 +288,82 @@ class ParseOutputTests(unittest.TestCase):
 
 
 class CollectionTests(unittest.TestCase):
+    # OpenAI-Codex_SourceCode04: Model the hosted suite shape without copying log text.
+    def test_2091_hosted_rows_with_44_docstrings_and_no_warnings(self) -> None:
+        lines = []
+        for number in range(2091):
+            name = f"test_case_{number}"
+            header = f"{name} (tests.python.synthetic.Suite.{name})"
+            if 34 <= number < 78:
+                lines.extend((_ts(1, header), _ts(1, "A synthetic description. ... ok")))
+            else:
+                status = "skipped 'synthetic'" if number < 34 else "ok"
+                lines.append(_ts(1, f"{header} ... {status}"))
+        lines.extend((
+            "2026-12-22T00:02:00.2500000Z Ran 2091 tests in 2.091s",
+            "2026-12-22T00:02:00.5000000Z OK (skipped=34)",
+            "2026-12-22T00:02:01.0000000Z Ran 8 tests in 1.0s",
+        ))
+        client = _fixture_client()
+        client.logs = _log(lines, bom=True)
+        record, diagnostic = metrics._collect_metrics(client)
+        self.assertEqual((record["passed"], record["skipped"], record["failed"]), (2057, 34, 0))
+        self.assertEqual(record["conclusion"], "failure")
+        self.assertEqual(diagnostic, metrics._Diagnostic("success", 2091, 2091, 2091, "ok", 1))
+        self.assertEqual(client.byte_routes, [
+            f"/repos/{metrics.REPOSITORY}/actions/jobs/111/logs",
+        ])
+        self.assertEqual(len(client.json_routes), 3)
+
+    def test_metrics_diagnostic_codes_fail_closed(self) -> None:
+        row = "test_one (tests.python.synthetic.Suite.test_one) ... ok"
+        ran = "Ran 1 test in 0.100s"
+        summary = "OK"
+        cases = (
+            (None, "log_read_failed", None, None, None, None, None),
+            (b"", "log_payload_invalid", None, None, None, None, None),
+            (b"\xff", "log_utf8_invalid", None, None, None, None, None),
+            (_log(["2026-12-22T00:00:00Z outside"]), "step_log_window_unavailable",
+             None, None, None, None, None),
+            (_log([_ts(1, line) for line in (row, ran)]),
+             "summary_missing", 1, 1, 1, "missing", 0),
+            (_log([_ts(1, line) for line in (row, row, ran, summary)]),
+             "parser_ambiguous", 1, 1, 1, "ok", 1),
+            (_log([_ts(1, line) for line in (row, ran, summary, summary)]),
+             "summary_ambiguous", 1, 1, 1, "ambiguous", 2),
+            (_log([_ts(1, line) for line in (row, "Ran 2 tests in 0.100s", summary)]),
+             "count_mismatch", 1, 1, 2, "ok", 1),
+            (_log([_ts(1, line) for line in (row, ran, "OK (skipped=1)")]),
+             "summary_mismatch", 1, 1, 1, "ok", 1),
+            (_log([_ts(1, line) for line in (row, ran, "OK (skipped=999999999999)")]),
+             "summary_invalid", 1, 1, 1, "invalid", 1),
+        )
+        for logs, *expected in cases:
+            with self.subTest(code=expected[0]):
+                client = _fixture_client()
+                client.logs = logs
+                record, diagnostic = metrics._collect_metrics(client)
+                self.assertTrue(record["available"])
+                self.assertEqual((record["passed"], record["skipped"], record["failed"]),
+                                 (None, None, None))
+                self.assertEqual(diagnostic, metrics._Diagnostic(*expected))
+                self.assertEqual(len(client.byte_routes), 1)
+
+    def test_step_timestamp_errors_are_classified_without_a_log_request(self) -> None:
+        for missing in (True, False):
+            with self.subTest(missing=missing):
+                client = _fixture_client()
+                step = next(iter(client.jobs.values()))["jobs"][0]["steps"][0]
+                if missing:
+                    del step["started_at"]
+                else:
+                    step["started_at"] = "not-a-timestamp"
+                record, diagnostic = metrics._collect_metrics(client)
+                self.assertEqual(record, metrics._empty_record())
+                self.assertEqual(diagnostic.code,
+                                 "step_timestamps_missing" if missing else "step_timestamps_invalid")
+                self.assertEqual(client.byte_routes, [])
+
     def test_hosted_warning_suite_populates_counts_without_publishing_log_text(self) -> None:
         lines = [
             f"test_case_{number} (tests.python.synthetic.Suite.test_case_{number}) ... "
@@ -461,6 +557,28 @@ class CollectionTests(unittest.TestCase):
 
 
 class ClientAndOutputTests(unittest.TestCase):
+    def test_cli_diagnostics_are_console_only_and_use_fixed_fields(self) -> None:
+        marker = "SYNTHETIC_PRIVATE_LOG_TOKEN"
+        client = _fixture_client()
+        row = "test_one (tests.python.synthetic.Suite.test_one) ... ok"
+        client.logs = _log([_ts(1, line) for line in (
+            row, marker, "Ran 2 tests in 0.100s", "OK",
+        )])
+        with tempfile.TemporaryDirectory() as directory, redirect_stderr(io.StringIO()) as console:
+            with mock.patch.object(metrics, "_GitHubClient", return_value=client):
+                self.assertEqual(metrics.main(["--out", directory]), 0)
+            self.assertEqual(console.getvalue(),
+                             "METRICS45 code=count_mismatch headers=1 parsed=1 "
+                             "declared=2 summary=ok summaries=1\n")
+            output = (Path(directory) / "data" / "tests.json").read_text(encoding="utf-8")
+            self.assertNotIn(marker, output)
+            self.assertNotIn(marker, console.getvalue())
+            record = json.loads(output)
+            self.assertEqual(tuple(record), tuple(metrics._empty_record()))
+            self.assertEqual((record["passed"], record["skipped"], record["failed"]),
+                             (None, None, None))
+        self.assertEqual(len(client.byte_routes), 1)
+
     def test_gh_command_is_get_and_secret_stays_out_of_arguments(self) -> None:
         token = "synthetic-token"
         route = (

@@ -1,5 +1,15 @@
 # Change Log
 
+## Unreleased — Keyboard navigation and viewport checks
+
+These changes are in development. The public Snapshot v1.0.1 is a separate release. GitHub-hosted validation is pending.
+
+- Reflow the Home Terms and policies row to fit narrow windows. Check that Tab scrolls each policy button into view.
+- Check the full 480 × 300 Teach canvas through its nested viewports when it has keyboard focus. Report the first ancestor that clips it.
+- Check all five display languages at 720 × 540 and simulated 200% scaling on Windows and Linux. Verify the selected page and keyboard access to navigation, the language selector and the automatic update checkbox when enabled.
+- Allow the startup update dialog time to render. Require the version, complete SHA-256 and the rest of the expected metadata to match in one visible summary label.
+- Use the configured scroll increments in the hosted Windows Monitor check. Verify that keyboard focus reveals controls from a clipped scroll position. <!-- OpenAI-Codex_SourceCode04 -->
+
 ## Unreleased — Narrow-window navigation and Input Settings
 
 - Fix the numeric mapping fields in Teach Input Settings and scroll them into view when focused. Apply validates the mappings and keeps them in memory for the session. Cancel closes the dialog without applying edits.

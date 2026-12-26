@@ -498,9 +498,9 @@ def _canvas_for_page(page, controller, stage: str):
     _check(len(matches) == 1, stage, "SIGNAL_CATCH_CANVAS_NOT_UNIQUE")
     canvas = matches[0]
     _check(canvas in tuple(_widgets(controller.widget)), stage, "SIGNAL_CATCH_CANVAS_OUTSIDE_CONTROLLER")
-    _check(canvas.winfo_ismapped() == 1 and canvas.winfo_width() >= 480
-           and canvas.winfo_height() >= 300,
-           stage, "SIGNAL_CATCH_CANVAS_NOT_REACHABLE")
+    _check(canvas.winfo_ismapped() == 1, stage, "SIGNAL_CATCH_CANVAS_NOT_REACHABLE")
+    _check((canvas.winfo_width(), canvas.winfo_height()) == (480, 300),
+           stage, "SIGNAL_CATCH_CANVAS_GEOMETRY_MISMATCH")
     _check(bool(canvas.bind("<KeyPress>")) and bool(canvas.bind("<KeyRelease>")),
            stage, "KEY_HANDLERS_NOT_BOUND")
     return canvas
@@ -530,9 +530,43 @@ def _widget_variable_value(root, widget) -> bool:
     return serialized == "1"
 
 
+# OpenAI-Codex_SourceCode01
+def _canvas_clipping_code(root, canvas) -> str:
+    """Report the first clipping ancestor without names or absolute coordinates."""
+    from tkinter import TclError
+
+    prefix = "SIGNAL_CATCH_CANVAS_CLIPPED"
+    kinds = {"Canvas": "C", "TFrame": "F", "Frame": "F"}
+    try:
+        left, top = canvas.winfo_rootx(), canvas.winfo_rooty()
+        right = left + canvas.winfo_width()
+        bottom = top + canvas.winfo_height()
+        ancestor = canvas.master
+        for depth in range(1, 25):
+            if ancestor is None:
+                break
+            kind = "R" if ancestor is root else kinds.get(ancestor.winfo_class(), "O")
+            if ancestor.winfo_ismapped() != 1 or ancestor.winfo_viewable() != 1:
+                return f"{prefix}_A{depth}_{kind}_UNMAPPED"
+            x, y = ancestor.winfo_rootx(), ancestor.winfo_rooty()
+            width, height = ancestor.winfo_width(), ancestor.winfo_height()
+            clipped = (x - left, y - top, right - x - width, bottom - y - height)
+            if min(width, height) <= 0 or any(pixels > 0 for pixels in clipped):
+                dimensions = f"{min(9999, max(0, width))}x{min(9999, max(0, height))}"
+                edges = "_".join(str(min(9999, max(0, pixels))) for pixels in clipped)
+                return f"{prefix}_A{depth}_{kind}_{dimensions}_{edges}"
+            if ancestor is root:
+                break
+            ancestor = ancestor.master
+    except (AttributeError, TclError, TypeError, ValueError):
+        pass
+    return f"{prefix}_GEOMETRY_UNAVAILABLE"
+
+
 def _check_focused_canvas_is_visible(root, canvas, stage: str) -> None:
     _check(root.focus_get() is canvas, stage, "SIGNAL_CATCH_CANVAS_LOST_FOCUS")
-    _check(_reachable_in_root(root, canvas), stage, "SIGNAL_CATCH_CANVAS_CLIPPED")
+    if not _reachable_in_root(root, canvas):
+        raise _CheckFailure(stage, _canvas_clipping_code(root, canvas), sys._getframe().f_lineno)
 
 
 def _key(canvas, key: str, pressed: bool) -> None:

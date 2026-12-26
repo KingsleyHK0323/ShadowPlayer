@@ -15,9 +15,10 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Iterable, Mapping, Protocol
+from typing import Iterable, Mapping, NamedTuple, Protocol
 
 
 REPOSITORY = "KingsleyHK0323/ShadowPlayer"
@@ -81,6 +82,29 @@ _ALLOWED_CONCLUSIONS = {
     "success", "failure", "cancelled", "timed_out",
     "action_required", "neutral", "skipped", "stale",
 }
+
+
+# OpenAI-Codex_SourceCode04: Keep collection diagnostics separate from public data.
+class _Diagnostic(NamedTuple):
+    code: str
+    headers: int | None = None
+    parsed: int | None = None
+    declared: int | None = None
+    summary: str | None = None
+    summaries: int | None = None
+
+
+def _emit_diagnostic(diagnostic: _Diagnostic) -> None:
+    fields = [f"code={diagnostic.code}"]
+    if diagnostic.headers is not None:
+        fields.extend((
+            f"headers={diagnostic.headers}",
+            f"parsed={diagnostic.parsed}",
+            f"declared={diagnostic.declared if diagnostic.declared is not None else 'none'}",
+            f"summary={diagnostic.summary}",
+            f"summaries={diagnostic.summaries}",
+        ))
+    print("METRICS45 " + " ".join(fields), file=sys.stderr)
 
 
 class _Client(Protocol):
@@ -313,8 +337,6 @@ def _find_target_step(client: _Client, run: Mapping[str, object]) -> dict[str, o
     if (
         step.get("status") != "completed"
         or step.get("conclusion") not in {"success", "failure"}
-        or _parse_utc(step.get("started_at")) is None
-        or _parse_utc(step.get("completed_at")) is None
     ):
         return None
 
@@ -385,6 +407,14 @@ def _parse_status(value: str) -> str | None:
     return "skipped" if status.startswith("skipped") else status
 
 
+def _bounded_log_count(value: str) -> int | None:
+    # No log can contain more tests than its permitted byte length.
+    if len(value) > len(str(MAX_LOG_BYTES)):
+        return None
+    count = int(value)
+    return count if count <= MAX_LOG_BYTES else None
+
+
 def _summary_details(value: str) -> dict[str, int] | None:
     if not value:
         return {}
@@ -394,22 +424,30 @@ def _summary_details(value: str) -> dict[str, int] | None:
         if match is None or match.group(1) not in {"failures", "errors", "skipped"}:
             return None
         key = match.group(1)
-        if key in details:
+        count = _bounded_log_count(match.group(2))
+        if key in details or count is None:
             return None
-        details[key] = int(match.group(2))
+        details[key] = count
     return details
 
 
 def parse_unittest_output(lines: Iterable[str]) -> tuple[int, int, int] | None:
     """Return passed, skipped and failed counts only when IDs and summaries agree."""
+    counts, _diagnostic = _parse_unittest_output(lines)
+    return counts
 
+
+def _parse_unittest_output(
+    lines: Iterable[str],
+) -> tuple[tuple[int, int, int] | None, _Diagnostic]:
     results: dict[str, str] = {}
+    headers: set[str] = set()
     active_id: str | None = None
     active_requires_docstring = False
     warning_source_allowed: bool | None = None
     invalid = False
     subtest_seen = False
-    ran: list[int] = []
+    ran: list[int | None] = []
     ok_summaries: list[dict[str, int] | None] = []
     failed_summaries: list[dict[str, int] | None] = []
 
@@ -427,8 +465,10 @@ def parse_unittest_output(lines: Iterable[str]) -> tuple[int, int, int] | None:
 
     for line in lines:
         text = line.rstrip("\r\n")
+        header = _TEST_HEADER_RE.fullmatch(text)
         if active_id is not None and active_requires_docstring:
-            docstring_match = _DOCSTRING_STATUS_RE.fullmatch(text.strip())
+            # Another test header cannot be the preceding test's description.
+            docstring_match = _DOCSTRING_STATUS_RE.fullmatch(text.strip()) if header is None else None
             if docstring_match is not None:
                 finish(_parse_status(docstring_match.group("status")))
                 continue
@@ -436,7 +476,6 @@ def parse_unittest_output(lines: Iterable[str]) -> tuple[int, int, int] | None:
             active_id = None
             active_requires_docstring = False
 
-        header = _TEST_HEADER_RE.fullmatch(text)
         if header is not None:
             name = header.group("name")
             identifier = header.group("identifier")
@@ -447,6 +486,7 @@ def parse_unittest_output(lines: Iterable[str]) -> tuple[int, int, int] | None:
             if tail.startswith(" ("):
                 subtest_seen = True
                 continue
+            headers.add(identifier)
             if (
                 active_id is not None or identifier in results
                 or ran or ok_summaries or failed_summaries
@@ -513,7 +553,7 @@ def parse_unittest_output(lines: Iterable[str]) -> tuple[int, int, int] | None:
         if run_match is not None:
             if active_id is not None:
                 invalid = True
-            ran.append(int(run_match.group(1)))
+            ran.append(_bounded_log_count(run_match.group(1)))
             continue
         ok_match = _OK_SUMMARY_RE.fullmatch(text.strip())
         if ok_match is not None:
@@ -527,15 +567,30 @@ def parse_unittest_output(lines: Iterable[str]) -> tuple[int, int, int] | None:
                 invalid = True
             failed_summaries.append(_summary_details(failed_match.group("details") or ""))
 
-    if (
-        active_id is not None
-        or invalid
-        or subtest_seen
-        or len(ran) != 1
-        or len(ok_summaries) + len(failed_summaries) != 1
-        or len(results) != ran[0]
-    ):
-        return None
+    summary_total = len(ok_summaries) + len(failed_summaries)
+    declared = ran[0] if len(ran) == 1 else None
+    if summary_total > 1:
+        summary = "ambiguous"
+    elif ok_summaries:
+        summary = "ok" if ok_summaries[0] is not None else "invalid"
+    elif failed_summaries:
+        summary = "failed" if failed_summaries[0] is not None else "invalid"
+    else:
+        summary = "missing"
+
+    def outcome(code: str, counts: tuple[int, int, int] | None = None):
+        return counts, _Diagnostic(code, len(headers), len(results), declared, summary, summary_total)
+
+    if active_id is not None or invalid or subtest_seen:
+        return outcome("parser_ambiguous")
+    if len(ran) > 1 or summary_total > 1:
+        return outcome("summary_ambiguous")
+    if not ran or not summary_total:
+        return outcome("summary_missing")
+    if declared is None or summary == "invalid":
+        return outcome("summary_invalid")
+    if len(results) != declared or len(headers) != len(results):
+        return outcome("count_mismatch")
 
     passed = sum(status == "ok" for status in results.values())
     skipped = sum(status == "skipped" for status in results.values())
@@ -549,39 +604,52 @@ def parse_unittest_output(lines: Iterable[str]) -> tuple[int, int, int] | None:
         if (
             details is None
             or failed != 0
+            or details.get("failures", 0) != 0
+            or details.get("errors", 0) != 0
             or details.get("skipped", 0) != skipped
             or passed + skipped != total
         ):
-            return None
-        return passed, skipped, 0
+            return outcome("summary_mismatch")
+        return outcome("success", (passed, skipped, 0))
 
     details = failed_summaries[0]
     if details is None or (
-        details.get("failures", 0) != failures
+        failed == 0
+        or details.get("failures", 0) != failures
         or details.get("errors", 0) != errors
         or details.get("skipped", 0) != skipped
         or passed + skipped + failed != total
     ):
-        return None
-    return passed, skipped, failed
+        return outcome("summary_mismatch")
+    return outcome("success", (passed, skipped, failed))
 
 
-def _step_counts(client: _Client, step_info: Mapping[str, object]) -> tuple[int, int, int] | None:
+def _step_counts(
+    client: _Client, step_info: Mapping[str, object]
+) -> tuple[tuple[int, int, int] | None, _Diagnostic]:
     job_id = _positive_int(step_info.get("job_id"))
     step = step_info.get("step")
     if job_id is None or not isinstance(step, dict):
-        return None
+        return None, _Diagnostic("job_step_unavailable")
+    started_at = _parse_utc(step.get("started_at"))
+    completed_at = _parse_utc(step.get("completed_at"))
+    if started_at is None or completed_at is None or completed_at < started_at:
+        return None, _Diagnostic("step_timestamps_invalid")
     archive = client.get_bytes(
         f"/repos/{REPOSITORY}/actions/jobs/{job_id}/logs",
         max_bytes=MAX_LOG_BYTES,
     )
     if archive is None:
-        return None
+        return None, _Diagnostic("log_read_failed")
+    if not isinstance(archive, bytes) or not archive or len(archive) > MAX_LOG_BYTES:
+        return None, _Diagnostic("log_payload_invalid")
     text = _decode_job_log(archive)
     if text is None:
-        return None
+        return None, _Diagnostic("log_utf8_invalid")
     lines = _timestamped_step_lines(text, step)
-    return None if lines is None else parse_unittest_output(lines)
+    if lines is None:
+        return None, _Diagnostic("step_log_window_unavailable")
+    return _parse_unittest_output(lines)
 
 
 def _duration_seconds(
@@ -596,13 +664,24 @@ def _duration_seconds(
 
 def collect_metrics(client: _Client) -> dict[str, object]:
     """Select the newest completed eligible event and its exact hosted suite step."""
+    record, _diagnostic = _collect_metrics(client)
+    return record
 
+
+def _collect_metrics(client: _Client) -> tuple[dict[str, object], _Diagnostic]:
     run = _select_latest_run(client)
     if run is None:
-        return _empty_record()
+        return _empty_record(), _Diagnostic("run_unavailable")
     step_info = _find_target_step(client, run)
     if step_info is None:
-        return _empty_record()
+        return _empty_record(), _Diagnostic("job_step_unavailable")
+    step = step_info.get("step")
+    if not isinstance(step, dict):
+        return _empty_record(), _Diagnostic("job_step_unavailable")
+    if step.get("started_at") is None or step.get("completed_at") is None:
+        return _empty_record(), _Diagnostic("step_timestamps_missing")
+    if _parse_utc(step["started_at"]) is None or _parse_utc(step["completed_at"]) is None:
+        return _empty_record(), _Diagnostic("step_timestamps_invalid")
     completed_at = _parse_utc(run.get("completed_at"))
     if completed_at is None:
         candidate_completion = step_info.get("run_completed_at")
@@ -618,7 +697,7 @@ def collect_metrics(client: _Client) -> dict[str, object]:
         or not isinstance(conclusion, str)
         or conclusion not in _ALLOWED_CONCLUSIONS
     ):
-        return _empty_record()
+        return _empty_record(), _Diagnostic("run_metadata_invalid")
 
     record: dict[str, object] = {
         "schemaVersion": 1,
@@ -633,10 +712,10 @@ def collect_metrics(client: _Client) -> dict[str, object]:
         "failed": None,
         "durationSeconds": _duration_seconds(run, completed_at),
     }
-    counts = _step_counts(client, step_info)
+    counts, diagnostic = _step_counts(client, step_info)
     if counts is not None:
         record["passed"], record["skipped"], record["failed"] = counts
-    return record
+    return record, diagnostic
 
 
 def _write_exclusive(out_dir: Path, record: Mapping[str, object]) -> bool:
@@ -659,9 +738,10 @@ def main(argv: list[str] | None = None) -> int:
     if target.exists():
         return 2
     try:
-        record = collect_metrics(_GitHubClient())
+        record, diagnostic = _collect_metrics(_GitHubClient())
     except Exception:
-        record = _empty_record()
+        record, diagnostic = _empty_record(), _Diagnostic("internal_error")
+    _emit_diagnostic(diagnostic)
     return 0 if _write_exclusive(Path(args.out), record) else 2
 
 

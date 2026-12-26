@@ -3667,6 +3667,119 @@ class ScopeTests(unittest.TestCase):
             control.focus_set.assert_not_called()
             control.grid_remove.assert_not_called()
 
+    def test_home_legal_links_reflow_in_order_and_follow_keyboard_focus(self):
+        # OpenAI-Codex_SourceCode03: use the production footer, layout, and focus route.
+        from shadowplayer_worker.app import desktop_shell, display_language
+        from shadowplayer_worker.privacy.privacy_notice import LEGAL_LINKS
+
+        source = Path(scope_module.__file__)
+        main = next(node for node in ast.parse(source.read_text(encoding="utf-8")).body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+
+        def assignment_index(name):
+            return next(index for index, node in enumerate(main.body)
+                        if isinstance(node, ast.Assign)
+                        and any(isinstance(target, ast.Name) and target.id == name
+                                for target in node.targets))
+
+        footer = main.body[assignment_index("home_footer"):assignment_index("monitor_scroll_shell")]
+        layout = next(node for node in main.body if isinstance(node, ast.FunctionDef)
+                      and node.name == "bind_learning_export_row")
+        connect = next(node for node in main.body if isinstance(node, ast.Expr)
+                       and ast.unparse(node.value)
+                       == "bind_learning_export_row(home_legal_actions, home_legal_buttons)")
+        code = compile(ast.Module(body=[layout, *footer, connect], type_ignores=[]), str(source), "exec")
+
+        class LabelValue:
+            def __init__(self, *, master, value):
+                self.value = value
+
+            def get(self):
+                return self.value
+
+            def set(self, value):
+                self.value = value
+
+        def widget(parent, **options):
+            control = Mock(master=parent)
+            control.tk.call.side_effect = lambda _font, _measure, _family, text: len(text) * 24
+            control.cget.side_effect = lambda name: options.get(name, "")
+            control.winfo_class.return_value = "TButton"
+            control.winfo_reqwidth.side_effect = lambda: 56 + 24 * max(
+                map(len, options["textvariable"].get().split("\n"))
+            )
+            control.configure.side_effect = lambda **updates: options.update(updates)
+            return control
+
+        for locale in ("en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN"):
+            with self.subTest(locale=locale):
+                viewport = object.__new__(desktop_shell._ScrollPage)
+                viewport.canvas, viewport.content = Mock(), Mock()
+                viewport.content.master = viewport.canvas
+                home_shell = Mock(master=viewport.content)
+                heading = Mock(side_effect=widget)
+                open_link = Mock()
+                env = dict(
+                    home_shell=home_shell, open_external=open_link, LEGAL_LINKS=LEGAL_LINKS,
+                    tk=SimpleNamespace(StringVar=LabelValue),
+                    ttk=SimpleNamespace(Frame=widget, Label=heading, Button=widget,
+                                        Style=lambda _row: Mock(lookup=Mock(return_value="LargeFont"))),
+                    language=SimpleNamespace(text=lambda label: display_language.text(label, locale)),
+                    wrap_display_text=desktop_shell.wrap_display_text,
+                )
+                exec(code, env)
+                row, buttons = env["home_legal_actions"], env["home_legal_buttons"]
+                self.assertEqual(len(buttons), len(LEGAL_LINKS))
+                heading.assert_called_once_with(env["home_footer"], text="Terms and policies",
+                                                style="Section.TLabel", wraplength=680, justify="left")
+                self.assertEqual([button.cget("text") for button in buttons],
+                                 [label for label, _ in LEGAL_LINKS])
+                self.assertTrue(all(button.cget("takefocus") is True for button in buttons))
+
+                configure_row = next(args[1] for args, _ in row.bind.call_args_list
+                                     if args[0] == "<Configure>")
+
+                def arrange(width):
+                    row.winfo_width.return_value = width
+                    configure_row(SimpleNamespace(widget=row, width=width))
+                    row.after_idle.call_args.args[0]()
+
+                arrange(110)
+                for index, (button, (label, _)) in enumerate(zip(buttons, LEGAL_LINKS, strict=True)):
+                    button.grid_configure.assert_called_with(row=index, column=0, padx=0)
+                    visible = button.cget("textvariable").get()
+                    self.assertEqual("".join(visible.split()), "".join(display_language.text(label, locale).split()))
+                    self.assertLessEqual(button.winfo_reqwidth(), 110)
+
+                shell = object.__new__(desktop_shell.DesktopShell)
+                shell._active, shell._nav_content = "home", Mock(master=None)
+                shell._scroll_pages = {"home": viewport}
+                canvas = viewport.canvas
+                canvas.master = None
+                canvas.bbox.return_value = (0, 0, 110, 640)
+                canvas.canvasx.return_value = canvas.canvasy.return_value = 0
+                canvas.winfo_rootx.return_value = canvas.winfo_rooty.return_value = 0
+                canvas.winfo_width.return_value, canvas.winfo_height.return_value = 110, 160
+                last = buttons[-1]
+                last.winfo_ismapped.return_value = True
+                last.winfo_rootx.return_value, last.winfo_rooty.return_value = 0, 400
+                last.winfo_width.return_value, last.winfo_height.return_value = 110, 48
+                shell._on_focus(SimpleNamespace(widget=last))
+                canvas.yview_moveto.assert_called_once_with(288 / 640)
+                canvas.xview_moveto.assert_not_called()
+                open_link.assert_not_called()
+
+                arrange(1600)
+                for index, (button, (label, url)) in enumerate(zip(buttons, LEGAL_LINKS, strict=True)):
+                    self.assertEqual(button.grid_configure.call_args.kwargs["row"], 0)
+                    self.assertEqual(button.grid_configure.call_args.kwargs["column"], index)
+                    self.assertEqual(button.cget("textvariable").get(), display_language.text(label, locale))
+                    open_link.reset_mock()
+                    button.cget("command")()
+                    open_link.assert_called_once_with(url)
+                    button.grid.assert_called_once()
+                    button.focus_set.assert_not_called()
+
     def test_zip_result_reaches_the_feedback_next_to_export_controls(self):
         # OpenAI-Codex_SourceCode05
         from hashlib import sha256
@@ -4108,6 +4221,97 @@ class ScopeTests(unittest.TestCase):
                         parent[node.body.args[0].id], platform=platform, language=None,
                     )
                     open_dialog.reset_mock()
+
+    def test_teach_nested_viewports_keep_the_game_and_focus_frame_reachable(self):
+        # OpenAI-Codex_SourceCode03: exercise the production inner and outer focus paths.
+        from shadowplayer_worker.app import desktop_shell
+
+        source = Path(scope_module.__file__)
+        main = next(node for node in ast.parse(source.read_text(encoding="utf-8")).body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+
+        def assignment(name):
+            return next(node for node in main.body if isinstance(node, ast.Assign)
+                        and any(ast.unparse(target) == name
+                                or isinstance(target, ast.Tuple)
+                                and any(isinstance(item, ast.Name) and item.id == name for item in target.elts)
+                                for target in node.targets))
+
+        definitions = {node.name: node for node in main.body if isinstance(node, ast.FunctionDef)}
+        outer = object.__new__(desktop_shell._ScrollPage)
+        outer.canvas, outer.content = Mock(), Mock()
+        outer.minimum_width = 510
+        inner = Mock(master=outer.content)
+        host = Mock()
+        scrollbar = Mock(winfo_reqwidth=Mock(return_value=38))
+        make_canvas = Mock(return_value=inner)
+        env = dict(
+            desktop_shell=SimpleNamespace(_scroll_pages={"teach": outer}),
+            tk=SimpleNamespace(Canvas=make_canvas, TclError=RuntimeError),
+            teach_scroll_host=host, teach_scroll_vertical=scrollbar,
+            reveal_fraction=desktop_shell.reveal_fraction,
+        )
+        setup = [
+            assignment("feature_shell_padding"), assignment("teach_viewport_width"),
+            assignment("teach_scroll_canvas"), assignment("teach_page_viewport"),
+            assignment("teach_page_viewport.minimum_width"),
+            definitions["reveal_teach_scroll_focus"], definitions["bind_teach_scroll_focus_widgets"],
+        ]
+        exec(compile(ast.Module(body=setup, type_ignores=[]), str(source), "exec"), env)
+        make_canvas.assert_called_once_with(host, width=540, height=360,
+                                            highlightthickness=0, bd=0, takefocus=False)
+        self.assertEqual(outer.minimum_width, 540 + 38 + 2 * (18 + 14))
+
+        content = Mock(master=inner)
+        ring = Mock(master=content)
+        board = Mock(master=ring)
+        content.winfo_children.return_value = [ring]
+        ring.winfo_children.return_value = [board]
+        board.winfo_children.return_value = []
+        ring.winfo_class.return_value, board.winfo_class.return_value = "Frame", "Canvas"
+        ring.winfo_ismapped.return_value = True
+        ring.winfo_width.return_value, ring.winfo_height.return_value = 486, 306
+        board.winfo_width.return_value, board.winfo_height.return_value = 480, 300
+        env["bind_teach_scroll_focus_widgets"](content)
+        focus = env["reveal_teach_scroll_focus"]
+        board.bind.assert_called_once_with("<FocusIn>", focus, add="+")
+
+        def configure_view(canvas, *, location, size, bounds):
+            canvas.winfo_rootx.return_value, canvas.winfo_rooty.return_value = location
+            canvas.winfo_width.return_value, canvas.winfo_height.return_value = size
+            canvas.canvasx.side_effect = canvas.canvasy.side_effect = lambda position: position
+            canvas.bbox.return_value = bounds
+
+        configure_view(inner, location=(60, 420), size=(540, 360), bounds=(0, 0, 850, 1100))
+        configure_view(outer.canvas, location=(0, 0), size=(560, 520), bounds=(0, 0, 642, 900))
+        ring.winfo_rootx.return_value, ring.winfo_rooty.return_value = 300, 810
+        movement = []
+
+        def settle_inner():
+            self.assertEqual(movement, ["inner_x", "inner_y"])
+            movement.append("settled")
+            ring.winfo_rootx.return_value, ring.winfo_rooty.return_value = 114, 474
+
+        inner.xview_moveto.side_effect = lambda _offset: movement.append("inner_x")
+        inner.yview_moveto.side_effect = lambda _offset: movement.append("inner_y")
+        inner.update_idletasks.side_effect = settle_inner
+        outer.canvas.xview_moveto.side_effect = lambda _offset: movement.append("outer_x")
+        outer.canvas.yview_moveto.side_effect = lambda _offset: movement.append("outer_y")
+        board.bind.call_args.args[1](SimpleNamespace(widget=board))
+
+        self.assertEqual(movement, ["inner_x", "inner_y", "settled", "outer_x", "outer_y"])
+        inner.xview_moveto.assert_called_once_with(186 / 850)
+        inner.yview_moveto.assert_called_once_with(336 / 1100)
+        outer.canvas.xview_moveto.assert_called_once_with(40 / 642)
+        outer.canvas.yview_moveto.assert_called_once_with(260 / 900)
+        board.focus_set.assert_not_called()
+
+        movement.clear()
+        inner.winfo_rootx.return_value, inner.winfo_rooty.return_value = 60, 100
+        ring.winfo_rootx.return_value, ring.winfo_rooty.return_value = 80, 120
+        focus(SimpleNamespace(widget=board))
+        self.assertEqual(movement, [])
+        inner.update_idletasks.assert_called_once()
 
     def test_settings_and_imitation_canvas_focus_rings_reserve_scroll_space(self):
         # OpenAI-Codex_SourceCode03
