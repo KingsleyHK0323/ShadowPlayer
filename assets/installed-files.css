@@ -1,0 +1,461 @@
+/* OpenAI-Codex_Website02 */
+.installed-main {
+  padding-block: clamp(2.75rem, 6vw, 5.5rem) 5.5rem;
+}
+.installed-hero {
+  max-width: 76rem;
+  margin-inline: auto;
+  padding: clamp(1.5rem, 4vw, 3.5rem);
+  border: 1px solid var(--line);
+  border-radius: 1.25rem;
+  background:
+    radial-gradient(ellipse at 92% 8%, color-mix(in srgb, var(--accent) 13%, transparent), transparent 37%),
+    var(--surface);
+  box-shadow: 0 1.25rem 3.5rem color-mix(in srgb, var(--ink) 8%, transparent);
+}
+.installed-eyebrow {
+  margin: 0 0 .55rem;
+  color: var(--accent);
+  font: 700 .78rem/1.35 "Chivo Mono", ui-monospace, monospace;
+  letter-spacing: .08em;
+  text-transform: uppercase;
+}
+.installed-hero h1 {
+  max-width: 18ch;
+  margin: 0;
+  font-size: clamp(2.35rem, 5.5vw, 4.75rem);
+  font-weight: 650;
+}
+.installed-lead {
+  max-width: 48rem;
+  margin: 1.15rem 0 0;
+  color: var(--muted);
+  font-size: clamp(1rem, 1.6vw, 1.18rem);
+}
+.installed-hero-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .75rem;
+  margin-block-start: 1.5rem;
+}
+.installed-hero-actions > a { min-height: 44px; }
+.installed-panel {
+  margin-block-start: clamp(2rem, 4vw, 3.5rem);
+  padding: clamp(1rem, 2.6vw, 2rem);
+  border: 1px solid var(--line);
+  border-radius: 1rem;
+  background: var(--surface);
+}
+.installed-panel-heading,
+.installed-section-heading {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 1.25rem;
+  margin-block-end: 1.25rem;
+}
+.installed-panel-heading h2,
+.installed-section-heading h2 {
+  margin: 0;
+  font-size: clamp(1.45rem, 2.6vw, 2rem);
+}
+.installed-state {
+  flex: 0 1 34rem;
+  max-width: 100%;
+  padding: .9rem 1rem;
+  border-inline-start: 3px solid var(--accent);
+  border-radius: .35rem;
+  background: var(--surface-soft);
+}
+.installed-state h3 {
+  margin: 0 0 .25rem;
+  font-size: 1rem;
+  letter-spacing: 0;
+}
+.installed-state p { margin: 0; color: var(--muted); font-size: .9rem; }
+.installed-controls {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: .9rem 1rem;
+  padding-block: 1rem;
+  border-block: 1px solid var(--line);
+}
+.installed-field {
+  display: grid;
+  align-content: start;
+  gap: .35rem;
+  min-width: 0;
+  color: var(--muted);
+  font-size: .85rem;
+  font-weight: 650;
+}
+.installed-field select,
+.installed-field input {
+  width: 100%;
+  min-width: 0;
+  min-height: 48px;
+  padding: .65rem .75rem;
+  border: 1px solid var(--control-edge);
+  border-radius: .55rem;
+  background: var(--bg);
+  color: var(--ink);
+  font: inherit;
+  font-weight: 500;
+}
+.installed-field input::placeholder { color: var(--muted); opacity: 1; }
+.installed-field :disabled { cursor: not-allowed; opacity: .7; }
+.installed-search-field { grid-column: 1 / -1; }
+.installed-check {
+  display: flex;
+  align-items: center;
+  gap: .65rem;
+  min-width: 0;
+  min-height: 44px;
+  color: var(--ink);
+  font-weight: 600;
+  cursor: pointer;
+}
+.installed-check input {
+  width: 1.15rem;
+  height: 1.15rem;
+  flex: none;
+  accent-color: var(--accent);
+}
+.installed-results-bar {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: .75rem;
+  min-height: 3.25rem;
+  padding-block: .75rem .35rem;
+  color: var(--muted);
+  font-size: .88rem;
+  font-weight: 600;
+}
+.installed-results-bar p { margin: 0; }
+.installed-list {
+  display: grid;
+  gap: .75rem;
+}
+.installed-entry {
+  min-width: 0;
+  padding: 1rem;
+  border: 1px solid var(--line);
+  border-radius: .75rem;
+  background: var(--bg);
+}
+.installed-entry-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: .75rem;
+}
+.installed-entry h3 {
+  min-width: 0;
+  margin: 0;
+  font: 650 1rem/1.45 "Chivo", system-ui, sans-serif;
+  letter-spacing: 0;
+  overflow-wrap: anywhere;
+}
+.installed-entry h3 code { font: inherit; }
+.installed-badges {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: .35rem;
+}
+.installed-badge {
+  display: inline-flex;
+  align-items: center;
+  min-height: 1.8rem;
+  padding: .2rem .55rem;
+  border: 1px solid var(--line);
+  border-radius: 99px;
+  background: var(--surface);
+  color: var(--ink);
+  font-size: .75rem;
+  font-weight: 700;
+}
+.installed-badge--signal {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.installed-entry-meta {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: .8rem 1rem;
+  margin: .85rem 0 0;
+}
+.installed-entry-meta > div { min-width: 0; }
+.installed-entry-meta dt {
+  margin: 0 0 .22rem;
+  color: var(--muted);
+  font-size: .75rem;
+  font-weight: 650;
+}
+.installed-entry-meta dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+  font-size: .9rem;
+}
+.installed-path-details {
+  display: grid;
+  gap: .45rem;
+}
+.installed-path-details summary {
+  width: fit-content;
+  min-height: 44px;
+  display: inline-flex;
+  align-items: center;
+  color: var(--accent);
+  font-weight: 650;
+  cursor: pointer;
+}
+.installed-full-path {
+  max-width: 100%;
+  margin: 0;
+  padding: .6rem .7rem;
+  border: 1px solid var(--line);
+  border-radius: .4rem;
+  background: var(--surface);
+  color: var(--ink);
+  direction: ltr;
+  text-align: left;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  font: .86rem/1.5 "Chivo Mono", ui-monospace, monospace;
+  user-select: text;
+}
+.installed-copy {
+  justify-self: start;
+  min-height: 44px;
+  padding: .55rem .8rem;
+  border: 1px solid var(--control-edge);
+  border-radius: .5rem;
+  background: var(--surface);
+  color: var(--ink);
+  font: 650 .82rem/1.3 "Chivo", system-ui, sans-serif;
+  cursor: pointer;
+}
+.installed-copy:hover { border-color: var(--accent); color: var(--accent); }
+.installed-copy-status {
+  min-height: 1.25rem;
+  margin: 0;
+  color: var(--muted);
+  font-size: .75rem;
+}
+.installed-empty {
+  margin: 1rem 0;
+  padding: 1rem;
+  border-inline-start: 3px solid var(--accent);
+  background: var(--surface-soft);
+  color: var(--ink);
+}
+.installed-pagination {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: .65rem;
+  margin-block-start: 1rem;
+}
+.installed-pagination button {
+  min-height: 44px;
+  min-width: 44px;
+  padding: .6rem .85rem;
+  border: 1px solid var(--control-edge);
+  border-radius: .55rem;
+  background: var(--surface);
+  color: var(--ink);
+  font: 650 .9rem/1.3 "Chivo", system-ui, sans-serif;
+  cursor: pointer;
+}
+.installed-pagination button:disabled { cursor: not-allowed; opacity: .55; }
+.installed-verification,
+.installed-path-notes {
+  margin-block-start: clamp(2rem, 4vw, 3.5rem);
+}
+.installed-verification-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: .8rem;
+  margin: 0;
+}
+.installed-verification-grid > div {
+  min-width: 0;
+  padding: 1rem;
+  border: 1px solid var(--line);
+  border-radius: .75rem;
+  background: var(--surface);
+}
+.installed-verification-grid dt {
+  margin-block-end: .45rem;
+  color: var(--muted);
+  font-size: .8rem;
+  font-weight: 650;
+}
+.installed-verification-grid dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+  line-height: 1.45;
+}
+.installed-verification-grid a { color: var(--accent); font-weight: 650; }
+.installed-verification-hash { grid-column: 1 / -1; }
+.installed-verification-hash code {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  font: .78rem/1.55 "Chivo Mono", ui-monospace, monospace;
+}
+.installed-note-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1rem;
+}
+.installed-note-grid article {
+  min-width: 0;
+  padding: 1.1rem;
+  border: 1px solid var(--line);
+  border-radius: .75rem;
+  background: var(--surface);
+}
+.installed-note-grid h3 { margin: 0 0 .55rem; font-size: 1.05rem; letter-spacing: -.02em; }
+.installed-note-grid p { margin: .55rem 0 0; color: var(--muted); }
+.installed-path-note {
+  padding-block-start: .7rem;
+  border-block-start: 1px solid var(--line);
+  font-size: .88rem;
+}
+.installed-scope-note {
+  max-width: 64rem;
+  margin: 1rem 0 0;
+  color: var(--muted);
+  font-size: .87rem;
+}
+html[dir="rtl"] .installed-panel-heading,
+html[dir="rtl"] .installed-entry-head,
+html[dir="rtl"] .installed-results-bar { text-align: start; }
+html[dir="rtl"] .installed-full-path { direction: ltr; text-align: left; }
+.installed-extra-grid {
+  display: grid;
+  gap: .75rem;
+  margin-block-start: 1rem;
+}
+.installed-detail {
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: .7rem;
+  background: var(--surface);
+}
+.installed-detail > summary {
+  display: flex;
+  align-items: center;
+  min-height: 48px;
+  padding: .7rem .9rem;
+  color: var(--ink);
+  font-weight: 700;
+  cursor: pointer;
+}
+.installed-detail[open] > summary {
+  border-block-end: 1px solid var(--line);
+}
+.installed-detail-body {
+  display: grid;
+  gap: .85rem;
+  padding: .9rem;
+}
+.installed-detail-body article {
+  min-width: 0;
+  padding-block-start: .25rem;
+}
+.installed-detail-body h3,
+.installed-detail-body p {
+  margin: 0 0 .45rem;
+  color: var(--muted);
+  font-size: .9rem;
+  font-weight: 500;
+  letter-spacing: 0;
+}
+.installed-example-path {
+  display: block;
+  max-width: 100%;
+  padding: .55rem .65rem;
+  border: 1px solid var(--line);
+  border-radius: .4rem;
+  background: var(--bg);
+  color: var(--ink);
+  text-align: left;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  font: .8rem/1.5 "Chivo Mono", ui-monospace, monospace;
+}
+.installed-path-list {
+  display: grid;
+  gap: .45rem;
+  margin: .45rem 0 0;
+  padding-inline-start: 1.25rem;
+}
+.installed-path-list li {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.installed-path-list li > span {
+  display: block;
+  margin-block-end: .2rem;
+  color: var(--muted);
+  font-size: .75rem;
+  font-weight: 700;
+}
+.installed-path-list .installed-example-path { display: block; }@media (max-width: 48rem) {
+  .installed-panel-heading { display: grid; }
+  .installed-state { width: 100%; }
+  .installed-verification-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .installed-note-grid { grid-template-columns: 1fr; }
+}
+@media (max-width: 34rem) {
+  .installed-main { padding-block-start: 2rem; }
+  .installed-hero { padding: 1.25rem; border-radius: .85rem; }
+  .installed-hero h1 { font-size: clamp(2.1rem, 10vw, 2.8rem); }
+  .installed-panel { padding: .85rem; }
+  .installed-controls { grid-template-columns: 1fr; }
+  .installed-search-field { grid-column: auto; }
+  .installed-entry-head { display: grid; }
+  .installed-badges { justify-content: flex-start; }
+  .installed-entry-meta { grid-template-columns: 1fr; gap: .65rem; }
+  .installed-results-bar { align-items: flex-start; flex-direction: column; gap: .25rem; }
+  .installed-verification-grid { grid-template-columns: 1fr; }
+  .installed-verification-hash { grid-column: auto; }
+  .installed-pagination button { flex: 1 1 100%; }
+}
+@media (forced-colors: active) {
+  .installed-hero,
+  .installed-panel,
+  .installed-entry,
+  .installed-verification-grid > div,
+  .installed-note-grid article,
+  .installed-state {
+    border: 1px solid CanvasText;
+    box-shadow: none;
+    background: Canvas;
+    color: CanvasText;
+  }
+  .installed-badge { border-color: CanvasText; color: CanvasText; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .installed-hero,
+  .installed-entry,
+  .installed-pagination button,
+  .installed-copy { scroll-behavior: auto; }
+}
+/* Modified by: OpenAI-Codex_Website02 */
+.site-header .mobile-nav-toggle { border-color: var(--control-edge); background: var(--surface); color: var(--ink); }
+.site-header .mobile-nav-glyph { color: var(--accent); }
+@media (max-width: 48rem) {
+  .mobile-nav-toggle[aria-expanded="false"] + .theme-picker { display: none; }
+}
+@media (forced-colors: active) {
+  .site-header .mobile-nav-toggle { border: 1px solid ButtonText; background: ButtonFace; color: ButtonText; }
+  .site-header .mobile-nav-glyph { color: currentColor; }
+}
+/* Modified by: OpenAI-Codex_Website01 */

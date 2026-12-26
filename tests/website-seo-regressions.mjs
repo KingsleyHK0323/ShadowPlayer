@@ -41,8 +41,8 @@ function stripMarkup(value) {
   return decodeHtml(value.replace(/<[^>]+>/g, " ")).replace(/\s+/g, " ").trim();
 }
 
-assert.equal(pages.length, 29, "The sitemap scope is the 29 tracked production content pages, excluding the ownership-verification HTML and custom 404.");
-assert.deepEqual(publicPages([...new Set([...trackedHtml, "404.html"])]), pages, "A tracked custom 404 remains outside the 29-page production sitemap set.");
+assert.equal(pages.length, 30, "The sitemap scope is the 30 tracked production content pages, excluding ownership-verification HTML and the custom 404.");
+assert.deepEqual(publicPages([...new Set([...trackedHtml, "404.html"])]), pages, "A tracked custom 404 remains outside the 30-page production sitemap set.");
 assert.ok(trackedHtml.includes("google7518537f8c97b72c.html"), "The ownership-verification file remains tracked and is excluded deliberately.");
 assert.ok(fs.existsSync(path.join(root, "BingSiteAuth.xml")), "The Bing ownership-verification file remains present.");
 assert.equal(read("google7518537f8c97b72c.html"), execFileSync("git", ["-C", root, "show", "HEAD:google7518537f8c97b72c.html"], { encoding: "utf8" }), "The Google verification file remains byte-for-byte unchanged.");
@@ -55,8 +55,9 @@ for (const file of pages) {
   const html = read(file);
   assert.match(html, /<body\b[^>]*\bdata-locale-flow\b/i, `${file} synchronizes language changes to its URL and internal links.`);
   if (file === "legal.html") assert.match(html, /<body\b(?=[^>]*\bid="top")(?=[^>]*\bdata-locale-flow\b)/i, "The legal-page top anchor remains available with locale synchronization.");
-  const title = decodeHtml(html.match(/<title>([\s\S]*?)<\/title>/i)?.[1] || "");
-  const description = decodeHtml(html.match(/<meta\s+name="description"\s+content="([^"]*)"/i)?.[1] || "");
+  const title = decodeHtml(html.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i)?.[1] || "");
+  const descriptionTag = html.match(/<meta\b(?=[^>]*\bname="description")[^>]*>/i)?.[0] || "";
+  const description = decodeHtml(tagAttribute(descriptionTag, "content") || "");
   titles.push(title);
   descriptions.push(description);
   assert.ok(title, `${file} has a static title for no-JavaScript crawlers.`);
@@ -129,7 +130,13 @@ const sitemap = read("sitemap.xml");
 const sitemapUrls = [...sitemap.matchAll(/<loc>([^<]+)<\/loc>/g)].map((match) => match[1]);
 assert.deepEqual(sitemapUrls, expectedUrls, "The sitemap contains each canonical production page exactly once.");
 assert.equal(new Set(sitemapUrls).size, pages.length);
-assert.equal((sitemap.match(/<lastmod>2026-12-13<\/lastmod>/g) || []).length, pages.length, "Every modified page uses the current dated lastmod value.");
+const sitemapEntries = [...sitemap.matchAll(/<url>\s*<loc>([^<]+)<\/loc>\s*<lastmod>([^<]+)<\/lastmod>\s*<\/url>/gi)];
+assert.equal(sitemapEntries.length, pages.length, "Every production page has one dated sitemap entry.");
+const sitemapDates = new Map(sitemapEntries.map((entry) => [entry[1], entry[2]]));
+for (const file of pages) {
+  const expectedLastmod = file === "installed-files.html" ? "2026-12-22" : "2026-12-13";
+  assert.equal(sitemapDates.get(canonicalFor(file)), expectedLastmod, file + " has its route-specific last-modified date.");
+}
 assert.doesNotMatch(sitemap, /google7518537f8c97b72c\.html|BingSiteAuth\.xml|404\.html|\?lang=/i, "Verification files, error pages, and locale duplicates stay out of the sitemap.");
 assert.match(sitemap, /<!-- Modified by: OpenAI-Codex -->/);
 
@@ -269,3 +276,5 @@ assert.equal(panel.hidden, true);
 assert.equal(toggleFocus, 1, "Escape restores focus to the Menu control.");
 
 console.log(`SEO and accessibility regressions passed for ${pages.length} production pages, ${locales.length} locales, 17 walkthroughs, sitemap, 404 handling, and localized metadata restoration.`);
+// Modified by: OpenAI-Codex_Website03Routes
+// Modified by: OpenAI-Codex_Website01

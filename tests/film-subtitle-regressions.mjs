@@ -11,7 +11,7 @@ const sitePath = "/ShadowPlayer/";
 const localeCodes = ["en", "zh-Hant", "zh-Hans", "ja", "ko", "fr", "de", "es", "pt-BR", "it", "ru", "pl", "tr", "ar", "hi", "id", "th", "vi"];
 const captionedFilmIds = ["01-tour", "02-website", "03-trailer", "04-tutorial"];
 const expectedRoutes = [
-  "index.html", "guide.html", "usage-guide.html", "architecture.html", "api-docs.html", "legal.html",
+  "index.html", "guide.html", "usage-guide.html", "architecture.html", "api-docs.html", "legal.html", "installed-files.html",
   "app-ui/index.html", "app-ui/monitor.html", "app-ui/teach.html", "app-ui/imitate.html",
   "app-ui/ai-assist.html", "app-ui/learning-data.html",
   "features/nav-observe.html", "features/scope-select.html", "features/scope-boundaries.html",
@@ -179,6 +179,26 @@ assert.equal(filmStrings.messages.en.captionLanguage, "Subtitle language");
 assert.equal(filmStrings.messages.en.downloadCaptions, "Download subtitles");
 assert.equal(filmStrings.messages.en.englishAudioCaptions, "English audio. Subtitles in 18 languages.");
 assert.equal(filmStrings.messages.en.captionsError, "Subtitles could not load. Try English or download a subtitle file.");
+const installedFilesHtml = await readText("installed-files.html");
+const installedFilesModule = await readText("assets/installed-files.mjs");
+const installedFilesStrings = await readJson("assets/installed-files-strings.json");
+assert.match(installedFilesHtml, /data-film-entry="02-website"/, "Installed-files page opens the website walkthrough");
+assert.match(installedFilesHtml, /assets\/installed-files\.css\?v=installed46-1/, "Installed-files page loads its scoped stylesheet");
+assert.match(installedFilesHtml, /assets\/installed-files\.mjs\?v=installed46-1/, "Installed-files page loads its scoped module");
+assert.match(installedFilesModule, /installed-files-strings\.json\?v=installed46-1/, "Installed-files module loads the coordinated locale catalog");
+assert.equal(installedFilesStrings.version, 1, "Installed-files copy uses the supported schema version");
+assert.deepEqual(Object.keys(installedFilesStrings.messages).sort(), [...localeCodes].sort(), "Installed-files copy has the exact 18 locales");
+const installedFilesKeys = Object.keys(installedFilesStrings.messages.en || {}).sort();
+assert.equal(installedFilesKeys.length, 65, "Installed-files copy keeps its 65-key English contract");
+for (const locale of localeCodes) {
+  const messages = installedFilesStrings.messages[locale];
+  assert.ok(messages && typeof messages === "object", locale + " installed-files copy exists");
+  assert.deepEqual(Object.keys(messages).sort(), installedFilesKeys, locale + " installed-files keys match English");
+  for (const key of installedFilesKeys) {
+    assert.equal(typeof messages[key], "string", locale + " has installed-files " + key);
+    assert.ok(messages[key].trim(), locale + " has non-empty installed-files " + key);
+  }
+}
 
 const records = manifest.videos;
 assert.ok(Array.isArray(records), "Manifest video list exists");
@@ -223,8 +243,8 @@ const routes = [...sitemap.matchAll(/<loc>([^<]+)<\/loc>/gi)].map((match) => {
   const relative = url.pathname.slice(sitePath.length);
   return !relative || relative.endsWith("/") ? relative + "index.html" : relative;
 });
-assert.deepEqual([...routes].sort(), [...expectedRoutes].sort(), "Sitemap covers the fixed 29 published pages");
-assert.equal(new Set(routes).size, 29, "Sitemap routes are unique");
+assert.deepEqual([...routes].sort(), [...expectedRoutes].sort(), "Sitemap covers the fixed 30 published pages");
+assert.equal(new Set(routes).size, 30, "Sitemap routes are unique");
 
 const localeSet = new Set(localeCodes);
 function assertSafeFilmLink(route, entry, expectedFilm) {
@@ -512,4 +532,6 @@ for (const value of ["tour", "full", "teaser", "trailer", "01-tour", "03-trailer
   assert.ok(playerModule.includes("\"" + value + "\""), "Legacy migration covers " + value);
 }
 
-console.log("Static film subtitle, provenance, safe-link, and migration contracts: four hash-verified English masters, 68 NOTE-signed translations, 72 VTTs, 29 routes.");
+console.log("Static film subtitle, provenance, safe-link, and migration contracts: four hash-verified English masters, 68 NOTE-signed translations, 72 VTTs, 30 routes.");
+// Modified by: OpenAI-Codex_Film30D15
+// Modified by: OpenAI-Codex_Website01

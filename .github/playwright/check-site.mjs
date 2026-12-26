@@ -1,8 +1,10 @@
 // OpenAI-Codex_NavD17
 // OpenAI-Codex_NavD18
+// OpenAI-Codex_CheckSite46c
 import { createHash } from "node:crypto";
 import { appendFile, readFile } from "node:fs/promises";
 import { chromium, firefox, webkit } from "playwright";
+import { checkInstalledFiles } from "./check-installed-files.mjs";
 
 const FIXED_BASE_URL = "https://kingsleyhk0323.github.io/ShadowPlayer/";
 const BASE_URL = new URL(FIXED_BASE_URL);
@@ -32,6 +34,7 @@ const EXPECTED_ROUTES = [
   "api-docs.html",
   "architecture.html",
   "guide.html",
+  "installed-files.html",
   "legal.html",
   "usage-guide.html",
   "app-ui/index.html",
@@ -69,7 +72,7 @@ const APP_ROUTES = [
 ];
 
 const FEATURE_ROUTES = EXPECTED_ROUTES.filter((route) => route.startsWith("features/"));
-const DOCUMENT_FILM_ROUTE = new Set(["api-docs.html", "architecture.html", "guide.html", "legal.html"]);
+const DOCUMENT_FILM_ROUTE = new Set(["api-docs.html", "architecture.html", "guide.html", "installed-files.html", "legal.html"]);
 const VIEWPORTS = [
   { name: "desktop", width: 1366, height: 768 },
   { name: "mobile", width: 390, height: 844 },
@@ -600,6 +603,43 @@ async function inspectAppNavigation(page, engine, route) {
     probe(engine, route, viewport, "app-menu-close", await panel.isHidden(), "Escape did not close the mobile menu and restore focus.");
   } catch (error) {
     recordFailure(engine, route, viewport, "app-menu-interaction", error.message);
+  }
+}
+
+async function inspectDocumentNavigation(page, engine, route) {
+  const viewport = "mobile";
+  const toggle = page.locator("[data-mobile-nav-toggle]");
+  try {
+    await toggle.waitFor({ state: "visible", timeout: 6_000 });
+  } catch (error) {
+    recordFailure(engine, route, viewport, "document-menu-toggle", "Mobile menu is not ready: " + error.message);
+    return;
+  }
+  const toggleCount = await toggle.count();
+  probe(engine, route, viewport, "document-menu-toggle", toggleCount === 1, "Expected one mobile document navigation toggle.");
+  if (toggleCount !== 1) return;
+  const controlId = await toggle.getAttribute("aria-controls");
+  const panel = controlId ? page.locator("#" + controlId) : null;
+  const panelCount = panel ? await panel.count() : 0;
+  probe(engine, route, viewport, "document-menu-panel", Boolean(controlId) && panelCount === 1, "The document menu must name one existing panel.");
+  if (!panel || panelCount !== 1) return;
+  try {
+    await toggle.click({ timeout: 4_000 });
+    await page.waitForFunction((id) => {
+      const button = document.querySelector("[data-mobile-nav-toggle]");
+      const menu = document.getElementById(id);
+      return button?.getAttribute("aria-expanded") === "true" && menu?.hidden === false;
+    }, controlId, { timeout: 3_000 });
+    probe(engine, route, viewport, "document-menu-open", await panel.isVisible(), "Mobile document navigation did not open.");
+    await page.keyboard.press("Escape");
+    await page.waitForFunction((id) => {
+      const button = document.querySelector("[data-mobile-nav-toggle]");
+      const menu = document.getElementById(id);
+      return button?.getAttribute("aria-expanded") === "false" && menu?.hidden === true && document.activeElement === button;
+    }, controlId, { timeout: 3_000 });
+    probe(engine, route, viewport, "document-menu-close", await panel.isHidden(), "Escape did not close the document menu and restore focus.");
+  } catch (error) {
+    recordFailure(engine, route, viewport, "document-menu-interaction", error.message);
   }
 }
 
@@ -1289,10 +1329,22 @@ async function checkPage(context, engine, viewport, route) {
   if (viewport.name === "mobile" && APP_ROUTES.includes(route)) {
     await inspectAppNavigation(page, engine, route);
   }
+  if (viewport.name === "mobile" && route === "installed-files.html") {
+    await inspectDocumentNavigation(page, engine, route);
+  }
+  if (engine === "Chromium" && viewport.name === "mobile" && route === "installed-files.html") {
+    try {
+      await checkInstalledFiles(page, { engine, viewport });
+      probe(engine, route, viewport.name, "installed-files-evidence", true, "Installed-files evidence interaction passed.", page.url());
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      probe(engine, route, viewport.name, "installed-files-evidence", false, `Installed-files evidence interaction failed: ${detail}`, page.url());
+    }
+  }
   if (viewport.name === "mobile" && FEATURE_ROUTES.includes(route)) {
     await replayFeatureGuide(page, engine, route);
   }
-  if (viewport.name === "mobile" && route === "app-ui/index.html") {
+  if (viewport.name === "mobile" && (route === "app-ui/index.html" || route === "installed-files.html")) {
     await switchLocaleAndReturn(page, engine, route);
   }
 
@@ -1307,7 +1359,7 @@ function markdownSummary(routeSource, expectedPages) {
       const probeStats = stats.probes[key] || { passed: 0, total: 0 };
       return `${probeStats.passed}/${probeStats.total}`;
     };
-    return `| ${name} ${stats.browserVersion} | ${stats.pageRuns}/${expectedPages * VIEWPORTS.length} | ${probeCell("http-200")} | ${probeCell("page-title")} | ${probeCell("visible-content")} | ${probeCell("horizontal-overflow")} | ${probeCell("hero-webm-frame")} | ${probeCell("hero-webm-abort-proof")} | ${stats.assetResponses}/${stats.assetFailures} | ${stats.pageErrors} | ${stats.consoleErrors} | ${probeCell("app-navigation")} | ${probeCell("guide-replay-complete")} | ${probeCell("locale-return-to-english")} | ${probeCell("film-strings-cache-version")} | ${probeCell("film-strings-http-200")} | ${probeCell("film-jump-control")} | ${probeCell("keyboard-film-jump-native-or-download-fallback")} | ${probeCell("film-jump-mp4-close")} | ${probeCell("film-jump-mp4-close-abort-proof")} | ${probeCell("film-entry-route-and-target")} | ${probeCell("legacy-tour-removed")} | ${probeCell("home-film-posters")} |`;
+    return `| ${name} ${stats.browserVersion} | ${stats.pageRuns}/${expectedPages * VIEWPORTS.length} | ${probeCell("http-200")} | ${probeCell("page-title")} | ${probeCell("visible-content")} | ${probeCell("horizontal-overflow")} | ${probeCell("installed-files-evidence")} | ${probeCell("hero-webm-frame")} | ${probeCell("hero-webm-abort-proof")} | ${stats.assetResponses}/${stats.assetFailures} | ${stats.pageErrors} | ${stats.consoleErrors} | ${probeCell("app-navigation")} | ${probeCell("guide-replay-complete")} | ${probeCell("locale-return-to-english")} | ${probeCell("film-strings-cache-version")} | ${probeCell("film-strings-http-200")} | ${probeCell("film-jump-control")} | ${probeCell("keyboard-film-jump-native-or-download-fallback")} | ${probeCell("film-jump-mp4-close")} | ${probeCell("film-jump-mp4-close-abort-proof")} | ${probeCell("film-entry-route-and-target")} | ${probeCell("legacy-tour-removed")} | ${probeCell("home-film-posters")} |`;
   });
 
   const lines = [
@@ -1317,8 +1369,8 @@ function markdownSummary(routeSource, expectedPages) {
     `Route source: ${routeSource}`,
     `Route count: ${expectedPages}; viewport sizes: 1366×768 and 390×844; engines: Chromium, Firefox, WebKit.`,
     "",
-    "| Engine | Page loads | HTTP 200 | Title | Visible content | No horizontal overflow | Hero WebM frame | Hero WebM abort proof | Assets checked/failed | Page errors | Console errors | App navigation | Guide replay | Locale round trip | Dictionary cache key | Dictionary HTTP | Film jump | Keyboard film or fallback | Film player close | Film MP4 close abort proof | Inner film entry | Legacy tour absent | Home film posters |",
-    "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    "| Engine | Page loads | HTTP 200 | Title | Visible content | No horizontal overflow | Installed files evidence | Hero WebM frame | Hero WebM abort proof | Assets checked/failed | Page errors | Console errors | App navigation | Guide replay | Locale round trip | Film strings cache version | Film strings HTTP 200 | Film jump | Keyboard film or fallback | Film player close | Film MP4 close abort proof | Inner film entry | Legacy tour absent | Home film posters |",
+    "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ...rows,
     "",
     `Result: ${failures.length === 0 ? "PASS" : `FAIL (${failures.length} issue(s))`}.`,
@@ -1355,8 +1407,8 @@ async function main() {
     return;
   }
 
-  if (routePlan.routes.length !== 29) {
-    recordFailure("setup", "./", "n/a", "route-count", `Expected 29 routes; received ${routePlan.routes.length}.`, BASE_URL.href);
+  if (routePlan.routes.length !== 30) {
+    recordFailure("setup", "./", "n/a", "route-count", `Expected 30 routes; received ${routePlan.routes.length}.`, BASE_URL.href);
     await writeSummary(routePlan.source, routePlan.routes.length);
     process.exitCode = 1;
     return;
@@ -1408,3 +1460,5 @@ async function main() {
 await main();
 
 // OpenAI-Codex_NavD19
+// Modified by: OpenAI-Codex_CheckSite46c
+// Modified by: OpenAI-Codex_Website01

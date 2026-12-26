@@ -11,7 +11,7 @@ import { localizedInternalHref } from "../assets/locale-navigation.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const read = (relative) => fs.readFileSync(path.join(root, relative), "utf8");
-const publicPages = ["index.html", "guide.html", "usage-guide.html", "architecture.html", "api-docs.html", "legal.html"];
+const publicPages = ["index.html", "guide.html", "usage-guide.html", "architecture.html", "api-docs.html", "installed-files.html", "legal.html"];
 const appScreens = ["index", "monitor", "teach", "imitate", "ai-assist", "learning-data"]
   .map((name) => `app-ui/${name}.html`);
 const guidePages = fs.readdirSync(path.join(root, "features"))
@@ -43,7 +43,7 @@ function assertNamedLinks(source, file) {
 
 assert.equal(appScreens.length, 6, "The six app-preview screens remain present.");
 assert.equal(guidePages.length, 17, "All 17 feature walkthrough pages remain present.");
-assert.equal(publicPages.length + appScreens.length + guidePages.length, 29, "All 29 public, app-preview, and feature-guide pages are included.");
+assert.equal(publicPages.length + appScreens.length + guidePages.length, 30, "All 30 public, app-preview, and feature-guide pages are included.");
 
 const appTargets = new Set(appScreens.map((file) => path.resolve(root, file)));
 const incomingGuides = new Set();
@@ -128,6 +128,25 @@ assert.match(appCss, /\.sidebar-group\s*\{[^}]*grid-template-columns:\s*repeat\(
 assert.match(appCss, /@media\s*\(max-width:\s*360px\)[\s\S]*?\.sidebar-group\s*\{\s*grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\)/);
 
 const localeCodes = ["en", "zh-Hant", "zh-Hans", "ja", "ko", "fr", "de", "es", "pt-BR", "it", "ru", "pl", "tr", "ar", "hi", "id", "th", "vi"];
+const installedPage = read("installed-files.html");
+assert.match(installedPage, /<body\b[^>]*\bdata-locale-flow\b/i, "The installed-files page participates in locale navigation.");
+assert.match(installedPage, /i18n-boot\.js/i, "The installed-files page loads the shared language picker.");
+assert.match(installedPage, /data-film-entry="02-website"/, "The installed-files page enters the website walkthrough.");
+assert.match(installedPage, /assets\/installed-files\.mjs\?v=installed46-1/, "The installed-files page loads its current data and copy module.");
+assert.match(installedPage, /data-mobile-nav-toggle/, "The installed-files page exposes the shared accessible mobile navigation toggle.");
+assert.match(installedPage, /mobile-nav\.mjs/i, "The installed-files page loads the shared mobile navigation behavior.");
+const installedStrings = JSON.parse(read("assets/installed-files-strings.json"));
+assert.equal(installedStrings.version, 1);
+assert.equal(installedStrings.modifiedBy, "OpenAI-Codex_Website03");
+assert.deepEqual(Object.keys(installedStrings.messages), localeCodes, "The installed-files dictionary follows the 18 locale order.");
+const installedKeys = Object.keys(installedStrings.messages.en);
+assert.equal(installedKeys.length, 65, "The installed-files dictionary has 65 source keys.");
+for (const code of localeCodes) {
+  assert.deepEqual(Object.keys(installedStrings.messages[code]), installedKeys, code + " preserves the installed-files key order.");
+  for (const match of installedPage.matchAll(/\bdata-installed-copy(?:-(?:aria|placeholder))?="([^"]+)"/g)) {
+    assert.equal(typeof installedStrings.messages[code][match[1]], "string", code + " translates " + match[1] + ".");
+  }
+}
 const catalogs = localeCodes.map((code) => JSON.parse(read(`assets/locales/${code}.json`)));
 const sourceKeys = Object.keys(catalogs[0].messages).sort();
 for (const catalog of catalogs) {
@@ -301,3 +320,5 @@ assert.ok(largestScript < 512 * 1024, `A local JavaScript resource exceeds the s
 console.log(`PASS: ${publicPages.length + appScreens.length + guidePages.length} pages (${appScreens.length} app screens, ${guidePages.length} guides), ${localeCodes.length} locales with ${sourceKeys.length} matching keys, locale-link and menu regressions, all checked local references; ${resources.size} unique local resources in the static graph (${assetBytes} bytes), largest script ${largestScript} bytes.`);
 
 // Modified by: OpenAI-Codex
+// Modified by: OpenAI-Codex_Website03Routes
+// Modified by: OpenAI-Codex_Website01

@@ -119,7 +119,13 @@ const routes = [...sitemap.matchAll(/<loc>([^<]+)<\/loc>/g)].map((match) => {
   const path = new URL(match[1]).pathname.replace(/^\/ShadowPlayer\//, "");
   return !path || path.endsWith("/") ? path + "index.html" : path;
 });
-assert.deepEqual([...routes].sort(), scenes.map((scene) => scene.path).sort());
+const legacyTourRoutes = scenes.map((scene) => scene.path);
+const expectedSitemapRoutes = [...legacyTourRoutes, "installed-files.html"];
+assert.equal(new Set(legacyTourRoutes).size, 29, "The existing film remains limited to 29 scene routes.");
+assert.equal(new Set(routes).size, 30, "The sitemap has 29 legacy scene routes plus one independent document route.");
+assert.deepEqual([...routes].sort(), expectedSitemapRoutes.sort(), "The sitemap is exactly the old 29 tour routes plus installed-files.html.");
+const installedFilesHtml = await read("installed-files.html");
+assert.match(installedFilesHtml, /data-film-entry="02-website"/, "The new document page enters the 02-website film.");
 const strings = await json("assets/tour-strings.json");
 const locales = Object.keys(strings.messages);
 assert.equal(locales.length, 18);
@@ -1226,7 +1232,7 @@ assert.ok(framingPlan(1, 2).includes(".home-open-monitor"));
 assert.ok(!framingPlan(1, 2).includes(".home-global-actions > a"));
 assert.match(source, /\"Accept as training label\"[\s\S]*\"Reject suggestion\"/);
 assert.ok(!source.includes('tr("Suggestion accepted as a synthetic training label.")'));
-console.log("Tour offline checks passed: 29 routes, 7 chapters, 18 locales, 87 cues, cinematic geometry, preloading and fake audio.");
+console.log("Tour offline checks passed: 29 legacy scenes + 1 independent document route (30 sitemap routes), 7 chapters, 18 locales, 87 cues, cinematic geometry, preloading and fake audio.");
 
 // Boundary navigation never rewinds the final page or moves before the first.
 assert.equal(tourMoveTarget(28, 1), null);
@@ -1338,3 +1344,5 @@ assert.equal(cinemaArtBand(filmAt(348000), 1100, 500), "");
 assert.match(css, /\.tour-stage:is\(\[data-cinema-art-reserved="bottom"\], \[data-document-art-reserved="bottom"\]\) \.tour-stage-toggle svg \{\s*visibility: hidden;/);
 assert.match(css, /\.tour-dialog \.tour-stage-toggle:focus-visible \{ outline-offset: -4px; \}/);
 assert.match(source, /stageToggle = control\(t\("Play replay"\), "play", \(\) => playing \? pause\(\) : play\(\)\)/);
+// Modified by: OpenAI-Codex_Website03Routes
+// Modified by: OpenAI-Codex_Website01

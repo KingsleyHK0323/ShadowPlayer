@@ -387,7 +387,7 @@ function check(condition, message) {
     assert.ok(strings[code][6].toLocaleLowerCase().includes(home[code].toLocaleLowerCase()), code + " preference label");
     assert.match(strings[code][7], /Google/, code + " separate fonts");
   }
-  for (const file of ["index.html", "guide.html", "usage-guide.html", "architecture.html", "api-docs.html", "legal.html"]) {
+  for (const file of ["index.html", "guide.html", "usage-guide.html", "architecture.html", "api-docs.html", "installed-files.html", "legal.html"]) {
     assert.match(read(file), /assets\/privacy\.js\?v=20261215-qa-2/);
   }
 }
@@ -434,3 +434,5 @@ function check(condition, message) {
 }
 
 console.log("Website issue regressions passed: " + assertions + " checks; model, locale, Help-route, and static safety coverage only.");
+// Modified by: OpenAI-Codex_Website03Routes
+// Modified by: OpenAI-Codex_Website01

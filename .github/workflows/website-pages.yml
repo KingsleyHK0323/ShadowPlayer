@@ -29,6 +29,7 @@ on:
       - .github/playwright/check-site.mjs
       - .github/playwright/check-films.mjs
       - .github/playwright/check-releases.mjs
+      - .github/playwright/check-installed-files.mjs
       - .github/playwright/package.json
       - tests/*.mjs
       - .github/workflows/website-pages.yml
@@ -58,6 +59,7 @@ on:
       - .github/playwright/check-site.mjs
       - .github/playwright/check-films.mjs
       - .github/playwright/check-releases.mjs
+      - .github/playwright/check-installed-files.mjs
       - .github/playwright/package.json
       - tests/*.mjs
       - .github/workflows/website-pages.yml

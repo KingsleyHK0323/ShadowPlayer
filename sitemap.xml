@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!-- Modified by: OpenAI-Codex -->
+<!-- Updated by: OpenAI-Codex_Website03Routes -->
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
   <url><loc>https://kingsleyhk0323.github.io/ShadowPlayer/api-docs.html</loc><lastmod>2026-12-13</lastmod></url>
   <url><loc>https://kingsleyhk0323.github.io/ShadowPlayer/app-ui/ai-assist.html</loc><lastmod>2026-12-13</lastmod></url>
@@ -28,6 +29,8 @@
   <url><loc>https://kingsleyhk0323.github.io/ShadowPlayer/features/scope-select.html</loc><lastmod>2026-12-13</lastmod></url>
   <url><loc>https://kingsleyhk0323.github.io/ShadowPlayer/guide.html</loc><lastmod>2026-12-13</lastmod></url>
   <url><loc>https://kingsleyhk0323.github.io/ShadowPlayer/</loc><lastmod>2026-12-13</lastmod></url>
+  <url><loc>https://kingsleyhk0323.github.io/ShadowPlayer/installed-files.html</loc><lastmod>2026-12-22</lastmod></url>
   <url><loc>https://kingsleyhk0323.github.io/ShadowPlayer/legal.html</loc><lastmod>2026-12-13</lastmod></url>
   <url><loc>https://kingsleyhk0323.github.io/ShadowPlayer/usage-guide.html</loc><lastmod>2026-12-13</lastmod></url>
 </urlset>
+<!-- Modified by: OpenAI-Codex_Website01 -->
