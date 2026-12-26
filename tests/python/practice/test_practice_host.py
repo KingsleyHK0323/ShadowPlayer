@@ -2,6 +2,7 @@
 
 OpenAI-Codex_beta_practice_host
 OpenAI-Codex_SourceCode02
+OpenAI-Codex_SourceCode03
 """
 
 from __future__ import annotations
@@ -221,7 +222,27 @@ class FakeWindowApi:
         )
 
 
-class PracticeHostTests(unittest.TestCase):
+class SyntheticPracticeEnvironment:
+    """Isolate the host environment without forwarding real display credentials."""
+
+    def setUp(self):
+        super().setUp()
+        host_os = practice_host.os
+        environment = SimpleNamespace(
+            path=host_os.path,
+            access=host_os.access,
+            X_OK=host_os.X_OK,
+            environ={
+                "DISPLAY": ":77",
+                "XAUTHORITY": str(Path(__file__).absolute().parent / "__synthetic_xauthority__"),
+                "SystemRoot": r"C:\Windows",
+            },
+        )
+        patcher = patch.object(practice_host, "os", environment)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+class PracticeHostTests(SyntheticPracticeEnvironment, unittest.TestCase):
     def make_host(self, *, group="training", index=0, response_factory=None,
                   clock=time.monotonic, api=None):
         process = MemoryPopen(response_factory=response_factory)
@@ -460,8 +481,8 @@ class PracticeHostTests(unittest.TestCase):
                     patch.object(practice_host.sys, "executable", str(host_executable)), \
                     patch.object(practice_host.os, "access", return_value=True):
                 command, child_cwd, launcher = PracticeHost._child_launch_target_details()
-            self.assertEqual(command, [str(child_executable), "--practice-child"])
-            self.assertEqual(child_cwd, str(bundle))
+            self.assertEqual(command, [str(bundle.resolve(strict=True) / child_executable.name), "--practice-child"])
+            self.assertEqual(child_cwd, str(bundle.resolve(strict=True)))
             self.assertIsNone(launcher)
 
     def test_frozen_launch_uses_only_fixed_sibling_child_executable(self):
@@ -1144,7 +1165,7 @@ class PracticeHostTests(unittest.TestCase):
         self.assertEqual(len(self.messages(process)), 1)
 
 
-class PracticeHostRunDeadlineIntegrationTests(unittest.TestCase):
+class PracticeHostRunDeadlineIntegrationTests(SyntheticPracticeEnvironment, unittest.TestCase):
     def make_run(self, *, real_clock, capture_first_frame=True):
         run_clock = FakeClock(100.0)
         host_clock = FakeClock(200.0)

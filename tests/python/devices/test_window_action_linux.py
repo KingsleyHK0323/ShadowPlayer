@@ -37,7 +37,7 @@ class FakeLinuxWindowApi:
     def __init__(self):
         self.app = _target(101, 100, title="ShadowPlayer")
         self.target = _target(300, 200)
-        self.foreground = self.app
+        self.foreground = self.identify(self.app.handle)
         self.focus_allowed = True
         self.uncovered = True
         self.posts = []
@@ -66,7 +66,7 @@ class FakeLinuxWindowApi:
         return True
 
     def send_direction_event(self, target, direction, pressed):
-        self.posts.append((target, direction, pressed))
+        self.posts.append((WindowIdentitySnapshot.from_selected_target(target), direction, pressed))
         return True
 
 
@@ -131,3 +131,4 @@ if __name__ == "__main__":
 
 # Signature: OpenAI-Codex_LinuxInputs
 # Signature: OpenAI-Codex_LinuxCore
+# Signature: OpenAI-Codex_SC01

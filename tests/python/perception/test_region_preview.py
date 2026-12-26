@@ -453,11 +453,13 @@ class LinuxRegionTests(unittest.TestCase):
         self.tk = FakeTk()
 
     def test_linux_capture_passes_only_the_exact_primary_local_rectangle(self):
+        self.api.region_image = FakeImage((20, 10))
         result = region_preview.capture(
             (5, 6, 25, 16), (100, 80), self.api,
             expected_geometry=self.api.geometry, dpi_window=7001,
         )
         self.assertIs(result, self.api.region_image)
+        self.assertEqual(result.size, (20, 10))
         self.assertEqual(self.api.region_calls, [(5, 6, 25, 16)])
         self.assertEqual(self.api.flush_calls, 0)
 
@@ -532,3 +534,4 @@ if __name__ == "__main__":
 # Layout: OpenAI-Codex_layout_architect
 # OpenAI-Codex_LinuxCapture
 # Signature: OpenAI-Codex_LinuxCore
+# Signature: OpenAI-Codex_SourceCode04

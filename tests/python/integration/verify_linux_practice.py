@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import secrets
+import subprocess
 import sys
 import time
 from unittest.mock import patch
@@ -64,6 +65,22 @@ def _bundle_arguments(arguments):
     return host
 
 
+def _stop_owned_host(host):
+    """Stop and reap only the child owned by this host."""
+    process = host._process
+    host.stop()
+    if process is None:
+        raise RuntimeError
+    try:
+        process.wait(timeout=5.0)
+    except subprocess.TimeoutExpired:
+        if process.poll() is None:
+            process.kill()
+        process.wait(timeout=2.0)
+        raise RuntimeError from None
+    if process.poll() is None:
+        raise RuntimeError
+
 def main(argv=None) -> int:
     if not sys.platform.startswith("linux") or not os.environ.get("DISPLAY"):
         print("SHADOWPLAYER_LINUX_PRACTICE_FAILED stage=display")
@@ -75,6 +92,7 @@ def main(argv=None) -> int:
         return 1
 
     host = None
+    stop_attempted = False
     before = None
     after = None
     stage = "imports"
@@ -124,10 +142,9 @@ def main(argv=None) -> int:
             raise RuntimeError
 
         stage = "stop"
-        process = host._process
-        host.stop()
-        process.wait(timeout=5.0)
-        if process.poll() is None or api.identify(handle) is not None:
+        stop_attempted = True
+        _stop_owned_host(host)
+        if api.identify(handle) is not None:
             raise RuntimeError
         print("SHADOWPLAYER_LINUX_PRACTICE_OK protocol=1 synthetic_frames=2 steps=1 stopped=1")
         return 0
@@ -145,8 +162,11 @@ def main(argv=None) -> int:
                 after.close()
             except Exception:
                 pass
-        if host is not None:
-            host.stop()
+        if host is not None and not stop_attempted:
+            try:
+                _stop_owned_host(host)
+            except Exception:
+                print("SHADOWPLAYER_LINUX_PRACTICE_FAILED stage=cleanup")
 
 
 if __name__ == "__main__":
@@ -155,3 +175,4 @@ if __name__ == "__main__":
 
 # OpenAI-Codex_LinuxPractice
 # Signature: OpenAI-Codex_LinuxCore
+# Signature: OpenAI-Codex_SourceCode03

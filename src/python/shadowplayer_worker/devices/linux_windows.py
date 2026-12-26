@@ -111,11 +111,15 @@ class LinuxWindows:
                 if details is None or details["size"] != size:
                     raise OSError("The selected X11 window changed")
                 image = client.capture_window(handle, size)
-                current = client.window_details(handle)
-                if current is None or current != details or image.size != size:
-                    image.close()
-                    raise OSError("The selected X11 window changed during capture")
-                return image
+                try:
+                    current = client.window_details(handle)
+                    if current is None or current != details or image.size != size:
+                        raise OSError("The selected X11 window changed during capture")
+                    result, image = image, None
+                    return result
+                finally:
+                    if image is not None:
+                        image.close()
         except Exception:
             raise OSError("The selected X11 window could not be captured") from None
 
@@ -133,7 +137,9 @@ class LinuxWindows:
                 handle = client.foreground_window_id()
                 if handle is None:
                     return None
-                details = client.window_details(handle)
+                # The foreground may be this application's own registered window.
+                # Selection and dispatch still use the stricter default identity lookup.
+                details = client.window_details(handle, allow_current=True)
                 return None if details is None else self._target(details)
         except Exception:
             return None
@@ -242,3 +248,4 @@ class LinuxWindows:
 
 # OpenAI-Codex_LinuxCapture
 # Signature: OpenAI-Codex_LinuxCore
+# Signature: OpenAI-Codex_SC01

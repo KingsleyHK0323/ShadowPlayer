@@ -193,6 +193,36 @@ class LinuxWindowsFacadeTests(unittest.TestCase):
         self.clients[0].details = dict(self.clients[0].details, geometry=changed_geometry)
         self.assertFalse(self.api.request_foreground(stale))
 
+    def test_foreground_can_identify_own_app_without_selecting_or_dispatching_to_it(self):
+        client = self.api._get_client()
+        own = dict(client.details, handle=44, pid=os.getpid(), thread=44, title="ShadowPlayer")
+        original_details = client.window_details
+        client.foreground = 44
+
+        def details(handle, *, allow_current=False):
+            if handle == 44:
+                return own if allow_current else None
+            return original_details(handle, allow_current=allow_current)
+
+        with patch.object(client, "window_details", side_effect=details):
+            foreground = self.api.foreground_target()
+            self.assertIsNotNone(foreground)
+            self.assertEqual(foreground.pid, os.getpid())
+            self.assertIsNone(self.api.identify(44))
+            self.assertFalse(self.api.send_direction_event(foreground, Direction.LEFT, True))
+        self.assertFalse(any(isinstance(call, tuple) and call[0] == "send_key_event"
+                             for call in client.calls))
+
+    def test_render_releases_pixels_on_failed_postcheck(self):
+        client = self.api._get_client()
+        for result in (None, dict(client.details, pid=9002), OSError("synthetic postcheck")):
+            with self.subTest(result=type(result).__name__):
+                client.image = FakeImage((120, 80))
+                with patch.object(client, "window_details", side_effect=[client.details, result]):
+                    with self.assertRaisesRegex(OSError, "could not be captured"):
+                        self.api.render(21, (120, 80))
+                self.assertEqual(client.image.closed, 1)
+
     def test_capture_canvas_requires_exact_xid_and_size_and_uses_shared_client(self):
         image = self.api.capture_canvas(88, (480, 300))
         self.assertIs(image, self.clients[0].canvas_result)
@@ -456,7 +486,7 @@ class LinuxX11IdentityTests(unittest.TestCase):
         x11, _display, client, _canvas, other = _x11_client()
         details = {"size": (700, 500), "depth": 24, "visual": 1}
         image = FakeImage((700, 500))
-        client.on_get_image = lambda: setattr(other, "x", 100)
+        client.on_get_image = lambda: (setattr(other, "x", 100), setattr(other, "y", 100))
         with patch.object(x11, "window_details", return_value=details), \
                 patch.object(x11, "_name_window_pixmap", return_value=None), \
                 patch.object(x11, "_decode_image", return_value=image):
@@ -499,7 +529,7 @@ class LinuxX11IdentityTests(unittest.TestCase):
             self.assertEqual(canvas.image_calls, 0)
 
             other.x, other.y = 750, 550
-            canvas.on_get_image = lambda: setattr(other, "x", 100)
+            canvas.on_get_image = lambda: (setattr(other, "x", 100), setattr(other, "y", 100))
             self.assertIsNone(x11.capture_canvas(12, (480, 300)))
         self.assertEqual(canvas.image_calls, 1)
         self.assertEqual(image.closed, 1)
@@ -581,3 +611,4 @@ if __name__ == "__main__":
 
 # OpenAI-Codex_LinuxCapture
 # Signature: OpenAI-Codex_LinuxCore
+# Signature: OpenAI-Codex_SC01

@@ -87,7 +87,7 @@ class DeviceClassificationTests(unittest.TestCase):
             touch, {7: SOURCE_TOUCHSCREEN}, active_stylus, 480, 300, xi,
         )
         self.assertEqual((event.source, event.x, event.y, event.phase),
-                         (SOURCE_TOUCHSCREEN, 24.5, 90.0, "down"))
+                         ("touch", 24.5, 90.0, "down"))
         self.assertTrue(event.contact)
         self.assertIsNone(_decode_xi2_pointer_event(
             SimpleNamespace(**{**touch.__dict__, "event_x": 480.0}),
@@ -108,9 +108,15 @@ class DeviceClassificationTests(unittest.TestCase):
         up = _decode_xi2_pointer_event(
             pen_up, {8: SOURCE_STYLUS}, active_stylus, 480, 300, xi,
         )
-        self.assertEqual((down.phase, down.contact), ("down", True))
-        self.assertEqual((up.phase, up.contact), ("up", False))
+        self.assertEqual((down.source, down.phase, down.contact), ("pen", "down", True))
+        self.assertEqual((up.source, up.phase, up.contact), ("pen", "up", False))
         self.assertEqual(active_stylus, set())
+        self.assertIsNone(_decode_xi2_pointer_event(
+            touch, {7: "touch"}, active_stylus, 480, 300, xi,
+        ))
+        self.assertIsNone(_decode_xi2_pointer_event(
+            pen_down, {8: SOURCE_TOUCHSCREEN}, active_stylus, 480, 300, xi,
+        ))
 
 
 class RegisteredCanvasTests(unittest.TestCase):
@@ -171,3 +177,4 @@ if __name__ == "__main__":
 
 # Signature: OpenAI-Codex_LinuxInputs
 # Signature: OpenAI-Codex_LinuxCore
+# Signature: OpenAI-Codex_SourceCode04

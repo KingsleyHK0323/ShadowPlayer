@@ -3034,13 +3034,22 @@ class ScopeTests(unittest.TestCase):
             self.assertEqual(load_app_preferences(path)["recent_projects"], [])
 
     def test_app_preferences_path_requires_a_local_absolute_profile(self):
+        # OpenAI-Codex_SourceCode02: Path follows the host's native path rules.
+        if sys.platform == "win32":
+            profile = r"C:\Users\Example\AppData\Local"
+        elif sys.platform == "linux":
+            profile = "/home/example/.config"
+            self.assertIsNone(app_preferences_path(r"C:\Users\Example\AppData\Local"))
+        else:
+            self.fail("Unsupported desktop platform")
         self.assertEqual(
-            app_preferences_path(r"C:\Users\Example\AppData\Local"),
-            Path(r"C:\Users\Example\AppData\Local") / "ShadowPlayer" / "app-preferences.json",
+            app_preferences_path(profile),
+            Path(profile) / "ShadowPlayer" / "app-preferences.json",
         )
         with patch.dict("os.environ", {"LOCALAPPDATA": ""}):
             self.assertIsNone(app_preferences_path(None))
         self.assertIsNone(app_preferences_path(r"\\server\share\profile"))
+        self.assertIsNone(app_preferences_path("relative/profile"))
 
     def test_six_page_routes_preserve_or_clear_the_selected_scope_safely(self):
         self.assertEqual(APP_PAGE_IDS, ("home", "monitor", "teach", "imitate", "ai_assist", "learning_data"))
@@ -3093,12 +3102,37 @@ class ScopeTests(unittest.TestCase):
         calls = [node for node in ast.walk(module) if isinstance(node, ast.Call)
                  and isinstance(node.func, ast.Name) and node.func.id == "create_embedded_play"]
         self.assertEqual(len(calls), 2)
+        expected = {
+            "teach_options": ("teach_scroll_content", "Teach"),
+            "imitate_options": ("imitate_game_host", "Imitation"),
+        }
+        for name, (host, mode) in expected.items():
+            options = next(
+                node.value for node in ast.walk(module)
+                if isinstance(node, ast.Assign)
+                and any(isinstance(target, ast.Name) and target.id == name
+                        for target in node.targets)
+            )
+            self.assertIsInstance(options, ast.Dict)
+            values = {key.value: value for key, value in zip(options.keys, options.values)
+                      if isinstance(key, ast.Constant)}
+            self.assertIsInstance(values["embedded_mode"], ast.Constant)
+            self.assertEqual(values["embedded_mode"].value, mode)
+            self.assertIsInstance(values["navigate_to_page"], ast.Name)
+            self.assertEqual(values["navigate_to_page"].id, "show_page")
+            matching = [
+                call for call in calls
+                if call.args and isinstance(call.args[0], ast.Name) and call.args[0].id == host
+                and any(keyword.arg is None and isinstance(keyword.value, ast.Name)
+                        and keyword.value.id == name for keyword in call.keywords)
+            ]
+            self.assertEqual(len(matching), 1)
         for call in calls:
             options = {keyword.arg: keyword.value for keyword in call.keywords}
             if "navigate_to_page" in options:
                 self.assertEqual(ast.unparse(options["navigate_to_page"]), "show_page")
             else:
-                self.assertEqual(ast.unparse(options[None]), "teach_options")
+                self.assertIn(ast.unparse(options[None]), expected)
         options = [node for node in ast.walk(module) if isinstance(node, ast.Dict)
                    and any(isinstance(key, ast.Constant) and key.value == "navigate_to_page"
                            for key in node.keys)]

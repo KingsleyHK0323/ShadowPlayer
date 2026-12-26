@@ -2,6 +2,7 @@
 
 Run with: python3.14 -B -I tests/python/practice/test_practice_target.py
 Only synthetic Pillow frames and in-memory protocol pipes are used.
+OpenAI-Codex_SourceCode03
 """
 
 from __future__ import annotations
@@ -534,7 +535,7 @@ class PracticeProtocolTests(unittest.TestCase):
                     patch.object(target.os, "access", return_value=True):
                 self.assertEqual(
                     target.practice_child_command(),
-                    (str(executable), "--practice-child"),
+                    (str(executable.parent.resolve(strict=True) / executable.name), "--practice-child"),
                 )
 
 

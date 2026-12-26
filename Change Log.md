@@ -1,5 +1,13 @@
 # Change Log
 
+## Unreleased — Linux capture and platform verification
+
+- Correct X11 touch and pen event source tags without expanding the selected-source allowlist.
+- Recognize the app window for foreground checks while keeping selection and input dispatch restricted. Release captured pixels when the window identity or size changes.
+- Correct the Linux region test fixture to match the requested crop. Cover foreground identity, capture post-checks and rejected input in the platform tests.
+- Isolate the Practice test environment and compare resolved executable paths on Windows and Linux. Update platform path and notice-before-preferences source checks.
+- These changes await hosted verification. Physical device acceptance remains outstanding. <!-- OpenAI-Codex_SourceCode04 -->
+
 ## Unreleased — Linux development and hosted Practice diagnostics
 
 - Document the Linux x86-64 packaging candidates and their X11/XWayland capability boundaries alongside the existing Windows Snapshot.

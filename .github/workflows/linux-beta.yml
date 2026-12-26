@@ -129,6 +129,7 @@ jobs:
           python -B packaging/linux/dependencies.py
 
       - name: Verify Ubuntu X11 and package tools
+        id: env_ready
         shell: bash
         run: |
           set -euo pipefail
@@ -149,6 +150,7 @@ jobs:
           python -B -m unittest discover -s tests/python -t . -v
 
       - name: Verify Linux capture integration under Xvfb
+        if: ${{ !cancelled() && steps.env_ready.outcome == 'success' }}
         timeout-minutes: 5
         shell: bash
         run: |
@@ -170,6 +172,7 @@ jobs:
             '
 
       - name: Verify Linux Practice integration under Xvfb
+        if: ${{ !cancelled() && steps.env_ready.outcome == 'success' }}
         timeout-minutes: 5
         shell: bash
         run: |
@@ -191,6 +194,7 @@ jobs:
             '
 
       - name: Verify Linux input integration under Xvfb
+        if: ${{ !cancelled() && steps.env_ready.outcome == 'success' }}
         timeout-minutes: 5
         shell: bash
         run: |
@@ -212,6 +216,7 @@ jobs:
             '
 
       - name: Verify Linux shell integration under Xvfb
+        if: ${{ !cancelled() && steps.env_ready.outcome == 'success' }}
         timeout-minutes: 5
         shell: bash
         run: |

@@ -1021,14 +1021,31 @@ class SourceImitationIntegrationTests(unittest.TestCase):
             and node.args[0].value is False
             for node in calls
         ))
+        # OpenAI-Codex_SourceCode02: Resolve the mode through the actual options.
         controller_call = next(
             node for node in calls
             if isinstance(node.func, ast.Name) and node.func.id == "create_embedded_play"
-            and any(isinstance(keyword.value, ast.Constant)
-                    and keyword.value.value == "Imitation" for keyword in node.keywords)
+            and node.args and isinstance(node.args[0], ast.Name)
+            and node.args[0].id == "imitate_game_host"
         )
         self.assertIsInstance(controller_call.args[0], ast.Name)
         self.assertEqual(controller_call.args[0].id, "imitate_game_host")
+        self.assertEqual([keyword.value.id for keyword in controller_call.keywords
+                          if keyword.arg is None and isinstance(keyword.value, ast.Name)],
+                         ["imitate_options"])
+        options = next(
+            node.value for node in main.body
+            if isinstance(node, ast.Assign)
+            and any(isinstance(target, ast.Name) and target.id == "imitate_options"
+                    for target in node.targets)
+        )
+        self.assertIsInstance(options, ast.Dict)
+        values = {key.value: value for key, value in zip(options.keys, options.values)
+                  if isinstance(key, ast.Constant)}
+        self.assertIsInstance(values["embedded_mode"], ast.Constant)
+        self.assertEqual(values["embedded_mode"].value, "Imitation")
+        self.assertIsInstance(values["navigate_to_page"], ast.Name)
+        self.assertEqual(values["navigate_to_page"].id, "show_page")
         game_canvas_call = next(
             node for node in calls
             if isinstance(node.func, ast.Attribute)

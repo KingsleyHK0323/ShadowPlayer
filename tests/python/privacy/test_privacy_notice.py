@@ -1153,19 +1153,54 @@ class AppWiringTests(unittest.TestCase):
                 self.assert_ai_consent_contract(altered)
 
     def test_notice_gate_precedes_windows_api_and_preference_loading(self):
-        source_path = Path(__file__).resolve().parents[3] / "src" / "python" / "shadowplayer_worker" / "app" / "scope_preview.py"
+        # OpenAI-Codex_SourceCode05
+        source_path = (Path(__file__).resolve().parents[3] / "src" / "python"
+                       / "shadowplayer_worker" / "app" / "scope_preview.py")
         module = ast.parse(source_path.read_text(encoding="utf-8"))
-        main = next(node for node in module.body if isinstance(node, ast.FunctionDef) and node.name == "main")
-        positions = {}
-        for node in ast.walk(main):
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-                positions.setdefault(node.func.id, node.lineno)
-        self.assertLess(positions["notice_acceptance_path"], positions["notice_is_current"])
-        self.assertLess(positions["notice_is_current"], positions["run_startup_notice"])
-        self.assertLess(positions["run_startup_notice"], positions["Windows"])
-        self.assertLess(positions["Windows"], positions["load_app_preferences"])
-        self.assertLess(positions["run_startup_notice"], positions["load_app_preferences"])
-        self.assertLess(positions["run_startup_notice"], positions["notice_acceptance_path"] + 100)
+        main = next(node for node in module.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        calls = [node for node in ast.walk(main) if isinstance(node, ast.Call)
+                 and isinstance(node.func, ast.Name)]
+        resolvers = sorted((node for node in calls if node.func.id == "_platform_local_storage_paths"),
+                           key=lambda node: node.lineno)
+        self.assertEqual(len(resolvers), 2)
+        first = {item.arg: item.value for item in resolvers[0].keywords}
+        second = {item.arg: item.value for item in resolvers[1].keywords}
+        self.assertIsInstance(first["notice_path_factory"], ast.Name)
+        self.assertEqual(first["notice_path_factory"].id, "notice_acceptance_path")
+        self.assertIsInstance(first["preferences_path_factory"], ast.Constant)
+        self.assertIsNone(first["preferences_path_factory"].value)
+        self.assertIsInstance(second["notice_path_factory"], ast.Constant)
+        self.assertIsNone(second["notice_path_factory"].value)
+        self.assertIsInstance(second["preferences_path_factory"], ast.Name)
+        self.assertEqual(second["preferences_path_factory"].id, "app_preferences_path")
+
+        gate = next(node for node in main.body if isinstance(node, ast.If)
+                    and ast.unparse(node.test) == "not notice_is_current(notice_path)")
+        notice_call = next(node for node in ast.walk(gate) if isinstance(node, ast.Call)
+                           and isinstance(node.func, ast.Name) and node.func.id == "run_startup_notice")
+        decline = next(node for node in gate.body if isinstance(node, ast.If)
+                       and ast.unparse(node.test) == "not accepted")
+        self.assertTrue(any(isinstance(node, ast.Return) and isinstance(node.value, ast.Constant)
+                            and node.value.value == 0 for node in decline.body))
+        runtime = next(node for node in calls if node.func.id == "_create_platform_runtime")
+        windows_factory = next(item.value for item in runtime.keywords if item.arg == "windows_factory")
+        self.assertIsInstance(windows_factory, ast.Name)
+        self.assertEqual(windows_factory.id, "Windows")
+        self.assertLess(resolvers[0].lineno, gate.lineno)
+        self.assertLess(gate.lineno, notice_call.lineno)
+        self.assertLess(notice_call.lineno, decline.lineno)
+        self.assertLess(decline.lineno, resolvers[1].lineno)
+        self.assertLess(resolvers[1].lineno, runtime.lineno)
+        for name in ("load_saved_display_language", "load_app_preferences"):
+            self.assertTrue(any(node.func.id == name for node in calls))
+            self.assertTrue(all(node.lineno > decline.lineno for node in calls if node.func.id == name))
+        factory = next(node for node in module.body if isinstance(node, ast.FunctionDef)
+                       and node.name == "_create_platform_runtime")
+        windows = next(node for node in factory.body if isinstance(node, ast.If)
+                       and ast.unparse(node.test) == "platform_name == 'win32'")
+        self.assertTrue(any(isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                            and node.func.id == "windows_factory" for node in ast.walk(windows)))
 
     def test_public_links_and_ai_capture_consents_remain_independent(self):
         self.assertEqual([url.rsplit("#", 1)[1] for _, url in notice.LEGAL_LINKS], [

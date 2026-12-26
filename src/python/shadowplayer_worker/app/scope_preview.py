@@ -281,7 +281,10 @@ def _platform_local_storage_paths(
         linux_config_base_factory=None, linux_state_directory_factory=None):
     """Resolve local config paths without creating directories or changing Windows paths."""
     if platform_name == "win32":
-        return notice_path_factory(), preferences_path_factory()
+        return (
+            notice_path_factory() if notice_path_factory is not None else None,
+            preferences_path_factory() if preferences_path_factory is not None else None,
+        )
     if platform_name != "linux":
         raise ValueError("Local storage requires a supported desktop platform")
     if not callable(linux_config_base_factory) or not callable(linux_state_directory_factory):
@@ -292,7 +295,10 @@ def _platform_local_storage_paths(
             or state_directory != config_base / "ShadowPlayer"):
         raise ValueError("The Linux local storage paths are inconsistent")
     config_value = os.fspath(config_base)
-    return notice_path_factory(config_value), preferences_path_factory(config_value)
+    return (
+        notice_path_factory(config_value) if notice_path_factory is not None else None,
+        preferences_path_factory(config_value) if preferences_path_factory is not None else None,
+    )
 
 
 def _ensure_platform_state_directory(
@@ -5328,14 +5334,14 @@ def main(argv=None, *, _dpi_context_active=False):
 
     language.select("en-US")
     initial_language_selection_serial = language.selection_serial()
-    notice_path, configured_preferences_file = _platform_local_storage_paths(
+    # Resolve only the notice before consent. OpenAI-Codex_SourceCode05
+    notice_path, _ = _platform_local_storage_paths(
         sys.platform,
         notice_path_factory=notice_acceptance_path,
-        preferences_path_factory=app_preferences_path,
+        preferences_path_factory=None,
         linux_config_base_factory=linux_config_base_factory,
         linux_state_directory_factory=linux_state_directory_factory,
     )
-    preferences_file = None if ui_test_screen2 else configured_preferences_file
     notice_storage_warning = False
     if not notice_is_current(notice_path):
         accepted, remember_notice = run_startup_notice(
@@ -5359,6 +5365,17 @@ def main(argv=None, *, _dpi_context_active=False):
             decision = complete_notice_decision(notice_path, True, remember_notice)
         if decision is not None:
             notice_storage_warning = remember_notice and not decision.persistence_succeeded
+
+    if ui_test_screen2:
+        preferences_file = None
+    else:
+        _, preferences_file = _platform_local_storage_paths(
+            sys.platform,
+            notice_path_factory=None,
+            preferences_path_factory=app_preferences_path,
+            linux_config_base_factory=linux_config_base_factory,
+            linux_state_directory_factory=linux_state_directory_factory,
+        )
 
     persisted_language = load_saved_display_language(preferences_file)
     _apply_saved_startup_language(

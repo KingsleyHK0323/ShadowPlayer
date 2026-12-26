@@ -160,24 +160,24 @@ def _decode_xi2_pointer_event(event, device_sources, active_stylus, width, heigh
             return None
         phase, contact = phase_state
         pointer_id = (source_id << 32) | (detail & 0xFFFFFFFF)
-        return PointerInput(source, pointer_id, x, y, contact, phase=phase)
+        return PointerInput("touch", pointer_id, x, y, contact, phase=phase)
 
     if source != SOURCE_STYLUS or detail != 1:
         return None
     pointer_id = source_id
     if event_type == xinput.XI_ButtonPress:
         active_stylus.add(pointer_id)
-        return PointerInput(source, pointer_id, x, y, True, phase="down")
+        return PointerInput("pen", pointer_id, x, y, True, phase="down")
     if event_type == xinput.XI_ButtonRelease:
         if pointer_id not in active_stylus:
             return None
         active_stylus.discard(pointer_id)
-        return PointerInput(source, pointer_id, x, y, False, phase="up")
+        return PointerInput("pen", pointer_id, x, y, False, phase="up")
     if event_type == xinput.XI_Motion and pointer_id in active_stylus:
-        return PointerInput(source, pointer_id, x, y, True, phase="update")
+        return PointerInput("pen", pointer_id, x, y, True, phase="update")
     if event_type == xinput.XI_Leave and pointer_id in active_stylus:
         active_stylus.discard(pointer_id)
-        return PointerInput(source, pointer_id, x, y, False, phase="leave")
+        return PointerInput("pen", pointer_id, x, y, False, phase="leave")
     return None
 
 
@@ -303,3 +303,4 @@ class _LinuxXI2CanvasStream:
 
 # Signature: OpenAI-Codex_LinuxInputs
 # Signature: OpenAI-Codex_LinuxCore
+# Signature: OpenAI-Codex_SourceCode04

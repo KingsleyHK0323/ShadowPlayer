@@ -192,66 +192,54 @@ class DisplayLanguagePreferenceTests(unittest.TestCase):
             self.assertEqual(scope_preview.load_saved_display_language(path), "zh-HK")
 
     def test_notice_decline_returns_before_preferences_path_or_file_read(self):
+        # OpenAI-Codex_SourceCode05
         source = Path(scope_preview.__file__).read_text(encoding="utf-8")
         module = ast.parse(source)
-        main = next(
-            node for node in module.body
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-            and node.name == "main"
-        )
-        decline = next(
-            node for node in ast.walk(main)
-            if isinstance(node, ast.If)
-            and isinstance(node.test, ast.UnaryOp)
-            and isinstance(node.test.op, ast.Not)
-            and isinstance(node.test.operand, ast.Name)
-            and node.test.operand.id == "accepted"
-        )
+        main = next(node for node in module.body
+                    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "main")
+        gate = next(node for node in main.body if isinstance(node, ast.If)
+                    and ast.unparse(node.test) == "not notice_is_current(notice_path)")
+        decline = next(node for node in gate.body if isinstance(node, ast.If)
+                       and ast.unparse(node.test) == "not accepted")
         declined_returns = [
-            node for node in ast.walk(decline)
-            if isinstance(node, ast.Return)
-            and isinstance(node.value, ast.Constant)
-            and node.value.value == 0
+            node for node in decline.body if isinstance(node, ast.Return)
+            and isinstance(node.value, ast.Constant) and node.value.value == 0
         ]
-        preference_calls = [
-            node for node in ast.walk(main)
-            if isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Name)
-            and node.func.id in {
-                "app_preferences_path", "load_saved_display_language",
-                "load_app_preferences", "Windows",
-            }
-        ]
-        default_reset = next(
-            node for node in ast.walk(main)
-            if isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr == "select"
-            and isinstance(node.func.value, ast.Name)
-            and node.func.value.id == "language"
-            and len(node.args) == 1
-            and isinstance(node.args[0], ast.Constant)
-            and node.args[0].value == "en-US"
-        )
-        serial_read = next(
-            node for node in ast.walk(main)
-            if isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr == "selection_serial"
-            and isinstance(node.func.value, ast.Name)
-            and node.func.value.id == "language"
-        )
         self.assertEqual(len(declined_returns), 1)
-        self.assertTrue({
-            "app_preferences_path", "load_saved_display_language",
-            "load_app_preferences", "Windows",
-        }.issubset({node.func.id for node in preference_calls}))
+        calls = [node for node in ast.walk(main) if isinstance(node, ast.Call)
+                 and isinstance(node.func, ast.Name)]
+        resolvers = sorted((node for node in calls if node.func.id == "_platform_local_storage_paths"),
+                           key=lambda node: node.lineno)
+        self.assertEqual(len(resolvers), 2)
+        first = {item.arg: item.value for item in resolvers[0].keywords}
+        second = {item.arg: item.value for item in resolvers[1].keywords}
+        self.assertIsInstance(first["preferences_path_factory"], ast.Constant)
+        self.assertIsNone(first["preferences_path_factory"].value)
+        self.assertIsInstance(second["notice_path_factory"], ast.Constant)
+        self.assertIsNone(second["notice_path_factory"].value)
+        self.assertIsInstance(second["preferences_path_factory"], ast.Name)
+        self.assertEqual(second["preferences_path_factory"].id, "app_preferences_path")
+        default_reset = next(node for node in ast.walk(main) if isinstance(node, ast.Call)
+                             and isinstance(node.func, ast.Attribute) and node.func.attr == "select"
+                             and isinstance(node.func.value, ast.Name) and node.func.value.id == "language"
+                             and len(node.args) == 1 and isinstance(node.args[0], ast.Constant)
+                             and node.args[0].value == "en-US")
+        serial_read = next(node for node in ast.walk(main) if isinstance(node, ast.Call)
+                           and isinstance(node.func, ast.Attribute) and node.func.attr == "selection_serial"
+                           and isinstance(node.func.value, ast.Name) and node.func.value.id == "language")
         self.assertLess(default_reset.lineno, serial_read.lineno)
-        self.assertLess(serial_read.lineno, declined_returns[0].lineno)
-        self.assertTrue(all(
-            declined_returns[0].lineno < node.lineno
-            for node in preference_calls
-        ))
+        self.assertLess(serial_read.lineno, resolvers[0].lineno)
+        self.assertLess(resolvers[0].lineno, gate.lineno)
+        self.assertLess(declined_returns[0].lineno, resolvers[1].lineno)
+        for name in ("app_preferences_path", "Windows"):
+            references = [node for node in ast.walk(main) if isinstance(node, ast.Name)
+                          and isinstance(node.ctx, ast.Load) and node.id == name]
+            self.assertTrue(references)
+            self.assertTrue(all(node.lineno > declined_returns[0].lineno for node in references))
+        for name in ("load_saved_display_language", "load_app_preferences", "_create_platform_runtime"):
+            matching = [node for node in calls if node.func.id == name]
+            self.assertTrue(matching)
+            self.assertTrue(all(node.lineno > declined_returns[0].lineno for node in matching))
 
     def test_fixed_choice_bindings_preserve_selection_logic_and_handlers(self):
         source = Path(scope_preview.__file__).read_text(encoding="utf-8")

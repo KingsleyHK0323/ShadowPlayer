@@ -41,6 +41,8 @@ PROTOCOL_VERSION = 1
 SESSION_ID = "0123456789abcdef0123456789abcdef"
 MAX_CAPTURE_BYTES = 4096
 MAX_PROTOCOL_LINE_BYTES = 512
+# Must match practice_target.MIN_STEP_INTERVAL_SECONDS for the standalone verifier.
+PRACTICE_MIN_STEP_INTERVAL_SECONDS = 0.250
 _SHA_PATTERN = re.compile(r"[0-9a-f]{40}\Z")
 
 
@@ -660,7 +662,7 @@ def _check_practice_child(binary: Path, *, environment: dict[str, str],
         )
         _require(title == PRACTICE_WINDOW_TITLE, code)
 
-        time.sleep(0.1)
+        time.sleep(PRACTICE_MIN_STEP_INTERVAL_SECONDS)
         _write_protocol(process, {
             "v": PROTOCOL_VERSION,
             "session": SESSION_ID,
@@ -753,3 +755,4 @@ if __name__ == "__main__":
 
 
 # OpenAI-Codex_linux_launch_qa
+# Signature: OpenAI-Codex_SourceCode03
