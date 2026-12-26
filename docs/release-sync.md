@@ -1,52 +1,42 @@
 # Release metadata and Pages synchronization
 
-This document describes the proposed public release-data contract and GitHub Pages handoff. It does not claim that the synchronization workflow is integrated, that a release has been published, or that any verification has passed. Snapshot v1.0.1 remains distinct from a formal release.
+`Source_Code` owns the release-data generators, public Markdown, and repository release notes. `Website` owns the static site and its Release library at [`#releases`](https://kingsleyhk0323.github.io/ShadowPlayer/#releases). Both Pages workflows build a verified artifact using the two checkouts. They publish only the generated output.
 
-## Responsibilities and current status
+Snapshot v1.0.1 remains a published Windows snapshot. Snapshot Version 1.0.2 is planned and unreleased. Version 1.0.1 Public Beta remains reserved and has no download.
 
-- The `Source_Code` default branch owns the reviewed synchronization tools and workflow definitions. It is the source for release metadata, notes, deployment revisions, the Windows verification-suite summary, and the source SBOM.
-- The `Website` branch owns the static site presentation. Its release library is the `#releases` section of the home page and reads generated public data. It must not infer a release, successful validation, or installer verification from missing data.
-- The current `source-pages.yml` workflow is the earlier Website-only path. It runs on pushes to `Source_Code` and manual dispatch, checks out `Website`, and uploads that branch as the Pages artifact. The reviewed baseline has no `.github/sync/` tools or `sync-readme.yml`. Integrate and review the combined data pipeline and readme-sync workflow before treating this contract as active automation.
+## Pages workflows and commit provenance
 
-## Public output contract
-
-All generated files are UTF-8. JSON data files use LF line endings. Unknown or unavailable results remain unavailable; they are never represented as a successful result or a zero count.
-
-| Public path | Contract |
+| Workflow | Trigger and inputs |
 | --- | --- |
-| `data/latest-release.json` | Flat schema-version 1 release record with `modifiedBy`, `available`, `tag`, `version`, `channel`, `url`, `publishedAt`, `assets`, and `verified`. `version` is a numeric `x.y.z` string or `null`. `channel` is `snapshot`, `release`, `legacy`, or `unknown`. When no version is available, `url` points to `https://github.com/KingsleyHK0323/ShadowPlayer/releases`. Each asset has `name`, `url`, `sha256`, `size`, and `kind`. `sha256` is lowercase 64-character hexadecimal or `null`; `size` is a positive integer; `kind` is `setup`, `msi`, or `checksums`. `verified` may be `true` only after both installer assets and the checksum manifest have been completely checked. |
-| `version.json` | The same flat release record plus `downloadUrl` and `sha256`. |
-| `data/releases.json` | `{schemaVersion: 1, modifiedBy, releases: [...]}`. Each item uses the release-record fields above. |
-| `data/changes.json` | `{schemaVersion: 1, modifiedBy, releases: [...]}`. Each release contains `tag`, `url`, `publishedAt`, `summary`, and `commits`, with each commit containing `sha` and `category`. |
-| `data/deployment.json` | `{schemaVersion: 1, modifiedBy, sourceCommit, websiteCommit, documents}`. `documents` lists public Markdown paths only. |
-| `data/tests.json` | `{schemaVersion: 1, modifiedBy, available, runUrl, commit, conclusion, completedAt, passed, skipped, failed, durationSeconds}`. This describes the latest completed Windows verification Python suite, not overall CI. The `passed`, `skipped`, and `failed` counts may be `null` when no valid result is available; do not replace missing results with zero. |
-| `releases.atom` | Atom feed generated from the validated public release records. |
-| `docs/sbom.cdx.json` | CycloneDX SBOM for `Source_Code` only. It is not evidence of the installed EXE or MSI contents. |
+| [Publish Pages from trusted source and site](https://github.com/KingsleyHK0323/ShadowPlayer/blob/Source_Code/.github/workflows/source-pages.yml) | `Source_Code` pushes that touch documentation, sync tooling or its listed dependency inputs, published GitHub Release events, manual dispatch on `Source_Code`, and allowlisted completions of **Windows beta candidate** or **Sync release notes**. It checks out the current `Source_Code` and `Website` heads. The latest matching Website push or manual run must have succeeded for that exact Website commit. The gate also verifies the workflow identity and required package and deployment jobs in the same attempt. Both heads are rechecked before artifact upload and again before deployment. |
+| [Website checks and deployment](https://github.com/KingsleyHK0323/ShadowPlayer/blob/Website/.github/workflows/website-pages.yml) | Eligible pushes to `Website`, pull requests targeting `Website`, and manual dispatch on `Website`. Pull requests run validation only. Publication requires the successful site validation and a trusted, publishable push or manual run on the official `Website` branch. The publish job combines the immutable Website event commit with the current `Source_Code` head and rechecks both heads before artifact upload. It checks the release preview before upload. A separate browser check can inspect the deployed site on a qualifying manual run or a push marked `[browser-check]`. |
 
-Release metadata is public GitHub data. Checksum verification describes the listed installer assets only. It does not establish installation success, human acceptance, real-game behavior, live AI behavior, or hardware compatibility.
+The workflows check out `Source_Code` with full history and disable checkout credential persistence. They run the trusted [`.github/sync` tools and unit tests](https://github.com/KingsleyHK0323/ShadowPlayer/tree/Source_Code/.github/sync) on GitHub-hosted Ubuntu. `pages_output.py` selects public Website files and tracked English Markdown from `Source_Code/docs/`, then writes to a fresh directory under `RUNNER_TEMP`. `release_data.py`, `release_notes.py`, `metrics.py`, and `sbom.py` add the generated data. `verify_output.py` verifies the combined output before upload. Deployment uses the shared Pages concurrency group and the verified artifact. Review the failed gate if either branch moves during packaging.
 
-## Proposed hosted pipeline
+`data/deployment.json` records two full commit SHAs for each artifact. `sourceCommit` identifies the exact source and documentation checkout used to generate the output. `websiteCommit` identifies the exact site checkout. The Release library displays both. The release tag identifies a published release, and `data/tests.json` carries the separate commit identity of the Windows run it describes.
 
-The data pipeline uses standard GitHub-hosted Ubuntu runners within the free allowance available to this public repository. Check out the `Source_Code` default branch with full history (`fetch-depth: 0`) and `persist-credentials: false`. Check out the `Website` branch into a separate directory with credentials persistence disabled. Set `SRC`, `SITE`, and `OUT` to those checkout paths and a new, unique, not-yet-existing directory under `RUNNER_TEMP`.
+## Public release data
 
-Run these steps in order with Python 3 and the standard library only:
+| Path | Contract |
+| --- | --- |
+| `data/latest-release.json` | Schema-version 1 release record with availability, tag, numeric version where known, channel, release URL, publication time, assets, and verification status. When no public release is available, the record links to the GitHub Releases index. |
+| `version.json` | The same record with `downloadUrl` and `sha256`. Both identify the approved setup EXE only for a verified `snapshot` or `release` record. Both are `null` otherwise. This file is public download metadata. |
+| `data/releases.json`, `data/changes.json`, `releases.atom` | Public release history, available comparisons between existing release tags, and an Atom feed. A missing tag comparison is recorded as unavailable. |
+| `data/deployment.json` | Source and Website commit SHAs plus the public Markdown paths included in the artifact. |
+| `data/tests.json` | The newest eligible completed Windows candidate run and the counts attributable to its hosted Python-suite step. The record can link to the run with counts still `null` if its logs cannot prove them. The conclusion is the run conclusion. |
+| `docs/sbom.cdx.json` | The CycloneDX source SBOM at `sourceCommit`. It records Windows build lock hashes, Linux x86-64 wheel declarations and hashes, and .NET project and dependency evidence. Wheel hash evidence retains its platform and source. |
 
-1. `python3 -B -m unittest discover -s "$SRC/.github/sync" -p 'test_*.py' -v`
-2. `python3 -B "$SRC/.github/sync/pages_output.py" --site "$SITE" --source "$SRC" --out "$OUT"`
-3. `python3 -B "$SRC/.github/sync/release_data.py" --out "$OUT"`
-4. `python3 -B "$SRC/.github/sync/release_notes.py" --source "$SRC" --out "$OUT"`
-5. `python3 -B "$SRC/.github/sync/metrics.py" --out "$OUT"`
-6. `python3 -B "$SRC/.github/sync/sbom.py" --source "$SRC" --out "$OUT"`
-7. `python3 -B "$SRC/.github/sync/verify_output.py" --out "$OUT" --source "$SRC" --site "$SITE"`
+The release generator checks that GitHub's latest public release agrees with its entry in the public release list. Drafts and GitHub prereleases are excluded. The current download contract covers the allowlisted Windows setup EXE, MSI, and `SHA256SUMS.txt`. The manifest must list exactly the two expected installer filenames. The generator checks the manifest bytes against its reported size and GitHub SHA-256 digest. For `verified: true`, GitHub must report SHA-256 digests for all three assets, and both installer digests must match the manifest. Contradictory metadata fails validation. The generator downloads the checksum manifest and relies on GitHub's installer digests. The website requires agreement between the verified release record and `version.json` before offering direct downloads. When that evidence is missing or inconsistent, the GitHub release link remains the fallback for a valid release record. This contract does not expose Linux packages.
 
-Only the release-data and metrics steps receive the built-in `GH_TOKEN`. The release-data request reads GitHub Releases. Metrics requires only `actions: read` and `contents: read`. Do not use an external PAT. Upload only `OUT` with the Pages artifact action; never upload a checkout, test fixture, or source tree as the site artifact. Keep Actions pinned to reviewed full commit SHAs, grant minimum permissions, and retain the serialization groups `shadowplayer-pages-workflow` and `shadowplayer-github-pages`. Do not run privileged code from untrusted pull requests, add a schedule, or add another trigger repository.
+Release hashes establish integrity evidence for the listed assets. Hosted logs describe the recorded run, platform, and test scope. The SBOM describes source declarations and imports. Installation on other systems, installed file inventories, hardware compatibility, and product acceptance require separate evidence.
 
-The proposed `sync-readme.yml` uses the same standard GitHub-hosted Ubuntu runner class within the free allowance and runs only for a published release or manual `workflow_dispatch`. It validates the document SHA and changes only the `RELEASE-START` to `RELEASE-END` regions in `README.md` and `Change Log.md`, using `[skip ci]`. Manual notes remain outside those regions. It does not create pull requests, change Discussions or boards, notify Notion, or edit an existing GitHub Release. A synchronized release record is not installation evidence.
+## README and Change Log synchronization
 
-## Manual recovery
+[Sync release notes](https://github.com/KingsleyHK0323/ShadowPlayer/blob/Source_Code/.github/workflows/sync-readme.yml) accepts a published GitHub Release event or a manual dispatch on the official `Source_Code` branch. It tests the sync tools, reads validated release data, and updates only the region between `<!-- RELEASE-START -->` and `<!-- RELEASE-END -->` in each of `README.md` and `Change Log.md`. The generator requires one complete marker pair per document and preserves manual text outside that pair. An unchanged result requires no commit.
 
-After the workflow integration is reviewed, open the repository's **Actions** page, select the release synchronization workflow on the `Source_Code` default branch, and choose **Run workflow**. For an automatic or manual run failure, inspect the first failed stage in Actions logs. Do not publish partial output, invent missing counts, change verification flags manually, or rewrite a release record outside the validated generators. Correct the source or Website input in its responsible branch and rerun through the approved workflow.
+The workflow checks the source base SHA and branch protection before committing and rechecks the branch before pushing. If a push is allowed, it uses a normal documentation commit with `[skip ci]` and verifies that the commit reached `Source_Code`. If branch protection is enabled or cannot be verified, the branch moves, or a push is denied or unconfirmed, the workflow uploads an exact review patch with its base SHA and reports that manual review is required. An authorized maintainer can review the patch through the repository's normal pull request process. The workflow also uploads `release-draft.md` as a separate artifact when generation succeeds. Both artifacts are retained for three days. The draft is for manual review only.
 
-If branch protection prevents the approved workflow from applying its narrowly scoped marker update, stop automation and hand a reviewable patch to an authorized maintainer for manual application. Do not bypass branch protection or force-push. No automatic pull request or external notification is part of this flow.
+Release publication, tag changes, automatic pull requests, Discussions, Projects, Notion, and external notifications are outside the synchronization automation. A published-release event is an input to the documented workflow. Manual synchronization is unverified for this revision.
 
 <!-- OpenAI-Codex_SourceCode01 -->
+<!-- OpenAI-Codex_GitHubREPOManager02 -->

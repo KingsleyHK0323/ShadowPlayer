@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Generate bounded release notes from validated, local release metadata."""
 
+# Modified by: OpenAI-Codex_GitHubREPOManager01
+
 from __future__ import annotations
 
 import argparse
@@ -374,6 +376,21 @@ def build_change_records(
     return records
 
 
+def _snapshot_display_title(release: Dict[str, Any]) -> Optional[str]:
+    version = release["version"]
+    if (
+        release["channel"] != "snapshot"
+        or release["verified"] is not True
+        or not isinstance(version, str)
+        or re.fullmatch(r"(?:0|[1-9][0-9]{0,2})\.(?:0|[1-9][0-9]{0,2})\.(?:0|[1-9][0-9]{0,3})", version) is None
+        or release["tag"] != "Snapshot-v" + version
+    ):
+        return None
+    if release["tag"] == "Snapshot-v1.0.2":
+        return "Snapshot Version 1.0.2"
+    return "Snapshot v" + version
+
+
 def render_readme_section(latest: Dict[str, Any]) -> str:
     lines = ["### Latest release"]
     if not latest["available"]:
@@ -382,7 +399,7 @@ def render_readme_section(latest: Dict[str, Any]) -> str:
             "", "Release metadata does not establish product acceptance readiness.",
         ))
         return "\n".join(lines)
-    display = latest["version"] or latest["tag"]
+    display = _snapshot_display_title(latest) or latest["version"] or latest["tag"]
     lines.extend(("", "- Release: [" + display + "](" + latest["url"] + ")"))
     if latest["version"] is not None:
         lines.append("- Version: " + latest["version"])
@@ -421,6 +438,7 @@ def render_changelog_section(
             title = release["tag"]
         elif release["version"] is not None:
             title = "v" + release["version"]
+        title = _snapshot_display_title(release) or title
         date = _parse_published_at(change["publishedAt"], "publishedAt")
         suffix = " — " + date.date().isoformat() if date is not None else ""
         lines.extend(("", "### [" + title + "](" + change["url"] + ")" + suffix))

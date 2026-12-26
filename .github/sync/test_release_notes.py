@@ -1,6 +1,7 @@
 """Offline static-contract tests for release-note generation.
 
 Author: OpenAI-Codex_release_notes45
+Modified by: OpenAI-Codex_GitHubREPOManager01
 """
 
 import json
@@ -19,6 +20,7 @@ from release_notes import (
     load_release_inputs,
     make_changes_payload,
     prepare_document_updates,
+    render_changelog_section,
     render_readme_section,
     replace_generated_region,
     validate_release,
@@ -195,6 +197,64 @@ class ReleaseDataTests(unittest.TestCase):
         rendered = render_readme_section(snapshot)
         self.assertIn("Snapshot builds are not formal acceptance releases.", rendered)
         self.assertIn("does not mark product acceptance as complete", rendered)
+
+    def test_verified_snapshot_titles_match_in_readme_and_changelog(self):
+        for version, title in (
+            ("1.0.1", "Snapshot v1.0.1"),
+            ("1.0.2", "Snapshot Version 1.0.2"),
+            ("2.3.4", "Snapshot v2.3.4"),
+        ):
+            with self.subTest(version=version):
+                snapshot = release(tag="Snapshot-v" + version, channel="snapshot")
+                snapshot["version"] = version
+                records = build_change_records([snapshot], FakeGit([]))
+                readme = render_readme_section(snapshot)
+                changelog = render_changelog_section(records, {snapshot["tag"]: snapshot})
+                link = f"[{title}]({snapshot['url']})"
+                self.assertIn(f"- Release: {link}", readme.splitlines())
+                self.assertIn(f"### {link} — 2026-12-21", changelog.splitlines())
+                for document in (readme, changelog):
+                    self.assertIn("Snapshot builds are not formal acceptance releases.", document)
+
+    def test_snapshot_title_requires_verified_matching_canonical_metadata(self):
+        for tag, version, verified in (
+            ("Snapshot-v1.0.2", "1.0.2", False),
+            ("Snapshot-v1.0.3", "1.0.2", True),
+            ("snapshot-v1.0.2", "1.0.2", True),
+            ("Snapshot-v01.0.2", "01.0.2", True),
+            ("Snapshot-v1000.0.2", "1000.0.2", True),
+        ):
+            with self.subTest(tag=tag, version=version, verified=verified):
+                snapshot = release(tag=tag, channel="snapshot", verified=verified)
+                snapshot["version"] = version
+                records = build_change_records([snapshot], FakeGit([]))
+                readme = render_readme_section(snapshot)
+                changelog = render_changelog_section(records, {tag: snapshot})
+                self.assertIn(f"- Release: [{version}]({snapshot['url']})", readme.splitlines())
+                self.assertIn(f"### [v{version}]({snapshot['url']}) — 2026-12-21", changelog.splitlines())
+                self.assertNotIn("[Snapshot ", readme)
+                self.assertNotIn("[Snapshot ", changelog)
+
+    def test_other_channels_and_unavailable_notes_keep_existing_titles(self):
+        for tag, version, channel, readme_title, changelog_title in (
+            ("v1.0.0", "1.0.0", "release", "1.0.0", "v1.0.0"),
+            ("latest", "0.0.1", "legacy", "0.0.1", "v0.0.1"),
+            ("preview", None, "unknown", "preview", "preview"),
+            ("Snapshot-v1.0.2", "1.0.2", "release", "1.0.2", "v1.0.2"),
+        ):
+            with self.subTest(tag=tag, channel=channel):
+                record = release(tag=tag, channel=channel)
+                record["version"] = version
+                if version is None:
+                    record["url"] = RELEASES_URL
+                records = build_change_records([record], FakeGit([]))
+                readme = render_readme_section(record)
+                changelog = render_changelog_section(records, {tag: record})
+                self.assertIn(f"- Release: [{readme_title}]({record['url']})", readme.splitlines())
+                self.assertIn(f"### [{changelog_title}]({record['url']}) — 2026-12-21", changelog.splitlines())
+
+        self.assertIn("No release is currently listed", render_readme_section({"available": False}))
+        self.assertIn("No published releases are listed", render_changelog_section([], {}))
 
     def test_changes_payload_has_frozen_top_level_contract(self):
         payload = make_changes_payload([])

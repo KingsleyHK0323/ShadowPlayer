@@ -1,5 +1,7 @@
 """Offline mock tests for the ShadowPlayer release metadata contract."""
 
+# Modified by: OpenAI-Codex_GitHubREPOManager01
+
 from __future__ import annotations
 
 import hashlib
@@ -221,6 +223,74 @@ class ReleaseDataTests(unittest.TestCase):
     def test_historical_tag_title_is_exactly_allowlisted(self) -> None:
         with self.assertRaisesRegex(release_data.ReleaseDataError, "title"):
             release_data._identity("v1.0.0", "ShadowPlayer 1.0.0 Public Beta")
+
+    def test_snapshot_102_accepts_both_exact_titles_with_one_atom_display_title(self) -> None:
+        tag = "Snapshot-v1.0.2"
+        record, sums = _release(tag, 102)
+        historical, historical_sums = _release("Snapshot-v1.0.1", 101)
+        checksums = {tag: sums, "Snapshot-v1.0.1": historical_sums}
+        outputs_by_title = []
+        for title in ("Snapshot Version 1.0.2", "Snapshot v1.0.2"):
+            with self.subTest(title=title):
+                listed = {**record, "name": title}
+                outputs = _build(200, listed, [listed, historical], checksums)
+                outputs_by_title.append(outputs)
+                latest = json.loads(outputs["data/latest-release.json"])
+                version = json.loads(outputs["version.json"])
+                self.assertEqual((latest["tag"], latest["version"], latest["channel"]), (tag, "1.0.2", "snapshot"))
+                self.assertTrue(latest["verified"])
+                self.assertEqual(
+                    [asset["name"] for asset in latest["assets"]],
+                    ["ShadowPlayer_1.0.2_x64-setup.exe", "ShadowPlayer_1.0.2_x64_en-US.msi", "SHA256SUMS.txt"],
+                )
+                self.assertEqual(version["downloadUrl"], release_data._asset_url(tag, "ShadowPlayer_1.0.2_x64-setup.exe"))
+                self.assertEqual(version["sha256"], _checksum("a"))
+                atom = outputs["releases.atom"]
+                self.assertIn(b"<title>Snapshot Version 1.0.2</title>", atom)
+                self.assertIn(b"<title>Snapshot v1.0.1</title>", atom)
+                self.assertNotIn(b"<title>Snapshot v1.0.2</title>", atom)
+        self.assertEqual(outputs_by_title[0], outputs_by_title[1])
+
+    def test_snapshot_102_title_exception_is_exact_and_does_not_cross_tags(self) -> None:
+        rejected = (
+            ("Snapshot-v1.0.2", "snapshot Version 1.0.2"),
+            ("Snapshot-v1.0.2", "Snapshot version 1.0.2"),
+            ("Snapshot-v1.0.2", "Snapshot Versoin 1.0.2"),
+            ("Snapshot-v1.0.2", "Snapshot Version 1.0.2 "),
+            ("Snapshot-v1.0.2", "Snapshot Version 1.0.3"),
+            ("Snapshot-v1.0.2", "ShadowPlayer 1.0.2"),
+            ("Snapshot-v1.0.1", "Snapshot Version 1.0.1"),
+            ("Snapshot-v1.0.3", "Snapshot Version 1.0.3"),
+            ("Snapshot-v1.0.3", "Snapshot Version 1.0.2"),
+            ("v1.0.2", "Snapshot Version 1.0.2"),
+        )
+        for tag, title in rejected:
+            with self.subTest(tag=tag, title=title):
+                with self.assertRaisesRegex(release_data.ReleaseDataError, "title"):
+                    release_data._identity(tag, title)
+        unknown = release_data._identity("snapshot-v1.0.2", "Snapshot Version 1.0.2")
+        self.assertEqual(unknown, {"version": None, "channel": "unknown", "setup": None, "msi": None})
+
+    def test_snapshot_102_new_title_preserves_publication_and_metadata_checks(self) -> None:
+        tag = "Snapshot-v1.0.2"
+        old_title_record, sums = _release(tag, 102)
+        new_title_record = {**old_title_record, "name": "Snapshot Version 1.0.2"}
+        with self.assertRaisesRegex(release_data.ReleaseDataError, "metadata differs"):
+            _build(200, new_title_record, [old_title_record], {tag: sums})
+
+        for flag in ("draft", "prerelease"):
+            with self.subTest(flag=flag):
+                unpublished = {**new_title_record, flag: True}
+                with self.assertRaisesRegex(release_data.ReleaseDataError, "public stable"):
+                    _build(200, unpublished, [unpublished], {tag: sums})
+
+        wrong_page = {**new_title_record, "html_url": "https://example.invalid/releases/tag/Snapshot-v1.0.2"}
+        with self.assertRaisesRegex(release_data.ReleaseDataError, "page URL"):
+            _build(200, wrong_page, [wrong_page], {tag: sums})
+
+        tampered_sums = sums.replace(_checksum("a").encode("ascii"), _checksum("c").encode("ascii"))
+        with self.assertRaisesRegex(release_data.ReleaseDataError, "digest does not match"):
+            _build(200, new_title_record, [new_title_record], {tag: tampered_sums})
 
     def test_future_version_tags_use_fixed_assets_and_versioned_atom_titles(self) -> None:
         record, sums = _release("v2.3.4", 234)

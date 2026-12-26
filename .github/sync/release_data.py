@@ -1,5 +1,7 @@
 """Build bounded, verified release metadata for the ShadowPlayer Pages site."""
 
+# Modified by: OpenAI-Codex_GitHubREPOManager01
+
 from __future__ import annotations
 
 import argparse
@@ -31,6 +33,8 @@ CHECKSUM_MAX_BYTES = 64 * 1024
 HTTP_TIMEOUT_SECONDS = 12
 API_PATH_LATEST = "/releases/latest"
 API_PATH_LIST = "/releases?per_page=100"
+SNAPSHOT_102_TAG = "Snapshot-v1.0.2"
+SNAPSHOT_102_DISPLAY_TITLE = "Snapshot Version 1.0.2"
 
 IDENTITIES = {
     "Snapshot-v1.0.1": ("Snapshot v1.0.1", "1.0.1", "snapshot", "ShadowPlayer_1.0.1_x64-setup.exe", "ShadowPlayer_1.0.1_x64_en-US.msi"),
@@ -84,7 +88,10 @@ def _identity(tag: str, title: object) -> dict[str, str | None]:
     version = f"{major}.{minor}.{patch}"
     channel = "snapshot" if snapshot else "release"
     expected_title = f"Snapshot v{version}" if snapshot else f"ShadowPlayer {version}"
-    if title != expected_title:
+    accepted_title = title == expected_title or (
+        tag == SNAPSHOT_102_TAG and title == SNAPSHOT_102_DISPLAY_TITLE
+    )
+    if not accepted_title:
         raise ReleaseDataError(f"The allowlisted release title does not match tag {tag}.")
     return {
         "version": version,
@@ -359,15 +366,19 @@ def _atom_bytes(releases: list[dict[str, object]]) -> bytes:
     for record in releases:
         channel = record["channel"]
         version = record["version"]
+        tag = _tag(record["tag"])
         if channel == "snapshot" and isinstance(version, str):
-            title = f"Snapshot v{version}"
+            title = (
+                SNAPSHOT_102_DISPLAY_TITLE
+                if tag == SNAPSHOT_102_TAG and version == "1.0.2"
+                else f"Snapshot v{version}"
+            )
         elif channel == "release" and isinstance(version, str):
             title = f"ShadowPlayer {version}"
         elif channel == "legacy":
             title = "Legacy Windows release"
         else:
             title = "Unverified release entry"
-        tag = _tag(record["tag"])
         entry_url = f"{REPOSITORY_URL}/releases/tag/{quote(tag, safe='')}"
         url = escape(entry_url, {'"': "&quot;"})
         published = escape(str(record["publishedAt"]))
