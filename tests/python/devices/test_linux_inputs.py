@@ -3,16 +3,20 @@
 from __future__ import annotations
 
 from collections import deque
+from contextlib import contextmanager
+import stat
+import struct
 import sys
 import time
 import unittest
 from pathlib import Path
 from threading import Event, get_ident
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
 
-from shadowplayer_worker.devices import input_devices
+from shadowplayer_worker.devices import input_devices, linux_inputs
 from shadowplayer_worker.devices.linux_inputs import (
     LinuxCanvasPointerBridge,
     LinuxJoystickBackend,
@@ -49,6 +53,43 @@ class FakeJoystickApi:
         ))
         self.devices[slot] = device
         return device
+
+
+@contextmanager
+def synthetic_native_joystick(axis_codes):
+    events = deque()
+
+    def ioctl(fd, request, buffer, mutate):
+        if fd != 31 or mutate is not True:
+            raise AssertionError("Unexpected synthetic joystick ioctl")
+        if request == linux_inputs._JSIOCGAXES:
+            buffer[0] = len(axis_codes)
+        elif request == linux_inputs._JSIOCGBUTTONS:
+            buffer[0] = 2
+        elif request == linux_inputs._JSIOCGAXMAP:
+            buffer[:len(axis_codes)] = axis_codes
+        else:
+            raise AssertionError("Unknown synthetic joystick ioctl")
+
+    def queue_events(*records):
+        events.append(b"".join(struct.pack("@IhBB", 0, *record) for record in records))
+
+    fake_os = SimpleNamespace(
+        O_RDONLY=0, O_NONBLOCK=1, O_CLOEXEC=2, O_NOFOLLOW=4,
+        open=Mock(return_value=31), close=Mock(),
+        fstat=Mock(return_value=SimpleNamespace(st_mode=stat.S_IFCHR)),
+        read=Mock(side_effect=lambda _fd, _size: events.popleft()),
+    )
+    fake_select = SimpleNamespace(
+        select=lambda readers, _writers, _errors, _timeout: (readers if events else [], [], []),
+    )
+    with (
+        patch.object(linux_inputs, "sys", SimpleNamespace(platform="linux")),
+        patch.object(linux_inputs, "os", fake_os),
+        patch.object(linux_inputs, "select", fake_select),
+        patch.dict(sys.modules, {"fcntl": SimpleNamespace(ioctl=ioctl)}),
+    ):
+        yield fake_os, queue_events
 
 
 class FakePointerStream:
@@ -104,7 +145,7 @@ class LinuxJoystickBackendTests(unittest.TestCase):
         self.assertEqual(api.opened, [])
 
     def test_axis_event_number_mapping_preserves_axis_and_hat_positions(self):
-        axis_numbers, hat_axes = _map_linux_axis_codes(bytes((0x07, 0x00, 0x10, 0x11)))
+        axis_numbers, hat_axes = _map_linux_axis_codes(bytes((0xFF, 0x00, 0x10, 0x11)))
         self.assertEqual(axis_numbers, {1: 0})
         self.assertEqual(hat_axes, {0x10: 2, 0x11: 3})
 
@@ -125,6 +166,118 @@ class LinuxJoystickBackendTests(unittest.TestCase):
         self.assertEqual(device._hat_x, -1)
         self.assertTrue(device._pov_available())
         self.assertEqual(device._current_pov(), 27000)
+
+
+    def test_special_axes_use_free_slots_in_fixed_priority_and_ignore_duplicate_codes(self):
+        ordered = (0x06, 0x07, 0x08, 0x09, 0x0A)
+        for codes in (ordered, tuple(reversed(ordered))):
+            with self.subTest(codes=codes):
+                mapped, hats = _map_linux_axis_codes(codes)
+                self.assertEqual({codes[number]: slot for number, slot in mapped.items()},
+                                 {code: slot for slot, code in enumerate(ordered)})
+                self.assertEqual(hats, {})
+        for code in ordered:
+            with self.subTest(single_axis=code):
+                self.assertEqual(_map_linux_axis_codes((0xFF, code)), ({1: 0}, {}))
+        mapped, hats = _map_linux_axis_codes((0x07, 0x00, 0x10, 0x11, 0x00, 0x07, 0xFF))
+        self.assertEqual(mapped, {0: 1, 1: 0})
+        self.assertEqual(hats, {0x10: 2, 0x11: 3})
+
+    def test_native_rudder_and_x_keep_conflicting_sources_distinct_and_clear_on_focus_loss(self):
+        axis = _JS_EVENT_AXIS
+        initial_axis = axis | linux_inputs._JS_EVENT_INIT
+        button = linux_inputs._JS_EVENT_BUTTON
+        with synthetic_native_joystick(bytes((0x07, 0x00, 0x10, 0x11, 0xFF))) as (fake_os, queue):
+            backend = LinuxJoystickBackend()
+            session = input_devices.InputDeviceSession(joystick_backend=backend)
+            session.configure(("Game controller", "Rudder pedals"), {
+                source: input_devices.JoystickBinding(
+                    source, slot=2, axis=axis_name, left_button=None, right_button=None,
+                    use_pov=False,
+                )
+                for source, axis_name in (("Game controller", "X"), ("Rudder pedals", "Y"))
+            })
+            try:
+                queue((-32768, initial_axis, 0), (32767, initial_axis, 1),
+                      (-32768, initial_axis, 2), (32767, initial_axis, 4),
+                      (1, button | linux_inputs._JS_EVENT_INIT, 0))
+                self.assertEqual(session.poll(focused=True), 0.0)
+                fake_os.open.assert_called_once_with("/dev/input/js2", 7)
+                self.assertEqual(dict(session.last_control_values),
+                                 {"Game controller": 1.0, "Rudder pedals": -1.0})
+                self.assertTrue(session.last_joystick_conflict)
+                initial = backend.poll((2,), enabled=True, focused=True)[0][2]
+                self.assertEqual(initial.axis_available, (True, True, False, False, False, False))
+                self.assertFalse(initial.pov_available)
+                self.assertEqual(initial.buttons, 1)
+                self.assertEqual(initial.observed_buttons, frozenset((0,)))
+
+                queue((0, axis, 0), (0, axis, 1), (0, axis, 3), (0, button, 0))
+                self.assertEqual(session.poll(focused=True), 0.0)
+                self.assertEqual(dict(session.last_control_values),
+                                 {"Game controller": 0.0, "Rudder pedals": 0.0})
+                self.assertFalse(session.last_joystick_conflict)
+                centered = backend.poll((2,), enabled=True, focused=True)[0][2]
+                self.assertTrue(centered.pov_available)
+                self.assertEqual(centered.pov, 27000)
+                self.assertEqual(centered.buttons, 0)
+
+                queue((32767, axis, 0))
+                self.assertEqual(session.poll(focused=True), 1.0)
+                self.assertEqual(dict(session.last_control_values),
+                                 {"Game controller": 0.0, "Rudder pedals": 1.0})
+                self.assertIsNone(session.poll(focused=False))
+                self.assertFalse(session.active)
+                self.assertEqual(session.last_control_values, ())
+                self.assertEqual(session.last_control_sources, frozenset())
+                self.assertFalse(session.last_joystick_conflict)
+                fake_os.close.assert_called_once_with(31)
+            finally:
+                session.stop()
+
+    def test_native_pedal_uses_default_x_with_unipolar_calibration(self):
+        source = "Accelerator pedal"
+        axis = _JS_EVENT_AXIS
+        with synthetic_native_joystick(bytes((0xFF, 0x09))) as (_fake_os, queue):
+            session = input_devices.InputDeviceSession(joystick_backend=LinuxJoystickBackend())
+            session.configure((source,))
+            try:
+                session.poll(focused=True)
+                self.assertEqual(session.last_control_values, ())
+                self.assertEqual(session.unavailable_sources, frozenset((source,)))
+
+                queue((-32768, axis | linux_inputs._JS_EVENT_INIT, 1))
+                self.assertEqual(session.poll(focused=True), 0.0)
+                self.assertEqual(session.last_control_values, ((source, 0.0),))
+                self.assertEqual(session.unavailable_sources, frozenset())
+
+                queue((0, axis, 1))
+                expected = ((32767 / 65535) - 0.08) / (1 - 0.08)
+                self.assertAlmostEqual(session.poll(focused=True), expected)
+                queue((32767, axis, 1))
+                self.assertEqual(session.poll(focused=True), 1.0)
+                self.assertEqual(session.last_control_values, ((source, 1.0),))
+            finally:
+                session.stop()
+
+    def test_six_axis_limit_preserves_generic_axes_and_drops_unmapped_events(self):
+        axis = _JS_EVENT_AXIS
+        codes = bytes((0x0A, 0x07, 0x05, 0x04, 0x03, 0x02, 0x01, 0x00, 0x00, 0x06))
+        with synthetic_native_joystick(codes) as (_fake_os, queue):
+            backend = LinuxJoystickBackend()
+            try:
+                queue((32767, axis, 0), (32767, axis, 1), (32767, axis, 8), (32767, axis, 9))
+                readings, statuses = backend.poll((0,), enabled=True, focused=True)
+                self.assertEqual(statuses, {0: "connected (six-axis limit; extra axes unavailable)"})
+                self.assertEqual(readings[0].axis_available, (False,) * 6)
+                self.assertEqual(readings[0].axes, (32767,) * 6)
+
+                queue((-32768, axis, 7), (32767, axis, 8), (32767, axis, 2))
+                readings, _statuses = backend.poll((0,), enabled=True, focused=True)
+                self.assertEqual(readings[0].axis_available, (True, False, False, False, False, True))
+                self.assertEqual(readings[0].axes, (0, 32767, 32767, 32767, 32767, 65535))
+            finally:
+                backend.close()
 
 
 class LinuxCanvasPointerBridgeTests(unittest.TestCase):
@@ -290,3 +443,4 @@ if __name__ == "__main__":
 # Signature: OpenAI-Codex_LinuxInputs
 # Signature: OpenAI-Codex_LinuxCore
 # Signature: OpenAI-Codex_SourceCode03
+# Signature: OpenAI-Codex_SourceCode05

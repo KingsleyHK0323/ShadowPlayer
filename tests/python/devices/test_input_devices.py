@@ -12,7 +12,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from zipfile import ZipFile, ZipInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
@@ -514,6 +514,35 @@ class InputDeviceTests(unittest.TestCase):
         self.assertIsNone(session.poll(focused=False))
         self.assertTrue(slot_device.closed)
         self.assertEqual(session.status, dict.fromkeys(sources, "stopped"))
+
+    def test_linux_axis_limit_distinguishes_available_and_unmapped_sources(self):
+        limit = "six-axis limit; extra axes unavailable"
+        reading = devices.JoystickReading(
+            (65535, 32767, 32767, 32767, 32767, 32767), 0,
+            axis_available=(True, False, False, False, False, False),
+            observed_buttons=frozenset((1,)), pov_available=False,
+        )
+        backend = Mock(slot_label="Linux joystick slot")
+        backend.poll.return_value = {2: reading}, {2: f"connected ({limit})"}
+        session = devices.InputDeviceSession(joystick_backend=backend)
+        controller, wheel, rudder = "Game controller", "Steering wheel", "Rudder pedals"
+        session.configure((controller, wheel, rudder), {
+            controller: devices.JoystickBinding(controller, slot=2, axis="X",
+                                                left_button=None, right_button=None, use_pov=False),
+            wheel: devices.JoystickBinding(wheel, slot=2, axis="Y",
+                                           left_button=None, right_button=None, use_pov=False),
+            rudder: devices.JoystickBinding(rudder, slot=2, axis="Z",
+                                            left_button=None, right_button=1, use_pov=False),
+        })
+
+        self.assertEqual(session.poll(focused=True), 1.0)
+        self.assertEqual(session.unavailable_sources, frozenset((wheel,)))
+        self.assertEqual(dict(session.last_control_values), {controller: 1.0, rudder: 0.0})
+        self.assertEqual(session.status, {
+            controller: f"connected ({limit}) · Linux joystick slot 2",
+            wheel: f"unavailable (no controls mapped; {limit}) · Linux joystick slot 2",
+            rudder: f"connected (selected axis unavailable; {limit}) · Linux joystick slot 2",
+        })
 
     def test_mouse_and_touchpad_use_one_canvas_pointer_status(self):
         shared = devices.SOURCE_SHARED_POINTER

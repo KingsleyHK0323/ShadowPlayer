@@ -6,17 +6,19 @@ from pathlib import Path
 import sys
 import unittest
 from urllib.error import HTTPError, URLError
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
 
+from shadowplayer_worker.app import display_language
 from shadowplayer_worker.providers.ai_assist import (
     HISTORICAL_REVIEW_PURPOSE, MAX_RESPONSE_BYTES, MAX_TIMEOUT_SECONDS,
     HistoricalReviewFailure, HistoricalReviewFailureCode, MultimodalClient,
     ProviderConfig, historical_review_failure_message, provider_defaults,
 )
 from shadowplayer_worker.providers.ollama_local import (
-    LocalModelIdentity, OllamaLocalError, OllamaLocalErrorCode,
+    LocalModelIdentity, OllamaLocalClient, OllamaLocalDiagnosticReason,
+    OllamaLocalError, OllamaLocalErrorCode,
 )
 from shadowplayer_worker.app.scope_preview import (
     HISTORICAL_REVIEW_WAIT_LIMIT_SECONDS, historical_request_wait_remaining,
@@ -283,6 +285,112 @@ class HistoricalLocalFailureTests(unittest.TestCase):
             self.assertNotIn(self.endpoint, message)
             self.assertNotIn(self.model, message)
 
+    def test_show_failure_keeps_the_specific_local_diagnostic_without_authorizing_chat(self):
+        # OpenAI-Codex_SourceCode02
+        private_detail = "synthetic-private-metadata-detail"
+        tags = json.dumps({"models": [{
+            "name": self.model, "model": self.model,
+            "digest": self.identity.digest, "size": self.identity.size,
+        }]}).encode("utf-8")
+        rejected = Mock(status=503, reason=private_detail)
+        cases = (
+            (OSError(private_detail), HistoricalReviewFailureCode.PRE_SEND_METADATA_CONNECTION_FAILED,
+             "The local connection failed during model verification. No chat request was sent."),
+            (rejected, HistoricalReviewFailureCode.PRE_SEND_METADATA_HTTP_REJECTED,
+             "The local endpoint returned a non-success HTTP status during model verification. "
+             "No chat request was sent."),
+        )
+        for show_outcome, expected_code, expected_message in cases:
+            with self.subTest(code=expected_code):
+                tags_response = Mock(status=200)
+                tags_response.getheader.return_value = "application/json"
+                tags_response.read.return_value = tags
+                connection = Mock()
+                connection.getresponse.side_effect = [tags_response, show_outcome]
+                authorize = Mock(return_value=True)
+                chat = Mock()
+                with patch("shadowplayer_worker.providers.ollama_local.http.client.HTTPConnection",
+                           return_value=connection):
+                    result, _client, _verifier = self._inspect(
+                        chat, verifier=OllamaLocalClient(), authorize=authorize,
+                    )
+                self.assertIsInstance(result, HistoricalReviewFailure)
+                self.assertIs(result.code, expected_code)
+                self.assertEqual(str(result), expected_message)
+                self.assertEqual(historical_review_failure_message(result.code.value), expected_message)
+                self.assertEqual(
+                    [call.args[:2] for call in connection.request.call_args_list],
+                    [("GET", "/api/tags"), ("POST", "/api/show")],
+                )
+                self.assertEqual(connection.close.call_count, 2)
+                self.assertIsNone(result.__cause__)
+                self.assertTrue(result.__suppress_context__)
+                authorize.assert_not_called()
+                chat.assert_not_called()
+                dialog_message = expected_message + " No data was changed."
+                for locale in display_language.LANGUAGE_NAMES:
+                    rendered = display_language.text(expected_message, locale)
+                    dialog = display_language.text(dialog_message, locale)
+                    if locale.startswith("zh-"):
+                        self.assertNotEqual(rendered, expected_message)
+                    suffix = {
+                        "zh-HK": "資料沒有變更。",
+                        "zh-TW": "資料沒有變更。",
+                        "zh-CN": "数据未更改。",
+                    }.get(locale, " No data was changed.")
+                    self.assertEqual(dialog, rendered + suffix)
+                    for private in (private_detail, self.endpoint, self.model, "503"):
+                        self.assertNotIn(private, rendered)
+                        self.assertNotIn(private, dialog)
+        rejected.read.assert_not_called()
+
+    def test_full_historical_failure_status_has_an_exact_key_for_every_code(self):
+        for code in HistoricalReviewFailureCode:
+            message = historical_review_failure_message(code.value) + " No data was changed."
+            with self.subTest(code=code):
+                self.assertIn(message, display_language.MESSAGES)
+                self.assertEqual(display_language.text(message, "en-GB"), message)
+                self.assertEqual(display_language.text(message, "en-US"),
+                                 message.replace("cancelled", "canceled"))
+                for locale, suffix in (
+                    ("zh-HK", "資料沒有變更。"),
+                    ("zh-TW", "資料沒有變更。"),
+                    ("zh-CN", "数据未更改。"),
+                ):
+                    rendered = display_language.text(message, locale)
+                    self.assertTrue(rendered.endswith(suffix))
+                    self.assertNotIn("No data was changed.", rendered)
+                    self.assertNotIn(self.endpoint, rendered)
+                    self.assertNotIn(self.model, rendered)
+
+    def test_untrusted_or_incompatible_diagnostic_labels_keep_the_broad_failure(self):
+        detail = "synthetic-private-metadata-detail"
+        cases = (
+            (OllamaLocalErrorCode.METADATA_UNAVAILABLE, "http_rejected",
+             HistoricalReviewFailureCode.PRE_SEND_METADATA_UNAVAILABLE),
+            ("metadata_unavailable", OllamaLocalDiagnosticReason.CONNECTION_FAILED,
+             HistoricalReviewFailureCode.PRE_SEND_CHECK_UNKNOWN),
+            (OllamaLocalErrorCode.METADATA_TIMEOUT, OllamaLocalDiagnosticReason.HTTP_REJECTED,
+             HistoricalReviewFailureCode.PRE_SEND_METADATA_TIMEOUT),
+            (OllamaLocalErrorCode.METADATA_UNAVAILABLE, OllamaLocalDiagnosticReason.TIMED_OUT,
+             HistoricalReviewFailureCode.PRE_SEND_METADATA_UNAVAILABLE),
+        )
+        for local_code, reason, expected in cases:
+            with self.subTest(code=local_code, reason=reason):
+                error = OllamaLocalError(detail)
+                error.code = local_code
+                error.diagnostic_reason = reason
+                verifier = Mock()
+                verifier.verify_model.side_effect = error
+                authorize = Mock(return_value=True)
+                chat = Mock()
+                message = self._assert_code(expected, chat, verifier=verifier, authorize=authorize)
+                authorize.assert_not_called()
+                chat.assert_not_called()
+                self.assertEqual(message, historical_review_failure_message(expected.value))
+                for private in (detail, self.endpoint, self.model):
+                    self.assertNotIn(private, message)
+
     def test_unclassified_local_metadata_error_is_not_guessed_as_timeout_or_model_rejection(self):
         private_text = "synthetic private path and response"
         sent = []
@@ -348,6 +456,37 @@ class HistoricalLocalFailureTests(unittest.TestCase):
         self.assertEqual(historical_request_wait_remaining(10.0, 9.0), 0.0)
         self.assertEqual(historical_request_wait_remaining(True, 10.0), 0.0)
         self.assertEqual(historical_request_wait_remaining(10.0, float("inf")), 0.0)
+
+    def test_poll_deadline_statuses_render_the_complete_messages_in_all_five_languages(self):
+        # OpenAI-Codex_SourceCode02
+        cases = (
+            (
+                HistoricalReviewFailureCode.PRE_SEND_WAIT_LIMIT,
+                "The local model checks exceeded the app wait limit. "
+                "No chat request was sent. No result will be used.",
+                "本機模型核實超出應用程式的等候時限。未發出聊天請求。不會使用任何結果。",
+                "本機模型驗證超出應用程式的等待時限。未送出聊天請求。不會使用任何結果。",
+                "本地模型核验超出应用的等待时限。未发送聊天请求。不会使用任何结果。",
+            ),
+            (
+                HistoricalReviewFailureCode.WAIT_LIMIT,
+                "The app stopped waiting for a local reply. The service may have received the request. "
+                "No retry was started. No result will be used.",
+                "應用程式已停止等候本機回覆。服務可能已收到請求。未有重試。不會使用任何結果。",
+                "應用程式已停止等待本機回覆。服務可能已收到請求。未啟動重試。不會使用任何結果。",
+                "应用已停止等待本地回复。服务可能已收到请求。未开始重试。不会使用任何结果。",
+            ),
+        )
+        for code, english, hong_kong, taiwan, simplified in cases:
+            message = historical_review_failure_message(code) + " No result will be used."
+            self.assertEqual(message, english)
+            expected = {
+                "en-US": english, "en-GB": english, "zh-HK": hong_kong,
+                "zh-TW": taiwan, "zh-CN": simplified,
+            }
+            for locale, translated in expected.items():
+                with self.subTest(code=code, locale=locale):
+                    self.assertEqual(display_language.text(message, locale), translated)
 
     def test_poll_wiring_checks_validity_and_deadline_before_rescheduling(self):
         source_path = Path(__file__).resolve().parents[3] / "src" / "python" / "shadowplayer_worker" / "app" / "scope_preview.py"

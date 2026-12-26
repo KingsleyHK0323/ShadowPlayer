@@ -23,7 +23,8 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 from shadowplayer_worker.perception.scope_reading import SCENE_KINDS
 from shadowplayer_worker.providers.ollama_local import (
     LocalModelIdentity, OllamaLocalClient, OllamaLocalError,
-    OllamaLocalErrorCode, has_cloud_model_marker, is_local_model_reference,
+    OllamaLocalDiagnosticReason, OllamaLocalErrorCode,
+    has_cloud_model_marker, is_local_model_reference,
     validate_local_endpoint,
 )
 from shadowplayer_worker.privacy.secret_redaction import redact_configured_secrets
@@ -85,6 +86,8 @@ class HistoricalReviewFailureCode(str, Enum):
     PRE_SEND_STALE = "pre_send_stale"
     PRE_SEND_METADATA_TIMEOUT = "pre_send_metadata_timeout"
     PRE_SEND_METADATA_UNAVAILABLE = "pre_send_metadata_unavailable"
+    PRE_SEND_METADATA_CONNECTION_FAILED = "pre_send_metadata_connection_failed"
+    PRE_SEND_METADATA_HTTP_REJECTED = "pre_send_metadata_http_rejected"
     PRE_SEND_METADATA_INVALID = "pre_send_metadata_invalid"
     PRE_SEND_MODEL_REJECTED = "pre_send_model_rejected"
     PRE_SEND_CHECK_UNKNOWN = "pre_send_check_unknown"
@@ -107,6 +110,11 @@ _HISTORICAL_REVIEW_FAILURE_MESSAGES = {
         "The local model metadata check timed out. No chat request was sent.",
     HistoricalReviewFailureCode.PRE_SEND_METADATA_UNAVAILABLE:
         "The local model metadata request could not be completed. No chat request was sent.",
+    # Keep these keys identical to the localized Ollama model checks. OpenAI-Codex_SourceCode02
+    HistoricalReviewFailureCode.PRE_SEND_METADATA_CONNECTION_FAILED:
+        "The local connection failed during model verification. No chat request was sent.",
+    HistoricalReviewFailureCode.PRE_SEND_METADATA_HTTP_REJECTED:
+        "The local endpoint returned a non-success HTTP status during model verification. No chat request was sent.",
     HistoricalReviewFailureCode.PRE_SEND_METADATA_INVALID:
         "Local model metadata was received but could not be verified. No chat request was sent.",
     HistoricalReviewFailureCode.PRE_SEND_MODEL_REJECTED:
@@ -141,6 +149,12 @@ _OLLAMA_PRE_SEND_FAILURE_CODES = {
     OllamaLocalErrorCode.MODEL_REJECTED: HistoricalReviewFailureCode.PRE_SEND_MODEL_REJECTED,
     OllamaLocalErrorCode.STATE_EXPIRED: HistoricalReviewFailureCode.PRE_SEND_STALE,
     OllamaLocalErrorCode.CHECK_UNKNOWN: HistoricalReviewFailureCode.PRE_SEND_CHECK_UNKNOWN,
+}
+
+
+_OLLAMA_METADATA_UNAVAILABLE_REASONS = {
+    OllamaLocalDiagnosticReason.CONNECTION_FAILED: HistoricalReviewFailureCode.PRE_SEND_METADATA_CONNECTION_FAILED,
+    OllamaLocalDiagnosticReason.HTTP_REJECTED: HistoricalReviewFailureCode.PRE_SEND_METADATA_HTTP_REJECTED,
 }
 
 
@@ -1273,6 +1287,10 @@ class MultimodalClient:
                         _OLLAMA_PRE_SEND_FAILURE_CODES.get(error.code)
                         if type(error.code) is OllamaLocalErrorCode else None
                     )
+                    reason = getattr(error, "diagnostic_reason", None)
+                    if (error.code is OllamaLocalErrorCode.METADATA_UNAVAILABLE
+                            and type(reason) is OllamaLocalDiagnosticReason):
+                        code = _OLLAMA_METADATA_UNAVAILABLE_REASONS.get(reason, code)
                     raise HistoricalReviewFailure(
                         code or HistoricalReviewFailureCode.PRE_SEND_CHECK_UNKNOWN,
                     ) from None

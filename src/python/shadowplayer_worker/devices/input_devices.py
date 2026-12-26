@@ -1355,7 +1355,8 @@ class InputDeviceSession:
             for source, binding in selected.items():
                 slot_state = slot_status.get(binding.slot, "disconnected")
                 reading = readings.get(binding.slot)
-                if reading is not None and _joystick_mapping_available(binding, reading):
+                mapped = reading is not None and _joystick_mapping_available(binding, reading)
+                if mapped:
                     components = _joystick_reading_components(binding, reading)
                     joystick_components.extend(components)
                     value = combine_controls(components)
@@ -1364,8 +1365,16 @@ class InputDeviceSession:
                     controller_values.append((source, value))
                 else:
                     unavailable_sources.add(source)
-                    if reading is not None and slot_state == "connected":
-                        slot_state = "unavailable (no controls mapped)"
+                connection, _, suffix = slot_state.partition(" (")
+                if reading is not None and connection == "connected":
+                    detail = suffix.removesuffix(")")
+                    if not mapped:
+                        reason = f"no controls mapped; {detail}" if detail else "no controls mapped"
+                        slot_state = f"unavailable ({reason})"
+                    elif (detail and binding.axis is not None
+                          and reading.axis_available is not None
+                          and not reading.axis_available[JOYSTICK_AXES.index(binding.axis)]):
+                        slot_state = f"connected (selected axis unavailable; {detail})"
                 self.status[source] = f"{slot_state} · {slot_label} {binding.slot}"
             self.unavailable_sources = self.unavailable_sources.union(unavailable_sources)
         self.last_joystick_conflict = _has_opposing_components(joystick_components)

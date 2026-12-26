@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from queue import Empty, Queue
 from subprocess import TimeoutExpired
-from threading import Thread
+from threading import Event, Thread
 
 from . import display_language
 from .update_service import UpdateCancellation, UpdateCheckResult, UpdateService
@@ -436,19 +436,27 @@ def open_update_dialog(parent, *, current_version, platform, channel, language=N
         state["busy"] = True
         refresh()
 
+        start_failed = Event()
+
         def work():
-            if cancelled.is_set():
+            if cancelled.is_set() or start_failed.is_set():
                 return
             try:
                 value = function()
             except Exception:
-                if not cancelled.is_set():
-                    events.put((operation, generation, False, None))
+                result = (operation, generation, False, None)
             else:
-                if not cancelled.is_set():
-                    events.put((operation, generation, True, value))
+                result = (operation, generation, True, value)
+            if not cancelled.is_set() and not start_failed.is_set():
+                events.put(result)
 
-        Thread(target=work, daemon=True).start()
+        try:
+            Thread(target=work, daemon=True).start()
+        except Exception:
+            # Use the ordinary failure path for this generation. OpenAI-Codex_SourceCode02
+            start_failed.set()
+            if not cancelled.is_set():
+                events.put((operation, generation, False, None))
 
     def download():
         generation = state["generation"]

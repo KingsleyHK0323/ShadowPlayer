@@ -345,7 +345,10 @@ class ConfigureSettingsDialogTests(unittest.TestCase):
                     placement.configure_settings_dialog(root, dialog)
                 reader.settings_frame_size.assert_called_once_with(317)
                 self.assertEqual(dialog.method_calls, [
-                    call.geometry("1024x820+448+130"), call.minsize(320, 320),
+                    call.winfo_screenwidth(),
+                    call.winfo_screenheight(),
+                    call.geometry("1024x820+448+130"),
+                    call.minsize(320, 320),
                 ])
 
     def test_linux_helper_is_lazy_and_places_on_the_selected_secondary_work_area(self):

@@ -21,6 +21,13 @@ TRAINING_ENGLISH_COPY = {
     _TEACH_READY_SOURCE: "Choose Start Teach to begin a round on the in-app canvas.",
 }
 
+# OpenAI-Codex_SourceCode05
+JOYSTICK_AXIS_GUIDANCE = (
+    "Each joystick can map up to six axes (X/Y/Z/R/U/V). On Linux, the throttle lever, rudder, "
+    "steering wheel, accelerator, and brake fill free slots in that order. For a Linux pedal "
+    "that reports only a dedicated pedal axis, choose X and enable Unipolar."
+)
+
 MESSAGES: dict[str, tuple[str, str, str, str]] = {
     "FIRST-PARTY OFFLINE PRACTICE": (
         "FIRST-PARTY OFFLINE PRACTICE",
@@ -492,6 +499,12 @@ MESSAGES: dict[str, tuple[str, str, str, str]] = {
         "每列會將一個已選搖桿插槽對應至水平練習控制。請校準最小值／中心值／最大值、死區、反向、按鈕及 POV。加速、煞車、離合器或其他單向踏板請選擇單極，並設定靜止位置在最小值或最大值。",
         "每行会将一个已选摇杆插槽映射到水平练习控制。请校准最小值／中心值／最大值、死区、反向、按钮和 POV。加速、制动、离合器或其他单向踏板请选择单极，并设置静止位置在最小值或最大值。",
     ),
+    JOYSTICK_AXIS_GUIDANCE: (
+        JOYSTICK_AXIS_GUIDANCE,
+        "每個搖桿最多可對應六個軸（X/Y/Z/R/U/V）。在 Linux，油門桿、方向舵、方向盤、加速踏板和煞車踏板依序填入空位。若 Linux 踏板只回報一個專用踏板軸，請選擇 X 並啟用單極。",
+        "每個搖桿最多可對應六個軸（X/Y/Z/R/U/V）。在 Linux，油門桿、方向舵、方向盤、加速踏板和煞車踏板依序填入空位。若 Linux 踏板只回報一個專用踏板軸，請選擇 X 並啟用單極。",
+        "每个摇杆最多可映射六个轴（X/Y/Z/R/U/V）。在 Linux，油门杆、方向舵、方向盘、加速踏板和制动踏板按此顺序填入空位。如果 Linux 踏板只报告一个专用踏板轴，请选择 X 并启用单极。",
+    ),
     "Source": ("Source", "來源", "來源", "来源"),
     "Slot": ("Slot", "插槽", "插槽", "插槽"),
     "Axis": ("Axis", "軸", "軸", "轴"),
@@ -527,6 +540,34 @@ MESSAGES: dict[str, tuple[str, str, str, str]] = {
         "仅使用键盘。其他设备输入已关闭。",
     ),
     "Input status · {0}": ("Input status · {0}", "輸入狀態 · {0}", "輸入狀態 · {0}", "输入状态 · {0}"),
+    "connected (six-axis limit; extra axes unavailable)": (
+        "connected (six-axis limit; extra axes unavailable)",
+        "已連線（最多支援六軸；額外軸不可用）",
+        "已連線（最多支援六軸；額外軸不可用）",
+        "已连接（最多支持六轴；额外轴不可用）",
+    ),
+    "connected (selected axis unavailable; six-axis limit; extra axes unavailable)": (
+        "connected (selected axis unavailable; six-axis limit; extra axes unavailable)",
+        "已連線（所選軸不可用；最多支援六軸，額外軸不可用）",
+        "已連線（所選軸不可用；最多支援六軸，額外軸不可用）",
+        "已连接（所选轴不可用；最多支持六轴，额外轴不可用）",
+    ),
+    "unavailable (no controls mapped; six-axis limit; extra axes unavailable)": (
+        "unavailable (no controls mapped; six-axis limit; extra axes unavailable)",
+        "不可用（沒有可用的已對應控制；最多支援六軸，額外軸不可用）",
+        "不可用（沒有可用的已對應控制；最多支援六軸，額外軸不可用）",
+        "不可用（没有可用的已映射控制；最多支持六轴，额外轴不可用）",
+    ),
+    "unavailable (no controls mapped)": (
+        "unavailable (no controls mapped)",
+        "不可用（沒有可用的已對應控制）",
+        "不可用（沒有可用的已對應控制）",
+        "不可用（没有可用的已映射控制）",
+    ),
+    "Linux joystick slot {0}": (
+        "Linux joystick slot {0}", "Linux 搖桿插槽 {0}", "Linux 搖桿插槽 {0}", "Linux 摇杆插槽 {0}",
+    ),
+    "WinMM slot {0}": ("WinMM slot {0}", "WinMM 插槽 {0}", "WinMM 插槽 {0}", "WinMM 插槽 {0}"),
     "Canvas observation inactive": ("Canvas observation inactive", "畫布觀察未啟用", "畫布觀察未啟用", "画布观察未启用"),
     "{0}    /    Drop {1} of {2}    /    Caught {3}    /    {4}": (
         "{0}    /    Drop {1} of {2}    /    Caught {3}    /    {4}",

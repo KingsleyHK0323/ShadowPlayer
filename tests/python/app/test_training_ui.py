@@ -190,6 +190,118 @@ class TrainingLayoutTests(unittest.TestCase):
                     expected_long + "\r\n" + labels[0] + "\r" + unknown + "\n",
                 )
 
+    # OpenAI-Codex_SourceCode05
+    def test_joystick_axis_guidance_translates_and_wraps_for_all_five_languages(self):
+        from shadowplayer_worker.app.locale_practice import JOYSTICK_AXIS_GUIDANCE
+
+        english = (
+            "Each joystick can map up to six axes (X/Y/Z/R/U/V). On Linux, the throttle lever, "
+            "rudder, steering wheel, accelerator, and brake fill free slots in that order. For a "
+            "Linux pedal that reports only a dedicated pedal axis, choose X and enable Unipolar."
+        )
+        traditional = (
+            "每個搖桿最多可對應六個軸（X/Y/Z/R/U/V）。在 Linux，"
+            "油門桿、方向舵、方向盤、加速踏板和煞車踏板依序填入空位。"
+            "若 Linux 踏板只回報一個專用踏板軸，請選擇 X 並啟用單極。"
+        )
+        simplified = (
+            "每个摇杆最多可映射六个轴（X/Y/Z/R/U/V）。在 Linux，"
+            "油门杆、方向舵、方向盘、加速踏板和制动踏板按此顺序填入空位。"
+            "如果 Linux 踏板只报告一个专用踏板轴，请选择 X 并启用单极。"
+        )
+        label, viewport = Widget(), Widget(width=240)
+        training_ui.bind_training_text(label, JOYSTICK_AXIS_GUIDANCE)
+        training_ui.bind_training_wrap(label, viewport, inset=48)
+        label.bindings["<Map>"][0][0](None)
+        self.assertEqual(label.options["wraplength"], 192)
+
+        expected = {
+            "en-US": english, "en-GB": english, "zh-HK": traditional,
+            "zh-TW": traditional, "zh-CN": simplified,
+        }
+        for code, text in expected.items():
+            with self.subTest(code=code):
+                label._shadowplayer_refresh_choice_labels(code)
+                self.assertEqual(label.options["text"], text)
+        viewport.width = 144
+        viewport.bindings["<Configure>"][0][0](None)
+        self.assertEqual(label.options["wraplength"], 96)
+        label._shadowplayer_refresh_choice_labels("en-US")
+        self.assertEqual(label.options["text"], english)
+
+    # OpenAI-Codex_SourceCode05
+    def test_teach_stop_keeps_the_unavailable_axis_diagnostic_in_all_five_languages(self):
+        from shadowplayer_worker.practice.visual_play import (
+            _teach_input_status_source, _teach_input_status_text,
+        )
+
+        statuses = {
+            "Accelerator pedal": "unavailable (no controls mapped; six-axis limit; "
+            "extra axes unavailable) · Linux joystick slot 2",
+        }
+        english = "Input status · Accelerator pedal: " + statuses["Accelerator pedal"]
+        source = FakeStringVar(value=_teach_input_status_source(statuses))
+        # InputDeviceSession.stop() replaces live status with "stopped".
+        statuses["Accelerator pedal"] = "stopped"
+        traditional = (
+            "輸入狀態 · 加速踏板: 不可用（沒有可用的已對應控制；最多支援六軸，額外軸不可用）"
+            " · Linux 搖桿插槽 2"
+        )
+        simplified = (
+            "输入状态 · 加速踏板: 不可用（没有可用的已映射控制；最多支持六轴，额外轴不可用）"
+            " · Linux 摇杆插槽 2"
+        )
+        expected = {
+            "en-US": english, "en-GB": english, "zh-HK": traditional,
+            "zh-TW": traditional, "zh-CN": simplified,
+        }
+        label = Widget()
+        with patch.object(training_ui, "training_font", return_value=("Test", 11)):
+            training_ui.bind_training_variable(label, source, renderer=_teach_input_status_text)
+            for code, value in expected.items():
+                with self.subTest(code=code):
+                    label._shadowplayer_refresh_choice_labels(code)
+                    self.assertEqual(label.options["textvariable"].get(), value)
+                    self.assertEqual(source.get(), english)
+
+    def test_teach_live_status_shows_the_unavailable_axis_and_other_controls_in_five_languages(self):
+        from shadowplayer_worker.practice.visual_play import (
+            _teach_input_status_source, _teach_input_status_text,
+        )
+
+        ordinary_warning = "pointer: unavailable (OSError)"
+        source = _teach_input_status_source({
+            "Brake pedal": "connected (selected axis unavailable; six-axis limit; "
+            "extra axes unavailable) · Linux joystick slot 2",
+            "Game controller": "connected (six-axis limit; extra axes unavailable) · Linux joystick slot 2",
+            "pointer": "unavailable (OSError)",
+        })
+        english = (
+            "Input status · Brake pedal: connected (selected axis unavailable; six-axis limit; "
+            "extra axes unavailable) · Linux joystick slot 2 · Game controller: connected "
+            "(six-axis limit; extra axes unavailable) · Linux joystick slot 2"
+        )
+        traditional = (
+            "輸入狀態 · 煞車踏板: 已連線（所選軸不可用；最多支援六軸，額外軸不可用）"
+            " · Linux 搖桿插槽 2 · 遊戲控制器: 已連線（最多支援六軸；額外軸不可用）"
+            " · Linux 搖桿插槽 2"
+        )
+        simplified = (
+            "输入状态 · 制动踏板: 已连接（所选轴不可用；最多支持六轴，额外轴不可用）"
+            " · Linux 摇杆插槽 2 · 游戏控制器: 已连接（最多支持六轴；额外轴不可用）"
+            " · Linux 摇杆插槽 2"
+        )
+        for code, value in {
+            "en-US": english, "en-GB": english, "zh-HK": traditional,
+            "zh-TW": traditional, "zh-CN": simplified,
+        }.items():
+            with self.subTest(code=code):
+                self.assertEqual(_teach_input_status_text(source, code),
+                                 value + " · " + ordinary_warning)
+        self.assertIsNone(_teach_input_status_source({}))
+        idle = "Inputs released. Selected sources are idle until a focused Teach round starts."
+        self.assertEqual(_teach_input_status_text(idle, "en-US"), idle)
+
     # OpenAI-Codex_SourceCode01
     def test_teach_guidance_uses_the_actual_start_and_export_controls(self):
         from shadowplayer_worker.app import display_language

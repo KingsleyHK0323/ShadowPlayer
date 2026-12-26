@@ -1143,6 +1143,131 @@ class UpdateUITests(unittest.TestCase):
         self.assertEqual(self.button("Download").options["state"], "normal")
         self.service.download.assert_not_called()
 
+    def test_manual_thread_start_failure_requires_fresh_consent_in_the_same_dialog(self):
+        # OpenAI-Codex_SourceCode02
+        window = ui.open_update_dialog(
+            self.root, current_version="1.0.1", platform="windows", channel="release",
+            language="en-US", service=self.service)
+        captured = []
+
+        def thread(target, daemon):
+            captured.append(target)
+            return Mock(start=Mock(side_effect=RuntimeError("synthetic start failure")))
+
+        with patch.object(ui, "Thread", side_effect=thread) as create:
+            self.check_manual(window)
+            create.assert_called_once()
+        check = self.button("Check selected package")
+        download = self.button("Download")
+        install = self.button("Open installer")
+        status, details = [w.options["textvariable"] for w in self.root.widgets
+                           if "textvariable" in w.options]
+        window.tick()
+        self.assertIn("Select Check selected package", status.get())
+        self.assertEqual(details.get(), "")
+        self.assertFalse(window.closed)
+        self.assertEqual(check.options["state"], "normal")
+        self.assertEqual(download.options["state"], "disabled")
+        self.assertEqual(install.options["state"], "disabled")
+        window.tick()
+        self.assertEqual(self.ask.call_count, 1)
+        self.service.check.assert_not_called()
+        self.service.download.assert_not_called()
+        self.service.install.assert_not_called()
+        self.folder.assert_not_called()
+
+        check.invoke()
+        captured.pop()()  # A delayed callback from the failed start has no authority.
+        window.tick()
+        self.assertEqual(self.ask.call_count, 2)
+        self.assertTrue(all(call.kwargs["default"] == "no" for call in self.ask.call_args_list))
+        self.service.check.assert_called_once()
+        self.assertIs(self.service.check.call_args.kwargs["consent"], True)
+        self.assertIn(self.offer.sha256, details.get())
+        self.assertEqual(download.options["state"], "normal")
+        self.service.download.assert_not_called()
+        self.service.install.assert_not_called()
+        self.folder.assert_not_called()
+        self.button("Cancel").invoke()
+
+    def test_download_thread_construction_failure_invalidates_a_prechecked_offer(self):
+        window = ui.open_update_dialog(
+            self.root, current_version="1.0.1", platform="windows", channel="release",
+            language="en-US", service=self.service, kind="setup", _offer=self.offer)
+        window.run_idle()
+        check = self.button("Check selected package")
+        download = self.button("Download")
+        with patch.object(ui, "Thread", side_effect=RuntimeError("synthetic construction failure")):
+            download.invoke()
+        window.tick()
+        status, details = [w.options["textvariable"] for w in self.root.widgets
+                           if "textvariable" in w.options]
+        self.assertIn("Check the selected package again", status.get())
+        self.assertEqual(details.get(), "")
+        self.assertEqual(check.options["state"], "normal")
+        self.assertEqual(download.options["state"], "disabled")
+        download.options["command"]()
+        window.tick()
+        self.service.check.assert_not_called()
+        self.service.download.assert_not_called()
+        self.service.install.assert_not_called()
+        self.folder.assert_called_once()
+
+        check.invoke()
+        window.tick()
+        self.assertIn(self.offer.sha256, details.get())
+        self.service.download.assert_not_called()
+        download.invoke()
+        window.tick()
+        self.assertEqual(details.get(), str(self.verified.path))
+        self.assertEqual(self.ask.call_count, 3)
+        self.assertTrue(all(call.kwargs["default"] == "no" for call in self.ask.call_args_list))
+        self.service.check.assert_called_once()
+        self.service.download.assert_called_once()
+        self.service.install.assert_not_called()
+        self.button("Cancel").invoke()
+
+    def test_queued_thread_start_failure_is_ignored_after_selection_or_dismissal(self):
+        for invalidation in ("select", "cancel", "revoke"):
+            with self.subTest(invalidation=invalidation):
+                self.root.widgets.clear()
+                self.service.reset_mock()
+                self.service.check.return_value = None
+                permission = Mock(return_value=True)
+                window = ui.open_update_dialog(
+                    self.root, current_version="1.0.1", platform="windows", channel="release",
+                    language="en-US", service=self.service, permission_current=permission)
+                failed = Mock(start=Mock(side_effect=RuntimeError("synthetic start failure")))
+                with patch.object(ui, "Thread", return_value=failed):
+                    self.check_manual(window)
+                failed.start.assert_called_once()
+                queued_poll = window.timers[0][2]
+                if invalidation == "select":
+                    self.radio("msi").options["variable"].set("msi")
+                    window.tick()
+                    status = next(widget.options["textvariable"] for widget in self.root.widgets
+                                  if "textvariable" in widget.options)
+                    self.assertIn("Install the MSI manually", status.get())
+                    self.assertEqual(self.button("Check selected package").options["state"], "normal")
+                    self.button("Check selected package").invoke()
+                    window.tick()
+                    self.assertEqual(status.get(), "No newer verified release is available.")
+                    self.service.check.assert_called_once()
+                    self.assertEqual(self.service.check.call_args.kwargs["kind"], "msi")
+                    self.button("Cancel").invoke()
+                elif invalidation == "cancel":
+                    self.button("Cancel").invoke()
+                    queued_poll()
+                    self.service.check.assert_not_called()
+                else:
+                    permission.return_value = False
+                    window.tick()
+                    self.service.check.assert_not_called()
+                self.assertTrue(window.closed)
+                self.assertFalse(window.timers)
+                self.service.download.assert_not_called()
+                self.service.install.assert_not_called()
+
     def test_download_collision_allows_recheck_and_new_folder_in_same_dialog(self):
         for prechecked in (False, True):
             with self.subTest(prechecked=prechecked):

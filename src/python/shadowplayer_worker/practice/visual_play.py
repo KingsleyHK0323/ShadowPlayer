@@ -712,6 +712,44 @@ def _teach_sample_label(aligned, control, sources, active_sources,
     return None
 
 
+_TEACH_AXIS_STATUS_REASONS = frozenset((
+    "connected (six-axis limit; extra axes unavailable)",
+    "connected (selected axis unavailable; six-axis limit; extra axes unavailable)",
+    "unavailable (no controls mapped; six-axis limit; extra axes unavailable)",
+    "unavailable (no controls mapped)",
+))
+_TEACH_INPUT_STATUS_PREFIX = "Input status · "
+
+
+def _teach_input_status_source(statuses):
+    """Snapshot the reported reasons before stopping clears the input session."""
+    if not statuses:
+        return None
+    return _TEACH_INPUT_STATUS_PREFIX + "\n".join(
+        f"{name}: {value}" for name, value in sorted(statuses.items())
+    )
+
+
+def _teach_input_status_text(source, code=None):
+    """Translate fixed device warnings while preserving other reported statuses."""
+    from shadowplayer_worker.app.training_ui import training_text
+
+    if not source.startswith(_TEACH_INPUT_STATUS_PREFIX):
+        return training_text(source, code)
+    rows = []
+    for row in source.removeprefix(_TEACH_INPUT_STATUS_PREFIX).split("\n"):
+        name, _, value = row.partition(": ")
+        reason, _, slot = value.partition(" · ")
+        if not slot or reason not in _TEACH_AXIS_STATUS_REASONS:
+            rows.append(row)
+            continue
+        label, _, number = slot.rpartition(" ")
+        if label in ("Linux joystick slot", "WinMM slot"):
+            slot = training_text(label + " {0}", code).format(number)
+        rows.append(f"{training_text(name, code)}: {training_text(reason, code)} · {slot}")
+    return training_text("Input status · {0}", code).format(" · ".join(rows))
+
+
 def format_teach_sampling_status(observations, retained, omitted):
     """Describe capture and training counts without exposing input events."""
     return (f"Observed {observations} frames. Kept {retained} learning rows. "
@@ -1109,6 +1147,7 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
          navigate_to_page=None, round_stopped=None, canvas_capture=None):
     import tkinter as tk
     from tkinter import messagebox, ttk
+    from shadowplayer_worker.app.locale_practice import JOYSTICK_AXIS_GUIDANCE
     from shadowplayer_worker.app.training_ui import (
         bind_training_canvas_focus, bind_training_columns, bind_training_scroll,
         bind_training_text, bind_training_variable, bind_training_wrap, training_canvas_frame,
@@ -1455,6 +1494,9 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
         bind_training_text(mapping_frame, mapping_title)
         mapping_frame.pack(fill="x", pady=(0, 2))
         settings_label(mapping_frame, "Each row maps one selected joystick slot to horizontal practice control. Calibrate min/center/max, dead zone, inversion, buttons and POV. For accelerator, brake, clutch or other one-way pedals, select Unipolar and choose whether rest is at min or max.", wrap=True).pack(fill="x", anchor="w", pady=(0, 8))
+        settings_label(mapping_frame, JOYSTICK_AXIS_GUIDANCE, wrap=True).pack(
+            fill="x", anchor="w", pady=(0, 8),
+        )
         table = ttk.Frame(mapping_frame)
         table.pack(anchor="w")
         headings = ("Source", "Slot", "Axis", "Min", "Center", "Max", "Dead zone", "Invert", "Left button", "Right button", "Unipolar", "Zero at max", "POV")
@@ -1565,7 +1607,7 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
         bind_training_text(cancel_button, "Cancel")
         bind_training_columns(dialog, (apply_button, cancel_button), maximum=2, inset=48)
         input_status_label = ttk.Label(footer, wraplength=1, justify="left")
-        bind_training_variable(input_status_label, input_status)
+        bind_training_variable(input_status_label, input_status, renderer=_teach_input_status_text)
         input_status_label.pack(fill="x", anchor="w")
         bind_training_wrap(input_status_label, dialog, inset=48)
         bind_training_scroll(settings_canvas, settings_body)
@@ -1582,7 +1624,7 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
             quality_changed(summary)
 
     def stop(reason, *, teach_round_completed=False, supplement_reason=None,
-             notify_round_stopped=True):
+             notify_round_stopped=True, input_status_detail=None):
         nonlocal game, pending, session, capture_requested_at, latest_device_control, last_device_poll_at
         stopped_game = game
         teach_game = stopped_game if getattr(stopped_game, "mode", None) == "Teach" else None
@@ -1651,7 +1693,10 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
                     supplement_round = None
             if embedded_mode == "Teach":
                 try:
-                    input_status.set("Inputs released. Selected sources are idle until a focused Teach round starts.")
+                    input_status.set(
+                        input_status_detail
+                        or "Inputs released. Selected sources are idle until a focused Teach round starts."
+                    )
                 except tk.TclError:
                     pass
             if game is not None or finishing_supplement is not None:
@@ -1742,8 +1787,11 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
                     last_device_poll_at = time.monotonic()
                     polled = True
                 if input_session.selected_sources_are_unavailable:
-                    stop("Teach stopped because every selected input source is unavailable; no neutral action was recorded.",
-                         supplement_reason="unavailable")
+                    stop(
+                        "Teach stopped because every selected input source is unavailable; no neutral action was recorded.",
+                        supplement_reason="unavailable",
+                        input_status_detail=_teach_input_status_source(input_session.status),
+                    )
                     return
                 teach_control, source_snapshot, active_source_snapshot = current_teach_state()
                 sync_at = last_device_poll_at if polled else time.monotonic()
@@ -1751,9 +1799,7 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
                     teach_control, sync_at, source_snapshot, active_source_snapshot,
                 )
                 if latest_device_control is not None and input_session.status:
-                    input_status.set("Input status · " + " · ".join(
-                        f"{name}: {value}" for name, value in sorted(input_session.status.items())
-                    ))
+                    input_status.set(_teach_input_status_source(input_session.status))
             except Exception as error:
                 stop("Teach stopped after invalid input-device data.",
                      supplement_reason="invalid")
@@ -2031,8 +2077,11 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
             )
             last_device_poll_at = time.monotonic()
             if input_session.selected_sources_are_unavailable:
-                stop("Supplement input sources are unavailable.",
-                     supplement_reason="unavailable")
+                stop(
+                    "Supplement input sources are unavailable.",
+                    supplement_reason="unavailable",
+                    input_status_detail=_teach_input_status_source(input_session.status),
+                )
                 return
             _control, available_sources, _active = current_teach_state()
             if not available_sources:
@@ -2094,7 +2143,10 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
             )
             last_device_poll_at = time.monotonic()
             if input_session.selected_sources_are_unavailable:
+                detail = _teach_input_status_source(input_session.status)
                 input_session.stop()
+                if detail is not None:
+                    input_status.set(detail)
                 status.set("No selected input source is currently available.")
                 return False
             candidate.outcome("stop")
@@ -2237,9 +2289,10 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
                    colour="muted", wrap=True).pack(fill="x", anchor="w", pady=(0, 4))
         page_label(surface, textvariable=results, colour="accent", renderer=training_score_text).pack(anchor="w", pady=8)
         if embedded_mode == "Teach":
-            page_label(surface, textvariable=input_status, colour="accent", wrap=True).pack(
-                fill="x", anchor="w", pady=(0, 4),
-            )
+            page_label(
+                surface, textvariable=input_status, colour="accent", wrap=True,
+                renderer=_teach_input_status_text,
+            ).pack(fill="x", anchor="w", pady=(0, 4))
             page_label(surface, textvariable=quality_status, colour="accent", wrap=True).pack(
                 fill="x", anchor="w", pady=(0, 4),
             )
@@ -2356,3 +2409,4 @@ if __name__ == "__main__":
 # Signature: OpenAI-Codex_Observed41
 # Signature: OpenAI-Codex_LinuxCore
 # Signature: OpenAI-Codex_Training49
+# Signature: OpenAI-Codex_SourceCode05

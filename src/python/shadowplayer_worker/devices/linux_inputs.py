@@ -11,9 +11,9 @@ from threading import Event, Lock, Thread
 from time import monotonic
 
 from .input_devices import (
-    JOYSTICK_SOURCES, MAX_WINMM_SLOTS, POV_CENTERED, SOURCE_SHARED_POINTER,
-    SOURCE_STYLUS, SOURCE_TOUCHSCREEN, JoystickReading, PointerInput,
-    validate_sources,
+    JOYSTICK_AXES, JOYSTICK_SOURCES, MAX_WINMM_SLOTS, POV_CENTERED,
+    SOURCE_SHARED_POINTER, SOURCE_STYLUS, SOURCE_TOUCHSCREEN, JoystickReading,
+    PointerInput, validate_sources,
 )
 from .linux_xi2 import XI2DeviceLost
 
@@ -30,6 +30,15 @@ _MAX_EVENTS_PER_POLL = 256
 _MAX_POINTER_EVENTS = 256
 _POINTER_READER_STALE_SECONDS = 0.75
 _ABS_AXIS_TO_SLOT = {0x00: 0, 0x01: 1, 0x02: 2, 0x03: 3, 0x04: 4, 0x05: 5}
+# Native Linux ABS codes in descending assignment priority.
+_SPECIALIZED_ABS_CODES = (
+    0x06,  # ABS_THROTTLE
+    0x07,  # ABS_RUDDER
+    0x08,  # ABS_WHEEL
+    0x09,  # ABS_GAS
+    0x0A,  # ABS_BRAKE
+)
+_SUPPORTED_ABS_AXES = frozenset(_ABS_AXIS_TO_SLOT).union(_SPECIALIZED_ABS_CODES)
 _ABS_HAT0X = 0x10
 _ABS_HAT0Y = 0x11
 _POINTER_SOURCE_GROUP = {
@@ -78,13 +87,22 @@ def _map_linux_axis_codes(axis_codes) -> tuple[dict[int, int], dict[int, int]]:
         raise ValueError("Linux joystick axis map must be iterable") from error
     if any(type(code) is not int or not 0 <= code <= 255 for code in codes):
         raise ValueError("Linux joystick axis map is invalid")
-    axis_numbers = {}
+    first_axis = {}
     hat_axes = {}
     for number, code in enumerate(codes):
-        if code in _ABS_AXIS_TO_SLOT:
-            axis_numbers.setdefault(number, _ABS_AXIS_TO_SLOT[code])
+        if code in _SUPPORTED_ABS_AXES:
+            first_axis.setdefault(code, number)
         elif code in (_ABS_HAT0X, _ABS_HAT0Y):
             hat_axes.setdefault(code, number)
+
+    axis_numbers = {
+        first_axis[code]: slot
+        for code, slot in _ABS_AXIS_TO_SLOT.items()
+        if code in first_axis
+    }
+    free_slots = sorted(set(range(len(JOYSTICK_AXES))).difference(axis_numbers.values()))
+    specialized_numbers = (first_axis[code] for code in _SPECIALIZED_ABS_CODES if code in first_axis)
+    axis_numbers.update(zip(specialized_numbers, free_slots))
     return axis_numbers, hat_axes
 
 
@@ -123,8 +141,10 @@ class _LinuxJoystickDevice:
                 raise OSError("Selected joystick reports unsupported control counts")
             axis_map = bytearray(_MAX_LINUX_AXES)
             self._fcntl.ioctl(self._fd, _JSIOCGAXMAP, axis_map, True)
-            self._axis_number_to_slot, self._hat_code_to_axis = _map_linux_axis_codes(
-                axis_map[:self._axis_count],
+            axis_codes = axis_map[:self._axis_count]
+            self._axis_number_to_slot, self._hat_code_to_axis = _map_linux_axis_codes(axis_codes)
+            self.axis_limit_reached = len(_SUPPORTED_ABS_AXES.intersection(axis_codes)) > len(
+                JOYSTICK_AXES,
             )
         except Exception:
             self.close()
@@ -269,6 +289,8 @@ class LinuxJoystickBackend:
                     raise TypeError("Linux joystick API returned an invalid reading")
                 readings[slot] = reading
                 statuses[slot] = "connected" if reading is not None else "disconnected"
+                if reading is not None and getattr(device, "axis_limit_reached", False) is True:
+                    statuses[slot] = "connected (six-axis limit; extra axes unavailable)"
             except (OSError, RuntimeError, TypeError, ValueError, AttributeError) as error:
                 self._close_slot(slot)
                 readings[slot] = None
@@ -541,3 +563,4 @@ class LinuxCanvasPointerBridge:
 # Signature: OpenAI-Codex_LinuxInputs
 # Signature: OpenAI-Codex_LinuxCore
 # Signature: OpenAI-Codex_SourceCode03
+# Signature: OpenAI-Codex_SourceCode05

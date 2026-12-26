@@ -121,6 +121,18 @@ _WORKSPACE_LABELS = {
         "資料庫值沒有變更；沒有建立備份或步驟。",
         "数据库值未更改；未创建备份或步骤。",
     ),
+    "Reload this file from disk?": (
+        "Reload this file from disk?",
+        "要從磁碟重新載入此檔案嗎？",
+        "要從磁碟重新載入此檔案嗎？",
+        "要从磁盘重新加载此文件吗？",
+    ),
+    "The file changed while reloading. Your editor text remains open.": (
+        "The file changed while reloading. Your editor text remains open.",
+        "檔案在重新載入期間已變更。編輯器文字仍保持開啟。",
+        "檔案在重新載入期間已變更。編輯器文字仍保持開啟。",
+        "文件在重新加载期间已更改。编辑器文本仍保持打开。",
+    ),
     "Text changed. Validate again to check syntax.": (
         "Text changed. Validate again to check syntax.",
         "文字已變更。請再次驗證語法。",
@@ -1915,7 +1927,7 @@ class LearningWorkspacePanel:
         self.editor_tabs.tab(state["tab"], text=title)
         self._update_controls()
 
-    def _replace_editor_text(self, state, value, *, before_commit=None):
+    def _replace_editor_text(self, state, value, *, before_commit=None, reloaded_document=None):
         self._record_draft_step(state)
         if before_commit is not None and not before_commit():
             return False
@@ -1923,6 +1935,9 @@ class LearningWorkspacePanel:
         editor.delete("1.0", "end")
         editor.insert("1.0", value)
         editor.edit_modified(False)
+        if reloaded_document is not None:
+            state["document"] = reloaded_document
+            state.pop("validated_text", None)
         state["draft_step_before"] = value
         self._sync_dirty(state)
         return True
@@ -2109,30 +2124,49 @@ class LearningWorkspacePanel:
 
     def reload_current(self):
         state = self._current_state()
-        if not state:
-            return
-        if self._is_dirty(state):
-            answer = self.messagebox.askyesnocancel(
-                "Reload file",
-                "Reload the file from disk? Yes saves first, No discards unsaved text, Cancel keeps the editor open.",
-                parent=self._parent(),
-            )
-            if answer is None:
-                return
-            if answer and not self._save_state(state):
-                return
+        if state is None:
+            return False
+        return self._run_draft_action(lambda confirmation: self._reload_text_state(state, confirmation))
+
+    # OpenAI-Codex_SourceCode01: keep the approved draft in place until the guarded read succeeds.
+    def _reload_text_state(self, state, confirmation):
+        original = state["document"]
+
+        def target_current():
+            return self._current_state() is state or confirmation.changed()
+
+        def current():
+            return confirmation.current() and target_current()
+
+        if not confirmation.resolve(
+            (state,), (), _workspace_label("Reload this file from disk?"),
+            target_current=target_current, defer_discard=True,
+        ) or not current():
+            return False
+        document = state["document"]
         try:
-            reloaded = workspace.open_document(state["document"].root, state["document"].path)
+            reloaded = workspace.open_document(document.root, document.path)
         except (OSError, ValueError) as error:
-            self._set_status(language.text("Reload failed; the current editor text remains open. {0}").format(
-                _workspace_error_text(str(error)),
-            ))
-            return
-        state["document"] = reloaded
-        state.pop("validated_text", None)
-        self._replace_editor_text(state, reloaded.text)
+            if current():
+                self._set_status(language.text("Reload failed; the current editor text remains open. {0}").format(
+                    _workspace_error_text(str(error)),
+                ))
+            return False
+        if not current():
+            return False
+        if ((reloaded.root, reloaded.path) != (document.root, document.path)
+                or (document is not original and reloaded.snapshot != document.snapshot)):
+            self._set_status(_workspace_label("The file changed while reloading. Your editor text remains open."))
+            return False
+        if reloaded.snapshot == document.snapshot and not self._is_dirty(state):
+            return True
+        if not self._replace_editor_text(
+            state, reloaded.text, before_commit=current, reloaded_document=reloaded,
+        ):
+            return False
         state["validation"].set("Reloaded after validation-free text read; use Validate to inspect syntax.")
         self._set_status(f"Reloaded {reloaded.path} from disk.")
+        return True
 
     def validate_current(self):
         state = self._current_state()

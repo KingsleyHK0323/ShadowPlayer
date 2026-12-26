@@ -14,7 +14,7 @@ import tempfile
 import unittest
 from types import MethodType
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
 from shadowplayer_worker.app import display_language_ui
@@ -1202,6 +1202,190 @@ class WorkspaceDraftStatusTests(unittest.TestCase):
             with self.subTest(code=code), patch.object(workspace_ui.language, "_CURRENT_LANGUAGE", code):
                 self.assertIsNone(panel._ask_unsaved(2, "Close this editor tab?"))
                 self.assertEqual(calls.pop(), (title, body, "cancel"))
+
+    # OpenAI-Codex_SourceCode01
+    def _reload_text_panel(self, path, buffer):
+        path.write_bytes(b"{}")
+        panel, state, editor = self._text_panel(workspace.open_document(path.parent, path), buffer)
+        panel.tk = FakeToolkit
+        panel.shell = FakeWidget()
+        panel._parent = lambda: panel.shell
+        panel._confirming_pending_changes = False
+        panel.active_root = path.parent
+        panel._selected_views = lambda: ()
+        panel.documents = {path: state}
+        panel.database_panels = {}
+        state["tab"] = str(editor)
+        panel.states_by_tab = {state["tab"]: state}
+        panel.editor_tabs.add(editor)
+        del panel._current_state
+        panel.step_history = None
+        panel._record_draft_step = Mock()
+        panel._record_step = Mock()
+        panel.messagebox = SimpleNamespace(askyesnocancel=Mock())
+        panel._sync_dirty(state)
+        return panel, state, editor
+
+    def test_reload_rejects_confirmation_after_edit_tab_switch_or_document_replacement(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for change in ("edit", "tab", "document"):
+                with self.subTest(change=change):
+                    path = Path(directory).resolve() / f"{change}.json"
+                    panel, state, editor = self._reload_text_panel(path, '{"draft":1}')
+                    original = state["document"]
+                    replacement = workspace.open_document(path.parent, path)
+                    other_tab = FakeWidget()
+                    panel.editor_tabs.add(other_tab)
+                    panel.editor_tabs.select(state["tab"])
+
+                    def interrupt(*_args, **_kwargs):
+                        if change == "edit":
+                            editor.insert("end", " ")
+                            return False
+                        if change == "tab":
+                            panel.editor_tabs.select(other_tab)
+                            return True
+                        state["document"] = replacement
+                        return False
+
+                    panel.messagebox.askyesnocancel.side_effect = interrupt
+                    with patch.object(workspace, "open_document") as read, patch.object(workspace, "save_document") as save:
+                        self.assertFalse(panel.reload_current())
+                    read.assert_not_called()
+                    save.assert_not_called()
+                    panel._record_draft_step.assert_not_called()
+                    panel._record_step.assert_not_called()
+                    self.assertIs(state["document"], replacement if change == "document" else original)
+                    self.assertEqual(editor.get(), '{"draft":1}' + (" " if change == "edit" else ""))
+                    self.assertEqual(path.read_bytes(), b"{}")
+
+    def test_reload_keeps_the_draft_on_late_edit_or_read_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for change in ("late_edit", "read_error"):
+                with self.subTest(change=change):
+                    path = Path(directory).resolve() / f"{change}.json"
+                    panel, state, editor = self._reload_text_panel(path, '{"draft":1}')
+                    original = state["document"]
+                    panel.messagebox.askyesnocancel.return_value = False
+                    actual_read = workspace.open_document
+
+                    def interrupted_read(root, selected):
+                        self.assertEqual(editor.get(), '{"draft":1}')
+                        if change == "read_error":
+                            raise OSError("synthetic private filesystem text")
+                        value = actual_read(root, selected)
+                        editor.insert("end", " ")
+                        return value
+
+                    with patch.object(workspace, "open_document", side_effect=interrupted_read) as read:
+                        with patch.object(workspace, "save_document") as save:
+                            self.assertFalse(panel.reload_current())
+                    read.assert_called_once_with(path.parent, path)
+                    save.assert_not_called()
+                    panel._record_draft_step.assert_not_called()
+                    panel._record_step.assert_not_called()
+                    self.assertIs(state["document"], original)
+                    self.assertEqual(editor.get(), '{"draft":1}' + (" " if change == "late_edit" else ""))
+                    self.assertNotIn("synthetic private filesystem text", panel.status_var.get())
+                    self.assertEqual(path.read_bytes(), b"{}")
+
+    def test_reload_cancel_and_clean_noop_do_not_write_or_change_history(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for dirty in (True, False):
+                with self.subTest(dirty=dirty):
+                    path = Path(directory).resolve() / f"{dirty}.json"
+                    contents = '{"draft":1}' if dirty else "{}"
+                    panel, state, editor = self._reload_text_panel(path, contents)
+                    original = state["document"]
+                    state["validated_text"] = contents
+                    panel.messagebox.askyesnocancel.return_value = None
+                    with patch.object(workspace, "save_document") as save:
+                        with patch.object(workspace, "open_document", wraps=workspace.open_document) as read:
+                            self.assertIs(panel.reload_current(), not dirty)
+                    if dirty:
+                        read.assert_not_called()
+                        self.assertEqual(panel.messagebox.askyesnocancel.call_args.kwargs["default"], "cancel")
+                    else:
+                        read.assert_called_once_with(path.parent, path)
+                        panel.messagebox.askyesnocancel.assert_not_called()
+                    save.assert_not_called()
+                    panel._record_draft_step.assert_not_called()
+                    panel._record_step.assert_not_called()
+                    self.assertIs(state["document"], original)
+                    self.assertEqual(state["validated_text"], contents)
+                    self.assertEqual(editor.get(), contents)
+                    self.assertEqual(path.read_bytes(), b"{}")
+
+    def test_reload_applies_only_the_approved_save_or_discard(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for save_first in (True, False):
+                with self.subTest(save_first=save_first):
+                    path = Path(directory).resolve() / f"{save_first}.json"
+                    panel, state, editor = self._reload_text_panel(path, '{"draft":1}')
+                    original = state["document"]
+                    disk_text = "{}" if save_first else '{"disk":2}'
+                    if not save_first:
+                        path.write_text(disk_text, encoding="utf-8")
+                    panel.messagebox.askyesnocancel.return_value = save_first
+                    actual_read = workspace.open_document
+                    expected = '{"draft":1}' if save_first else disk_text
+                    observed = []
+
+                    def observe_read(root, selected):
+                        observed.append((selected.read_text(encoding="utf-8"), editor.get()))
+                        return actual_read(root, selected)
+
+                    with patch.object(workspace, "save_document", wraps=workspace.save_document) as save:
+                        with patch.object(workspace, "open_document", side_effect=observe_read):
+                            self.assertTrue(panel.reload_current())
+                    if save_first:
+                        save.assert_called_once_with(path.parent, original, '{"draft":1}')
+                        self.assertEqual(state["document"].backup_path.read_bytes(), b"{}")
+                        self.assertEqual([call.args[0] for call in panel._record_step.call_args_list], ["save_text"])
+                    else:
+                        save.assert_not_called()
+                        panel._record_step.assert_not_called()
+                    self.assertEqual(observed[-1], (expected, '{"draft":1}'))
+                    self.assertEqual(path.read_text(encoding="utf-8"), expected)
+                    self.assertEqual(state["document"].text, expected)
+                    self.assertEqual(editor.get(), expected)
+                    self.assertFalse(state["dirty"])
+
+    def test_reload_keeps_the_saved_editor_when_disk_changes_after_save(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory).resolve() / "example.json"
+            panel, state, editor = self._reload_text_panel(path, '{"draft":1}')
+            panel.messagebox.askyesnocancel.return_value = True
+            actual_save = workspace.save_document
+
+            def save_then_change_disk(*args):
+                saved = actual_save(*args)
+                path.write_text('{"external":2}', encoding="utf-8")
+                return saved
+
+            with patch.object(workspace, "save_document", side_effect=save_then_change_disk):
+                self.assertFalse(panel.reload_current())
+            self.assertEqual(editor.get(), '{"draft":1}')
+            self.assertEqual(state["document"].text, '{"draft":1}')
+            self.assertEqual(path.read_bytes(), b'{"external":2}')
+            self.assertEqual([call.args[0] for call in panel._record_step.call_args_list], ["save_text"])
+
+    def test_reload_stops_on_save_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory).resolve() / "example.json"
+            panel, state, editor = self._reload_text_panel(path, '{"draft":1}')
+            original = state["document"]
+            panel.messagebox.askyesnocancel.return_value = True
+            with patch.object(workspace, "save_document", side_effect=OSError("synthetic error")) as save:
+                with patch.object(workspace, "open_document") as read:
+                    self.assertFalse(panel.reload_current())
+            save.assert_called_once_with(path.parent, original, '{"draft":1}')
+            read.assert_not_called()
+            panel._record_step.assert_not_called()
+            self.assertIs(state["document"], original)
+            self.assertTrue(state["dirty"])
+            self.assertEqual(editor.get(), '{"draft":1}')
+            self.assertEqual(path.read_bytes(), b"{}")
 
     def test_validation_and_format_errors_are_localized_without_exposing_exception_text(self):
         cases = (
