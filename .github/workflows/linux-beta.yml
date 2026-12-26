@@ -472,18 +472,26 @@ jobs:
           config="/etc/apt/apt.conf.d/99shadowplayer-noble-$suffix"
           source_dir="/etc/apt/shadowplayer-noble-$suffix"
           state_dir="/var/lib/apt/shadowplayer-noble-$suffix"
-          keyring=/usr/share/keyrings/ubuntu-archive-keyring.gpg
-          for path in / /etc /etc/apt /etc/apt/apt.conf.d /var /var/lib /var/lib/apt /usr /usr/share /usr/share/keyrings "$keyring"; do
+          keyring=/etc/apt/trusted.gpg.d/ubuntu-keyring-2018-archive.gpg
+          if share_mode="$(stat -c '%a' -- /usr/share 2>/dev/null)" && [[ "$share_mode" =~ ^[0-7]{3,4}$ ]]; then
+            printf 'Runner /usr/share mode: %s\n' "$share_mode"
+          fi
+          for path in / /etc /etc/apt /etc/apt/apt.conf.d /etc/apt/trusted.gpg.d /var /var/lib /var/lib/apt "$keyring"; do
+            [[ ! -L "$path" ]] || fail_apt_scope "APT trust path $path: symbolic link."
             if [[ "$path" == "$keyring" ]]; then
-              [[ -f "$path" && -r "$path" ]] || fail_apt_scope 'The Ubuntu archive keyring is unavailable.'
+              [[ -f "$path" && -r "$path" ]] || fail_apt_scope "APT trust path $path: missing or unreadable regular file."
             else
-              [[ -d "$path" && -x "$path" ]] || fail_apt_scope 'An APT parent is not a traversable directory.'
+              [[ -d "$path" && -x "$path" ]] || fail_apt_scope "APT trust path $path: missing or untraversable directory."
             fi
-            [[ ! -L "$path" ]] || fail_apt_scope 'An APT parent or keyring is a symbolic link.'
-            identity="$(stat -c '%u %a' -- "$path")"
-            [[ "$identity" =~ ^0[[:space:]]([0-7]{3,4})$ ]] &&
-              (( (8#${BASH_REMATCH[1]} & 8#022) == 0 )) || fail_apt_scope 'An APT parent or keyring is not root-controlled.'
+            identity="$(stat -c '%u %a' -- "$path" 2>/dev/null)" ||
+              fail_apt_scope "APT trust path $path: could not read owner and mode."
+            [[ "$identity" =~ ^0[[:space:]]([0-7]{3,4})$ ]] ||
+              fail_apt_scope "APT trust path $path: expected UID 0 and a valid mode."
+            (( (8#${BASH_REMATCH[1]} & 8#022) == 0 )) ||
+              fail_apt_scope "APT trust path $path: group or world writable."
           done
+          sudo -u _apt -- /usr/bin/test -r "$keyring" ||
+            fail_apt_scope "APT trust path $keyring: unreadable by _apt."
           for path in "$config" "$source_dir" "$state_dir"; do
             [[ ! -e "$path" && ! -L "$path" ]] || fail_apt_scope 'The per-run APT configuration or state already exists.'
           done
@@ -498,14 +506,14 @@ jobs:
           Suites: noble noble-updates
           Components: main universe
           Architectures: amd64
-          Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+          Signed-By: /etc/apt/trusted.gpg.d/ubuntu-keyring-2018-archive.gpg F6ECB3762474EDA9D21B7022871920D1991BC93C
 
           Types: deb
           URIs: https://security.ubuntu.com/ubuntu
           Suites: noble-security
           Components: main universe
           Architectures: amd64
-          Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+          Signed-By: /etc/apt/trusted.gpg.d/ubuntu-keyring-2018-archive.gpg F6ECB3762474EDA9D21B7022871920D1991BC93C
           SOURCES
           write_new_apt_file "$source_dir/preferences" </dev/null
           # Fixed literal URLs and the Ubuntu keyring exclude alternate mirrors and third-party indexes.
@@ -527,8 +535,9 @@ jobs:
           APT_CONFIG_FILE
           require_apt_option() {
             local active
-            active="$(/usr/bin/apt-config shell CHECK "$1")"
-            [[ "$active" == "CHECK='$2'" ]] || fail_apt_scope 'The effective APT configuration does not match the isolated Noble settings.'
+            active="$(/usr/bin/apt-config shell CHECK "$1" 2>/dev/null)" ||
+              fail_apt_scope "APT configuration $1: apt-config shell failed."
+            [[ "$active" == "CHECK='$2'" ]] || fail_apt_scope "APT configuration $1: missing or unexpected value."
           }
           require_apt_option Dir::Etc::sourcelist "$source_dir/ubuntu.sources"
           require_apt_option Dir::Etc::sourceparts "$source_dir/sourceparts"
@@ -545,42 +554,50 @@ jobs:
           require_apt_option APT::Get::allow-downgrades false
           sudo /usr/bin/apt-get update --error-on=any
           verify_ubuntu_indexes() {
-            local policy
-            policy="$(LC_ALL=C /usr/bin/apt-cache policy 2>&1)" || fail_apt_scope 'The runner user could not read APT policy.'
-            if ! printf '%s\n' "$policy" | LC_ALL=C awk '
-              function reject() { invalid = 1; exit 1 }
+            local policy reason
+            policy="$(LC_ALL=C /usr/bin/apt-cache policy 2>&1)" ||
+              fail_apt_scope 'APT policy: apt-cache policy failed for the runner user.'
+            if ! reason="$(printf '%s\n' "$policy" | LC_ALL=C awk '
+              function reject(reason) { print reason; invalid = 1; exit 1 }
               NF == 0 || $0 == "Package files:" || $0 == "Pinned packages:" { next }
               $1 ~ /^[0-9]+$/ {
-                if (state) reject()
+                if (state) reject("incomplete-index")
                 if (NF == 2 && $2 == "/var/lib/dpkg/status") next
-                if (NF != 5 || $4 !~ /^(amd64|all)$/ || $5 != "Packages") reject()
+                if (NF != 5 || $4 !~ /^(amd64|all)$/ || $5 != "Packages") reject("index-format")
                 arch = $4
-                if (split($3, fields, "/") != 2 || fields[2] !~ /^(main|universe)$/) reject()
+                if (split($3, fields, "/") != 2 || fields[2] !~ /^(main|universe)$/) reject("component")
                 suite = fields[1]
                 component = fields[2]
-                if (suite !~ /^(noble|noble-updates|noble-security)$/) reject()
+                if (suite !~ /^(noble|noble-updates|noble-security)$/) reject("suite")
                 host = suite == "noble-security" ? "security.ubuntu.com" : "archive.ubuntu.com"
-                if ($2 != "https://" host "/ubuntu" && $2 != "https://" host "/ubuntu/") reject()
+                if ($2 != "https://" host "/ubuntu" && $2 != "https://" host "/ubuntu/") reject("index-url")
                 state = 1
                 next
               }
               $1 == "release" && NF == 2 {
                 if (state == 0 && $2 == "a=now") next
                 if (state != 1 || $2 !~ /(^|,)o=Ubuntu(,|$)/ || $2 !~ ("(^|,)a=" suite "(,|$)") ||
-                    $2 !~ ("(^|,)c=" component "(,|$)") || $2 !~ ("(^|,)b=" arch "(,|$)")) reject()
+                    $2 !~ ("(^|,)c=" component "(,|$)") || $2 !~ ("(^|,)b=" arch "(,|$)")) reject("release-metadata")
                 state = 2
                 next
               }
-              $1 == "origin" && NF == 2 && state == 2 && $2 == host {
-                if (arch == "amd64") seen[suite "/" component] = 1
+              $1 == "origin" {
+                if (NF != 2 || state != 2 || $2 != host) reject("origin")
+                key = suite "/" component
+                if (arch == "amd64" && !(key in seen)) {
+                  seen[key] = 1
+                  count++
+                }
                 state = 0
                 next
               }
-              { reject() }
+              { reject("unexpected-line") }
               END {
-                if (invalid || state || length(seen) != 6) exit 1
-              }'; then
-              fail_apt_scope 'APT policy did not expose exactly the signed Ubuntu Noble main/universe indexes; packaging stopped.'
+                if (invalid) exit 1
+                if (state) { print "incomplete-index"; exit 1 }
+                if (count != 6) { print "missing-amd64-index"; exit 1 }
+              }')"; then
+              fail_apt_scope "APT Noble index verification failed (${reason:-awk-error})."
             fi
           }
           verify_ubuntu_indexes
