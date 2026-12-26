@@ -1460,10 +1460,11 @@ class PracticeWindow:
         source_row.grid(row=7, column=0, columnspan=2, sticky="ew", padx=8, pady=3)
         ttk.Label(source_row, text="Teach input source").pack(side="left", padx=(0, 8))
         self.source_controls = []
+        # OpenAI-Codex_SourceCode01: This isolated round uses the default controller binding.
         for text, source in (
             ("Keyboard arrows / Space", "manual_keyboard"),
             ("Canvas pointer", "manual_pointer"),
-            ("Game controller · WinMM slot 0", "manual_game_controller"),
+            ("Game controller · fixed slot 0", "manual_game_controller"),
         ):
             control = ttk.Radiobutton(
                 source_row, text=text, value=source, variable=self.source_var,

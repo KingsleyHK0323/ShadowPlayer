@@ -1,5 +1,6 @@
-"""Offline input adapter checks with injected Windows API responses. OpenAI-Codex_beta_teach_inputs."""
+"""Offline input adapter checks with synthetic device responses. OpenAI-Codex_beta_teach_inputs."""
 # OpenAI-Codex_Source_Code_03
+# Signature: OpenAI-Codex_SourceCode05
 
 import ast
 import ctypes
@@ -395,17 +396,93 @@ class InputDeviceTests(unittest.TestCase):
         self.assertEqual(api.calls, [])
         combined = session.poll(focused=True, canvas_handle=77)
         self.assertGreater(combined, 0)
+        self.assertEqual(session.status["Steering wheel"], "connected · WinMM slot 1")
         self.assertEqual([call for call in api.calls if call[0] == "read"],
                          [("read", 0), ("read", 1)])
         api.readings[1] = None
         disconnected = session.poll(focused=True, canvas_handle=77)
         self.assertLess(disconnected, 0)
-        self.assertIn("disconnected", session.status["Steering wheel"])
+        self.assertEqual(session.status["Steering wheel"], "disconnected · WinMM slot 1")
         api.readings[0] = None
         self.assertEqual(session.poll(focused=True, canvas_handle=77), 0.0)
         session.stop()
         self.assertFalse(session.active)
         self.assertIsNone(session.poll(focused=False, canvas_handle=77))
+
+    def test_linux_slot_reports_one_backend_label_for_each_selected_source(self):
+        class SyntheticSlot:
+            reading = devices.JoystickReading(
+                (32767,) * 6, 0, axis_available=(True, True, False, False, False, False),
+                observed_buttons=frozenset(), pov_available=False,
+            )
+            closed = False
+
+            def poll(self):
+                return self.reading
+
+            def close(self):
+                self.closed = True
+
+        class SyntheticJoystickApi:
+            def __init__(self, slot_device):
+                self.slot_device = slot_device
+                self.opened = []
+
+            def open_slot(self, slot):
+                self.opened.append(slot)
+                return self.slot_device
+
+        slot_device = SyntheticSlot()
+        api = SyntheticJoystickApi(slot_device)
+        session = devices.InputDeviceSession(
+            joystick_backend=linux_devices.LinuxJoystickBackend(api=api),
+        )
+        controller, wheel = "Game controller", "Steering wheel"
+        sources = {controller, wheel}
+        session.configure(sources, {
+            controller: devices.JoystickBinding(controller, slot=2, axis="X", use_pov=False),
+            wheel: devices.JoystickBinding(wheel, slot=2, axis="Y", use_pov=False),
+        })
+        self.assertIsNone(session.poll(focused=False))
+        self.assertEqual(api.opened, [])
+
+        session.poll(focused=True)
+        self.assertEqual(api.opened, [2])
+        self.assertEqual(session.status, dict.fromkeys(sources, "connected · Linux joystick slot 2"))
+        self.assertEqual(dict(session.last_control_values), dict.fromkeys(sources, 0.0))
+        self.assertEqual(session.unavailable_sources, frozenset())
+
+        slot_device.reading = None
+        session.poll(focused=True)
+        self.assertEqual(session.status, dict.fromkeys(sources, "disconnected · Linux joystick slot 2"))
+        self.assertEqual(session.last_control_values, ())
+        self.assertEqual(session.unavailable_sources, frozenset(sources))
+
+        self.assertIsNone(session.poll(focused=False))
+        self.assertTrue(slot_device.closed)
+        self.assertEqual(session.status, dict.fromkeys(sources, "stopped"))
+
+    def test_mouse_and_touchpad_use_one_canvas_pointer_status(self):
+        shared = devices.SOURCE_SHARED_POINTER
+        for source in ("mouse", "touchpad"):
+            with self.subTest(source=source):
+                api = FakeWinMM()
+                session = devices.InputDeviceSession(
+                    joystick_backend=devices.WinMMJoystickBackend(api),
+                )
+                session.configure({shared})
+                session.poll(focused=True, paddle_x=240, canvas_width=480)
+                self.assertEqual(session.status, {
+                    "pointer": "Mouse and touchpad share one pointer path on the focused canvas.",
+                })
+                self.assertEqual(session.last_control_values, ())
+                session.receive_pointer(devices.PointerInput(source, 1, 360, 150, True, phase="down"))
+                self.assertEqual(session.last_control_sources, frozenset({shared}))
+                self.assertGreater(session.last_control_value, 0.0)
+                self.assertIsNone(session.poll(focused=False))
+                self.assertEqual(session.last_control_values, ())
+                self.assertEqual(session.status, {"pointer": "stopped"})
+                self.assertEqual(api.calls, [])
 
     def test_controller_availability_distinguishes_disconnect_from_explicit_neutral(self):
         disconnected_api = FakeWinMM({0: None}, count=1)
@@ -468,6 +545,10 @@ class InputDeviceTests(unittest.TestCase):
         self.assertEqual(shared.poll(focused=True, canvas_handle=77), 0.0)
         self.assertEqual(shared.unavailable_sources, frozenset())
         self.assertFalse(shared.selected_sources_are_unavailable)
+        self.assertEqual(
+            shared.status["pointer"],
+            "unavailable (OSError). The native pointer bridge is inactive.",
+        )
 
         mixed = devices.InputDeviceSession(pointer_bridge=FailingBridge())
         mixed.configure({"Touchscreen", devices.SOURCE_KEYBOARD})

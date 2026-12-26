@@ -9,6 +9,20 @@ from threading import Thread
 from . import display_language
 from .update_service import UpdateCancellation, UpdateService
 
+_MSI_MISSING_SOURCE = (
+    "If Windows asks for a missing installer from an earlier version, cancel the installation. "
+    "Keep your learning files and other user data.")
+_MSI_SELECT_SETUP = (
+    "Select Windows setup (EXE) and check it separately. "
+    "Use it only if it is verified and matches this MSI's version.")
+_MSI_REOPEN_FOR_SETUP = (
+    "Close this window and reopen the manual update check to select Windows setup (EXE). "
+    "Use it only if it is verified and matches this MSI's version.")
+_MSI_ORIGINAL_SOURCE = (
+    "If that Setup is unavailable or the upgrade still fails, follow the Windows prompt and provide "
+    "the official MSI for the installed version. Do not rename an MSI from another version. "
+    "This may not resolve the issue.")
+
 # Each row is en-US, en-GB, zh-HK, zh-TW, zh-CN.
 MESSAGES = {
     "Software updates": ("Software updates", "Software updates", "軟件更新", "軟體更新", "软件更新"),
@@ -44,6 +58,32 @@ MESSAGES = {
         "已核實 MSI。請在 Windows 檔案總管開啟所示檔案以安裝。",
         "已驗證 MSI。請在 Windows 檔案總管開啟所示檔案以安裝。",
         "已验证 MSI。请在 Windows 文件资源管理器中打开所示文件进行安装。"),
+    _MSI_MISSING_SOURCE: (
+        _MSI_MISSING_SOURCE, _MSI_MISSING_SOURCE,
+        "如果 Windows 要求提供遺失的舊版安裝檔，請取消安裝。保留你的學習檔案及其他使用者資料。",
+        "如果 Windows 要求提供遺失的舊版安裝檔，請取消安裝。保留學習檔案及其他使用者資料。",
+        "如果 Windows 要求提供缺失的旧版安装文件，请取消安装。保留学习文件及其他用户数据。"),
+    _MSI_SELECT_SETUP: (
+        _MSI_SELECT_SETUP, _MSI_SELECT_SETUP,
+        "請選擇「Windows 安裝程式 (EXE)」並另行檢查。只有在檔案已核實且與此 MSI 版本相同時，才可使用。",
+        "請選擇「Windows 安裝程式 (EXE)」並另外檢查。只有在檔案已驗證且與此 MSI 版本相同時，才可使用。",
+        "请选择“Windows 安装程序 (EXE)”并单独检查。仅在文件已验证且与此 MSI 版本相同时使用。"),
+    _MSI_REOPEN_FOR_SETUP: (
+        _MSI_REOPEN_FOR_SETUP, _MSI_REOPEN_FOR_SETUP,
+        "請關閉此視窗，重新開啟手動更新檢查，再選擇「Windows 安裝程式 (EXE)」。"
+        "只有在檔案已核實且與此 MSI 版本相同時，才可使用。",
+        "請關閉此視窗，重新開啟手動更新檢查，再選擇「Windows 安裝程式 (EXE)」。"
+        "只有在檔案已驗證且與此 MSI 版本相同時，才可使用。",
+        "请关闭此窗口，重新打开手动更新检查，再选择“Windows 安装程序 (EXE)”。"
+        "仅在文件已验证且与此 MSI 版本相同时使用。"),
+    _MSI_ORIGINAL_SOURCE: (
+        _MSI_ORIGINAL_SOURCE, _MSI_ORIGINAL_SOURCE,
+        "如無法取得該安裝程式，或升級仍然失敗，請依照 Windows 提示，提供與目前已安裝版本相符的官方 MSI。"
+        "切勿將其他版本的 MSI 改名代用。此方法未必能解決問題。",
+        "若無法取得該安裝程式，或升級仍失敗，請依照 Windows 提示，提供與目前已安裝版本相符的官方 MSI。"
+        "請勿將其他版本的 MSI 改名代用。此方法不一定能解決問題。",
+        "如果无法获取该安装程序或升级仍然失败，请按照 Windows 提示，提供与当前已安装版本匹配的官方 MSI。"
+        "请勿将其他版本的 MSI 改名代用。此方法不一定能解决问题。"),
     "Extract the tar.gz archive manually.": (
         "Extract the tar.gz archive manually.",
         "Extract the tar.gz archive manually.",
@@ -344,12 +384,16 @@ def open_update_dialog(parent, *, current_version, platform, channel, language=N
         return (verified is not None and verified.offer.kind == state["selection"]
                 and can_open_package(verified.offer.kind))
 
-    def package_guidance_key(kind):
-        if kind == "msi":
-            return "Install the MSI manually in Windows File Explorer."
+    def msi_source_guidance():
+        setup = _MSI_SELECT_SETUP if choose and "setup" in kinds else _MSI_REOPEN_FOR_SETUP
+        return _MSI_MISSING_SOURCE, setup, _MSI_ORIGINAL_SOURCE
+
+    def package_guidance(kind):
+        if (platform, kind) == ("windows", "msi"):
+            return ("Install the MSI manually in Windows File Explorer.", *msi_source_guidance())
         if kind == "tar":
-            return "Extract the tar.gz archive manually."
-        return ""
+            return ("Extract the tar.gz archive manually.",)
+        return ()
 
     def refresh():
         blocked = unavailable()
@@ -421,7 +465,7 @@ def open_update_dialog(parent, *, current_version, platform, channel, language=N
         submit("install", lambda: service.install(verified, consent=True, cancel=cancelled))
 
     def show_offer(value):
-        set_status(package_guidance_key(value.kind) or "Software updates")
+        set_status(*(package_guidance(value.kind) or ("Software updates",)))
         set_details(
             "Source: {0}\nVersion: {1}\nPublisher: KingsleyHK0323 (unsigned)\n"
             "File: {2}\nSize: {3} bytes\nSHA-256: {4}",
@@ -438,7 +482,7 @@ def open_update_dialog(parent, *, current_version, platform, channel, language=N
         state["offer"] = state["verified"] = None
         state["checked"] = False
         notice, state["notice"] = state["notice"], None
-        set_status(package_guidance_key(chosen))
+        set_status(*package_guidance(chosen))
         set_details()
         # Only the initial selection can reuse the exact offer already verified at startup.
         if notice is not None and chosen in kinds and chosen == notice.kind:
@@ -512,7 +556,10 @@ def open_update_dialog(parent, *, current_version, platform, channel, language=N
                     else:
                         state["offer"] = state["verified"] = None
                         if downloaded_kind == "msi":
-                            set_status("MSI verified. Open the file shown in Windows File Explorer to install it.")
+                            set_status(
+                                "MSI verified. Open the file shown in Windows File Explorer to install it.",
+                                *msi_source_guidance(),
+                            )
                         elif downloaded_kind == "tar":
                             set_status("Archive verified. Extract to a new folder and replace the installation manually after closing ShadowPlayer.")
             elif operation == "install":

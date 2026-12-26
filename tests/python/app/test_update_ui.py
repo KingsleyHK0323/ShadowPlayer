@@ -1157,7 +1157,39 @@ class UpdateUITests(unittest.TestCase):
                 self.service.check.assert_called_once()
 
     def test_msi_download_displays_path_and_manual_install_in_all_languages(self):
-        for code in ("en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN"):
+        english = (
+            "cancel the installation. Keep your learning files and other user data.",
+            "reopen the manual update check to select Windows setup (EXE)",
+            "only if it is verified and matches this MSI's version",
+            "the official MSI for the installed version. Do not rename an MSI from another version.",
+            "This may not resolve the issue.",
+        )
+        expected = {
+            "en-US": english,
+            "en-GB": english,
+            "zh-HK": (
+                "請取消安裝。保留你的學習檔案及其他使用者資料。",
+                "重新開啟手動更新檢查，再選擇「Windows 安裝程式 (EXE)」",
+                "檔案已核實且與此 MSI 版本相同",
+                "與目前已安裝版本相符的官方 MSI。切勿將其他版本的 MSI 改名代用。",
+                "此方法未必能解決問題。",
+            ),
+            "zh-TW": (
+                "請取消安裝。保留學習檔案及其他使用者資料。",
+                "重新開啟手動更新檢查，再選擇「Windows 安裝程式 (EXE)」",
+                "檔案已驗證且與此 MSI 版本相同",
+                "與目前已安裝版本相符的官方 MSI。請勿將其他版本的 MSI 改名代用。",
+                "此方法不一定能解決問題。",
+            ),
+            "zh-CN": (
+                "请取消安装。保留学习文件及其他用户数据。",
+                "重新打开手动更新检查，再选择“Windows 安装程序 (EXE)”",
+                "文件已验证且与此 MSI 版本相同",
+                "与当前已安装版本匹配的官方 MSI。请勿将其他版本的 MSI 改名代用。",
+                "此方法不一定能解决问题。",
+            ),
+        }
+        for code, guidance in expected.items():
             with self.subTest(language=code):
                 self.root.widgets.clear()
                 self.ask.reset_mock()
@@ -1172,8 +1204,11 @@ class UpdateUITests(unittest.TestCase):
                 window.run_idle()
                 status, details = [w.options["textvariable"] for w in self.root.widgets
                                    if "textvariable" in w.options]
-                self.assertEqual(status.get(), ui.translate(
+                self.assertEqual(status.get().splitlines()[0], ui.translate(
                     "Install the MSI manually in Windows File Explorer.", code))
+                self.assertFalse(any(w.options.get("value") == "setup" for w in self.root.widgets))
+                for part in guidance:
+                    self.assertIn(part, status.get())
                 self.ask.return_value = False
                 self.button(ui.translate("Download", code)).invoke()
                 self.service.download.assert_not_called()
@@ -1182,18 +1217,78 @@ class UpdateUITests(unittest.TestCase):
                 window.tick()
                 self.assertIs(self.service.download.call_args.args[0], self.offer)
                 self.assertEqual(details.get(), str(self.verified.path))
-                self.assertEqual(status.get(), ui.translate(
+                verified_status = status.get()
+                self.assertEqual(verified_status.splitlines()[0], ui.translate(
                     "MSI verified. Open the file shown in Windows File Explorer to install it.", code))
+                for part in guidance:
+                    self.assertIn(part, verified_status)
                 self.assertEqual(self.button(ui.translate("Download", code)).options["state"], "disabled")
                 installer = self.button(ui.translate("Open installer", code))
                 self.assertEqual(installer.options["state"], "disabled")
                 installer.options["command"]()
                 self.service.install.assert_not_called()
                 self.assertEqual(self.ask.call_count, 2)
-                self.assertEqual(status.get(), ui.translate(
-                    "MSI verified. Open the file shown in Windows File Explorer to install it.", code))
+                self.assertEqual(status.get(), verified_status)
                 self.service.check.assert_not_called()
                 self.button(ui.translate("Cancel", code)).invoke()
+
+    def test_msi_setup_choice_requires_its_own_check_and_confirmations(self):
+        msi = types.SimpleNamespace(**dict(
+            vars(self.offer), kind="msi", name="synthetic.msi", sha256="b" * 64))
+        saved_msi = types.SimpleNamespace(offer=msi, path=Path(msi.name))
+        self.service.check.side_effect = [msi, self.offer]
+        self.service.download.side_effect = [saved_msi, self.verified]
+        window = ui.open_update_dialog(
+            self.root, current_version="1.0.1", platform="windows", channel="release",
+            language="en-US", service=self.service)
+        window.run_idle()
+        self.radio("msi").invoke()
+        status, details = [w.options["textvariable"] for w in self.root.widgets
+                           if "textvariable" in w.options]
+        self.assertIn("Select Windows setup (EXE) and check it separately.", status.get())
+        self.assertNotIn("reopen the manual update check", status.get())
+        check = self.button("Check selected package")
+        download = self.button("Download")
+        install = self.button("Open installer")
+        check.invoke()
+        window.tick()
+        self.assertIn(msi.sha256, details.get())
+        download.invoke()
+        window.tick()
+        self.assertEqual(details.get(), str(saved_msi.path))
+        self.assertIn("Select Windows setup (EXE) and check it separately.", status.get())
+        self.assertEqual(install.options["state"], "disabled")
+
+        self.radio("setup").invoke()
+        self.assertEqual(details.get(), "")
+        self.assertNotIn("missing installer", status.get())
+        self.assertEqual(download.options["state"], "disabled")
+        self.assertEqual(install.options["state"], "disabled")
+        self.assertEqual(self.ask.call_count, 2)
+        self.service.check.assert_called_once()
+        self.service.download.assert_called_once()
+        self.service.install.assert_not_called()
+
+        check.invoke()
+        window.tick()
+        self.assertEqual(self.service.check.call_args.kwargs["kind"], "setup")
+        self.assertEqual(self.ask.call_count, 3)
+        self.assertIn(self.offer.sha256, details.get())
+        self.assertIn(self.offer.name, details.get())
+        self.assertEqual(install.options["state"], "disabled")
+        download.invoke()
+        window.tick()
+        self.assertEqual(self.ask.call_count, 4)
+        self.assertIs(self.service.download.call_args.args[0], self.offer)
+        self.service.install.assert_not_called()
+        self.ask.return_value = False
+        install.invoke()
+        self.service.install.assert_not_called()
+        self.ask.return_value = True
+        install.invoke()
+        self.assertIs(self.service.install.call_args.args[0], self.verified)
+        self.assertEqual(self.ask.call_count, 6)
+        self.button("Cancel").invoke()
 
     def test_switching_packages_revokes_pending_installer_confirmation(self):
         ui.open_update_dialog(self.root, current_version="1.0.1", platform="windows",

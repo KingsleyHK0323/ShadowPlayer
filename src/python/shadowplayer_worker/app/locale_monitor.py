@@ -129,6 +129,34 @@ MESSAGES: dict[str, tuple[str, str, str, str]] = {
         "监控已停止。搜索结果已清除。",
     ),
 
+    # Visual teaching input sources. OpenAI-Codex_SourceCode03.
+    "Keyboard · preview keys": ("Keyboard · preview keys", "鍵盤 · 預覽按鍵", "鍵盤 · 預覽按鍵", "键盘 · 预览按键"),
+    "Mouse · in-app action buttons": (
+        "Mouse · in-app action buttons", "滑鼠 · App 內動作按鈕", "滑鼠 · App 內動作按鈕", "鼠标 · 应用内动作按钮",
+    ),
+    "Controller · WinMM slot 0": (
+        "Controller · WinMM slot 0", "控制器 · WinMM 插槽 0", "控制器 · WinMM 插槽 0", "控制器 · WinMM 插槽 0",
+    ),
+    "Controller · Linux index 0": (
+        "Controller · Linux index 0", "控制器 · Linux 索引 0", "控制器 · Linux 索引 0", "控制器 · Linux 索引 0",
+    ),
+    ("Select allowed sources for this session. Click the preview to focus teaching keys. "
+     "Left or A labels left, Right or D labels right, and Space or Down labels neutral. "
+     "No keys are read outside this app."): (
+        "Select allowed sources for this session. Click the preview to focus teaching keys. "
+        "Left or A labels left, Right or D labels right, and Space or Down labels neutral. "
+        "No keys are read outside this app.",
+        "選擇本次使用階段允許的輸入來源。按一下預覽以聚焦教學按鍵。"
+        "Left 或 A 標記向左，Right 或 D 標記向右，Space 或 Down 標記中立。"
+        "App 不會讀取其介面以外的按鍵。",
+        "選擇本次工作階段允許的輸入來源。點一下預覽，讓教學按鍵取得焦點。"
+        "Left 或 A 標記向左，Right 或 D 標記向右，Space 或 Down 標記中立。"
+        "App 不會讀取其介面以外的按鍵。",
+        "选择本次会话允许的输入来源。点击预览以聚焦教学按键。"
+        "Left 或 A 标记向左，Right 或 D 标记向右，Space 或 Down 标记中立。"
+        "应用不会读取其界面之外的按键。",
+    ),
+
     # Local comparison of two already captured frames
     "Local-only frame comparison": (
         "Local-only frame comparison", "僅限本機的影格比較", "僅限本機的影格比較", "仅限本地的帧比较",

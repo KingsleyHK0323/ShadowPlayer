@@ -1,5 +1,13 @@
 # Change Log
 
+## Unreleased — Controller labels and MSI recovery guidance
+
+- Localize the fixed controller slot 0 label in Practice and the configurable joystick mapping in Teach. Show WinMM slot 0 on Windows and Linux index 0 on Linux in Game Monitor. Report device status using the current backend's slot name.
+- Show Windows MSI recovery guidance in all five display languages. If an earlier installer is missing, cancel and check the same-version Setup EXE separately. An official MSI for the currently installed version remains an option if Windows requests it.
+- Correct the nested Teach viewport test to expect 6 px of outer scrolling when clipped. Check that a focus frame at the viewport edge or fully inside it causes no movement. Hosted validation of this batch is pending.
+
+<!-- Signature: OpenAI-Codex_SourceCode01 -->
+
 ## Unreleased — Keyboard navigation and viewport checks
 
 These changes are in development. The public Snapshot v1.0.1 is a separate release. GitHub-hosted validation is pending.

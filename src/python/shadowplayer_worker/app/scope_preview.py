@@ -6111,25 +6111,62 @@ def main(argv=None, *, _dpi_context_active=False):
 
     source_controls = ttk.Frame(left, style="Panel.TFrame")
     source_controls.pack(side="bottom", fill="x", pady=(10, 0))
-    source_toggle = ttk.Button(source_controls, text="Input sources  ▾",
+    source_toggle_text = tk.StringVar(master=root, value="Input sources  ▾")
+    source_toggle = ttk.Button(source_controls, textvariable=source_toggle_text,
                                command=lambda: toggle_sources())
     source_toggle.pack(fill="x", pady=(0, 6))
-    source_body = ttk.Frame(source_controls, style="Raised.TFrame", padding=8)
+    source_toggle.bind("<FocusIn>", lambda event: reveal_monitor_keyboard_focus(event), add="+")
+    source_padding = 8
+    source_body = ttk.Frame(source_controls, style="Raised.TFrame", padding=source_padding)
     source_body.pack(fill="x")
-    ttk.Label(
+    source_note = ttk.Label(
         source_body,
-        text=("Select allowed sources for this session. Click the preview to focus local teaching keys. "
-              "Keyboard arrows / A-D label left or right; Space / Down labels neutral. "
+        text=("Select allowed sources for this session. Click the preview to focus teaching keys. "
+              "Left or A labels left, Right or D labels right, and Space or Down labels neutral. "
               "No keys are read outside this app."),
         wraplength=185, justify="left",
-    ).pack(anchor="w", pady=(0, 5))
+    )
+    source_note.pack(fill="x", pady=(0, 5))
+    controller_label = ("Controller · Linux index 0" if sys.platform == "linux"
+                        else "Controller · WinMM slot 0")
+    source_checkbuttons = []
     for label, value in (("Keyboard · preview keys", "keyboard"),
                          ("Mouse · in-app action buttons", "mouse"),
-                         ("Controller · WinMM slot 0 X/buttons", "controller")):
-        ttk.Checkbutton(
-            source_body, text=label, variable=visual_source_vars[value],
+                         (controller_label, "controller")):
+        caption = tk.StringVar(master=source_body)
+        checkbutton = ttk.Checkbutton(
+            source_body, textvariable=caption, variable=visual_source_vars[value], takefocus=True,
             command=lambda source=value: visual_input_source_changed(source),
-        ).pack(anchor="w")
+        )
+        checkbutton.pack(fill="x")
+        checkbutton.bind("<FocusIn>", lambda event: reveal_monitor_keyboard_focus(event), add="+")
+        source_checkbuttons.append((checkbutton, label, caption))
+
+    def refresh_monitor_input_sources(code=None):
+        # OpenAI-Codex_SourceCode03: wrap only display labels and leave source values untouched.
+        width = source_body.winfo_width() - 2 * source_padding - 4
+        if width <= 0:
+            return
+        if str(source_note.cget("wraplength")) != str(width):
+            source_note.configure(wraplength=width)
+        style = ttk.Style(source_body)
+        minimum_chrome = round(32 * max(0.75, source_body.winfo_fpixels("1i") / 96.0))
+        for checkbutton, label, caption in source_checkbuttons:
+            font = style.lookup(checkbutton.cget("style") or "TCheckbutton", "font") or "TkDefaultFont"
+
+            def measure(line):
+                return int(source_body.tk.call("font", "measure", font, line))
+
+            current = caption.get()
+            chrome = max(minimum_chrome, checkbutton.winfo_reqwidth()
+                         - max(map(measure, current.split("\n"))))
+            wrapped = wrap_display_text(language.text(label, code), max(1, width - chrome), measure)
+            if wrapped != current:
+                caption.set(wrapped)
+
+    source_body._shadowplayer_refresh_choice_labels = refresh_monitor_input_sources
+    for source_event in ("<Configure>", "<Map>", "<<ThemeChanged>>"):
+        source_body.bind(source_event, lambda _event: refresh_monitor_input_sources(), add="+")
 
     center_header = ttk.Frame(center, style="Panel.TFrame")
     center_header.pack(fill="x")
@@ -7619,16 +7656,18 @@ def main(argv=None, *, _dpi_context_active=False):
             return
         update_imitate_game_scroll_region()
 
-    def reveal_imitate_game_focus(event):
+    def reveal_imitate_game_focus(event=None, *, focused=None):
+        if focused is None:
+            focused = event.widget
         try:
             canvas_left = imitate_game_canvas.winfo_rootx() + scroll_focus_inset
             canvas_top = imitate_game_canvas.winfo_rooty() + scroll_focus_inset
             canvas_right = canvas_left + scroll_viewport_extent(imitate_game_canvas.winfo_width())
             canvas_bottom = canvas_top + scroll_viewport_extent(imitate_game_canvas.winfo_height())
-            focused_left = event.widget.winfo_rootx()
-            focused_top = event.widget.winfo_rooty()
-            focused_right = focused_left + max(1, event.widget.winfo_width())
-            focused_bottom = focused_top + max(1, event.widget.winfo_height())
+            focused_left = focused.winfo_rootx()
+            focused_top = focused.winfo_rooty()
+            focused_right = focused_left + max(1, focused.winfo_width())
+            focused_bottom = focused_top + max(1, focused.winfo_height())
             bounds = imitate_game_canvas.bbox("all")
             if bounds is None:
                 return
@@ -7636,33 +7675,91 @@ def main(argv=None, *, _dpi_context_active=False):
             total_height = max(1, bounds[3] - bounds[1])
             current_x = imitate_game_canvas.xview()[0]
             current_y = imitate_game_canvas.yview()[0]
-            if focused_left < canvas_left:
-                current_x -= (canvas_left - focused_left) / total_width
+            next_x, next_y = current_x, current_y
+            if (focused_left < canvas_left
+                    or focused_right - focused_left > canvas_right - canvas_left):
+                next_x -= (canvas_left - focused_left) / total_width
             elif focused_right > canvas_right:
-                current_x += (focused_right - canvas_right) / total_width
-            if focused_top < canvas_top:
-                current_y -= (canvas_top - focused_top) / total_height
+                next_x += (focused_right - canvas_right) / total_width
+            if (focused_top < canvas_top
+                    or focused_bottom - focused_top > canvas_bottom - canvas_top):
+                next_y -= (canvas_top - focused_top) / total_height
             elif focused_bottom > canvas_bottom:
-                current_y += (focused_bottom - canvas_bottom) / total_height
-            imitate_game_canvas.xview_moveto(min(1.0, max(0.0, current_x)))
-            imitate_game_canvas.yview_moveto(min(1.0, max(0.0, current_y)))
+                next_y += (focused_bottom - canvas_bottom) / total_height
+            next_x = min(1.0, max(0.0, next_x))
+            next_y = min(1.0, max(0.0, next_y))
+            if next_x != current_x:
+                imitate_game_canvas.xview_moveto(next_x)
+            if next_y != current_y:
+                imitate_game_canvas.yview_moveto(next_y)
+            return next_x != current_x or next_y != current_y
         except tk.TclError:
-            return
+            return False
 
-    def bind_imitate_game_focus_widgets(widget):
+    # OpenAI-Codex_SourceCode03: reveal the actual focus after nested layout and ancestor events.
+    imitate_page_viewport = desktop_shell._scroll_pages["imitate"]
+    imitate_focus_job = None
+    imitate_game_content_size = None
+
+    def reveal_current_imitate_focus():
+        nonlocal imitate_focus_job
+        try:
+            if active_page != "imitate" or not imitate_game_canvas.winfo_ismapped():
+                return
+            imitate_game_canvas.update_idletasks()
+            if active_page != "imitate" or not imitate_game_canvas.winfo_ismapped():
+                return
+            focused = root.focus_get()
+            ancestor = focused
+            while ancestor is not None and ancestor is not imitate_game_host:
+                ancestor = getattr(ancestor, "master", None)
+            if ancestor is None or focused is imitate_game_host or not focused.winfo_ismapped():
+                return
+            # The fixed game Canvas is inside the frame used for its focus outline.
+            target = focused.master if focused.winfo_class() == "Canvas" else focused
+            if reveal_imitate_game_focus(focused=target):
+                imitate_game_canvas.update_idletasks()
+            if active_page == "imitate" and root.focus_get() is focused and focused.winfo_ismapped():
+                imitate_page_viewport.reveal(target)
+        except (KeyError, tk.TclError):
+            return
+        finally:
+            imitate_focus_job = None
+
+    def schedule_imitate_focus_reveal(_event=None):
+        nonlocal imitate_focus_job
+        if active_page == "imitate" and imitate_focus_job is None:
+            imitate_focus_job = root.after_idle(reveal_current_imitate_focus)
+
+    def schedule_imitate_content_resize(event):
+        nonlocal imitate_game_content_size
+        size = event.width, event.height
+        if size != imitate_game_content_size:
+            # Scrolling also moves the canvas's embedded window without resizing it.
+            imitate_game_content_size = size
+            schedule_imitate_focus_reveal()
+
+    def bind_imitate_game_focus_widgets(widget, *, callback=None, board_geometry=None):
+        if callback is None:
+            callback = reveal_imitate_game_focus
         try:
             children = widget.winfo_children()
         except tk.TclError:
             return
         for child in children:
             try:
-                child.bind("<FocusIn>", reveal_imitate_game_focus, add="+")
+                child.bind("<FocusIn>", callback, add="+")
+                if board_geometry is not None and child.winfo_class() == "Canvas":
+                    widget.bind("<Configure>", board_geometry, add="+")
             except tk.TclError:
                 pass
-            bind_imitate_game_focus_widgets(child)
+            bind_imitate_game_focus_widgets(child, callback=callback, board_geometry=board_geometry)
 
     imitate_game_canvas.bind("<Configure>", resize_imitate_game_viewport)
+    imitate_game_canvas.bind("<Configure>", schedule_imitate_focus_reveal, add="+")
     imitate_game_host.bind("<Configure>", update_imitate_game_scroll_region)
+    imitate_game_host.bind("<Configure>", schedule_imitate_content_resize, add="+")
+    imitate_page_viewport.canvas.bind("<Configure>", schedule_imitate_focus_reveal, add="+")
     source_policy_scroll_host = ttk.Frame(
         imitate_layout, style="Shell.TFrame", width=220, height=320,
     )
@@ -8053,10 +8150,10 @@ def main(argv=None, *, _dpi_context_active=False):
         source_controls_open = not source_controls_open
         if source_controls_open:
             source_body.pack(fill="x")
-            source_toggle.configure(text="Input sources  ▾")
+            source_toggle_text.set("Input sources  ▾")
         else:
             source_body.pack_forget()
-            source_toggle.configure(text="Input sources  ▸")
+            source_toggle_text.set("Input sources  ▸")
 
     def append_log_event(message):
         message = _safe_configured_text(message, current_configured_secrets())
@@ -13959,8 +14056,8 @@ def main(argv=None, *, _dpi_context_active=False):
         if widget not in (
                 visual_label_entry, visual_keyboard_focus_button,
                 visual_mouse_strength_scale, visual_mouse_strength_button,
-                visual_mouse_click_button, canvas,
-        ):
+                visual_mouse_click_button, canvas, source_toggle,
+        ) and all(widget is not control for control, _label, _caption in source_checkbuttons):
             return
         try:
             if (not monitor_scroll_canvas.winfo_exists()
@@ -16713,10 +16810,11 @@ def main(argv=None, *, _dpi_context_active=False):
             values=tuple(language_names.values()), state="readonly", takefocus=True,
         ).pack(fill="x", pady=(0, 4))
         consent = tk.BooleanVar(value=home_storage_consent.get())
+        # Let ttk skip these checkbuttons when disabled during Tab traversal. OpenAI-Codex_SourceCode05
         storage_choice = ttk.Checkbutton(
             preferences,
             text="Save home and display language preferences and recent local ZIP metadata on this device",
-            variable=consent, takefocus=True,
+            variable=consent,
         )
         storage_choice.pack(anchor="w", pady=(6, 2))
         if linux_storage_disabled:
@@ -16735,7 +16833,7 @@ def main(argv=None, *, _dpi_context_active=False):
 
         automatic_updates_choice = ttk.Checkbutton(
             preferences, text=update_text("Allow automatic update checks", language.current()),
-            variable=update_choice, command=mark_update_choice, takefocus=True,
+            variable=update_choice, command=mark_update_choice,
         )
         automatic_updates_choice.pack(anchor="w", pady=(6, 2))
         if linux_storage_disabled:
@@ -22197,7 +22295,11 @@ def main(argv=None, *, _dpi_context_active=False):
         sys.platform, api, enabled=linux_canvas_available,
     ))
     imitate_controller = create_embedded_play(imitate_game_host, model, **imitate_options)
-    bind_imitate_game_focus_widgets(imitate_game_host)
+    bind_imitate_game_focus_widgets(
+        imitate_game_host, callback=schedule_imitate_focus_reveal,
+        board_geometry=schedule_imitate_focus_reveal,
+    )
+    root.bind("<FocusIn>", schedule_imitate_focus_reveal, add="+")
     source_policy_category.bind("<<ComboboxSelected>>", source_policy_category_changed)
     def export_selection_changed(*_args):
         export_review_epoch[0] += 1

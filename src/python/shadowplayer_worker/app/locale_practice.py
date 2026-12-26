@@ -80,11 +80,12 @@ MESSAGES: dict[str, tuple[str, str, str, str]] = {
         "键盘方向键 / Space",
     ),
     "Canvas pointer": ("Canvas pointer", "畫布指標", "畫布指標", "画布指针"),
-    "Game controller · WinMM slot 0": (
-        "Game controller · WinMM slot 0",
-        "遊戲控制器 · WinMM 插槽 0",
-        "遊戲控制器 · WinMM 插槽 0",
-        "游戏控制器 · WinMM 插槽 0",
+    # OpenAI-Codex_SourceCode01: Distinguish the fixed Practice slot from the Teach mapping.
+    "Game controller · fixed slot 0": (
+        "Game controller · fixed slot 0",
+        "遊戲控制器 · 固定插槽 0",
+        "遊戲控制器 · 固定插槽 0",
+        "游戏控制器 · 固定插槽 0",
     ),
     "Per-round policy (Teach always records manual input):": (
         "Per-round policy (Teach always records manual input):",
@@ -473,11 +474,17 @@ MESSAGES: dict[str, tuple[str, str, str, str]] = {
         "觸控板游標移動可能無法與滑鼠區分。只有在可用時才會使用 Windows 11 PT_TOUCHPAD 支援。",
         "触控板光标移动可能无法与鼠标区分。仅在可用时使用 Windows 11 PT_TOUCHPAD 支持。",
     ),
-    "WinMM slot and control mapping": (
-        "WinMM slot and control mapping",
-        "WinMM 插槽及控制對應",
-        "WinMM 插槽及控制對應",
-        "WinMM 插槽和控制映射",
+    "Touchpad cursor movement may be indistinguishable from a mouse.": (
+        "Touchpad cursor movement may be indistinguishable from a mouse.",
+        "觸控板游標移動可能無法與滑鼠區分。",
+        "觸控板游標移動可能無法與滑鼠區分。",
+        "触控板光标移动可能无法与鼠标区分。",
+    ),
+    "Joystick slot and control mapping": (
+        "Joystick slot and control mapping",
+        "搖桿插槽及控制對應",
+        "搖桿插槽及控制對應",
+        "摇杆插槽和控制映射",
     ),
     "Each row maps one selected joystick slot to horizontal practice control. Calibrate min/center/max, dead zone, inversion, buttons and POV. For accelerator, brake, clutch or other one-way pedals, select Unipolar and choose whether rest is at min or max.": (
         "Each row maps one selected joystick slot to horizontal practice control. Calibrate min/centre/max, dead zone, inversion, buttons and POV. For accelerator, brake, clutch or other one-way pedals, select Unipolar and choose whether rest is at min or max.",

@@ -4306,12 +4306,137 @@ class ScopeTests(unittest.TestCase):
         outer.canvas.yview_moveto.assert_called_once_with(260 / 900)
         board.focus_set.assert_not_called()
 
+        # OpenAI-Codex_SourceCode01: The ring fits the inner view but clips the outer view by 6 px.
         movement.clear()
+        outer.canvas.xview_moveto.reset_mock()
+        outer.canvas.yview_moveto.reset_mock()
         inner.winfo_rootx.return_value, inner.winfo_rooty.return_value = 60, 100
         ring.winfo_rootx.return_value, ring.winfo_rooty.return_value = 80, 120
         focus(SimpleNamespace(widget=board))
-        self.assertEqual(movement, [])
+        self.assertEqual(movement, ["outer_x"])
+        outer.canvas.xview_moveto.assert_called_once_with(6 / 642)
+        outer.canvas.yview_moveto.assert_not_called()
+
+        for ring_left in (74, 70):
+            with self.subTest(ring_left=ring_left):
+                movement.clear()
+                ring.winfo_rootx.return_value = ring_left
+                focus(SimpleNamespace(widget=board))
+                self.assertEqual(movement, [])
+
         inner.update_idletasks.assert_called_once()
+        board.focus_set.assert_not_called()
+
+    def test_imitate_restores_large_scroll_offsets_after_layout_and_outer_rechecks_focus(self):
+        # OpenAI-Codex_SourceCode03: model a late ancestor event and both real viewport paths.
+        from textwrap import indent
+        from shadowplayer_worker.app import desktop_shell
+
+        source = Path(scope_module.__file__)
+        main = next(node for node in ast.parse(source.read_text(encoding="utf-8")).body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        callbacks = {node.name: node for node in main.body if isinstance(node, ast.FunctionDef)}
+        names = ("scroll_viewport_extent", "reveal_imitate_game_focus", "reveal_current_imitate_focus",
+                 "schedule_imitate_focus_reveal", "schedule_imitate_content_resize",
+                 "bind_imitate_game_focus_widgets")
+        factory_source = (
+            "def make_focus_callbacks():\n    imitate_focus_job = None\n    imitate_game_content_size = None\n"
+            + "\n".join(indent(ast.unparse(callbacks[name]), "    ") for name in names)
+            + "\n    return schedule_imitate_focus_reveal, schedule_imitate_content_resize, bind_imitate_game_focus_widgets\n"
+        )
+
+        outer = object.__new__(desktop_shell._ScrollPage)
+        outer.canvas, outer.content = Mock(), Mock()
+        inner = Mock(master=outer.content)
+        host, root = Mock(master=inner), Mock()
+        ring = Mock(master=host)
+        board = Mock(master=ring)
+        unrelated = Mock(master=None)
+        host.winfo_children.return_value = [ring]
+        ring.winfo_children.return_value = [board]
+        board.winfo_children.return_value = []
+        board.winfo_class.return_value = "Canvas"
+        board.winfo_ismapped.return_value = inner.winfo_ismapped.return_value = True
+        board.winfo_width.return_value, board.winfo_height.return_value = 480, 300
+        ring.winfo_ismapped.return_value = True
+        ring.winfo_width.return_value, ring.winfo_height.return_value = 486, 306
+        inner.winfo_rootx.return_value, inner.winfo_rooty.return_value = 240, 120
+        inner.winfo_width.return_value, inner.winfo_height.return_value = 530, 466
+        inner.bbox.return_value = (0, 0, 1700, 950)
+        inner.xview.return_value, inner.yview.return_value = (1129 / 1700, 0.9), (0.2, 0.8)
+        outer.canvas.winfo_rootx.return_value, outer.canvas.winfo_rooty.return_value = 305, 310
+        outer.canvas.winfo_width.return_value, outer.canvas.winfo_height.return_value = 600, 450
+        outer.canvas.bbox.return_value = (0, 0, 1100, 1080)
+        outer.canvas.canvasx.return_value, outer.canvas.canvasy.return_value = 75, 100
+        root.after_idle.return_value = "focus-job"
+        env = dict(root=root, tk=SimpleNamespace(TclError=RuntimeError), active_page="imitate",
+                   imitate_game_host=host, imitate_game_canvas=inner,
+                   imitate_page_viewport=outer, scroll_focus_inset=2)
+        exec(compile(factory_source, str(source), "exec"), env)
+        schedule, resize_content, bind = env["make_focus_callbacks"]()
+        bind(host, callback=schedule, board_geometry=schedule)
+        board.bind.assert_called_once_with("<FocusIn>", schedule, add="+")
+        ring.bind.assert_any_call("<Configure>", schedule, add="+")
+
+        for state in ("board_stays_focused", "content_reflows_after_focus",
+                      "focus_changes_during_inner_scroll", "page_left_before_idle"):
+            with self.subTest(state=state):
+                movement = []
+                root.reset_mock()
+                inner.reset_mock()
+                outer.canvas.reset_mock()
+                root.focus_get.return_value = None
+                env["active_page"] = "imitate"
+                ring.winfo_rootx.return_value, ring.winfo_rooty.return_value = -867, 395
+                inner.xview_moveto.side_effect = lambda _offset: movement.append("inner_x")
+                inner.yview_moveto.side_effect = lambda _offset: movement.append("inner_y")
+                outer.canvas.xview_moveto.side_effect = lambda _offset: movement.append("outer_x")
+                outer.canvas.yview_moveto.side_effect = lambda _offset: movement.append("outer_y")
+
+                def settle_layout():
+                    if not movement:
+                        movement.append("layout")
+                        root.focus_get.return_value = board
+                    else:
+                        self.assertEqual(movement, ["layout", "inner_x", "inner_y"])
+                        movement.append("inner_settled")
+                        ring.winfo_rootx.return_value, ring.winfo_rooty.return_value = 242, 278
+                        if state == "focus_changes_during_inner_scroll":
+                            root.focus_get.return_value = unrelated
+
+                inner.update_idletasks.side_effect = settle_layout
+                if state == "content_reflows_after_focus":
+                    root.focus_get.return_value = board
+                    resize_content(SimpleNamespace(widget=host, width=1700, height=950))
+                    schedule(SimpleNamespace(widget=ring))
+                else:
+                    board.bind.call_args.args[1](SimpleNamespace(widget=board))
+                    schedule(SimpleNamespace(widget=host))
+                root.after_idle.assert_called_once()
+                if state == "page_left_before_idle":
+                    env["active_page"] = "home"
+                root.after_idle.call_args.args[0]()
+
+                if state == "page_left_before_idle":
+                    self.assertEqual(movement, [])
+                    root.focus_get.assert_not_called()
+                    inner.update_idletasks.assert_not_called()
+                else:
+                    self.assertAlmostEqual(inner.xview_moveto.call_args.args[0], 20 / 1700)
+                    self.assertAlmostEqual(inner.yview_moveto.call_args.args[0], 0.2 + 117 / 950)
+                    expected = ["layout", "inner_x", "inner_y", "inner_settled"]
+                    if state in ("board_stays_focused", "content_reflows_after_focus"):
+                        expected += ["outer_x", "outer_y"]
+                        outer.canvas.xview_moveto.assert_called_once_with(12 / 1100)
+                        outer.canvas.yview_moveto.assert_called_once_with(68 / 1080)
+                    self.assertEqual(movement, expected)
+                if state == "content_reflows_after_focus":
+                    root.after_idle.reset_mock()
+                    resize_content(SimpleNamespace(widget=host, width=1700, height=950, x=-40))
+                    root.after_idle.assert_not_called()
+                root.focus_set.assert_not_called()
+                board.focus_set.assert_not_called()
+                unrelated.focus_set.assert_not_called()
 
     def test_settings_and_imitation_canvas_focus_rings_reserve_scroll_space(self):
         # OpenAI-Codex_SourceCode03
@@ -4420,7 +4545,19 @@ class ScopeTests(unittest.TestCase):
         main = next(node for node in module.body
                     if isinstance(node, ast.FunctionDef) and node.name == "main")
         callbacks = {node.name: node for node in main.body if isinstance(node, ast.FunctionDef)}
-        settings = ast.unparse(callbacks["open_settings"])
+        settings_node = callbacks["open_settings"]
+        settings = ast.unparse(settings_node)
+        # Both controls must defer to the state-aware ttk traversal rule. OpenAI-Codex_SourceCode05
+        for name in ("storage_choice", "automatic_updates_choice"):
+            with self.subTest(focus_control=name):
+                constructor = next(
+                    node.value for node in settings_node.body
+                    if isinstance(node, ast.Assign) and any(
+                        isinstance(target, ast.Name) and target.id == name for target in node.targets
+                    )
+                )
+                self.assertEqual(ast.unparse(constructor.func), "ttk.Checkbutton")
+                self.assertNotIn("takefocus", {option.arg for option in constructor.keywords})
         self.assertIn("preferences = ttk.LabelFrame(body", settings)
         self.assertIn("footer = ttk.Frame(panel", settings)
         self.assertIn("(footer, (save_button, close_button))", settings)
@@ -5909,6 +6046,98 @@ class ScopeTests(unittest.TestCase):
         self.assertLess(verify.lineno, record.lineno)
         self.assertLess(log_write.lineno, record.lineno)
         self.assertIn("The learning ZIP was saved and byte-verified. The JSON log was not added", ast.unparse(exporter))
+
+    def test_monitor_input_labels_wrap_and_preserve_sources_and_focus_reveal(self):
+        # OpenAI-Codex_SourceCode03: exercise the actual Monitor control construction and callbacks.
+        from shadowplayer_worker.app import display_language
+        from shadowplayer_worker.app.desktop_shell import wrap_display_text
+
+        source = Path(scope_module.__file__)
+        main = next(node for node in ast.parse(source.read_text(encoding="utf-8")).body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+
+        def assignment_index(name):
+            return next(index for index, node in enumerate(main.body)
+                        if isinstance(node, ast.Assign)
+                        and any(isinstance(target, ast.Name) and target.id == name
+                                for target in node.targets))
+
+        control_nodes = main.body[assignment_index("source_controls"):assignment_index("center_header")]
+        control_code = compile(ast.Module(body=control_nodes, type_ignores=[]), str(source), "exec")
+
+        class TextValue:
+            def __init__(self, *, master, value=""):
+                self.value = value
+
+            def get(self):
+                return self.value
+
+            def set(self, value):
+                self.value = value
+
+        def widget(parent, **options):
+            control = Mock(master=parent)
+            control.cget.side_effect = lambda name: options.get(name, "")
+            control.configure.side_effect = lambda **updates: options.update(updates)
+            control.tk.call.side_effect = lambda _font, _measure, _family, line: len(line) * 12
+            control.winfo_width.return_value = 185
+            control.winfo_fpixels.return_value = 192
+            control.winfo_reqwidth.side_effect = lambda: 64 + 12 * max(
+                map(len, options["textvariable"].get().split("\n"))
+            )
+            return control
+
+        for platform, controller in (
+            ("win32", "Controller · WinMM slot 0"), ("linux", "Controller · Linux index 0"),
+        ):
+            with self.subTest(platform=platform):
+                sources = {name: Mock() for name in ("keyboard", "mouse", "controller")}
+                change_source = Mock()
+                reveal = Mock()
+                env = dict(
+                    left=Mock(), root=Mock(), sys=SimpleNamespace(platform=platform),
+                    tk=SimpleNamespace(StringVar=TextValue),
+                    ttk=SimpleNamespace(Frame=widget, Label=widget, Button=widget, Checkbutton=widget,
+                                        Style=lambda _parent: Mock(lookup=Mock(return_value="LargeFont"))),
+                    reveal_monitor_keyboard_focus=reveal,
+                    visual_source_vars=sources, visual_input_source_changed=change_source,
+                    language=SimpleNamespace(text=lambda label, code: display_language.text(label, code or "en-US")),
+                    wrap_display_text=wrap_display_text,
+                )
+                exec(control_code, env)
+                body = env["source_body"]
+                controls = env["source_checkbuttons"]
+                self.assertEqual([label for _, label, _ in controls],
+                                 ["Keyboard · preview keys", "Mouse · in-app action buttons", controller])
+                self.assertEqual([button.cget("variable") for button, _, _ in controls], list(sources.values()))
+                self.assertTrue(all(button.cget("takefocus") is True for button, _, _ in controls))
+                focus_controls = [env["source_toggle"]] + [button for button, _, _ in controls]
+                for button in focus_controls:
+                    sequence, callback = button.bind.call_args.args
+                    self.assertEqual(sequence, "<FocusIn>")
+                    self.assertEqual(button.bind.call_args.kwargs, {"add": "+"})
+                    callback(SimpleNamespace(widget=button))
+                self.assertEqual([entry.args[0].widget for entry in reveal.call_args_list], focus_controls)
+                self.assertEqual([entry.args[0] for entry in body.bind.call_args_list],
+                                 ["<Configure>", "<Map>", "<<ThemeChanged>>"])
+                map_body = next(args[1] for args, _ in body.bind.call_args_list if args[0] == "<Map>")
+                map_body(None)
+                self.assertEqual(env["source_note"].cget("wraplength"), 165)
+                for code in ("en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN"):
+                    body._shadowplayer_refresh_choice_labels(code)
+                    for button, label, value in controls:
+                        self.assertEqual("".join(value.get().split()),
+                                         "".join(display_language.text(label, code).split()))
+                        self.assertLessEqual(button.winfo_reqwidth(), 165)
+                        button.focus_set.assert_not_called()
+
+                change_source.assert_not_called()
+                for button, _, _ in controls:
+                    button.cget("command")()
+                self.assertEqual([entry.args for entry in change_source.call_args_list],
+                                 [("keyboard",), ("mouse",), ("controller",)])
+                for source_var in sources.values():
+                    source_var.set.assert_not_called()
 
     def test_monitor_scroll_container_and_ttk_checkbox_options_are_static_safe(self):
         source = Path(__file__).resolve().parents[3] / "src" / "python" / "shadowplayer_worker" / "app" / "scope_preview.py"

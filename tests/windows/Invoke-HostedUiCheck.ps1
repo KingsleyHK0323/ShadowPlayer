@@ -67,6 +67,20 @@ $driverDiagnosticPattern = (
     ' caller_line=(?<caller_line>' + $driverLinePattern + ') inner_line=\k<line>\z'
 )
 
+# OpenAI-Codex_SourceCode05: keep the Settings diagnostic vocabulary aligned with verify_shell_common.py.
+$settingsFocusOffset = '(?:0|-?[1-9][0-9]{0,4})'
+$settingsFocusSize = '(?:0|[1-9][0-9]{0,4})'
+$settingsFocusPair = $settingsFocusSize + ',' + $settingsFocusSize
+$settingsFocusDiagnosticPattern = (
+    '\ASHELL_SETTINGS_FOCUS_FAILED code=(?<code>TAB_FOCUSED_DISABLED_OR_CLIPPED|TAB_MANUAL_UPDATE_CLIPPED|TAB_DID_NOT_SCROLL_TO_CONTROL)' +
+    ' control=(?<control>SAVE|CLOSE|MANUAL_UPDATES|DISPLAY_LANGUAGE|AUTO_UPDATES)' +
+    ' blocker=(?<blocker>DISABLED|CANVAS|DIALOG|PANEL|PREFERENCES|BODY|FOOTER|ANCESTOR|SCROLL)' +
+    ' phase=(?<phase>NORMAL|DISABLED_FIXTURE) locale=(?<locale>en-US|en-GB|zh-HK|zh-TW|zh-CN|other)' +
+    ' scale_pct=(?<scale>0|[1-9][0-9]{0,3}) client_wh=(?<client>' + $settingsFocusPair + ')' +
+    ' control_xywh=(?<geometry>' + $settingsFocusOffset + ',' + $settingsFocusOffset + ',' + $settingsFocusPair + ')' +
+    ' ancestor_wh=(?<ancestor>' + $settingsFocusPair + ') inset=(?<inset>0|[1-9][0-9]{0,3}) depth=(?<depth>0|[1-9][0-9]?)\z'
+)
+
 $workspaceDiagnosticPattern = '\AWORKSPACE_UI_FAIL:(?<code>[A-Za-z0-9_]{1,64}):line=(?<line>[1-9][0-9]{0,5})\z'
 $captureFramePattern = '(?:baseline|masked)=[1-9][0-9]{0,4}x[1-9][0-9]{0,4}:(?:RGB:all-black=(?:true|false)|other:all-black=not-applicable)'
 $captureVariantResultPattern = '(?:match|black|different|error|skipped):dispatch=(?:ok|failed|error|not-called):flush=(?:ok|failed|error|not-called):calls=(?:none|one|multiple)'
@@ -162,6 +176,9 @@ try {
     $safeFailure = $null
     $safeCheck = $null
     $safeCaptureDiagnostic = $null
+    $safeSettingsFocusDiagnostic = $null
+    $settingsFocusCount = 0
+    $isSettingsLayoutFailure = $false
     foreach ($item in $output) {
         if ($Kind -ceq 'workspace') {
             $workspaceMatch = [regex]::Match([string]$item, $workspaceDiagnosticPattern)
@@ -180,6 +197,7 @@ try {
                 $module = $driverMatch.Groups['module'].Value
                 $exceptionKind = $driverMatch.Groups['exception_kind'].Value
                 $phase = $driverMatch.Groups['phase'].Value
+                $isSettingsLayoutFailure = $module -ceq 'verify_shell_common' -and $phase -ceq 'SETTINGS_LAYOUT'
                 $safeFailure = (
                     "APP_SHELL_UI_FAILED stage=DRIVER code=UNEXPECTED_DRIVER_EXCEPTION file=$scriptBase line=$lineNumber" +
                     " module=$module exception_kind=$exceptionKind phase=$phase caller_line=$callerLine inner_line=$lineNumber"
@@ -191,6 +209,23 @@ try {
             $captureMatch = [regex]::Match([string]$item, $captureDiagnosticPattern)
             if ($captureMatch.Success) {
                 $safeCaptureDiagnostic = [string]$item
+                continue
+            }
+        }
+        if ($Kind -ceq 'app_shell') {
+            $settingsFocusMatch = [regex]::Match([string]$item, $settingsFocusDiagnosticPattern)
+            if ($settingsFocusMatch.Success) {
+                $settingsFocusCount++
+                if ($settingsFocusCount -eq 1) {
+                    $fields = $settingsFocusMatch.Groups
+                    $safeSettingsFocusDiagnostic = (
+                        "SHELL_SETTINGS_FOCUS_FAILED code=$($fields['code'].Value) control=$($fields['control'].Value)" +
+                        " blocker=$($fields['blocker'].Value) phase=$($fields['phase'].Value) locale=$($fields['locale'].Value)" +
+                        " scale_pct=$($fields['scale'].Value) client_wh=$($fields['client'].Value)" +
+                        " control_xywh=$($fields['geometry'].Value) ancestor_wh=$($fields['ancestor'].Value)" +
+                        " inset=$($fields['inset'].Value) depth=$($fields['depth'].Value)"
+                    )
+                }
                 continue
             }
         }
@@ -225,6 +260,13 @@ try {
         } catch {
         }
         Write-Output $safeDiagnostic
+        if ($Kind -ceq 'app_shell' -and $isSettingsLayoutFailure -and $settingsFocusCount -eq 1) {
+            try {
+                Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value ("- " + $safeSettingsFocusDiagnostic) -Encoding utf8 -ErrorAction Stop
+            } catch {
+            }
+            Write-Output $safeSettingsFocusDiagnostic
+        }
         if ($Kind -ceq 'app_shell' -and $null -ne $safeCaptureDiagnostic) {
             try {
                 Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value ("- " + $safeCaptureDiagnostic) -Encoding utf8 -ErrorAction Stop

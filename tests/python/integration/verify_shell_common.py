@@ -5,6 +5,7 @@ screen capture, network request, or installation is performed here.
 """
 
 from contextlib import contextmanager
+import sys
 import time
 
 
@@ -442,6 +443,10 @@ def _check_settings_actions(dialog, canvas, top):
         raise ShellCheckFailure("SHELL_SETTINGS", "LANGUAGE_COMBO_STATE", dialog)
 
     actions = (save, close, manual, combo, automatic)
+    roles = dict(zip(
+        actions, ("SAVE", "CLOSE", "MANUAL_UPDATES", "DISPLAY_LANGUAGE", "AUTO_UPDATES"),
+        strict=True,
+    ))
     ancestors = {}
     for action in actions:
         if action.winfo_toplevel() is not dialog or (action in (save, close, manual)
@@ -472,7 +477,29 @@ def _check_settings_actions(dialog, canvas, top):
             and inset <= upper <= canvas.winfo_height() - inset - manual.winfo_height()
         )
 
-    def check_cycle():
+    # Emit only fixed roles and client-relative measurements. OpenAI-Codex_SourceCode05
+    locale = language if language in ("en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN") else "other"
+
+    def focus_failure(code, action, blocker, parent, depth, phase):
+        x, y, width, height, clip_width, clip_height = _relative_bounds(action, parent)
+        clip_inset = inset if parent is canvas else 0
+        failure = ShellCheckFailure(
+            "SHELL_SETTINGS", code, dialog, target=roles[action],
+            geometry=(x, y, width, height, clip_width, clip_height, clip_inset, depth),
+        )
+        dialog_width, dialog_height, scale_pct = failure.layout
+        print(
+            f"SHELL_SETTINGS_FOCUS_FAILED code={code} control={roles[action]} "
+            f"blocker={blocker} phase={phase} locale={locale} scale_pct={scale_pct} "
+            f"client_wh={dialog_width},{dialog_height} "
+            f"control_xywh={x},{y},{width},{height} "
+            f"ancestor_wh={clip_width},{clip_height} inset={clip_inset} depth={depth}",
+            file=sys.stderr,
+            flush=True,
+        )
+        raise failure
+
+    def check_cycle(phase):
         clipped_at_top = {item for item in (manual, combo, automatic)
                           if not _inside(item, canvas, inset=inset)}
         required = set(actions)
@@ -483,15 +510,23 @@ def _check_settings_actions(dialog, canvas, top):
         def observe_focus(action):
             if action not in ancestors:
                 return
-            if action.instate(("disabled",)) or not all(
-                _inside(action, parent, inset=inset if parent is canvas else 0)
-                for parent in ancestors[action]
-            ):
-                raise ShellCheckFailure("SHELL_SETTINGS", "TAB_FOCUSED_DISABLED_OR_CLIPPED", dialog)
+            visibility_code = "TAB_FOCUSED_DISABLED_OR_CLIPPED"
+            if action.instate(("disabled",)):
+                focus_failure(visibility_code, action, "DISABLED", dialog, 0, phase)
+            for depth, parent in enumerate(ancestors[action], start=1):
+                if not _inside(action, parent, inset=inset if parent is canvas else 0):
+                    blocker = {
+                        canvas: "CANVAS", dialog: "DIALOG", canvas.master: "PANEL",
+                        combo.master: "PREFERENCES", combo.master.master: "BODY",
+                        save.master: "FOOTER",
+                    }.get(parent, "ANCESTOR")
+                    focus_failure(visibility_code, action, blocker, parent, depth, phase)
             if action is manual and not manual_visible():
-                raise ShellCheckFailure("SHELL_SETTINGS", "TAB_MANUAL_UPDATE_CLIPPED", dialog)
+                focus_failure("TAB_MANUAL_UPDATE_CLIPPED", action, "CANVAS", canvas,
+                              ancestors[action].index(canvas) + 1, phase)
             if action in clipped_at_top and canvas.yview()[0] <= top[0]:
-                raise ShellCheckFailure("SHELL_SETTINGS", "TAB_DID_NOT_SCROLL_TO_CONTROL", dialog)
+                focus_failure("TAB_DID_NOT_SCROLL_TO_CONTROL", action, "SCROLL", canvas,
+                              ancestors[action].index(canvas) + 1, phase)
             reached.add(action)
 
         _tab_traversal(dialog, stop_at=canvas, on_focus=observe_focus)
@@ -500,7 +535,7 @@ def _check_settings_actions(dialog, canvas, top):
 
     setting_var = str(automatic.cget("variable"))
     automatic_value = dialog.getvar(setting_var)
-    check_cycle()
+    check_cycle("NORMAL")
     if not automatic.instate(("disabled",)):
         # Exercise the explicitly disabled Tk state after checking the unmodified control.
         # This fixture never invokes the checkbox or changes its preference variable.
@@ -510,7 +545,7 @@ def _check_settings_actions(dialog, canvas, top):
             dialog.update_idletasks()
             if canvas.yview() != top or dialog.focus_get() is not canvas:
                 raise ShellCheckFailure("SHELL_SETTINGS", "TAB_FIXTURE_SCROLL_RESET", dialog)
-            check_cycle()
+            check_cycle("DISABLED_FIXTURE")
         finally:
             automatic.state(("!disabled",))
     if dialog.getvar(setting_var) != automatic_value or combo.get() != names[language]:
@@ -747,6 +782,9 @@ def _check_narrow_locales(root, labels, initial, settings_label, style, padding)
                 root.update()
                 if not controls.issubset(_tab_traversal(root, on_focus=check_focus)):
                     raise ShellCheckFailure("SHELL_NAVIGATION", "LOCALE_TAB_UNREACHABLE", root)
+                if code != original:
+                    # The original locale already ran this Settings Tab cycle at this size and scale.
+                    _check_scaled_narrow_settings(root, nav[initial], settings_label)
         finally:
             try:
                 if display_language.current() != original:

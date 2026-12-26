@@ -484,6 +484,8 @@ class WinMMJoystickApi:
 class WinMMJoystickBackend:
     """Poll only selected slots after explicit enablement and canvas focus."""
 
+    slot_label = "WinMM slot"
+
     def __init__(self, api=None):
         self._api = api
 
@@ -1160,7 +1162,9 @@ class InputDeviceSession:
                         canvas_handle, self.enabled_sources,
                     )
                 except (OSError, RuntimeError, AttributeError) as error:
-                    self.status["pointer"] = f"unavailable ({type(error).__name__}); no pointer input is active"
+                    self.status["pointer"] = (
+                        f"unavailable ({type(error).__name__}). The native pointer bridge is inactive."
+                    )
                     pointer_sources = selected_pointer.intersection(
                         (SOURCE_TOUCHSCREEN, SOURCE_STYLUS),
                     )
@@ -1208,13 +1212,10 @@ class InputDeviceSession:
             readings, slot_status = self.joystick_backend.poll(
                 (binding.slot for binding in selected.values()), enabled=True, focused=True,
             )
-            slot_labels = {}
+            slot_label = getattr(self.joystick_backend, "slot_label", "selected slot")
             unavailable_sources = set()
             for source, binding in selected.items():
                 slot_state = slot_status.get(binding.slot, "disconnected")
-                slot_label = getattr(self.joystick_backend, "slot_label", "selected slot")
-                self.status[source] = f"{slot_state} · {slot_label} {binding.slot}"
-                slot_labels[binding.slot] = slot_state
                 reading = readings.get(binding.slot)
                 if reading is not None and _joystick_mapping_available(binding, reading):
                     components = _joystick_reading_components(binding, reading)
@@ -1225,23 +1226,17 @@ class InputDeviceSession:
                     controller_values.append((source, value))
                 else:
                     unavailable_sources.add(source)
-                    if reading is not None:
-                        self.status[source] = (
-                            f"unavailable (no controls mapped) · {slot_label} {binding.slot}"
-                        )
+                    if reading is not None and slot_state == "connected":
+                        slot_state = "unavailable (no controls mapped)"
+                self.status[source] = f"{slot_state} · {slot_label} {binding.slot}"
             self.unavailable_sources = self.unavailable_sources.union(unavailable_sources)
-            for slot, state in slot_labels.items():
-                if state != "connected":
-                    for source, binding in selected.items():
-                        if binding.slot == slot:
-                            self.status[source] = f"{state} · WinMM slot {slot}"
         self.last_joystick_conflict = _has_opposing_components(joystick_components)
         if SOURCE_SHARED_POINTER in self.enabled_sources:
-            self.status.setdefault("pointer", "Mouse/touchpad pointer shares the Windows cursor path.")
+            self.status.setdefault("pointer", "Mouse and touchpad share one pointer path on the focused canvas.")
         if SOURCE_TOUCHSCREEN in self.enabled_sources:
-            self.status.setdefault("touchscreen", "Touchscreen is canvas-scoped; no contact is active.")
+            self.status.setdefault("touchscreen", "Touchscreen input is limited to the focused canvas.")
         if SOURCE_STYLUS in self.enabled_sources:
-            self.status.setdefault("stylus", "Stylus is canvas-scoped; no contact is active.")
+            self.status.setdefault("stylus", "Stylus input is limited to the focused canvas.")
         pointer_controls = self.pointers.controls_by_source(paddle_x, canvas_width)
         self.last_pointer_conflict = self.pointers.has_opposing_controls(paddle_x, canvas_width)
         if pointer_controls:
@@ -1337,3 +1332,4 @@ class InputDeviceSession:
 # Signature: OpenAI-Codex_Observed41
 # Signature: OpenAI-Codex_LinuxInputs
 # Signature: OpenAI-Codex_LinuxCore
+# Signature: OpenAI-Codex_SourceCode05

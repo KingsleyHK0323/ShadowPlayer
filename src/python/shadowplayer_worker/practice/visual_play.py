@@ -1439,15 +1439,20 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
             source_control = ttk.Checkbutton(source_frame, text=source, variable=variable)
             bind_training_text(source_control, source)
             source_controls.append(bind_settings_focus(source_control))
-        source_note = settings_label(source_frame, "Touchpad cursor movement may be indistinguishable from a mouse. Windows 11 PT_TOUCHPAD support is used only if available.", wrap=True)
+        # OpenAI-Codex_SourceCode01: Keep the Windows-specific pointer note on Windows.
+        pointer_note = "Touchpad cursor movement may be indistinguishable from a mouse."
+        if sys.platform == "win32":
+            pointer_note += " Windows 11 PT_TOUCHPAD support is used only if available."
+        source_note = settings_label(source_frame, pointer_note, wrap=True)
 
         def place_source_note(columns):
             source_note.grid(row=(len(source_controls) + columns - 1) // columns, column=0,
                              columnspan=columns, sticky="ew", padx=6, pady=(7, 0))
 
         bind_training_columns(settings_canvas, source_controls, inset=64, on_layout=place_source_note)
-        mapping_frame = ttk.LabelFrame(settings_body, text="WinMM slot and control mapping", padding=8)
-        bind_training_text(mapping_frame, "WinMM slot and control mapping")
+        mapping_title = "Joystick slot and control mapping"
+        mapping_frame = ttk.LabelFrame(settings_body, text=mapping_title, padding=8)
+        bind_training_text(mapping_frame, mapping_title)
         mapping_frame.pack(fill="x", pady=(0, 2))
         settings_label(mapping_frame, "Each row maps one selected joystick slot to horizontal practice control. Calibrate min/center/max, dead zone, inversion, buttons and POV. For accelerator, brake, clutch or other one-way pedals, select Unipolar and choose whether rest is at min or max.", wrap=True).pack(fill="x", anchor="w", pady=(0, 8))
         table = ttk.Frame(mapping_frame)
