@@ -232,6 +232,9 @@ class MouseExampleCallbackTests(unittest.TestCase):
             visual_record_button=record_button,
             visual_keyboard_focus_button=keyboard_focus_button,
             visual_project_status=visual_project_status,
+            # OpenAI-Codex_SourceCode03: keep the extracted callbacks on the production copy.
+            _VISUAL_KEYBOARD_RECORDING_HINT=scope_module._VISUAL_KEYBOARD_RECORDING_HINT,
+            _VISUAL_KEYBOARD_RECORDING_STATUS=scope_module._VISUAL_KEYBOARD_RECORDING_STATUS,
             visual_keyboard_focus=True,
             visual_pressed_keys=set(),
             active_page="monitor",
@@ -513,6 +516,9 @@ class MouseExampleCallbackTests(unittest.TestCase):
         self.assertEqual(
             (baseline.project.examples[0].action, baseline.project.examples[0].input_source),
             (None, "no_action"),
+        )
+        baseline.state["visual_project_status"].set.assert_called_once_with(
+            scope_module._VISUAL_KEYBOARD_RECORDING_STATUS.format(1),
         )
 
         revoked = self._fixture()

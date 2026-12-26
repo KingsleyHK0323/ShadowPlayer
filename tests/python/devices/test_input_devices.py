@@ -501,10 +501,7 @@ class InputDeviceTests(unittest.TestCase):
 
         session.poll(focused=True)
         self.assertEqual(api.opened, [2])
-        self.assertEqual(session.status, {
-            controller: "connected · Linux joystick slot 2",
-            wheel: "connected (selected axis unavailable) · Linux joystick slot 2",
-        })
+        self.assertEqual(session.status, dict.fromkeys(sources, "connected · Linux joystick slot 2"))
         self.assertEqual(dict(session.last_control_values), dict.fromkeys(sources, 0.0))
         self.assertEqual(session.unavailable_sources, frozenset())
 

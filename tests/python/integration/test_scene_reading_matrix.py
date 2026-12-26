@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import sys
 import unittest
+from unittest.mock import patch
 
 from PIL import Image, ImageDraw
 
@@ -17,6 +18,7 @@ sys.path.insert(0, str(_SOURCE_ROOT / "src" / "python"))
 
 from shadowplayer_worker.app.scope_preview import AIRequestMailbox
 from shadowplayer_worker.perception import scope_reading
+from shadowplayer_worker.perception.scene_history import SceneHistorySession
 from shadowplayer_worker.providers.ai_assist import MultimodalClient, ProviderConfig, ProviderError
 from tests.python.app.test_scene_history_callbacks import _Image, _UIHarness
 
@@ -320,28 +322,43 @@ class SceneReadingMatrixIntegrationTests(unittest.TestCase):
         prepared = _prepared_masked_png((_MASK,))
         png_size = (prepared.width, prepared.height)
         for payload in ({}, {"text": []}, {"events": []}):
-            with self.subTest(payload=payload):
+            with (
+                self.subTest(payload=payload),
+                patch.object(SceneHistorySession, "review", autospec=True,
+                             side_effect=SceneHistorySession.review) as review_history,
+                patch.object(SceneHistorySession, "clear", autospec=True,
+                             side_effect=SceneHistorySession.clear) as clear_history,
+            ):
                 client, transport = _client((_scene_payload("interface", 0), payload))
                 harness = _UIHarness()
                 harness.set_state(vision_masks=(_MASK,))
                 _poll_result(harness, _inspect(client, prepared), 211, png_size)
                 previous_history = harness.state["scene_history_session"][0]
-                self.assertEqual(previous_history.review_calls, 1)
+                self.assertIsInstance(previous_history, SceneHistorySession)
+                review_history.assert_called_once()
+                self.assertIs(review_history.call_args.args[0], previous_history)
+                self.assertEqual(review_history.call_args.kwargs["frame_id"], 10)
+                clear_history.assert_not_called()
                 self.assertEqual(len(harness.rendered), 1)
 
                 _set_next_frame(harness, 11, 1010)
-                with self.assertRaisesRegex(ProviderError, "unsupported schema") as rejected:
+                with self.assertRaisesRegex(ProviderError, "^The model response has an unsupported schema$") as rejected:
                     _inspect(client, prepared)
-                _poll_result(harness, None, 212, png_size, error_text=str(rejected.exception))
+                error = rejected.exception
+                error_text = f"{type(error).__name__}: {error}"
+                _poll_result(harness, None, 212, png_size, error_text=error_text)
 
                 self.assertEqual(len(transport.requests), 2)
                 self.assertEqual(len(harness.rendered), 1)
-                self.assertEqual(previous_history.review_calls, 1)
+                review_history.assert_called_once()
+                clear_history.assert_called_once_with(previous_history)
                 self.assertIsNone(harness.state["scene_history_session"][0])
                 self.assertIsNone(harness.state["scene_history_ticket"][0])
+                self.assertIsNone(harness.state["scene_history_expiry"][0])
                 self.assertIsNone(harness.state["ai_result_request_token"])
+                self.assertIsNone(harness.state["ai_active_mailbox"])
                 self.assertEqual(harness.scene_text.get(), "")
-                self.assertIn("unsupported schema", harness.ai_text.get())
+                self.assertEqual(harness.ai_text.get(), f"AI request failed closed: {error_text}")
 
     def test_explicit_empty_scope_arrays_reach_the_read_only_scene_review(self):
         prepared = _prepared_masked_png((_MASK,))
