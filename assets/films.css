@@ -556,3 +556,26 @@ main > #films > .wrap { height: auto; }
 
 /* Multilingual subtitle control alignment. OpenAI-Codex_website01. */
 .film-caption-label { align-content: start; }
+
+/* Give chapter titles and times room on narrow screens. OpenAI-Codex_W03 */
+@media (max-width: 760px) {
+  .film-chapter { min-block-size: 44px; }
+  .film-chapter-copy strong {
+    font-size: 1rem;
+    line-height: 1.35;
+    overflow-wrap: break-word;
+  }
+  .film-chapter-copy time {
+    font-size: .875rem;
+    line-height: 1.35;
+    white-space: nowrap;
+  }
+}
+@media (max-width: 420px) {
+  .film-chapter {
+    grid-template-columns: 2.25rem minmax(0, 1fr);
+    gap: .5rem;
+    padding: .4rem;
+  }
+  .film-chapter img { inline-size: 2.25rem; }
+}

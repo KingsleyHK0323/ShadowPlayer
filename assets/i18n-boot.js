@@ -1,4 +1,4 @@
-import { initI18n } from "./i18n.js?v=ux47-1";
+import { initI18n } from "./i18n.js?v=guide47-1";
 
 await initI18n();
 
@@ -21,3 +21,5 @@ if (isHome) {
 
 // Updated by: OpenAI-Codex; OpenAI-Codex_Cache47
 // Modified by: OpenAI-Codex_UXWeb
+
+// Modified by: OpenAI-Codex_GuideSync47

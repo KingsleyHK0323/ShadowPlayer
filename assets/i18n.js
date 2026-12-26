@@ -118,7 +118,7 @@ async function fetchLocale(code) {
   const entry = localeCatalog.find((item) => item.code === code);
   if (!entry) return null;
   try {
-    const data = await fetchLocaleJson(new URL(`./locales/${encodeURIComponent(code)}.json?v=ux47-1`, import.meta.url));
+    const data = await fetchLocaleJson(new URL(`./locales/${encodeURIComponent(code)}.json?v=guide47-1`, import.meta.url));
     if (data.locale !== code || !data.messages || typeof data.messages !== "object") return null;
     const resolved = { ...data, dir: data.dir === "rtl" ? "rtl" : entry.dir };
     localeCache.set(code, resolved);
@@ -378,3 +378,5 @@ window.shadowPlayerI18n = {
 // Modified by: OpenAI-Codex_UXWeb
 
 // Modified by: OpenAI-Codex_WebDelivery
+
+// Modified by: OpenAI-Codex_GuideSync47

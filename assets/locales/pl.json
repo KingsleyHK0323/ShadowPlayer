@@ -3,6 +3,7 @@
   "dir": "ltr",
   "status": "translated",
   "schemaVersion": 1,
+  "guideSync47By": "OpenAI-Codex_GuideSync47",
   "signature": "OpenAI-Codex",
   "legalLabelsBy": "OpenAI-Codex_links",
   "modifiedBy": "OpenAI-Codex",
@@ -1425,6 +1426,18 @@
     "The v1.0.0 public beta is a prototype. The linked .NET check tested communication between the host and worker. Game and device compatibility remain unverified.": "Publiczna beta v1.0.0 jest prototypem. Powiązany test .NET sprawdził komunikację hosta z workerem. Zgodność z grami i urządzeniami pozostaje niezweryfikowana.",
     "This Home preview is an example. Teach actions stay on the Teach page, and Imitate uses its own sample route.": "Ten podgląd strony głównej jest przykładem. Działania z Nauczaj pozostają na stronie Nauczaj, a Naśladuj używa własnej przykładowej trasy.",
     "Actions you record here stay on the Teach page. Imitate uses a separate sample.": "Zapisane tutaj działania pozostają na stronie Nauczaj. Naśladuj używa osobnego przykładu.",
-    "Imitate replays a built-in example. It cannot load actions from the Teach page.": "Naśladuj odtwarza wbudowany przykład. Nie może wczytać działań ze strony Nauczaj."
+    "Imitate replays a built-in example. It cannot load actions from the Teach page.": "Naśladuj odtwarza wbudowany przykład. Nie może wczytać działań ze strony Nauczaj.",
+    "Explore ShadowPlayer’s unsigned Windows x64 test installers, synthetic learning-file examples, optional AI review and current compatibility limits.": "Poznaj niepodpisane instalatory testowe ShadowPlayer dla Windows x64, przykłady syntetycznych plików uczenia, opcjonalny przegląd AI i bieżące ograniczenia zgodności.",
+    "Find ShadowPlayer’s Windows x64 test downloads, installation records, limited AI review evidence and current platform compatibility limits.": "Sprawdź testowe pliki do pobrania ShadowPlayer dla Windows x64, zapisy instalacji, ograniczone dowody przeglądu AI i bieżące ograniczenia platform.",
+    "Use the ShadowPlayer Windows x64 test build to prepare and reopen sample learning files, and explore browser-only demonstrations.": "Przygotuj i ponownie otwórz przykładowe pliki uczenia w testowej wersji ShadowPlayer dla Windows x64 i poznaj demonstracje przeglądarkowe.",
+    "Snapshot v1.0.1 is an unsigned Windows x64 test build for preparing and reopening synthetic learning files. It is not a complete game-playing application.": "Snapshot v1.0.1 to niepodpisana wersja testowa Windows x64 do przygotowywania i ponownego otwierania syntetycznych plików uczenia. Nie jest pełną aplikacją do gry.",
+    "Download the unsigned Windows x64 test installers from GitHub Releases. Verify the release tag and SHA-256 before running an installer, then review the installation records.": "Pobierz niepodpisane instalatory testowe Windows x64 z GitHub Releases. Przed uruchomieniem sprawdź tag i SHA-256, a potem zapisy instalacji.",
+    "OpenRouter received a limited synthetic numerical check in v1.0.0. This does not verify other providers or general model behavior.": "W v1.0.0 OpenRouter przeszedł ograniczoną syntetyczną kontrolę liczbową. Nie potwierdza ona innych dostawców ani ogólnego działania modeli.",
+    "Linux is a current target. Check the published download list for verified availability. Real devices, games and broad model compatibility remain unverified.": "Linux jest obecnym celem. Dostępność sprawdź na opublikowanej liście pobrań. Rzeczywiste urządzenia, gry i szeroka zgodność modeli pozostają niezweryfikowane.",
+    "Real input, games, devices and broad AI behavior have not been fully verified. Browser previews do not control a game.": "Rzeczywiste dane wejściowe, gry, urządzenia i szerokie działanie AI nie zostały w pełni sprawdzone. Podglądy przeglądarkowe nie sterują grą.",
+    "Upgrading from v1.0.0 and asked for the original MSI?": "Aktualizujesz z v1.0.0 i wymagany jest oryginalny MSI?",
+    "Use the original MSI from the official v1.0.0 release if Windows Installer requests it during an upgrade.": "Jeśli Windows Installer poprosi o MSI podczas aktualizacji, użyj oryginalnego MSI z oficjalnego wydania v1.0.0.",
+    "Do not delete the Windows Installer cache. The original MSI may help, but it does not guarantee the upgrade will succeed.": "Nie usuwaj pamięci podręcznej Windows Installer. Oryginalny MSI może pomóc, ale nie gwarantuje powodzenia aktualizacji.",
+    "Windows learning-file tests and optional AI review are shown with their current limits.": "Pokazano testy plików uczenia w Windows i opcjonalny przegląd AI wraz z bieżącymi ograniczeniami."
   }
 }

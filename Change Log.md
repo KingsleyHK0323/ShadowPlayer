@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- 2026-12-26 - Align cache references for narrow-screen Optional and profile controls and film chapter typography. Document test-order dependencies while retaining all failure reporting and deployment gates. <!-- OpenAI-Codex_W02 -->
+
+- 2026-12-26 - Align guide and homepage status with Windows test downloads, installation records, limited OpenRouter evidence and the current Linux target. Add conditional original-MSI guidance and refresh the 18 locale catalogs. <!-- OpenAI-Codex_GuideSync47 -->
+
 - 2026-12-26 - Preserve exact resource and download URLs during locale changes while retaining language on published page links. <!-- OpenAI-Codex_WebDelivery -->
 
 - 2026-12-26 - Add a one-minute film overview and installation-record link, clarify prototype status and separate app-preview examples, and improve compact navigation and route-board guidance. Add optional local demo JSON import, export and clearing with bounded validation. <!-- OpenAI-Codex_UXWeb -->

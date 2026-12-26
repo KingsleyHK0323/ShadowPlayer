@@ -119,6 +119,112 @@ async function checkLocaleNarrow(page) {
   }
 }
 
+async function checkPreviewHomeDisclosure(page, locales) {
+  for (const width of [320, 390]) {
+    await page.setViewportSize({ width, height: 844 });
+    for (const locale of locales) {
+      await page.goto(appUrl("index", "en"), { waitUntil: "domcontentloaded" });
+      await page.locator("#locale-select").selectOption(locale);
+      await waitForLocale(page, locale);
+      const toggle = page.locator("[data-mobile-nav-toggle]");
+      const profile = page.locator(".home-brand-block > .home-profile-link");
+      const menu = page.locator("#home-menu");
+      await toggle.waitFor({ state: "visible" });
+      await page.waitForFunction(() => document.querySelector("#home-menu")?.hidden === true);
+      ensure(!await profile.isVisible(), "Collapsed preview profile still occupies a row.");
+      await activateTouch(page, toggle);
+      await page.waitForFunction(() => document.querySelector("#home-menu")?.hidden === false);
+      ensure(await profile.isVisible(), "Expanded preview profile is unavailable.");
+      const optional = menu.locator(".nav-optional");
+      ensure(await optional.isVisible() && (await optional.innerText()).trim(), "Optional AI marker is missing.");
+      const ai = menu.locator(".nav-item:has(> .nav-optional)");
+      const aiLayout = await ai.evaluate(el => ({
+        href: el.href, start: getComputedStyle(el).gridColumnStart, end: getComputedStyle(el).gridColumnEnd
+      }));
+      const aiUrl = new URL(aiLayout.href);
+      ensure(aiUrl.pathname.endsWith("/app-ui/ai-assist.html")
+        && aiUrl.searchParams.get("lang") === (locale === "en" ? null : locale)
+        && aiLayout.start === "1" && aiLayout.end === "-1", "Localized AI row does not span the menu.");
+      await checkNoHorizontalOverflow(page, "Preview home " + width + " " + locale);
+      await checkNoBrokenWords(page, "#home-menu", "Preview home " + width + " " + locale);
+      await profile.focus();
+      ensure(await profile.evaluate(el => el === document.activeElement), "Profile link cannot receive focus.");
+      await page.keyboard.press("Escape");
+      await page.waitForFunction(() => document.querySelector("#home-menu")?.hidden === true);
+      ensure(await toggle.evaluate(el => el === document.activeElement), "Preview menu did not return focus.");
+    }
+  }
+  await page.setViewportSize({ width: 1180, height: 844 });
+  await page.goto(appUrl("index", "en"), { waitUntil: "domcontentloaded" });
+  const profile = page.locator(".home-brand-block > .home-profile-link");
+  const toggle = page.locator("[data-mobile-nav-toggle]");
+  ensure(await profile.isVisible(), "Desktop profile is unavailable.");
+  await page.setViewportSize({ width: 320, height: 568 });
+  await page.waitForFunction(() => document.querySelector("#home-menu")?.hidden === true);
+  ensure(!await profile.isVisible(), "Narrow collapsed profile still occupies a row.");
+  await activateTouch(page, toggle);
+  await profile.focus();
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => document.querySelector("#home-menu")?.hidden === true);
+  ensure(await toggle.evaluate(el => el === document.activeElement) && !await profile.isVisible(),
+    "Resized preview did not close and return focus.");
+}
+
+async function checkPreviewNoScript(browser) {
+  const context = await browser.newContext({ javaScriptEnabled: false, viewport: { width: 320, height: 568 } });
+  await context.route("**/*", async route => {
+    const url = new URL(route.request().url());
+    if (url.origin === FIXED_ORIGIN && ["GET", "HEAD"].includes(route.request().method())) await route.continue();
+    else await route.abort();
+  });
+  try {
+    const page = await context.newPage();
+    await page.goto(appUrl("index", "en"), { waitUntil: "domcontentloaded" });
+    const profile = page.locator(".home-brand-block > .home-profile-link");
+    ensure(await profile.isVisible() && await page.locator("#home-menu a").first().isVisible(),
+      "Preview links are unavailable without JavaScript.");
+    await profile.focus();
+    ensure(await profile.evaluate(el => el === document.activeElement), "No-script profile link cannot receive focus.");
+  } finally { await context.close(); }
+}
+
+async function checkFilmChapterReadability(page) {
+  for (const width of [320, 390]) {
+    await page.setViewportSize({ width, height: 844 });
+    await page.goto(homeUrl(width === 320 ? "de" : "ar", "films"), { waitUntil: "domcontentloaded" });
+    await page.locator('[data-film-select="01-tour"]').click();
+    const chapters = page.locator("[data-film-chapters] [data-film-chapter]");
+    await chapters.first().waitFor({ state: "visible" });
+    ensure(await chapters.count() > 1, "Film chapter list is incomplete.");
+    for (const chapter of await chapters.all()) {
+      const layout = await chapter.evaluate(el => {
+        const title = el.querySelector(".film-chapter-copy strong");
+        const time = el.querySelector(".film-chapter-copy time");
+        const image = el.querySelector("img");
+        const box = el.getBoundingClientRect();
+        const inside = node => {
+          if (!node) return false;
+          const r = node.getBoundingClientRect();
+          return r.width > 0 && r.height > 0 && r.left >= box.left - 1 && r.right <= box.right + 1
+            && r.top >= box.top - 1 && r.bottom <= box.bottom + 1 && node.scrollWidth <= node.clientWidth + 1;
+        };
+        return { height: box.height, title: inside(title), time: inside(time), image: inside(image),
+          titleSize: title ? parseFloat(getComputedStyle(title).fontSize) : 0,
+          timeSize: time ? parseFloat(getComputedStyle(time).fontSize) : 0 };
+      });
+      ensure(layout.height >= 44 && layout.title && layout.time && layout.image
+        && layout.titleSize >= 15 && layout.timeSize >= 13, "Film chapter text or control is too small or clipped.");
+    }
+    await checkNoHorizontalOverflow(page, "Film chapters " + width);
+    const target = Number(await chapters.nth(1).getAttribute("data-film-chapter"));
+    await chapters.nth(1).click();
+    await page.waitForFunction(time => {
+      const video = document.querySelector("[data-film-player] > video[data-film-video]");
+      return video && Math.abs(video.currentTime - time) < .75 && video.querySelector("track[data-film-track]");
+    }, target, { timeout: 15000 });
+  }
+}
+
 async function focusVisible(page) {
   return page.evaluate(() => {
     const element = document.activeElement;
@@ -511,6 +617,17 @@ async function runEngine(name, browserType, launchOptions) {
       await checkMobileLocaleLayout(page, "app:imitate", true, ".feature-sidebar", "قلّد", "Arabic Imitate preview sidebar");
     });
 
+    await stage(name, "preview-home-disclosure-readability", async () => {
+      const locales = name === "chromium"
+        ? ["en", "zh-Hant", "zh-Hans", "ja", "ko", "fr", "de", "es", "pt-BR", "it", "ru", "pl", "tr", "ar", "hi", "id", "th", "vi"]
+        : ["en", "de", "pl", "ar"];
+      await checkPreviewHomeDisclosure(page, locales);
+      if (name === "chromium") await checkPreviewNoScript(browser);
+    });
+
+    await stage(name, "film-chapter-readability", async () => {
+      await checkFilmChapterReadability(page);
+    });
     await stage(name, "teach-and-imitate-preview", async () => {
       await checkFeatureInteractions(page);
     });
@@ -571,3 +688,4 @@ async function main() {
 await main();
 
 // OpenAI-Codex_Website03UXQA
+// Modified by: OpenAI-Codex_W03

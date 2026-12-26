@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="site-kind" content="software">
   <meta name="page-type" content="software">
-  <meta name="description" content="Use the published Python worker and .NET host prototypes, review commands and explore browser-only demonstrations with clear setup notes and limitations.">
+  <meta name="description" content="Use the ShadowPlayer Windows x64 test build to prepare and reopen sample learning files, and explore browser-only demonstrations.">
   <meta name="color-scheme" content="light dark">
   <title>ShadowPlayer User Guide: Prototypes, Demos &amp; Limits</title>
   <meta name="theme-color" content="#000000">
@@ -15,7 +15,7 @@
   <link rel="stylesheet" href="assets/site.css?v=20261212-locale-announcement-1">
   <link rel="stylesheet" href="assets/action-comparison.css">
   <link rel="stylesheet" href="assets/local-image-lens.css">
-  <script type="module" src="assets/i18n-boot.js?v=ux47-1"></script>
+  <script type="module" src="assets/i18n-boot.js?v=guide47-1"></script>
   <!-- OpenAI-Codex_links, OpenAI-Codex_Cache47 -->
   <link rel="stylesheet" href="assets/legal-links.css">
   <link rel="stylesheet" href="assets/privacy.css">
@@ -44,7 +44,7 @@
 <meta property="og:site_name" content="ShadowPlayer">
 <meta property="og:type" content="website">
 <meta property="og:title" content="ShadowPlayer User Guide: Prototypes, Demos &amp; Limits">
-<meta property="og:description" content="Use the published Python worker and .NET host prototypes, review commands and explore browser-only demonstrations with clear setup notes and limitations.">
+<meta property="og:description" content="Use the ShadowPlayer Windows x64 test build to prepare and reopen sample learning files, and explore browser-only demonstrations.">
 <meta property="og:url" content="https://kingsleyhk0323.github.io/ShadowPlayer/usage-guide.html">
 <meta property="og:image" content="https://kingsleyhk0323.github.io/ShadowPlayer/assets/brand/shadowplayer-social-preview.png">
 <meta property="og:image:type" content="image/png">
@@ -54,10 +54,10 @@
 <meta property="og:locale" content="en_US">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="ShadowPlayer User Guide: Prototypes, Demos &amp; Limits">
-<meta name="twitter:description" content="Use the published Python worker and .NET host prototypes, review commands and explore browser-only demonstrations with clear setup notes and limitations.">
+<meta name="twitter:description" content="Use the ShadowPlayer Windows x64 test build to prepare and reopen sample learning files, and explore browser-only demonstrations.">
 <meta name="twitter:image" content="https://kingsleyhk0323.github.io/ShadowPlayer/assets/brand/shadowplayer-social-preview.png">
 <meta name="twitter:image:alt" content="ShadowPlayer social preview image">
-<script type="application/ld+json" id="shadowplayer-seo">{"@context":"https://schema.org","@graph":[{"@type":"WebSite","@id":"https://kingsleyhk0323.github.io/ShadowPlayer/#website","name":"ShadowPlayer","url":"https://kingsleyhk0323.github.io/ShadowPlayer/","inLanguage":"en"},{"@type":"WebPage","@id":"https://kingsleyhk0323.github.io/ShadowPlayer/usage-guide.html","url":"https://kingsleyhk0323.github.io/ShadowPlayer/usage-guide.html","name":"ShadowPlayer User Guide: Prototypes, Demos & Limits","description":"Use the published Python worker and .NET host prototypes, review commands and explore browser-only demonstrations with clear setup notes and limitations.","inLanguage":"en","isPartOf":{"@id":"https://kingsleyhk0323.github.io/ShadowPlayer/#website"}}]}</script>
+<script type="application/ld+json" id="shadowplayer-seo">{"@context":"https://schema.org","@graph":[{"@type":"WebSite","@id":"https://kingsleyhk0323.github.io/ShadowPlayer/#website","name":"ShadowPlayer","url":"https://kingsleyhk0323.github.io/ShadowPlayer/","inLanguage":"en"},{"@type":"WebPage","@id":"https://kingsleyhk0323.github.io/ShadowPlayer/usage-guide.html","url":"https://kingsleyhk0323.github.io/ShadowPlayer/usage-guide.html","name":"ShadowPlayer User Guide: Prototypes, Demos & Limits","description":"Use the ShadowPlayer Windows x64 test build to prepare and reopen sample learning files, and explore browser-only demonstrations.","inLanguage":"en","isPartOf":{"@id":"https://kingsleyhk0323.github.io/ShadowPlayer/#website"}}]}</script>
 <!-- Modified by: OpenAI-Codex -->
   <link rel="stylesheet" href="assets/film-links.css?v=film44-gain12"> <!-- OpenAI-Codex_website01 -->
   <script type="module" src="assets/film-links.mjs?v=film44-gain12"></script> <!-- OpenAI-Codex_website01 -->
@@ -75,11 +75,11 @@
   <main id="main" class="guide-main wrap" tabindex="-1">
     <div class="guide-heading"><a class="back-link" href="./">← Back to the project</a><p class="eyebrow">User guide</p><h1>How to use ShadowPlayer.</h1>
       <div class="film-entry-actions"><a class="btn btn--secondary film-entry-link" data-film-entry="04-tutorial" data-film-entry-home="index.html" href="index.html?film=04-tutorial&amp;t=0&amp;lang=en#films"><span data-film-entry-label>Watch films</span></a></div>
-      <p data-seo-summary>ShadowPlayer remains an early-stage project. This guide covers the published worker and host prototypes, synthetic tools, and browser-only website demonstrations; it does not describe a complete desktop application.</p></div>
+      <p data-seo-summary>Use the ShadowPlayer Windows x64 test build to prepare and reopen sample learning files, and explore browser-only demonstrations.</p></div>
     <div class="guide-layout">
       <aside class="guide-aside" aria-label="Guide navigation"><p>On this page</p><button class="doc-search-trigger" type="button" data-doc-search-open aria-haspopup="dialog" aria-controls="doc-search-dialog" aria-expanded="false" aria-keyshortcuts="Control+K Meta+K" hidden><span aria-hidden="true">⌕</span><span>Search docs</span><kbd>Ctrl / ⌘ K</kbd></button><nav><a href="#overview">Overview</a><a href="#python-worker">Python worker commands</a><a href="#dotnet-host">.NET host</a><a href="#data-export">Data export</a><a href="#game-adapter">Game adapter</a><a href="#action-comparison">Action comparison</a><a href="#limitations">Current limitations</a></nav></aside>
       <div class="guide-content">
-        <article class="guide-topic" id="overview" data-guide-topic><p class="topic-label">Overview</p><h2>What this guide covers</h2><p>This guide covers published worker and host commands plus browser-only website demonstrations; it does not describe a complete desktop application.</p><p>The AI-review prototype supports seven provider options, but no live endpoint, complete application package, or game compatibility has been verified.</p></article>
+        <article class="guide-topic" id="overview" data-guide-topic><p class="topic-label">Overview</p><h2>What this guide covers</h2><p>Use the ShadowPlayer Windows x64 test build to prepare and reopen sample learning files, and explore browser-only demonstrations.</p><p>OpenRouter received a limited synthetic numerical check in v1.0.0. This does not verify other providers or general model behavior.</p></article>
 
         <article class="guide-topic" id="python-worker" data-guide-topic><p class="topic-label">Python worker</p><h2>Worker commands</h2><p>From the root of a source checkout, run the Python worker with <code>python src/python/shadowplayer_worker/worker.py &lt;command&gt;</code>.</p>
         <div class="table-scroll" role="region" tabindex="0" aria-label="Python worker commands">
@@ -256,8 +256,8 @@ dotnet run --project src/dotnet/ShadowPlayer.Host/ShadowPlayer.Host.csproj -- $p
         </article>
 
         <article class="guide-topic" id="limitations" data-guide-topic><p class="topic-label">Limitations</p><h2>Current limitations</h2><ul>
-          <li>No complete desktop application package or installer is available.</li>
-          <li>No platform or game compatibility, or live AI model endpoint, has been verified.</li>
+          <li>Snapshot v1.0.1 is an unsigned Windows x64 test build for preparing and reopening synthetic learning files. It is not a complete game-playing application.</li>
+          <li>Real input, games, devices and broad AI behavior have not been fully verified. Browser previews do not control a game.</li>
           <li>The website preview links open feature explanations; they do not operate Windows application features.</li>
           <li>Validation uses a mock/test application, not any specific game.</li>
         </ul>
@@ -282,3 +282,5 @@ dotnet run --project src/dotnet/ShadowPlayer.Host/ShadowPlayer.Host.csproj -- $p
 </body>
 </html>
 <!-- Modified by: OpenAI-Codex_UXWeb -->
+
+<!-- Modified by: OpenAI-Codex_GuideSync47 -->

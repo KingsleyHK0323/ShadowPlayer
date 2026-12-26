@@ -59,7 +59,7 @@ for (const file of appScreens) {
   if (["app-ui/teach.html", "app-ui/imitate.html", "app-ui/ai-assist.html"].includes(file)) {
     assert.match(html, /feature-pages\.js\?v=20261215-qa-1/, `${file} must load the current feature-page behavior.`);
   }
-  assert.match(html, /mobile-nav\.css\?v=ux47-1/, `${file} must load the current responsive menu layout.`);
+  assert.match(html, /mobile-nav\.css\?v=ux47-w03/, `${file} must load the current responsive menu layout.`);
   assert.match(html, /class="mobile-nav-toggle"[^>]*data-mobile-nav-toggle[^>]*aria-controls="([^"]+)"[^>]*aria-expanded="false"[^>]*aria-label="Menu"/,
     `${file} must provide an accessible collapsed navigation control.`);
   assertNamedLinks(html, file);
@@ -156,7 +156,7 @@ for (const catalog of catalogs) {
 }
 assert.equal(catalogs[0].messages["AI gameplay assistant for gamers"], "AI gameplay assistant for gamers");
 assert.notEqual(catalogs.find((catalog) => catalog.locale === "zh-Hant").messages["AI gameplay assistant for gamers"], catalogs[0].messages["AI gameplay assistant for gamers"]);
-assert.equal(sourceKeys.length, 1416, "The locale source dictionary count must match the documented total.");
+assert.equal(sourceKeys.length, 1428, "The locale source dictionary count must match the documented total.");
 for (const catalog of catalogs) {
   for (const key of ["Menu", "Open navigation", "Close navigation"]) {
     assert.ok(catalog.messages[key], `${catalog.locale} is missing ${key}.`);
@@ -213,7 +213,7 @@ for (const file of publicPages) {
   assert.match(html, /<h1\b/i, `${file} must have a page heading.`);
 }
 for (const file of pages.filter((page) => page !== "legal.html")) {
-  assert.match(read(file), /i18n-boot\.js\?v=ux47-1/, `${file} must load the fresh shared locale flow.`);
+  assert.match(read(file), new RegExp("i18n-boot\\.js\\?v=" + (["index.html", "guide.html", "usage-guide.html", "installed-files.html"].includes(file) ? "guide47-1" : "ux47-1")), `${file} must load the fresh shared locale flow.`);
 }
 
 const mediaChangeHandlers = [];
@@ -347,7 +347,7 @@ assert.ok(i18n.includes('if (!anchor || anchor.hasAttribute("download")) return;
 assert.ok(i18n.includes('if (anchor.hasAttribute("download")) return;'),
   "Bulk locale changes preserve download links.");
 assert.match(i18n, /locale-navigation\.mjs\?v=ux47-1/, "The locale helper uses the current cache revision.");
-assert.match(read("assets/i18n-boot.js"), /i18n\.js\?v=ux47-1/, "The bootstrap loads the current locale module.");
+assert.match(read("assets/i18n-boot.js"), /i18n\.js\?v=guide47-1/, "The bootstrap loads the current locale module.");
 assert.match(read("assets/legal.js"), /i18n\.js\?v=ux47-1/, "Legal pages use the same locale revision.");
 assert.match(read("legal.html"), /legal\.js\?v=ux47-1/, "Legal pages load the current bootstrap.");
 for (const page of pages) {
@@ -362,3 +362,25 @@ for (const page of pages) {
   }
 }
 // Modified by: OpenAI-Codex_WebDelivery
+
+// Verify scoped status copy and its locale/cache chain.
+for (const page of ["index.html", "guide.html", "usage-guide.html", "installed-files.html"]) {
+  assert.ok(read(page).includes("i18n-boot.js?v=guide47-1"), page + " loads the current locale bootstrap.");
+}
+for (const page of ["guide.html", "installed-files.html"]) {
+  const html = read(page);
+  assert.ok(html.includes("https://github.com/KingsleyHK0323/ShadowPlayer/releases/tag/v1.0.0"), "Official fixed release link.");
+  assert.ok(html.includes("ShadowPlayer_1.0.0_x64_en-US.msi"), "Original MSI is identified.");
+}
+assert.match(read("assets/i18n.js"), /\.json\?v=guide47-1/, "Locale files use the current revision.");
+for (const catalog of catalogs) {
+  for (const key of [
+    "Snapshot v1.0.1 is an unsigned Windows x64 test build for preparing and reopening synthetic learning files. It is not a complete game-playing application.",
+    "OpenRouter received a limited synthetic numerical check in v1.0.0. This does not verify other providers or general model behavior.",
+    "Linux is a current target. Check the published download list for verified availability. Real devices, games and broad model compatibility remain unverified.",
+    "Do not delete the Windows Installer cache. The original MSI may help, but it does not guarantee the upgrade will succeed."
+  ]) assert.ok(catalog.messages[key], catalog.locale + " is missing scoped status copy.");
+}
+// Modified by: OpenAI-Codex_GuideSync47
+
+// Modified by: OpenAI-Codex_W02

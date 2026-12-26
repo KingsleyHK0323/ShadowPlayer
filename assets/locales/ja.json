@@ -1424,7 +1424,20 @@
     "The v1.0.0 public beta is a prototype. The linked .NET check tested communication between the host and worker. Game and device compatibility remain unverified.": "v1.0.0 public beta はプロトタイプです。関連する .NET チェックでは host と worker の通信をテストしました。ゲームと端末との互換性は未検証です。",
     "This Home preview is an example. Teach actions stay on the Teach page, and Imitate uses its own sample route.": "このホームプレビューは例です。教示の操作は教示ページに残り、模倣は独自のサンプル経路を使います。",
     "Actions you record here stay on the Teach page. Imitate uses a separate sample.": "ここで記録した操作は教示ページに残ります。模倣は別のサンプルを使います。",
-    "Imitate replays a built-in example. It cannot load actions from the Teach page.": "模倣は組み込み例を再生します。教示ページの操作を読み込むことはできません。"
+    "Imitate replays a built-in example. It cannot load actions from the Teach page.": "模倣は組み込み例を再生します。教示ページの操作を読み込むことはできません。",
+    "Explore ShadowPlayer’s unsigned Windows x64 test installers, synthetic learning-file examples, optional AI review and current compatibility limits.": "ShadowPlayer の未署名の Windows x64 テスト用インストーラー、合成学習ファイルの例、任意の AI レビュー、現在の互換性の制限を確認します。",
+    "Find ShadowPlayer’s Windows x64 test downloads, installation records, limited AI review evidence and current platform compatibility limits.": "ShadowPlayer の Windows x64 テスト版のダウンロード、インストール記録、限定的な AI レビューの証拠、現在の対応環境の制限を確認します。",
+    "Use the ShadowPlayer Windows x64 test build to prepare and reopen sample learning files, and explore browser-only demonstrations.": "ShadowPlayer の Windows x64 テスト版で学習ファイルのサンプルを準備して開き直し、ブラウザー内のデモを確認します。",
+    "Snapshot v1.0.1 is an unsigned Windows x64 test build for preparing and reopening synthetic learning files. It is not a complete game-playing application.": "Snapshot v1.0.1 は合成学習ファイルの準備と再オープン用の未署名 Windows x64 テストビルドです。完全なゲーム操作アプリではありません。",
+    "Download the unsigned Windows x64 test installers from GitHub Releases. Verify the release tag and SHA-256 before running an installer, then review the installation records.": "GitHub Releases から未署名の Windows x64 テスト用インストーラーを取得します。実行前にタグと SHA-256 を確認し、インストール記録を確認してください。",
+    "OpenRouter received a limited synthetic numerical check in v1.0.0. This does not verify other providers or general model behavior.": "v1.0.0 では OpenRouter に限定的な合成数値チェックを実施しました。他のプロバイダーや一般的なモデル動作を検証したものではありません。",
+    "Linux is a current target. Check the published download list for verified availability. Real devices, games and broad model compatibility remain unverified.": "Linux は現在の対象です。利用可能性は公開済みダウンロード一覧で確認してください。実機、ゲーム、幅広いモデルの互換性は未検証です。",
+    "Real input, games, devices and broad AI behavior have not been fully verified. Browser previews do not control a game.": "実際の入力、ゲーム、デバイス、広範な AI 動作は十分に検証されていません。ブラウザーのプレビューはゲームを操作しません。",
+    "Upgrading from v1.0.0 and asked for the original MSI?": "v1.0.0 からの更新中に元の MSI を求められましたか？",
+    "Use the original MSI from the official v1.0.0 release if Windows Installer requests it during an upgrade.": "更新時に Windows Installer が要求した場合は、公式 v1.0.0 リリースの元の MSI を使用してください。",
+    "Do not delete the Windows Installer cache. The original MSI may help, but it does not guarantee the upgrade will succeed.": "Windows Installer のキャッシュを削除しないでください。元の MSI が役立つ場合もありますが、更新の成功は保証されません。",
+    "Windows learning-file tests and optional AI review are shown with their current limits.": "Windows の学習ファイルテストと任意の AI レビュー、および現在の制限を示しています。"
   },
+  "guideSync47By": "OpenAI-Codex_GuideSync47",
   "signature": "OpenAI-Codex"
 }

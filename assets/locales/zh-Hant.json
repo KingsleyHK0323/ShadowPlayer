@@ -3,6 +3,7 @@
   "dir": "ltr",
   "status": "translated",
   "schemaVersion": 1,
+  "guideSync47By": "OpenAI-Codex_GuideSync47",
   "signature": "OpenAI-Codex",
   "legalLabelsBy": "OpenAI-Codex_links",
   "ux47By": "OpenAI-Codex_CoreTerms",
@@ -1423,7 +1424,19 @@
     "The v1.0.0 public beta is a prototype. The linked .NET check tested communication between the host and worker. Game and device compatibility remain unverified.": "v1.0.0 public beta 是原型。相關 .NET 檢查已測試 host 與 worker 之間的通訊。遊戲與裝置相容性仍未驗證。",
     "This Home preview is an example. Teach actions stay on the Teach page, and Imitate uses its own sample route.": "此首頁預覽是範例。Teach 動作留在 Teach 頁，模仿使用自己的範例路徑。",
     "Actions you record here stay on the Teach page. Imitate uses a separate sample.": "你在此記錄的動作會留在 Teach 頁。模仿使用另一組範例。",
-    "Imitate replays a built-in example. It cannot load actions from the Teach page.": "模仿會重播內建範例，無法載入 Teach 頁中的動作。"
+    "Imitate replays a built-in example. It cannot load actions from the Teach page.": "模仿會重播內建範例，無法載入 Teach 頁中的動作。",
+    "Explore ShadowPlayer’s unsigned Windows x64 test installers, synthetic learning-file examples, optional AI review and current compatibility limits.": "探索 ShadowPlayer 未簽署的 Windows x64 測試安裝程式、合成學習檔範例、選用 AI 審查及目前相容性限制。",
+    "Find ShadowPlayer’s Windows x64 test downloads, installation records, limited AI review evidence and current platform compatibility limits.": "查閱 ShadowPlayer Windows x64 測試下載、安裝紀錄、有限的 AI 審查證據及目前平台相容性限制。",
+    "Use the ShadowPlayer Windows x64 test build to prepare and reopen sample learning files, and explore browser-only demonstrations.": "使用 ShadowPlayer Windows x64 測試組建準備及重新開啟範例學習檔，並探索僅在瀏覽器內運作的示範。",
+    "Snapshot v1.0.1 is an unsigned Windows x64 test build for preparing and reopening synthetic learning files. It is not a complete game-playing application.": "Snapshot v1.0.1 是未簽署的 Windows x64 測試組建，用於準備及重新開啟合成學習檔，並非完整的遊戲操作應用程式。",
+    "Download the unsigned Windows x64 test installers from GitHub Releases. Verify the release tag and SHA-256 before running an installer, then review the installation records.": "從 GitHub Releases 下載未簽署的 Windows x64 測試安裝程式。執行前核對發行標籤與 SHA-256，再查看安裝紀錄。",
+    "OpenRouter received a limited synthetic numerical check in v1.0.0. This does not verify other providers or general model behavior.": "OpenRouter 在 v1.0.0 曾接受有限的合成數值檢查。這不代表其他供應商或一般模型行為已獲驗證。",
+    "Linux is a current target. Check the published download list for verified availability. Real devices, games and broad model compatibility remain unverified.": "Linux 是目前的目標。請查看已公布的下載清單以確認可用性。真實裝置、遊戲及廣泛的模型相容性仍未驗證。",
+    "Real input, games, devices and broad AI behavior have not been fully verified. Browser previews do not control a game.": "真實輸入、遊戲、裝置及廣泛的 AI 行為尚未全面驗證。瀏覽器預覽不會控制遊戲。",
+    "Upgrading from v1.0.0 and asked for the original MSI?": "正從 v1.0.0 升級，並被要求提供原版 MSI？",
+    "Use the original MSI from the official v1.0.0 release if Windows Installer requests it during an upgrade.": "若 Windows Installer 在升級時要求 MSI，請從官方 v1.0.0 發行頁取得原版 MSI。",
+    "Do not delete the Windows Installer cache. The original MSI may help, but it does not guarantee the upgrade will succeed.": "請勿刪除 Windows Installer 快取。原版 MSI 可能有幫助，但無法保證升級成功。",
+    "Windows learning-file tests and optional AI review are shown with their current limits.": "此圖說明 Windows 學習檔測試、選用 AI 審查及目前限制。"
   },
   "modifiedBy": "OpenAI-Codex"
 }

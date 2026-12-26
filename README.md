@@ -181,3 +181,11 @@ To verify player initialization and preview navigation without a browser, run `n
 
 Website preferences can remember the language, theme and home panel. Google Fonts requires a separate choice, and tour position has its own opt-in. If the English catalog is unavailable, the static English text remains usable and other available languages can still be selected. Invalid learning drafts stay unsaved. Choose **Keep editing** after a failed save to return to the first error. <!-- OpenAI-Codex -->
 <!-- Modified by: OpenAI-Codex_Website01 -->
+
+## Windows test downloads and installation records
+
+The guide links to official unsigned Windows x64 test installers and measured installation records. Snapshot v1.0.1 covers preparing and reopening synthetic learning files. OpenRouter had a limited synthetic numerical check in v1.0.0; this does not establish broad provider, device or game compatibility. Linux remains a current target; use the published download list to determine verified availability.
+
+If an upgrade from v1.0.0 requests the original MSI, the guide links to the official fixed release. Do not delete the Windows Installer cache. The original MSI may help without guaranteeing an upgrade.
+
+<!-- Modified by: OpenAI-Codex_GuideSync47 -->

@@ -1424,7 +1424,20 @@
     "The v1.0.0 public beta is a prototype. The linked .NET check tested communication between the host and worker. Game and device compatibility remain unverified.": "v1.0.0 public beta 是原型。相关 .NET 检查测试了 host 与 worker 之间的通信。游戏和设备兼容性仍未验证。",
     "This Home preview is an example. Teach actions stay on the Teach page, and Imitate uses its own sample route.": "此首页预览是示例。教学操作保留在教学页面，模仿使用自己的示例路径。",
     "Actions you record here stay on the Teach page. Imitate uses a separate sample.": "你在此记录的操作会保留在教学页面。模仿使用另一组示例。",
-    "Imitate replays a built-in example. It cannot load actions from the Teach page.": "模仿会重播内置示例，无法加载教学页面中的操作。"
+    "Imitate replays a built-in example. It cannot load actions from the Teach page.": "模仿会重播内置示例，无法加载教学页面中的操作。",
+    "Explore ShadowPlayer’s unsigned Windows x64 test installers, synthetic learning-file examples, optional AI review and current compatibility limits.": "探索 ShadowPlayer 未签名的 Windows x64 测试安装程序、合成学习文件示例、可选 AI 审查及当前兼容性限制。",
+    "Find ShadowPlayer’s Windows x64 test downloads, installation records, limited AI review evidence and current platform compatibility limits.": "查看 ShadowPlayer Windows x64 测试下载、安装记录、有限的 AI 审查证据及当前平台兼容性限制。",
+    "Use the ShadowPlayer Windows x64 test build to prepare and reopen sample learning files, and explore browser-only demonstrations.": "使用 ShadowPlayer Windows x64 测试构建准备并重新打开示例学习文件，探索仅在浏览器内运行的演示。",
+    "Snapshot v1.0.1 is an unsigned Windows x64 test build for preparing and reopening synthetic learning files. It is not a complete game-playing application.": "Snapshot v1.0.1 是未签名的 Windows x64 测试构建，用于准备和重新打开合成学习文件，并非完整的游戏操作应用程序。",
+    "Download the unsigned Windows x64 test installers from GitHub Releases. Verify the release tag and SHA-256 before running an installer, then review the installation records.": "从 GitHub Releases 下载未签名的 Windows x64 测试安装程序。运行前核对发布标签与 SHA-256，再查看安装记录。",
+    "OpenRouter received a limited synthetic numerical check in v1.0.0. This does not verify other providers or general model behavior.": "OpenRouter 在 v1.0.0 曾接受有限的合成数值检查。这不代表其他提供商或一般模型行为已获验证。",
+    "Linux is a current target. Check the published download list for verified availability. Real devices, games and broad model compatibility remain unverified.": "Linux 是当前目标。请查看已公布的下载列表以确认可用性。真实设备、游戏及广泛的模型兼容性仍未验证。",
+    "Real input, games, devices and broad AI behavior have not been fully verified. Browser previews do not control a game.": "真实输入、游戏、设备及广泛的 AI 行为尚未全面验证。浏览器预览不会控制游戏。",
+    "Upgrading from v1.0.0 and asked for the original MSI?": "正在从 v1.0.0 升级，并被要求提供原版 MSI？",
+    "Use the original MSI from the official v1.0.0 release if Windows Installer requests it during an upgrade.": "若 Windows Installer 在升级时要求 MSI，请从官方 v1.0.0 发布页获取原版 MSI。",
+    "Do not delete the Windows Installer cache. The original MSI may help, but it does not guarantee the upgrade will succeed.": "请勿删除 Windows Installer 缓存。原版 MSI 可能有帮助，但不能保证升级成功。",
+    "Windows learning-file tests and optional AI review are shown with their current limits.": "此图说明 Windows 学习文件测试、可选 AI 审查及当前限制。"
   },
+  "guideSync47By": "OpenAI-Codex_GuideSync47",
   "signature": "OpenAI-Codex"
 }

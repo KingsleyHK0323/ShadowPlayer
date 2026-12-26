@@ -203,3 +203,59 @@ body[data-learning-data] .ld-tree-quick-entry { display: none; }
 /* Modified by: OpenAI-Codex_WebNav47 */
 /* OpenAI-Codex_Touch47 */
 /* Modified by: OpenAI-Codex_UXWeb */
+
+/* Keep localized labels intact and show the profile with the working disclosure.
+ * Modified by: OpenAI-Codex_W03
+ */
+@media (max-width: 900px) {
+  .home-menu .nav-item .nav-optional,
+  .sidebar-group .nav-item .nav-optional {
+    display: inline-flex;
+    min-block-size: 0;
+    margin: 0;
+    margin-inline-start: auto;
+    font-size: .6875rem;
+    line-height: 1.3;
+    letter-spacing: .04em;
+    white-space: normal;
+    overflow-wrap: normal;
+  }
+  .home-menu .nav-item, .sidebar-group .nav-item,
+  .feature-app-menu a {
+    min-inline-size: 0;
+    white-space: normal;
+    overflow-wrap: normal;
+    word-break: normal;
+    hyphens: none;
+  }
+  .home-menu .nav-item > span:not(.home-mark),
+  .sidebar-group .nav-item > span:not(.home-mark) {
+    min-block-size: 0;
+    overflow-wrap: normal;
+  }
+  .home-menu .nav-item:has(> .nav-optional),
+  .sidebar-group .nav-item:has(> .nav-optional) {
+    grid-column: 1 / -1;
+    flex-wrap: wrap;
+  }
+}
+@media (max-width: 600px) {
+  .home-menu, .sidebar-group, .feature-app-menu {
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 9.5rem), 1fr));
+  }
+}
+@supports selector(:has(*)) {
+  @media (max-width: 900px) {
+    .home-brand-block:has(> .mobile-nav-toggle:not([hidden])[aria-expanded="false"]):has(+ .home-menu[hidden]) {
+      grid-template-areas: "brand menu";
+    }
+    .home-brand-block:has(> .mobile-nav-toggle:not([hidden])[aria-expanded="false"]):has(+ .home-menu[hidden]) > .home-profile-link {
+      display: none;
+    }
+  }
+  @media (max-width: 280px) {
+    .home-brand-block:has(> .mobile-nav-toggle:not([hidden])[aria-expanded="false"]):has(+ .home-menu[hidden]) {
+      grid-template-areas: "brand" "menu";
+    }
+  }
+}

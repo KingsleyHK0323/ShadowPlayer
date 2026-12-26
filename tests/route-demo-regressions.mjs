@@ -120,16 +120,70 @@ for (const [property, attribute] of datasetContracts) {
   assert.ok(routeSource.includes(`dataset.${property}`), `missing dataset property: ${property}`);
   assert.equal(`data-${property.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`)}`, attribute, `dataset maps to ${attribute}`);
 }
-assert.match(routeSource, /file\.size > 128000/);
-assert.match(routeSource, /stateRevision !== revisionAtStart/);
-assert.match(routeSource, /model\.validateDemoSnapshot\(parsed, modelConfig\)/);
-assert.ok(routeSource.indexOf("model.validateDemoSnapshot(parsed, modelConfig)") < routeSource.indexOf("applyDemoSnapshot(snapshot)", routeSource.indexOf("model.validateDemoSnapshot(parsed, modelConfig)")));
-assert.ok(routeSource.indexOf("model.validateDemoSnapshot(parsed, modelConfig)") < routeSource.indexOf("window.confirm(t(\"Replace the current route and learning data with this file?\"))"));
-assert.ok(routeSource.indexOf("window.confirm(t(\"Replace the current route and learning data with this file?\"))") < routeSource.indexOf("applyDemoSnapshot(snapshot)"));
-assert.ok(routeSource.indexOf("window.confirm(t(\"Clear all route and learning data from this page?\"))") < routeSource.indexOf("route.splice(0, route.length, start)", routeSource.indexOf("function clearAllDemoData")));
-assert.ok(routeSource.indexOf("window.confirm(t(\"Clear local learning examples and comparison counts from this page?\"))") < routeSource.indexOf("learnedExamples.splice(0, learnedExamples.length)", routeSource.indexOf("function clearLocalLearning")));
-assert.ok(routeSource.indexOf("learnedExamples.length + additions.length > maxExamples") < routeSource.indexOf("learnedExamples.push(...additions)"));
-assert.ok(routeSource.indexOf("learnedExamples.length >= maxExamples") < routeSource.indexOf("testPosition = next", routeSource.indexOf("function testMoveTo")));
+function routeSection(start, end) {
+  const first = routeSource.indexOf(start);
+  assert.ok(first >= 0 && routeSource.indexOf(start, first + start.length) === -1, "unique section start: " + start);
+  const last = routeSource.indexOf(end, first + start.length);
+  assert.ok(last > first && routeSource.indexOf(end, last + end.length) === -1, "unique section end: " + end);
+  return routeSource.slice(first, last);
+}
+
+function assertSequence(source, ...needles) {
+  let previous = -1;
+  for (const needle of needles) {
+    const position = source.indexOf(needle);
+    assert.ok(position >= 0, "missing source: " + needle);
+    assert.equal(source.indexOf(needle, position + needle.length), -1, "duplicate source: " + needle);
+    assert.ok(position > previous, "out of order: " + needle);
+    previous = position;
+  }
+}
+
+const importSource = routeSection("async function importDemoData()", "function clearAllDemoData()");
+assertSequence(importSource,
+  "if (!Number.isFinite(file.size) || file.size > 128000) {",
+  "const revisionAtStart = stateRevision;",
+  "const text = await readSelectedFile(file);",
+  "if (!root.isConnected) return;",
+  "if (stateRevision !== revisionAtStart) {",
+  "parsed = JSON.parse(text);",
+  "const snapshot = model.validateDemoSnapshot(parsed, modelConfig);",
+  "if (!snapshot) {",
+  'if (hasDemoData() && !window.confirm(t("Replace the current route and learning data with this file?"))) {',
+  "applyDemoSnapshot(snapshot);"
+);
+assert.match(importSource, /if \(!Number\.isFinite\(file\.size\) \|\| file\.size > 128000\) \{\s*setLearningStatus\([^\r\n]*\);\s*return;\s*\}/);
+assert.match(importSource, /if \(stateRevision !== revisionAtStart\) \{\s*setLearningStatus\([^\r\n]*\);\s*return;\s*\}/);
+assert.match(importSource, /try \{\s*parsed = JSON\.parse\(text\);\s*\} catch \{\s*setLearningStatus\([^\r\n]*\);\s*return;\s*\}/);
+assert.match(importSource, /if \(!snapshot\) \{\s*setLearningStatus\([^\r\n]*\);\s*return;\s*\}/);
+assert.match(importSource, /if \(hasDemoData\(\) && !window\.confirm\(t\("[^"]+"\)\)\) \{\s*setLearningStatus\([^\r\n]*\);\s*return;\s*\}/);
+
+const clearAllSource = routeSection("function clearAllDemoData()", "function reset()");
+assertSequence(clearAllSource,
+  "if (!hasDemoData()) return;",
+  'if (!window.confirm(t("Clear all route and learning data from this page?"))) {',
+  "stateRevision += 1;",
+  "route.splice(0, route.length, start);",
+  "learnedExamples.splice(0, learnedExamples.length);"
+);
+assert.match(clearAllSource, /if \(!window\.confirm\(t\("[^"]+"\)\)\) \{\s*setLearningStatus\([^\r\n]*\);\s*return;\s*\}/);
+
+const clearLearningSource = routeSection("function clearLocalLearning()", "function exportDemoData()");
+assertSequence(clearLearningSource,
+  'if (!window.confirm(t("Clear local learning examples and comparison counts from this page?"))) {',
+  "stateRevision += 1;",
+  "learnedExamples.splice(0, learnedExamples.length);"
+);
+assert.match(clearLearningSource, /if \(!window\.confirm\(t\("[^"]+"\)\)\) \{\s*setLearningStatus\([^\r\n]*\);\s*return;\s*\}/);
+
+const trainingSource = routeSection("function trainFromRecordedRoute()", "function beginTestSelection()");
+assertSequence(trainingSource, "if (learnedExamples.length + additions.length > maxExamples) {", "learnedExamples.push(...additions);");
+assert.match(trainingSource, /if \(learnedExamples\.length \+ additions\.length > maxExamples\) \{\s*setLearningStatus\([^\r\n]*\);\s*return;\s*\}/);
+
+const testMoveSource = routeSection("function testMoveTo(", "function retryTestStart()");
+assertSequence(testMoveSource, "if (!matched && learnedExamples.length >= maxExamples) {", "testPosition = next;");
+assert.match(testMoveSource, /if \(!matched && learnedExamples\.length >= maxExamples\) \{\s*setLearningStatus\([^\r\n]*\);\s*return;\s*\}/);
+// Modified by: OpenAI-Codex_Website01
 assert.match(routeSource, /previousPrediction\.next === next && previousPrediction\.action === actualAction/);
 assert.match(routeSource, /if \(matched\) \{\s*matches \+= 1;/);
 assert.match(routeSource, /Matches count only moves that agree with the prediction shown before your choice\./);

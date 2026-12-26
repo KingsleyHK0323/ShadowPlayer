@@ -54,7 +54,7 @@ const sourceLocale = readJson("assets/locales/en.json").messages;
 assert.deepEqual(Object.keys(sourcePolicy.messages).sort(), sortedPolicyKeys, "English policy catalog contains the original 56 and 40 added keys.");
 assert.ok(sourcePolicy.modifiedBy?.includes("OpenAI-Codex"), "English policy catalog is signed.");
 assert.deepEqual(uiKeys.filter((key) => !(key in sourceLocale)), [], "English locale source contains every new Settings label.");
-assert.equal(Object.keys(sourceLocale).length, 1416, "The English locale count includes eight Windows app policy labels and 66 UX47 labels.");
+assert.equal(Object.keys(sourceLocale).length, 1428, "The English locale count includes eight Windows app policy labels, 66 UX47 labels and 12 status labels.");
 
 // Preserve the original Website policy wording with per-locale hashes that work
 // from a source archive and do not depend on the current Git HEAD.
@@ -163,3 +163,5 @@ for (const file of appUiFiles) {
 
 console.log(`App policy regressions passed: ${locales.length} locale catalogs, ${policyKeys.length} policy keys, 12 indexed sections, seven provider links and six Settings entry points.`);
 // Modified by: OpenAI-Codex_UXWeb
+
+// Modified by: OpenAI-Codex_GuideSync47

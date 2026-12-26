@@ -309,15 +309,30 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # Modified by: OpenAI-Codex_GitHubREPOManager01
           shopt -s nullglob
           tests=(tests/*.mjs)
           if (( ${#tests[@]} == 0 )); then
             echo "No JavaScript regression files were found." >&2
             exit 1
           fi
+          failed_files=()
           for test_file in "${tests[@]}"; do
-            node "$test_file"
+            printf 'Running %s\n' "$test_file"
+            if node "$test_file"; then
+              :
+            else
+              result=$?
+              failed_files+=("$test_file")
+              printf 'Regression failed: %s (exit %s)\n' "$test_file" "$result" >&2
+            fi
           done
+          if (( ${#failed_files[@]} > 0 )); then
+            printf 'Failed JavaScript regressions (%s):\n' "${#failed_files[@]}" >&2
+            printf '  %s\n' "${failed_files[@]}" >&2
+            exit 1
+          fi
+          printf 'All %s JavaScript regressions passed.\n' "${#tests[@]}"
 
       - name: Decide whether this trusted Website revision may publish
         id: publication

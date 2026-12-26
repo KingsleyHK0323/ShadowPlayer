@@ -3,6 +3,7 @@
   "dir": "rtl",
   "status": "translated",
   "schemaVersion": 1,
+  "guideSync47By": "OpenAI-Codex_GuideSync47",
   "signature": "OpenAI-Codex",
   "legalLabelsBy": "OpenAI-Codex_links",
   "modifiedBy": "OpenAI-Codex",
@@ -1425,6 +1426,18 @@
     "The v1.0.0 public beta is a prototype. The linked .NET check tested communication between the host and worker. Game and device compatibility remain unverified.": "الإصدار التجريبي العام v1.0.0 نموذج أولي. اختبر فحص .NET المرتبط الاتصال بين المضيف والعامل. لم يتم التحقق من توافق الألعاب والأجهزة.",
     "This Home preview is an example. Teach actions stay on the Teach page, and Imitate uses its own sample route.": "هذه معاينة الصفحة الرئيسية مثال. تبقى الإجراءات المسجلة في صفحة علّم، ويستخدم قلّد مساره النموذجي الخاص.",
     "Actions you record here stay on the Teach page. Imitate uses a separate sample.": "تبقى الإجراءات التي تسجلها هنا في صفحة علّم. يستخدم قلّد عينة منفصلة.",
-    "Imitate replays a built-in example. It cannot load actions from the Teach page.": "يعيد قلّد تشغيل مثال مدمج. ولا يمكنه تحميل الإجراءات من صفحة علّم."
+    "Imitate replays a built-in example. It cannot load actions from the Teach page.": "يعيد قلّد تشغيل مثال مدمج. ولا يمكنه تحميل الإجراءات من صفحة علّم.",
+    "Explore ShadowPlayer’s unsigned Windows x64 test installers, synthetic learning-file examples, optional AI review and current compatibility limits.": "استكشف مثبتات ShadowPlayer التجريبية غير الموقعة لنظام Windows x64 وأمثلة ملفات التعلم الاصطناعية ومراجعة الذكاء الاصطناعي الاختيارية وحدود التوافق الحالية.",
+    "Find ShadowPlayer’s Windows x64 test downloads, installation records, limited AI review evidence and current platform compatibility limits.": "راجع تنزيلات ShadowPlayer التجريبية لنظام Windows x64 وسجلات التثبيت وأدلة مراجعة الذكاء الاصطناعي المحدودة وحدود توافق المنصات الحالية.",
+    "Use the ShadowPlayer Windows x64 test build to prepare and reopen sample learning files, and explore browser-only demonstrations.": "جهز ملفات التعلم النموذجية وأعد فتحها باستخدام إصدار ShadowPlayer التجريبي لنظام Windows x64 واستكشف العروض داخل المتصفح.",
+    "Snapshot v1.0.1 is an unsigned Windows x64 test build for preparing and reopening synthetic learning files. It is not a complete game-playing application.": "Snapshot v1.0.1 إصدار تجريبي غير موقع لنظام Windows x64 لإعداد ملفات تعلم اصطناعية وإعادة فتحها. ليس تطبيقًا كاملًا للعب.",
+    "Download the unsigned Windows x64 test installers from GitHub Releases. Verify the release tag and SHA-256 before running an installer, then review the installation records.": "نزّل المثبتات التجريبية غير الموقعة لنظام Windows x64 من GitHub Releases. تحقق من وسم الإصدار وSHA-256 قبل التشغيل ثم راجع سجلات التثبيت.",
+    "OpenRouter received a limited synthetic numerical check in v1.0.0. This does not verify other providers or general model behavior.": "خضع OpenRouter لفحص عددي اصطناعي محدود في v1.0.0. لا يثبت ذلك صحة الموفرين الآخرين أو سلوك النماذج عمومًا.",
+    "Linux is a current target. Check the published download list for verified availability. Real devices, games and broad model compatibility remain unverified.": "Linux هدف حالي. تحقق من قائمة التنزيلات المنشورة لمعرفة التوفر المثبت. لم يُتحقق من الأجهزة الفعلية والألعاب والتوافق الواسع للنماذج.",
+    "Real input, games, devices and broad AI behavior have not been fully verified. Browser previews do not control a game.": "لم يُتحقق بالكامل من الإدخال الفعلي والألعاب والأجهزة والسلوك العام للذكاء الاصطناعي. معاينات المتصفح لا تتحكم في الألعاب.",
+    "Upgrading from v1.0.0 and asked for the original MSI?": "هل طُلب ملف MSI الأصلي عند الترقية من v1.0.0؟",
+    "Use the original MSI from the official v1.0.0 release if Windows Installer requests it during an upgrade.": "إذا طلب Windows Installer ملف MSI أثناء الترقية، فاستخدم الملف الأصلي من الإصدار الرسمي v1.0.0.",
+    "Do not delete the Windows Installer cache. The original MSI may help, but it does not guarantee the upgrade will succeed.": "لا تحذف ذاكرة Windows Installer المؤقتة. قد يساعد ملف MSI الأصلي لكنه لا يضمن نجاح الترقية.",
+    "Windows learning-file tests and optional AI review are shown with their current limits.": "تُعرض اختبارات ملفات التعلم في Windows ومراجعة الذكاء الاصطناعي الاختيارية مع حدودها الحالية."
   }
 }

@@ -3,6 +3,7 @@
   "dir": "ltr",
   "status": "source-complete",
   "schemaVersion": 1,
+  "guideSync47By": "OpenAI-Codex_GuideSync47",
   "signature": "OpenAI-Codex",
   "legalLabelsBy": "OpenAI-Codex_links",
   "ux47By": "OpenAI-Codex_CoreTerms",
@@ -1423,7 +1424,19 @@
     "The v1.0.0 public beta is a prototype. The linked .NET check tested communication between the host and worker. Game and device compatibility remain unverified.": "The v1.0.0 public beta is a prototype. The linked .NET check tested communication between the host and worker. Game and device compatibility remain unverified.",
     "This Home preview is an example. Teach actions stay on the Teach page, and Imitate uses its own sample route.": "This Home preview is an example. Teach actions stay on the Teach page, and Imitate uses its own sample route.",
     "Actions you record here stay on the Teach page. Imitate uses a separate sample.": "Actions you record here stay on the Teach page. Imitate uses a separate sample.",
-    "Imitate replays a built-in example. It cannot load actions from the Teach page.": "Imitate replays a built-in example. It cannot load actions from the Teach page."
+    "Imitate replays a built-in example. It cannot load actions from the Teach page.": "Imitate replays a built-in example. It cannot load actions from the Teach page.",
+    "Explore ShadowPlayer’s unsigned Windows x64 test installers, synthetic learning-file examples, optional AI review and current compatibility limits.": "Explore ShadowPlayer’s unsigned Windows x64 test installers, synthetic learning-file examples, optional AI review and current compatibility limits.",
+    "Find ShadowPlayer’s Windows x64 test downloads, installation records, limited AI review evidence and current platform compatibility limits.": "Find ShadowPlayer’s Windows x64 test downloads, installation records, limited AI review evidence and current platform compatibility limits.",
+    "Use the ShadowPlayer Windows x64 test build to prepare and reopen sample learning files, and explore browser-only demonstrations.": "Use the ShadowPlayer Windows x64 test build to prepare and reopen sample learning files, and explore browser-only demonstrations.",
+    "Snapshot v1.0.1 is an unsigned Windows x64 test build for preparing and reopening synthetic learning files. It is not a complete game-playing application.": "Snapshot v1.0.1 is an unsigned Windows x64 test build for preparing and reopening synthetic learning files. It is not a complete game-playing application.",
+    "Download the unsigned Windows x64 test installers from GitHub Releases. Verify the release tag and SHA-256 before running an installer, then review the installation records.": "Download the unsigned Windows x64 test installers from GitHub Releases. Verify the release tag and SHA-256 before running an installer, then review the installation records.",
+    "OpenRouter received a limited synthetic numerical check in v1.0.0. This does not verify other providers or general model behavior.": "OpenRouter received a limited synthetic numerical check in v1.0.0. This does not verify other providers or general model behavior.",
+    "Linux is a current target. Check the published download list for verified availability. Real devices, games and broad model compatibility remain unverified.": "Linux is a current target. Check the published download list for verified availability. Real devices, games and broad model compatibility remain unverified.",
+    "Real input, games, devices and broad AI behavior have not been fully verified. Browser previews do not control a game.": "Real input, games, devices and broad AI behavior have not been fully verified. Browser previews do not control a game.",
+    "Upgrading from v1.0.0 and asked for the original MSI?": "Upgrading from v1.0.0 and asked for the original MSI?",
+    "Use the original MSI from the official v1.0.0 release if Windows Installer requests it during an upgrade.": "Use the original MSI from the official v1.0.0 release if Windows Installer requests it during an upgrade.",
+    "Do not delete the Windows Installer cache. The original MSI may help, but it does not guarantee the upgrade will succeed.": "Do not delete the Windows Installer cache. The original MSI may help, but it does not guarantee the upgrade will succeed.",
+    "Windows learning-file tests and optional AI review are shown with their current limits.": "Windows learning-file tests and optional AI review are shown with their current limits."
   },
   "modifiedBy": "OpenAI-Codex"
 }

@@ -3,6 +3,7 @@
   "dir": "ltr",
   "status": "translated",
   "schemaVersion": 1,
+  "guideSync47By": "OpenAI-Codex_GuideSync47",
   "signature": "OpenAI-Codex",
   "legalLabelsBy": "OpenAI-Codex_links",
   "modifiedBy": "OpenAI-Codex",
@@ -1425,6 +1426,18 @@
     "The v1.0.0 public beta is a prototype. The linked .NET check tested communication between the host and worker. Game and device compatibility remain unverified.": "v1.0.0 public beta là nguyên mẫu. Kiểm tra .NET được liên kết đã thử nghiệm giao tiếp giữa host và worker. Khả năng tương thích với trò chơi và thiết bị vẫn chưa được xác minh.",
     "This Home preview is an example. Teach actions stay on the Teach page, and Imitate uses its own sample route.": "Bản xem trước Trang chủ này là ví dụ. Thao tác Dạy vẫn ở trang Dạy, còn Bắt chước dùng tuyến mẫu riêng.",
     "Actions you record here stay on the Teach page. Imitate uses a separate sample.": "Các thao tác bạn ghi ở đây vẫn ở trang Dạy. Bắt chước dùng một mẫu riêng.",
-    "Imitate replays a built-in example. It cannot load actions from the Teach page.": "Bắt chước phát lại ví dụ tích hợp sẵn. Tính năng này không thể tải thao tác từ trang Dạy."
+    "Imitate replays a built-in example. It cannot load actions from the Teach page.": "Bắt chước phát lại ví dụ tích hợp sẵn. Tính năng này không thể tải thao tác từ trang Dạy.",
+    "Explore ShadowPlayer’s unsigned Windows x64 test installers, synthetic learning-file examples, optional AI review and current compatibility limits.": "Khám phá trình cài đặt thử nghiệm Windows x64 chưa ký của ShadowPlayer, ví dụ tệp học tổng hợp, đánh giá AI tùy chọn và giới hạn tương thích hiện tại.",
+    "Find ShadowPlayer’s Windows x64 test downloads, installation records, limited AI review evidence and current platform compatibility limits.": "Xem bản tải thử Windows x64 của ShadowPlayer, hồ sơ cài đặt, bằng chứng đánh giá AI có giới hạn và giới hạn nền tảng hiện tại.",
+    "Use the ShadowPlayer Windows x64 test build to prepare and reopen sample learning files, and explore browser-only demonstrations.": "Chuẩn bị và mở lại tệp học mẫu bằng bản thử Windows x64 của ShadowPlayer và khám phá các minh họa trong trình duyệt.",
+    "Snapshot v1.0.1 is an unsigned Windows x64 test build for preparing and reopening synthetic learning files. It is not a complete game-playing application.": "Snapshot v1.0.1 là bản thử Windows x64 chưa ký để chuẩn bị và mở lại tệp học tổng hợp. Đây chưa phải ứng dụng chơi trò chơi hoàn chỉnh.",
+    "Download the unsigned Windows x64 test installers from GitHub Releases. Verify the release tag and SHA-256 before running an installer, then review the installation records.": "Tải trình cài đặt thử Windows x64 chưa ký từ GitHub Releases. Kiểm tra thẻ và SHA-256 trước khi chạy, rồi xem hồ sơ cài đặt.",
+    "OpenRouter received a limited synthetic numerical check in v1.0.0. This does not verify other providers or general model behavior.": "OpenRouter đã được kiểm tra số liệu tổng hợp có giới hạn trong v1.0.0. Điều này không xác minh nhà cung cấp khác hay hành vi chung của mô hình.",
+    "Linux is a current target. Check the published download list for verified availability. Real devices, games and broad model compatibility remain unverified.": "Linux là mục tiêu hiện tại. Hãy xem danh sách tải xuống đã công bố để xác nhận tính khả dụng. Thiết bị thật, trò chơi và khả năng tương thích rộng của mô hình vẫn chưa được xác minh.",
+    "Real input, games, devices and broad AI behavior have not been fully verified. Browser previews do not control a game.": "Đầu vào thực, trò chơi, thiết bị và hành vi AI nói chung chưa được xác minh đầy đủ. Bản xem trước trong trình duyệt không điều khiển trò chơi.",
+    "Upgrading from v1.0.0 and asked for the original MSI?": "Đang nâng cấp từ v1.0.0 và được yêu cầu MSI gốc?",
+    "Use the original MSI from the official v1.0.0 release if Windows Installer requests it during an upgrade.": "Nếu Windows Installer yêu cầu khi nâng cấp, hãy dùng MSI gốc từ bản phát hành chính thức v1.0.0.",
+    "Do not delete the Windows Installer cache. The original MSI may help, but it does not guarantee the upgrade will succeed.": "Đừng xóa bộ nhớ đệm Windows Installer. MSI gốc có thể giúp nhưng không đảm bảo nâng cấp thành công.",
+    "Windows learning-file tests and optional AI review are shown with their current limits.": "Các thử nghiệm tệp học trên Windows và đánh giá AI tùy chọn được trình bày cùng giới hạn hiện tại."
   }
 }
