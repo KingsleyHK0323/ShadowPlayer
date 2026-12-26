@@ -2,6 +2,7 @@
   "version": 1,
   "modifiedBy": "OpenAI-Codex_website01",
   "translatedBy": "OpenAI-Codex_localization_architect",
+  "updatedBy": "OpenAI-Codex_UXFix06_W03",
   "messages": {
     "en": {
       "sectionTitle": "Watch films",
@@ -26,7 +27,9 @@
       "heroPlay": "Play hero film",
       "heroPause": "Pause hero film",
       "speedLabel": "Playback speed",
-      "closePlayer": "Close player"
+      "closePlayer": "Close player",
+      "mute": "Mute",
+      "muteShortcut": "Focus the video and press M to mute or unmute."
     },
     "zh-Hant": {
       "sectionTitle": "觀賞影片",
@@ -51,7 +54,9 @@
       "heroPlay": "播放首頁影片",
       "heroPause": "暫停首頁影片",
       "speedLabel": "播放速度",
-      "closePlayer": "關閉播放器"
+      "closePlayer": "關閉播放器",
+      "mute": "靜音",
+      "muteShortcut": "將焦點移到影片，再按 M 開啟或取消靜音。"
     },
     "zh-Hans": {
       "sectionTitle": "观看影片",
@@ -76,7 +81,9 @@
       "heroPlay": "播放首页影片",
       "heroPause": "暂停首页影片",
       "speedLabel": "播放速度",
-      "closePlayer": "关闭播放器"
+      "closePlayer": "关闭播放器",
+      "mute": "静音",
+      "muteShortcut": "将焦点移到视频，再按 M 开启或取消静音。"
     },
     "ja": {
       "sectionTitle": "動画を見る",
@@ -101,7 +108,9 @@
       "heroPlay": "メイン動画を再生",
       "heroPause": "メイン動画を一時停止",
       "speedLabel": "再生速度",
-      "closePlayer": "プレーヤーを閉じる"
+      "closePlayer": "プレーヤーを閉じる",
+      "mute": "ミュート",
+      "muteShortcut": "動画にフォーカスを移し、M キーでミュートを切り替えます。"
     },
     "ko": {
       "sectionTitle": "영상 보기",
@@ -126,7 +135,9 @@
       "heroPlay": "대표 영상 재생",
       "heroPause": "대표 영상 일시정지",
       "speedLabel": "재생 속도",
-      "closePlayer": "플레이어 닫기"
+      "closePlayer": "플레이어 닫기",
+      "mute": "음소거",
+      "muteShortcut": "동영상에 초점을 맞춘 뒤 M 키를 눌러 음소거를 켜거나 끄세요."
     },
     "fr": {
       "sectionTitle": "Voir les films",
@@ -151,7 +162,9 @@
       "heroPlay": "Lire la vidéo principale",
       "heroPause": "Mettre la vidéo principale en pause",
       "speedLabel": "Vitesse de lecture",
-      "closePlayer": "Fermer le lecteur"
+      "closePlayer": "Fermer le lecteur",
+      "mute": "Couper le son",
+      "muteShortcut": "Placez le focus sur la vidéo, puis appuyez sur M pour couper ou rétablir le son."
     },
     "de": {
       "sectionTitle": "Filme ansehen",
@@ -176,7 +189,9 @@
       "heroPlay": "Hauptvideo abspielen",
       "heroPause": "Hauptvideo pausieren",
       "speedLabel": "Wiedergabegeschwindigkeit",
-      "closePlayer": "Player schließen"
+      "closePlayer": "Player schließen",
+      "mute": "Stummschalten",
+      "muteShortcut": "Fokussieren Sie das Video und drücken Sie M, um den Ton ein- oder auszuschalten."
     },
     "es": {
       "sectionTitle": "Ver películas",
@@ -201,7 +216,9 @@
       "heroPlay": "Reproducir vídeo principal",
       "heroPause": "Pausar vídeo principal",
       "speedLabel": "Velocidad de reproducción",
-      "closePlayer": "Cerrar reproductor"
+      "closePlayer": "Cerrar reproductor",
+      "mute": "Silenciar",
+      "muteShortcut": "Enfoca el vídeo y pulsa M para silenciarlo o reactivar el sonido."
     },
     "pt-BR": {
       "sectionTitle": "Assistir aos filmes",
@@ -226,7 +243,9 @@
       "heroPlay": "Reproduzir vídeo principal",
       "heroPause": "Pausar vídeo principal",
       "speedLabel": "Velocidade de reprodução",
-      "closePlayer": "Fechar player"
+      "closePlayer": "Fechar player",
+      "mute": "Silenciar",
+      "muteShortcut": "Coloque o foco no vídeo e pressione M para silenciar ou ativar o som."
     },
     "it": {
       "sectionTitle": "Guarda i film",
@@ -251,7 +270,9 @@
       "heroPlay": "Riproduci il video principale",
       "heroPause": "Metti in pausa il video principale",
       "speedLabel": "Velocità di riproduzione",
-      "closePlayer": "Chiudi il player"
+      "closePlayer": "Chiudi il player",
+      "mute": "Disattiva audio",
+      "muteShortcut": "Sposta il focus sul video e premi M per attivare o disattivare l’audio."
     },
     "ru": {
       "sectionTitle": "Смотреть фильмы",
@@ -276,7 +297,9 @@
       "heroPlay": "Воспроизвести главное видео",
       "heroPause": "Приостановить главное видео",
       "speedLabel": "Скорость воспроизведения",
-      "closePlayer": "Закрыть плеер"
+      "closePlayer": "Закрыть плеер",
+      "mute": "Выключить звук",
+      "muteShortcut": "Переведите фокус на видео и нажмите латинскую клавишу M, чтобы выключить или включить звук."
     },
     "pl": {
       "sectionTitle": "Obejrzyj filmy",
@@ -301,7 +324,9 @@
       "heroPlay": "Odtwórz główny film",
       "heroPause": "Wstrzymaj główny film",
       "speedLabel": "Szybkość odtwarzania",
-      "closePlayer": "Zamknij odtwarzacz"
+      "closePlayer": "Zamknij odtwarzacz",
+      "mute": "Wycisz",
+      "muteShortcut": "Ustaw fokus na filmie i naciśnij M, aby wyciszyć lub przywrócić dźwięk."
     },
     "tr": {
       "sectionTitle": "Filmleri izle",
@@ -326,7 +351,9 @@
       "heroPlay": "Ana videoyu oynat",
       "heroPause": "Ana videoyu duraklat",
       "speedLabel": "Oynatma hızı",
-      "closePlayer": "Oynatıcıyı kapat"
+      "closePlayer": "Oynatıcıyı kapat",
+      "mute": "Sesi kapat",
+      "muteShortcut": "Videoya odaklanın ve sesi kapatmak veya açmak için M tuşuna basın."
     },
     "ar": {
       "sectionTitle": "مشاهدة الأفلام",
@@ -351,7 +378,9 @@
       "heroPlay": "تشغيل الفيديو الرئيسي",
       "heroPause": "إيقاف الفيديو الرئيسي مؤقتًا",
       "speedLabel": "سرعة التشغيل",
-      "closePlayer": "إغلاق المشغّل"
+      "closePlayer": "إغلاق المشغّل",
+      "mute": "كتم الصوت",
+      "muteShortcut": "انقل التركيز إلى الفيديو ثم اضغط على المفتاح اللاتيني M لكتم الصوت أو إعادته."
     },
     "hi": {
       "sectionTitle": "वीडियो देखें",
@@ -376,7 +405,9 @@
       "heroPlay": "मुख्य वीडियो चलाएँ",
       "heroPause": "मुख्य वीडियो रोकें",
       "speedLabel": "प्लेबैक गति",
-      "closePlayer": "प्लेयर बंद करें"
+      "closePlayer": "प्लेयर बंद करें",
+      "mute": "आवाज़ बंद करें",
+      "muteShortcut": "वीडियो पर फ़ोकस करें और आवाज़ बंद या चालू करने के लिए M दबाएँ।"
     },
     "id": {
       "sectionTitle": "Tonton film",
@@ -401,7 +432,9 @@
       "heroPlay": "Putar video utama",
       "heroPause": "Jeda video utama",
       "speedLabel": "Kecepatan pemutaran",
-      "closePlayer": "Tutup pemutar"
+      "closePlayer": "Tutup pemutar",
+      "mute": "Bisukan",
+      "muteShortcut": "Fokuskan video, lalu tekan M untuk membisukan atau mengaktifkan suara."
     },
     "th": {
       "sectionTitle": "ชมวิดีโอ",
@@ -426,7 +459,9 @@
       "heroPlay": "เล่นวิดีโอหลัก",
       "heroPause": "หยุดวิดีโอหลักชั่วคราว",
       "speedLabel": "ความเร็วการเล่น",
-      "closePlayer": "ปิดเครื่องเล่น"
+      "closePlayer": "ปิดเครื่องเล่น",
+      "mute": "ปิดเสียง",
+      "muteShortcut": "เลื่อนโฟกัสไปที่วิดีโอ แล้วกด M เพื่อปิดหรือเปิดเสียง"
     },
     "vi": {
       "sectionTitle": "Xem phim",
@@ -451,7 +486,9 @@
       "heroPlay": "Phát video nổi bật",
       "heroPause": "Tạm dừng video nổi bật",
       "speedLabel": "Tốc độ phát",
-      "closePlayer": "Đóng trình phát"
+      "closePlayer": "Đóng trình phát",
+      "mute": "Tắt tiếng",
+      "muteShortcut": "Đưa tiêu điểm vào video rồi nhấn M để tắt hoặc bật tiếng."
     }
   }
 }

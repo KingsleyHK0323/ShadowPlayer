@@ -204,11 +204,15 @@
             </div>
             <button class="btn btn--secondary film-close" type="button" data-film-close aria-label="Close player"><span data-film-copy="closePlayer">Close player</span></button>
           </header>
-          <video class="film-video" data-film-video controls playsinline preload="none" aria-label="Film player">
+          <video class="film-video" data-film-video controls playsinline preload="none" aria-label="Film player" aria-keyshortcuts="M" aria-describedby="film-mute-shortcut">
             <source data-film-webm type="video/webm">
             <source data-film-mp4 type="video/mp4">
             <track data-film-track kind="subtitles" srclang="en" label="English" default>
           </video>
+          <div>
+            <button class="btn btn--secondary" type="button" data-film-mute aria-pressed="false" data-film-copy="mute">Mute</button>
+            <p id="film-mute-shortcut" data-film-copy="muteShortcut">Focus the video and press M to mute or unmute.</p>
+          </div>
           <div class="film-player-tools">
             <label class="film-speed-label">
               <span data-film-copy="speedLabel">Playback speed</span>
@@ -527,7 +531,7 @@
   </footer>
 
   <script type="module" src="assets/i18n-boot.js?v=uxjourney03-1"></script>
-  <script type="module" src="assets/films.mjs?v=uxfix04-1"></script> <!-- OpenAI-Codex_website01 -->
+  <script type="module" src="assets/films.mjs?v=uxfix06-1"></script> <!-- OpenAI-Codex_website01 -->
   <script type="module" src="assets/releases.mjs?v=sync45-1"></script> <!-- OpenAI-Codex_Website01 -->
 </body>
 </html>
@@ -538,3 +542,5 @@
 <!-- Modified by: OpenAI-Codex_W02 -->
 <!-- Modified by: OpenAI-Codex_UXJourney03 -->
 <!-- Modified by: OpenAI-Codex_UXFix04 -->
+
+<!-- OpenAI-Codex_UXFix06_W03 -->

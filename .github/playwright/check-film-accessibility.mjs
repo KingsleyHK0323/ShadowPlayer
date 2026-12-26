@@ -299,24 +299,40 @@ async function main() {
       let muteAndUnmute = false;
       if (retryRecovered) {
         try {
-          await video.focus();
-          const initialMuted = await video.evaluate((node) => node.muted);
-          await page.keyboard.press("m");
-          const firstToggle = await waitForArgument(page, (initial) => {
-            const node = document.querySelector("[data-film-player] > video[data-film-video]");
-            return Boolean(node && node.muted !== initial);
-          }, initialMuted, 2_500);
-          await page.keyboard.press("m");
-          const secondToggle = await waitForArgument(page, (initial) => {
-            const node = document.querySelector("[data-film-player] > video[data-film-video]");
-            return Boolean(node && node.muted === initial);
-          }, initialMuted, 2_500);
-          let finalMuted = await video.evaluate((node) => node.muted);
-          if (!finalMuted) {
-            await page.keyboard.press("m");
-            finalMuted = await waitFor(page, () => document.querySelector("[data-film-player] > video[data-film-video]")?.muted === true, 2_500);
+          const muteButton = page.locator("button[data-film-mute]");
+          const visible = await muteButton.isVisible();
+          const enabled = await muteButton.isEnabled();
+          const size = await muteButton.boundingBox();
+          const shortcut = await video.getAttribute("aria-keyshortcuts");
+          const initial = await video.evaluate((node) => ({ muted: node.muted, volume: node.volume }));
+          if (visible && enabled && size?.height >= 44 && shortcut === "M"
+            && await video.getAttribute("aria-describedby") === "film-mute-shortcut"
+            && await page.locator("#film-mute-shortcut").isVisible()
+            && await page.getByRole("button", { name: "Mute", exact: true }).count() === 1
+            && await muteButton.getAttribute("aria-pressed") === String(initial.muted)) {
+            const pressAndCheck = async (key, muted, onVideo) => {
+              await page.keyboard.press(key);
+              return waitForArgument(page, (expected) => {
+                const node = document.querySelector("[data-film-player] > video[data-film-video]");
+                const button = document.querySelector("button[data-film-mute]");
+                return Boolean(node && button && node.controls && document.activeElement === (expected.onVideo ? node : button)
+                  && node.muted === expected.muted && node.volume === expected.volume
+                  && button.getAttribute("aria-pressed") === String(expected.muted));
+              }, { muted, volume: initial.volume, onVideo }, 2_500);
+            };
+            await video.focus();
+            const shortcutToggles = await pressAndCheck("m", !initial.muted, true)
+              && await pressAndCheck("m", initial.muted, true);
+            if (shortcutToggles) {
+              await muteButton.focus();
+              const shortcutStaysOnVideo = await pressAndCheck("m", initial.muted, false);
+              const buttonToggles = shortcutStaysOnVideo && await pressAndCheck("Enter", !initial.muted, false)
+                && await pressAndCheck("Space", initial.muted, false);
+              await video.focus();
+              const quietForRemainingChecks = initial.muted || await pressAndCheck("m", true, true);
+              muteAndUnmute = buttonToggles && quietForRemainingChecks;
+            }
           }
-          muteAndUnmute = firstToggle && secondToggle && Boolean(finalMuted);
         } catch {
           muteAndUnmute = false;
         }
@@ -447,3 +463,5 @@ void main();
 // OpenAI-Codex_Website03UXQA
 
 // OpenAI-Codex_Website03_UXFix04
+
+// OpenAI-Codex_UXFix06_W03

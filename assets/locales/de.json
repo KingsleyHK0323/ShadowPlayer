@@ -1,5 +1,6 @@
 {
   "uxJourney03By": "OpenAI-Codex_UXJourney03",
+  "uxFix06By": "OpenAI-Codex_UXFix06_W01b",
   "locale": "de",
   "dir": "ltr",
   "status": "translated",
@@ -1356,7 +1357,7 @@
     "Windows app privacy": "Datenschutz der Windows-App",
     "Windows app copyright and intellectual property": "Urheberrecht und geistiges Eigentum der Windows-App",
     "Windows app accessibility": "Barrierefreiheit der Windows-App",
-    "This website preview is informational only. It does not show or accept the Windows app consent notice, change Windows settings, capture a game, read device files, or send an AI request.": "Diese Website-Vorschau dient nur der Information. Sie zeigt den Zustimmungshinweis der Windows-App nicht an und nimmt keine Zustimmung entgegen. Sie ändert keine Windows-Einstellungen, erfasst kein Spiel, liest keine Gerätedateien und sendet keine KI-Anfrage.",
+    "This website preview is informational only. It does not show or accept the Windows app consent notice, change Windows settings, capture a game, read device files, or send an AI request.": "Diese Website-Vorschau dient nur der Information. Sie zeigt den Zustimmungshinweis der Windows-App nicht an und nimmt keine Zustimmung entgegen. Sie ändert keine Windows-Einstellungen, erfasst kein Spiel, liest keine Gerätedateien und stellt keine Anfrage an eine KI.",
     "Website cookie policy": "Cookie-Richtlinie der Website",
     "Learning steps": "Lernschritte",
     "Record a route": "Route aufzeichnen",

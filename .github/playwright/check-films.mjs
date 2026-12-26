@@ -12,7 +12,7 @@ const VIDEO_IDS = ["01-tour", "02-website", "03-trailer", "04-tutorial"];
 const LAYOUT_WIDTHS = [320, 390, 768, 1280, 1440];
 const LOCALES = ["en", "zh-Hant", "ar", "de"];
 const ALL_LOCALES = ["en", "zh-Hant", "zh-Hans", "ja", "ko", "fr", "de", "es", "pt-BR", "it", "ru", "pl", "tr", "ar", "hi", "id", "th", "vi"];
-const FILM_COPY_KEYS = ["sectionTitle", "sectionIntro", "watchFilm", "title01", "title02", "title03", "title04", "duration", "playerLabel", "chaptersLabel", "chapterJump", "downloadMp4", "downloadCaptions", "captionLanguage", "englishAudioCaptions", "retry", "loadError", "captionsError", "manifestError", "heroPlay", "heroPause", "speedLabel", "closePlayer"];
+const FILM_COPY_KEYS = ["sectionTitle", "sectionIntro", "watchFilm", "title01", "title02", "title03", "title04", "duration", "playerLabel", "chaptersLabel", "chapterJump", "downloadMp4", "downloadCaptions", "captionLanguage", "englishAudioCaptions", "retry", "loadError", "captionsError", "manifestError", "heroPlay", "heroPause", "speedLabel", "closePlayer", "mute", "muteShortcut"];
 const DELIVERY_MEDIA = [
   { id: "01-tour", field: "src", bytesField: "bytes", shaField: "sha256", relative: "01-tour/shadowplayer_01_project-tour_v1.mp4", minBytes: 1, maxBytes: 88_999_999 },
   { id: "02-website", field: "src", bytesField: "bytes", shaField: "sha256", relative: "02-website/shadowplayer_02_website-walkthrough_v1.mp4", minBytes: 1, maxBytes: 88_999_999 },
@@ -629,7 +629,7 @@ async function checkLayoutAndLocales(page, engine) {
   let messages = null;
   try {
     messages = await page.evaluate(async () => {
-      const response = await fetch(new URL("assets/film-strings.json?v=film44-gain12", location.href), { cache: "no-store" });
+      const response = await fetch(new URL("assets/film-strings.json?v=uxfix06-1", location.href), { cache: "no-store" });
       if (!response.ok) return null;
       return (await response.json())?.messages ?? null;
     });
@@ -643,7 +643,7 @@ async function checkLayoutAndLocales(page, engine) {
     const keys = Object.keys(copy);
     return keys.length === FILM_COPY_KEYS.length && FILM_COPY_KEYS.every((key) => typeof copy[key] === "string" && Boolean(copy[key].trim()));
   });
-  check(engine, "film-copy-18-locales-23-keys-before-open", completeCopy,
+  check(engine, "film-copy-18-locales-25-keys-before-open", completeCopy,
     `localeCount=${availableLocales.length}, expectedLocales=${ALL_LOCALES.length}, keyCount=${Object.keys(messages?.en || {}).length}, expectedKeys=${FILM_COPY_KEYS.length}, captionsError=${Boolean(messages?.en?.captionsError)}.`);
   const selectedBeforeOpen = await page.locator('[data-film-select][aria-pressed="true"]').count();
   check(engine, "film-copy-checked-before-open", selectedBeforeOpen === 0, `Selected film cards before translation coverage check=${selectedBeforeOpen}.`);
@@ -654,6 +654,18 @@ async function checkLayoutAndLocales(page, engine) {
       const expectedDirection = locale === "ar" ? "rtl" : "ltr";
       const direction = await page.locator("html").getAttribute("dir");
       check(engine, `locale-${locale}`, direction === expectedDirection, `Unexpected document direction for ${locale}.`);
+      const muteCopy = messages?.[locale];
+      try {
+        await page.waitForFunction(({ label, shortcut }) => {
+          const button = document.querySelector("[data-film-mute]");
+          const description = document.getElementById("film-mute-shortcut");
+          return button?.textContent.trim() === label && description?.textContent.trim() === shortcut;
+        }, { label: muteCopy?.mute, shortcut: muteCopy?.muteShortcut }, { timeout: 5_000 });
+        check(engine, "film-mute-copy-" + locale, Boolean(muteCopy?.mute && muteCopy.muteShortcut),
+          "Expected translated mute button and shortcut.");
+      } catch {
+        check(engine, "film-mute-copy-" + locale, false, "Mute button or shortcut was not translated.");
+      }
       const expectedTitle = messages?.[locale]?.sectionTitle;
       if (typeof expectedTitle !== "string" || !expectedTitle.trim()) {
         check(engine, `film-jump-title-${locale}`, false, `No expected film section label is available for ${locale}.`);
@@ -2442,3 +2454,5 @@ await main();
 // Modified by: OpenAI-Codex_D14
 // Modified by: OpenAI-Codex_D15
 // Modified by: OpenAI-Codex_AliasD16
+
+// OpenAI-Codex_UXFix06_W03

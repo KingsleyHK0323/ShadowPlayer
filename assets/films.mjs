@@ -9,7 +9,7 @@ const captionNames = Object.freeze({
   th: "ไทย", vi: "Tiếng Việt"
 });
 const manifestUrl = new URL("../videos/manifest.json", import.meta.url);
-const stringsUrl = new URL("./film-strings.json?v=film44-gain12", import.meta.url);
+const stringsUrl = new URL("./film-strings.json?v=uxfix06-1", import.meta.url);
 const siteRoot = new URL("../", import.meta.url);
 
 const englishFallback = Object.freeze({
@@ -26,6 +26,8 @@ const englishFallback = Object.freeze({
   loadError: "This film could not be loaded. Try again or use the downloads.",
   captionsError: "Subtitles could not load. Try English or download a subtitle file.",
   manifestError: "Film details are unavailable. Try again later.",
+  mute: "Mute",
+  muteShortcut: "Focus the video and press M to mute or unmute.",
   playerLabel: "Film player",
   retry: "Retry",
   sectionIntro: "Four films. One shared player.",
@@ -49,6 +51,7 @@ if (page && hero) {
     close: page.querySelector("[data-film-close]"),
     downloadArea: page.querySelector("[data-film-downloads]"),
     downloads: [...page.querySelectorAll("[data-film-download]")],
+    mute: page.querySelector("[data-film-mute]"),
     languageNote: page.querySelector("[data-film-language-note]"),
     player: page.querySelector("[data-film-player]"),
     playerTitle: page.querySelector("[data-film-player-title]"),
@@ -963,6 +966,34 @@ if (page && hero) {
     if (state.pendingSeek) applyPendingSeek(token);
     if (event.isTrusted && token === state.selectionToken && selectedId === state.selectedId && ui.chapters.contains(button)) focusPlayer();
   });
+  if (ui.mute && ui.video) {
+    const syncMuteButton = () => {
+      const muted = ui.video.muted;
+      ui.mute.setAttribute("aria-pressed", String(muted));
+      ui.mute.classList.toggle("btn--primary", muted);
+      ui.mute.classList.toggle("btn--secondary", !muted);
+    };
+    const toggleMute = () => {
+      ui.video.muted = !ui.video.muted;
+      syncMuteButton();
+    };
+    const onMuteKey = (event) => {
+      if (!event.isTrusted || event.defaultPrevented || event.isComposing || event.key.toLowerCase() !== "m"
+        || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || !state.selectedId
+        || ui.player.hidden || document.activeElement !== event.currentTarget) return;
+      // Suppress any browser-specific mute shortcut for this key.
+      event.preventDefault();
+      if (!event.repeat) toggleMute();
+    };
+
+    ui.mute.addEventListener("click", (event) => {
+      if (event.isTrusted && state.selectedId && !ui.player.hidden) toggleMute();
+    });
+    ui.video.addEventListener("keydown", onMuteKey);
+    ui.video.addEventListener("volumechange", syncMuteButton);
+    syncMuteButton();
+  }
+
   ui.video?.addEventListener("loadedmetadata", () => applyPendingSeek(state.selectionToken));
   ui.video?.addEventListener("seeked", () => {
     const pending = state.pendingSeek;
@@ -1063,3 +1094,5 @@ if (page && hero) {
 }
 
 // OpenAI-Codex_Website03_UXFix04
+
+// OpenAI-Codex_UXFix06_W03

@@ -8,7 +8,13 @@ import { checkInstalledFiles, openLocalePicker } from "./check-installed-files.m
 
 const FIXED_BASE_URL = "https://kingsleyhk0323.github.io/ShadowPlayer/";
 const BASE_URL = new URL(FIXED_BASE_URL);
-const FILM_STRINGS_URL = new URL("assets/film-strings.json?v=film44-gain12", BASE_URL);
+const FILM_ASSET_PATHS = {
+  strings: new URL("assets/film-strings.json", BASE_URL).pathname,
+  home: new URL("assets/films.mjs", BASE_URL).pathname,
+  entry: new URL("assets/film-links.mjs", BASE_URL).pathname,
+};
+const HOME_FILM_REVISION = "uxfix06-1";
+const ENTRY_FILM_REVISION = "film44-gain12";
 const HERO_WEBM_PATH = "05-hero/shadowplayer_05_hero-loop_v1.webm";
 const HERO_WEBM_URL = new URL(`videos/${HERO_WEBM_PATH}`, BASE_URL).href;
 const TOUR_MP4_PATH = "01-tour/shadowplayer_01_project-tour_v1.mp4";
@@ -694,7 +700,18 @@ function expectedFilmForRoute(route) {
   return route === "./" ? null : "04-tutorial";
 }
 
-async function waitForFilmNavigationTarget(page, route, expectedTitle, dictionaryState) {
+function expectedFilmAssets(route) {
+  const isHome = route === "./";
+  const revision = isHome ? HOME_FILM_REVISION : ENTRY_FILM_REVISION;
+  const modulePath = isHome ? FILM_ASSET_PATHS.home : FILM_ASSET_PATHS.entry;
+  return {
+    revision,
+    strings: new URL(FILM_ASSET_PATHS.strings + "?v=" + revision, BASE_URL),
+    module: new URL(modulePath + "?v=" + revision, BASE_URL),
+  };
+}
+
+async function waitForFilmNavigationTarget(page, route, expectedTitle, dictionaryState, stringsUrl) {
   const isHome = route === "./";
   const selector = isHome ? "[data-film-jump]" : "a[data-film-entry]";
   const locator = page.locator(selector).first();
@@ -728,7 +745,7 @@ async function waitForFilmNavigationTarget(page, route, expectedTitle, dictionar
         const rect = node.getBoundingClientRect();
         return rect.width > 0 && rect.height > 0 && rect.right > 0 && rect.bottom > 0 &&
           rect.left < window.innerWidth && rect.top < window.innerHeight;
-      }, { targetSelector: selector, title: expectedTitle, stringsUrl: FILM_STRINGS_URL.href, home: isHome },
+      }, { targetSelector: selector, title: expectedTitle, stringsUrl, home: isHome },
       { timeout: NAVIGATION_PAINT_TIMEOUT_MS });
       ready = true;
     } catch {
@@ -754,7 +771,8 @@ async function inspectFilmNavigation(page, engine, route, viewport, legacyTourAs
   const pageLang = await page.locator("html").getAttribute("lang").catch(() => "") || "";
   const expectedTitle = await expectedFilmSectionTitle(pageLang);
   const expectedTourTitle = route === "./" ? await expectedTourFilmTitle(pageLang) : null;
-  const navigation = await waitForFilmNavigationTarget(page, route, expectedTitle, diagnostics.filmStringsState);
+  const { filmAssets } = diagnostics;
+  const navigation = await waitForFilmNavigationTarget(page, route, expectedTitle, diagnostics.filmStringsState, filmAssets.strings.href);
   let entryFocusReached = false;
   let entryPointerActionable = false;
   if (route !== "./") {
@@ -779,7 +797,7 @@ async function inspectFilmNavigation(page, engine, route, viewport, legacyTourAs
     }
   }
 
-  const snapshot = await page.evaluate(({ entryFocusReached: focusReached, entryPointerActionable: pointerActionable }) => {
+  const snapshot = await page.evaluate(({ entryFocusReached: focusReached, entryPointerActionable: pointerActionable, assetPaths }) => {
     const inspectVisibility = (node) => {
       if (!node) return { visible: false, inViewport: false, reason: "missing", rect: null };
       const reasons = [];
@@ -815,12 +833,15 @@ async function inspectFilmNavigation(page, engine, route, viewport, legacyTourAs
       try { return /\/assets\/tour\.(?:js|css)(?:$|[?#])/i.test(new URL(name).pathname + new URL(name).search + new URL(name).hash); }
       catch { return false; }
     });
-    const filmStringsResources = performance.getEntriesByType("resource").map((entry) => entry.name).filter((name) => {
+    const resourceNames = performance.getEntriesByType("resource").map((entry) => entry.name);
+    const filmResources = (paths) => resourceNames.filter((name) => {
       try {
-        const url = new URL(name, location.href);
-        return url.origin === location.origin && url.pathname.endsWith("/assets/film-strings.json");
+        const url = new URL(name);
+        return url.origin === location.origin && paths.includes(url.pathname);
       } catch { return false; }
     });
+    const filmStringsResources = filmResources([assetPaths.strings]);
+    const filmModuleResources = filmResources([assetPaths.home, assetPaths.entry]);
     const jump = [...document.querySelectorAll("[data-film-jump]")];
     const entries = [...document.querySelectorAll("a[data-film-entry]")];
     const jumpVisibility = inspectVisibility(jump[0]);
@@ -831,6 +852,7 @@ async function inspectFilmNavigation(page, engine, route, viewport, legacyTourAs
       legacyNodeCount: legacyNodes.length,
       legacyResources,
       filmStringsResources,
+      filmModuleResources,
       storageAccess: Array.isArray(window.__legacyTourStorageAccess) ? [...window.__legacyTourStorageAccess] : [],
       jumpCount: jump.length,
       jumpTag: jump[0]?.tagName?.toLowerCase() || "",
@@ -858,23 +880,33 @@ async function inspectFilmNavigation(page, engine, route, viewport, legacyTourAs
         pointerActionable,
       } : null,
     };
-  }, { entryFocusReached, entryPointerActionable });
+  }, { entryFocusReached, entryPointerActionable, assetPaths: FILM_ASSET_PATHS });
   const legacyFree = snapshot.legacyNodeCount === 0 && snapshot.legacyResources.length === 0 &&
     legacyTourAssetRequests.length === 0 && snapshot.storageAccess.length === 0;
   probe(engine, route, viewport, "legacy-tour-removed", legacyFree,
     `Legacy DOM=${snapshot.legacyNodeCount}, resources=${snapshot.legacyResources.length + legacyTourAssetRequests.length}, storage accesses=${snapshot.storageAccess.length}.`);
-  const performanceFilmStringsVersionMatches = snapshot.filmStringsResources.length === 0 || snapshot.filmStringsResources.every((name) => {
-    try { const url = new URL(name); return url.search === "?v=film44-gain12" && !url.hash; }
-    catch { return false; }
-  });
   const filmStringsVersionMatches = diagnostics.filmStringsRequests.length > 0 &&
-    diagnostics.filmStringsRequests.every((request) => request.method === "GET" && request.url === FILM_STRINGS_URL.href) &&
-    performanceFilmStringsVersionMatches;
+    diagnostics.filmStringsRequests.every((request) => request.method === "GET" && request.url === filmAssets.strings.href) &&
+    snapshot.filmStringsResources.every((name) => name === filmAssets.strings.href);
   probe(engine, route, viewport, "film-strings-cache-version", filmStringsVersionMatches,
-    `Observed dictionary requests=${diagnostics.filmStringsRequests.length}, performance entries=${snapshot.filmStringsResources.length}, all use the exact film44-gain12 cache key=${filmStringsVersionMatches}.`);
+    "Expected " + filmAssets.strings.pathname + filmAssets.strings.search +
+    ". Dictionary requests=" + diagnostics.filmStringsRequests.length + ", performance entries=" +
+    snapshot.filmStringsResources.length + ", exact URL match=" + filmStringsVersionMatches + ".");
   const filmStringsResponseValid = diagnostics.filmStringsState.settled && diagnostics.filmStringsState.status === 200;
   probe(engine, route, viewport, "film-strings-http-200", filmStringsResponseValid,
-    `Dictionary completed=${diagnostics.filmStringsState.settled}, HTTP=${diagnostics.filmStringsState.status ?? "missing"}.`);
+    "Dictionary revision=" + filmAssets.revision + ", completed=" + diagnostics.filmStringsState.settled +
+    ", HTTP=" + (diagnostics.filmStringsState.status ?? "missing") + ".");
+
+  const moduleRequests = [...diagnostics.filmModuleRequests.values()];
+  const moduleVersionMatches = moduleRequests.length > 0 &&
+    moduleRequests.every((request) => request.method === "GET" && request.url === filmAssets.module.href) &&
+    snapshot.filmModuleResources.every((name) => name === filmAssets.module.href);
+  const moduleResponseValid = moduleRequests.some((request) =>
+    request.method === "GET" && request.url === filmAssets.module.href && request.status === 200);
+  probe(engine, route, viewport, "film-module-cache-and-http", moduleVersionMatches && moduleResponseValid,
+    "Expected " + filmAssets.module.pathname + filmAssets.module.search +
+    ". Module requests=" + moduleRequests.length + ", performance entries=" + snapshot.filmModuleResources.length +
+    ", exact URL match=" + moduleVersionMatches + ", HTTP 200=" + moduleResponseValid + ".");
 
   if (route === "./") {
     const jumpValid = snapshot.jumpCount === 1 && ["a", "button"].includes(snapshot.jumpTag) && snapshot.jumpVisible &&
@@ -1056,6 +1088,8 @@ function attachPageDiagnostics(page, engine, route, viewport) {
   const tourMp4UnscopedFailures = [];
   const tourMp4RequestRecords = [];
   const tourMp4RequestsByObject = new WeakMap();
+  const filmAssets = expectedFilmAssets(route);
+  const filmModuleRequests = new Map();
   const filmStringsRequests = [];
   const filmStringsState = {
     requested: false,
@@ -1079,15 +1113,15 @@ function attachPageDiagnostics(page, engine, route, viewport) {
     pageTerminal.closedAt ??= Date.now();
   });
 
-  const isFilmStringsUrl = (value) => {
+  const firstPartyRequestPath = (value) => {
     try {
       const url = new URL(value);
-      return url.origin === BASE_URL.origin && url.pathname === FILM_STRINGS_URL.pathname;
+      return url.origin === BASE_URL.origin ? url.pathname : "";
     } catch {
-      return false;
+      return "";
     }
   };
-  const isExpectedFilmStringsRequest = (request) => request.method() === "GET" && request.url() === FILM_STRINGS_URL.href;
+  const isExpectedFilmStringsRequest = (request) => request.method() === "GET" && request.url() === filmAssets.strings.href;
 
   page.on("request", (request) => {
     if (request.url() === TOUR_MP4_URL) {
@@ -1102,7 +1136,11 @@ function attachPageDiagnostics(page, engine, route, viewport) {
       tourMp4RequestRecords.push(requestRecord);
       tourMp4RequestsByObject.set(request, requestRecord);
     }
-    if (!isFilmStringsUrl(request.url())) return;
+    const pathname = firstPartyRequestPath(request.url());
+    if (pathname === FILM_ASSET_PATHS.home || pathname === FILM_ASSET_PATHS.entry) {
+      filmModuleRequests.set(request, { url: request.url(), method: request.method(), status: null });
+    }
+    if (pathname !== filmAssets.strings.pathname) return;
     filmStringsRequests.push({ url: request.url(), method: request.method() });
     if (isExpectedFilmStringsRequest(request)) {
       filmStringsState.requested = true;
@@ -1141,7 +1179,11 @@ function attachPageDiagnostics(page, engine, route, viewport) {
         contentRange: response.headers()["content-range"] || "",
       };
     }
-    if (isExpectedFilmStringsRequest(request)) filmStringsState.status = response.status();
+    const filmModule = filmModuleRequests.get(request);
+    if (filmModule && response.url() === filmAssets.module.href) filmModule.status = response.status();
+    if (isExpectedFilmStringsRequest(request) && response.url() === filmAssets.strings.href) {
+      filmStringsState.status = response.status();
+    }
     const firstParty = requestUrl.origin === BASE_URL.origin && requestUrl.pathname.startsWith(BASE_URL.pathname);
     const externalHttpsImageOrFont = ["image", "font"].includes(resourceType) && requestUrl.protocol === "https:";
     if (resourceType === "document" || (!firstParty && !externalHttpsImageOrFont)) return;
@@ -1222,6 +1264,8 @@ function attachPageDiagnostics(page, engine, route, viewport) {
     tourMp4RequestRecords,
     tourMp4CloseWindow,
     pageTerminal,
+    filmAssets,
+    filmModuleRequests,
     filmStringsRequests,
     filmStringsState,
   };
@@ -1355,7 +1399,7 @@ function markdownSummary(routeSource, expectedPages) {
       const probeStats = stats.probes[key] || { passed: 0, total: 0 };
       return `${probeStats.passed}/${probeStats.total}`;
     };
-    return `| ${name} ${stats.browserVersion} | ${stats.pageRuns}/${expectedPages * VIEWPORTS.length} | ${probeCell("http-200")} | ${probeCell("page-title")} | ${probeCell("visible-content")} | ${probeCell("horizontal-overflow")} | ${probeCell("installed-files-evidence")} | ${probeCell("hero-webm-frame")} | ${probeCell("hero-webm-abort-proof")} | ${stats.assetResponses}/${stats.assetFailures} | ${stats.pageErrors} | ${stats.consoleErrors} | ${probeCell("app-navigation")} | ${probeCell("guide-replay-complete")} | ${probeCell("locale-return-to-english")} | ${probeCell("film-strings-cache-version")} | ${probeCell("film-strings-http-200")} | ${probeCell("film-jump-control")} | ${probeCell("keyboard-film-jump-native-or-download-fallback")} | ${probeCell("film-jump-mp4-close")} | ${probeCell("film-jump-mp4-close-abort-proof")} | ${probeCell("film-entry-route-and-target")} | ${probeCell("legacy-tour-removed")} | ${probeCell("home-film-posters")} |`;
+    return `| ${name} ${stats.browserVersion} | ${stats.pageRuns}/${expectedPages * VIEWPORTS.length} | ${probeCell("http-200")} | ${probeCell("page-title")} | ${probeCell("visible-content")} | ${probeCell("horizontal-overflow")} | ${probeCell("installed-files-evidence")} | ${probeCell("hero-webm-frame")} | ${probeCell("hero-webm-abort-proof")} | ${stats.assetResponses}/${stats.assetFailures} | ${stats.pageErrors} | ${stats.consoleErrors} | ${probeCell("app-navigation")} | ${probeCell("guide-replay-complete")} | ${probeCell("locale-return-to-english")} | ${probeCell("film-strings-cache-version")} | ${probeCell("film-strings-http-200")} | ${probeCell("film-module-cache-and-http")} | ${probeCell("film-jump-control")} | ${probeCell("keyboard-film-jump-native-or-download-fallback")} | ${probeCell("film-jump-mp4-close")} | ${probeCell("film-jump-mp4-close-abort-proof")} | ${probeCell("film-entry-route-and-target")} | ${probeCell("legacy-tour-removed")} | ${probeCell("home-film-posters")} |`;
   });
 
   const lines = [
@@ -1365,8 +1409,8 @@ function markdownSummary(routeSource, expectedPages) {
     `Route source: ${routeSource}`,
     `Route count: ${expectedPages}; viewport sizes: 1366×768 and 390×844; engines: Chromium, Firefox, WebKit.`,
     "",
-    "| Engine | Page loads | HTTP 200 | Title | Visible content | No horizontal overflow | Installed files evidence | Hero WebM frame | Hero WebM abort proof | Assets checked/failed | Page errors | Console errors | App navigation | Guide replay | Locale round trip | Film strings cache version | Film strings HTTP 200 | Film jump | Keyboard film or fallback | Film player close | Film MP4 close abort proof | Inner film entry | Legacy tour absent | Home film posters |",
-    "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    "| Engine | Page loads | HTTP 200 | Title | Visible content | No horizontal overflow | Installed files evidence | Hero WebM frame | Hero WebM abort proof | Assets checked/failed | Page errors | Console errors | App navigation | Guide replay | Locale round trip | Film strings cache version | Film strings HTTP 200 | Film module cache and HTTP | Film jump | Keyboard film or fallback | Film player close | Film MP4 close abort proof | Inner film entry | Legacy tour absent | Home film posters |",
+    "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ...rows,
     "",
     `Result: ${failures.length === 0 ? "PASS" : `FAIL (${failures.length} issue(s))`}.`,
@@ -1460,3 +1504,4 @@ await main();
 // Modified by: OpenAI-Codex_Website01
 
 // Modified by: OpenAI-Codex_UXFix04
+// Modified by: OpenAI-Codex_UXFix06_W02b

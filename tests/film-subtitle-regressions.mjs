@@ -25,7 +25,7 @@ const filmCopyKeys = [
   "sectionTitle", "sectionIntro", "watchFilm", "title01", "title02", "title03", "title04",
   "duration", "playerLabel", "chaptersLabel", "chapterJump", "downloadMp4", "downloadCaptions",
   "englishAudioCaptions", "retry", "loadError", "captionsError", "manifestError", "heroPlay",
-  "heroPause", "speedLabel", "closePlayer", "captionLanguage"
+  "heroPause", "speedLabel", "closePlayer", "mute", "muteShortcut", "captionLanguage"
 ];
 
 function localUrl(relativePath, label = relativePath) {
@@ -169,7 +169,7 @@ const expectedKeys = [...filmCopyKeys].sort();
 for (const locale of localeCodes) {
   const messages = filmStrings.messages[locale];
   assert.ok(messages && typeof messages === "object", locale + " film copy exists");
-  assert.deepEqual(Object.keys(messages).sort(), expectedKeys, locale + " preserves existing keys and adds captionLanguage");
+  assert.deepEqual(Object.keys(messages).sort(), expectedKeys, locale + " has the exact keys for the film player, including the mute control");
   for (const key of filmCopyKeys) {
     assert.equal(typeof messages[key], "string", locale + " has translated " + key);
     assert.ok(messages[key].trim(), locale + " has non-empty " + key);
@@ -287,7 +287,7 @@ for (const route of expectedRoutes) {
     .filter((tag) => attribute(tag, "src")?.startsWith(expectedModulePath));
   assert.equal(filmModuleTags.length, 1, route + " loads its one film module");
   assert.equal(attribute(filmModuleTags[0], "type"), "module", route + " loads the film module as an ES module");
-  const expectedModuleVersion = route === "index.html" ? "uxfix04-1" : "film44-gain12";
+  const expectedModuleVersion = route === "index.html" ? "uxfix06-1" : "film44-gain12";
   assert.equal(attribute(filmModuleTags[0], "src"), expectedModulePath + "?v=" + expectedModuleVersion,
     route + " loads the current version of its film module");
   for (const tag of assetTags) {
@@ -346,6 +346,15 @@ const vttDownloads = tagsWith(indexHtml, "a", "data-film-download").filter((item
 assert.equal(vttDownloads.length, 1, "Player has one subtitle download link");
 assert.ok(hasAttribute(vttDownloads[0].tag, "download"), "Subtitle download uses the native download attribute");
 
+const muteControls = tagsWith(indexHtml, "button", "data-film-mute");
+assert.equal(muteControls.length, 1, "Player has one mute toggle");
+assert.equal(attribute(muteControls[0].tag, "data-film-copy"), "mute", "Mute uses translated button text");
+assert.equal(attribute(muteControls[0].tag, "aria-pressed"), "false", "Mute begins with an unpressed toggle");
+assert.match(indexHtml, /<video\b[^>]*\bdata-film-video\b[^>]*\baria-keyshortcuts="M"[^>]*\baria-describedby="film-mute-shortcut"/,
+  "The video exposes its focused shortcut and description");
+assert.match(indexHtml, /<p\b[^>]*\bid="film-mute-shortcut"[^>]*\bdata-film-copy="muteShortcut"/,
+  "The shortcut description is visible and localizable");
+
 const javascriptFiles = await listJavaScript("assets");
 const filmCopyReferences = [];
 for (const path of javascriptFiles) {
@@ -355,7 +364,8 @@ for (const path of javascriptFiles) {
 assert.equal(filmCopyReferences.length, 2, "Exactly two JavaScript modules reference the shared film-copy JSON");
 assert.ok(filmCopyReferences.some((item) => item.path === "assets/films.mjs"), "Film player is one film-copy consumer");
 for (const item of filmCopyReferences) {
-  assert.equal(item.reference, "film-strings.json?v=film44-gain12", item.path + " uses the coordinated cache version");
+  const revision = item.path === "assets/films.mjs" ? "uxfix06-1" : "film44-gain12";
+  assert.equal(item.reference, "film-strings.json?v=" + revision, item.path + " uses its exact copy revision");
 }
 
 const cacheSetDeclarations = [...playerModule.matchAll(/(?:const|let)\s+([A-Za-z_$][\w$]*)\s*=\s*new Set\(\[([^\]]*)\]\)/g)].map((match) => ({
@@ -538,3 +548,5 @@ console.log("Static film subtitle, provenance, safe-link, and migration contract
 // Modified by: OpenAI-Codex_Website01
 
 // OpenAI-Codex_Website03
+
+// OpenAI-Codex_UXFix06_W03

@@ -204,8 +204,28 @@ export async function checkInstalledFiles(page, { engine, viewport } = {}) {
   const assertPage = async (pageNumber, pages) => {
     await assertText(pageCount, format(english.pageCount, { page: pageNumber, pages }), "page-count-mismatch");
   };
-  const assertResultCount = async (shown, total) => {
-    await assertText(resultCount, format(english.resultCount, { shown, total }), "result-count-mismatch");
+  const assertResultCount = async (phase, matching, total) => {
+    // The label counts all matches. The list renders only the current page.
+    const expectedLabel = format(english.resultCount, { shown: matching, total });
+    const expectedRows = Math.min(matching, PAGE_SIZE);
+    const actual = await root.evaluate((node) => ({
+      label: node.querySelector("[data-installed-result-count]")?.textContent?.trim() || "",
+      rows: node.querySelectorAll("[data-installed-list] .installed-entry").length,
+      searching: Boolean(node.querySelector("[data-installed-search]")?.value.trim()),
+      hiddenOnly: Boolean(node.querySelector("[data-installed-hidden-only]")?.checked),
+    }));
+    if (actual.label !== expectedLabel || actual.rows !== expectedRows) {
+      const tag = await buildSelect.inputValue();
+      const kind = await kindSelect.inputValue();
+      const build = EXPECTED_CASES.some(([version, installer]) => version === tag && installer === kind)
+        ? tag + "/" + kind : "unknown";
+      const observedCounts = actual.label.match(/[0-9]{1,6}/g)?.slice(0, 2).join("/") || "unavailable";
+      const code = actual.label === expectedLabel ? "rendered-row-count-mismatch" : "result-count-mismatch";
+      fail(code + " phase=" + phase + " build=" + build + " pageSize=" + PAGE_SIZE
+        + " expectedMatches=" + matching + "/" + total + " observedCounts=" + observedCounts
+        + " rows=" + actual.rows + "/" + expectedRows + " searchActive=" + actual.searching
+        + " hiddenOnly=" + actual.hiddenOnly);
+    }
   };
 
   const initialLocale = await page.evaluate(() => ({
@@ -221,6 +241,7 @@ export async function checkInstalledFiles(page, { engine, viewport } = {}) {
 
     const expectedPages = Math.max(1, Math.ceil(record.entries.length / PAGE_SIZE));
     await assertPage(1, expectedPages);
+    await assertResultCount("initial", record.entries.length, record.entries.length);
     if (expectedPages === 1) {
       if (await pagination.isVisible()) fail("unexpected-pagination");
       if (JSON.stringify(await currentPaths()) !== JSON.stringify(record.entries.map((entry) => entry.path))) {
@@ -243,6 +264,7 @@ export async function checkInstalledFiles(page, { engine, viewport } = {}) {
       const matches = record.entries.filter((entry) => entry.path.toLowerCase().includes(needle) ||
         entry.path.split("\\").at(-1).toLowerCase().includes(needle));
       await assertPage(1, Math.max(1, Math.ceil(matches.length / PAGE_SIZE)));
+      await assertResultCount("search-after-pagination", matches.length, record.entries.length);
       if (JSON.stringify(await currentPaths()) !== JSON.stringify(matches.slice(0, PAGE_SIZE).map((entry) => entry.path))) {
         fail("search-did-not-reset-page");
       }
@@ -262,7 +284,7 @@ export async function checkInstalledFiles(page, { engine, viewport } = {}) {
       const needle = entry.path.toLowerCase();
       const matches = record.entries.filter((item) => item.path.toLowerCase().includes(needle) ||
         item.path.split("\\").at(-1).toLowerCase().includes(needle));
-      await assertResultCount(matches.length, record.entries.length);
+      await assertResultCount("exact-path-search", matches.length, record.entries.length);
       const renderedMatches = matches.slice(0, PAGE_SIZE).map((item) => item.path);
       if (JSON.stringify(await currentPaths()) !== JSON.stringify(renderedMatches)) fail("exact-path-search-mismatch");
       const rowIndex = renderedMatches.indexOf(entry.path);
@@ -285,7 +307,7 @@ export async function checkInstalledFiles(page, { engine, viewport } = {}) {
     await search.fill("", { timeout: ACTION_TIMEOUT_MS });
     const hiddenEntries = record.entries.filter((entry) => entry.hidden);
     await hiddenOnly.check({ timeout: ACTION_TIMEOUT_MS });
-    await assertResultCount(hiddenEntries.length, record.entries.length);
+    await assertResultCount("hidden-only", hiddenEntries.length, record.entries.length);
     const visibleHiddenRows = await list.locator(".installed-entry").evaluateAll((nodes) => nodes.map((node) => ({
       path: node.querySelector(".installed-full-path")?.textContent || "",
       hasHiddenBadge: Boolean(node.querySelector(".installed-badge--signal")),
@@ -299,11 +321,11 @@ export async function checkInstalledFiles(page, { engine, viewport } = {}) {
     let noMatch = "__installed-files-no-match__";
     while (record.entries.some((entry) => entry.path.toLowerCase().includes(noMatch.toLowerCase()))) noMatch += "_x";
     await search.fill(noMatch, { timeout: ACTION_TIMEOUT_MS });
-    await assertResultCount(0, record.entries.length);
+    await assertResultCount("no-match", 0, record.entries.length);
     if (await list.locator(".installed-entry").count() !== 0 || !(await empty.isVisible())) fail("empty-search-state-mismatch");
     await search.fill("", { timeout: ACTION_TIMEOUT_MS });
     await assertPage(1, expectedPages);
-    await assertResultCount(record.entries.length, record.entries.length);
+    await assertResultCount("cleared-search", record.entries.length, record.entries.length);
   }
 
   if (engine === "Chromium" && viewport?.name === "mobile") {
@@ -340,7 +362,7 @@ export async function checkInstalledFiles(page, { engine, viewport } = {}) {
   await choose("v1.0.0", "setup");
   const defaultRecord = records.get("v1.0.0\u0000setup");
   await assertPage(1, Math.max(1, Math.ceil(defaultRecord.entries.length / PAGE_SIZE)));
-  await assertResultCount(Math.min(defaultRecord.entries.length, PAGE_SIZE), defaultRecord.entries.length);
+  await assertResultCount("restored-default", defaultRecord.entries.length, defaultRecord.entries.length);
   if ((await search.inputValue()) !== "" || await hiddenOnly.isChecked() ||
       (await pagination.isVisible()) !== (defaultRecord.entries.length > PAGE_SIZE)) {
     fail("default-controls-not-restored");
@@ -355,3 +377,4 @@ export async function checkInstalledFiles(page, { engine, viewport } = {}) {
 // Modified by: OpenAI-Codex_Website01
 
 // Modified by: OpenAI-Codex_UXFix04
+// Modified by: OpenAI-Codex_UXFix06_W02

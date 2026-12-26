@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- 2026-12-26 - Update the narrow-screen Project link check to use the localized destination and verify both the section jump and menu close. Check the full Windows installation result count separately from the rows displayed on each page. Improve wrapping in the German preview sidebar. Add the film player’s M mute shortcut and refine audio calibration and same-origin image checks. Hosted verification is pending. <!-- OpenAI-Codex_UXFix06_W01b -->
+
 - 2026-12-26 - Check the cache versions separately for the homepage film player, film links on other pages, subtitle resources, and media files. <!-- OpenAI-Codex_Website03 -->
 
 - 2026-12-26 - Refine media-source failure and keyboard retry checks, restore player focus and playback on retry, and retain caption synchronization checks. Refine narrow and German navigation, the 1,180px layout, locale-picker checks, and Orca reader-check expectations. Hosted gates remain pending. <!-- OpenAI-Codex_UXFix04 -->

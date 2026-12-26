@@ -1,5 +1,6 @@
 // OpenAI-Codex_localization_architect
 // Modified by: OpenAI-Codex_film44_isolation_qa
+// Modified by: OpenAI-Codex_GitHubREPOManager01
 import { readFile } from "node:fs/promises";
 import { chromium } from "playwright";
 
@@ -92,7 +93,7 @@ async function chooseSelectByKeyboard(page, selector, wanted, locale) {
 
 async function readCopy(page, locale) {
   const dictionaries = await page.evaluate(async (requestedLocale) => {
-    const filmUrl = new URL("assets/film-strings.json?v=film44-gain12", location.href);
+    const filmUrl = new URL("assets/film-strings.json?v=uxfix06-1", location.href);
     const localeUrl = new URL("assets/locales/" + requestedLocale + ".json?v=ux47-reader", location.href);
     const [filmResponse, localeResponse] = await Promise.all([
       fetch(filmUrl, { cache: "no-store" }),
@@ -310,34 +311,47 @@ async function runLocale(browser, locale) {
   }
 }
 
-async function readSpeechOutputEvents() {
-  const path = process.env.READER_ORCA_DEBUG_FILE;
-  if (!path || !path.startsWith("/")) return [];
-  let log = "";
+async function readSpeechOutputEvents(path, offset, requiredPhrases) {
+  let events = [];
   for (let attempt = 0; attempt < 40; attempt += 1) {
-    try { log = await readFile(path, "utf8"); } catch { log = ""; }
-    const events = log.split(/\r?\n/)
-      .filter((line) => /\bSPEECH OUTPUT\s*:/i.test(line))
-      .map((line) => line.slice(line.search(/\bSPEECH OUTPUT\s*:/i) + "SPEECH OUTPUT:".length).trim());
-    if (events.length) return events;
-    await new Promise((resolve) => setTimeout(resolve, 200));
+    const log = await readFile(path);
+    requireCheck(log.length >= offset, "ORCA_DEBUG_LOG_TRUNCATED", "en");
+    events = log.subarray(offset).toString("utf8").split(/\r?\n/)
+      .flatMap((line) => {
+        const match = /\bSPEECH OUTPUT\s*:\s*(.+)/i.exec(line);
+        return match ? [normalize(match[1]).toLowerCase()] : [];
+      });
+    if (requiredPhrases.every(([, phrase]) =>
+      events.some((event) => event.includes(phrase.toLowerCase())))) {
+      break;
+    }
+    if (attempt < 39) await new Promise((resolve) => setTimeout(resolve, 200));
   }
-  return [];
+  return events;
 }
 
 async function main() {
   if (process.env.GITHUB_ACTIONS !== "true" || process.env.RUNNER_OS !== "Linux" ||
       process.env.RUNNER_ENVIRONMENT !== "github-hosted" || !process.env.RUNNER_TEMP) {
     recordFailure("HOSTED_RUNNER_REQUIRED");
+    process.exitCode = 1;
     return;
   }
+
+  const debugPath = process.env.READER_ORCA_DEBUG_FILE;
+  if (!debugPath || !process.env.SPEECHD_ADDRESS?.startsWith("unix_socket:")) {
+    recordFailure("PRIVATE_ORCA_SESSION_REQUIRED");
+    process.exitCode = 1;
+    return;
+  }
+  const speechOffset = (await readFile(debugPath)).length;
 
   let browser;
   try {
     browser = await chromium.launch({
       channel: "chrome",
       headless: false,
-      args: ["--force-renderer-accessibility"],
+      args: ["--force-renderer-accessibility", "--mute-audio"],
     });
     browserVersion = browser.version();
     process.stdout.write("READERQA|BROWSER|engine=google-chrome|version=" + browserVersion + "\n");
@@ -350,26 +364,24 @@ async function main() {
     }
   }
 
-  const speechEvents = await readSpeechOutputEvents();
+  const requiredPhrases = [
+    ["SPEECH_SKIP_LINK", "Skip to content"],
+    ["SPEECH_LOCALE_CONTROL", "Choose language"],
+    ["SPEECH_LOCALE_OPTION", "English"],
+    ["SPEECH_FILM_ENTRY", "Watch films"],
+    ["SPEECH_FILM_TITLE", "Project tour"],
+    ["SPEECH_SPEED_CONTROL", "Playback speed"],
+    ["SPEECH_CAPTION_CONTROL", "Subtitle language"],
+    ["SPEECH_CLOSE_CONTROL", "Close player"],
+  ];
+  const speechEvents = await readSpeechOutputEvents(debugPath, speechOffset, requiredPhrases);
   if (!speechEvents.length) {
     recordFailure("ORCA_SPEECH_OUTPUT_NOT_CONFIRMED", "en");
   } else {
-    const requiredPhrases = [
-      ["SPEECH_SKIP_LINK", "Skip to content"],
-      ["SPEECH_LOCALE_CONTROL", "Choose language"],
-      ["SPEECH_LOCALE_OPTION", "English"],
-      ["SPEECH_FILM_ENTRY", "Watch films"],
-      ["SPEECH_FILM_TITLE", "Project tour"],
-      ["SPEECH_SPEED_CONTROL", "Playback speed"],
-      ["SPEECH_CAPTION_CONTROL", "Subtitle language"],
-      ["SPEECH_CLOSE_CONTROL", "Close player"],
-    ];
-    for (const [code, phrase] of requiredPhrases) {
-      const spoken = speechEvents.some((event) => normalize(event).toLowerCase().includes(phrase.toLowerCase()));
-      if (!spoken) recordFailure(code, "en");
-    }
-    if (requiredPhrases.every(([, phrase]) =>
-      speechEvents.some((event) => normalize(event).toLowerCase().includes(phrase.toLowerCase())))) {
+    const missingPhrases = requiredPhrases.filter(([, phrase]) =>
+      !speechEvents.some((event) => event.includes(phrase.toLowerCase())));
+    for (const [code] of missingPhrases) recordFailure(code, "en");
+    if (!missingPhrases.length) {
       process.stdout.write("READERQA|ORCA_SPEECH_PASS|source=orca-speech-output-markers|phrases=8\n");
     }
   }

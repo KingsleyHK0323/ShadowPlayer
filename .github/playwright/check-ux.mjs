@@ -352,9 +352,23 @@ async function touchHomeMenu(page) {
   await activateTouch(page, toggle);
   await page.waitForFunction(() => document.querySelector(".nav__toggle")?.getAttribute("aria-expanded") === "true");
   ensure(await page.locator(".nav.is-open .nav__links").isVisible(), "Touch navigation: the opened menu is not visible.");
-  await activateTouch(page, page.locator('.nav__links a[href="#approach"]'));
-  await page.waitForFunction(() => document.querySelector(".nav__toggle")?.getAttribute("aria-expanded") === "false");
-  ensure(new URL(page.url()).hash === "#approach", "Touch navigation: selecting Project did not reach its section.");
+  const start = await page.evaluate(() => ({ href: location.href, scrollY: window.scrollY }));
+  const destination = new URL(start.href);
+  destination.hash = "approach";
+  const links = page.locator(".nav__links a[href]");
+  const matches = await links.evaluateAll((anchors, expectedHref) =>
+    anchors.flatMap((anchor, index) => anchor.href === expectedHref ? [index] : []), destination.href);
+  ensure(matches.length === 1, "Touch navigation: expected one same-page Project link preserving the current language.");
+  await activateTouch(page, links.nth(matches[0]));
+  await page.waitForFunction(({ href, scrollY }) => {
+    const menu = document.querySelector(".nav");
+    const section = document.getElementById("approach");
+    const bounds = section?.getBoundingClientRect();
+    return location.href === href && menu?.querySelector(".nav__toggle")?.getAttribute("aria-expanded") === "false"
+      && !menu.classList.contains("is-open") && !document.body.classList.contains("nav-locked")
+      && window.scrollY > scrollY && bounds?.height > 0 && bounds.top < window.innerHeight && bounds.bottom > 0;
+  }, { href: destination.href, scrollY: start.scrollY });
+  ensure(!await page.locator(".nav__links").isVisible(), "Touch navigation: the menu stayed visible over Project.");
 }
 
 async function brokenWords(page, selector) {
@@ -841,6 +855,25 @@ async function checkJourneyExample(page) {
   ensure(restarted.position === "17" && restarted.routeTiles === 10 && restarted.demos === "0",
     "The example could not be restarted after clearing.");
 }
+function localImageBlockReason(request, url) {
+  if (url.origin !== FIXED_ORIGIN) return "foreign or opaque origin";
+  if (request.resourceType() !== "image" || request.method() !== "GET") return "unexpected type or method";
+  if (url.search || url.hash || request.redirectedFrom()) return "unexpected URL or redirect";
+
+  // A browser object URL embeds its creator origin and a browser-issued UUID.
+  const objectPath = url.pathname.slice(FIXED_ORIGIN.length);
+  if (!url.pathname.startsWith(FIXED_ORIGIN + "/")
+      || !/^\/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(objectPath)) return "unexpected object URL";
+
+  try {
+    const frame = request.frame();
+    const documentUrl = new URL(frame.url());
+    if (!frame.parentFrame() && documentUrl.protocol === "https:" && documentUrl.origin === FIXED_ORIGIN
+        && documentUrl.pathname.startsWith(new URL(FIXED_BASE).pathname)) return "";
+  } catch { /* An image without a verifiable initiating frame stays blocked. */ }
+  return "untrusted document";
+}
+
 async function runEngine(name, browserType, launchOptions) {
   let browser;
   try {
@@ -857,23 +890,36 @@ async function runEngine(name, browserType, launchOptions) {
     viewport: { width: 1180, height: 900 },
   });
   const crossOriginRequests = [];
+  let localImageRequests = 0;
   const outboundRequests = [];
   const badStatuses = [];
   const pageErrors = [];
   await context.route("**/*", async (route) => {
+    const request = route.request();
     let url;
-    try { url = new URL(route.request().url()); }
+    try { url = new URL(request.url()); }
     catch {
       crossOriginRequests.push("invalid request URL");
       await route.abort("blockedbyclient");
       return;
     }
+    if (url.protocol === "blob:") {
+      const reason = localImageBlockReason(request, url);
+      if (reason) {
+        crossOriginRequests.push("blob: blocked (" + reason + ")");
+        await route.abort("blockedbyclient");
+      } else {
+        localImageRequests += 1;
+        await route.continue();
+      }
+      return;
+    }
     if (url.origin !== FIXED_ORIGIN || !["http:", "https:"].includes(url.protocol)) {
-      crossOriginRequests.push((url.protocol === "http:" || url.protocol === "https:") ? url.origin + url.pathname.slice(0, 120) : url.protocol + " (" + route.request().resourceType() + ")");
+      crossOriginRequests.push((url.protocol === "http:" || url.protocol === "https:") ? url.origin + url.pathname.slice(0, 120) : url.protocol + " (" + request.resourceType() + ")");
       await route.abort("blockedbyclient");
       return;
     }
-    if (!["GET", "HEAD"].includes(route.request().method().toUpperCase())) {
+    if (!["GET", "HEAD"].includes(request.method().toUpperCase())) {
       outboundRequests.push("non-read-only request blocked");
       await route.abort("blockedbyclient");
       return;
@@ -914,9 +960,12 @@ async function runEngine(name, browserType, launchOptions) {
 
     await stage(name, "mobile-touch-navigation", async () => {
       await page.setViewportSize({ width: 390, height: 844 });
-      await gotoReady(page, homeUrl("en"), { waitUntil: "domcontentloaded" });
-      await touchHomeMenu(page);
-      await checkNoHorizontalOverflow(page, "mobile homepage");
+      for (const locale of ["en", "de"]) {
+        await gotoReady(page, homeUrl(locale), { waitUntil: "domcontentloaded" });
+        await waitForLocale(page, locale);
+        await touchHomeMenu(page);
+        await checkNoHorizontalOverflow(page, "mobile homepage " + locale);
+      }
     });
 
     await stage(name, "long-locale-mobile-layout", async () => {
@@ -991,6 +1040,7 @@ async function runEngine(name, browserType, launchOptions) {
       await checkBoardCloseReopen(context, pageErrors);
     });
   } finally {
+    if (localImageRequests) console.log(name + ": " + localImageRequests + " same-origin in-memory image request(s) verified.");
     record(name, "same-origin-only", crossOriginRequests.length === 0, crossOriginRequests.length ? `${crossOriginRequests.length} non-same-origin request(s) were blocked: ${crossOriginRequests.slice(0, 3).join("; ")}` : "");
     record(name, "read-only-requests", outboundRequests.length === 0, outboundRequests.length ? `${outboundRequests.length} non-read-only request(s) were blocked.` : "");
     record(name, "http-status", badStatuses.length === 0, badStatuses.length ? `${badStatuses.length} same-origin HTTP error(s): ${badStatuses.slice(0, 3).map((item) => `${item.status} ${item.path}`).join(", ")}.` : "");
@@ -1032,3 +1082,4 @@ await main();
 // Modified by: OpenAI-Codex_UXReady02_W03
 
 // Modified by: OpenAI-Codex_UXFix04
+// Modified by: OpenAI-Codex_UXFix06_W02
